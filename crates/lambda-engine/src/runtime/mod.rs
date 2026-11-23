@@ -19,9 +19,11 @@
 //! | plan | control | lead | `Arc<Plan>` | [`PLAN_RING`] |
 //! | return | lead | control | `Arc<Plan>` | [`PLAN_RING`] |
 //! | parameter | control | lead | [`ParamRecord`] | [`PARAM_RING`] |
+//! | input gain | control | lead | [`InputGain`] | [`INPUT_GAIN_RING`] |
 //! | input, one per channel | I/O | lead | `f32` | 2 blocks |
 //! | output, one per channel | lead | I/O | `f32` | 2 blocks |
 //! | spectrum, one per analyser slot | lead | control | `f32` | [`SPECTRUM_RING`] |
+//! | meter, one per meter slot | lead | control | `f32` (L, R) | [`METER_RING`](crate::plan::METER_RING) |
 //!
 //! The I/O rings move whole blocks only. Shared block counters tell
 //! each side how many whole blocks wait, so that all channels stay in step
@@ -31,8 +33,18 @@
 //! [`Lead::step`] and [`Lead::run`]: no allocation, no free, no lock, no
 //! I/O. The lead never drops the last reference to a plan: it takes a plan
 //! from the plan ring only when the return ring has room for the plan that
-//! it replaces.
+//! it replaces. A plan that changes a strip's structure, or removes a send
+//! or an output, waits at the front of the plan ring until the plan before
+//! has faded it down ([`Lead::step`]); it counts frames of blocks, so
+//! offline runs stay deterministic. [`RuntimeLink::installed`] reads the
+//! plan that the lead runs, with no lock.
+//!
+//! The lead keeps one compensation gain per engine input ([`gain`]) and
+//! one slot for its next record of a later block. They are not part of a
+//! plan, so they stay through plan swaps; the gain is 1 at start. The lead
+//! takes at most [`INPUT_GAINS_PER_BLOCK`] records from the ring per block.
 
+mod gain;
 mod io;
 mod lead;
 #[cfg(test)]
@@ -47,8 +59,9 @@ use std::time::Duration;
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
 
 use crate::exec::{Pool, PoolConfig, StartError, Telemetry, WorkerHooks};
-use crate::plan::{ParamRecord, Plan, PlanConfig, PlanId, SPECTRUM_TAPS};
+use crate::plan::{MeterRx, ParamRecord, Plan, PlanConfig, PlanId, SPECTRUM_TAPS, meter_rings};
 
+pub use gain::{GainAt, INPUT_GAIN_RING, INPUT_GAINS_PER_BLOCK, InputGain, MAX_INPUT_GAIN_DB};
 pub use io::{IoBlock, IoSide};
 pub use lead::{Lead, Step};
 
@@ -99,6 +112,10 @@ struct Shared {
     /// Total time of the blocks that the lead ran, from input to output, in
     /// nanoseconds.
     block_ns: AtomicU64,
+    /// Input gain records that came after their frame.
+    late_gains: AtomicU64,
+    /// The most frames by which an input gain record came late.
+    late_frames: AtomicU64,
 }
 
 /// A read of the runtime counters. Counts are from runtime start.
@@ -117,6 +134,11 @@ pub struct RuntimeCounters {
     pub overruns: u64,
     /// Blocks whose lead time exceeded one block period.
     pub deadline_misses: u64,
+    /// Input gain records that came after their frame: each applied from
+    /// the next block.
+    pub late_gains: u64,
+    /// The most frames by which an input gain record came late.
+    pub late_frames: u64,
 }
 
 /// The control thread's end of the runtime.
@@ -126,16 +148,20 @@ pub struct RuntimeLink {
     plans: Producer<Arc<Plan>>,
     returns: Consumer<Arc<Plan>>,
     params: Producer<ParamRecord>,
+    gains: Producer<InputGain>,
     /// The mono blocks of each analyser slot, in order.
     spectrum: Vec<Consumer<f32>>,
+    /// The stereo blocks of each meter slot.
+    meters: MeterRx,
     shared: Arc<Shared>,
     telemetry: Arc<Telemetry>,
 }
 
 impl RuntimeLink {
     /// Sends a plan to the lead. The lead installs plans in the order sent,
-    /// so build each plan with the previous one sent as `previous`. No
-    /// wait.
+    /// so build each plan with the previous one sent as `previous`. A plan
+    /// that changes a strip's structure installs after that strip's fade.
+    /// No wait.
     ///
     /// # Errors
     ///
@@ -178,6 +204,29 @@ impl RuntimeLink {
         Ok(())
     }
 
+    /// Sends one input gain record. The lead applies the records of one
+    /// input in the order sent, each at its frame, and drops a record that
+    /// is not sane ([`InputGain::is_sane`]). It holds one record of a later
+    /// block per input; a record of an input whose record waits stays in
+    /// the ring and holds the records behind it, so send the next record
+    /// of an input only after the frame of its last one has run
+    /// ([`EngineControl::set_input_gain`](crate::EngineControl::set_input_gain)
+    /// does). No wait.
+    ///
+    /// # Errors
+    ///
+    /// The input gain ring is full: the record comes back.
+    pub fn send_input_gain(&mut self, gain: InputGain) -> Result<(), InputGain> {
+        self.gains
+            .push(gain)
+            .map_err(|PushError::Full(gain)| gain)?;
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        if let Some(lead) = self.shared.lead.get() {
+            lead.unpark();
+        }
+        Ok(())
+    }
+
     /// Takes every plan that the lead returned and drops it here. Returns
     /// how many. Call it on every control tick.
     pub fn collect_returned(&mut self) -> usize {
@@ -209,6 +258,8 @@ impl RuntimeLink {
             underruns: shared.underruns.load(Relaxed),
             overruns: shared.overruns.load(Relaxed),
             deadline_misses: shared.deadline_misses.load(Relaxed),
+            late_gains: shared.late_gains.load(Relaxed),
+            late_frames: shared.late_frames.load(Relaxed),
         }
     }
 
@@ -221,6 +272,11 @@ impl RuntimeLink {
     /// the slot's source, oldest first. Drain them at every control tick.
     pub fn spectrum_rings(&mut self) -> &mut [Consumer<f32>] {
         &mut self.spectrum
+    }
+
+    /// The meter rings, by meter slot. Drain them at every control tick.
+    pub fn meter_rings(&mut self) -> &mut MeterRx {
+        &mut self.meters
     }
 
     /// Tells the lead to stop. [`Lead::run`] returns after its current
@@ -265,13 +321,17 @@ pub fn start<H: WorkerHooks>(
         deadline_misses: AtomicU64::new(0),
         blocks: AtomicU64::new(0),
         block_ns: AtomicU64::new(0),
+        late_gains: AtomicU64::new(0),
+        late_frames: AtomicU64::new(0),
     });
     let (plans_tx, plans_rx) = RingBuffer::new(PLAN_RING);
     let (returns_tx, returns_rx) = RingBuffer::new(PLAN_RING);
     let (params_tx, params_rx) = RingBuffer::new(PARAM_RING);
+    let (gains_tx, gains_rx) = RingBuffer::new(INPUT_GAIN_RING);
     let (spectrum_tx, spectrum_rx): (Vec<_>, Vec<_>) = (0..SPECTRUM_TAPS)
         .map(|_| RingBuffer::new(SPECTRUM_RING))
         .unzip();
+    let (meters_tx, meters_rx) = meter_rings();
     let (input_tx, input_rx): (Vec<_>, Vec<_>) = (0..config.io.inputs)
         .map(|_| RingBuffer::new(RING_BLOCKS * frames))
         .unzip();
@@ -284,7 +344,9 @@ pub fn start<H: WorkerHooks>(
         plans: plans_tx,
         returns: returns_rx,
         params: params_tx,
+        gains: gains_tx,
         spectrum: spectrum_rx,
+        meters: meters_rx,
         shared: Arc::clone(&shared),
         telemetry: Arc::clone(pool.telemetry()),
     };
@@ -296,9 +358,11 @@ pub fn start<H: WorkerHooks>(
             plans: plans_rx,
             returns: returns_tx,
             params: params_rx,
+            gains: gains_rx,
             input: input_rx,
             output: output_tx,
             spectrum: spectrum_tx,
+            meters: meters_tx,
         },
         shared,
         config.period(),

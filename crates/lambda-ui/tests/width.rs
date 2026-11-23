@@ -26,6 +26,7 @@ fn patched(out: u16) -> Show {
             tap: DirectTap::PreFader,
         },
         output: IoChannel(out),
+        group: None,
     });
     show.validate().unwrap();
     show
@@ -87,6 +88,7 @@ fn a_refused_width_change_shows_its_reason() {
             tap: DirectTap::PreFader,
         },
         output: IoChannel(1),
+        group: None,
     });
     let fake = FakeLink::new(show.clone());
     let mut ui = kick_settings(&fake);

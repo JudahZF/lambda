@@ -5,16 +5,18 @@ use std::num::NonZeroU16;
 use minicbor::{Decode, Encode};
 
 use crate::aes67::Aes67Report;
-use crate::plugin::RackReport;
+use crate::plugin::{CostKind, RackReport};
+use crate::preamp::{CompensationReport, DriverReport, DriverSettings, PreampReport};
 use crate::response::Reason;
+use lambda_model::{PluginPlatform, PreampTarget, RendererId};
 
 /// What the host of an engine runs: its clock, why the engine is down, why
 /// the show does not run, its MIDI and OSC inputs, its AES67 state, its
-/// plug-in racks, the redundancy role and the Windows plug-in VM. The host
-/// sends it
+/// plug-in racks, the redundancy role, the Windows plug-in VM, the preamps
+/// and the object renderers. The host sends it
 /// after each engine hello and whenever it changes, also while the engine
 /// is down. CDDL `host-report`.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
 #[cbor(map)]
 pub struct HostReport {
     /// Key 0: the clock.
@@ -53,6 +55,22 @@ pub struct HostReport {
     /// Key 9: the Windows plug-in VM. Absent on a host without a VM.
     #[n(9)]
     pub vm: Option<VmReport>,
+    /// Key 10: the preamp targets that the host's backends know, with
+    /// their true state. Absent: none.
+    #[cbor(n(10), default, skip_if = "Vec::is_empty")]
+    pub preamps: Vec<PreampReport>,
+    /// Key 30: the gain compensation of the engine inputs. Absent: no
+    /// input has an offset and no compensation came late.
+    #[n(30)]
+    pub compensation: Option<CompensationReport>,
+    /// Key 51: what the host sent to each object renderer of the show, in
+    /// show order. Absent: none, or the host sends no positions.
+    #[cbor(n(51), default, skip_if = "Vec::is_empty")]
+    pub renderers: Vec<RendererReport>,
+    /// Key 61: the installed preamp driver packages, by name. Absent:
+    /// none.
+    #[cbor(n(61), default, skip_if = "Vec::is_empty")]
+    pub drivers: Vec<DriverReport>,
 }
 
 /// The Windows plug-in VM of a host. CDDL `vm-report`.
@@ -101,6 +119,26 @@ pub enum VmState {
     Failed,
 }
 
+/// What the host sent to one object renderer since its socket opened. UDP
+/// gives no promise of arrival: sent is not received. CDDL
+/// `renderer-report`.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct RendererReport {
+    /// Key 0: the renderer.
+    #[n(0)]
+    pub renderer: RendererId,
+    /// Key 1: datagrams sent.
+    #[n(1)]
+    pub sent: u64,
+    /// Key 2: send errors.
+    #[n(2)]
+    pub errors: u64,
+    /// Key 3: the last error. Absent: none.
+    #[n(3)]
+    pub last_error: Option<String>,
+}
+
 /// The role of an engine in a protected group of Tunnel flows, and its
 /// state. CDDL `redundancy-report`.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
@@ -124,6 +162,12 @@ pub struct RedundancyReport {
     /// does not follow this one, and on an engine that follows.
     #[n(4)]
     pub peer: Option<Vec<NotReady>>,
+    /// Key 5: for an engine that took control, the changes of the engine
+    /// that was in control that this engine did not apply first: the
+    /// other engine was gone, or did not answer in time. Absent: none, or
+    /// the engine follows.
+    #[n(5)]
+    pub lost: Option<u32>,
 }
 
 /// The side of a Tunnel protected group (Tunnel `protect-role`): which of
@@ -173,7 +217,9 @@ pub enum NotReady {
     #[n(0)]
     Link(#[n(0)] String),
     /// The engine waits for a snapshot of the show of the engine in
-    /// control.
+    /// control, or its audio side has not installed the last change yet
+    /// (a plan with a strip fade installs some milliseconds after its
+    /// commit).
     #[n(1)]
     Syncing,
     /// The engine did not apply a change of the engine in control, for
@@ -197,6 +243,25 @@ pub enum NotReady {
     /// engine is down, or its show is not admitted.
     #[n(5)]
     Inputs,
+    /// The engine fetches this many plug-in states that the show of the
+    /// engine in control names, by hash. A change that names a state
+    /// counts only once the state is here.
+    #[n(6)]
+    States(#[n(0)] u32),
+    /// The latencies of an output alignment group differ, in samples. 0
+    /// for a group that one engine does not have.
+    #[n(16)]
+    GroupLatency {
+        /// The group, or `None`: the default group.
+        #[n(0)]
+        group: Option<lambda_model::AlignmentGroupId>,
+        /// The group's latency on the engine in control.
+        #[n(1)]
+        control: u32,
+        /// The group's latency on this engine.
+        #[n(2)]
+        own: u32,
+    },
 }
 
 /// The state of the engine's clock. CDDL `clock-report`.
@@ -306,6 +371,15 @@ pub struct HostSettings {
     /// Key 13: the plug-in rack limits. Absent: the host runs no plug-ins.
     #[n(13)]
     pub plugins: Option<PluginLimits>,
+    /// Key 14: the preamp targets that this engine owns: it pushes the
+    /// show's values to them (decision 11). Absent: none, and the host
+    /// changes no device.
+    #[cbor(n(14), default, skip_if = "Vec::is_empty")]
+    pub preamp_owner: Vec<PreampTarget>,
+    /// Key 24: the preamp driver packages that are on or have setting
+    /// values, by name. Absent: none, and no driver runs.
+    #[cbor(n(24), default, skip_if = "Vec::is_empty")]
+    pub drivers: Vec<DriverSettings>,
 }
 
 /// The plug-in rack limits of a host: the qualification table in use and
@@ -321,6 +395,45 @@ pub struct PluginLimits {
     /// Key 1: the most plug-in worker processes for one show.
     #[n(1)]
     pub max_workers: u16,
+    /// Key 41: the stored plug-in costs, by plug-in. Absent: none.
+    #[cbor(n(41), default, skip_if = "Vec::is_empty")]
+    pub costs: Vec<StoredCost>,
+}
+
+/// One stored plug-in cost: the worker's time for one block of a rack
+/// that held only this plug-in, for one build at one block size and rate.
+/// CDDL `stored-cost`.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct StoredCost {
+    /// Key 0: the VST3 class ID.
+    #[n(0)]
+    pub class_id: String,
+    /// Key 1: the plug-in name, as the report or the show had it.
+    #[n(1)]
+    pub name: String,
+    /// Key 2: the plug-in version that ran.
+    #[n(2)]
+    pub version: String,
+    /// Key 3: the worker build.
+    #[n(3)]
+    pub platform: PluginPlatform,
+    /// Key 4: the block size, in frames.
+    #[n(4)]
+    pub block: u16,
+    /// Key 5: the rate, in hertz.
+    #[n(5)]
+    pub rate: u32,
+    /// Key 6: the cost, in nanoseconds (for a learned cost: the lowest of
+    /// the last sessions' measurements).
+    #[n(6)]
+    pub time_ns: u32,
+    /// Key 7: where it came from.
+    #[n(7)]
+    pub kind: CostKind,
+    /// Key 8: true when measured in the Windows plug-in VM, not a Linux worker.
+    #[cbor(n(8), default, skip_if = "std::ops::Not::not")]
+    pub vm: bool,
 }
 
 /// One row of the qualification table. CDDL `rack-floor`.

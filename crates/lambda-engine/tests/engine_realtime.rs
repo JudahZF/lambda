@@ -10,11 +10,14 @@
 //!   destination edit too). An allocation or a free
 //!   there aborts the test binary. Each added channel runs with the FX
 //!   detail meters of its inserts, the output meters and an analyser tap
-//!   on, through every plan swap. Each added channel also changes to
+//!   on, through every plan swap. Each added channel is a metered tap too
+//!   (loudness, with its stereo copy), with a goniometer, as the main bus
+//!   is for the whole test. Each added channel also changes to
 //!   stereo, so a width change swaps the plan too. Its compressor keys
 //!   from another channel and its gate from its own pre-insert tap, with
 //!   key listen on the compressor: a plan swap that adds side-chain keys
-//!   and a later channel layer.
+//!   and a later channel layer. Its removal fades its sends, its direct
+//!   output and the key listen out before the plan without them installs.
 //! - One block of latency (section 5): the simulated device waits for the
 //!   lead after each block, so no block is late. A unity-gain path (input 0
 //!   to the main bus to output 0) must then play every input block exactly
@@ -40,8 +43,8 @@ use lambda_engine::{EngineConfig, EngineControl, start};
 use lambda_model::{
     Bus, BusId, BusParam, BusPreset, BusProfile, BusSend, Channel, ChannelId, ChannelParam,
     ChannelTemplate, ClockSource, CueParam, Dca, DcaId, DirectTap, Edit, FxId, FxInstance,
-    GeneratorParam, GroupRef, InputPatch, InsertSlot, IoChannel, KeySource, MuteGroup, MuteGroupId,
-    ObjectRef, OutputPatch, OutputSource, ParamRef, ParamSet, ParamValue, ParamValues,
+    GeneratorParam, GroupRef, InputPatch, InsertSlot, IoChannel, KeySource, LoudnessTap, MuteGroup,
+    MuteGroupId, ObjectRef, OutputPatch, OutputSource, ParamRef, ParamSet, ParamValue, ParamValues,
     PreFaderPoint, Ramp, SendParam, Show, ShowId, Signal, Solo, SourceSide, StereoMode, StripRef,
     TalkbackParam, Tap, TemplateFx, TemplateId,
 };
@@ -129,7 +132,7 @@ impl IoBlock for AudioBlock<'_> {
 fn io_thread(mut io: IoSide, probe: &Probe) {
     let frames = io.frames();
     let mut input = [vec![0.0_f32; frames], vec![0.0_f32; frames]];
-    let mut output: [Vec<f32>; 5] = std::array::from_fn(|_| vec![0.0_f32; frames]);
+    let mut output: [Vec<f32>; 6] = std::array::from_fn(|_| vec![0.0_f32; frames]);
     let mut noise = 0x2545_f491_u32;
     let mut block = 0_u64;
     let frames_u64 = u64::try_from(frames).unwrap_or(u64::MAX);
@@ -240,6 +243,7 @@ impl Fixture {
             show.patch.outputs.push(OutputPatch {
                 source: OutputSource::Bus(bus),
                 output: IoChannel(output),
+                group: None,
             });
         }
         show.patch.outputs.push(OutputPatch {
@@ -248,6 +252,7 @@ impl Fixture {
                 tap: DirectTap::PreInsert,
             },
             output: IoChannel(2),
+            group: None,
         });
         let mut stage = Bus::new(
             BusId::generate(),
@@ -274,10 +279,16 @@ impl Fixture {
         fx.solo = Solo::Pfl;
         wide.solo = Solo::Afl;
         show.channels.extend([sig, fx, wide]);
+        // Main is a metered tap for the whole test.
+        show.loudness.taps.push(LoudnessTap {
+            strip: StripRef::Bus(main.id),
+            tap: MeterTap::PostFader,
+        });
         show.buses.extend([main, aux, stage]);
         show.patch.outputs.push(OutputPatch {
             source: OutputSource::Cue,
             output: IoChannel(3),
+            group: None,
         });
         let mut dca = Dca::new(DcaId::generate(), "Kit");
         dca.members = vec![
@@ -381,6 +392,8 @@ impl Driver {
                 MeterTap::PreFader,
             )),
             listen: inserts.last().copied(),
+            loudness: true,
+            goniometer: Some(metered(channel)),
             ..Subscribe::default()
         }));
         assert!(matches!(response, Response::Subscribed(_)), "{response:?}");
@@ -417,7 +430,7 @@ impl Driver {
     /// with the channel, its detail meters and its analyser tap.
     fn wait_for_meter(&mut self, channel: ChannelId, first: FxId) {
         let strip = StripRef::Channel(channel);
-        let (mut input, mut detail, mut spectrum) = (false, false, false);
+        let (mut input, mut detail, mut spectrum, mut loud) = (false, false, false, false);
         self.tick_until("the new channel's meters", |_, out| {
             for outgoing in out {
                 let EngineMessage::Meters(frame) = &outgoing.message else {
@@ -434,8 +447,11 @@ impl Driver {
                     .spectrum
                     .as_ref()
                     .is_some_and(|spectrum| spectrum.bands.iter().any(|band| band.is_finite()));
+                loud |= frame.loudness.iter().any(|meter| {
+                    meter.tap == metered(channel) && meter.true_peak.iter().any(|db| db.is_finite())
+                });
             }
-            input && detail && spectrum
+            input && detail && spectrum && loud
         });
     }
 
@@ -459,6 +475,20 @@ impl Driver {
             channel: id,
             side: SourceSide::A,
             input: IoChannel(1),
+        }));
+        edits.push(Edit::SetLoudnessTap {
+            tap: metered(id),
+            on: true,
+        });
+        // A direct output (outputs 4 and 5 once stereo) that fades in here
+        // and out when the channel goes.
+        edits.push(Edit::PatchOutput(OutputPatch {
+            source: OutputSource::Direct {
+                channel: id,
+                tap: DirectTap::PostFader,
+            },
+            output: IoChannel(4),
+            group: None,
         }));
         self.accept(edits);
         inserts
@@ -698,6 +728,7 @@ fn template() -> ChannelTemplate {
             params: ParamValues::defaults(kind),
             bypass: false,
             disabled: false,
+            uncompensated: false,
         })
     };
     ChannelTemplate {
@@ -753,7 +784,7 @@ fn start_live(fixture: Fixture, probe: &Arc<Probe>) -> (Driver, [JoinHandle<()>;
         block: BlockFrames::new(BLOCK).expect("a valid block size"),
         io: IoChannels {
             inputs: 2,
-            outputs: 5,
+            outputs: 6,
         },
     };
     let config = EngineConfig {
@@ -794,6 +825,14 @@ fn start_live(fixture: Fixture, probe: &Arc<Probe>) -> (Driver, [JoinHandle<()>;
         delay: None,
     };
     (driver, [io, lead])
+}
+
+/// The metered tap of an added channel: before its fader.
+fn metered(channel: ChannelId) -> LoudnessTap {
+    LoudnessTap {
+        strip: StripRef::Channel(channel),
+        tap: MeterTap::PreFader,
+    }
 }
 
 #[test]

@@ -16,6 +16,10 @@ use crate::{
     stimulus::{NOISE_SEED, Stimulus},
 };
 
+/// The channel alignment ring of the Qubit role. The 10 ms alignment cases
+/// keep it, so `base.cbor` does not change with the PC engine's range.
+const QUBIT_ALIGNMENT_MS: f32 = 10.0;
+
 pub(crate) fn render() -> Result<(String, Bundle), Error> {
     let mut cases = Vec::new();
     for rate in SampleRate::ALL {
@@ -45,7 +49,7 @@ pub(crate) fn render() -> Result<(String, Bundle), Error> {
     ))
 }
 
-fn make_case(
+pub(crate) fn make_case(
     name: &str,
     rate: SampleRate,
     input: &[Vec<f32>],
@@ -96,7 +100,7 @@ fn make_case(
     })
 }
 
-fn direct_parameter(id: u16, key: &str, value: f32) -> Parameter {
+pub(crate) fn direct_parameter(id: u16, key: &str, value: f32) -> Parameter {
     Parameter {
         id,
         key: key.to_owned(),
@@ -258,7 +262,7 @@ fn alignment(rate: SampleRate, width: Width, cases: &mut Vec<Case>) -> Result<()
         }
         let mut output = input.clone();
         for channel in &mut output {
-            let mut align = AlignmentDelay::new(rate, MAX_ALIGNMENT_MS);
+            let mut align = AlignmentDelay::new(rate, QUBIT_ALIGNMENT_MS);
             align.set_delay_samples(delay as usize);
             align.reset();
             align.process(channel);
@@ -289,7 +293,7 @@ fn alignment(rate: SampleRate, width: Width, cases: &mut Vec<Case>) -> Result<()
     }
     let mut output = input.clone();
     for channel in &mut output {
-        let mut align = AlignmentDelay::new(rate, MAX_ALIGNMENT_MS);
+        let mut align = AlignmentDelay::new(rate, QUBIT_ALIGNMENT_MS);
         for (n, sample) in channel.iter_mut().enumerate() {
             if n == (maximum + 1) as usize {
                 align.set_delay_samples(maximum as usize);
@@ -326,15 +330,61 @@ fn alignment(rate: SampleRate, width: Width, cases: &mut Vec<Case>) -> Result<()
     Ok(())
 }
 
-/// The delay of a bus: the alignment delay with a 680 ms ring. An impulse
-/// lands at exactly the requested sample, also after the ring wraps.
+/// The delay of a bus: the alignment delay with a 680 ms ring.
+fn bus_delay(rate: SampleRate, width: Width, cases: &mut Vec<Case>) -> Result<(), Error> {
+    ring_delay(
+        rate,
+        width,
+        MAX_BUS_DELAY_MS,
+        ("bus-delay-integer", Operation::BusDelay),
+        cases,
+    )
+}
+
+/// The channel alignment delay of the PC engine, 0 to 340 ms, in its own
+/// file: `base.cbor` keeps the 10 ms cases of the Qubit role unchanged.
+pub(crate) fn render_channel_delay() -> Result<(String, Bundle), Error> {
+    let mut cases = Vec::new();
+    for rate in SampleRate::ALL {
+        for width in Width::ALL {
+            ring_delay(
+                rate,
+                width,
+                MAX_ALIGNMENT_MS,
+                ("channel-delay-integer", Operation::ChannelDelay),
+                &mut cases,
+            )?;
+        }
+    }
+    Ok((
+        "channel_delay".to_owned(),
+        Bundle {
+            version: 1,
+            kind: 0,
+            name: "Channel alignment delay, PC engine".to_owned(),
+            spec: "spec/dsp/base.md".to_owned(),
+            cases,
+            audio: Vec::new(),
+        },
+    ))
+}
+
+/// The alignment delay with a ring of `max_ms`, as cases `name-{delay}` of
+/// `operation`. An impulse lands at exactly the requested sample, also
+/// after the ring wraps.
 #[allow(
     clippy::cast_precision_loss,
-    reason = "bus delay frame counts are at most 65 280 and are exact in f32"
+    reason = "delay frame counts are at most 65 280 and are exact in f32"
 )]
-fn bus_delay(rate: SampleRate, width: Width, cases: &mut Vec<Case>) -> Result<(), Error> {
-    let maximum = u32::try_from(delay_samples(rate, MAX_BUS_DELAY_MS, MAX_BUS_DELAY_MS))
-        .map_err(|_| Error::InvalidConfig)?;
+fn ring_delay(
+    rate: SampleRate,
+    width: Width,
+    max_ms: f32,
+    (name, operation): (&str, Operation),
+    cases: &mut Vec<Case>,
+) -> Result<(), Error> {
+    let maximum =
+        u32::try_from(delay_samples(rate, max_ms, max_ms)).map_err(|_| Error::InvalidConfig)?;
     for delay in [0, 1, 23, maximum] {
         let frames = maximum + delay + 2;
         let mut input = vec![vec![0.0; frames as usize]; width.channels()];
@@ -344,18 +394,12 @@ fn bus_delay(rate: SampleRate, width: Width, cases: &mut Vec<Case>) -> Result<()
         }
         let mut output = input.clone();
         for channel in &mut output {
-            let mut delay_line = AlignmentDelay::new(rate, MAX_BUS_DELAY_MS);
+            let mut delay_line = AlignmentDelay::new(rate, max_ms);
             delay_line.set_delay_samples(delay as usize);
             delay_line.reset();
             delay_line.process(channel);
         }
-        let mut case = make_case(
-            &format!("bus-delay-integer-{delay}"),
-            rate,
-            &input,
-            &output,
-            Operation::BusDelay,
-        )?;
+        let mut case = make_case(&format!("{name}-{delay}"), rate, &input, &output, operation)?;
         case.parameters
             .push(direct_parameter(1, "delay_samples", delay as f32));
         case.checks = vec![

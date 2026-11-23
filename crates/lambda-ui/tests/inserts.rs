@@ -124,6 +124,7 @@ fn live(fake: &FakeLink, fx: FxId, editor: EditorState) {
                 texts: vec![],
                 params: false,
                 touched: None,
+                refused: None,
             }),
         }],
         ..MeterFrame::default()
@@ -298,6 +299,45 @@ fn disable_sends_the_edit_and_a_refused_enable_shows_why() {
     let painted = menu_click(&mut ui, "Compressor", "Enable");
     assert!(contains(&painted, "DSP budget"), "the engine's reason");
     assert!(fake.show().fx(COMP).unwrap().disabled);
+}
+
+/// Spec: an FX with latency has Latency compensation, `✓` while on; a
+/// click sends `SetFxUncompensated`, and then the menu says that the strip
+/// arrives late. An FX with no latency has no such entry.
+#[test]
+fn latency_compensation_is_an_entry_for_an_fx_with_latency() {
+    let mut show = demo_show();
+    let limiter = FxId(Uuid::from_u128(0x3f));
+    show.apply(&[Edit::CreateFx {
+        fx: FxInstance::new(limiter, FxKind::Limiter, Width::Mono),
+        slot: InsertSlot {
+            strip: StripRef::Channel(KICK),
+            index: 5,
+        },
+    }])
+    .unwrap();
+    let fake = FakeLink::new(show);
+    let (mut ui, _) = strip_page(&fake, StripRef::Channel(KICK));
+    assert!(!menu_of(&mut ui, "Compressor").shows("Latency compensation"));
+    ui.key(egui::Key::Escape);
+    let menu = menu_of(&mut ui, "Limiter");
+    assert!(menu.shows("Latency compensation") && menu.shows("✓"));
+    ui.key(egui::Key::Escape);
+    menu_click(&mut ui, "Limiter", "Latency compensation");
+    assert_eq!(
+        last_edits(&fake),
+        [Edit::SetFxUncompensated {
+            fx: limiter,
+            uncompensated: true
+        }]
+    );
+    let menu = menu_of(&mut ui, "Limiter");
+    assert!(
+        menu.lines
+            .iter()
+            .any(|line| line.text.contains("arrives late")),
+        "the menu says what compensation off costs"
+    );
 }
 
 /// Spec: Recall safe adds the FX rule to the recall safes, and a second
@@ -481,7 +521,9 @@ fn plugin_settings_fit_by_class_not_name() {
     let (other, _) = plugins.remove(0);
     let mut copied = FxInstance::plugin(FxId::generate(), Width::Mono, glue.clone());
     let data = copied.plugin.as_mut().unwrap();
-    data.state = vec![1, 2, 3];
+    // The mirror holds states by reference, as the engine sends them.
+    let state = lambda_model::PluginState::named(lambda_model::StateRef::of(&[1, 2, 3]));
+    data.state = state.clone();
     data.values.0.insert(PluginParamId(1), 0.25);
     let copy = lambda_model::PresetFx::of(&copied);
 
@@ -494,7 +536,7 @@ fn plugin_settings_fit_by_class_not_name() {
         changes.edits,
         [Edit::SetPluginState {
             fx: target.id,
-            state: vec![1, 2, 3]
+            state,
         }]
     );
     assert!(changes.sets.iter().any(|set| set.target

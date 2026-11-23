@@ -62,7 +62,7 @@ use std::fs;
 use std::num::NonZeroU16;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -74,7 +74,8 @@ use lambda_engine::runtime::Lead;
 use lambda_engine::store::{ShowStore, StoreError};
 use lambda_engine::{DEFAULT_HISTORY, EngineConfig, EngineControl, StartError};
 use lambda_model::{
-    ClockSource, MidiPattern, OscSettings, PluginPlatform, SampleRate, Show, ShowId, Starter,
+    ClockSource, Edit, MidiPattern, OscSettings, PluginPlatform, PreampId, PreampValue, SampleRate,
+    Show, ShowId, Starter,
 };
 use lambda_protocol::{
     Aes67Report, BudgetBasis, ClientMessage, ClockReport, EngineMessage, Failure, HostChange,
@@ -89,8 +90,10 @@ use crate::clients::{ClientHandle, Hub, Inbound, Inbox};
 use crate::midi::{LEARN_CAPACITY, MidiError, MidiEvent, MidiPorts, RECONNECT_INTERVAL};
 use crate::osc::{OscError, OscServer};
 use crate::paths::{self, DataDir, Paths, PathsError, Settings};
+use crate::preamp::{BackendKey, Drivers, FakePreamps, Preamps};
 use crate::racks::{Editors, PluginSide};
 use crate::redundancy::{Health, Redundancy};
+use crate::renderers::Renderers;
 use crate::tunnel::clock::TunnelClock;
 use crate::tunnel::{TunnelConfig, TunnelControl, TunnelIo};
 
@@ -161,6 +164,18 @@ pub struct HostConfig {
     /// Measurement only: the cap on each rack's window
     /// (`plugins::SupervisorConfig::window_cap`). `None` in a product.
     pub rack_window_cap: Option<Duration>,
+    /// Development and tests only: a fake preamp device as the preamp
+    /// backend (`--fake-preamps N`). `None`: no preamp backend.
+    pub fake_preamps: Option<FakePreamps>,
+    /// Development only (`--phonon-draft`): on the Tunnel clock, the
+    /// Phonon preamp backend against the draft schema
+    /// ([`crate::preamp::PhononDraft`]). It runs beside the fake device
+    /// and the preamp drivers.
+    pub phonon_draft: bool,
+    /// Tests only: the preamp driver supervisor's times (silence, Offline,
+    /// the restart back-off and window, the stop wait) run this many times
+    /// faster. 0 and 1: real time.
+    pub driver_time_scale: u32,
 }
 
 /// Where the cost model of the running engine comes from.
@@ -252,6 +267,15 @@ pub struct HostStatus {
     pub racks: Vec<lambda_protocol::RackReport>,
     /// The Windows plug-in VM, read at each check. None on a host without a VM.
     pub vm: Option<lambda_protocol::VmReport>,
+    /// The preamp targets that the backends know, and their true state.
+    pub preamps: Vec<lambda_protocol::PreampReport>,
+    /// The installed preamp driver packages and their state.
+    pub drivers: Vec<lambda_protocol::DriverReport>,
+    /// The gain compensation offsets of the engine inputs, and the late
+    /// compensations of the running engine.
+    pub compensation: Option<lambda_protocol::CompensationReport>,
+    /// What the host sent to each object renderer of the show.
+    pub renderers: Vec<lambda_protocol::RendererReport>,
 }
 
 impl HostStatus {
@@ -282,6 +306,10 @@ impl HostStatus {
                 ClockStatus::Running(info) => info.devices.clone(),
                 ClockStatus::Waiting { .. } => None,
             },
+            preamps: self.preamps.clone(),
+            compensation: self.compensation.clone(),
+            renderers: self.renderers.clone(),
+            drivers: self.drivers.clone(),
         }
     }
 }
@@ -361,6 +389,7 @@ impl Host {
     /// The data directory, the settings or the running show cannot be
     /// read, calibration or the engine did not start, or a thread did not
     /// start.
+    #[allow(clippy::too_many_lines, reason = "one part per host thread and state")]
     pub fn start(config: HostConfig) -> Result<Self, HostError> {
         let HostConfig {
             data,
@@ -368,6 +397,9 @@ impl Host {
             plugins,
             vst3_folders,
             rack_window_cap,
+            fake_preamps,
+            phonon_draft,
+            driver_time_scale,
         } = config;
         let paths = Paths::open(&data)?;
         let settings = Settings::load(&paths)?;
@@ -429,6 +461,7 @@ impl Host {
                 pending: Vec::new(),
                 out: Vec::new(),
                 editors,
+                phantom: Vec::new(),
             },
             status: Arc::clone(&status),
             stop: Arc::clone(&stop),
@@ -441,6 +474,18 @@ impl Host {
             redundancy,
             devices: DeviceList::default(),
             scans: Vec::new(),
+            phonon_draft: phonon_draft.then(Weak::new),
+            preamps: Preamps::new(
+                (fake_preamps.into_iter())
+                    .map(|fake| {
+                        (
+                            BackendKey::Fake,
+                            Box::new(fake) as Box<dyn crate::preamp::PreampBackend>,
+                        )
+                    })
+                    .collect(),
+            ),
+            drivers: Drivers::new(paths.root(), driver_time_scale),
         };
         let control = thread::Builder::new()
             .name("lambda-control".into())
@@ -647,6 +692,7 @@ impl Context {
                 .plugins
                 .settings()
                 .map(crate::plugin_settings::PluginSettings::limits),
+            preamp_owner: settings.preamp_owner.clone(),
             devices: settings
                 .devices
                 .iter()
@@ -658,6 +704,7 @@ impl Context {
                     present: self.devices.iter().any(|listed| listed.uid == device.uid),
                 })
                 .collect(),
+            drivers: settings.drivers.clone(),
         }
     }
 
@@ -857,6 +904,7 @@ impl Session {
     /// Starts an engine for `show` on `clock`, or without a clock at the
     /// show's rate if it did not open. An empty show takes the clock's
     /// rate: nothing in it depends on the rate.
+    #[allow(clippy::too_many_lines, reason = "one field per status value")]
     fn start(
         context: &mut Context,
         mut show: Show,
@@ -921,13 +969,14 @@ impl Session {
             avoid: context.plugins.cores(),
         };
         let mut engine = lambda_engine::start(config, show, hooks)?;
+        engine.control.set_renderers(&crate::renderers::PROTOCOLS);
         let helpers = engine.lead.priorities().to_vec();
         let (lead, lead_priority) =
             spawn_lead(engine.lead, realtime, workgroup, context.plugins.cores())?;
         if let Some(running) = &mut clock
             && let Err(error) = running.start(engine.io)
         {
-            let show = engine.control.show().clone();
+            let show = engine.control.document();
             engine.control.stop();
             let _ = lead.join();
             drop(clock);
@@ -955,6 +1004,10 @@ impl Session {
             redundancy: None,
             racks: engine.control.racks(),
             vm: None,
+            preamps: Vec::new(),
+            drivers: Vec::new(),
+            compensation: None,
+            renderers: Vec::new(),
         };
         let mut session = Self {
             control: engine.control,
@@ -999,6 +1052,13 @@ impl Session {
         self.status.latency = self.control.latency();
         self.status.unadmitted = self.control.unadmitted().map(<[_]>::to_vec);
         self.status.racks = self.control.racks();
+        (context.plugins).follow_racks(
+            &context.paths,
+            self.control.show(),
+            &mut self.status.racks,
+            &self.control.rack_measurements(),
+            self.status.plan,
+        );
         if self.lead.as_ref().is_none_or(JoinHandle::is_finished) {
             return Verdict::Fault;
         }
@@ -1030,7 +1090,7 @@ impl Session {
     /// Flushes the show, stops the engine, joins the lead and stops the
     /// clock. Returns the show.
     fn stop(mut self) -> Show {
-        let show = self.control.show().clone();
+        let show = self.control.document();
         self.stop_threads();
         show
     }
@@ -1108,6 +1168,10 @@ struct Clients {
     /// The streamed editor: picture and input requests, and who holds an
     /// editor (architecture section 8.9).
     editors: Editors,
+    /// Operators' phantom power actions since the last pass: the preamp,
+    /// its target when the operator made the edit, and the new value
+    /// (architecture 8.10).
+    phantom: Vec<(PreampId, lambda_model::PreampTarget, bool)>,
 }
 
 /// A host request that waits for the control loop: the client, the request
@@ -1192,8 +1256,30 @@ impl Clients {
                         self.midi.remove(&id);
                     }
                 }
+                // A committed transaction of one phantom edit is an
+                // operator's phantom action; nothing else switches phantom.
+                let phantom = match &body {
+                    Request::Transaction(transaction) => match transaction.edits.as_slice() {
+                        [
+                            Edit::SetPreamp {
+                                preamp,
+                                value: PreampValue::Phantom(on),
+                            },
+                        ] => Some((*preamp, *on)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
                 let response =
                     control.handle(Origin::Client(id), body, Instant::now(), &mut self.out);
+                // The action is bound to the target that the preamp has when
+                // the operator's edit commits.
+                if let Some((preamp, on)) = phantom
+                    && matches!(response, Response::Committed(_) | Response::Accepted(_))
+                    && let Ok(found) = control.show().preamp(preamp)
+                {
+                    self.phantom.push((preamp, found.target.clone(), on));
+                }
                 self.inbox
                     .send(id, EngineMessage::Response(request, Box::new(response)));
                 self.inbox.deliver(self.out.drain(..));
@@ -1321,7 +1407,8 @@ impl Clients {
     }
 }
 
-/// The MIDI ports and the OSC listener. Control thread.
+/// The MIDI ports, the OSC listener and the object sender. Control
+/// thread.
 struct Inputs {
     hub: Hub,
     /// Where each MIDI message also goes, for MIDI learn.
@@ -1334,6 +1421,9 @@ struct Inputs {
     osc_status: InputStatus<OscError>,
     /// The show's OSC settings at the last start, if any.
     osc_settings: Option<OscSettings>,
+    /// The object sender. It lives as long as the host; `None` if it did
+    /// not start.
+    renderers: Option<Renderers>,
 }
 
 impl Inputs {
@@ -1349,7 +1439,9 @@ impl Inputs {
             osc: None,
             osc_status: InputStatus::Off,
             osc_settings: None,
+            renderers: None,
         };
+        inputs.renderers = Renderers::start(&inputs.hub).ok();
         inputs.open_midi(&settings.midi_inputs, &settings.midi_outputs);
         inputs
     }
@@ -1415,6 +1507,7 @@ impl Inputs {
         HostStatus {
             midi: self.midi_status.clone(),
             osc: self.osc_status.clone(),
+            renderers: (self.renderers.as_ref()).map_or_else(Vec::new, Renderers::report),
             ..status.clone()
         }
     }
@@ -1443,6 +1536,13 @@ struct ControlLoop {
     /// The plug-in scans that clients wait for: the client, the request
     /// and the scan count at which it ended.
     scans: Vec<(ClientId, RequestId, u64)>,
+    /// The preamp backends and the owner's push.
+    preamps: Preamps,
+    /// The preamp driver packages and the drivers that run.
+    drivers: Drivers,
+    /// With the development setting `phonon_draft`: the Tunnel I/O that the
+    /// draft Phonon backend uses (empty before it has one).
+    phonon_draft: Option<Weak<Mutex<TunnelIo>>>,
 }
 
 /// A device listing on its own thread, and the `Devices` requests that
@@ -1524,6 +1624,10 @@ impl ControlLoop {
                 self.host_request(&mut state, (from, request), host);
             }
             self.finish_host_work(&mut state);
+            let changed = self.follow_preamps(&mut state, Instant::now());
+            if changed {
+                self.publish(&state, Instant::now());
+            }
             self.send_midi(Instant::now());
             if self.manual.swap(false, Ordering::AcqRel) {
                 state = self.manual_restart(state, Instant::now());
@@ -1538,6 +1642,92 @@ impl ControlLoop {
         if let State::Running(session) = state {
             session.stop();
         }
+    }
+
+    /// The preamp pass at `now`: removes the draft backend off the Tunnel
+    /// clock, starts and stops the preamp drivers, hands the operators'
+    /// phantom actions to the preamp part, follows the devices, moves this
+    /// host's owner entry with each moved preamp, and sends the offset
+    /// changes to the engine. Returns true if the report changed.
+    fn follow_preamps(&mut self, state: &mut State, now: Instant) -> bool {
+        let in_control = self.redundancy.in_control();
+        let show = show_of(state);
+        if self.phonon_draft.is_some()
+            && show.clock != ClockSource::Tunnel
+            && self.preamps.remove_backend(&BackendKey::PhononDraft)
+        {
+            // The draft's targets and routes are Tunnel's: off the Tunnel
+            // clock it must change no engine input. The other backends
+            // stay as they are.
+            self.phonon_draft = Some(Weak::new());
+        }
+        let drivers = self.drivers.report().to_vec();
+        let approved = (self.drivers).follow(
+            &mut self.context.settings.drivers,
+            in_control,
+            &mut self.preamps,
+            now,
+        );
+        // A driver that the operator turned on got its package hash: save
+        // it. A failed save keeps it for this run.
+        if approved {
+            let _ = self.context.settings.save(&self.context.paths);
+        }
+        // An action whose preamp is on another target now (a move after the
+        // edit) is dropped: it must not switch the new target. The report
+        // gives the difference there.
+        for (id, target, on) in self.clients.phantom.drain(..) {
+            match show.preamp(id) {
+                Ok(preamp) if preamp.target == target => {
+                    self.preamps.phantom_action(target, on);
+                }
+                _ => eprintln!(
+                    "an operator's phantom power action is dropped: its preamp left {target:?}"
+                ),
+            }
+        }
+        // Move ownership with any moved preamps before pushing values, so a
+        // swap never writes the new preamp's values to the previous target.
+        self.follow_moves(&show.preamps);
+        let owners = &self.context.settings.preamp_owner;
+        let mut changed = (self.preamps).follow(&show.preamps, owners, in_control, now);
+        changed |= drivers != self.drivers.report();
+        if let State::Running(session) = state {
+            for gain in self.preamps.take_gains(session.status.plan.rate) {
+                // `Preamps` bounds every offset to the device's gain span,
+                // so the engine refuses none.
+                let _ = session.control.set_input_gain(gain);
+            }
+            let counters = session.control.runtime_counters();
+            let compensation =
+                (self.preamps).compensation(counters.late_gains, counters.late_frames);
+            changed |= compensation != session.status.compensation;
+            session.status.compensation = compensation;
+        }
+        changed
+    }
+
+    /// Moves this host's owner entries with the moved preamps (plan
+    /// decision 5): the moves of the pass apply at once, as one mapping
+    /// from old targets to new ones, so a swap leaves each preamp's
+    /// ownership with it. Saves the settings. No value is sent because of a
+    /// move: the next pass pushes the new target's gain, pad and high-pass,
+    /// and never its phantom power.
+    fn follow_moves(&mut self, show: &[lambda_model::Preamp]) {
+        self.preamps.follow_moves(show);
+        let moves = self.preamps.take_moves();
+        if moves.is_empty() {
+            return;
+        }
+        let owners = &mut self.context.settings.preamp_owner;
+        let after = crate::preamp::move_owners(owners, &moves);
+        if after == *owners {
+            return;
+        }
+        *owners = after;
+        // A failed save keeps the move for this run; the next change saves
+        // it again.
+        let _ = self.context.settings.save(&self.context.paths);
     }
 
     /// Answers a host request, or starts the work that answers it later.
@@ -1574,6 +1764,34 @@ impl ControlLoop {
                     None => return,
                 }
             }
+            HostRequest::ClearCompensation(input) => {
+                self.preamps.clear(input);
+                Response::Done
+            }
+            HostRequest::StartDriver(name) => {
+                match (self.drivers).start_again(
+                    &self.context.settings.drivers,
+                    &name,
+                    Instant::now(),
+                ) {
+                    Ok(()) => Response::Done,
+                    Err(reason) => Response::HostRefused(reason),
+                }
+            }
+            HostRequest::ClearPluginCosts(class_id) => {
+                match (self.context.plugins).clear_costs(&self.context.paths, class_id.as_deref()) {
+                    None => Response::Failed(Failure::Unsupported),
+                    Some(Err(_)) => Response::Failed(Failure::Storage),
+                    Some(Ok(imported)) => {
+                        // Admission counts imported costs only: a new
+                        // session admits the show without them.
+                        if imported {
+                            self.manual.store(true, Ordering::Release);
+                        }
+                        Response::Done
+                    }
+                }
+            }
         };
         self.clients.answer(to, answer);
     }
@@ -1583,15 +1801,27 @@ impl ControlLoop {
     fn change_settings(&mut self, state: &mut State, changes: &[HostChange]) -> Response {
         let mut settings = self.context.settings.clone();
         let mut plugins = self.context.plugins.settings().cloned();
+        let mut driver_changes = Vec::new();
         let clock = show_of(state).clock.clone();
         for change in changes {
-            let checked = crate::options::change(
-                &mut settings,
-                &mut plugins,
-                change,
-                &clock,
-                &self.context.devices,
-            );
+            let checked = match change {
+                HostChange::DriverOn { .. } | HostChange::DriverSetting { .. } => {
+                    match self.drivers.validate_change(&mut settings.drivers, change) {
+                        Ok(pending) => {
+                            driver_changes.extend(pending);
+                            Ok(())
+                        }
+                        Err(reason) => Err(reason),
+                    }
+                }
+                _ => crate::options::change(
+                    &mut settings,
+                    &mut plugins,
+                    change,
+                    &clock,
+                    &self.context.devices,
+                ),
+            };
             if let Err(reason) = checked {
                 return Response::HostRefused(reason);
             }
@@ -1605,6 +1835,7 @@ impl ControlLoop {
             }
             self.context.plugins.set_settings(plugins);
         }
+        self.drivers.commit_changes(driver_changes);
         let effects: Vec<HostEffect> = changes.iter().map(|change| change.effect(&clock)).collect();
         let old = std::mem::replace(&mut self.context.settings, settings);
         let new = &self.context.settings;
@@ -1733,9 +1964,62 @@ impl ControlLoop {
         }
     }
 
+    /// Starts the draft Phonon backend on the Tunnel I/O, once it is
+    /// adopted, and again when the host makes a new Tunnel I/O. Only with
+    /// the development setting and on the Tunnel clock: each control pass
+    /// removes it, with every offset that it made, when the show leaves the
+    /// Tunnel clock.
+    fn follow_phonon_draft(&mut self, state: &State) {
+        let Some(used) = &self.phonon_draft else {
+            return;
+        };
+        if show_of(state).clock != ClockSource::Tunnel {
+            return;
+        }
+        let slot = self
+            .context
+            .tunnel
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(io) = slot.as_ref() else {
+            return;
+        };
+        if used.upgrade().is_some_and(|used| Arc::ptr_eq(&used, io)) {
+            return;
+        }
+        let mut tunnel = io.lock().unwrap_or_else(PoisonError::into_inner);
+        let Ok(control) = tunnel.control() else {
+            return;
+        };
+        let Some(port) = tunnel.take_product_port() else {
+            return;
+        };
+        let frames = tunnel.frame_map();
+        let start = Instant::now();
+        let group = match &self.context.settings.role {
+            crate::redundancy::Role::Protected { group, .. } => Some(*group),
+            crate::redundancy::Role::Standalone => None,
+        };
+        let owner = crate::preamp::phonon_draft::owner_identity(group, control.endpoints().inputs);
+        let backend = crate::preamp::PhononDraft::new(
+            port,
+            control,
+            Box::new(move |time| frames.frame(time)),
+            Box::new(move || start.elapsed()),
+            owner,
+        );
+        drop(tunnel);
+        if let Ok(backend) = backend {
+            self.phonon_draft = Some(Arc::downgrade(io));
+            drop(slot);
+            (self.preamps).add_backend(BackendKey::PhononDraft, Box::new(backend));
+        }
+    }
+
     /// Checks the session, restarts it if needed or due, and publishes the
     /// status.
     fn check(&mut self, state: State, now: Instant) -> State {
+        self.follow_phonon_draft(&state);
         self.redundancy.check();
         let state = match state {
             State::Running(mut session) => match session.check(&mut self.context) {
@@ -1787,6 +2071,11 @@ impl ControlLoop {
         *status = self.inputs.report(current);
         status.redundancy = self.redundancy.report();
         status.vm = self.context.plugins.vm_report();
+        status.preamps = self.preamps.report().to_vec();
+        status.drivers = self.drivers.report().to_vec();
+        if matches!(state, State::Down { .. }) {
+            status.compensation = None;
+        }
         let report = status.report();
         let retry = match (state, &report.fault) {
             (State::Down { retry, .. }, Some(HostFault::Dsp { .. })) => *retry,
@@ -1821,9 +2110,15 @@ impl ControlLoop {
         let clock = clock.map_or_else(|| self.context.open_clock(&show), Ok);
         match Session::start(&mut self.context, show.clone(), clock, self.restarts) {
             Ok(session) => {
+                // The new engine's inputs start at unity: the gain now is
+                // the reference.
+                self.preamps.engine_started();
                 self.inputs.follow(session.control.show().osc);
                 let mut status = self.inputs.report(&session.status);
                 status.redundancy = self.redundancy.report();
+                status.vm = self.context.plugins.vm_report();
+                status.preamps = self.preamps.report().to_vec();
+                status.drivers = self.drivers.report().to_vec();
                 self.clients.report = status.report();
                 self.clients.retry = None;
                 *self.status.lock().unwrap_or_else(PoisonError::into_inner) = status;
@@ -2393,6 +2688,7 @@ mod tests {
                 pending: Vec::new(),
                 out: Vec::new(),
                 editors: Editors::default(),
+                phantom: Vec::new(),
             },
             stop: Arc::new(AtomicBool::new(false)),
             manual: Arc::new(AtomicBool::new(false)),
@@ -2413,6 +2709,9 @@ mod tests {
             ),
             devices: DeviceList::default(),
             scans: Vec::new(),
+            preamps: Preamps::default(),
+            drivers: Drivers::new(paths.root(), 1),
+            phonon_draft: None,
         };
         (control, session, hub, learn_tx)
     }
@@ -2455,10 +2754,11 @@ mod tests {
             client.try_recv().unwrap(),
             Some(EngineMessage::Hello(_))
         ));
-        assert!(matches!(
-            client.try_recv().unwrap(),
-            Some(EngineMessage::Capabilities(_))
-        ));
+        let Some(EngineMessage::Capabilities(capabilities)) = client.try_recv().unwrap() else {
+            panic!("capabilities must follow the hello");
+        };
+        // The host sends object positions: capabilities key 62.
+        assert_eq!(capabilities.renderers, crate::renderers::PROTOCOLS);
         let Some(EngineMessage::Host(report)) = client.try_recv().unwrap() else {
             panic!("the host report must follow capabilities");
         };
@@ -2559,6 +2859,7 @@ mod tests {
         );
     }
 
+    #[allow(clippy::too_many_lines, reason = "one scenario of report changes")]
     fn host_report_changes() {
         let root = std::env::temp_dir().join(format!("lambda-report-{}", uuid::Uuid::now_v7()));
         let (mut control, mut session, hub, _learn) = test_loop(&root);
@@ -2621,7 +2922,11 @@ mod tests {
             Some(EngineMessage::Host(Box::new(expected.clone())))
         );
         assert!(control.clients.greeted.contains(&waiting.id()));
-        assert_eq!(control.clients.pending.len(), 1);
+        // The object sender is a hub client too: count this client's work.
+        let held = (control.clients.pending.iter())
+            .filter(|event| matches!(event, Inbound::Message(id, _) if *id == waiting.id()))
+            .count();
+        assert_eq!(held, 1);
         control.status.lock().unwrap().fault = Some(Arc::new(HostError::DspHalted));
         control.publish(&state, Instant::now());
         expected.fault = Some(HostFault::DspHalted);
@@ -2675,6 +2980,10 @@ mod tests {
             redundancy: None,
             devices: None,
             vm: None,
+            preamps: Vec::new(),
+            compensation: None,
+            renderers: Vec::new(),
+            drivers: Vec::new(),
         };
         let mut clients = Clients {
             inbox,
@@ -2685,6 +2994,7 @@ mod tests {
             pending: Vec::new(),
             out: Vec::new(),
             editors: Editors::default(),
+            phantom: Vec::new(),
         };
         let client = hub.attach();
         client.send(subscribe_midi(true)).unwrap();
@@ -2763,6 +3073,10 @@ mod tests {
             redundancy: None,
             devices: None,
             vm: None,
+            preamps: Vec::new(),
+            compensation: None,
+            renderers: Vec::new(),
+            drivers: Vec::new(),
         };
         let mut clients = Clients {
             inbox,
@@ -2773,6 +3087,7 @@ mod tests {
             pending: Vec::new(),
             out: Vec::new(),
             editors: Editors::default(),
+            phantom: Vec::new(),
         };
         let halfway = start + Duration::from_secs(1);
         clients.publish(report.clone(), clients.retry, halfway);
@@ -3137,6 +3452,129 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// Spec (architecture 8.9, "Plug-in costs"; review of 14 November,
+    /// finding 2): in a clockless session (64 frames at 48 kHz, a 1333 µs
+    /// window, a 200 µs floor), an imported cost of 1000 µs refuses the
+    /// show with `PluginCost` (200 + 1250 µs); `ClearPluginCosts` answers
+    /// `Done` and starts a new session, which admits the show. A learned
+    /// cost of the same 1000 µs never refuses: the show runs, and the rack
+    /// report gives the learned cost and the 1450 µs that the rack needs,
+    /// above its window, for the warning.
+    #[test]
+    #[allow(clippy::too_many_lines, reason = "one scenario, step by step")]
+    fn a_cleared_imported_cost_lets_the_show_run_and_a_learned_one_only_warns() {
+        use crate::plugin_settings::{CostKey, ImportedCost, PluginSettings, parse_row};
+        use lambda_model::{Channel, ChannelId, FxId, FxInstance, Width};
+        use lambda_protocol::{Limit, PluginCostLine};
+
+        let root =
+            std::env::temp_dir().join(format!("lambda-clear-costs-{}", uuid::Uuid::now_v7()));
+        let (mut control, session, hub, _learn) = test_loop(&root);
+        let plugin = lambda_engine::rack::fake::fake_catalog().remove(0);
+        let key = CostKey {
+            class_id: plugin.class_id.clone(),
+            version: plugin.version.clone(),
+            platform: plugin.platform,
+            vm: false,
+            block: 64,
+            rate: 48_000,
+        };
+        let settings = PluginSettings {
+            cores: vec![1],
+            table: Some(vec![parse_row("native:64:200").unwrap()]),
+            ..PluginSettings::default()
+        };
+        let mut imported = settings.clone();
+        imported.imported.insert(
+            key.clone(),
+            ImportedCost {
+                name: plugin.name.clone(),
+                time: Duration::from_millis(1),
+                foreign: false,
+            },
+        );
+        control.context.plugins = PluginSide::fake(imported);
+        let mut show = session.stop();
+        let fx = FxInstance::plugin(FxId::generate(), Width::Mono, plugin);
+        let id = fx.id;
+        let mut channel = Channel::new(ChannelId::generate(), "Vocal", Width::Mono);
+        channel.inserts[0] = Some(fx.id);
+        show.fx.push(fx);
+        show.channels.push(channel);
+        let limits = |state: &State| {
+            let State::Running(session) = state else {
+                panic!("the session runs");
+            };
+            (session.control.unadmitted().unwrap_or_default().iter())
+                .map(|reason| reason.limit)
+                .collect::<Vec<_>>()
+        };
+        let mut state = control.restart(show, None, Instant::now());
+        assert_eq!(limits(&state), [Limit::PluginCost]);
+
+        let client = hub.attach();
+        client.send(client_hello()).unwrap();
+        let clear = Request::Host(HostRequest::ClearPluginCosts(None));
+        client
+            .send(ClientMessage::Request(RequestId(1), clear))
+            .unwrap();
+        let State::Running(session) = &mut state else {
+            unreachable!()
+        };
+        let mut asked = Vec::new();
+        for event in control.clients.inbox.drain() {
+            asked.extend(control.clients.handle(
+                &mut session.control,
+                &mut control.redundancy,
+                event,
+            ));
+        }
+        for (from, request, host) in asked {
+            control.host_request(&mut state, (from, request), host);
+        }
+        let answer =
+            std::iter::from_fn(|| client.try_recv().unwrap()).find_map(|message| match message {
+                EngineMessage::Response(RequestId(1), response) => Some(*response),
+                _ => None,
+            });
+        assert_eq!(answer, Some(Response::Done));
+        assert!(
+            control.manual.load(Ordering::Acquire),
+            "an imported cost went: a new session"
+        );
+        let state = control.manual_restart(state, Instant::now());
+        assert_eq!(limits(&state), [], "no imported cost: admitted");
+        let stored =
+            PluginSettings::load(&Paths::open(&DataDir::At(root.clone())).unwrap()).unwrap();
+        assert!(stored.imported.is_empty(), "the clear is saved");
+
+        let mut learned = settings;
+        learned.learn(key, "Fake gain", Duration::from_millis(1), true);
+        control.context.plugins = PluginSide::fake(learned);
+        let state = control.manual_restart(state, Instant::now());
+        assert_eq!(limits(&state), [], "a learned cost never refuses");
+        let state = control.check(state, Instant::now());
+        let State::Running(session) = &state else {
+            panic!("the session runs");
+        };
+        let rack = &session.status.racks[0];
+        assert_eq!(
+            rack.costs,
+            [PluginCostLine {
+                fx: id,
+                imported_ns: None,
+                foreign: false,
+                learned_ns: Some(1_000_000),
+            }]
+        );
+        assert_eq!(rack.need_ns, 1_450_000);
+        assert!(rack.need_ns > rack.window_ns, "the host warns");
+        if let State::Running(session) = state {
+            session.stop();
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
     /// A rack limit out of range, and any plug-in setting on a host that
     /// runs no plug-ins, is refused with a reason and saves nothing.
     #[test]
@@ -3358,5 +3796,315 @@ mod tests {
             drop(control);
             fs::remove_dir_all(root).unwrap();
         });
+    }
+
+    /// Hands every waiting client event to the engine, as a control pass
+    /// does.
+    fn pass_events(control: &mut ControlLoop, state: &mut State) {
+        let State::Running(session) = state else {
+            return;
+        };
+        for event in control.clients.inbox.drain() {
+            let asked =
+                control
+                    .clients
+                    .handle(&mut session.control, &mut control.redundancy, event);
+            assert!(asked.is_none(), "no host request here");
+        }
+    }
+
+    /// Commits each of `batches` as one client transaction, all before the
+    /// next preamp pass, on a host with a fake device of three preamps
+    /// whose owner entries are `owners`. Then runs three passes. Returns
+    /// the control loop, the state and the device.
+    fn preamp_batches(
+        test: &str,
+        owners: &[u16],
+        batches: impl FnOnce(&[PreampId]) -> Vec<Vec<Edit>>,
+    ) -> (
+        ControlLoop,
+        State,
+        crate::preamp::FakePreamps,
+        std::path::PathBuf,
+    ) {
+        let root = std::env::temp_dir().join(format!("lambda-{test}-{}", uuid::Uuid::now_v7()));
+        let (mut control, session, hub, _learn) = test_loop(&root);
+        let device = crate::preamp::FakePreamps::with_ramp(3, Duration::ZERO);
+        control.preamps = Preamps::new(vec![(BackendKey::Fake, Box::new(device.clone()))]);
+        control.context.settings.preamp_owner = owners
+            .iter()
+            .map(|&i| crate::preamp::fake_target(i))
+            .collect();
+        let client = hub.attach();
+        client.send(client_hello()).unwrap();
+        let ids = [PreampId::generate(), PreampId::generate()];
+        let values = lambda_model::PreampValues {
+            gain_db: 39.6,
+            pad: false,
+            phantom: false,
+            high_pass_hz: None,
+        };
+        let add = ids
+            .iter()
+            .zip(0..)
+            .map(|(&id, index)| {
+                Edit::AddPreamp(lambda_model::Preamp {
+                    id,
+                    target: crate::preamp::fake_target(index),
+                    values,
+                    link: Vec::new(),
+                })
+            })
+            .collect();
+        let mut state = State::Running(Box::new(session));
+        let send = |state: &State, request: u32, edits: Vec<Edit>, ahead: u64| {
+            let State::Running(session) = state else {
+                unreachable!()
+            };
+            let base = lambda_protocol::Revision(session.control.revision().0 + ahead);
+            let edit = Request::Transaction(lambda_protocol::Transaction { base, edits });
+            client
+                .send(ClientMessage::Request(RequestId(request), edit))
+                .unwrap();
+        };
+        send(&state, 0, add, 0);
+        pass_events(&mut control, &mut state);
+        for _ in 0..3 {
+            control.follow_preamps(&mut state, Instant::now());
+        }
+        let batches = batches(&ids);
+        let count = batches.len();
+        for ((edits, request), ahead) in batches.into_iter().zip(1..).zip(0..) {
+            send(&state, request, edits, ahead);
+        }
+        pass_events(&mut control, &mut state);
+        let committed = std::iter::from_fn(|| client.try_recv().unwrap())
+            .filter(|message| {
+                matches!(message, EngineMessage::Response(RequestId(1..), response)
+                    if matches!(**response, Response::Committed(_) | Response::Accepted(_)))
+            })
+            .count();
+        assert_eq!(committed, count, "the batches commit");
+        for _ in 0..3 {
+            control.follow_preamps(&mut state, Instant::now());
+        }
+        (control, state, device, root)
+    }
+
+    fn end_batches(control: ControlLoop, state: State, root: &Path) {
+        if let State::Running(session) = state {
+            session.stop();
+        }
+        drop(control);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Review finding 3: a phantom action is bound to the target that its
+    /// preamp had when the operator made the edit. One batch commits 48 V
+    /// on for the preamp on A and then moves it to B (both owned): the
+    /// action does not follow it, 48 V stays off at A and at B, and the
+    /// report gives the difference at B.
+    #[test]
+    fn a_phantom_action_does_not_follow_a_move_to_another_input() {
+        without_jack(
+            "host::tests::a_phantom_action_does_not_follow_a_move_to_another_input",
+            || {
+                let (control, state, device, root) =
+                    preamp_batches("phantom-move", &[0, 2], |ids| {
+                        vec![
+                            vec![Edit::SetPreamp {
+                                preamp: ids[0],
+                                value: PreampValue::Phantom(true),
+                            }],
+                            vec![Edit::MovePreamp {
+                                preamp: ids[0],
+                                target: crate::preamp::fake_target(2),
+                            }],
+                        ]
+                    });
+                assert!(!device.values(0).unwrap().phantom, "not at A");
+                assert!(!device.values(2).unwrap().phantom, "not at B");
+                let at_b = (control.preamps.report().iter())
+                    .find(|report| report.target == crate::preamp::fake_target(2))
+                    .unwrap();
+                assert_eq!(at_b.phantom_differs, Some(true));
+                end_batches(control, state, &root);
+            },
+        );
+    }
+
+    /// Review finding 4: the moves of one transaction move the owner
+    /// entries as one mapping. X on owned A and Y on unowned B swap: X's
+    /// new target B is owned and Y's new target A is not.
+    #[test]
+    fn a_swap_of_two_preamps_keeps_each_ones_ownership() {
+        without_jack(
+            "host::tests::a_swap_of_two_preamps_keeps_each_ones_ownership",
+            || {
+                let (control, state, _device, root) = preamp_batches("swap", &[0], |ids| {
+                    vec![vec![
+                        Edit::MovePreamp {
+                            preamp: ids[0],
+                            target: crate::preamp::fake_target(1),
+                        },
+                        Edit::MovePreamp {
+                            preamp: ids[1],
+                            target: crate::preamp::fake_target(0),
+                        },
+                    ]]
+                });
+                assert_eq!(
+                    control.context.settings.preamp_owner,
+                    [crate::preamp::fake_target(1)]
+                );
+                end_batches(control, state, &root);
+            },
+        );
+    }
+
+    /// Review of plan F1, finding 1, through the host's client path: a
+    /// preamp that the show adds with phantom on (as a show load does)
+    /// switches nothing; a phantom edit inside a transaction with other
+    /// edits is refused; a committed transaction of one phantom edit is
+    /// the operator's action, and the device switches.
+    #[test]
+    #[allow(clippy::float_cmp, reason = "the fake device's gains are exact")]
+    fn only_a_lone_phantom_transaction_switches_the_device() {
+        without_jack(
+            "host::tests::only_a_lone_phantom_transaction_switches_the_device",
+            || {
+                let root =
+                    std::env::temp_dir().join(format!("lambda-phantom-{}", uuid::Uuid::now_v7()));
+                let (mut control, session, hub, _learn) = test_loop(&root);
+                let device = crate::preamp::FakePreamps::with_ramp(1, Duration::ZERO);
+                control.preamps = Preamps::new(vec![(BackendKey::Fake, Box::new(device.clone()))]);
+                control.context.settings.preamp_owner = vec![crate::preamp::fake_target(0)];
+                let client = hub.attach();
+                client.send(client_hello()).unwrap();
+                let id = PreampId::generate();
+                let values = lambda_model::PreampValues {
+                    gain_db: 39.6,
+                    pad: false,
+                    phantom: true,
+                    high_pass_hz: None,
+                };
+                let set = |value| Edit::SetPreamp { preamp: id, value };
+                let transactions = [
+                    vec![Edit::AddPreamp(lambda_model::Preamp {
+                        id,
+                        target: crate::preamp::fake_target(0),
+                        values,
+                        link: Vec::new(),
+                    })],
+                    vec![
+                        set(PreampValue::Gain(45.6)),
+                        set(PreampValue::Phantom(true)),
+                    ],
+                ];
+                let mut state = State::Running(Box::new(session));
+                for (index, edits) in transactions.into_iter().enumerate() {
+                    let State::Running(session) = &state else {
+                        unreachable!()
+                    };
+                    let edit = Request::Transaction(lambda_protocol::Transaction {
+                        base: session.control.revision(),
+                        edits,
+                    });
+                    let request = RequestId(u32::try_from(index).unwrap());
+                    client.send(ClientMessage::Request(request, edit)).unwrap();
+                    pass_events(&mut control, &mut state);
+                    for _ in 0..3 {
+                        control.follow_preamps(&mut state, Instant::now());
+                    }
+                }
+                let values_now = device.values(0).unwrap();
+                assert_eq!(
+                    values_now.gain_db, 39.6,
+                    "the refused transaction set nothing"
+                );
+                assert!(
+                    !values_now.phantom,
+                    "a show change switches no phantom power"
+                );
+                assert_eq!(control.preamps.report()[0].phantom_differs, Some(true));
+                let refused = std::iter::from_fn(|| client.try_recv().unwrap()).any(|message| {
+                    matches!(message, EngineMessage::Response(RequestId(1), response)
+                    if matches!(*response, Response::Invalid {
+                        error: lambda_model::ModelError::PhantomNotAlone(_),
+                        ..
+                    }))
+                });
+                assert!(refused, "phantom with a gain edit is refused");
+
+                let alone = Request::Transaction(lambda_protocol::Transaction {
+                    base: lambda_protocol::Revision(1),
+                    edits: vec![set(PreampValue::Phantom(true))],
+                });
+                client
+                    .send(ClientMessage::Request(RequestId(2), alone))
+                    .unwrap();
+                pass_events(&mut control, &mut state);
+                for _ in 0..3 {
+                    control.follow_preamps(&mut state, Instant::now());
+                }
+                assert!(device.values(0).unwrap().phantom, "the operator's action");
+                assert_eq!(control.preamps.report()[0].phantom_differs, None);
+                drop(client);
+                if let State::Running(session) = state {
+                    session.stop();
+                }
+                drop(control);
+                fs::remove_dir_all(root).unwrap();
+            },
+        );
+    }
+
+    /// Review of plan F2, finding 8: the draft backend (here a fake in its
+    /// place) gave an offset on the Tunnel clock. When the show leaves the
+    /// Tunnel clock, the pass removes the backend and clears the offset; a
+    /// later step changes no engine input.
+    #[test]
+    #[allow(clippy::float_cmp, reason = "the fake device's gains are exact")]
+    fn the_draft_backend_goes_when_the_show_leaves_the_tunnel_clock() {
+        without_jack(
+            "host::tests::the_draft_backend_goes_when_the_show_leaves_the_tunnel_clock",
+            || {
+                let root =
+                    std::env::temp_dir().join(format!("lambda-draft-{}", uuid::Uuid::now_v7()));
+                let (mut control, session, _hub, _learn) = test_loop(&root);
+                let device = crate::preamp::FakePreamps::with_ramp(1, Duration::ZERO);
+                control.preamps =
+                    Preamps::new(vec![(BackendKey::PhononDraft, Box::new(device.clone()))]);
+                control.phonon_draft = Some(Weak::new());
+                let mut state = State::Running(Box::new(session));
+                control.follow_preamps(&mut state, Instant::now());
+                device.step_gain(0, 12.0, 0);
+                control.follow_preamps(&mut state, Instant::now());
+                let offsets = control.preamps.compensation(0, 0).unwrap().offsets;
+                assert_eq!(offsets[0].db, -12.0);
+
+                let State::Running(session) = state else {
+                    unreachable!()
+                };
+                let mut local = session.stop();
+                local.clock = ClockSource::Local("interface".into());
+                let mut state = State::Down {
+                    show: Box::new(local),
+                    retry: None,
+                };
+                control.follow_preamps(&mut state, Instant::now());
+                assert!(!control.preamps.has_backend(&BackendKey::PhononDraft));
+                assert_eq!(control.preamps.compensation(0, 0), None);
+                device.step_gain(0, 12.0, 0);
+                assert!(!control.follow_preamps(&mut state, Instant::now()));
+                assert_eq!(control.preamps.compensation(0, 0), None);
+                assert_eq!(
+                    control.phonon_draft.as_ref().map(Weak::strong_count),
+                    Some(0)
+                );
+                drop(control);
+                fs::remove_dir_all(root).unwrap();
+            },
+        );
     }
 }

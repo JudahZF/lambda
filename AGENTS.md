@@ -37,6 +37,10 @@ repository holds the PC engine, its host, the operator UI and the apps.
   `cargo run -p lambda-vectors -- generate`, and `-- check` to verify.
 - `docs/remote-control.md` and `docs/osc.md` are the contracts for remote
   clients and OSC senders. Keep them true to `lambda-host`.
+- `spec/preamp-driver.cddl` and `docs/preamp-drivers.md` are the contract
+  of every preamp driver message and of the manifest. A change to the
+  messages of `lambda-preamp-driver` changes them in the same change. The
+  protocol number changes only for a change that is not an addition.
 
 ## Model rules
 

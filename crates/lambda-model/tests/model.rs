@@ -15,11 +15,11 @@ use lambda_model::{
     Aes67, Bus, BusId, BusParam, BusPreset, BusProfile, BusSend, Change, Channel, ChannelId,
     ChannelParam, ClockSource, CueSource, Edit, FxId, FxInstance, FxKind, GroupSet, InsertSlot,
     IoChannel, Layer, LayerId, LayerItem, LayerSize, Layers, LoadError, MAX_LATENCY_RESERVE,
-    MAX_LAYER_COLUMNS, MAX_LAYERS, MAX_PLUGIN_STATE_BYTES, MidiAction, ModelError, ObjectRef,
-    OutputPatch, OutputSource, PacketTime, ParamGroup, ParamId, ParamKind, ParamRef, ParamSet,
-    ParamValue, PluginParamId, PluginRef, Ramp, RecallScope, ReceiveDelay, STANDARD_TEMPLATE,
-    SampleRate, SceneId, ScopeRule, SendParam, Setting, Show, ShowId, Solo, SourceSide, Starter,
-    StreamId, StripRef, StripSet, Tap, TemplateFx, Width, load_show,
+    MAX_LAYER_COLUMNS, MAX_LAYERS, MAX_PLUGIN_STATE_BYTES, MAX_TEXT_BYTES, MidiAction, ModelError,
+    ObjectRef, OutputPatch, OutputSource, PacketTime, ParamGroup, ParamId, ParamKind, ParamRef,
+    ParamSet, ParamValue, PluginParamId, PluginRef, Ramp, RecallScope, ReceiveDelay,
+    STANDARD_TEMPLATE, SampleRate, SceneId, ScopeRule, SendParam, Setting, Show, ShowId, Solo,
+    SourceSide, Starter, StreamId, StripRef, StripSet, Tap, TemplateFx, Width, load_show,
 };
 use uuid::Uuid;
 
@@ -317,10 +317,10 @@ fn validation_names_each_fault() {
         ),
         (
             "alignment range",
-            Box::new(|s| s.channels[1].align_ms = 10.5),
+            Box::new(|s| s.channels[1].align_ms = 340.5),
             ModelError::OutOfRange {
                 target: ParamRef::Channel(VOX, ChannelParam::Align),
-                value: 10.5,
+                value: 340.5,
             },
         ),
         (
@@ -355,6 +355,7 @@ fn validation_names_each_fault() {
                 s.patch.outputs.push(OutputPatch {
                     source: OutputSource::Cue,
                     output: IoChannel(1),
+                    group: None,
                 });
             }),
             ModelError::OutputConflict(IoChannel(1)),
@@ -539,7 +540,7 @@ fn validation_names_each_fault() {
         (
             "plug-in state too large",
             Box::new(|s| {
-                s.fx[4].plugin.as_mut().unwrap().state = vec![0; MAX_PLUGIN_STATE_BYTES + 1];
+                s.fx[4].plugin.as_mut().unwrap().state = vec![0; MAX_PLUGIN_STATE_BYTES + 1].into();
             }),
             ModelError::PluginStateSize {
                 fx: PLUGIN,
@@ -573,6 +574,7 @@ fn validation_names_each_fault() {
                     params: lambda_model::ParamValues::default(),
                     bypass: false,
                     disabled: false,
+                    uncompensated: false,
                 });
             }),
             ModelError::TemplatePlugin {
@@ -821,6 +823,7 @@ fn applying_changes_is_deterministic() {
             Edit::PatchOutput(OutputPatch {
                 source: OutputSource::Bus(new_bus),
                 output: IoChannel(1),
+                group: None,
             }),
         ]),
         Change::Sets(vec![
@@ -862,10 +865,12 @@ fn applying_changes_is_deterministic() {
             OutputPatch {
                 source: OutputSource::Cue,
                 output: IoChannel(4),
+                group: None,
             },
             OutputPatch {
                 source: OutputSource::Bus(new_bus),
                 output: IoChannel(1),
+                group: None,
             },
         ]
     );
@@ -903,7 +908,7 @@ fn plugin_values_and_edits_follow_the_model_rules() {
     show.apply(&[
         Edit::SetPluginState {
             fx: PLUGIN,
-            state: vec![9; 3],
+            state: vec![9; 3].into(),
         },
         Edit::SetLatencyReserve {
             fx: PLUGIN,
@@ -913,8 +918,8 @@ fn plugin_values_and_edits_follow_the_model_rules() {
     .unwrap();
     let plugin = show.fx(PLUGIN).unwrap().plugin.as_deref().unwrap();
     assert_eq!(
-        (plugin.state.as_slice(), plugin.reserve),
-        (&[9, 9, 9][..], 128)
+        (&plugin.state, plugin.reserve),
+        (&vec![9_u8; 3].into(), 128)
     );
     assert_eq!(
         show.apply(&[Edit::SetLatencyReserve { fx: HPF, frames: 1 }]),
@@ -1183,6 +1188,7 @@ fn template_fills_inserts_on_creation() {
         params: lambda_model::ParamValues::default(),
         bypass: false,
         disabled: false,
+        uncompensated: false,
     }));
     assert_eq!(
         long.edits(Channel::new(lead, "Lead", Width::Mono), 0, &mut new_id),
@@ -1227,7 +1233,7 @@ fn every_starter_validates_for_any_io_counts() {
 
 fn show_output_width(show: &Show, source: OutputSource) -> u16 {
     match source {
-        OutputSource::Bus(id) => lambda_model::channel_count(show.bus(id).unwrap().width),
+        OutputSource::Bus(id) => lambda_model::format_channels(show.bus(id).unwrap().format),
         OutputSource::Cue => 2,
         OutputSource::Direct { channel, .. } => {
             lambda_model::channel_count(show.channel(channel).unwrap().width)
@@ -1311,4 +1317,225 @@ fn a_move_onto_an_fx_swaps_the_two() {
     .unwrap();
     assert_eq!(show, before);
     show.validate().unwrap();
+}
+
+/// Architecture section 6, "Plug-in states by reference": a show document
+/// holds a state's bytes, as every document before states by reference
+/// did, so it loads unchanged; the wire form holds the hash and size; the
+/// two forms are the same show. The states of a show have a limit
+/// together, each counted for each instance that holds it.
+#[test]
+fn plugin_states_have_a_document_form_and_a_wire_form() {
+    use lambda_model::{MAX_SHOW_STATE_BYTES, PluginState, StateRef};
+
+    let document = example_show();
+    let bytes = cbor::encode(&document);
+    let state = |show: &Show| show.fx(PLUGIN).unwrap().plugin.clone().unwrap().state;
+    // The document form is a bstr at plugin-fx key 1.
+    let blob = [0x01, 0x44, 1, 2, 3, 4];
+    assert!(bytes.windows(blob.len()).any(|window| window == blob));
+    let loaded = load_show(&bytes).unwrap();
+    assert_eq!(
+        state(&loaded).bytes().map(AsRef::as_ref),
+        Some(&[1, 2, 3, 4][..])
+    );
+
+    let mut wire = loaded.clone();
+    for state in wire.states_mut() {
+        state.detach();
+    }
+    assert_eq!(wire, loaded, "the same show in both forms");
+    let encoded = cbor::encode(&wire);
+    assert!(!encoded.windows(blob.len()).any(|window| window == blob));
+    let decoded: Show = cbor::decode(&encoded).unwrap();
+    assert_eq!(state(&decoded).bytes(), None);
+    assert_eq!(
+        state(&decoded).reference(),
+        Some(StateRef::of(&[1, 2, 3, 4]))
+    );
+    assert_deterministic(&encoded);
+
+    // Each instance counts, also with the same state: the show document
+    // holds the bytes once for each instance, so it stays under its limit.
+    let size = u32::try_from(MAX_PLUGIN_STATE_BYTES).unwrap();
+    let rack = |hashes: &[u8]| {
+        let mut show = Show::new(
+            ShowId::generate(),
+            "States",
+            SampleRate::Hz48000,
+            ClockSource::Tunnel,
+        );
+        let mut channel = Channel::new(ChannelId::generate(), "Keys", Width::Mono);
+        for (slot, n) in channel.inserts.iter_mut().zip(hashes) {
+            let mut fx = FxInstance::plugin(
+                FxId::generate(),
+                Width::Mono,
+                PluginRef {
+                    class_id: "565354416D7031746F6E650000000000".into(),
+                    name: "Sampler".into(),
+                    ..PluginRef::default()
+                },
+            );
+            fx.plugin.as_mut().unwrap().state = PluginState::named(StateRef {
+                hash: lambda_model::StateHash([*n; 32]),
+                size,
+            });
+            *slot = Some(fx.id);
+            show.fx.push(fx);
+        }
+        show.channels.push(channel);
+        show
+    };
+    assert_eq!(
+        rack(&[7; 7]).validate(),
+        Ok(()),
+        "one state, seven plug-ins"
+    );
+    let total = 8 * u64::from(size);
+    assert!(total > MAX_SHOW_STATE_BYTES);
+    for hashes in [[7; 8], [0, 1, 2, 3, 4, 5, 6, 7]] {
+        assert_eq!(
+            rack(&hashes).validate(),
+            Err(ModelError::ShowStateSize(total))
+        );
+    }
+}
+
+/// Architecture section 6, "Limits": every free text of a show is bounded,
+/// so a long name cannot make the show too large for one message.
+#[test]
+fn a_text_over_its_limit_is_refused() {
+    let mut show = Show::new(
+        ShowId::generate(),
+        "x".repeat(MAX_TEXT_BYTES),
+        SampleRate::Hz48000,
+        ClockSource::Tunnel,
+    );
+    assert_eq!(show.validate(), Ok(()));
+    show.name.push('x');
+    assert_eq!(
+        show.validate(),
+        Err(ModelError::TextSize(
+            u32::try_from(MAX_TEXT_BYTES + 1).unwrap()
+        ))
+    );
+    show.name.clear();
+    show.channels.push(Channel::new(
+        ChannelId::generate(),
+        "y".repeat(MAX_TEXT_BYTES + 2),
+        Width::Mono,
+    ));
+    assert!(matches!(show.validate(), Err(ModelError::TextSize(_))));
+}
+
+/// Architecture section 6, "Limits": the wide length bounds the encoded
+/// show after any parameter set that adds no key, also a set that widens a
+/// float (0.5 to 0.1) or fills a section that the document left out (the
+/// generator).
+#[test]
+fn no_parameter_set_makes_a_show_longer_than_its_wide_length() {
+    use lambda_model::GeneratorParam;
+
+    let mut show = example_show();
+    let wide = cbor::wide_len(&show);
+    assert_eq!(cbor::encoded_len(&show), cbor::encode(&show).len());
+    assert!(wide > cbor::encoded_len(&show));
+    let channel = show.channels[0].id;
+    let sets = [
+        (
+            ParamRef::Channel(channel, ChannelParam::Pan),
+            ParamValue::Number(0.1),
+        ),
+        (
+            ParamRef::Channel(channel, ChannelParam::Fader),
+            ParamValue::Number(-3.3),
+        ),
+        (
+            ParamRef::Generator(GeneratorParam::Level),
+            ParamValue::Number(-27.7),
+        ),
+        (
+            ParamRef::Generator(GeneratorParam::Frequency),
+            ParamValue::Number(1234.5),
+        ),
+    ]
+    .map(|(target, value)| ParamSet {
+        target,
+        value,
+        ramp: None,
+    });
+    let before = cbor::encoded_len(&show);
+    show.apply_sets(&sets).unwrap();
+    assert!(cbor::encoded_len(&show) > before);
+    assert!(cbor::encoded_len(&show) <= wide);
+    assert_eq!(cbor::wide_len(&show), wide, "values do not change it");
+}
+
+/// Metered taps (decision 6 of the console features plan): the main
+/// starters meter main after its fader, a show holds at most 4 taps, each
+/// once, a mark stays in its range, and a removed strip leaves the list.
+#[test]
+fn metered_taps_follow_their_rules() {
+    use lambda_model::{Edit, LoudnessMarks, LoudnessTap, MeterTap, ModelError, StripRef};
+
+    for starter in Starter::ALL {
+        let mut show = Show::new(
+            ShowId::generate(),
+            "New",
+            SampleRate::Hz48000,
+            ClockSource::Tunnel,
+        );
+        show.apply(&starter.edits(2, 2).unwrap()).unwrap();
+        let expected: Vec<LoudnessTap> = show
+            .buses
+            .iter()
+            .filter(|bus| {
+                matches!(starter, Starter::MainOnly | Starter::FrontOfHouse) && bus.name == "Main"
+            })
+            .map(|bus| LoudnessTap {
+                strip: StripRef::Bus(bus.id),
+                tap: MeterTap::PostFader,
+            })
+            .collect();
+        assert_eq!(show.loudness.taps, expected, "{starter:?}");
+    }
+
+    let mut show = Show::new(
+        ShowId::generate(),
+        "New",
+        SampleRate::Hz48000,
+        ClockSource::Tunnel,
+    );
+    show.apply(&Starter::FrontOfHouse.edits(8, 2).unwrap())
+        .unwrap();
+    let ids: Vec<_> = show.channels.iter().map(|channel| channel.id).collect();
+    let tap = |index: usize| LoudnessTap {
+        strip: StripRef::Channel(ids[index]),
+        tap: MeterTap::PreFader,
+    };
+    let add = |tap| Edit::SetLoudnessTap { tap, on: true };
+    show.apply(&[add(tap(0)), add(tap(0)), add(tap(1)), add(tap(2))])
+        .unwrap();
+    assert_eq!(show.loudness.taps.len(), 4, "adding a tap twice keeps one");
+    assert_eq!(
+        show.clone().apply(&[add(tap(3))]),
+        Err(ModelError::LoudnessTaps(5))
+    );
+    let loud = LoudnessMarks {
+        target_lufs: Some(6.0),
+        true_peak_db: None,
+    };
+    assert_eq!(
+        show.clone().apply(&[Edit::SetLoudnessMarks(loud)]),
+        Err(ModelError::LoudnessMark)
+    );
+    let gone = ids[1];
+    show.apply(&[Edit::RemoveChannel(gone)]).unwrap();
+    assert!(
+        show.loudness
+            .taps
+            .iter()
+            .all(|tap| tap.strip != StripRef::Channel(gone))
+    );
+    assert_eq!(show.loudness.taps.len(), 3);
 }

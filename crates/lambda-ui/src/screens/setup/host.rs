@@ -2,7 +2,8 @@
 //! budget; the extra Core Audio devices, the rate, block size and channels
 //! of the audio I/O; the MIDI
 //! inputs and outputs; the network audio interfaces; a new plug-in scan
-//! and the plug-in rack limits; and a new session.
+//! and the plug-in rack limits; and a new session. The preamp owner
+//! switches and the preamp drivers use [`send`] and [`outcome`] too.
 //!
 //! Each change is a `HostRequest::Change`. The host saves it and says when
 //! it takes effect. A change that starts a new session
@@ -18,13 +19,14 @@ use std::num::NonZeroU16;
 use egui::Ui;
 use lambda_model::{ClockSource, Edit, SampleRate, Show};
 use lambda_protocol::{
-    BackendKind, Capabilities, ExtraDevice, HostChange, HostEffect, HostRequest, HostSettings,
-    PluginLimits, RackPlatform, Request,
+    BackendKind, Capabilities, CostKind, ExtraDevice, Failure, HostChange, HostEffect, HostRequest,
+    HostSettings, PluginLimits, RackPlatform, Request, RequestId,
 };
 
 use super::{COLUMN, LABEL, status};
-use crate::app::{Command, Cx};
-use crate::mirror::HostOutcome;
+use crate::app::{Armed as AppArmed, Command, Cx};
+use crate::mirror::{HostOutcome, Notice};
+use crate::screens::notice::NoticeText;
 use crate::screens::patch::{active_backend, port_label};
 use crate::theme::widgets::{
     action, cell, note, number, section, state, text, text_field, toggle, two_step,
@@ -67,10 +69,12 @@ pub struct HostView {
         reason = "absent: no draft; Some(None): master off, as the wire has it"
     )]
     pub master: Option<Option<u8>>,
-    /// The group of the last change: its outcome shows there.
-    pub sent: Option<Group>,
-    /// The change that waits for its second click.
-    pub armed: Option<Armed>,
+    /// The drafts of the driver settings, by driver name and key, while
+    /// a field is edited.
+    pub driver_values: BTreeMap<(String, String), String>,
+    /// The group and request ID of the last tracked host action: its
+    /// outcome shows there once that request replies.
+    pub sent: Option<(Group, RequestId)>,
 }
 
 /// A group of settings on the screen.
@@ -90,10 +94,16 @@ pub enum Group {
     Network,
     /// The plug-in rack limits.
     Plugins,
+    /// The preamp owner switches.
+    Preamps,
+    /// The preamp driver switches, settings and starts.
+    Drivers,
+    /// Windows VM restart and reset.
+    Vm,
 }
 
 /// A change that waits for its second click.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Armed {
     /// The show rate.
     Rate(SampleRate),
@@ -101,8 +111,16 @@ pub enum Armed {
     Apply(Group),
     /// The default rack times again.
     ResetFloors,
+    /// Clear the stored costs of the plug-in class with this ID. A row
+    /// that moves keeps its arm.
+    ClearCost(String),
+    /// Clear every stored plug-in cost.
+    ClearCosts,
     /// A new session.
     Restart,
+    /// Turn on the preamp driver of this name, in this state. A row that
+    /// moves keeps its arm; one whose state changes loses it.
+    DriverOn(String, lambda_protocol::DriverState),
 }
 
 /// True if `text` is `IPv4[/PREFIX]` with a prefix of 0 to 32, as the
@@ -122,20 +140,14 @@ pub(super) fn ask(cx: &mut Cx<'_>) {
     }
 }
 
-/// Clears the armed change on Esc.
-pub(super) fn escape(ui: &Ui, cx: &mut Cx<'_>) {
-    if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-        cx.view.setup.host.armed = None;
-    }
+/// Sends a tracked host `request` of `group`. Its reply shows under `group`.
+pub(super) fn send_request(cx: &mut Cx<'_>, group: Group, request: HostRequest) {
+    cx.commands.push(Command::Host(group, request));
 }
 
 /// Sends `changes` of `group`.
-fn send(cx: &mut Cx<'_>, group: Group, changes: Vec<HostChange>) {
-    cx.view.setup.host.sent = Some(group);
-    cx.commands
-        .push(Command::Request(Request::Host(HostRequest::Change(
-            changes,
-        ))));
+pub(super) fn send(cx: &mut Cx<'_>, group: Group, changes: Vec<HostChange>) {
+    send_request(cx, group, HostRequest::Change(changes));
 }
 
 /// Apply for the `changes` of `group`. A change that starts a new session
@@ -148,8 +160,8 @@ fn apply(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, group: Group, changes: &[Hos
     let clicked = if session {
         two_step(
             ui,
-            &mut cx.view.setup.host.armed,
-            Armed::Apply(group),
+            &mut cx.view.armed,
+            AppArmed::Host(Armed::Apply(group)),
             "Apply",
             "Confirm apply",
             online,
@@ -165,7 +177,7 @@ fn apply(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, group: Group, changes: &[Hos
 
 /// The warning under an armed change.
 fn armed_note(ui: &mut Ui, cx: &Cx<'_>, armed: Armed, what: &str) {
-    if cx.view.setup.host.armed == Some(armed) {
+    if cx.view.armed == Some(AppArmed::Host(armed)) {
         note(
             ui,
             &format!("{what} starts a new session: audio stops for a moment. Esc cancels."),
@@ -174,14 +186,27 @@ fn armed_note(ui: &mut Ui, cx: &Cx<'_>, armed: Armed, what: &str) {
     }
 }
 
-/// What became of the last change of `group`.
-fn outcome(ui: &mut Ui, cx: &Cx<'_>, group: Group) {
-    if cx.view.setup.host.sent != Some(group) {
+/// What became of the last tracked host request of `group`.
+pub(super) fn outcome(ui: &mut Ui, cx: &Cx<'_>, group: Group) {
+    let Some((sent_group, id)) = cx.view.setup.host.sent else {
+        return;
+    };
+    if sent_group != group {
         return;
     }
-    match cx.mirror.host_outcome() {
+    match cx.mirror.host_outcome_for(id) {
         Some(HostOutcome::Refused(reason)) => {
             note(ui, &format!("Not saved: {reason}."), Token::Warn);
+        }
+        Some(HostOutcome::Failed(failure)) => {
+            let line = match failure {
+                Failure::Storage => "The host could not save its settings.".to_owned(),
+                other => NoticeText::of(&Notice::Failed(*other), None).line,
+            };
+            note(ui, &format!("Failed: {line}"), Token::Warn);
+        }
+        Some(HostOutcome::Done) => {
+            note(ui, "Done.", Token::Dim);
         }
         Some(HostOutcome::Applied(effects)) => {
             let words = if effects.contains(&HostEffect::NewSession) {
@@ -411,8 +436,8 @@ fn rate(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         {
             if two_step(
                 ui,
-                &mut cx.view.setup.host.armed,
-                Armed::Rate(rate),
+                &mut cx.view.armed,
+                AppArmed::Host(Armed::Rate(rate)),
                 &format!("Use {}", khz(rate)),
                 &format!("Confirm {}", khz(rate)),
                 cx.online,
@@ -421,7 +446,7 @@ fn rate(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
             }
         }
     });
-    if let Some(Armed::Rate(rate)) = cx.view.setup.host.armed {
+    if let Some(AppArmed::Host(Armed::Rate(rate))) = cx.view.armed {
         armed_note(ui, cx, Armed::Rate(rate), "A new rate");
         if !matches!(show.clock, ClockSource::Local(_)) {
             note(
@@ -732,7 +757,96 @@ pub(super) fn plugins(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     {
         ui.add_space(space::S8);
         rack_limits(ui, cx, show, &limits);
+        ui.add_space(space::S8);
+        plugin_costs(ui, cx, &limits);
     }
+}
+
+/// The stored plug-in costs, by plug-in class: each build at each block
+/// size and rate, with its time and its kind. "Clear" removes the costs of
+/// one class and "Clear all costs" every cost, each on a second click; the
+/// settings are read again after it.
+fn plugin_costs(ui: &mut Ui, cx: &mut Cx<'_>, limits: &PluginLimits) {
+    text(ui, "Plug-in costs", Role::Body, Token::Text);
+    if limits.costs.is_empty() {
+        text(
+            ui,
+            "None stored: admission does not count plug-in CPU.",
+            Role::Body,
+            Token::Dim,
+        );
+        return;
+    }
+    let mut classes: Vec<&str> = Vec::new();
+    for cost in &limits.costs {
+        if !classes.contains(&cost.class_id.as_str()) {
+            classes.push(&cost.class_id);
+        }
+    }
+    let mut clear = None;
+    for class in &classes {
+        for cost in limits.costs.iter().filter(|cost| cost.class_id == *class) {
+            let name = if cost.name.is_empty() {
+                &cost.class_id
+            } else {
+                &cost.name
+            };
+            let platform = if cost.vm {
+                "Windows VM"
+            } else {
+                crate::screens::plugin::platform_name(cost.platform)
+            };
+            let (kind, token) = match cost.kind {
+                CostKind::Imported => ("imported", Token::Text),
+                CostKind::Foreign => ("imported from another machine", Token::Warn),
+                CostKind::Learned => ("learned, advisory", Token::Dim),
+            };
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = space::S8;
+                let label = format!("{name} {} · {platform}", cost.version);
+                cell(ui, &label, LABEL + FIELD * 2.0, Role::Body, Token::Dim);
+                let line = format!(
+                    "{} frames, {} Hz · {} µs · {kind}",
+                    cost.block,
+                    cost.rate,
+                    (u64::from(cost.time_ns) + 500) / 1000
+                );
+                text(ui, line, Role::Body, token);
+            });
+        }
+        if two_step(
+            ui,
+            &mut cx.view.armed,
+            AppArmed::Host(Armed::ClearCost((*class).to_owned())),
+            "Clear",
+            "Confirm clear",
+            cx.online,
+        ) {
+            clear = Some(Some((*class).to_owned()));
+        }
+        ui.add_space(space::S4);
+    }
+    if two_step(
+        ui,
+        &mut cx.view.armed,
+        AppArmed::Host(Armed::ClearCosts),
+        "Clear all costs",
+        "Confirm clear all",
+        cx.online,
+    ) {
+        clear = Some(None);
+    }
+    if let Some(class) = clear {
+        send_request(cx, Group::Plugins, HostRequest::ClearPluginCosts(class));
+        cx.commands
+            .push(Command::Request(Request::Host(HostRequest::Read)));
+    }
+    note(
+        ui,
+        "An imported cost (from plugins check) can refuse a show; clearing one starts a new session. \
+         A learned cost comes from a running rack and only warns.",
+        Token::Dim,
+    );
 }
 
 /// The rack time of each qualified platform and block size, and the worker
@@ -790,8 +904,8 @@ fn rack_limits(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, limits: &PluginLimits)
         let edited = limits.rows.iter().any(|row| row.changed);
         if two_step(
             ui,
-            &mut cx.view.setup.host.armed,
-            Armed::ResetFloors,
+            &mut cx.view.armed,
+            AppArmed::Host(Armed::ResetFloors),
             "Reset to measured values",
             "Confirm reset",
             cx.online && edited,
@@ -820,8 +934,8 @@ pub(super) fn restart(ui: &mut Ui, cx: &mut Cx<'_>) {
     section(ui, "Session");
     if two_step(
         ui,
-        &mut cx.view.setup.host.armed,
-        Armed::Restart,
+        &mut cx.view.armed,
+        AppArmed::Host(Armed::Restart),
         "Restart the engine",
         "Confirm restart",
         cx.online,
@@ -829,7 +943,7 @@ pub(super) fn restart(ui: &mut Ui, cx: &mut Cx<'_>) {
         cx.commands
             .push(Command::Request(Request::Host(HostRequest::Restart)));
     }
-    if cx.view.setup.host.armed == Some(Armed::Restart) {
+    if cx.view.armed == Some(AppArmed::Host(Armed::Restart)) {
         note(
             ui,
             "The engine starts a new session: audio stops for a moment. Esc cancels.",

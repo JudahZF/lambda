@@ -16,6 +16,9 @@ use super::protect::CycleWithhold;
 use super::{CHANNELS, INPUTS, OUTPUTS};
 use crate::audio::PlanarBlock;
 
+/// [`Shared::origin`] while no engine has taken a cycle.
+const UNMAPPED: u64 = u64::MAX;
+
 /// I/O sides that may wait for the network thread.
 const ATTACH_RING: usize = 2;
 
@@ -31,6 +34,9 @@ pub(super) struct Shared {
     withheld: AtomicU64,
     /// The frames of the last cycle; 0 before the first.
     frames: AtomicUsize,
+    /// The presentation time of engine input frame 0 of the attached
+    /// engine, from the last cycle that it took; [`UNMAPPED`] before one.
+    origin: AtomicU64,
     #[cfg(target_os = "linux")]
     thread: std::sync::atomic::AtomicI32,
 }
@@ -100,7 +106,10 @@ impl EngineApp {
     pub fn new(withhold: Box<dyn CycleWithhold>, send: Arc<AtomicBool>) -> (Self, AppLink) {
         let (attach_tx, attach_rx) = RingBuffer::new(ATTACH_RING);
         let (retired_tx, retired_rx) = RingBuffer::new(RETURN_RING);
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared {
+            origin: AtomicU64::new(UNMAPPED),
+            ..Shared::default()
+        });
         let channels = usize::from(CHANNELS);
         let app = Self {
             io: None,
@@ -171,11 +180,16 @@ impl AudioApp for EngineApp {
                 None => samples.fill(0.0),
             }
         }
+        let first = io.next_frame();
         let rendered = io.process(&mut PlanarBlock {
             input: &self.input,
             output: &mut self.output,
             frames,
         });
+        if io.next_frame() > first {
+            let origin = block.time().0.wrapping_sub(first);
+            shared.origin.store(origin, Relaxed);
+        }
         for (channel, samples) in (0..).zip(&self.output) {
             if let Some(source) = block.source(OUTPUTS, channel) {
                 from_f32(&samples[..frames], source);
@@ -257,6 +271,29 @@ impl AppLink {
     pub(super) fn shared(&self) -> Arc<Shared> {
         Arc::clone(&self.shared)
     }
+
+    /// The map from presentation time to the attached engine's input
+    /// frames.
+    pub fn frame_map(&self) -> FrameMap {
+        FrameMap(Arc::clone(&self.shared))
+    }
+}
+
+/// Maps a presentation time of "Lambda inputs" (Tunnel media time at the
+/// sink) to the input frame of the attached engine. The app sets the
+/// origin at each cycle that the engine takes. A source sample of media
+/// time m reaches the sink at presentation time m + L, where L is the
+/// declared latency of its flow.
+#[derive(Clone, Debug)]
+pub struct FrameMap(Arc<Shared>);
+
+impl FrameMap {
+    /// The engine input frame of presentation time `time`, or `None`
+    /// before the engine took a cycle or for a time before its frame 0.
+    pub fn frame(&self, time: u64) -> Option<u64> {
+        let origin = self.0.origin.load(Relaxed);
+        (origin != UNMAPPED && time >= origin).then(|| time - origin)
+    }
 }
 
 #[cfg(test)]
@@ -317,10 +354,45 @@ mod tests {
 
     /// Runs one cycle of `frames`.
     fn run(app: &mut EngineApp, frames: usize) {
+        run_at(app, frames, 0);
+    }
+
+    /// Runs one cycle of `frames` at presentation time `time`.
+    fn run_at(app: &mut EngineApp, frames: usize, time: u64) {
         let endpoints = Endpoints::generate();
         let layout = AudioLayout::new(&endpoints.decls());
         let mut buffers = AudioBuffers::new(&layout);
-        app.process(&mut buffers.block(&layout, MediaTime(0), frames));
+        app.process(&mut buffers.block(&layout, MediaTime(time), frames));
+    }
+
+    /// The gain compensation seam (plan F2): a presentation time maps to
+    /// the engine input frame of that sample. A cycle that the engine
+    /// dropped (an overrun) has no frames, so the cycle after it takes the
+    /// next frame.
+    #[test]
+    fn the_frame_map_follows_the_cycles_that_the_engine_took() {
+        let (mut app, mut link) =
+            EngineApp::new(Box::new(NoWithhold), Arc::new(AtomicBool::new(true)));
+        let map = link.frame_map();
+        let mut engine = engine(12);
+        link.attach(engine.io).map_err(|_| "attach").unwrap();
+        assert_eq!(map.frame(5_000), None, "no cycle yet");
+        run_at(&mut app, 12, 5_000);
+        assert_eq!(map.frame(5_000), Some(0));
+        assert_eq!(map.frame(5_011), Some(11));
+        assert_eq!(map.frame(4_999), None);
+        run_at(&mut app, 12, 5_012);
+        // The lead took neither block: the rings are full, this one drops.
+        run_at(&mut app, 12, 5_024);
+        assert_eq!(map.frame(5_024), Some(24));
+        assert_eq!(engine.lead.step(), Step::Ran);
+        assert_eq!(engine.lead.step(), Step::Ran);
+        run_at(&mut app, 12, 5_036);
+        assert_eq!(
+            map.frame(5_036),
+            Some(24),
+            "the dropped cycle has no frames"
+        );
     }
 
     /// Counts the cycles that the app marks as not rendered.

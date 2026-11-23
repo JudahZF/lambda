@@ -1,10 +1,12 @@
-//! Plug-in racks with Superposition's real workers on macOS, with no audio
-//! device (product plan section 04; architecture sections 5.1 and 8.9).
+//! Plug-in racks with Superposition's real workers on macOS and Linux, with
+//! no audio device (product plan section 04; architecture sections 5.1 and
+//! 8.9).
 //!
 //! The offline engine runs the real plug-in supervisor and lane. The test
 //! is the clock: it renders one block per block period, in real time, so a
 //! worker has a whole period for each block as with a device. Outputs are
-//! exact frames, so the latency check is exact. Core Audio is not used.
+//! exact frames, so the latency check is exact. No audio server or device
+//! is used (not Core Audio, not JACK).
 //!
 //! The tests need the `plugins` dev shell, which sets:
 //!
@@ -13,16 +15,17 @@
 //!   `LambdaTestFx.vst3` and `ZamComp.vst3`).
 //!
 //! The supervisor scans only `LAMBDA_TEST_VST3`
-//! (`SupervisorConfig::folders`): the standard folders of macOS hold the
-//! user's own plug-ins. Each test checks that the catalogue holds only that
-//! folder's bundles.
-#![cfg(target_os = "macos")]
+//! (`SupervisorConfig::folders`): the standard folders hold the user's own
+//! plug-ins. Each test checks that the catalogue holds only that folder's
+//! bundles. On Linux the workers are not pinned to plug-in cores.
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 #[allow(dead_code, reason = "this test starts no private jackd")]
 mod support;
 
 use std::num::NonZeroU16;
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -30,11 +33,11 @@ use lambda_engine::FxKinds;
 use lambda_engine::offline::{Offline, OfflineConfig};
 use lambda_engine::plan::{BlockFrames, IoChannels};
 use lambda_engine::rack::{Qualification, RackConfig, RackHost, RackRules};
+use lambda_host::plugins::check::rack_show;
 use lambda_host::plugins::{PluginHost, SupervisorConfig};
 use lambda_model::{
-    Channel, ChannelId, ClockSource, DirectTap, Edit, FxId, FxInstance, InputPatch, IoChannel,
-    OutputPatch, OutputSource, ParamRef, ParamSet, ParamValue, PluginParamId, PluginPlatform,
-    PluginRef, SampleRate, Show, ShowId, SourceSide, Width,
+    Edit, FxId, FxInstance, ParamRef, ParamSet, ParamValue, PluginParamId, PluginPlatform,
+    PluginRef, PluginState, SampleRate, Width,
 };
 use lambda_protocol::{PluginRequest, RackReport, RackState, Request, Response, Transaction};
 use support::{DataRoot, wait_long};
@@ -70,25 +73,37 @@ fn find(catalog: &[PluginRef], name: &str, platform: PluginPlatform) -> PluginRe
         .clone()
 }
 
+/// One rig at a time. A rig is paced in real time by its test thread at
+/// normal priority, and its workers must answer inside one block period;
+/// rigs that run side by side take the CPU from each other, and a worker's
+/// first block then misses.
+static ONE_RIG: Mutex<()> = Mutex::new(());
+
 /// The engine, its plug-in supervisor and the pace of its blocks. Fields
 /// drop in order: the engine closes its lanes, then the supervisor stops
-/// every worker, then the data directory goes.
+/// every worker, then the data directory goes, then the next rig may start.
 struct Rig {
     offline: Offline,
     host: PluginHost,
     fx: FxId,
+    /// A second Lambda Test FX after `fx` in the same rack, if asked for.
+    neighbour: Option<FxId>,
     params: [PluginParamId; 3],
     /// When the next block is due.
     next: Instant,
     /// The test thread's real-time time constraint, as a device callback has.
     _policy: sp_shared_memory_os::AudioThreadPolicy,
     _data: DataRoot,
+    _one: MutexGuard<'static, ()>,
 }
 
 /// Starts the supervisor on the test folder and an engine with one rack:
 /// channel A (input 1) through Lambda Test FX to output 1, and channel B
-/// (input 2) without a rack to output 2. Returns when the rack plays.
-fn start() -> Rig {
+/// (input 2) without a rack to output 2. The plug-in has `state` and no
+/// values. With `neighbour`, a second Lambda Test FX with no state and no
+/// values follows it in the rack. Returns when the rack plays.
+fn start(state: PluginState, neighbour: bool) -> Rig {
+    let one = ONE_RIG.lock().unwrap_or_else(PoisonError::into_inner);
     let data = DataRoot::new();
     let dir = data.0.join("plugins");
     std::fs::create_dir_all(&dir).unwrap();
@@ -97,6 +112,10 @@ fn start() -> Rig {
         helpers: var("LAMBDA_PLUGIN_HELPERS"),
         folders: Some(vec![folder.clone()]),
         dir: dir.clone(),
+        #[cfg(target_os = "linux")]
+        cores: Vec::new(),
+        #[cfg(target_os = "linux")]
+        vm: None,
         window_cap: None,
     })
     .unwrap();
@@ -114,7 +133,20 @@ fn start() -> Rig {
             .unwrap_or_else(|| panic!("no {name} in {params:?}"))
             .id
     });
-    let (show, fx) = rack_show(plugin);
+    let (mut show, fx) = rack_show(plugin.clone(), SampleRate::Hz48000);
+    let neighbour = neighbour.then(|| {
+        let second = FxInstance::plugin(FxId::generate(), Width::Mono, plugin);
+        let id = second.id;
+        show.channels[0].inserts[1] = Some(id);
+        show.fx.push(second);
+        id
+    });
+    if let Some(data) = (show.fx.iter_mut())
+        .find(|instance| instance.id == fx)
+        .and_then(|instance| instance.plugin.as_deref_mut())
+    {
+        data.state = state;
+    }
     let rules = RackRules {
         qualified: vec![Qualification {
             platform: PluginPlatform::Native,
@@ -125,6 +157,8 @@ fn start() -> Rig {
         vm: Vec::new(),
         max_workers: 16,
         worker_cores: true,
+        costs: Vec::new(),
+        versions: None,
     };
     let offline = Offline::with_racks(
         show,
@@ -147,17 +181,20 @@ fn start() -> Rig {
     assert_eq!(offline.control().latency(), u32::try_from(LATENCY).unwrap());
     // A device callback has this policy, and so does the thread that wakes
     // the workers. A waker at normal priority wakes a new worker late
-    // (5 to 10 ms on Apple Silicon), and its first block misses.
+    // (5 to 10 ms on Apple Silicon), and its first block misses. On Linux
+    // it is `SCHED_FIFO` if the limits permit it, else normal priority.
     let mut policy = sp_shared_memory_os::AudioThreadPolicy::new().unwrap();
     policy.enter(u32::from(BLOCK), 48_000).unwrap();
     let mut rig = Rig {
         offline,
         host,
         fx,
+        neighbour,
         params,
         next: Instant::now(),
         _policy: policy,
         _data: data,
+        _one: one,
     };
     rig.until("the rack plays", |_, report| {
         report.state == RackState::Running
@@ -199,39 +236,6 @@ fn assert_scanned_only(catalog: &std::path::Path, folder: &std::path::Path) {
     );
 }
 
-fn rack_show(plugin: PluginRef) -> (Show, FxId) {
-    let mut show = Show::new(
-        ShowId::generate(),
-        "Racks",
-        SampleRate::Hz48000,
-        ClockSource::Local("lambda-test-no-device".into()),
-    );
-    let fx = FxInstance::plugin(FxId::generate(), Width::Mono, plugin);
-    let mut a = Channel::new(ChannelId::generate(), "A", Width::Mono);
-    let b = Channel::new(ChannelId::generate(), "B", Width::Mono);
-    a.inserts[0] = Some(fx.id);
-    let id = fx.id;
-    show.fx.push(fx);
-    for (index, channel) in [&a, &b].into_iter().enumerate() {
-        let io = IoChannel(u16::try_from(index).unwrap());
-        show.patch.inputs.push(InputPatch {
-            channel: channel.id,
-            side: SourceSide::A,
-            input: io,
-        });
-        show.patch.outputs.push(OutputPatch {
-            source: OutputSource::Direct {
-                channel: channel.id,
-                tap: DirectTap::PreFader,
-            },
-            output: io,
-        });
-    }
-    show.channels = vec![a, b];
-    show.validate().unwrap();
-    (show, id)
-}
-
 impl Rig {
     /// Renders one block when it is due. A late test thread does not catch
     /// up with a burst: an early read would be a miss that a device never
@@ -255,7 +259,11 @@ impl Rig {
     /// Renders DC blocks until `done` holds for a rack output block and the
     /// rack report. The output without a rack stays exact all the while.
     /// Returns the rack states that the report showed on the way.
-    fn until(&mut self, what: &str, done: impl Fn(&[f32], &RackReport) -> bool) -> Vec<RackState> {
+    fn until(
+        &mut self,
+        what: &str,
+        mut done: impl FnMut(&[f32], &RackReport) -> bool,
+    ) -> Vec<RackState> {
         let (rack, plain) = ([RACK_IN; FRAMES], [PLAIN_IN; FRAMES]);
         let deadline = Instant::now() + EVENT;
         let mut states = Vec::new();
@@ -292,21 +300,53 @@ impl Rig {
         })
     }
 
+    /// Renders from the fallback (the dry level) until a new worker plays
+    /// `wet` for a whole block. On the way the output only fades down from
+    /// the dry level to `wet`, with no step. The test plug-in at its default
+    /// gain (unity) is as loud as the dry signal, so a new worker that
+    /// played its defaults first would show as a step down from the dry
+    /// level after the fade.
+    fn recover(&mut self, what: &str, wet: f32) {
+        let mut last = RACK_IN;
+        self.until(what, |out, _| {
+            for &sample in out {
+                assert!(
+                    (wet..=last).contains(&sample) && last - sample < (RACK_IN - wet) / 2.0,
+                    "{what}: the output went from {last} to {sample}: {out:?}"
+                );
+                last = sample;
+            }
+            out.iter().all(|s| s.to_bits() == wet.to_bits())
+        });
+    }
+
     fn report(&self) -> RackReport {
         self.offline.control().racks().remove(0)
     }
 
     /// The plug-in's state, saved from its worker into the show.
-    fn save(&mut self) -> Vec<u8> {
+    fn save(&mut self) -> PluginState {
         match (self.offline).request(Request::Plugin(PluginRequest::State(self.fx))) {
             Response::PluginState(state) => state,
             other => panic!("no state: {other:?}"),
         }
     }
 
-    fn set(&mut self, param: usize, value: f32) {
+    /// The show's state of the plug-in with its bytes, as a show file
+    /// holds it: a response names a state by reference only, and another
+    /// engine does not have those bytes.
+    fn stored_state(&self) -> PluginState {
+        let document = self.offline.control().document();
+        let instance = document.fx(self.fx).expect("the show has the plug-in");
+        let data = instance.plugin.as_deref().expect("a plug-in instance");
+        assert!(data.state.bytes().is_some(), "the document holds the bytes");
+        data.state.clone()
+    }
+
+    /// Sets parameter `param` (Gain, Crash, Hang) of plug-in `fx`.
+    fn set(&mut self, fx: FxId, param: usize, value: f32) {
         let response = self.offline.request(Request::Set(vec![ParamSet {
-            target: ParamRef::Plugin(self.fx, self.params[param]),
+            target: ParamRef::Plugin(fx, self.params[param]),
             value: ParamValue::Number(value),
             ramp: None,
         }]));
@@ -321,9 +361,9 @@ impl Rig {
 #[test]
 #[ignore = "requires the plug-in helpers and the test plug-ins (nix develop .#plugins)"]
 fn a_native_rack_plays_the_plugin_at_its_declared_latency_with_its_value_and_state() {
-    let mut rig = start();
+    let mut rig = start(PluginState::default(), false);
     // Half gain tells the wet path from the dry fallback.
-    rig.set(0, HALF);
+    rig.set(rig.fx, 0, HALF);
     rig.until_level("half gain", RACK_IN * 0.5);
 
     // An impulse on both channels, at frame 5 of a block, after the DC has
@@ -358,10 +398,10 @@ fn a_native_rack_plays_the_plugin_at_its_declared_latency_with_its_value_and_sta
     // The worker's state comes back and restores the plug-in. A state
     // request also stores the state in the show, so the second request
     // makes the first state a change.
-    rig.set(0, UNITY);
+    rig.set(rig.fx, 0, UNITY);
     rig.until_level("unity gain", RACK_IN);
     let saved = rig.save();
-    rig.set(0, HALF);
+    rig.set(rig.fx, 0, HALF);
     rig.until_level("half gain again", RACK_IN * 0.5);
     assert_ne!(rig.save(), saved, "the state holds the gain");
     let revision = rig.offline.control().revision();
@@ -387,21 +427,31 @@ fn a_native_rack_plays_the_plugin_at_its_declared_latency_with_its_value_and_sta
     );
 }
 
-/// Spec (product plan section 04, failure): a crash and a hang of the test
-/// plug-in each send the rack to its fallback at once, the dry signal; the
-/// report counts the fault; the supervisor replaces the worker, and wet
-/// audio from the new worker returns. The output without a rack stays
-/// exact throughout.
+/// Spec (product plan section 04, failure; architecture 8.9, values and
+/// states): a crash and a hang of the test plug-in each send the rack to
+/// its fallback at once, the dry signal; the report counts the fault; the
+/// supervisor replaces the worker, and wet audio from the new worker
+/// returns at the show's half gain with no second write of the value. The
+/// output without a rack stays exact throughout.
+///
+/// The show keeps Crash and Hang at 1, so each new worker gets them before
+/// its first block. The test plug-in ignores them there (it acts only on a
+/// change after its first block), so one new worker per fault is enough.
+/// The new worker's own values prove it: the plug-in reports Crash (and
+/// after the hang also Hang) on in a read newer than the fallback, so the
+/// replacement restored them and the plug-in kept playing with them; a
+/// replacement that restored Gain only would report 0.
 #[test]
 #[ignore = "requires the plug-in helpers and the test plug-ins (nix develop .#plugins)"]
-fn a_crash_and_a_hang_fall_back_to_the_dry_signal_and_the_rack_recovers() {
-    let mut rig = start();
+fn a_crash_and_a_hang_fall_back_to_the_dry_signal_and_the_new_worker_plays_the_show_values() {
+    let mut rig = start(PluginState::default(), false);
     let wet = RACK_IN * 0.5;
+    rig.set(rig.fx, 0, HALF);
+    rig.until_level("half gain", wet);
+    let mut handle = rig.host.handle();
     for (round, param) in [(1, 1), (2, 2)] {
-        rig.set(0, HALF);
-        rig.until_level("half gain", wet);
         let before = rig.report();
-        rig.set(param, 1.0);
+        rig.set(rig.fx, param, 1.0);
         let states = rig.until_level("the dry fallback", RACK_IN);
         assert!(
             states
@@ -409,18 +459,128 @@ fn a_crash_and_a_hang_fall_back_to_the_dry_signal_and_the_rack_recovers() {
                 .any(|state| matches!(state, RackState::Fallback(_))),
             "{states:?}"
         );
-        rig.until("a new worker", |_, report| {
-            report.replacements == round && report.state == RackState::Running
+        // Reads newer than this mark come from the new worker.
+        let (_, since) = handle.live(rig.fx, 0).expect("the plug-in has a live view");
+        rig.recover("half gain from the new worker", wet);
+        let restored = rig.params[1..=param].to_vec();
+        let fx = rig.fx;
+        let mut seen = Vec::new();
+        rig.until("the new worker's Crash and Hang values", |_, _| {
+            let (live, _) = handle.live(fx, since).expect("the plug-in has a live view");
+            seen.extend(live.texts.iter().map(|text| (text.id, text.value)));
+            restored.iter().all(|id| {
+                seen.iter()
+                    .any(|&(read, value)| read == *id && value >= 0.5)
+            })
         });
-        rig.set(param, 0.0);
         let report = rig.report();
+        assert_eq!(
+            (report.state, report.replacements),
+            (RackState::Running, round),
+            "{report:?}"
+        );
         assert!(
             report.misses + report.faults > before.misses + before.faults,
             "the fault is not counted: {report:?}"
         );
         assert!(report.fallbacks > before.fallbacks, "{report:?}");
     }
-    // Wet audio from the second new worker.
-    rig.set(0, HALF);
-    rig.until_level("half gain from the new worker", wet);
+}
+
+/// Spec (architecture 8.9, values and states): a new worker restores the
+/// plug-in's state. The show holds a state saved at half gain and no gain
+/// value, so only the state sets the gain. The first worker and the worker
+/// that replaces it after a crash both play at half gain.
+#[test]
+#[ignore = "requires the plug-in helpers and the test plug-ins (nix develop .#plugins)"]
+fn a_new_worker_restores_the_saved_state() {
+    let wet = RACK_IN * 0.5;
+    let saved = {
+        let mut rig = start(PluginState::default(), false);
+        rig.set(rig.fx, 0, HALF);
+        rig.until_level("half gain", wet);
+        rig.save();
+        rig.stored_state()
+    };
+    let mut rig = start(saved, false);
+    rig.until_level("the saved state at half gain", wet);
+    rig.set(rig.fx, 1, 1.0);
+    rig.until_level("the dry fallback", RACK_IN);
+    rig.recover("the saved state from the new worker", wet);
+    let report = rig.report();
+    assert_eq!(
+        (report.state, report.replacements),
+        (RackState::Running, 1),
+        "{report:?}"
+    );
+}
+
+/// Spec (architecture 5.1 and 8.9, "Slots that are off"; the faults and
+/// console features plan, item A2): in a rack of two test plug-ins, a
+/// disable of the first turns its slot off in the running worker. The rack
+/// stays (no miss, fault, fallback or replacement), the latency does not
+/// move, and the second plug-in's output continues with no dry block: on
+/// the way the output never reaches the dry level. A gain set while the
+/// first plug-in is disabled is not heard; after the enable the plug-in
+/// plays it (the supervisor writes it after the activation).
+#[test]
+#[ignore = "requires the plug-in helpers and the test plug-ins (nix develop .#plugins)"]
+fn a_disable_keeps_the_rack_and_the_enable_plays_the_value_set_meanwhile() {
+    let mut rig = start(PluginState::default(), true);
+    let (first, second) = (rig.fx, rig.neighbour.expect("two plug-ins"));
+    rig.set(first, 0, HALF);
+    rig.set(second, 0, HALF);
+    rig.until_level("both at half gain", RACK_IN * 0.25);
+    assert_eq!(rig.report().fx, [first, second]);
+
+    let disabled = |rig: &mut Rig, disabled: bool| {
+        let response = rig.offline.request(Request::Transaction(Transaction {
+            base: rig.offline.control().revision(),
+            edits: vec![Edit::SetFxDisabled {
+                fx: first,
+                disabled,
+            }],
+        }));
+        let Response::Accepted(accepted) = response else {
+            panic!("{response:?}");
+        };
+        assert_eq!(accepted.latency, u32::try_from(LATENCY).unwrap());
+    };
+    // Below the dry level all the way: no block of the dry fallback.
+    let below = |rig: &mut Rig, what: &str, level: f32| {
+        rig.until(what, |out, _| {
+            assert!(out.iter().all(|s| *s <= level), "{what}: {out:?}");
+            out.iter().all(|s| s.to_bits() == level.to_bits())
+        });
+    };
+    disabled(&mut rig, true);
+    below(&mut rig, "the second plug-in alone", RACK_IN * 0.5);
+    rig.set(first, 0, 0.75);
+    for _ in 0..20 {
+        let [out, _] = rig.block([&[RACK_IN; FRAMES], &[PLAIN_IN; FRAMES]]);
+        assert!(
+            out.iter().all(|s| *s == RACK_IN * 0.5),
+            "the value of a disabled plug-in is not heard"
+        );
+    }
+    disabled(&mut rig, false);
+    below(
+        &mut rig,
+        "the value set while disabled",
+        RACK_IN * 1.5 * 0.5,
+    );
+
+    let report = rig.report();
+    assert_eq!(report.fx, [first, second], "the same rack");
+    assert_eq!(
+        (
+            report.state,
+            report.misses,
+            report.faults,
+            report.fallbacks,
+            report.replacements
+        ),
+        (RackState::Running, 0, 0, 0, 0),
+        "{report:?}"
+    );
 }

@@ -2665,6 +2665,7 @@ dependencies = [
  "lambda-protocol",
  "quanta-audio-io",
  "sd-notify",
+ "serde_json",
  "tempfile",
  "tunnel-types",
 ]
@@ -2683,6 +2684,7 @@ dependencies = [
  "lambda-dsp",
  "lambda-engine",
  "lambda-model",
+ "lambda-preamp-driver",
  "lambda-protocol",
  "mdns-sd",
  "midir",
@@ -2695,6 +2697,9 @@ dependencies = [
  "rtrb",
  "rustix 1.1.4",
  "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
  "socket2",
  "sp-ivshmem",
  "sp-protocol",
@@ -2712,6 +2717,7 @@ dependencies = [
  "tunnel-device",
  "tunnel-host",
  "tunnel-os",
+ "tunnel-product",
  "tunnel-ptp",
  "tunnel-types",
  "uuid",
@@ -2724,8 +2730,19 @@ dependencies = [
  "half",
  "lambda-dsp",
  "minicbor",
+ "sha2",
  "thiserror 2.0.18",
  "uuid",
+]
+
+[[package]]
+name = "lambda-preamp-driver"
+version = "0.1.0"
+dependencies = [
+ "cddl",
+ "minicbor",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -3855,6 +3872,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85eae3c4ed2f50dcfe72643da4befc30deadb458a9b590d720cde2f2b1e97da9"
 dependencies = [
  "zerocopy",
+]
+
+[[package]]
+name = "preamp-driver-example"
+version = "0.1.0"
+dependencies = [
+ "lambda-client",
+ "lambda-engine",
+ "lambda-host",
+ "lambda-model",
+ "lambda-preamp-driver",
+ "lambda-protocol",
+ "quanta-audio-io",
+ "uuid",
 ]
 
 [[package]]

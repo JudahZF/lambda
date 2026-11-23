@@ -22,10 +22,10 @@ use std::ops::Range;
 use egui::{Align2, Id, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use lambda_model::{
     Bus, BusId, BusPreset, BusSend, DcaId, Edit, GroupRef, OutputPatch, OutputSource, ParamRef,
-    ParamValue, SendParam, Show, SourceSide, StripRef, Tap, Width, channel_count,
+    ParamValue, SendParam, Show, SourceSide, StripRef, Tap, format_channels,
 };
 
-use super::patch::{PatchMode, io_label, source_name, source_width};
+use super::patch::{PatchMode, io_label, source_format, source_name};
 use crate::app::{Armed, Cx};
 use crate::edits::{can_send, set_send_levels};
 use crate::scale::{Scale, fader_label};
@@ -273,8 +273,8 @@ impl Sound {
             Self::BusOff(id) => format!("{}, on its path, has its fader at off", bus(*id)),
             Self::NoOutput => "No bus on its path is patched to an output".to_owned(),
             Self::Reaches { output, through } => {
-                let width = source_width(show, output.source);
-                let out = io_label("Out", output.output, channel_count(width));
+                let width = source_format(show, output.source);
+                let out = io_label("Out", output.output, format_channels(width));
                 match (through, output.source) {
                     (Some(id), _) => format!("Reaches {out} through {}", bus(*id)),
                     (None, OutputSource::Direct { .. }) => {
@@ -868,7 +868,11 @@ fn editor(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
             cx.set(target(SendParam::Tap), ParamValue::Tap(tap));
         }
     });
-    if bus.width == Width::Stereo {
+    // A stereo bus and an LCR bus take the pan; LCR adds the centre share.
+    if matches!(
+        bus.format,
+        lambda_model::BusFormat::Stereo | lambda_model::BusFormat::Lcr
+    ) {
         text(ui, "Pan", Role::Label, Token::Dim);
         if let Some(pan) = inline_slider(
             ui,
@@ -882,6 +886,7 @@ fn editor(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
             cx.set(target(SendParam::Pan), ParamValue::Number(pan));
         }
     }
+    crate::screens::surround::send_controls(ui, cx, show, from, &send);
     if two_step(
         ui,
         &mut cx.view.armed,
@@ -924,7 +929,7 @@ fn outputs(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(space::S6, space::S4);
                 for source in sources {
-                    let width = channel_count(source_width(show, source));
+                    let width = format_channels(source_format(show, source));
                     let outs: Vec<String> = (show.patch.outputs.iter())
                         .filter(|patch| patch.source == source)
                         .map(|patch| io_label("Out", patch.output, width))
@@ -950,6 +955,7 @@ mod tests {
 
     use super::*;
     use crate::edits::new_dca;
+    use lambda_model::Width;
 
     /// A channel patched to In 1 that sends post fader to an aux, which
     /// sends to a main bus on Out 1–2, and a DCA that holds the channel.
@@ -984,6 +990,7 @@ mod tests {
         show.patch.outputs.push(OutputPatch {
             source: OutputSource::Bus(main.id),
             output: IoChannel(0),
+            group: None,
         });
         let (main_id, aux_id) = (main.id, aux.id);
         show.channels.push(kick);

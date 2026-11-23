@@ -1,0 +1,27 @@
+[package]
+name = "preamp-driver-example"
+description = "An example preamp driver with one simulated box in the shape of an Allen & Heath DT."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+lambda-preamp-driver.workspace = true
+
+# The host tests run this program as a package of a test's data directory
+# (tests/host.rs, tests/host_remote.rs): only this crate's tests get its
+# path from Cargo (CARGO_BIN_EXE_preamp-driver-example).
+[dev-dependencies]
+lambda-client.workspace = true
+lambda-engine.workspace = true
+lambda-host.workspace = true
+lambda-model.workspace = true
+lambda-protocol.workspace = true
+# The host tests' support module lists the devices of its JACK check.
+quanta-audio-io.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

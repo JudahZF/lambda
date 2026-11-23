@@ -14,14 +14,17 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use assert_no_alloc::{AllocDisabler, assert_no_alloc};
-use lambda_dsp::{SampleRate, Width};
+use lambda_dsp::{FxKind, SampleRate, Width};
 use lambda_model::{
     Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ChannelParam, ClockSource,
-    InputPatch, IoChannel, OutputPatch, OutputSource, ParamRef, ParamValue, Show, ShowId,
-    SourceSide, Tap,
+    FxId, FxInstance, InputPatch, IoChannel, OutputPatch, OutputSource, ParamRef, ParamValue, Show,
+    ShowId, SourceSide, Tap,
 };
 
-use super::{IoSide, PLAN_RING, RuntimeLink, Step, start};
+use super::{
+    GainAt, INPUT_GAIN_RING, INPUT_GAINS_PER_BLOCK, InputGain, IoSide, PLAN_RING, RuntimeLink,
+    Step, start,
+};
 use crate::exec::{PoolConfig, WorkerHooks};
 use crate::plan::{
     BlockFrames, IoChannels, Layout, ParamRecord, ParamSlot, Plan, PlanConfig, PlanId,
@@ -59,9 +62,12 @@ impl WorkerHooks for NoAlloc {
 }
 
 /// A show that routes inputs 1 and 2 through one stereo channel and the
-/// main bus to outputs 1 and 2.
+/// main bus to outputs 1 and 2, and the same show with a limiter on the
+/// channel: a plan change between the two fades the channel (a held
+/// install).
 struct Fixture {
     show: Show,
+    limited: Show,
     channel: ChannelId,
     config: PlanConfig,
 }
@@ -74,6 +80,10 @@ impl Fixture {
         let channel = ChannelId::generate();
         let mut strip = Channel::new(channel, "in", Width::Stereo);
         strip.sends.push(BusSend::new(main, Tap::PostFader));
+        // A 7.1.4 bus with a compressor: its panner, groups and fold run
+        // in every plan.
+        let surround = BusId::generate();
+        strip.sends.push(BusSend::new(surround, Tap::PostFader));
         show.channels.push(strip);
         show.buses.push(Bus::new(
             main,
@@ -81,6 +91,17 @@ impl Fixture {
             Width::Stereo,
             BusProfile::In32,
         ));
+        let mut wide = Bus::new(
+            surround,
+            BusPreset::Group,
+            lambda_model::BusFormat::Surround714,
+            BusProfile::In32,
+        );
+        let compressor = FxInstance::new(FxId::generate(), FxKind::Compressor, Width::Stereo);
+        wide.inserts[0] = Some(compressor.id);
+        wide.sends.push(BusSend::new(main, Tap::PostFader));
+        show.fx.push(compressor);
+        show.buses.push(wide);
         show.patch.inputs.push(InputPatch {
             channel,
             side: SourceSide::A,
@@ -89,10 +110,17 @@ impl Fixture {
         show.patch.outputs.push(OutputPatch {
             source: OutputSource::Bus(main),
             output: IoChannel(0),
+            group: None,
         });
         show.validate().expect("the fixture show is valid");
+        let mut limited = show.clone();
+        let fx = FxInstance::new(FxId::generate(), FxKind::Limiter, Width::Stereo);
+        limited.channels[0].inserts[0] = Some(fx.id);
+        limited.fx.push(fx);
+        limited.validate().expect("the limited show is valid");
         Self {
             show,
+            limited,
             channel,
             config: PlanConfig {
                 rate,
@@ -106,11 +134,15 @@ impl Fixture {
     }
 
     fn plan(&self, id: u64, workers: usize, previous: Option<&Plan>) -> Arc<Plan> {
-        let layout = Layout::new(&self.show, self.config, crate::FxKinds::ALL);
+        self.plan_of(&self.show, id, workers, previous)
+    }
+
+    fn plan_of(&self, show: &Show, id: u64, workers: usize, previous: Option<&Plan>) -> Arc<Plan> {
+        let layout = Layout::new(show, self.config, crate::FxKinds::ALL);
         Arc::new(Plan::build(
             PlanId(id),
             layout,
-            &self.show,
+            show,
             workers,
             previous,
             None,
@@ -133,6 +165,10 @@ impl Fixture {
             (
                 ChannelParam::Mute,
                 ParamValue::Switch(round.is_multiple_of(7)),
+            ),
+            (
+                ChannelParam::Azimuth,
+                ParamValue::Number(if up { 120.0 } else { -45.0 }),
             ),
         ];
         targets
@@ -346,12 +382,39 @@ fn returned_plans_are_dropped_on_the_control_side() {
     assert_eq!(link.collect_returned(), 1);
 }
 
+/// A plan that changes a strip's structure waits until the strip has faded
+/// down in the plan before it: 240 frames (5 ms at 48 kHz), so it installs
+/// before the fifth block of 64. A plan queued behind it waits too and
+/// installs after it, in order, after its own fade. The lead does not
+/// allocate while it holds and installs.
+#[test]
+fn a_plan_that_changes_a_strip_waits_for_its_fade_and_keeps_the_order() {
+    let fixture = Fixture::new();
+    let first = fixture.plan(1, 1, None);
+    let limited = fixture.plan_of(&fixture.limited, 2, 1, Some(&first));
+    let plain = fixture.plan(3, 1, Some(&limited));
+    let (mut link, mut io, mut lead) = start(first, pool(1), ()).expect("runtime starts");
+    cycle(&mut io, &SILENT);
+    assert_eq!(assert_no_alloc(|| lead.step()), Step::Ran);
+    assert!(link.send_plan(limited).is_ok() && link.send_plan(plain).is_ok());
+    let mut installed = Vec::new();
+    for _ in 0..10 {
+        cycle(&mut io, &SILENT);
+        assert_eq!(assert_no_alloc(|| lead.step()), Step::Ran);
+        installed.push(link.installed().0);
+    }
+    assert_eq!(installed, [1, 1, 1, 1, 2, 2, 2, 2, 3, 3]);
+    assert_eq!(link.collect_returned(), 2);
+}
+
 /// Real-time rules 1 and 4 under load: a simulated I/O thread and the lead
 /// thread run 10 000 blocks while the control thread swaps plans (with
-/// different worker counts) and sends parameter records. Neither real-time
-/// thread nor any pool helper allocates or frees. Every input block runs or
-/// counts as an overrun, the last plan sent is installed, and every plan
-/// is freed in the end.
+/// different worker counts, and a limiter that comes and goes, so that
+/// installs wait for the strip fade) and sends parameter and input gain
+/// records. Neither
+/// real-time thread nor any pool helper allocates or frees. Every input
+/// block runs or counts as an overrun, the last plan sent is installed, and
+/// every plan is freed in the end.
 #[test]
 fn real_time_threads_do_not_allocate_under_plan_swaps_and_parameters() {
     const BLOCKS: usize = 10_000;
@@ -397,7 +460,12 @@ fn real_time_threads_do_not_allocate_under_plan_swaps_and_parameters() {
         } else {
             usize::from(POOL)
         };
-        let plan = fixture.plan(u64::from(round) + 1, workers, Some(&last));
+        let show = if round.is_multiple_of(3) {
+            &fixture.limited
+        } else {
+            &fixture.show
+        };
+        let plan = fixture.plan_of(show, u64::from(round) + 1, workers, Some(&last));
         if link.send_plan(Arc::clone(&plan)).is_ok() {
             plans.push(Arc::downgrade(&plan));
             last = plan;
@@ -405,6 +473,23 @@ fn real_time_threads_do_not_allocate_under_plan_swaps_and_parameters() {
         for record in fixture.records(&last, round) {
             // A full ring drops the record; the next round sends new ones.
             let _ = link.send_param(record);
+        }
+        // Input gains: steps and ramps, at once, at a frame now or soon
+        // (inside a block), and late; on both inputs and one that the
+        // runtime does not have.
+        let frame = link.counters().blocks * FRAMES as u64;
+        for (input, at, ramp) in [
+            (0, GainAt::Frame(frame + u64::from(round % 70)), 0),
+            (1, GainAt::Next, round % 40),
+            (1, GainAt::Frame(frame.saturating_sub(100)), 0),
+            (9, GainAt::Next, 0),
+        ] {
+            let _ = link.send_input_gain(InputGain {
+                input: IoChannel(input),
+                gain: if round.is_multiple_of(2) { 0.5 } else { 1.0 },
+                at,
+                ramp,
+            });
         }
         link.collect_returned();
         thread::sleep(Duration::from_millis(1));
@@ -431,6 +516,58 @@ fn real_time_threads_do_not_allocate_under_plan_swaps_and_parameters() {
     assert!(
         plans.iter().all(|plan| plan.strong_count() == 0),
         "every plan is freed"
+    );
+}
+
+/// Review of plan F2, findings 3 and 12: a full ring of late records
+/// takes [`INPUT_GAINS_PER_BLOCK`] blocks' worth per block, not more, with
+/// no allocation; a record that is not finite or is outside ±72 dB never
+/// reaches the audio, so the output stays finite.
+#[test]
+fn the_lead_takes_a_bounded_count_of_input_gains_per_block_and_drops_insane_ones() {
+    let fixture = Fixture::new();
+    let plan = fixture.plan(1, 1, None);
+    let (mut link, mut io, mut lead) = start(plan, pool(1), ()).expect("runtime starts");
+    cycle(&mut io, &SILENT);
+    assert_eq!(assert_no_alloc(|| lead.step()), Step::Ran);
+    let insane = [f32::NAN, f32::INFINITY, 1.0e9, -1.0];
+    for gain in insane {
+        let record = InputGain {
+            input: IoChannel(1),
+            gain,
+            at: GainAt::Next,
+            ramp: 0,
+        };
+        assert!(link.send_input_gain(record).is_ok());
+    }
+    let late = INPUT_GAIN_RING - insane.len();
+    for index in 0..late {
+        let record = InputGain {
+            input: IoChannel(u16::from(index % 2 == 0)),
+            gain: 0.5,
+            at: GainAt::Frame(0),
+            ramp: 0,
+        };
+        assert!(link.send_input_gain(record).is_ok());
+    }
+    let mut counts = Vec::new();
+    let mut played = Vec::new();
+    for block in 0..6 {
+        let input = if block == 0 { impulse(0) } else { SILENT };
+        played.push(cycle(&mut io, &input));
+        assert_eq!(assert_no_alloc(|| lead.step()), Step::Ran);
+        counts.push(link.counters().late_gains);
+    }
+    let per_block = (INPUT_GAINS_PER_BLOCK - insane.len()) as u64;
+    assert_eq!(counts[0], per_block, "the insane records count as nothing");
+    assert_eq!(counts[1], per_block + INPUT_GAINS_PER_BLOCK as u64);
+    assert_eq!(counts[5], late as u64, "the rest follow in later blocks");
+    assert!(
+        played
+            .iter()
+            .flatten()
+            .flatten()
+            .all(|sample| sample.is_finite())
     );
 }
 

@@ -11,6 +11,10 @@ Usage: lambda [--remote host[:port]] [--data-dir D] [--port P]
     [--tunnel-interface IPv4[/PREFIX] ...]
     [--aes67-interface IPv4[/PREFIX]] [--aes67-master on|off]
     [--aes67-priority1 N] [--workers N] [--budget PERCENT]
+    [--plugin-cores LIST] [--plugin-workers N]
+    [--qualify PLATFORM:BLOCK:US ...]
+    [--plugin-costs FILE | --plugin-costs-force FILE]
+    [--fake-preamps N]
 
 With no --remote, the UI controls its in-process engine.
 --remote opens a pinned TLS connection in the background. If pairing is needed,
@@ -22,8 +26,13 @@ are exact; a MIDI output gets feedback of the bound values. Use lambda-engine mi
 to list them. Give at most two Tunnel interfaces, for
 paths A and B. AES67 (Linux) needs --aes67-interface. By default the engine may
 be the PTP grandmaster at priority1 250; --aes67-master off only follows.
-The worker default is performance cores minus one on macOS; budget defaults to 70%. Use separate ports and data
-directories when the desktop and headless engines run on the same machine.
+The worker default is performance cores minus one on macOS; budget defaults to 70%.
+--plugin-cores (Linux), --plugin-workers, --qualify and --plugin-costs[-force]
+are saved in the plug-in settings, as for lambda-engine serve. Use separate ports
+and data directories when the desktop and headless engines run on the same machine.
+--fake-preamps N is a development option for the in-process engine: N fake remote
+preamps (Phonon's ranges) on the first N inputs, to try the preamp controls with no
+hardware. It is not saved.
 LAMBDA_DATA_DIR overrides the default data directory.";
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -38,8 +47,16 @@ pub(crate) struct Options {
     pub aes67: lambda_host::options::Aes67Options,
     pub workers: Option<std::num::NonZeroU16>,
     pub budget: Option<u8>,
+    pub plugin_cores: Option<Vec<usize>>,
+    pub plugin_workers: Option<u16>,
+    pub qualify: Vec<lambda_host::plugin_settings::QualifiedBlock>,
+    /// A `plugins check` report to import, and true to force foreign reports.
+    pub plugin_costs: Option<(PathBuf, bool)>,
+    /// Development only: fake preamps on the first inputs.
+    pub fake_preamps: Option<u16>,
 }
 
+#[allow(clippy::too_many_lines, reason = "one branch per option")]
 pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options, String> {
     let mut options = Options::default();
     let mut directory = None;
@@ -58,6 +75,12 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options,
             "--tunnel-interface",
             "--workers",
             "--budget",
+            "--plugin-cores",
+            "--plugin-workers",
+            "--qualify",
+            "--plugin-costs",
+            "--plugin-costs-force",
+            "--fake-preamps",
         ]
         .iter()
         .chain(&lambda_host::options::Aes67Options::FLAGS)
@@ -102,6 +125,40 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Options,
             }
             options.budget = Some(lambda_host::options::budget(
                 value.to_str().ok_or("--budget must be text")?,
+            )?);
+        } else if flag == "--plugin-cores" {
+            if options.plugin_cores.is_some() {
+                return Err("--plugin-cores was given more than once".into());
+            }
+            let text = value.to_str().ok_or("--plugin-cores must be text")?;
+            options.plugin_cores = Some(lambda_host::plugin_settings::parse_cores(text)?);
+        } else if flag == "--plugin-workers" {
+            if options.plugin_workers.is_some() {
+                return Err("--plugin-workers was given more than once".into());
+            }
+            options.plugin_workers = Some(
+                value
+                    .to_str()
+                    .and_then(|text| text.parse::<u16>().ok())
+                    .filter(|count| *count > 0)
+                    .ok_or("--plugin-workers must be between 1 and 65535")?,
+            );
+        } else if flag == "--qualify" {
+            let text = value.to_str().ok_or("--qualify must be text")?;
+            options
+                .qualify
+                .push(lambda_host::plugin_settings::parse_row(text)?);
+        } else if flag == "--plugin-costs" || flag == "--plugin-costs-force" {
+            if options.plugin_costs.is_some() {
+                return Err("--plugin-costs was given more than once".into());
+            }
+            options.plugin_costs = Some((PathBuf::from(value), flag == "--plugin-costs-force"));
+        } else if flag == "--fake-preamps" {
+            if options.fake_preamps.is_some() {
+                return Err("--fake-preamps was given more than once".into());
+            }
+            options.fake_preamps = Some(lambda_host::options::fake_preamps(
+                value.to_str().ok_or("--fake-preamps must be text")?,
             )?);
         } else if flag == "--midi-input" || flag == "--midi-output" {
             let name = value

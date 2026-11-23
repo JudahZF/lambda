@@ -10,11 +10,21 @@
 //!
 //! A test can make a rack's worker crash ([`FakeRack::crash`]: the next
 //! read or publish faults), hang ([`FakeRack::hang`]: the next read is
-//! late), or change its latency, and then replace the worker
-//! ([`FakeRack::replace`]). It can also set where a rack runs
-//! ([`FakeRacks::set_runtime`]) and the live VM ports
+//! late), take a time for each block ([`FakeRack::set_time`]: a slow worker;
+//! a time over the rack's window is a miss), or change its latency, and
+//! then replace the worker ([`FakeRack::replace`]). It can also set where a
+//! rack runs ([`FakeRacks::set_runtime`]) and the live VM ports
 //! ([`FakeRacks::set_vm_ports`]); by default every rack runs on Linux and
 //! there is no VM.
+//!
+//! A slot that is off ([`RackLane::switch`]) passes audio with no gain. A
+//! switch applies at once, or after a number of blocks
+//! ([`FakeRack::set_switch_wait`]: a slow `DeactivateSlot`). As the host's
+//! supervisor, the fake follows the newest request on its own clock: a
+//! request that waits applies after its blocks also when the engine stops
+//! asking (each `switch` and `publish` call is one block). A test can make
+//! the host refuse switches for now ([`FakeRack::set_switch_unavailable`]:
+//! a scan, or a supervisor that gave up).
 //!
 //! Every fake plug-in has an editor. It opens at once; a new worker closes
 //! it, as a real window dies with its worker. A test turns a knob in it
@@ -24,13 +34,16 @@
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use atomic_refcell::AtomicRefCell;
 use lambda_dsp::Width;
 use lambda_model::{FxId, PluginParamId, PluginPlatform, PluginRef};
 use lambda_protocol::{EditorState, ParamText, PluginLive, PluginParam};
 
-use super::{PluginNews, Publish, RackHost, RackKey, RackLane, RackRuntime, RackSpec, Read};
+use super::{
+    PluginNews, Publish, RackHost, RackKey, RackLane, RackRuntime, RackSpec, Read, Switch,
+};
 use crate::plan::Planar;
 
 /// The gain parameter of every fake plug-in.
@@ -169,10 +182,14 @@ impl RackHost for FakeRacks {
             .map(|fx| {
                 fx.plugin
                     .as_deref()
-                    .map(|data| data.state.clone())
+                    .map(|data| data.state.to_vec())
                     .unwrap_or_default()
             })
             .collect();
+        let off = (0..u8::BITS)
+            .zip(&rack.plugins)
+            .filter(|(_, fx)| fx.disabled)
+            .fold(0_u8, |off, (bit, _)| off | 1 << bit);
         let control = Arc::new(FakeRack {
             ids: rack.plugins.iter().map(|fx| fx.id).collect(),
             runtime: rack.runtime,
@@ -187,10 +204,15 @@ impl RackHost for FakeRacks {
             gains,
             states: Mutex::new(states),
             latency: AtomicU32::new(0),
+            time_ns: AtomicU64::new(0),
             crashed: AtomicBool::new(false),
             hung: AtomicBool::new(false),
             workers: AtomicU64::new(1),
             published: AtomicU64::new(0),
+            off: AtomicU32::new(u32::from(off)),
+            switch_wait: AtomicU32::new(0),
+            switch_unavailable: AtomicBool::new(false),
+            switches: AtomicU64::new(0),
         });
         self.shared().racks.push(Arc::clone(&control));
         let channels = rack.width.channels();
@@ -198,6 +220,7 @@ impl RackHost for FakeRacks {
         let ring = usize::try_from(MAX_FAKE_LATENCY).unwrap_or(usize::MAX) + frames;
         Box::new(FakeLane {
             control,
+            window: rack.window,
             worker: 0,
             work: AtomicRefCell::new(Work {
                 input: Planar::new(channels, frames),
@@ -207,7 +230,9 @@ impl RackHost for FakeRacks {
                 bypass: 0,
                 slot: Slot::Idle,
                 latency: 0,
+                time: Duration::ZERO,
             }),
+            switching: None,
         })
     }
 
@@ -235,7 +260,7 @@ impl RackHost for FakeRacks {
         Some(rack.lock_states()[position].clone())
     }
 
-    fn runtime(&mut self, key: &RackKey, _plugins: &[PluginRef]) -> RackRuntime {
+    fn runtime(&mut self, key: &RackKey, _width: Width, _plugins: &[PluginRef]) -> RackRuntime {
         let shared = self.shared();
         (shared.runtimes.iter().rev())
             .find(|(fx, _)| key.fx.contains(fx))
@@ -289,6 +314,7 @@ impl RackHost for FakeRacks {
                 texts,
                 params: true,
                 touched: None,
+                refused: None,
             },
             mark,
         ))
@@ -324,12 +350,22 @@ pub struct FakeRack {
     /// The state of each plug-in, as the worker holds it.
     states: Mutex<Vec<Vec<u8>>>,
     latency: AtomicU32,
+    /// The worker's time for each block, in nanoseconds; 0: it gives none.
+    time_ns: AtomicU64,
     crashed: AtomicBool,
     hung: AtomicBool,
     /// The worker generation: +1 for each new worker.
     workers: AtomicU64,
     /// Requests published to this rack.
     published: AtomicU64,
+    /// The slots that the worker runs off, one bit per plug-in.
+    off: AtomicU32,
+    /// The blocks that each switch waits before it applies.
+    switch_wait: AtomicU32,
+    /// True while the host answers [`Switch::Unavailable`].
+    switch_unavailable: AtomicBool,
+    /// Switches applied.
+    switches: AtomicU64,
 }
 
 impl FakeRack {
@@ -362,6 +398,14 @@ impl FakeRack {
     /// [`MAX_FAKE_LATENCY`], and delay their output by it.
     pub fn set_latency(&self, frames: u32) {
         self.latency.store(frames.min(MAX_FAKE_LATENCY), Relaxed);
+    }
+
+    /// The worker takes `time` for each block from now on, and gives it with
+    /// each read: a slow worker. A time over the rack's window is a miss.
+    /// `Duration::ZERO` (the default): the worker gives no time.
+    pub fn set_time(&self, time: Duration) {
+        let nanos = u64::try_from(time.as_nanos()).unwrap_or(u64::MAX);
+        self.time_ns.store(nanos, Relaxed);
     }
 
     /// A new worker and bank replace the old ones, as the supervisor does.
@@ -411,6 +455,30 @@ impl FakeRack {
         self.published.load(Relaxed)
     }
 
+    /// The slots that the worker runs off: bit `i` for plug-in `i`.
+    pub fn off(&self) -> u8 {
+        u8::try_from(self.off.load(Relaxed)).unwrap_or(u8::MAX)
+    }
+
+    /// Each switch of slots waits `blocks` blocks before it applies, as a
+    /// slow `DeactivateSlot` or `ActivateSlot`; `u32::MAX`: it never does.
+    /// A request that waits already applies when it has waited the new
+    /// count.
+    pub fn set_switch_wait(&self, blocks: u32) {
+        self.switch_wait.store(blocks, Relaxed);
+    }
+
+    /// While `unavailable`, the host cannot switch slots now: it answers
+    /// [`Switch::Unavailable`] and a waiting request does not advance.
+    pub fn set_switch_unavailable(&self, unavailable: bool) {
+        self.switch_unavailable.store(unavailable, Relaxed);
+    }
+
+    /// The switches of slots that the worker applied.
+    pub fn switches(&self) -> u64 {
+        self.switches.load(Relaxed)
+    }
+
     fn lock_states(&self) -> std::sync::MutexGuard<'_, Vec<Vec<u8>>> {
         self.states.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -436,12 +504,14 @@ struct Work {
     slot: Slot,
     /// The latency of the last processed request.
     latency: u32,
+    /// The time of the last processed request; zero: none.
+    time: Duration,
 }
 
 impl Work {
     /// Runs the plug-ins on the request: delay by `latency`, then each
     /// gain that is not bypassed.
-    fn process(&mut self, latency: u32, gain: f32) {
+    fn process(&mut self, latency: u32, gain: f32, time: Duration) {
         let ring = self.rings.frames();
         let delay = usize::try_from(latency).unwrap_or(0);
         let mut write = self.write;
@@ -458,6 +528,7 @@ impl Work {
         }
         self.write = write;
         self.latency = latency;
+        self.time = time;
         self.slot = Slot::Done;
     }
 
@@ -468,12 +539,39 @@ impl Work {
     }
 }
 
+impl FakeLane {
+    /// One block of the host's work on the request that waits: it applies
+    /// when it has waited [`FakeRack::set_switch_wait`] blocks.
+    fn advance(&mut self) {
+        let control = &self.control;
+        let Some((off, waited)) = self.switching else {
+            return;
+        };
+        if control.switch_unavailable.load(Relaxed) {
+            return;
+        }
+        if waited < control.switch_wait.load(Relaxed) {
+            self.switching = Some((off, waited + 1));
+            return;
+        }
+        self.switching = None;
+        if control.off.swap(u32::from(off), Relaxed) != u32::from(off) {
+            control.switches.fetch_add(1, Relaxed);
+        }
+    }
+}
+
 /// The lane of one fake rack.
 struct FakeLane {
     control: Arc<FakeRack>,
+    /// The rack's least worker window ([`RackSpec::window`]).
+    window: Duration,
     /// The worker generation that this lane uses.
     worker: u64,
     work: AtomicRefCell<Work>,
+    /// The newest switch request that waits, and the blocks that it has
+    /// waited.
+    switching: Option<(u8, u32)>,
 }
 
 impl RackLane for FakeLane {
@@ -482,7 +580,7 @@ impl RackLane for FakeLane {
             return Read::Fault;
         }
         let mut work = self.work.borrow_mut();
-        if work.slot != Slot::Done {
+        if work.slot != Slot::Done || work.time > self.window {
             return Read::Late;
         }
         for (to, from) in output.iter_mut().zip(work.output.iter()) {
@@ -491,6 +589,7 @@ impl RackLane for FakeLane {
         work.slot = Slot::Idle;
         Read::Ready {
             latency: work.latency,
+            time: (!work.time.is_zero()).then_some(work.time),
         }
     }
 
@@ -507,8 +606,32 @@ impl RackLane for FakeLane {
         }
         work.bypass = bypass;
         work.slot = Slot::Requested;
+        drop(work);
         self.control.published.fetch_add(1, Relaxed);
+        self.advance();
         Publish::Sent
+    }
+
+    fn switch(&mut self, off: u8) -> Switch {
+        let control = &self.control;
+        if control.crashed.load(Relaxed) {
+            return Switch::Fault;
+        }
+        match self.switching {
+            Some((wanted, _)) if wanted == off => {}
+            None if u32::from(off) == control.off.load(Relaxed) => return Switch::Done,
+            // The newest request replaces the one that waits.
+            _ => self.switching = Some((off, 0)),
+        }
+        if control.switch_unavailable.load(Relaxed) {
+            return Switch::Unavailable;
+        }
+        self.advance();
+        if self.switching.is_none() {
+            Switch::Done
+        } else {
+            Switch::Waiting
+        }
     }
 
     fn fresh_worker(&mut self) -> bool {
@@ -518,6 +641,10 @@ impl RackLane for FakeLane {
         }
         self.worker = worker;
         self.work.borrow_mut().reset();
+        // A new worker starts with the slots asked last.
+        if let Some((off, _)) = self.switching.take() {
+            self.control.off.store(u32::from(off), Relaxed);
+        }
         true
     }
 
@@ -530,15 +657,18 @@ impl RackLane for FakeLane {
         if work.slot != Slot::Requested {
             return;
         }
-        let bypass = work.bypass;
+        let passes = work.bypass | control.off();
         let gain = (0..u8::BITS)
             .zip(control.gains.iter())
-            .filter(|(bit, _)| bypass & (1 << bit) == 0)
+            .filter(|(bit, _)| passes & (1 << bit) == 0)
             .map(|(_, gain)| f32::from_bits(gain.load(Relaxed)))
             .product();
-        work.process(control.latency.load(Relaxed), gain);
+        let time = Duration::from_nanos(control.time_ns.load(Relaxed));
+        work.process(control.latency.load(Relaxed), gain, time);
     }
 
-    /// The fake worker runs inside the wake, so it has no deadline.
-    fn set_window(&mut self, _window: std::time::Duration) {}
+    /// A block time over the window is a miss.
+    fn set_window(&mut self, window: Duration) {
+        self.window = window;
+    }
 }

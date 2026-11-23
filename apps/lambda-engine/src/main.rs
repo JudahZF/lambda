@@ -38,7 +38,7 @@ fn main() -> ExitCode {
 fn run(command: cli::Command) -> Result<()> {
     match command {
         cli::Command::Help => println!("{}", cli::HELP),
-        cli::Command::Serve(options) => serve(options)?,
+        cli::Command::Serve(options) => serve(*options)?,
         cli::Command::Pair(data) => {
             let opened = lambda_host::server::local::open_pairing(&data.resolve()?)?;
             println!(
@@ -129,6 +129,62 @@ fn run(command: cli::Command) -> Result<()> {
                 rendered.frames, rendered.channels, rendered.latency
             );
         }
+        #[cfg(unix)]
+        cli::Command::PluginsCheck(options) => plugins_check(&options)?,
+        #[cfg(not(unix))]
+        cli::Command::PluginsCheck(_) => return Err("plug-ins run on Linux and macOS only".into()),
+    }
+    Ok(())
+}
+
+/// `plugins check`: runs the check, prints the table and writes the report.
+#[cfg(unix)]
+fn plugins_check(options: &cli::PluginsCheck) -> Result<()> {
+    use lambda_host::plugins::check::{self, CheckConfig};
+
+    let config = CheckConfig {
+        folder: options.folder.clone(),
+        helpers: lambda_host::plugins::helper_dir(),
+        rate: lambda_model::SampleRate::try_from(options.rate)?,
+        blocks: (options.blocks.iter())
+            .map(|&block| {
+                lambda_engine::plan::BlockFrames::new(block)
+                    .ok_or_else(|| format!("block size {block} is not valid"))
+            })
+            .collect::<std::result::Result<_, _>>()?,
+        block_count: options.block_count,
+        timeout: Duration::from_secs(options.timeout_seconds),
+    };
+    // The Wine scanner scans the prefix and the folders of this variable
+    // only. The check sets it for itself in a child process: a process
+    // cannot change its own environment without `unsafe`.
+    if check::needs_windows_path(&config) {
+        let mut paths = vec![std::fs::canonicalize(&config.folder)?];
+        if let Some(more) = std::env::var_os(check::WINDOWS_VST3_PATH) {
+            paths.extend(std::env::split_paths(&more));
+        }
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(std::env::args_os().skip(1))
+            .env(check::WINDOWS_VST3_PATH, std::env::join_paths(paths)?)
+            .status()?;
+        return if status.success() {
+            Ok(())
+        } else {
+            Err(format!("the check stopped: {status}").into())
+        };
+    }
+    eprintln!("Checking the plug-ins in {} ...", config.folder.display());
+    let report = check::run(&config, |entry| {
+        let name = entry.plugin.as_ref().map_or_else(
+            || entry.bundle.display().to_string(),
+            |plugin| plugin.name.clone(),
+        );
+        eprintln!("  {name}: {:.1} s", entry.seconds);
+    })?;
+    print!("{}", report.table());
+    if let Some(path) = &options.report {
+        std::fs::write(path, serde_json::to_string_pretty(&report)?)?;
+        println!("Report: {}", path.display());
     }
     Ok(())
 }
@@ -144,6 +200,7 @@ fn save_plugin_settings(options: &cli::Serve) -> Result<PluginSettings> {
     if options.plugin_cores.is_some()
         || options.plugin_workers.is_some()
         || !options.qualify.is_empty()
+        || options.plugin_costs.is_some()
     {
         if let Some(cores) = &options.plugin_cores {
             settings.cores.clone_from(cores);
@@ -153,6 +210,21 @@ fn save_plugin_settings(options: &cli::Serve) -> Result<PluginSettings> {
         }
         if !options.qualify.is_empty() {
             settings.table = Some(options.qualify.clone());
+        }
+        if let Some((path, force)) = &options.plugin_costs {
+            let import = settings
+                .import_report(path, *force)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            let from = if import.foreign {
+                ", from another machine (marked foreign)"
+            } else {
+                ""
+            };
+            println!(
+                "Imported {} plug-in costs from {}{from}.",
+                import.stored,
+                path.display()
+            );
         }
         settings.save(&paths)?;
     }
@@ -198,6 +270,12 @@ fn print_plugins(plugins: &PluginSettings) {
             plugins.cores, plugins.max_workers
         );
     }
+    println!(
+        "Plug-in costs: {} imported (admission counts them), {} learned (advisory; \
+         plug-ins without an imported cost are admitted).",
+        plugins.imported.len(),
+        plugins.learned.len()
+    );
 }
 
 /// Saves the explicit settings options, so the hello and the listener agree
@@ -275,6 +353,10 @@ fn serve(options: cli::Serve) -> Result<()> {
         calibration: Calibration::IfMissing,
         #[cfg(unix)]
         plugins: Some(lambda_host::plugins::helper_dir()),
+        fake_preamps: options
+            .fake_preamps
+            .map(lambda_host::preamp::FakePreamps::new),
+        phonon_draft: options.phonon_draft.unwrap_or(false),
         ..HostConfig::default()
     })?;
     let web = options.web.is_some();

@@ -30,7 +30,12 @@
 //! state as `Edit::SetPluginState` when it changed. The latency reserve is a
 //! number field; a new reserve recompiles the show, so it needs a second
 //! click. Beside it, the latency that the rack's plug-ins report and the
-//! latency that the rack declares.
+//! latency that the rack declares, the rack's time for a block as a part
+//! of its window, with a warning above 70 %, and the plug-in's stored
+//! costs: the imported one, which admission counts, and the learned one,
+//! which only warns (when the rack needs more than its window with it, or
+//! when it is above the imported one). "Not measured" for a plug-in with
+//! no stored cost.
 //!
 //! The host chooses where each rack runs. The host report gives it, and the
 //! page says it; an insert whose rack runs nowhere shows the state "No
@@ -46,10 +51,11 @@ use lambda_model::{
     PluginParamId, PluginPlatform, PluginRef, Show,
 };
 use lambda_protocol::{
-    EditorMode, EditorState, NoRuntime, PluginParam, PluginRequest, RequestId, Response,
-    RuntimeKind,
+    EditorMode, EditorState, NoRuntime, PluginParam, PluginRequest, RackFault, RackReport,
+    RackState, RequestId, Response, RuntimeKind, StateRefusal,
 };
 
+use super::notice::{model_error_text, reason_text};
 use crate::app::{Armed, Command, Cx};
 use crate::picture::Shown;
 use crate::scale::{Curve, Format, Scale};
@@ -124,6 +130,18 @@ impl PluginView {
         }
     }
 
+    /// Drops an unnumbered pending request whose send failed, so a later
+    /// frame can ask again once the link is live.
+    pub fn failed(&mut self, request: &PluginRequest) {
+        if let Some(index) = self
+            .asked
+            .iter()
+            .position(|(asked, slot)| asked == request && slot.is_none())
+        {
+            self.asked.remove(index);
+        }
+    }
+
     /// The parameter of `fx` that the operator touched last: `engine`, the
     /// engine's newest window edit, when it is new to the page, else the
     /// last one that the page saw or moved.
@@ -171,7 +189,8 @@ impl PluginView {
             }
             // A lost answer is asked for again; a state answer comes as a
             // delta too; an editor's state comes in the detail meters; the
-            // session asks for pictures and sends input itself.
+            // session asks for pictures and sends input itself. The UI
+            // never moves state bytes: the engine has them by hash.
             (_, None)
             | (
                 PluginRequest::State(_)
@@ -179,7 +198,9 @@ impl PluginView {
                 | PluginRequest::CloseEditor(_)
                 | PluginRequest::Picture { .. }
                 | PluginRequest::StopPicture
-                | PluginRequest::Input(..),
+                | PluginRequest::Input(..)
+                | PluginRequest::PutState(_)
+                | PluginRequest::GetState { .. },
                 Some(_),
             ) => {}
         }
@@ -263,12 +284,58 @@ fn mode(cx: &Cx<'_>) -> Option<EditorMode> {
         .and_then(|caps| caps.plugin_editors)
 }
 
+/// Why a rack is in fallback, in plain words.
+pub const fn rack_fault_text(fault: RackFault) -> &'static str {
+    match fault {
+        RackFault::Miss => "a block missed its deadline",
+        RackFault::Worker => "the plug-in worker failed",
+        RackFault::Latency => "reported latency exceeds the reserve",
+        RackFault::Switch => "a slot switch did not finish in time",
+    }
+}
+
+/// The state of a running rack when it is not playing wet audio normally:
+/// Starting, Recovering, or Fallback with its fault reason.
+pub fn rack_state_text(rack: &RackReport) -> Option<(String, Token)> {
+    match rack.state {
+        RackState::Running => None,
+        RackState::Starting => Some(("Starting worker…".to_owned(), Token::Dim)),
+        RackState::Recovering => Some(("Recovering…".to_owned(), Token::Warn)),
+        RackState::Fallback(fault) => Some((
+            format!(
+                "Fallback: {}. The rack plays dry audio.",
+                rack_fault_text(fault)
+            ),
+            Token::Fault,
+        )),
+    }
+}
+
+/// The non-zero fault and recovery counters of a rack, as one compact line.
+fn rack_counters_text(rack: &RackReport) -> Option<String> {
+    let mut parts = Vec::new();
+    if rack.misses > 0 {
+        parts.push(format!("{} misses", rack.misses));
+    }
+    if rack.faults > 0 {
+        parts.push(format!("{} faults", rack.faults));
+    }
+    if rack.fallbacks > 0 {
+        parts.push(format!("{} fallbacks", rack.fallbacks));
+    }
+    if rack.replacements > 0 {
+        parts.push(format!("{} replacements", rack.replacements));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
 /// Opens (or brings to the front) the window of plug-in instance `fx`,
 /// when the engine shows editors and runs the plug-in. A double-click on
 /// an insert tile does it.
-pub fn open_editor(cx: &mut Cx<'_>, fx: &FxInstance) {
+pub fn open_editor(cx: &mut Cx<'_>, show: &Show, fx: &FxInstance) {
     let shows = mode(cx).is_some();
-    if shows && cx.online && fx.kind == FxKind::Plugin && cx.mirror.runs_fx(fx.kind) {
+    if shows && cx.online && fx.kind == FxKind::Plugin && super::strip::runs_instance(cx, show, fx)
+    {
         (cx.view.plugins).ask(PluginRequest::OpenEditor(fx.id), &mut cx.commands);
     }
 }
@@ -367,7 +434,134 @@ fn latency(ui: &mut Ui, cx: &Cx<'_>, show: &Show, fx: FxId) {
             Token::Warn,
         );
     }
+    rack_time(ui, show, rack);
+    costs(ui, rack, fx);
+    if rack.unmeasured.contains(&fx) && rack.costs.iter().all(|line| line.fx != fx) {
+        text(
+            ui,
+            "CPU cost not measured: admission does not count this plug-in's time",
+            Role::Body,
+            Token::Dim,
+        );
+    }
     ui.add_space(space::S8);
+}
+
+/// The share of its window above which a rack's time is a warning.
+const RACK_TIME_WARN_PERCENT: u64 = 70;
+
+/// The worker's time for one block of the rack, as a part of its window:
+/// the 99th percentile and the peak of the last second. The lane gives one
+/// time for the whole rack, so a rack of more plug-ins says so. In the
+/// warning colour, with a note, when the peak is above
+/// [`RACK_TIME_WARN_PERCENT`] of the window.
+fn rack_time(ui: &mut Ui, show: &Show, rack: &RackReport) {
+    let window = u64::from(rack.window_ns);
+    if window == 0 {
+        return;
+    }
+    let us = |ns: u32| (u64::from(ns) + 500) / 1000;
+    let percent = |ns: u32| u64::from(ns) * 100 / window;
+    let active = (rack.fx.iter())
+        .filter(|id| !show.fx(**id).is_ok_and(|fx| fx.disabled))
+        .count()
+        .max(1);
+    let who = if active == 1 {
+        "Rack time".to_owned()
+    } else {
+        format!("Rack time (all {active} plug-ins)")
+    };
+    let Some(time) = rack.time else {
+        let line = format!(
+            "{who}: no block time yet · window {} µs",
+            us(rack.window_ns)
+        );
+        text(ui, line, Role::Body, Token::Dim);
+        return;
+    };
+    let line = format!(
+        "{who} {} µs of {} µs, {} % · peak {} µs, {} %",
+        us(time.p99_ns),
+        us(rack.window_ns),
+        percent(time.p99_ns),
+        us(time.max_ns),
+        percent(time.max_ns),
+    );
+    let warn = percent(time.max_ns) > RACK_TIME_WARN_PERCENT;
+    text(
+        ui,
+        line,
+        Role::Body,
+        if warn { Token::Warn } else { Token::Dim },
+    );
+    if warn {
+        note(
+            ui,
+            "The rack uses more than 70 % of its time: a slower block is a miss and the \
+             rack plays its fallback. Use a larger block or fewer plug-ins in this rack.",
+            Token::Warn,
+        );
+    }
+}
+
+/// The stored costs of plug-in `fx` in its rack: the imported one, which
+/// admission counts, and the learned one, which is advisory. Warns when the
+/// learned cost is above the imported one, and when the rack needs more
+/// than its window with every stored cost (a learned one among them): the
+/// rack may miss, although admission let it run.
+fn costs(ui: &mut Ui, rack: &RackReport, fx: FxId) {
+    let Some(line) = rack.costs.iter().find(|line| line.fx == fx) else {
+        return;
+    };
+    let us = |ns: u32| (u64::from(ns) + 500) / 1000;
+    if let Some(imported) = line.imported_ns {
+        let (from, token) = if line.foreign {
+            (" from another machine", Token::Warn)
+        } else {
+            ("", Token::Dim)
+        };
+        let words = format!(
+            "Imported cost {} µs{from}: admission counts it",
+            us(imported)
+        );
+        text(ui, words, Role::Body, token);
+    }
+    if let Some(learned) = line.learned_ns {
+        let words = format!(
+            "Learned cost {} µs: advisory, admission does not count it",
+            us(learned)
+        );
+        text(ui, words, Role::Body, Token::Dim);
+        if let Some(imported) = line.imported_ns.filter(|imported| learned > *imported) {
+            note(
+                ui,
+                &format!(
+                    "This machine measured {} µs, more than the imported {} µs. Run plugins check \
+                     here and import its report.",
+                    us(learned),
+                    us(imported)
+                ),
+                Token::Warn,
+            );
+        }
+    }
+    let learned = rack.costs.iter().any(|line| line.learned_ns.is_some());
+    if learned && rack.window_ns > 0 && rack.need_ns > rack.window_ns {
+        let measured: u32 = (rack.costs.iter())
+            .map(|line| line.imported_ns.max(line.learned_ns).unwrap_or(0))
+            .fold(0, u32::saturating_add);
+        note(
+            ui,
+            &format!(
+                "Measured {} µs of a {} µs window: with the floor and the 25 % margin the rack \
+                 needs {} µs, so it may miss. Use a larger block or fewer plug-ins in this rack.",
+                us(measured),
+                us(rack.window_ns),
+                us(rack.need_ns)
+            ),
+            Token::Warn,
+        );
+    }
 }
 
 /// A plug-in's display text with its unit: `3.5 dB`. The text alone when
@@ -392,6 +586,22 @@ pub fn page(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, data: &PluginFx, edit
             RuntimeKind::Linux | RuntimeKind::Vm => Token::Dim,
         };
         text(ui, runtime_text(rack.runtime), Role::Body, token);
+        if rack.runtime == RuntimeKind::Vm {
+            text(
+                ui,
+                "Its window opens on the VM screen in Setup.",
+                Role::Body,
+                Token::Dim,
+            );
+        }
+        if !matches!(rack.runtime, RuntimeKind::None(_))
+            && let Some((line, token)) = rack_state_text(rack)
+        {
+            note(ui, &line, token);
+        }
+        if let Some(counters) = rack_counters_text(rack) {
+            text(ui, counters, Role::Body, Token::Warn);
+        }
     }
     ui.add_space(space::S8);
     let state = (cx.mirror.plugin(fx.id))
@@ -449,6 +659,7 @@ fn streamed(ui: &mut Ui, cx: &mut Cx<'_>, fx: FxId, data: &PluginFx, state: &Edi
     if cx.view.plugins.refused == Some(fx) {
         note(ui, "The engine did not open the window.", Token::Warn);
     }
+    state_refusal(ui, cx, fx);
     if let EditorState::Failed(reason) = state {
         note(ui, reason, Token::Warn);
         ui.add_space(space::S8);
@@ -507,6 +718,7 @@ fn parameters(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, data: &PluginFx, ed
     {
         cx.view.plugins.ask(request, &mut cx.commands);
     }
+    state_refusal(ui, cx, fx.id);
     ui.add_space(space::S8);
     let Some(params) = parameter_list(ui, cx, fx.id) else {
         return;
@@ -516,6 +728,31 @@ fn parameters(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, data: &PluginFx, ed
         ui.add_space(space::S8);
     }
     rows(ui, cx, fx.id, data, &params, editable);
+}
+
+/// Shows the refusal notice when the engine did not store the plug-in's
+/// last state.
+fn state_refusal(ui: &mut Ui, cx: &Cx<'_>, fx: FxId) {
+    let mirror = cx.mirror;
+    let Some(refused) = mirror.plugin(fx).and_then(|live| live.refused.as_ref()) else {
+        return;
+    };
+    let show = mirror.show();
+    let reason = match refused {
+        StateRefusal::Invalid(error) => model_error_text(error, show),
+        StateRefusal::Rejected(reasons) => reasons
+            .iter()
+            .map(reason_text)
+            .collect::<Vec<_>>()
+            .join("; "),
+    };
+    note(
+        ui,
+        &format!(
+            "The engine did not keep the plug-in's last state, so the show has the one before. {reason}"
+        ),
+        Token::Fault,
+    );
 }
 
 /// The parameter list of plug-in `fx`, once it came: asks for it (again

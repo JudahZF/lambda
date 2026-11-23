@@ -81,6 +81,7 @@ fn disabled_is_left_out_while_false_and_round_trips() {
         params: disabled.params.clone(),
         bypass: false,
         disabled: false,
+        uncompensated: false,
     };
     assert_eq!(cbor::encode(&template)[0], 0xa2, "keys 0 and 1 only");
     let template = TemplateFx {

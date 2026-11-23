@@ -13,7 +13,8 @@
 //! with its send. A stereo channel's input popout also has its stereo mode
 //! and width.
 //! [`View::insert`](crate::app::View::insert) selects the block: `None` is
-//! the input.
+//! the input. Under the header, a channel has its remote preamp part
+//! ([`preamp::part`]).
 
 use egui::{Align2, Id, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use lambda_model::{
@@ -24,7 +25,7 @@ use lambda_model::{
 
 use crate::app::{Armed, Cx, Overlay, Target};
 use crate::edits::{can_send, fx_safe, sources};
-use crate::scale::{Curve, Format, Scale, fader_label};
+use crate::scale::{Curve, DelayUnit, Format, Scale, fader_label};
 use crate::screens::mixer::{self, strip_label};
 use crate::screens::notice::reason_text;
 use crate::screens::strip::{
@@ -32,10 +33,10 @@ use crate::screens::strip::{
     paint_rail, peaks, placeholder_text, rail_colour, reduction, rejected, safe_mark, verb_target,
     width_name,
 };
-use crate::screens::{fx, inserts, plugin};
+use crate::screens::{fx, inserts, plugin, preamp};
 use crate::theme::widgets::{
     ButtonKind, ChipTone, button, card, chip, dashed_rect, galley, inline_slider, note,
-    paint_state, paint_text, slider, text, text_field, toggle, toggle_at, two_step,
+    paint_state, paint_text, slider, text, text_field, toggle, toggle_at, two_step, vertical_meter,
 };
 use crate::theme::{CONTROL, DOT, HAIRLINE, LINE, ROW, Role, Token, radius, shadow, space};
 
@@ -49,13 +50,6 @@ const BLOCK: f32 = 80.0;
 const CARET: f32 = 8.0;
 /// The narrowest inside of an insert block that draws the small curve.
 const BLOCK_CURVE_MIN: f32 = 72.0;
-/// The delay of a bus.
-const BUS_DELAY: Scale = Scale {
-    min: *range::BUS_DELAY_MS.start(),
-    max: *range::BUS_DELAY_MS.end(),
-    curve: Curve::Linear,
-    format: Format::Ms,
-};
 /// The stereo width of a channel.
 const STEREO_WIDTH: Scale = Scale {
     min: *range::STEREO_WIDTH.start(),
@@ -63,9 +57,6 @@ const STEREO_WIDTH: Scale = Scale {
     curve: Curve::Linear,
     format: Format::Percent,
 };
-/// The speed of sound, in metres per millisecond: a delay reads also as a
-/// distance.
-const METRES_PER_MS: f32 = 0.343;
 
 /// Strip colours: muted tones that read on graphite. The first is "none".
 pub const PALETTE: [Colour; 9] = [
@@ -151,6 +142,14 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
         Pos2::new(area.left(), top),
         area.width(),
     );
+    top = preamp::part(
+        ui,
+        cx,
+        show,
+        strip,
+        Pos2::new(area.left(), top),
+        area.width(),
+    );
     let right = Rect::from_min_max(
         Pos2::new(area.right() - SENDS - OUTPUT - space::S12, top),
         area.max,
@@ -187,7 +186,7 @@ pub fn kind_text(show: &Show, strip: StripRef) -> String {
                 format!(
                     "{} bus, {}, {} inputs",
                     bus.preset.default_name(),
-                    width_name(bus.width),
+                    bus.format.name(),
                     bus.profile.get()
                 )
             },
@@ -431,7 +430,7 @@ fn blocks(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, rect: Rect
         if response.double_clicked()
             && let Some(fx) = instance
         {
-            plugin::open_editor(cx, fx);
+            plugin::open_editor(cx, show, fx);
         }
         if !response.clicked() {
             continue;
@@ -471,7 +470,11 @@ fn input_block(ui: &Ui, cx: &Cx<'_>, show: &Show, strip: StripRef, rect: Rect) -
                 vec![
                     ("Trim", Scale::TRIM.label(ch.trim_db)),
                     ("Polarity", polarity.to_owned()),
-                    ("Align", Scale::ALIGN.label(ch.align_ms)),
+                    (
+                        "Align",
+                        Scale::align(cx.mirror.capabilities(), cx.view.delay.format(show.rate))
+                            .label(ch.align_ms),
+                    ),
                 ]
             },
         ),
@@ -651,8 +654,13 @@ fn insert_block(
     };
     block_content(ui, cx, inner, bottom, instance, look);
     match (state, instance) {
-        (SlotState::NotRunning, Some(fx)) => response.on_hover_text(placeholder_text(fx)),
-        (SlotState::NoRuntime, Some(fx)) => no_runtime_hover(cx, response, fx.id),
+        (SlotState::NotRunning, Some(fx)) => match cx.mirror.show() {
+            Some(show) => response.on_hover_text(placeholder_text(show, fx)),
+            None => response,
+        },
+        (SlotState::NoRuntime | SlotState::Fallback, Some(fx)) => {
+            no_runtime_hover(cx, response, fx.id)
+        }
         (SlotState::Disabled, Some(_)) => {
             response.on_hover_text("Disabled: it uses no DSP and adds no latency")
         }
@@ -1004,12 +1012,14 @@ fn input_page(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) {
     if channel.width == Width::Stereo {
         stereo_image(ui, cx, channel, id);
     }
+    delay_unit(ui, cx);
+    let scale = Scale::align(cx.mirror.capabilities(), cx.view.delay.format(show.rate));
     if let Some(value) = slider(
         ui,
         id.with("align"),
         "Alignment",
         channel.align_ms,
-        Scale::ALIGN,
+        scale,
         0.0,
         cx.online,
         None,
@@ -1082,8 +1092,73 @@ pub(crate) const fn mode_name(mode: StereoMode) -> &'static str {
     }
 }
 
-/// The input of a bus: trim and polarity of its sum, its delay (in ms, and
-/// the distance at the speed of sound), where its pre-fader sends are taken
+/// The unit of the channel delay and the bus delay, one choice for both,
+/// and for a distance the air temperature.
+fn delay_unit(ui: &mut Ui, cx: &mut Cx<'_>) {
+    let view = &mut cx.view.delay;
+    row(ui, "Delay unit", |ui| {
+        for unit in DelayUnit::ALL {
+            let on = view.unit == unit;
+            if toggle(ui, unit.symbol(), true, on, Token::Text, None).clicked() {
+                view.unit = unit;
+            }
+        }
+    });
+    if matches!(view.unit, DelayUnit::Metres | DelayUnit::Feet) {
+        if let Some(value) = slider(
+            ui,
+            Id::new("delay-temperature"),
+            "Air temperature",
+            view.temperature_c,
+            Scale::TEMPERATURE,
+            20.0,
+            true,
+            None,
+        ) {
+            view.temperature_c = value.round();
+        }
+        ui.add_space(space::S8);
+    }
+}
+
+/// The post-fader meter of a surround bus, one bar per channel with its
+/// label under it (`L`, `C`, `LFE`, …).
+fn channel_meters(ui: &mut Ui, cx: &Cx<'_>, strip: StripRef, format: lambda_model::BusFormat) {
+    let [_, _, post] = peaks(cx, strip, format.channels());
+    let labels = format.speakers();
+    #[allow(clippy::cast_precision_loss, reason = "at most 12 channels")]
+    let count = labels.len() as f32;
+    let width = ui.available_width().min(count * 28.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 96.0), Sense::hover());
+    let column = width / count;
+    for (index, speaker) in labels.iter().enumerate() {
+        #[allow(clippy::cast_precision_loss, reason = "at most 12 channels")]
+        let left = rect.left() + index as f32 * column;
+        let bar = Rect::from_min_max(
+            Pos2::new(left + column / 2.0 - 3.0, rect.top()),
+            Pos2::new(left + column / 2.0 + 3.0, rect.bottom() - LINE),
+        );
+        vertical_meter(
+            ui,
+            bar,
+            &post[index..=index.min(post.len().saturating_sub(1))],
+            cx.now,
+            cx.online,
+        );
+        paint_text(
+            ui,
+            Pos2::new(left + column / 2.0, rect.bottom()),
+            Align2::CENTER_BOTTOM,
+            speaker.label,
+            Role::Label,
+            Token::Dim,
+            column,
+        );
+    }
+}
+
+/// The input of a bus: trim and polarity of its sum, its delay (in the unit
+/// of [`delay_unit`]), where its pre-fader sends are taken
 /// (a pick sends `SetPreFaderPoint`), and follow pan for a stereo bus.
 fn bus_input(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus_id: BusId) {
     let Ok(bus) = show.bus(bus_id) else {
@@ -1105,13 +1180,18 @@ fn bus_input(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus_id: BusId) {
         cx.set(param(BusParam::Trim), ParamValue::Number(value));
     }
     ui.add_space(space::S8);
+    bus_format(ui, cx, show, bus_id, bus);
+    if bus.format.is_surround() {
+        channel_meters(ui, cx, StripRef::Bus(bus_id), bus.format);
+    }
+    ui.add_space(space::S8);
     row(ui, "Polarity", |ui| {
-        let sides: &[(&str, usize, BusParam)] = match bus.width {
-            Width::Mono => &[("Invert", 0, BusParam::InvertLeft)],
-            Width::Stereo => &[
+        let sides: &[(&str, usize, BusParam)] = match bus.format {
+            lambda_model::BusFormat::Stereo => &[
                 ("Invert L", 0, BusParam::InvertLeft),
                 ("Invert R", 1, BusParam::InvertRight),
             ],
+            _ => &[("Invert", 0, BusParam::InvertLeft)],
         };
         for (label, index, target) in sides {
             let on = bus.invert[*index];
@@ -1120,13 +1200,13 @@ fn bus_input(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus_id: BusId) {
             }
         }
     });
-    let metres = bus.delay_ms * METRES_PER_MS;
+    delay_unit(ui, cx);
     if let Some(value) = slider(
         ui,
         id.with("delay"),
-        &format!("Delay · {metres:.1} m"),
+        "Delay",
         bus.delay_ms,
-        BUS_DELAY,
+        Scale::bus_delay(cx.view.delay.format(show.rate)),
         0.0,
         cx.online,
         None,
@@ -1149,7 +1229,7 @@ fn bus_input(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus_id: BusId) {
             }
         }
     });
-    if bus.width == Width::Stereo {
+    if bus.format != lambda_model::BusFormat::Mono {
         row(ui, "Post-fader sends", |ui| {
             let on = bus.follow_pan;
             if toggle(ui, "Follow pan", cx.online, on, Token::Text, None)
@@ -1162,11 +1242,60 @@ fn bus_input(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus_id: BusId) {
     }
 }
 
+/// The format selector for a bus: shows the current format even if the
+/// linked engine does not support it, and warns when switching a bus with
+/// plug-ins to surround.
+fn bus_format(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus_id: BusId, bus: &lambda_model::Bus) {
+    let formats = cx.mirror.capabilities().map_or_else(
+        || lambda_model::BusFormat::ALL.to_vec(),
+        |caps| caps.bus_formats.clone(),
+    );
+    let has_plugins = (bus.inserts.iter().flatten())
+        .any(|id| show.fx(*id).is_ok_and(|fx| fx.kind == FxKind::Plugin));
+    row(ui, "Format", |ui| {
+        if !formats.contains(&bus.format) {
+            toggle(ui, bus.format.name(), false, true, Token::Warn, None)
+                .on_hover_text("Not supported by this engine");
+        }
+        for format in formats {
+            let on = bus.format == format;
+            let hint = if has_plugins && format.is_surround() && !bus.format.is_surround() {
+                "A new plan: the bus fades out and back in. Its plug-ins become placeholders."
+            } else {
+                "A new plan: the bus fades out and back in"
+            };
+            if toggle(ui, format.name(), cx.online, on, Token::Text, None)
+                .on_hover_text(hint)
+                .clicked()
+                && !on
+            {
+                cx.transact(vec![Edit::SetBusFormat {
+                    bus: bus_id,
+                    format,
+                }]);
+            }
+        }
+    });
+    if has_plugins && !bus.format.is_surround() {
+        note(
+            ui,
+            "Plug-ins do not run on surround formats; changing this bus to surround keeps them as placeholders.",
+            Token::Dim,
+        );
+    }
+}
+
 /// The sources of a bus: Mix, which puts the sends to the bus on the
 /// mixer's faders, and Add source; then each strip that sends to the bus,
 /// with its send. A click on a source's name selects that strip.
 fn bus_sources(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus: BusId) {
-    let Ok(stereo) = show.bus(bus).map(|bus| bus.width == Width::Stereo) else {
+    // A stereo or LCR bus takes the send pan.
+    let Ok(stereo) = show.bus(bus).map(|bus| {
+        matches!(
+            bus.format,
+            lambda_model::BusFormat::Stereo | lambda_model::BusFormat::Lcr
+        )
+    }) else {
         return;
     };
     let fed = sources(show, bus);
@@ -1203,6 +1332,7 @@ fn bus_sources(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus: BusId) {
             .map(|strip| strip.name().to_owned())
             .unwrap_or_default();
         send_controls(ui, cx, from, &send, &name, Some(from), stereo);
+        crate::screens::surround::send_controls(ui, cx, show, from, &send);
     }
 }
 
@@ -1248,11 +1378,11 @@ fn fx_page(
         });
         ui.add_space(space::S12);
     }
-    let running = cx.mirror.runs_fx(instance.kind);
+    let running = super::strip::runs_instance(cx, show, instance);
     if !running {
         note(
             ui,
-            &format!("Not running. {}", placeholder_text(instance)),
+            &format!("Not running. {}", placeholder_text(show, instance)),
             Token::Warn,
         );
         ui.add_space(space::S8);
@@ -1373,7 +1503,19 @@ fn sends(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, rect: Rect)
                 let name = show
                     .bus(send.bus)
                     .map_or_else(|_| "Missing bus".to_owned(), |bus| bus.name.clone());
-                send_controls(ui, cx, strip, send, &name, None, true);
+                let pan = show.bus(send.bus).is_ok_and(|bus| {
+                    matches!(
+                        bus.format,
+                        lambda_model::BusFormat::Stereo | lambda_model::BusFormat::Lcr
+                    )
+                });
+                send_controls(ui, cx, strip, send, &name, None, pan);
+                crate::screens::surround::send_controls(ui, cx, show, strip, send);
+            }
+            if let StripRef::Channel(id) = strip
+                && let Ok(channel) = show.channel(id)
+            {
+                crate::screens::object::controls(ui, cx, show, channel);
             }
         });
 }
@@ -1521,7 +1663,7 @@ fn output(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, rect: Rect
         Pos2::new(inner.left(), column.cursor().top() + space::S8),
         Pos2::new(inner.right(), inner.bottom() - controls),
     );
-    let [_, _, post] = peaks(cx, strip, view.width());
+    let [_, _, post] = peaks(cx, strip, usize::from(view.channels()));
     let (shown, moved) = fader(
         &column,
         cx,

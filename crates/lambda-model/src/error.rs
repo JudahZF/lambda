@@ -5,8 +5,8 @@ use minicbor::{Decode, Encode};
 
 use crate::edit::InsertSlot;
 use crate::id::{
-    BusId, ChannelId, FxId, GroupRef, LayerId, ObjectRef, SceneId, SoftKeyId, StreamId, StripRef,
-    TemplateId,
+    BusId, ChannelId, FxId, GroupRef, LayerId, ObjectRef, PreampId, RendererId, SceneId, SoftKeyId,
+    StreamId, StripRef, TemplateId,
 };
 use crate::param::ParamRef;
 use crate::patch::IoChannel;
@@ -405,4 +405,100 @@ pub enum ModelError {
     #[error("a scope rule for {0:?} is not valid")]
     #[n(58)]
     FxRule(#[n(0)] FxId),
+    /// The plug-in states of the show, each counted once for each instance
+    /// that holds it, have more bytes together than `MAX_SHOW_STATE_BYTES`.
+    #[error("the plug-in states of the show have {0} bytes together, too many")]
+    #[n(59)]
+    ShowStateSize(#[n(0)] u64),
+    /// The show has more metered taps than a show may hold, or names a tap
+    /// twice.
+    #[error("the show has {0} metered taps, or one twice")]
+    #[n(62)]
+    LoudnessTaps(#[n(0)] u32),
+    /// A loudness target or a true-peak limit is not finite or is out of
+    /// its range.
+    #[error("a loudness mark is out of range")]
+    #[n(63)]
+    LoudnessMark,
+    /// A preamp names a target that an earlier preamp names.
+    #[error("{0:?} names a target that another preamp names")]
+    #[n(79)]
+    PreampTarget(#[n(0)] PreampId),
+    /// A preamp value, or its value in a scene, is outside the model's
+    /// range (`lambda_model::preamp_range`).
+    #[error("a value of {0:?} is out of range")]
+    #[n(80)]
+    PreampRange(#[n(0)] PreampId),
+    /// The show has more alignment groups than a show may hold
+    /// ([`crate::MAX_ALIGNMENT_GROUPS`]).
+    #[error("the show has {0} alignment groups")]
+    #[n(69)]
+    TooManyAlignmentGroups(#[n(0)] u32),
+    /// A fixed group latency, in µs, is above
+    /// [`crate::MAX_FIXED_LATENCY_US`].
+    #[error("a fixed latency of {0} µs is out of range")]
+    #[n(70)]
+    FixedLatency(#[n(0)] u32),
+    /// No output patch entry starts at this output channel.
+    #[error("no output is patched at {0:?}")]
+    #[n(71)]
+    NotPatched(#[n(0)] IoChannel),
+    /// A name, label or note has more bytes than `MAX_TEXT_BYTES`: the
+    /// bytes of the longest one.
+    #[error("a text of the show has {0} bytes, too many")]
+    #[n(90)]
+    TextSize(#[n(0)] u32),
+    /// A client transaction holds a phantom power edit of this preamp and
+    /// another edit. Phantom power is a transaction of its own
+    /// ([`crate::check_phantom_alone`]).
+    #[error("phantom power of preamp {0:?} must be a transaction of its own")]
+    #[n(111)]
+    PhantomNotAlone(#[n(0)] PreampId),
+    /// A send from a surround bus to a bus whose format it cannot feed:
+    /// a surround bus sends only to a bus of its own format (channel for
+    /// channel) or to a mono or stereo bus (its fold to stereo).
+    #[error(
+        "a send from {from:?} cannot feed {to:?}: a surround bus sends only to its own format, a stereo bus or a mono bus"
+    )]
+    #[n(112)]
+    SendFormat {
+        /// The sending bus.
+        #[n(0)]
+        from: BusId,
+        /// The receiving bus.
+        #[n(1)]
+        to: BusId,
+    },
+    /// Two channels name the same object of a renderer.
+    #[error("two channels name object {number} of renderer {renderer:?}")]
+    #[n(133)]
+    ObjectTaken {
+        /// The renderer.
+        #[n(0)]
+        renderer: RendererId,
+        /// The object number.
+        #[n(1)]
+        number: u16,
+    },
+    /// The show has more than [`crate::MAX_RENDERERS`] renderers: the
+    /// count.
+    #[error("the show has {0} object renderers, too many")]
+    #[n(134)]
+    Renderers(#[n(0)] u32),
+    /// A preamp that is not a driver preamp has a link, a link names an
+    /// engine input twice, or it names more than
+    /// [`crate::MAX_PREAMP_LINK`].
+    #[error("the link of {0:?} is not valid")]
+    #[n(144)]
+    PreampLink(#[n(0)] PreampId),
+    /// Two preamps link to this engine input.
+    #[error("two preamps link to {0:?}")]
+    #[n(145)]
+    LinkTaken(#[n(0)] IoChannel),
+    /// A driver target names a driver that is not a package name, or a
+    /// device ID that is empty or longer than
+    /// [`crate::MAX_DRIVER_DEVICE_BYTES`].
+    #[error("the driver target of {0:?} is not valid")]
+    #[n(146)]
+    PreampDriver(#[n(0)] PreampId),
 }

@@ -46,6 +46,7 @@ fn add_bus(show: &mut Show, width: Width, output: u16) -> BusId {
     show.patch.outputs.push(OutputPatch {
         source: OutputSource::Bus(id),
         output: IoChannel(output),
+        group: None,
     });
     id
 }
@@ -87,6 +88,7 @@ fn a_mute_silences_a_pre_fader_send_but_not_its_pfl() {
     show.patch.outputs.push(OutputPatch {
         source: OutputSource::Cue,
         output: IoChannel(1),
+        group: None,
     });
     show.channels[0]
         .sends
@@ -254,4 +256,30 @@ fn every_strip_rule_is_bit_identical_for_any_worker_count() {
     assert!(one.iter().any(|bits| f32::from_bits(*bits) != 0.0));
     assert_eq!(render(2), one);
     assert_eq!(render(8), one);
+}
+
+/// The PC engine runs a channel alignment of 340 ms and states it in its
+/// capabilities. An impulse through a channel at 340 ms reaches the output
+/// 16 320 frames (340 ms at 48 kHz) after the declared latency, and nothing
+/// else plays.
+#[test]
+fn a_340_ms_channel_alignment_delays_an_impulse_by_16_320_frames() {
+    let mut show = new_show();
+    add_channel(&mut show, Width::Mono, 0);
+    let bus = add_bus(&mut show, Width::Mono, 0);
+    show.channels[0].align_ms = 340.0;
+    show.channels[0]
+        .sends
+        .push(BusSend::new(bus, Tap::PostFader));
+    let mut engine = offline(&show, 1, 1, 1);
+    assert_eq!(engine.control().capabilities().max_channel_delay_ms, 340.0);
+    let latency = usize::try_from(engine.control().latency()).unwrap();
+    let arrival = 16_320 + latency;
+    let mut input = Planar::new(1, arrival + 2 * usize::from(BLOCK));
+    input.channel_mut(0)[0] = 1.0;
+    let output = engine.render(&input);
+    let heard: Vec<usize> = (0..output.frames())
+        .filter(|&frame| output.channel(0)[frame] != 0.0)
+        .collect();
+    assert_eq!(heard, vec![arrival]);
 }

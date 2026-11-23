@@ -65,10 +65,11 @@ pub fn holds_keys(ctx: &egui::Context) -> bool {
         .is_some_and(|(focused, pass)| focused && pass + 1 >= ctx.cumulative_pass_nr())
 }
 
-/// The texture of one window and the picture version that it holds.
+/// The texture of one window and the picture stream and version that it holds.
 #[derive(Clone)]
 struct Uploaded {
     texture: TextureHandle,
+    stream: u64,
     seen: u64,
     linear: bool,
 }
@@ -179,7 +180,7 @@ fn paint_windows(
                 .map(|index| kept.swap_remove(index).1);
             Some((
                 window.window.id,
-                upload(&ctx, window, old, picture.version, linear)?,
+                upload(&ctx, window, old, picture.stream, picture.version, linear)?,
             ))
         })
         .collect();
@@ -225,6 +226,7 @@ fn upload(
     ctx: &egui::Context,
     window: &WindowPixels,
     kept: Option<Uploaded>,
+    stream: u64,
     version: u64,
     linear: bool,
 ) -> Option<Uploaded> {
@@ -242,7 +244,12 @@ fn upload(
     };
     let areas = kept
         .as_ref()
-        .filter(|kept| kept.linear == linear && kept.texture.size() == [width, height])
+        .filter(|kept| {
+            kept.stream == stream
+                && kept.seen <= version
+                && kept.linear == linear
+                && kept.texture.size() == [width, height]
+        })
         .and_then(|kept| window.changed_since(kept.seen));
     let texture = match (kept, areas) {
         (Some(mut kept), Some(areas)) => {
@@ -276,6 +283,7 @@ fn upload(
     };
     Some(Uploaded {
         texture,
+        stream,
         seen: version,
         linear,
     })

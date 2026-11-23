@@ -376,6 +376,7 @@ fn direct_output_budget_rejections_name_the_channel() {
         let patch = lambda_model::OutputPatch {
             source: OutputSource::Direct { channel: id, tap },
             output: lambda_model::IoChannel(0),
+            group: None,
         };
         let mut out = Vec::new();
         let response = engine.control.handle(
@@ -910,7 +911,11 @@ fn meters_read_the_installed_plan_once_for_all_clients_and_telemetry_has_a_caden
         );
     }
     let meters = engine.control.plans[0].meters();
-    meters.peak(meters.index(strip).unwrap(), MeterTap::Input, [0.5, 0.0]);
+    meters.peak(
+        meters.index(strip).unwrap(),
+        MeterTap::Input,
+        wide([0.5, 0.0]),
+    );
     let revision = engine.control.revision();
     request(
         &mut engine.control,
@@ -1449,7 +1454,11 @@ fn meter_intervals_drain_strips_without_subscribers() {
     let strip = StripRef::Channel(engine.control.show().channels[0].id);
     let now = Instant::now();
     let meters = engine.control.plans[0].meters();
-    meters.peak(meters.index(strip).unwrap(), MeterTap::Input, [1.0, 0.0]);
+    meters.peak(
+        meters.index(strip).unwrap(),
+        MeterTap::Input,
+        wide([1.0, 0.0]),
+    );
     engine.control.tick(now, &mut vec![]);
     engine.control.handle(
         Origin::Client(ClientId(1)),
@@ -1501,6 +1510,7 @@ fn unadmitted_start_keeps_the_show_runs_silence_and_recovers_after_an_edit() {
         show.patch.outputs.push(lambda_model::OutputPatch {
             source: OutputSource::Bus(bus_id),
             output: lambda_model::IoChannel(output),
+            group: None,
         });
     }
     show.buses.push(bus);
@@ -1620,6 +1630,7 @@ fn a_width_change_over_the_budget_keeps_the_running_plan_and_the_audio() {
             tap: lambda_model::DirectTap::PostFader,
         },
         output: lambda_model::IoChannel(0),
+        group: None,
     });
     let mut config = config(8, None);
     // Every op of the show is free, but a stereo strip needs more than the
@@ -1703,6 +1714,7 @@ fn preset_requests_are_answered_with_and_without_a_store() {
             bypass: false,
             plugin: None,
             disabled: false,
+            uncompensated: false,
         }),
     };
     let factory = factory_presets().next().unwrap();
@@ -2162,10 +2174,12 @@ fn listen_show() -> (Show, lambda_model::FxId) {
             tap: DirectTap::PostFader,
         },
         output: lambda_model::IoChannel(0),
+        group: None,
     });
     show.patch.outputs.push(OutputPatch {
         source: OutputSource::Cue,
         output: lambda_model::IoChannel(2),
+        group: None,
     });
     let fx = compressor.id;
     show.channels.extend([music, voice]);
@@ -2404,4 +2418,539 @@ fn enabling_an_fx_over_budget_is_refused_and_names_it() {
     assert_eq!(rejected.reasons[0].objects, [ObjectRef::Fx(id)]);
     assert_eq!(engine.control.show(), &show);
     assert_eq!(engine.control.plans.len(), 1, "the running plan stays");
+}
+
+/// Architecture section 6, "Plug-in states by reference": a stored show
+/// with a 4 MiB plug-in state loads; the running show and a client's
+/// snapshot hold the state by reference, far under one message; a fetch
+/// by hash gives the bytes back; a save writes them into the show file. A
+/// client edit names states by reference only.
+#[test]
+#[allow(clippy::too_many_lines, reason = "one walk through the state's paths")]
+fn a_show_with_a_large_plugin_state_loads_and_moves_by_reference() {
+    use lambda_model::{FxInstance, InsertSlot, PluginRef, PluginState};
+
+    let test = crate::store::test_support::TestStore::new();
+    let bytes: Vec<u8> = (0..4 * 1024 * 1024_u32)
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect();
+    let mut stored = empty_show();
+    let mut strip = channel("Keys");
+    let reference = PluginRef {
+        class_id: "565354416D7031746F6E650000000000".into(),
+        name: "Sampler".into(),
+        ..PluginRef::default()
+    };
+    let mut fx = FxInstance::plugin(FxId::generate(), Width::Mono, reference.clone());
+    fx.plugin.as_deref_mut().unwrap().state = PluginState::new(bytes.clone());
+    strip.inserts[0] = Some(fx.id);
+    stored.channels.push(strip);
+    stored.fx.push(fx.clone());
+    test.store.save(&stored).unwrap();
+
+    let mut engine = start(config(8, Some(test.store.clone())), empty_show(), ()).unwrap();
+    let control = &mut engine.control;
+    let now = Instant::now();
+    let load = request(control, Request::Show(ShowRequest::Load(stored.id)), now);
+    assert!(matches!(load, Response::Committed(_)), "{load:?}");
+    let state = &control
+        .show()
+        .fx(fx.id)
+        .unwrap()
+        .plugin
+        .as_ref()
+        .unwrap()
+        .state;
+    assert_eq!(state.bytes(), None, "the running show holds a reference");
+    let named = state.reference().unwrap();
+    assert_eq!(named.size, 4 * 1024 * 1024);
+    // A new session starts from the document, with the bytes.
+    let document = control.document();
+    let attached = &document.fx(fx.id).unwrap().plugin.as_ref().unwrap().state;
+    assert_eq!(attached.bytes().map(AsRef::as_ref), Some(&bytes[..]));
+
+    let client = ClientId(1);
+    let mut out = Vec::new();
+    let Response::Subscribed(subscribed) = control.handle(
+        Origin::Client(client),
+        Request::Subscribe(Subscribe {
+            state: StateMode::Snapshot,
+            ..Subscribe::default()
+        }),
+        now,
+        &mut out,
+    ) else {
+        panic!("a snapshot");
+    };
+    let snapshot = lambda_model::cbor::encode(&EngineMessage::Response(
+        lambda_protocol::RequestId(1),
+        Box::new(Response::Subscribed(subscribed)),
+    ));
+    assert!(snapshot.len() < 16 * 1024, "{} bytes", snapshot.len());
+
+    let mut fetched = Vec::new();
+    loop {
+        let get = PluginRequest::GetState {
+            state: named.hash,
+            offset: fetched.len() as u64,
+        };
+        let Response::StateChunk(chunk) = request(control, Request::Plugin(get), now) else {
+            panic!("a chunk");
+        };
+        assert!(chunk.data.len() <= MAX_CHUNK);
+        fetched.extend(chunk.data);
+        if fetched.len() as u64 == chunk.total {
+            break;
+        }
+    }
+    assert_eq!(fetched, bytes);
+
+    let renamed = Request::Transaction(Transaction {
+        base: control.revision(),
+        edits: vec![Edit::RenameShow("Saved".into())],
+    });
+    assert!(matches!(
+        request(control, renamed, now),
+        Response::Accepted(_)
+    ));
+    assert_eq!(
+        request(control, Request::Show(ShowRequest::Save), now),
+        Response::Done
+    );
+    let file = test.store.load(stored.id).unwrap();
+    let kept = &file.fx(fx.id).unwrap().plugin.as_ref().unwrap().state;
+    assert_eq!(
+        kept.bytes().map(AsRef::as_ref),
+        Some(&bytes[..]),
+        "the file is complete"
+    );
+
+    // One path: bytes in an edit fail; a reference the engine lacks fails;
+    // a reference the engine has (a paste) works.
+    let slot = InsertSlot {
+        strip: StripRef::Channel(control.show().channels[0].id),
+        index: 1,
+    };
+    let create = |state: PluginState, base| {
+        let mut copy = fx.clone();
+        copy.id = FxId::generate();
+        copy.plugin.as_deref_mut().unwrap().state = state;
+        Request::Transaction(Transaction {
+            base,
+            edits: vec![Edit::CreateFx { fx: copy, slot }],
+        })
+    };
+    let base = control.revision();
+    let inline = create(PluginState::new(vec![1, 2, 3]), base);
+    assert_eq!(
+        request(control, inline, now),
+        Response::Failed(Failure::Unsupported)
+    );
+    let unknown = PluginState::named(lambda_model::StateRef::of(&[1, 2, 3]));
+    assert_eq!(
+        request(control, create(unknown, base), now),
+        Response::Failed(Failure::StateNotFound)
+    );
+    let paste = request(control, create(PluginState::named(named), base), now);
+    assert!(matches!(paste, Response::Accepted(_)), "{paste:?}");
+}
+
+/// A plug-in instance on a new mono channel of `show`, in its first insert.
+fn plugin_on_channel(show: &mut Show, state: PluginState) -> FxId {
+    use lambda_model::{FxInstance, PluginRef};
+
+    let mut strip = channel("Keys");
+    let mut fx = FxInstance::plugin(
+        FxId::generate(),
+        Width::Mono,
+        PluginRef {
+            class_id: "565354416D7031746F6E650000000000".into(),
+            name: "Sampler".into(),
+            ..PluginRef::default()
+        },
+    );
+    fx.plugin.as_deref_mut().unwrap().state = state;
+    strip.inserts[0] = Some(fx.id);
+    show.channels.push(strip);
+    let id = fx.id;
+    show.fx.push(fx);
+    id
+}
+
+/// Review finding 1: a show with five different 16 MiB states (more than
+/// the recent store holds) loads, starts and is followed with every state:
+/// a state that a change names is kept from the moment it enters the
+/// store, so none is dropped before the show names it.
+#[test]
+fn every_state_of_a_large_show_stays_on_load_start_and_follow() {
+    let test = crate::store::test_support::TestStore::new();
+    let mut stored = empty_show();
+    let mut hashes = Vec::new();
+    for n in 0..5_u8 {
+        let state = PluginState::new(vec![n; MAX_PLUGIN_STATE_BYTES]);
+        hashes.push(state.reference().unwrap());
+        plugin_on_channel(&mut stored, state);
+    }
+    const { assert!(5 * MAX_PLUGIN_STATE_BYTES > crate::store::RECENT_STATE_BYTES) };
+    test.store.save(&stored).unwrap();
+
+    let mut engine = start(config(8, Some(test.store.clone())), empty_show(), ()).unwrap();
+    let now = Instant::now();
+    let load = request(
+        &mut engine.control,
+        Request::Show(ShowRequest::Load(stored.id)),
+        now,
+    );
+    assert!(matches!(load, Response::Committed(_)), "{load:?}");
+    for reference in &hashes {
+        assert!(engine.control.states.bytes(reference).is_some(), "loaded");
+    }
+    let document = engine.control.states.document(engine.control.show());
+    assert!(document.is_ok(), "autosave can write the whole show");
+
+    // A restart starts from the document.
+    let restarted = start(config(8, None), document.unwrap(), ()).unwrap();
+    for reference in &hashes {
+        assert!(
+            restarted.control.states.bytes(reference).is_some(),
+            "restarted"
+        );
+    }
+
+    // An engine that follows fetches the states one by one.
+    let mut follower = engine_without_store();
+    for n in 0..5_u8 {
+        follower.control.put_state(vec![n; MAX_PLUGIN_STATE_BYTES]);
+    }
+    let snapshot = Change::Show(Box::new(engine.control.show().clone()));
+    assert_eq!(follower.control.missing_states(&snapshot), Ok(Vec::new()));
+    let applied = follower.control.follow(snapshot, now, &mut Vec::new());
+    assert!(matches!(applied, Response::Committed(_)), "{applied:?}");
+    for reference in &hashes {
+        assert!(
+            follower.control.states.bytes(reference).is_some(),
+            "followed"
+        );
+    }
+}
+
+fn engine_without_store() -> Engine {
+    engine(empty_show(), 8)
+}
+
+/// Review finding 3: a reference names bytes by hash and size. An edit
+/// that names an uploaded state with another size fails, so no follower
+/// is left with a reference that it cannot fetch.
+#[test]
+fn a_reference_with_the_wrong_size_is_refused() {
+    use lambda_model::{FxInstance, InsertSlot, PluginRef, StateRef};
+
+    let mut show = empty_show();
+    show.channels.push(channel("Keys"));
+    let strip = StripRef::Channel(show.channels[0].id);
+    let mut engine = engine(show, 8);
+    let now = Instant::now();
+    let bytes = vec![4; 4096];
+    let put = Request::Plugin(PluginRequest::PutState(Chunk {
+        offset: 0,
+        total: bytes.len() as u64,
+        data: bytes,
+    }));
+    let Response::PluginState(uploaded) = request(&mut engine.control, put, now) else {
+        panic!("the reference");
+    };
+    let reference = uploaded.reference().unwrap();
+    let create = |state: StateRef| {
+        let mut fx = FxInstance::plugin(
+            FxId::generate(),
+            Width::Mono,
+            PluginRef {
+                class_id: "565354416D7031746F6E650000000000".into(),
+                name: "Sampler".into(),
+                ..PluginRef::default()
+            },
+        );
+        fx.plugin.as_deref_mut().unwrap().state = PluginState::named(state);
+        Request::Transaction(Transaction {
+            base: Revision(0),
+            edits: vec![Edit::CreateFx {
+                fx,
+                slot: InsertSlot { strip, index: 0 },
+            }],
+        })
+    };
+    let wrong = StateRef {
+        size: 1,
+        ..reference
+    };
+    assert_eq!(
+        request(&mut engine.control, create(wrong), now),
+        Response::Failed(Failure::StateNotFound)
+    );
+    assert!(matches!(
+        request(&mut engine.control, create(reference), now),
+        Response::Accepted(_)
+    ));
+}
+
+/// Review finding 4: the guard bounds the snapshot for every later value
+/// change. Plug-in values that enter at half precision and then all change
+/// to values that need single precision never make the snapshot pass one
+/// message.
+#[test]
+fn widening_every_value_never_makes_the_show_unsendable() {
+    use lambda_model::PluginParamId;
+
+    let mut show = empty_show();
+    let fx = plugin_on_channel(&mut show, PluginState::default());
+    let mut engine = engine(show, 8);
+    let control = &mut engine.control;
+    control.limits.message = lambda_model::cbor::wide_len(control.show()) + 2000;
+    let now = Instant::now();
+    let target = |n: u32| ParamRef::Plugin(fx, PluginParamId(100_000 + n));
+    let mut added = 0;
+    loop {
+        let response = request(
+            control,
+            Request::Set(vec![set(target(added), ParamValue::Number(0.5))]),
+            now,
+        );
+        match response {
+            Response::Committed(_) => added += 1,
+            Response::Rejected(rejected) => {
+                assert_eq!(rejected.reasons[0].limit, Limit::Message);
+                assert_eq!(rejected.reasons[0].objects, [ObjectRef::Fx(fx)]);
+                break;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(added > 50, "{added} values");
+    for n in 0..added {
+        let widen = set(target(n), ParamValue::Number(0.1));
+        assert!(matches!(
+            request(control, Request::Set(vec![widen]), now),
+            Response::Committed(_)
+        ));
+    }
+    let snapshot = lambda_model::cbor::encoded_len(control.show()) + ENVELOPE_BYTES;
+    assert!(
+        snapshot <= control.limits.message,
+        "{snapshot} > {}",
+        control.limits.message
+    );
+}
+
+/// Review finding 5: Save As passes the same guard as every other commit,
+/// and a show's name is bounded. A name that would make the show too
+/// large for one message, or that is over the text limit, changes nothing
+/// and stores nothing.
+#[test]
+fn save_as_passes_the_message_guard_and_the_text_limit() {
+    let test = crate::store::test_support::TestStore::new();
+    let mut engine = start(config(8, Some(test.store.clone())), empty_show(), ()).unwrap();
+    let control = &mut engine.control;
+    let now = Instant::now();
+    let before = control.show().clone();
+    let save_as = |name: String| Request::Show(ShowRequest::SaveAs { name });
+    let long = request(
+        control,
+        save_as("n".repeat(lambda_model::MAX_TEXT_BYTES + 1)),
+        now,
+    );
+    assert!(
+        matches!(
+            long,
+            Response::Invalid {
+                error: ModelError::TextSize(_),
+                ..
+            }
+        ),
+        "{long:?}"
+    );
+    control.limits.message = lambda_model::cbor::wide_len(control.show()) + 1000;
+    let large = request(control, save_as("n".repeat(2000)), now);
+    assert!(
+        matches!(&large, Response::Rejected(rejected) if rejected.reasons[0].limit == Limit::Message),
+        "{large:?}"
+    );
+    assert_eq!(control.show(), &before);
+    assert_eq!(control.revision(), Revision(0));
+    assert!(test.store.list().unwrap().is_empty(), "nothing stored");
+    assert!(matches!(
+        request(control, save_as("Short".into()), now),
+        Response::Committed(_)
+    ));
+}
+
+/// Review finding 9: partial uploads share one budget, and an upload that
+/// stops expires. A refused or expired upload gets a clear failure, and
+/// its share goes to the next upload.
+#[test]
+fn partial_uploads_share_one_budget_and_expire() {
+    let mut engine = engine_without_store();
+    let control = &mut engine.control;
+    control.limits.uploads = 1000;
+    let now = Instant::now();
+    let put = |control: &mut EngineControl, client: u64, offset: u64, now: Instant| {
+        control.handle(
+            Origin::Client(ClientId(client)),
+            Request::Plugin(PluginRequest::PutState(Chunk {
+                offset,
+                total: 600,
+                data: vec![1; 100],
+            })),
+            now,
+            &mut Vec::new(),
+        )
+    };
+    assert_eq!(put(control, 1, 0, now), Response::Done);
+    assert_eq!(
+        put(control, 2, 0, now),
+        Response::Failed(Failure::UploadBusy)
+    );
+    control.tick(now + UPLOAD_EXPIRY, &mut Vec::new());
+    assert_eq!(
+        put(control, 1, 100, now + UPLOAD_EXPIRY),
+        Response::Failed(Failure::UploadExpired)
+    );
+    assert_eq!(put(control, 2, 0, now + UPLOAD_EXPIRY), Response::Done);
+}
+
+/// Architecture 8.10: a client's phantom power edit is a transaction of
+/// its own, so the host can tell it from every other change of the show.
+/// With another edit it is refused and changes nothing; alone it commits.
+#[test]
+fn a_phantom_edit_with_other_edits_is_refused() {
+    let mut engine = start(config(8, None), empty_show(), ()).unwrap();
+    let control = &mut engine.control;
+    let now = Instant::now();
+    let id = lambda_model::PreampId::generate();
+    let added = request(
+        control,
+        Request::Transaction(Transaction {
+            base: Revision(0),
+            edits: vec![Edit::AddPreamp(lambda_model::Preamp {
+                id,
+                target: lambda_model::PreampTarget::Local {
+                    device: "stage".into(),
+                    input: 0,
+                },
+                values: lambda_model::PreampValues::default(),
+                link: Vec::new(),
+            })],
+        }),
+        now,
+    );
+    let done =
+        |response: &Response| matches!(response, Response::Committed(_) | Response::Accepted(_));
+    assert!(done(&added), "{added:?}");
+    let set = |value| Edit::SetPreamp { preamp: id, value };
+    let phantom = set(lambda_model::PreampValue::Phantom(true));
+    let both = Request::Transaction(Transaction {
+        base: control.revision(),
+        edits: vec![set(lambda_model::PreampValue::Gain(20.0)), phantom.clone()],
+    });
+    let before = control.show().clone();
+    assert!(
+        matches!(
+            request(control, both, now),
+            Response::Invalid {
+                error: ModelError::PhantomNotAlone(refused),
+                ..
+            } if refused == id
+        ),
+        "a phantom edit with a gain edit is refused"
+    );
+    assert_eq!(control.show(), &before);
+    let alone = Request::Transaction(Transaction {
+        base: control.revision(),
+        edits: vec![phantom],
+    });
+    assert!(done(&request(control, alone, now)));
+    assert!(control.show().preamp(id).unwrap().values.phantom);
+}
+
+/// Edits of the metered taps and their marks make no plan (architecture
+/// section 5.2): the plan ID stays, the new tap is metered from a request
+/// to the running plan, and a show that is not admitted still takes them
+/// (before, they compiled a plan and the show could refuse them).
+#[test]
+fn loudness_edits_make_no_plan() {
+    let mut show = show_with_channel(channel("One"));
+    let id = show.channels[0].id;
+    show.patch.inputs.push(lambda_model::InputPatch {
+        channel: id,
+        side: SourceSide::A,
+        input: lambda_model::IoChannel(0),
+    });
+    let mut engine = engine(show, 16);
+    let now = Instant::now();
+    let tap = lambda_model::LoudnessTap {
+        strip: lambda_model::StripRef::Channel(id),
+        tap: MeterTap::Input,
+    };
+    let marks = lambda_model::LoudnessMarks {
+        target_lufs: Some(-23.0),
+        true_peak_db: Some(-1.0),
+    };
+    let plan = engine.control.plans.back().unwrap().id();
+    let next = engine.control.next_plan;
+    for edit in [
+        Edit::SetLoudnessTap { tap, on: true },
+        Edit::SetLoudnessMarks(marks),
+    ] {
+        let base = engine.control.revision;
+        let response = request(
+            &mut engine.control,
+            Request::Transaction(Transaction {
+                base,
+                edits: vec![edit],
+            }),
+            now,
+        );
+        assert!(matches!(response, Response::Accepted(_)), "{response:?}");
+    }
+    assert_eq!(engine.control.next_plan, next);
+    assert_eq!(engine.control.plans.back().unwrap().id(), plan);
+    assert!(engine.control.pending_plans.is_empty());
+    let input = [0.5; 128];
+    let (mut left, mut right) = ([0.0; 128], [0.0; 128]);
+    for block in 0..8_u64 {
+        engine
+            .io
+            .process_planar(&[&input, &input], &mut [&mut left, &mut right]);
+        assert_eq!(engine.lead.step(), Step::Ran);
+        engine
+            .control
+            .tick(now + Duration::from_millis(block), &mut vec![]);
+    }
+    let meter = engine.control.metered.meters(&[tap]).remove(0);
+    assert!(meter.true_peak_max[0] > -7.0, "{meter:?}");
+
+    // A show that is not admitted takes the edits too, and stays so.
+    let costly = show_with_channel(channel("Too costly"));
+    let mut config = config(8, None);
+    let ops = HashMap::from([(Op::Strip(Width::Mono), 1_000_000_000)]);
+    config.costs = CostModel::measured(config.plan.rate, config.plan.block, ops, vec![0]);
+    let mut engine = start(config, costly, ()).unwrap();
+    assert!(engine.control.unadmitted().is_some());
+    let base = engine.control.revision;
+    let response = request(
+        &mut engine.control,
+        Request::Transaction(Transaction {
+            base,
+            edits: vec![Edit::SetLoudnessMarks(marks)],
+        }),
+        now,
+    );
+    assert!(matches!(response, Response::Accepted(_)), "{response:?}");
+    assert!(engine.control.unadmitted().is_some());
+}
+
+/// Two peaks in the meter's channel order, padded with zeros.
+fn wide(peaks: [f32; 2]) -> [f32; lambda_dsp::MAX_BUS_CHANNELS] {
+    let mut out = [0.0; lambda_dsp::MAX_BUS_CHANNELS];
+    out[..2].copy_from_slice(&peaks);
+    out
 }

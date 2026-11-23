@@ -22,7 +22,7 @@ mod model;
 
 use std::num::NonZeroU16;
 
-use lambda_dsp::{FxKind, Width};
+use lambda_dsp::{BusFormat, FxKind, Width};
 use lambda_model::BusProfile;
 
 pub(crate) use admit::admit_layout;
@@ -32,6 +32,9 @@ pub use model::{CalibrationError, CostModel};
 
 /// The bus input profiles that the PC engine runs.
 pub const BUS_PROFILES: &[BusProfile] = BusProfile::ALL;
+
+/// The bus formats that the PC engine runs (capabilities key 41).
+pub const BUS_FORMATS: &[BusFormat] = &BusFormat::ALL;
 
 /// One unit of DSP work that the cost model prices. Each op runs one block
 /// at the model's rate and block size.
@@ -62,6 +65,37 @@ pub enum Op {
     /// Talkback: one block of its input through its level and on ramps.
     /// The sum into each destination bus is one mono [`Op::Source`].
     Talkback,
+    /// An op on a bus with more than two channels, for that many channels.
+    /// It has no entry in the cost table: [`CostModel::op_ns`] prices it at
+    /// the count times the per-channel cost of the op, the larger of its
+    /// mono cost and half its stereo cost. A surround stage runs the same
+    /// per-channel primitives as the mono and stereo ops, so no channel
+    /// costs less than the cheaper of the two measured per-channel costs;
+    /// taking the larger keeps the price from being optimistic.
+    Wide(WideOp, u16),
+}
+
+/// The base op of an [`Op::Wide`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WideOp {
+    /// [`Op::Strip`].
+    Strip,
+    /// [`Op::BusInput`].
+    BusInput,
+    /// [`Op::Source`]: a source channel into a bus channel, a fold, an
+    /// output channel.
+    Source,
+}
+
+impl WideOp {
+    /// The measured op of this kind at `width`.
+    pub const fn at(self, width: Width) -> Op {
+        match self {
+            Self::Strip => Op::Strip(width),
+            Self::BusInput => Op::BusInput(width),
+            Self::Source => Op::Source(width),
+        }
+    }
 }
 
 /// `count` times one op.

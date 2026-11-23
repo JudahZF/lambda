@@ -1,6 +1,7 @@
 //! Versioned Lambda show model: channels, buses, inserts, FX instances,
 //! patch, cue bus, DCA and mute groups, scenes, AES67 streams, layers,
-//! soft keys, the signal generator and talkback.
+//! soft keys, the signal generator, talkback, remote preamps and object
+//! renderers.
 //!
 //! - [`Show`] is the show document. [`load_show`] reads one of any
 //!   supported format version; [`cbor::encode`] writes one.
@@ -31,10 +32,13 @@ mod groups;
 #[macro_use]
 mod id;
 mod layer;
+mod loudness;
 mod migrate;
 mod param;
 mod patch;
+mod preamp;
 mod preset;
+mod renderer;
 mod scene;
 mod show;
 mod signals;
@@ -56,24 +60,38 @@ pub use edit::{Change, Edit, InsertSlot};
 pub use error::ModelError;
 pub use fx::{
     FxInstance, KeySource, MAX_CLASS_ID_BYTES, MAX_LATENCY_RESERVE, MAX_PLUGIN_STATE_BYTES,
-    ParamValues, PluginFx, PluginParamId, PluginPlatform, PluginRef, PluginValues,
+    MAX_SHOW_STATE_BYTES, ParamValues, PluginFx, PluginParamId, PluginPlatform, PluginRef,
+    PluginState, PluginValues, StateHash, StateRef,
 };
 pub use groups::{Dca, MAX_DCAS, MAX_MUTE_GROUPS, MuteGroup, SoloMode, combined_fader_db};
 pub use id::{
-    BusId, ChannelId, DcaId, FxId, GroupRef, LayerId, MuteGroupId, ObjectRef, SceneId, ShowId,
-    SoftKeyId, StreamId, StripRef, TemplateId,
+    AlignmentGroupId, BusId, ChannelId, DcaId, FxId, GroupRef, LayerId, MuteGroupId, ObjectRef,
+    PreampId, RendererId, SceneId, ShowId, SoftKeyId, StreamId, StripRef, TemplateId,
 };
 pub use layer::{Layer, LayerItem, LayerSize, Layers, MAX_LAYER_COLUMNS, MAX_LAYERS};
+pub use loudness::{
+    LOUDNESS_TARGET_LUFS, Loudness, LoudnessMarks, LoudnessTap, MAX_LOUDNESS_TAPS, MeterTap,
+    TRUE_PEAK_LIMIT_DB,
+};
 pub use migrate::{LoadError, load_show};
 pub use param::{
-    BusParam, ChannelParam, CueParam, MAX_RAMP_MS, ParamGroup, ParamRef, ParamSet, ParamValue,
-    Ramp, SendParam, ValueSpec, range,
+    BusParam, ChannelParam, CueParam, MAX_RAMP_MS, POSITION_PARAMS, ParamGroup, ParamRef, ParamSet,
+    ParamValue, Ramp, SendParam, ValueSpec, range, send_position,
 };
-pub use patch::{DirectTap, InputPatch, IoChannel, OutputPatch, OutputSource, Patch};
+pub use patch::{
+    AlignmentGroup, DirectTap, InputPatch, IoChannel, MAX_ALIGNMENT_GROUPS, MAX_FIXED_LATENCY_US,
+    OutputPatch, OutputSource, Patch,
+};
+pub use preamp::{
+    LevelChange, MAX_DRIVER_DEVICE_BYTES, MAX_DRIVER_NAME_BYTES, MAX_PREAMP_LINK, Preamp,
+    PreampSetting, PreampTarget, PreampValue, PreampValues, check_phantom_alone,
+    range as preamp_range,
+};
 pub use preset::{
     MAX_PRESET_BYTES, MAX_PRESET_NAME_BYTES, Preset, PresetBody, PresetError, PresetFx, PresetId,
     PresetInput, PresetKind, PresetLabel, StripPreset, factory_preset, factory_presets,
 };
+pub use renderer::{ADM_OSC_PORT, ChannelObject, MAX_RENDERERS, Renderer, RendererProtocol};
 pub use scene::{
     GroupSet, RecallPlan, RecallScope, Scene, ScenePointers, ScopeRule, Setting, StripSet,
 };
@@ -82,12 +100,15 @@ pub use signals::{Generator, GeneratorParam, Signal, Talkback, TalkbackParam};
 pub use softkey::{MAX_SOFT_KEYS, SoftKey, SoftKeyAction};
 pub use starter::{STANDARD_TEMPLATE, Starter, standard_template};
 pub use strip::{
-    Bus, BusPreset, BusProfile, BusSend, Channel, Colour, PreFaderPoint, STRIP_INSERTS, Solo,
-    SourceSide, Strip, Tap, channel_count,
+    Bus, BusPreset, BusProfile, BusSend, Channel, Colour, Position, PreFaderPoint, STRIP_INSERTS,
+    Solo, SourceSide, Strip, Tap, channel_count, format_channels,
 };
 pub use template::{ChannelTemplate, MAX_TEMPLATE_INSERTS, TemplateFx};
+pub use validate::MAX_TEXT_BYTES;
 
 /// The `lambda-dsp` types that the model uses in its public API.
 pub use lambda_dsp::base::StereoMode;
 pub use lambda_dsp::generator::GeneratorKind;
-pub use lambda_dsp::{FxKind, ParamDesc, ParamId, ParamKind, SampleRate, Taper, Unit, Width};
+pub use lambda_dsp::{
+    BusFormat, FxKind, ParamDesc, ParamId, ParamKind, SampleRate, Taper, Unit, Width,
+};

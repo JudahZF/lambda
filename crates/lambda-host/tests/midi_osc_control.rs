@@ -162,6 +162,7 @@ fn show() -> Show {
         scope,
         notes: String::new(),
         locked: false,
+        preamps: Vec::new(),
     });
     show
 }

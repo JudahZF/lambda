@@ -153,6 +153,7 @@ fn rack_edits(racks: &[Vec<FxInstance>]) -> (Vec<Edit>, Vec<ChannelId>) {
                 tap: DirectTap::PostFader,
             },
             output: input,
+            group: None,
         }));
     }
     (edits, ids)
@@ -636,7 +637,7 @@ fn over_limit_rack_shows_are_refused_with_a_reason() {
             PluginSettings {
                 cores: vec![0],
                 max_workers: 1,
-                table: None,
+                ..PluginSettings::default()
             }
             .save(&paths)
             .unwrap();

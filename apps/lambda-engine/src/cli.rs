@@ -17,7 +17,8 @@ Usage:
       [--aes67-interface IPv4[/PREFIX]] [--aes67-master on|off] [--aes67-priority1 N]
       [--role standalone|main|backup] [--group N] [--peer HOST[:PORT]]
       [--plugin-cores LIST] [--plugin-workers N] [--qualify PLATFORM:BLOCK:FLOOR_US ...]
-      [--web DIR]
+      [--plugin-costs REPORT | --plugin-costs-force REPORT]
+      [--web DIR] [--fake-preamps N] [--phonon-draft on|off]
   lambda-engine pair [--data-dir D]
   lambda-engine pair-peer --code DDDDDD [--data-dir D]
   lambda-engine hand-over [--data-dir D]
@@ -26,6 +27,8 @@ Usage:
   lambda-engine devices
   lambda-engine midi
   lambda-engine render --show S --input in.wav --output out.wav [--workers N]
+  lambda-engine plugins check DIR [--report FILE] [--block 32,64,128] [--rate HZ]
+      [--blocks N] [--timeout SECONDS]
 
 serve runs until Ctrl-C or SIGTERM. In an interactive terminal it prints each new
 pairing code. Under systemd it reports readiness and sends watchdog keep-alives.
@@ -55,16 +58,36 @@ system places the workers, and the default DSP pool leaves one more core for the
 --plugin-workers caps the worker processes of a show (16 by default). Each --qualify
 row qualifies native, windows or mixed racks at a block size with a window floor in
 microseconds; the rows replace the default table. serve prints the table in use.
+--plugin-costs imports the plug-in times of a plugins check report (its JSON, at most
+8 MiB, from this machine: the same CPU model and count) as imported costs: admission
+then counts them, and a rack that they do not fit is refused. --plugin-costs-force
+imports a report of another machine too; its costs are marked foreign. A plug-in that
+runs alone in a rack gets a learned cost from the running engine: it is advisory, never
+refuses a show, and the host warns when it does not fit. Clear costs in Setup, Plug-ins.
 Install plug-ins from the console or over SSH: on Linux into ~/.vst3 of the engine's
 user or the Wine prefix in the data directory, on macOS into /Library/Audio/Plug-Ins/VST3
 or ~/Library/Audio/Plug-Ins/VST3. Then restart serve. These options are saved too.
 --web DIR serves the web client (a directory with index.html and its WebAssembly build)
 on the control port: open https://HOST:PORT/ in a browser. It is not saved.
+--fake-preamps N is a development option: N fake remote preamps (Phonon's ranges) on
+the first N inputs, so that the preamp controls can be tried with no hardware. It is
+not saved.
+--phonon-draft on is a development option: on the Tunnel clock, the host controls Phonon
+preamps over the Tunnel product channel with Lambda's draft schema (namespace 6, not yet
+accepted by Tunnel or Phonon; docs/preamp-phonon-draft.md). It is off by default, runs
+beside --fake-preamps and the preamp drivers, and is not saved.
 protect sets the group on the Tunnel master once, from either engine, as that engine's
 user: with --peer-endpoint, the other engine's Lambda outputs ID, which protect with
 no options prints on that engine. It keeps the system's other groups. Without --master
 it finds the master by mDNS on the Tunnel interface.
 calibrate replaces the cost table for the configured device and format.
+plugins check scans the .vst3 bundles in DIR (only DIR) and checks each plug-in class
+in its own rack, with no audio device: the scan, the load, one block of audio, the
+latency, the state size and a save and restore, the editor (Linux, on a private
+display) and the worker's time for a block at each --block size (default 64) and
+--rate (48000 or 96000, default 48000), over --blocks N blocks (default 2000). Each
+plug-in has --timeout seconds (default 120). It prints a table and writes a JSON
+report to --report. It exits with 0 when the check ran, also when plug-ins failed.
 render writes 32-bit float WAV at the show's rate. It keeps the input duration,
 including the engine's leading latency; it does not drain effect tails.
 LAMBDA_DATA_DIR overrides the default data directory.";
@@ -72,7 +95,8 @@ LAMBDA_DATA_DIR overrides the default data directory.";
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
     Help,
-    Serve(Serve),
+    /// Boxed: the serve options are much larger than the other commands.
+    Serve(Box<Serve>),
     Pair(DataDir),
     PairPeer(DataDir, String),
     HandOver(DataDir),
@@ -81,6 +105,18 @@ pub(crate) enum Command {
     Devices,
     Midi,
     Render(Render),
+    PluginsCheck(PluginsCheck),
+}
+
+/// `plugins check`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PluginsCheck {
+    pub folder: PathBuf,
+    pub report: Option<PathBuf>,
+    pub blocks: Vec<u16>,
+    pub rate: u32,
+    pub block_count: u32,
+    pub timeout_seconds: u64,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -98,7 +134,14 @@ pub(crate) struct Serve {
     pub plugin_cores: Option<Vec<usize>>,
     pub plugin_workers: Option<u16>,
     pub qualify: Vec<lambda_host::plugin_settings::QualifiedBlock>,
+    /// A `plugins check` report to import, and true to import it also
+    /// from another machine (`--plugin-costs-force`).
+    pub plugin_costs: Option<(PathBuf, bool)>,
     pub web: Option<PathBuf>,
+    /// Development only: fake preamps on the first inputs.
+    pub fake_preamps: Option<u16>,
+    /// Development only: the draft Phonon backend on the Tunnel clock.
+    pub phonon_draft: Option<bool>,
 }
 
 /// `protect`: without `peer`, print this engine's outputs endpoint.
@@ -131,7 +174,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
         return Ok(Command::Help);
     }
     match command.to_str() {
-        Some("serve") => parse_serve(args).map(Command::Serve),
+        Some("serve") => parse_serve(args).map(|serve| Command::Serve(Box::new(serve))),
         Some("calibrate") => parse_data_dir(args, "calibrate").map(Command::Calibrate),
         Some("pair") => parse_data_dir(args, "pair").map(Command::Pair),
         Some("hand-over") => parse_data_dir(args, "hand-over").map(Command::HandOver),
@@ -212,11 +255,76 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
                 workers: workers.unwrap_or(NonZeroU16::MIN),
             }))
         }
+        Some("plugins") => parse_plugins(args).map(Command::PluginsCheck),
         _ => Err(format!(
             "unknown command or extra arguments: {}",
             command.to_string_lossy()
         )),
     }
+}
+
+fn parse_plugins(mut args: VecDeque<OsString>) -> Result<PluginsCheck, String> {
+    if args.pop_front().is_none_or(|command| command != "check") {
+        return Err("plugins needs a command: plugins check DIR".into());
+    }
+    let folder = args
+        .pop_front()
+        .filter(|folder| !folder.to_string_lossy().starts_with("--"))
+        .ok_or("plugins check needs a folder: plugins check DIR")?;
+    let (mut report, mut blocks, mut rate, mut count, mut timeout) = (None, None, None, None, None);
+    while let Some(flag) = args.pop_front() {
+        let value = value(&mut args, &flag)?;
+        let text = value.to_str().unwrap_or_default();
+        match flag.to_str() {
+            Some("--report") => unique(&mut report, PathBuf::from(&value), "--report")?,
+            Some("--block") => {
+                let sizes = (text.split(','))
+                    .map(|size| size.trim().parse::<u16>().ok().filter(|size| *size > 0))
+                    .collect::<Option<Vec<_>>>()
+                    .filter(|sizes| !sizes.is_empty())
+                    .ok_or("--block must be block sizes in frames, for example 32,64,128")?;
+                unique(&mut blocks, sizes, "--block")?;
+            }
+            Some("--rate") => {
+                let hz = text
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|hz| [48_000, 96_000].contains(hz))
+                    .ok_or("--rate must be 48000 or 96000")?;
+                unique(&mut rate, hz, "--rate")?;
+            }
+            Some("--blocks") => {
+                let blocks = text
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|blocks| *blocks > 0)
+                    .ok_or("--blocks must be a count of blocks")?;
+                unique(&mut count, blocks, "--blocks")?;
+            }
+            Some("--timeout") => {
+                let seconds = text
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|seconds| *seconds > 0)
+                    .ok_or("--timeout must be seconds")?;
+                unique(&mut timeout, seconds, "--timeout")?;
+            }
+            _ => {
+                return Err(format!(
+                    "unknown plugins check option {}",
+                    flag.to_string_lossy()
+                ));
+            }
+        }
+    }
+    Ok(PluginsCheck {
+        folder: PathBuf::from(folder),
+        report,
+        blocks: blocks.unwrap_or_else(|| vec![lambda_host::audio::DEFAULT_FRAMES]),
+        rate: rate.unwrap_or(48_000),
+        block_count: count.unwrap_or(2000),
+        timeout_seconds: timeout.unwrap_or(120),
+    })
 }
 
 /// The options of a command that takes only `--data-dir`.
@@ -238,6 +346,7 @@ fn parse_data_dir(mut args: VecDeque<OsString>, command: &str) -> Result<DataDir
     Ok(data.map_or(DataDir::Default, DataDir::At))
 }
 
+#[allow(clippy::too_many_lines, reason = "one short arm per serve option")]
 fn parse_serve(mut args: VecDeque<OsString>) -> Result<Serve, String> {
     let mut options = Serve::default();
     let mut data = None;
@@ -314,7 +423,29 @@ fn parse_serve(mut args: VecDeque<OsString>) -> Result<Serve, String> {
                     .qualify
                     .push(lambda_host::plugin_settings::parse_row(text)?);
             }
+            Some("--plugin-costs") => unique(
+                &mut options.plugin_costs,
+                (PathBuf::from(value), false),
+                "--plugin-costs",
+            )?,
+            Some("--plugin-costs-force") => unique(
+                &mut options.plugin_costs,
+                (PathBuf::from(value), true),
+                "--plugin-costs",
+            )?,
             Some("--web") => unique(&mut options.web, PathBuf::from(value), "--web")?,
+            Some("--fake-preamps") => {
+                let text = value.to_str().ok_or("--fake-preamps must be text")?;
+                let count = lambda_host::options::fake_preamps(text)?;
+                unique(&mut options.fake_preamps, count, "--fake-preamps")?;
+            }
+            Some("--phonon-draft") => {
+                let on = (value
+                    .to_str()
+                    .and_then(|text| ["off", "on"].iter().position(|w| *w == text)))
+                .ok_or("--phonon-draft must be on or off")?;
+                unique(&mut options.phonon_draft, on == 1, "--phonon-draft")?;
+            }
             Some("--name") => {
                 let name = value.into_string().map_err(|_| "--name must be text")?;
                 lambda_host::options::name(&name)?;
@@ -411,9 +542,16 @@ mod tests {
             vec!["serve", "--plugin-workers", "0"],
             vec!["serve", "--qualify", "native:32"],
             vec!["serve", "--plugin-cores", "1", "--plugin-cores", "2"],
+            vec!["serve", "--plugin-costs", "a", "--plugin-costs-force", "b"],
         ] {
             assert!(arguments(&args).is_err(), "{args:?}");
         }
+        let Command::Serve(forced) =
+            arguments(&["serve", "--plugin-costs-force", "r.json"]).unwrap()
+        else {
+            panic!("expected serve");
+        };
+        assert_eq!(forced.plugin_costs, Some(("r.json".into(), true)));
     }
 
     #[test]
@@ -439,12 +577,12 @@ mod tests {
                 "/tmp/rack"
             ])
             .unwrap(),
-            Command::Serve(Serve {
+            Command::Serve(Box::new(Serve {
                 data: DataDir::At("/tmp/rack".into()),
                 port: Some(5191),
                 name: Some("Rack".into()),
                 ..Serve::default()
-            })
+            }))
         );
         assert_eq!(
             arguments(&["render", "--show", "s", "--input", "i", "--output", "o"]).unwrap(),
@@ -581,6 +719,45 @@ mod tests {
             arguments(&["hand-over"]).unwrap(),
             Command::HandOver(DataDir::Default)
         );
+    }
+
+    /// `plugins check DIR` defaults to the engine's block size at 48 kHz and
+    /// takes a list of block sizes.
+    #[test]
+    fn plugins_check_takes_a_folder_block_sizes_and_a_rate() {
+        let Command::PluginsCheck(check) = arguments(&["plugins", "check", "/p"]).unwrap() else {
+            panic!("not plugins check");
+        };
+        assert_eq!(check.folder, PathBuf::from("/p"));
+        assert_eq!(
+            (check.blocks, check.rate, check.report),
+            (vec![lambda_host::audio::DEFAULT_FRAMES], 48_000, None)
+        );
+        let Command::PluginsCheck(check) = arguments(&[
+            "plugins",
+            "check",
+            "/p",
+            "--block",
+            "32,64,128",
+            "--rate",
+            "96000",
+            "--report",
+            "r.json",
+        ])
+        .unwrap() else {
+            panic!("not plugins check");
+        };
+        assert_eq!((check.blocks, check.rate), (vec![32, 64, 128], 96_000));
+        assert_eq!(check.report, Some(PathBuf::from("r.json")));
+        for args in [
+            vec!["plugins"],
+            vec!["plugins", "check"],
+            vec!["plugins", "check", "--block", "64"],
+            vec!["plugins", "check", "/p", "--block", "64,x"],
+            vec!["plugins", "check", "/p", "--rate", "44100"],
+        ] {
+            assert!(arguments(&args).is_err(), "{args:?}");
+        }
     }
 
     /// The operator copies the other engine's endpoint ID as protect

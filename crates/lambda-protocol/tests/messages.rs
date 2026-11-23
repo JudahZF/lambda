@@ -20,22 +20,24 @@ use lambda_model::{
     BusProfile, Change, ChannelParam, ClockSource, Colour, DirectTap, Edit, FxKind, InsertSlot,
     IoChannel, LayerSize, MAX_PAYLOAD_BYTES, MAX_STREAM_CHANNELS, MidiChannel, MidiMessage,
     MidiPattern, ModelError, ObjectRef, PacketTime, ParamId, ParamRef, ParamSet, ParamValue,
-    PluginParamId, PtpDomain, Ramp, RecallScope, ReceiveDelay, SampleRate, ShowId, SourceSide,
-    Starter, StripRef, U7,
+    PluginParamId, PluginState, PtpDomain, Ramp, RecallScope, ReceiveDelay, SampleRate, ShowId,
+    SourceSide, Starter, StateHash, StateRef, StripRef, U7,
 };
 use lambda_protocol::{
     Accepted, Aes67Report, Aes67Support, Aes67Telemetry, Backend, BackendKind, Budget, BudgetBasis,
     Capabilities, Chunk, ClientHello, ClientMessage, ClientToken, ClockIdentity, ClockReport,
-    Delta, DspLoad, DspTime, EngineHello, EngineId, EngineKind, EngineMessage, ExtraDevice,
-    Failure, FoundStream, FxReduction, FxSupport, HostChange, HostEffect, HostFault, HostReport,
-    HostRequest, HostSettings, InputReport, Limit, MeterFrame, NoRuntime, NotReady,
-    PROTOCOL_VERSION, PeerRequest, PeerStatus, PluginLimits, PluginParam, PluginRequest,
-    ProtectSide, ProtocolVersion, PtpState, RackFault, RackFloor, RackPlatform, RackReport,
-    RackState, Reason, RedundancyReport, RedundancyState, RefClock, Refusal, RefusalReason,
-    Rejected, Request, RequestId, Response, Revision, RunId, RuntimeKind, SceneRequest, ShowEntry,
-    ShowRequest, StateMode, StreamCounters, StreamEncoding, StreamReport, StreamState, StripMeters,
-    Subscribe, Subscribed, Telemetry, Transaction, TunnelCounters, VmReport, VmRequest, VmState,
+    DEFAULT_CHANNEL_DELAY_MS, Delta, DspLoad, DspTime, EngineHello, EngineId, EngineKind,
+    EngineMessage, ExtraDevice, Failure, FoundStream, FxReduction, FxSupport, HostChange,
+    HostEffect, HostFault, HostReport, HostRequest, HostSettings, InputReport, Limit, MeterFrame,
+    NoRuntime, NotReady, PROTOCOL_VERSION, PeerRequest, PeerStatus, PluginLimits, PluginParam,
+    PluginRequest, ProtectSide, ProtocolVersion, PtpState, RackFault, RackFloor, RackPlatform,
+    RackReport, RackState, RackTime, Reason, RedundancyReport, RedundancyState, RefClock, Refusal,
+    RefusalReason, Rejected, Request, RequestId, Response, Revision, RunId, RuntimeKind,
+    SceneRequest, ShowEntry, ShowRequest, StateMode, StreamCounters, StreamEncoding, StreamReport,
+    StreamState, StripMeters, Subscribe, Subscribed, Telemetry, Transaction, TunnelCounters,
+    VmReport, VmRequest, VmState,
 };
+use lambda_protocol::{CostKind, PluginCostLine, StoredCost};
 use lambda_protocol::{
     EditorButton, EditorInput, EditorMode, MAX_PICTURE_BYTES, Picture, PictureRect, PictureWindow,
     ScreenRequest,
@@ -186,6 +188,21 @@ fn client_messages() -> Vec<ClientMessage> {
         request(16, Request::Plugin(PluginRequest::Catalog)),
         request(17, Request::Plugin(PluginRequest::Params(PLUGIN))),
         request(18, Request::Plugin(PluginRequest::State(PLUGIN))),
+        request(
+            18,
+            Request::Plugin(PluginRequest::PutState(Chunk {
+                offset: 0,
+                total: 4_194_304,
+                data: vec![1; 32],
+            })),
+        ),
+        request(
+            18,
+            Request::Plugin(PluginRequest::GetState {
+                state: StateHash::of(&[1, 2, 3]),
+                offset: 65_536,
+            }),
+        ),
         request(22, Request::Plugin(PluginRequest::OpenEditor(PLUGIN))),
         request(23, Request::Plugin(PluginRequest::CloseEditor(PLUGIN))),
         request(
@@ -271,6 +288,10 @@ fn engine_messages() -> Vec<EngineMessage> {
                 update_needed: false,
                 installing: false,
             }),
+            preamps: vec![],
+            compensation: None,
+            renderers: Vec::new(),
+            drivers: Vec::new(),
         }))
     };
     let load = DspLoad {
@@ -335,6 +356,19 @@ fn engine_messages() -> Vec<EngineMessage> {
             meters: None,
             key_lags: Vec::new(),
             plugin_editors: None,
+            max_channel_delay_ms: 340.0,
+            bus_formats: lambda_model::BusFormat::ALL.to_vec(),
+            loudness: Some(lambda_protocol::LoudnessSupport {
+                taps: 4,
+                goniometer_pairs: 256,
+            }),
+            groups: vec![lambda_protocol::GroupLatency {
+                group: None,
+                latency: 160,
+                fixed: Some(192),
+                over: false,
+            }],
+            renderers: vec![lambda_model::RendererProtocol::AdmOsc],
         })),
         EngineMessage::Capabilities(Box::new(Capabilities {
             kind: EngineKind::Qubit,
@@ -354,6 +388,11 @@ fn engine_messages() -> Vec<EngineMessage> {
             meters: None,
             key_lags: Vec::new(),
             plugin_editors: None,
+            max_channel_delay_ms: DEFAULT_CHANNEL_DELAY_MS,
+            bus_formats: lambda_protocol::DEFAULT_BUS_FORMATS.to_vec(),
+            loudness: None,
+            groups: Vec::new(),
+            renderers: Vec::new(),
         })),
         response(1, Response::Done),
         response(2, Response::Committed(Revision(43))),
@@ -392,7 +431,7 @@ fn engine_messages() -> Vec<EngineMessage> {
             7,
             Response::Subscribed(Subscribed {
                 revision: Revision(44),
-                snapshot: Some(Box::new(example_show())),
+                snapshot: Some(Box::new(wire_show())),
             }),
         ),
         response(
@@ -449,7 +488,22 @@ fn engine_messages() -> Vec<EngineMessage> {
                 },
             ]),
         ),
-        response(14, Response::PluginState(vec![1, 2, 3])),
+        response(
+            14,
+            Response::PluginState(PluginState::named(StateRef::of(&[1, 2, 3]))),
+        ),
+        response(14, Response::PluginState(PluginState::default())),
+        response(
+            14,
+            Response::StateChunk(Chunk {
+                offset: 65_536,
+                total: 4_194_304,
+                data: vec![7; 16],
+            }),
+        ),
+        response(14, Response::Failed(Failure::StateNotFound)),
+        response(14, Response::Failed(Failure::UploadBusy)),
+        response(14, Response::Failed(Failure::UploadExpired)),
         response(15, Response::Plugins(vec![])),
         response(16, Response::Failed(Failure::NotInControl)),
         response(17, Response::Failed(Failure::NotProtected)),
@@ -499,7 +553,33 @@ fn engine_messages() -> Vec<EngineMessage> {
                             },
                         ],
                         max_workers: 16,
+                        costs: vec![
+                            StoredCost {
+                                class_id: "FA4E0000000000000000000000000001".into(),
+                                name: "Fake gain".into(),
+                                version: "2.0.0".into(),
+                                platform: lambda_model::PluginPlatform::Native,
+                                block: 64,
+                                rate: 48_000,
+                                time_ns: 300_000,
+                                kind: CostKind::Foreign,
+                                vm: false,
+                            },
+                            StoredCost {
+                                class_id: "FA4E0000000000000000000000000001".into(),
+                                name: String::new(),
+                                version: "2.0.0".into(),
+                                platform: lambda_model::PluginPlatform::Windows,
+                                block: 64,
+                                rate: 48_000,
+                                time_ns: 450_000,
+                                kind: CostKind::Learned,
+                                vm: true,
+                            },
+                        ],
                     }),
+                    preamp_owner: vec![],
+                    drivers: Vec::new(),
                 }),
                 effects: vec![
                     HostEffect::Now,
@@ -526,6 +606,8 @@ fn engine_messages() -> Vec<EngineMessage> {
                     midi_outputs_available: None,
                     devices: vec![],
                     plugins: None,
+                    preamp_owner: vec![],
+                    drivers: Vec::new(),
                 }),
                 effects: vec![],
             },
@@ -548,7 +630,7 @@ fn engine_messages() -> Vec<EngineMessage> {
         }),
         EngineMessage::Delta(Delta {
             revision: Revision(47),
-            change: Change::Show(Box::new(example_show())),
+            change: Change::Show(Box::new(wire_show())),
         }),
         EngineMessage::Meters(MeterFrame {
             strips: vec![StripMeters {
@@ -644,6 +726,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                 state: RedundancyState::Following,
                 side: ProtectSide::Main,
                 peer: None,
+                lost: None,
                 not_ready: vec![
                     NotReady::Link("the main engine disconnected".into()),
                     NotReady::Syncing,
@@ -664,6 +747,15 @@ fn engine_messages() -> Vec<EngineMessage> {
                 update_needed: false,
                 installing: false,
             }),
+            preamps: vec![],
+            compensation: None,
+            renderers: vec![lambda_protocol::RendererReport {
+                renderer: lambda_model::RendererId(Uuid::from_u128(0xe1)),
+                sent: 1200,
+                errors: 3,
+                last_error: Some("Connection refused (os error 111)".into()),
+            }],
+            drivers: Vec::new(),
         })),
         EngineMessage::Host(Box::new(HostReport {
             clock: ClockReport::Running,
@@ -687,6 +779,14 @@ fn engine_messages() -> Vec<EngineMessage> {
                     replacements: 0,
                     latency: 12,
                     runtime: RuntimeKind::Linux,
+                    window_ns: 300_000,
+                    time: Some(RackTime {
+                        p99_ns: 212_000,
+                        max_ns: 251_500,
+                    }),
+                    unmeasured: vec![],
+                    costs: vec![],
+                    need_ns: 0,
                 },
                 RackReport {
                     fx: vec![PLUGIN, COMP],
@@ -697,6 +797,16 @@ fn engine_messages() -> Vec<EngineMessage> {
                     replacements: 2,
                     latency: 0,
                     runtime: RuntimeKind::Vm,
+                    window_ns: 0,
+                    time: None,
+                    unmeasured: vec![COMP],
+                    costs: vec![PluginCostLine {
+                        fx: PLUGIN,
+                        imported_ns: Some(300_000),
+                        foreign: true,
+                        learned_ns: Some(450_000),
+                    }],
+                    need_ns: 662_500,
                 },
                 RackReport {
                     fx: vec![PLUGIN],
@@ -707,6 +817,11 @@ fn engine_messages() -> Vec<EngineMessage> {
                     replacements: 0,
                     latency: 4_096,
                     runtime: RuntimeKind::None(NoRuntime::NotInstalled),
+                    window_ns: 666_666,
+                    time: None,
+                    unmeasured: vec![],
+                    costs: vec![],
+                    need_ns: 0,
                 },
                 RackReport {
                     fx: vec![PLUGIN],
@@ -717,6 +832,11 @@ fn engine_messages() -> Vec<EngineMessage> {
                     replacements: 1,
                     latency: 0,
                     runtime: RuntimeKind::None(NoRuntime::DeadPort),
+                    window_ns: 666_666,
+                    time: None,
+                    unmeasured: vec![],
+                    costs: vec![],
+                    need_ns: 0,
                 },
                 RackReport {
                     fx: vec![PLUGIN],
@@ -726,7 +846,32 @@ fn engine_messages() -> Vec<EngineMessage> {
                     fallbacks: 0,
                     replacements: 0,
                     latency: 0,
+                    runtime: RuntimeKind::None(NoRuntime::VmUpdate),
+                    window_ns: 666_666,
+                    time: None,
+                    unmeasured: vec![],
+                    costs: vec![],
+                    need_ns: 0,
+                },
+                RackReport {
+                    fx: vec![PLUGIN],
+                    state: RackState::Fallback(RackFault::Switch),
+                    misses: 0,
+                    faults: 0,
+                    fallbacks: 1,
+                    replacements: 0,
+                    latency: 0,
                     runtime: RuntimeKind::None(NoRuntime::NotAdmitted),
+                    window_ns: 666_666,
+                    time: None,
+                    unmeasured: vec![],
+                    costs: vec![PluginCostLine {
+                        fx: PLUGIN,
+                        imported_ns: None,
+                        foreign: false,
+                        learned_ns: Some(450_000),
+                    }],
+                    need_ns: 0,
                 },
             ],
             redundancy: Some(RedundancyReport {
@@ -735,6 +880,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                 not_ready: vec![],
                 side: ProtectSide::Backup,
                 peer: Some(vec![NotReady::Syncing]),
+                lost: Some(2),
             }),
             devices: None,
             vm: Some(VmReport {
@@ -744,6 +890,10 @@ fn engine_messages() -> Vec<EngineMessage> {
                 update_needed: true,
                 installing: true,
             }),
+            preamps: vec![],
+            compensation: None,
+            renderers: Vec::new(),
+            drivers: Vec::new(),
         })),
         EngineMessage::Host(Box::new(HostReport {
             clock: ClockReport::Running,
@@ -758,6 +908,9 @@ fn engine_messages() -> Vec<EngineMessage> {
                 (Limit::PluginWorkers, 17, 16),
                 (Limit::PluginCores, 1, 0),
                 (Limit::VmPorts, 5, 4),
+                (Limit::PluginCost, 452_500, 300_000),
+                (Limit::Message, 1_200_000, 1_048_576),
+                (Limit::BusFormat, 6, 2),
             ]
             .map(|(limit, needed, available)| Reason {
                 limit,
@@ -773,6 +926,10 @@ fn engine_messages() -> Vec<EngineMessage> {
             redundancy: None,
             devices: None,
             vm: None,
+            preamps: vec![],
+            compensation: None,
+            renderers: Vec::new(),
+            drivers: Vec::new(),
         })),
         vm_report(VmState::Off),
         vm_report(VmState::Starting),
@@ -862,7 +1019,7 @@ fn all_edits() -> Vec<Edit> {
         Edit::SetReceiveDelay(ReceiveDelay::DEFAULT),
         Edit::SetPluginState {
             fx: PLUGIN,
-            state: vec![0xca, 0xfe],
+            state: PluginState::named(StateRef::of(&[0xca, 0xfe])),
         },
         Edit::SetLatencyReserve {
             fx: PLUGIN,
@@ -978,6 +1135,24 @@ fn all_model_errors() -> Vec<ModelError> {
             columns: 17,
         },
         ModelError::TooManyLayers(65),
+        ModelError::ShowStateSize(130_000_000),
+        ModelError::TextSize(5000),
+        ModelError::PhantomNotAlone(lambda_model::PreampId(Uuid::from_u128(0xa1))),
+        ModelError::SendFormat {
+            from: MAIN,
+            to: MAIN,
+        },
+        ModelError::ObjectTaken {
+            renderer: lambda_model::RendererId(Uuid::from_u128(0xe1)),
+            number: 3,
+        },
+        ModelError::Renderers(17),
+        ModelError::PreampLink(lambda_model::PreampId(Uuid::from_u128(0xa1))),
+        ModelError::LinkTaken(IoChannel(4)),
+        ModelError::PreampDriver(lambda_model::PreampId(Uuid::from_u128(0xa1))),
+        ModelError::NotFound(ObjectRef::Renderer(lambda_model::RendererId(
+            Uuid::from_u128(0xe1),
+        ))),
         ModelError::NotFound(ObjectRef::Layer(FRONT)),
         ModelError::OutOfRange {
             target: ParamRef::Plugin(PLUGIN, PluginParamId(u32::MAX)),
@@ -1044,11 +1219,27 @@ fn every_message_round_trips_and_matches_the_schema() {
     );
 }
 
+/// The example show in the wire form: its plug-in states by reference, as
+/// snapshots and deltas carry it.
+fn wire_show() -> lambda_model::Show {
+    let mut show = example_show();
+    for state in show.states_mut() {
+        state.detach();
+    }
+    show
+}
+
+/// Both forms of a show match the schema: the document form (states as
+/// bytes, as every older document) and the wire form (states by
+/// reference).
 #[test]
 fn example_show_matches_the_schema() {
     let bytes = cbor::encode(&example_show());
     assert_matches_schema("lambda", &bytes, "the example show");
     assert_matches_schema("show", &bytes, "the example show");
+    let wire = cbor::encode(&wire_show());
+    assert_ne!(wire, bytes, "the states differ");
+    assert_matches_schema("show", &wire, "the example show in the wire form");
 }
 
 /// The schema is not a catch-all: it rejects a message that breaks it.
@@ -1189,6 +1380,7 @@ fn meter_views_round_trip_and_match_the_schema() {
                 bands,
                 refused: None,
             }),
+            ..MeterFrame::default()
         }),
         EngineMessage::Meters(MeterFrame {
             spectrum: Some(Spectrum {
@@ -1226,6 +1418,11 @@ fn meter_views_round_trip_and_match_the_schema() {
             }),
             key_lags: Vec::new(),
             plugin_editors: None,
+            max_channel_delay_ms: 340.0,
+            bus_formats: lambda_model::BusFormat::ALL.to_vec(),
+            loudness: None,
+            groups: Vec::new(),
+            renderers: Vec::new(),
         })),
     ];
     for message in &clients {
@@ -1244,6 +1441,41 @@ fn meter_views_round_trip_and_match_the_schema() {
         &cbor::encode(&engines),
         "meter view frames",
     );
+}
+
+/// The largest channel delay is key 15 of the capabilities. An engine at
+/// the default leaves the key out, and a missing key reads as 10 ms, so an
+/// engine that does not know the key (the Qubit role) keeps its memory size.
+/// `every_message_round_trips_and_matches_the_schema` checks both forms
+/// against the schema.
+#[test]
+#[allow(clippy::float_cmp, reason = "the values are exact")]
+fn a_missing_channel_delay_key_reads_as_10_ms() {
+    let keys = |capabilities: &Capabilities| {
+        let bytes = cbor::encode(capabilities);
+        let mut decoder = minicbor::Decoder::new(&bytes);
+        let count = decoder.map().unwrap().unwrap();
+        (0..count)
+            .map(|_| {
+                let key = decoder.u64().unwrap();
+                decoder.skip().unwrap();
+                key
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut capabilities = engine_messages()
+        .into_iter()
+        .find_map(|message| match message {
+            EngineMessage::Capabilities(capabilities) => Some(*capabilities),
+            _ => None,
+        })
+        .expect("capabilities");
+    assert_eq!(capabilities.max_channel_delay_ms, 340.0);
+    assert!(keys(&capabilities).contains(&15));
+    capabilities.max_channel_delay_ms = DEFAULT_CHANNEL_DELAY_MS;
+    assert!(!keys(&capabilities).contains(&15));
+    let back: Capabilities = cbor::decode(&cbor::encode(&capabilities)).unwrap();
+    assert_eq!(back.max_channel_delay_ms, 10.0);
 }
 
 /// The plug-in editor capability and the live state of a plug-in in the
@@ -1283,6 +1515,7 @@ fn plugin_live_state_round_trips_and_matches_the_schema() {
                         ],
                         params: true,
                         touched: Some(PluginParamId(7)),
+                        refused: None,
                     }),
                 }],
                 ..MeterFrame::default()
@@ -1300,10 +1533,41 @@ fn plugin_live_state_round_trips_and_matches_the_schema() {
                 texts: vec![],
                 params: false,
                 touched: None,
+                refused: None,
             }),
         }],
         ..MeterFrame::default()
     }));
+    let refusals = [
+        lambda_protocol::StateRefusal::Invalid(ModelError::PluginStateSize {
+            fx: PLUGIN,
+            bytes: 16_777_217,
+        }),
+        lambda_protocol::StateRefusal::Rejected(vec![Reason {
+            limit: Limit::Message,
+            needed: 1_200_000,
+            available: 1_048_576,
+            objects: vec![ObjectRef::Fx(PLUGIN)],
+        }]),
+    ];
+    for refused in refusals {
+        engines.push(EngineMessage::Meters(MeterFrame {
+            fx: vec![FxMeters {
+                fx: PLUGIN,
+                input: vec![],
+                output: vec![],
+                values: vec![],
+                plugin: Some(PluginLive {
+                    editor: EditorState::Open,
+                    texts: vec![],
+                    params: true,
+                    touched: None,
+                    refused: Some(refused),
+                }),
+            }],
+            ..MeterFrame::default()
+        }));
+    }
     let EngineMessage::Capabilities(mut capabilities) = engine_messages()
         .into_iter()
         .find(|message| matches!(message, EngineMessage::Capabilities(_)))
@@ -1651,13 +1915,14 @@ mod presets {
             bypass: true,
             plugin: None,
             disabled: false,
+            uncompensated: false,
         }
     }
 
     fn plugin(state: usize) -> PresetFx {
         let mut fx = PresetFx::of(&example::example_plugin());
         if let Some(data) = &mut fx.plugin {
-            data.state = vec![0x5a; state];
+            data.state = vec![0x5a; state].into();
         }
         fx
     }
@@ -1798,39 +2063,51 @@ mod presets {
         assert!(!PresetFilter::Strip.matches(reverb));
     }
 
-    /// Every valid preset travels in one message: the largest plug-in
-    /// state, and a preset at the size limit, in a get answer and in a
-    /// save request. A full page of entries with the longest names fits
-    /// too.
+    /// Every valid preset travels in one message, in the wire form (its
+    /// states by reference): a strip of plug-ins with the largest states,
+    /// and a preset at the size limit, in a get answer and in a save
+    /// request. A full page of entries with the longest names fits too.
     #[test]
     fn the_largest_presets_and_pages_fit_one_message() {
+        let wire = |mut preset: Preset| {
+            for state in preset.states_mut() {
+                state.detach();
+            }
+            preset
+        };
         let mut largest = presets().remove(0);
         largest.body = PresetBody::Strip(StripPreset {
-            inserts: vec![Some(plugin(MAX_PLUGIN_STATE_BYTES)); 3],
+            inserts: vec![Some(plugin(MAX_PLUGIN_STATE_BYTES)); 8],
             input: None,
             label: None,
         });
         assert_eq!(largest.validate(), Ok(()));
-        // A fourth plug-in whose state fills the preset to the limit. Its
-        // state length head grows from 1 to 5 bytes.
-        let mut at_limit = largest.clone();
-        let state_at_limit = |preset: &mut Preset, state: usize| {
-            if let PresetBody::Strip(strip) = &mut preset.body {
-                strip.inserts.truncate(3);
-                strip.inserts.push(Some(plugin(state)));
+        let largest = wire(largest);
+        // Plug-in values fill the wire form to the limit, 10 bytes each.
+        let with_values = |count: u32| {
+            let mut preset = presets().remove(0);
+            let mut fx = plugin(0);
+            if let Some(data) = &mut fx.plugin {
+                data.values.0 = (0..count)
+                    .map(|n| (lambda_model::PluginParamId(65_536 + n), 0.1))
+                    .collect();
             }
+            preset.body = PresetBody::Fx(fx);
+            preset
         };
-        state_at_limit(&mut at_limit, 0);
-        let state = MAX_PRESET_BYTES - cbor::encode(&at_limit).len() - 4;
-        state_at_limit(&mut at_limit, state);
-        assert_eq!(cbor::encode(&at_limit).len(), MAX_PRESET_BYTES);
-        assert_eq!(at_limit.validate(), Ok(()));
-        let mut past = at_limit.clone();
-        state_at_limit(&mut past, state + 1);
-        assert_eq!(
-            past.validate(),
-            Err(lambda_model::PresetError::Size(MAX_PRESET_BYTES + 1))
+        let base = cbor::encode(&with_values(65_536)).len();
+        let count = 65_536 + u32::try_from((MAX_PRESET_BYTES - base) / 10).unwrap();
+        let at_limit = with_values(count);
+        let size = cbor::encode(&at_limit).len();
+        assert!(
+            size <= MAX_PRESET_BYTES && size + 10 > MAX_PRESET_BYTES,
+            "{size}"
         );
+        assert_eq!(at_limit.validate(), Ok(()));
+        assert!(matches!(
+            with_values(count + 1).validate(),
+            Err(lambda_model::PresetError::Size(_))
+        ));
         for preset in [largest, at_limit] {
             let answer = EngineMessage::Response(
                 RequestId(u32::MAX),
@@ -1904,6 +2181,10 @@ fn scene_pointers_and_undo_round_trip_and_match_the_schema() {
         "nothing-to-recall",
     );
     assert_eq!(cbor::encode(&Failure::NothingToRecall), [11]);
+    let too_large =
+        EngineMessage::Response(RequestId(8), Box::new(Response::Failed(Failure::TooLarge)));
+    round_trip(&too_large);
+    assert_matches_schema("engine-message", &cbor::encode(&too_large), "too-large");
 
     let pointers = ScenePointers {
         last: Some(VERSE),
@@ -2508,4 +2789,795 @@ fn disabled_fx_and_fx_scope_rules_round_trip_and_match_the_schema() {
     let error = ModelError::FxRule(COMP);
     round_trip(&error);
     assert_matches_schema("model-error", &cbor::encode(&error), "the FX rule error");
+}
+
+// ------------------------------------------------------------ metered taps
+
+/// The metered taps: the show key, its edits and errors, the subscription
+/// keys, the request, the meter frame keys and the capability round-trip
+/// and match the schema. An old show without the key loads unchanged.
+#[test]
+fn metered_taps_round_trip_and_match_the_schema() {
+    use lambda_model::{LoudnessMarks, LoudnessTap};
+    use lambda_protocol::{
+        Goniometer, LoudnessAction, LoudnessMeter, LoudnessRequest, LoudnessSupport, MeterTap,
+    };
+
+    let main = LoudnessTap {
+        strip: StripRef::Bus(MAIN),
+        tap: MeterTap::PostFader,
+    };
+    let kick = LoudnessTap {
+        strip: StripRef::Channel(KICK),
+        tap: MeterTap::Input,
+    };
+    let marks = LoudnessMarks {
+        target_lufs: Some(-23.0),
+        true_peak_db: Some(-1.0),
+    };
+    let edits = vec![
+        Edit::SetLoudnessTap {
+            tap: main,
+            on: true,
+        },
+        Edit::SetLoudnessTap {
+            tap: kick,
+            on: false,
+        },
+        Edit::SetLoudnessMarks(marks),
+        Edit::SetLoudnessMarks(LoudnessMarks::default()),
+    ];
+    let change = Change::Edits(edits);
+    round_trip(&change);
+    assert_matches_schema("change", &cbor::encode(&change), "loudness edits");
+
+    let errors = vec![ModelError::LoudnessTaps(5), ModelError::LoudnessMark];
+    round_trip(&errors);
+    assert_matches_schema("[* model-error]", &cbor::encode(&errors), "loudness errors");
+
+    let plain = example_show();
+    let mut show = plain.clone();
+    show.apply(&[
+        Edit::SetLoudnessTap {
+            tap: main,
+            on: true,
+        },
+        Edit::SetLoudnessMarks(marks),
+    ])
+    .unwrap();
+    round_trip(&show);
+    assert_matches_schema("show", &cbor::encode(&show), "a show with metered taps");
+    assert_eq!(
+        cbor::encode(&plain),
+        cbor::encode(&{
+            let mut back = show.clone();
+            back.apply(&[
+                Edit::SetLoudnessTap {
+                    tap: main,
+                    on: false,
+                },
+                Edit::SetLoudnessMarks(LoudnessMarks::default()),
+            ])
+            .unwrap();
+            back
+        }),
+        "an empty key is left out, so an old show's bytes do not change"
+    );
+
+    let requests = vec![
+        ClientMessage::Request(
+            RequestId(70),
+            Request::Subscribe(Subscribe {
+                loudness: true,
+                goniometer: Some(main),
+                ..Subscribe::default()
+            }),
+        ),
+        ClientMessage::Request(
+            RequestId(71),
+            Request::Loudness(LoudnessRequest {
+                tap: main,
+                action: LoudnessAction::Reset,
+            }),
+        ),
+    ];
+    for message in &requests {
+        round_trip(message);
+        assert_matches_schema("client-message", &cbor::encode(message), "loudness request");
+    }
+
+    let frame = EngineMessage::Meters(MeterFrame {
+        loudness: vec![
+            LoudnessMeter {
+                tap: main,
+                momentary: -22.5,
+                short_term: -23.25,
+                integrated: -23.0,
+                range: 6.5,
+                true_peak: vec![-1.5, -2.0],
+                true_peak_max: vec![-0.5, -0.75],
+                correlation: Some(0.75),
+                running: true,
+                dropped: 0,
+            },
+            LoudnessMeter {
+                tap: kick,
+                momentary: f32::NEG_INFINITY,
+                short_term: f32::NEG_INFINITY,
+                integrated: f32::NEG_INFINITY,
+                range: 0.0,
+                true_peak: vec![f32::NEG_INFINITY],
+                true_peak_max: vec![-6.0],
+                correlation: None,
+                running: false,
+                dropped: 480,
+            },
+        ],
+        goniometer: Some(Goniometer {
+            tap: main,
+            pairs: vec![0, 0, 127, 129, 255, 1],
+        }),
+        ..MeterFrame::default()
+    });
+    round_trip(&frame);
+    assert_matches_schema("engine-message", &cbor::encode(&frame), "loudness meters");
+
+    let support = LoudnessSupport {
+        taps: 4,
+        goniometer_pairs: 256,
+    };
+    round_trip(&support);
+    assert_matches_schema(
+        "loudness-support",
+        &cbor::encode(&support),
+        "loudness support",
+    );
+}
+
+/// Preamps (architecture 8.10): the show and scene keys, the edits and
+/// errors, the owner setting and its change, and the host report part;
+/// with a driver target, its link, the move, and the driver packages in
+/// the host report and the host settings.
+#[test]
+fn preamp_messages_round_trip_and_match_the_schema() {
+    use lambda_model::{
+        Preamp, PreampId, PreampSetting, PreampTarget, PreampValue, PreampValues, Scene,
+    };
+    use lambda_protocol::{
+        BadOffer, CompensationReport, DriverReport, DriverSettings, DriverState, DriverValue,
+        GainSpan, HighPassRange, InputOffset, ManifestSetting, OfferFault, PackageHash,
+        PreampOffer, PreampReport,
+    };
+
+    let id = PreampId(Uuid::from_u128(0xa1));
+    let stage = PreampTarget::Tunnel {
+        endpoint: [7; 16],
+        input: 2,
+    };
+    let local = PreampTarget::Local {
+        device: "AppleUSBAudioEngine:Focusrite".into(),
+        input: 0,
+    };
+    let driver = PreampTarget::Driver {
+        driver: "ah-dt".into(),
+        device: "DT168-0012".into(),
+        input: 5,
+    };
+    let values = PreampValues {
+        gain_db: 39.6,
+        pad: false,
+        phantom: true,
+        high_pass_hz: Some(80.0),
+    };
+    let mut show = example_show();
+    show.apply(&[Edit::AddPreamp(Preamp {
+        id,
+        target: stage.clone(),
+        values,
+        link: Vec::new(),
+    })])
+    .unwrap();
+    show.apply(&[Edit::AddPreamp(Preamp {
+        id: PreampId(Uuid::from_u128(0xa2)),
+        target: driver.clone(),
+        values,
+        link: vec![IoChannel(4), IoChannel(5)],
+    })])
+    .unwrap();
+    show.scenes[0].preamps.push(PreampSetting {
+        preamp: id,
+        gain_db: 39.6,
+        pad: false,
+    });
+    show.validate().unwrap();
+    round_trip(&show);
+    assert_matches_schema("show", &cbor::encode(&show), "a show with a preamp");
+    let scene: &Scene = &show.scenes[0];
+    assert_matches_schema("scene", &cbor::encode(scene), "a scene with preamps");
+
+    let edits = vec![
+        Edit::AddPreamp(Preamp {
+            id,
+            target: local.clone(),
+            values: PreampValues::default(),
+            link: Vec::new(),
+        }),
+        Edit::SetPreamp {
+            preamp: id,
+            value: PreampValue::Gain(75.5),
+        },
+        Edit::SetPreamp {
+            preamp: id,
+            value: PreampValue::Pad(true),
+        },
+        Edit::SetPreamp {
+            preamp: id,
+            value: PreampValue::Phantom(false),
+        },
+        Edit::SetPreamp {
+            preamp: id,
+            value: PreampValue::HighPass(None),
+        },
+        Edit::SetPreamp {
+            preamp: id,
+            value: PreampValue::HighPass(Some(120.0)),
+        },
+        Edit::SetPreampLink {
+            preamp: id,
+            link: vec![IoChannel(4)],
+        },
+        Edit::SetPreampLink {
+            preamp: id,
+            link: vec![],
+        },
+        Edit::MovePreamp {
+            preamp: id,
+            target: driver.clone(),
+        },
+        Edit::RemovePreamp(id),
+    ];
+    for edit in &edits {
+        round_trip(edit);
+    }
+    assert_matches_schema("[* edit]", &cbor::encode(&edits), "preamp edits");
+    let errors = vec![
+        ModelError::PreampTarget(id),
+        ModelError::PreampRange(id),
+        ModelError::PhantomNotAlone(id),
+        ModelError::NotFound(ObjectRef::Preamp(id)),
+        ModelError::PreampLink(id),
+        ModelError::LinkTaken(IoChannel(4)),
+        ModelError::PreampDriver(id),
+    ];
+    for error in &errors {
+        round_trip(error);
+    }
+    assert_matches_schema("[* model-error]", &cbor::encode(&errors), "preamp errors");
+
+    let change = ClientMessage::Request(
+        RequestId(1),
+        Request::Host(HostRequest::Change(vec![
+            HostChange::PreampOwner(vec![stage.clone(), local.clone(), driver.clone()]),
+            HostChange::DriverOn {
+                name: "ah-dt".into(),
+                on: true,
+            },
+            HostChange::DriverSetting {
+                name: "ah-dt".into(),
+                key: "interface".into(),
+                value: "eth1".into(),
+            },
+        ])),
+    );
+    round_trip(&change);
+    assert_matches_schema(
+        "client-message",
+        &cbor::encode(&change),
+        "PreampOwner and the driver changes",
+    );
+    let start = ClientMessage::Request(
+        RequestId(4),
+        Request::Host(HostRequest::StartDriver("ah-dt".into())),
+    );
+    round_trip(&start);
+    assert_matches_schema("client-message", &cbor::encode(&start), "StartDriver");
+    let clear = ClientMessage::Request(
+        RequestId(2),
+        Request::Host(HostRequest::ClearCompensation(IoChannel(2))),
+    );
+    round_trip(&clear);
+    assert_matches_schema("client-message", &cbor::encode(&clear), "ClearCompensation");
+    for class in [None, Some("FA4E0000000000000000000000000001".to_owned())] {
+        let clear = ClientMessage::Request(
+            RequestId(3),
+            Request::Host(HostRequest::ClearPluginCosts(class)),
+        );
+        round_trip(&clear);
+        assert_matches_schema("client-message", &cbor::encode(&clear), "ClearPluginCosts");
+    }
+
+    let settings = Response::HostSettings {
+        settings: Box::new(HostSettings {
+            name: "Lambda".into(),
+            block: 64,
+            blocks: None,
+            midi_inputs: vec![],
+            midi_available: None,
+            tunnel_interfaces: vec![],
+            aes67_interface: None,
+            aes67_master: None,
+            workers: None,
+            budget: None,
+            midi_outputs: vec![],
+            midi_outputs_available: None,
+            devices: vec![],
+            plugins: None,
+            preamp_owner: vec![stage.clone(), driver.clone()],
+            drivers: vec![
+                DriverSettings {
+                    name: "ah-dt".into(),
+                    on: Some(PackageHash([9; 32])),
+                    values: vec![DriverValue {
+                        key: "interface".into(),
+                        value: "eth1".into(),
+                    }],
+                },
+                DriverSettings {
+                    name: "example".into(),
+                    on: None,
+                    values: vec![],
+                },
+            ],
+        }),
+        effects: vec![HostEffect::Now],
+    };
+    let settings = EngineMessage::Response(RequestId(1), Box::new(settings));
+    round_trip(&settings);
+    assert_matches_schema(
+        "engine-message",
+        &cbor::encode(&settings),
+        "the owner setting",
+    );
+
+    let offer = PreampOffer {
+        gain: vec![
+            GainSpan {
+                min: 5.6,
+                max: 5.6,
+                step: 0.0,
+            },
+            GainSpan {
+                min: 13.6,
+                max: 68.6,
+                step: 1.0,
+            },
+        ],
+        pad: true,
+        phantom: true,
+        high_pass: Some(HighPassRange {
+            min_hz: 20.0,
+            max_hz: 400.0,
+        }),
+        pad_settle_ms: 100,
+    };
+    let report = EngineMessage::Host(Box::new(HostReport {
+        clock: ClockReport::Running,
+        fault: None,
+        unadmitted: vec![],
+        midi: InputReport::Off,
+        osc: InputReport::Off,
+        aes67: None,
+        racks: vec![],
+        redundancy: None,
+        devices: None,
+        vm: None,
+        preamps: vec![
+            PreampReport {
+                target: stage,
+                name: "Stage box 1 · In 3".into(),
+                inputs: vec![IoChannel(2), IoChannel(9)],
+                offer: offer.clone(),
+                state: Some(values),
+                owner: true,
+                unconfirmed: vec![PreampValue::Pad(false), PreampValue::Gain(45.6)],
+                phantom_differs: Some(true),
+            },
+            PreampReport {
+                target: local,
+                name: "Interface · In 1".into(),
+                inputs: vec![],
+                offer: PreampOffer {
+                    gain: vec![],
+                    pad: false,
+                    phantom: true,
+                    high_pass: None,
+                    pad_settle_ms: 0,
+                },
+                state: None,
+                owner: false,
+                unconfirmed: vec![],
+                phantom_differs: None,
+            },
+        ],
+        compensation: Some(CompensationReport {
+            offsets: vec![InputOffset {
+                input: IoChannel(2),
+                db: -6.0,
+            }],
+            late: 1,
+            late_frames: 150,
+            rejected: 3,
+        }),
+        renderers: Vec::new(),
+        drivers: [
+            DriverState::Off,
+            DriverState::Changed,
+            DriverState::Unusable("for macos-aarch64".into()),
+            DriverState::Starting,
+            DriverState::Running,
+            DriverState::Stopped("a message of 70000 bytes".into()),
+        ]
+        .into_iter()
+        .map(|state| DriverReport {
+            name: "ah-dt".into(),
+            title: "Allen & Heath DT".into(),
+            version: "0.1.0".into(),
+            bad_offers: match state {
+                DriverState::Running => vec![BadOffer {
+                    device: "DT168-0012".into(),
+                    input: 3,
+                    fault: OfferFault::Values,
+                }],
+                _ => vec![],
+            },
+            state,
+            dropped: 2,
+            off_offer: 1,
+            starts: 3,
+            settings: vec![ManifestSetting {
+                key: "interface".into(),
+                title: "Dante interface".into(),
+            }],
+        })
+        .collect(),
+    }));
+    round_trip(&report);
+    assert_matches_schema(
+        "engine-message",
+        &cbor::encode(&report),
+        "the preamp report",
+    );
+    assert_eq!(offer.gain_steps().len(), 57);
+    assert_eq!(offer.nearest_gain(75.0).to_bits(), 68.6_f32.to_bits());
+    assert_eq!(offer.nearest_gain(9.0).to_bits(), 5.6_f32.to_bits());
+}
+
+/// Plan section 04, "Offers": the host checks each offer before use. A
+/// tiny step, an inverted range and a number that is not finite are
+/// refused, and `gain_steps` ends for each of them with at most 512
+/// values.
+#[test]
+fn a_bad_offer_is_refused_and_gain_steps_ends() {
+    use lambda_protocol::{
+        GainSpan, HighPassRange, MAX_GAIN_SPANS, MAX_GAIN_VALUES, OfferFault, PreampOffer,
+    };
+
+    let span = |min, max, step| GainSpan { min, max, step };
+    let offer = |gain: Vec<GainSpan>| PreampOffer {
+        gain,
+        pad: true,
+        phantom: true,
+        high_pass: None,
+        pad_settle_ms: 100,
+    };
+    let dt = offer(vec![span(5.0, 60.0, 1.0)]);
+    assert_eq!(dt.check(), Ok(()));
+    assert_eq!(offer(vec![span(0.0, 511.0, 1.0)]).check(), Ok(()));
+    for (bad, fault) in [
+        (offer(vec![span(0.0, 60.0, 1e-30)]), OfferFault::Values),
+        (offer(vec![span(0.0, 512.0, 1.0)]), OfferFault::Values),
+        (offer(vec![span(60.0, 5.0, 1.0)]), OfferFault::Order),
+        (
+            offer(vec![span(20.0, 60.0, 1.0), span(5.0, 10.0, 1.0)]),
+            OfferFault::Order,
+        ),
+        (
+            offer(vec![span(f32::NAN, 60.0, 1.0)]),
+            OfferFault::NotFinite,
+        ),
+        (
+            offer(vec![span(5.0, f32::INFINITY, 1.0)]),
+            OfferFault::NotFinite,
+        ),
+        (
+            offer(vec![span(f32::NEG_INFINITY, 5.0, 1.0)]),
+            OfferFault::NotFinite,
+        ),
+        (offer(vec![span(5.0, 60.0, 0.0)]), OfferFault::Step),
+        (offer(vec![span(5.0, 60.0, -1.0)]), OfferFault::Step),
+        (
+            offer(vec![span(0.0, 0.0, 0.0); MAX_GAIN_SPANS + 1]),
+            OfferFault::Spans,
+        ),
+    ] {
+        assert_eq!(bad.check(), Err(fault), "{:?}", bad.gain);
+        assert!(bad.gain_steps().len() <= MAX_GAIN_VALUES, "{:?}", bad.gain);
+    }
+    let inverted_filter = PreampOffer {
+        high_pass: Some(HighPassRange {
+            min_hz: 400.0,
+            max_hz: 20.0,
+        }),
+        ..dt.clone()
+    };
+    assert_eq!(inverted_filter.check(), Err(OfferFault::Order));
+    let open_filter = PreampOffer {
+        high_pass: Some(HighPassRange {
+            min_hz: 20.0,
+            max_hz: f32::NAN,
+        }),
+        ..dt
+    };
+    assert_eq!(open_filter.check(), Err(OfferFault::NotFinite));
+}
+
+// ------------------------------- alignment groups and compensation off
+
+/// A show with alignment groups, an output in one, fixed latencies and an
+/// uncompensated FX (also in a template and a preset); the group and
+/// compensation edits and errors; a capabilities message with group
+/// latencies; and the redundancy reason for a group latency: each
+/// round-trips and matches the schema.
+#[test]
+fn alignment_groups_round_trip_and_match_the_schema() {
+    use lambda_model::{AlignmentGroup, AlignmentGroupId, PresetBody, PresetFx, StripPreset};
+    use lambda_protocol::GroupLatency;
+
+    const HOUSE: AlignmentGroupId = AlignmentGroupId(Uuid::from_u128(0x91));
+    let mut show = example_show();
+    show.apply(&[
+        Edit::AddAlignmentGroup(AlignmentGroup {
+            id: HOUSE,
+            name: "House".into(),
+            fixed_us: Some(3_000),
+        }),
+        Edit::SetOutputGroup {
+            output: IoChannel(0),
+            group: Some(HOUSE),
+        },
+        Edit::SetGroupLatency {
+            group: None,
+            fixed_us: Some(1_500),
+        },
+        Edit::SetFxUncompensated {
+            fx: COMP,
+            uncompensated: true,
+        },
+    ])
+    .unwrap();
+    if let Some(Some(template)) = show.templates[0].inserts.first_mut() {
+        template.uncompensated = true;
+    }
+    show.validate().unwrap();
+    round_trip(&show);
+    assert_matches_schema("show", &cbor::encode(&show), "a show with alignment groups");
+    let strip = PresetBody::Strip(StripPreset {
+        inserts: vec![Some(PresetFx::of(show.fx(COMP).unwrap()))],
+        input: None,
+        label: None,
+    });
+    round_trip(&strip);
+    assert_matches_schema(
+        "preset-body",
+        &cbor::encode(&strip),
+        "an uncompensated preset FX",
+    );
+
+    let edits = vec![
+        Edit::AddAlignmentGroup(AlignmentGroup {
+            id: HOUSE,
+            name: "House".into(),
+            fixed_us: None,
+        }),
+        Edit::RenameAlignmentGroup {
+            group: HOUSE,
+            name: "Monitors".into(),
+        },
+        Edit::RemoveAlignmentGroup(HOUSE),
+        Edit::SetOutputGroup {
+            output: IoChannel(2),
+            group: Some(HOUSE),
+        },
+        Edit::SetOutputGroup {
+            output: IoChannel(2),
+            group: None,
+        },
+        Edit::SetGroupLatency {
+            group: Some(HOUSE),
+            fixed_us: Some(2_000),
+        },
+        Edit::SetGroupLatency {
+            group: Some(HOUSE),
+            fixed_us: None,
+        },
+        Edit::SetGroupLatency {
+            group: None,
+            fixed_us: Some(2_000),
+        },
+        Edit::SetGroupLatency {
+            group: None,
+            fixed_us: None,
+        },
+        Edit::SetFxUncompensated {
+            fx: COMP,
+            uncompensated: false,
+        },
+    ];
+    for edit in &edits {
+        round_trip(edit);
+    }
+    assert_matches_schema("[* edit]", &cbor::encode(&edits), "alignment edits");
+    let errors = vec![
+        ModelError::TooManyAlignmentGroups(17),
+        ModelError::FixedLatency(100_001),
+        ModelError::NotPatched(IoChannel(9)),
+        ModelError::NotFound(ObjectRef::AlignmentGroup(HOUSE)),
+    ];
+    for error in &errors {
+        round_trip(error);
+    }
+    assert_matches_schema(
+        "[* model-error]",
+        &cbor::encode(&errors),
+        "alignment errors",
+    );
+
+    let groups = vec![
+        GroupLatency {
+            group: None,
+            latency: 136,
+            fixed: None,
+            over: false,
+        },
+        GroupLatency {
+            group: Some(HOUSE),
+            latency: 136,
+            fixed: Some(96),
+            over: true,
+        },
+    ];
+    for group in &groups {
+        round_trip(group);
+    }
+    assert_matches_schema(
+        "[* group-latency]",
+        &cbor::encode(&groups),
+        "group latencies",
+    );
+    let reasons = vec![
+        NotReady::GroupLatency {
+            group: Some(HOUSE),
+            control: 136,
+            own: 64,
+        },
+        NotReady::GroupLatency {
+            group: None,
+            control: 136,
+            own: 0,
+        },
+    ];
+    for reason in &reasons {
+        round_trip(reason);
+    }
+    assert_matches_schema(
+        "[* not-ready]",
+        &cbor::encode(&reasons),
+        "group latency reasons",
+    );
+}
+
+/// A show with a bus in each surround format, a channel position and a
+/// send's own position and LFE level, and `SetBusFormat` (edit 113),
+/// round-trip and match the schema; a format code that no format has does
+/// not decode.
+#[test]
+fn bus_formats_round_trip_and_match_the_schema() {
+    use lambda_model::{BusFormat, Position};
+    let mut show = example_show();
+    show.patch.outputs.clear();
+    show.channels[0].position = Position {
+        azimuth: -110.0,
+        elevation: 30.0,
+        divergence: 25.0,
+        centre: 0.0,
+        spread: 45.0,
+    };
+    show.apply(&[Edit::SetBusFormat {
+        bus: MAIN,
+        format: BusFormat::Surround714,
+    }])
+    .unwrap();
+    show.channels[0].sends[0].position.azimuth = 135.0;
+    show.channels[0].sends[0].lfe_db = -6.0;
+    show.validate().unwrap();
+    round_trip(&show);
+    assert_matches_schema("show", &cbor::encode(&show), "a 7.1.4 show");
+    let edits: Vec<Edit> = BusFormat::ALL
+        .map(|format| Edit::SetBusFormat { bus: MAIN, format })
+        .to_vec();
+    for edit in &edits {
+        round_trip(edit);
+    }
+    assert_matches_schema("[* edit]", &cbor::encode(&edits), "SetBusFormat edits");
+    let mut bytes = cbor::encode(&edits[3]);
+    assert_eq!(bytes.last(), Some(&6), "5.1 is 6");
+    if let Some(code) = bytes.last_mut() {
+        *code = 4;
+    }
+    assert!(cbor::decode::<Edit>(&bytes).is_err());
+}
+
+/// Object renderers (plan E2): a show with renderers (IPv4 and IPv6) and
+/// channel objects, the four edits, a channel param of the distance and
+/// the capability and host report keys match the schema. A show without
+/// renderers has neither new key.
+#[test]
+fn renderer_messages_round_trip_and_match_the_schema() {
+    use lambda_model::{ChannelObject, Renderer, RendererId, RendererProtocol};
+    use std::net::{IpAddr, Ipv6Addr};
+    let plain = cbor::encode(&example_show());
+    let room = RendererId(Uuid::from_u128(0xe1));
+    let renderer = |id, address| Renderer {
+        id,
+        name: "Room".into(),
+        protocol: RendererProtocol::AdmOsc,
+        address,
+        port: NonZeroU16::new(4001).unwrap(),
+    };
+    let mut show = example_show();
+    let near = ChannelObject {
+        distance: 0.25,
+        ..ChannelObject::new(room, NonZeroU16::new(2).unwrap())
+    };
+    let edits = vec![
+        Edit::AddRenderer(renderer(room, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)))),
+        Edit::AddRenderer(renderer(
+            RendererId(Uuid::from_u128(0xe2)),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        )),
+        Edit::SetChannelObject {
+            channel: KICK,
+            object: Some(ChannelObject::new(room, NonZeroU16::new(1).unwrap())),
+        },
+        Edit::SetChannelObject {
+            channel: VOX,
+            object: Some(near),
+        },
+    ];
+    show.apply(&edits).unwrap();
+    round_trip(&show);
+    let bytes = cbor::encode(&show);
+    assert_matches_schema("show", &bytes, "a show with renderers");
+    assert!(bytes.len() > plain.len());
+
+    let more = vec![
+        Edit::SetRenderer(renderer(room, IpAddr::V4(Ipv4Addr::LOCALHOST))),
+        Edit::SetChannelObject {
+            channel: KICK,
+            object: None,
+        },
+        Edit::RemoveRenderer(room),
+    ];
+    let all: Vec<Edit> = edits.into_iter().chain(more).collect();
+    for edit in &all {
+        round_trip(edit);
+    }
+    assert_matches_schema("[* edit]", &cbor::encode(&all), "renderer edits");
+    let distance = ParamSet {
+        target: ParamRef::Channel(VOX, ChannelParam::Distance),
+        value: ParamValue::Number(0.5),
+        ramp: Ramp::from_ms(500),
+    };
+    round_trip(&distance);
+    assert_matches_schema("param-set", &cbor::encode(&distance), "a distance set");
 }

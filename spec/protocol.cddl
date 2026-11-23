@@ -21,6 +21,15 @@
 
 lambda = client-message / engine-message / show / preset   ; a preset document is an export
 
+; Two forms of a show and a preset differ only in plugin-state:
+; - The document form (a show file, a downloaded or uploaded show, a preset
+;   file) holds each state's bytes: plugin-state-bytes. Every document
+;   from before states by reference is in this form.
+; - The wire form (a snapshot, a delta, an edit, a preset in a message)
+;   holds each state by reference: state-ref. The bytes move only as
+;   chunks of PutState and GetState.
+; No state is an empty bstr in both forms.
+
 ; ================================================================ messages
 
 client-message = [0, client-hello]             ; ClientMessage::Hello
@@ -119,6 +128,33 @@ capabilities = {
   ? 12 => meter-support,                      ; absent: strip meters only (the Qubit role)
   ? 13 => [* key-lag],                        ; keys used late; absent: none
   ? 14 => editor-mode,                        ; how it shows plug-in editors; absent: it does not
+  ? 15 => f32,                                ; largest channel alignment delay, ms; the engine
+                                              ; clamps a larger value; absent: 10 (the Qubit role)
+  ? 16 => [* group-latency],                  ; each output alignment group, default first;
+                                              ; absent: no groups, every output plays at key 3
+  ? 20 => loudness-support,                   ; meters of the metered taps; absent: none (the
+                                              ; Qubit role); the show keeps its taps
+  ? 41 => [* bus-format],                     ; bus formats that it runs; absent: mono and
+                                              ; stereo (the Qubit role; encoders leave that out)
+  ? 62 => [+ renderer-protocol],              ; the host sends object positions to renderers
+                                              ; of these protocols; absent: it sends none,
+                                              ; and the show keeps its renderers and objects
+}
+
+; How the engine meters the metered taps of the show (spec/dsp/meters.md).
+loudness-support = {
+  0 => u8,                                    ; most metered taps at a time
+  1 => u16,                                   ; goniometer pairs in a meter frame
+}
+
+; The latency of one output alignment group, in samples, as key 3 of the
+; capabilities (key 3 is the largest of them).
+group-latency = {
+  ? 0 => alignment-group-id,                  ; absent: the default group
+  1 => u32,                                   ; the latency its outputs play at
+  ? 2 => u32,                                 ; its fixed latency; absent: automatic
+  ? 3 => bool,                                ; over: the longest path is over the fixed
+                                              ; latency; absent: false
 }
 
 ; Screen: the editor is a window on the engine's screen. Stream: the engine
@@ -156,6 +192,9 @@ request = [0, subscribe]
         / [8, host-request]                   ; Host: the host answers it, also while following
         / [9, preset-request]                 ; Preset: never changes the show; also while following
         / [10]                                ; ClearSolo: every solo off in one delta; Committed
+        / [14, loudness-request]              ; Loudness: start, stop or reset a metered tap;
+                                              ; Done, or Failed(unsupported) for a tap that the
+                                              ; show does not meter; not in the show
 
 state-mode = [0]                              ; Off
            / [1]                              ; Snapshot
@@ -172,6 +211,16 @@ subscribe = {
   ? 7 => spectrum-tap,                        ; spectrum of one tap; absent: none
   ? 8 => fx-id,                               ; key listen: this instance's filtered key on
                                               ; the cue bus; absent: none
+  ? 12 => bool,                               ; meters of every metered tap; absent: false
+  ? 13 => loudness-tap,                       ; goniometer of one metered tap; absent: none
+}
+
+loudness-action = &( start: 0, stop: 1, reset: 2 )
+
+loudness-request = {
+  0 => loudness-tap,
+  1 => loudness-action,                       ; stop holds I and LRA; reset clears them and
+                                              ; the held true peak
 }
 
 transaction = {
@@ -181,7 +230,11 @@ transaction = {
 
 chunk = {
   0 => u64,                                   ; offset
-  1 => u64,                                   ; total size; show uploads capped at MAX_SHOW_BYTES = 16777216
+  1 => u64,                                   ; total size: a show at most MAX_SHOW_BYTES =
+                                              ; 134217728, a plug-in state at most
+                                              ; MAX_PLUGIN_STATE_BYTES = 16777216, a VM
+                                              ; installer at most MAX_INSTALLER_BYTES =
+                                              ; 2147483648
   2 => bstr .size (0..65536),                 ; data, at most MAX_CHUNK
 }
 
@@ -211,6 +264,10 @@ plugin-request = [0]                          ; Catalog: answer Plugins
                / [6]                          ; StopPicture: a waiting Picture answers Done
                / [7, fx-id, editor-input]     ; Input: from the client that holds the window;
                                               ; else failed not-in-control
+               / [8, chunk]                   ; PutState: the next chunk of a state, from offset
+                                              ; 0; answer Done, after the last PluginState
+               / [9, state-hash, u64]         ; GetState: the chunk at this offset; answer
+                                              ; StateChunk, or failed state-not-found
 
 ; Positions are pixels from the top-left corner of the editor window; over a
 ; pop-up they reach the pop-up.
@@ -277,6 +334,15 @@ host-request = [0]                            ; Read: answer HostSettings, no ef
                                               ; from offset 0, at most MAX_INSTALLER_BYTES =
                                               ; 2147483648 in all; Done for each; the host runs
                                               ; the file after the last one
+             / [25, io-channel]               ; ClearCompensation: the offset to 0 over
+                                              ; 10 ms; Done
+             / [65, ? tstr]                   ; ClearPluginCosts: of one class ID; absent:
+                                              ; every plug-in. Done; a new session when an
+                                              ; imported cost went; failed unsupported
+                                              ; without plug-ins
+             / [75, tstr]                     ; StartDriver: a stopped preamp driver again;
+                                              ; Done, or host-refused; failed unsupported
+                                              ; on a host that runs no drivers
 
 ; Answer done once the host sent it to the VM; the host report shows the
 ; result. reset: a new C: drive; its plug-ins and licences are lost, so a
@@ -306,6 +372,12 @@ host-change = [0, 1..1024]                    ; Block: frames to ask a local dev
             / [10, rack-platform, 1..256, 1..100000]  ; RackFloor: platform, block, floor in us
             / [11]                            ; ResetRackFloors: the default table again
             / [12, 1..64]                     ; PluginWorkers: worker processes per show
+            / [13, [* preamp-target]]         ; PreampOwner: the targets this engine owns,
+                                              ; each once; the complete list
+            / [23, tstr, bool]                ; DriverOn: a preamp driver package on or off;
+                                              ; on holds for the package as it is now
+            / [24, tstr, tstr, tstr]          ; DriverSetting: package, key, text; a running
+                                              ; driver starts again with it
 
 ; now: at once. new-session: the host starts one after the answer.
 ; next-start: when the engine program starts again.
@@ -354,7 +426,7 @@ response = [0]                                ; Done
          / [9, failure]                       ; Failed
          / [10, [* plugin-ref]]               ; Plugins: the catalogue
          / [11, [* plugin-param]]             ; PluginParams
-         / [12, bstr .size (0..262144)]       ; PluginState
+         / [12, plugin-state]                 ; PluginState: by reference (wire form)
          / [13, revision]                     ; Released: control released after this revision
          / [14, [* not-ready]]                ; PeerNotReady: the other engine; empty: no status
          / [15, host-settings, [* host-effect]]  ; HostSettings: effects per change, in order
@@ -362,6 +434,7 @@ response = [0]                                ; Done
          / [17, preset-page]                  ; PresetList
          / [18, preset]                       ; Preset: one preset, its export
          / [19, picture]                      ; Picture: a plug-in window's new pixels
+         / [20, chunk]                        ; StateChunk: part of a plug-in state
 
 accepted = {
   0 => revision,
@@ -376,10 +449,17 @@ accepted = {
 ; margin + floor. plugin-workers: worker processes (segments) against the cap.
 ; plugin-cores: racks with no plug-in core set; needed 1, available 0.
 ; vm-ports: racks in the Windows plug-in VM against its live ports.
+; plugin-cost: ns, rack-window's need + the measured plug-in costs x 1.25;
+; objects: the plug-ins with a measured cost.
+; message: bytes of the show's snapshot or of the change's delta, at most
+; MAX_MESSAGE_BYTES = 1048576, so every client can still subscribe.
+; bus-format: a bus in a format that the engine does not run; needed the
+; format code, available the largest code that it runs; objects: the bus.
 limit = &( dsp-budget: 0, io-channels: 1, bus-inputs: 3,
            rate: 4, aes67: 5, racks: 6, rack-plugins: 7, rack-block: 8,
            plugin-platform: 9, rack-window: 10, plugin-workers: 11,
-           plugin-cores: 12, vm-ports: 13 )
+           plugin-cores: 12, vm-ports: 13, plugin-cost: 14, message: 15,
+           bus-format: 35 )
 
 reason = {
   0 => limit,
@@ -437,11 +517,19 @@ plugin-param = {
 ; preset save that is not valid. read-only: a factory preset.
 ; nothing-to-recall: Go with no next scene, or Undo with no recall to take
 ; back. no-vm: the host has no Windows plug-in VM. vm-control: no QMP answer,
-; and the VM's request file could not be written.
+; and the VM's request file could not be written. too-large: the answer is
+; over MAX_MESSAGE_BYTES; the server sends this in its place.
+; state-not-found: the engine does not have a state that the request, an edit
+; or an uploaded show names by hash and size. unsupported: also state bytes
+; in a client's edit or preset save (states go up with PutState).
+; upload-busy: the partial uploads of all clients would pass 160 MiB by their
+; declared totals; nothing started. upload-expired: no chunk for 30 s; start
+; again at offset 0.
 failure = &( show-not-found: 0, storage: 1, chunk-order: 2, bad-document: 3, unsupported: 4,
              not-in-control: 5, not-protected: 6, not-switched: 7, no-master: 8,
              preset-not-found: 9, read-only: 10, nothing-to-recall: 11, no-vm: 12,
-             vm-control: 13 )
+             vm-control: 13, too-large: 14, state-not-found: 15, upload-busy: 44,
+             upload-expired: 45 )
 
 ; ---------------------------------------------------------------- pushed
 
@@ -485,7 +573,12 @@ plugin-live = {
                                               ; plug-in; absent: from the catalogue
   ? 3 => plugin-param-id,                     ; the parameter changed last in the plug-in's
                                               ; window; absent: none yet
+  ? 4 => state-refusal,                       ; why the engine did not keep the last state
+                                              ; that the plug-in saved; absent: none
 }
+
+state-refusal = [0, model-error]              ; Invalid: a model rule, for example the size
+              / [1, [+ reason]]               ; Rejected: it does not fit the engine
 
 editor-state = [0]                            ; None: no editor, or the engine cannot show it
              / [1]                            ; Closed
@@ -525,6 +618,32 @@ meter-frame = {
   ? 2 => [* f32],                             ; peak of each I/O output channel
   ? 3 => [* fx-meters],                       ; subscribed FX that run
   ? 4 => spectrum,                            ; the subscribed tap
+  ? 5 => [* loudness-meter],                  ; every metered tap, in show order (subscribe 12)
+  ? 6 => goniometer,                          ; the subscribed metered tap (subscribe 13)
+}
+
+; The meters of a metered tap (spec/dsp/meters.md). Loudness in LUFS and
+; LU, true peaks in dBTP; -inf is silence or no value yet; +inf in keys 3
+; and 4 is over range (a block at or above +61.072 LUFS since the reset).
+; LUFS is not a sound level.
+loudness-meter = {
+  0 => loudness-tap,
+  1 => f32,                                   ; momentary loudness, 400 ms
+  2 => f32,                                   ; short-term loudness, 3 s
+  3 => f32,                                   ; integrated loudness since the reset, gated
+  4 => f32,                                   ; loudness range since the reset, LU
+  5 => [1*2 f32],                             ; true peak per side since the last frame
+  6 => [1*2 f32],                             ; held true peak per side since the reset
+  ? 7 => f32,                                 ; correlation, -1..1; absent: a mono tap
+  8 => bool,                                  ; running: I and LRA take blocks
+  ? 9 => u64,                                 ; frames dropped (full ring); absent: 0
+}
+
+; The latest thinned (left, right) pairs, oldest first: L, R, L, R... each a
+; signed byte (two's complement), round(127 * clamp(x, -1, 1)).
+goniometer = {
+  0 => loudness-tap,
+  1 => bstr,
 }
 
 dsp-time = [mean: u32, max: u32]              ; ns
@@ -570,9 +689,107 @@ host-report = {
   ? 7 => redundancy-report,                   ; absent on a standalone engine
   ? 8 => tstr,                                ; why connected extra devices are silent
   ? 9 => vm-report,                           ; absent on a host without a VM
+  ? 10 => [+ preamp-report],                  ; preamp targets the backends know; absent: none
+  ? 30 => compensation-report,                ; absent: no offset and nothing late
+  ? 51 => [+ renderer-report],                ; the show's renderers, in show order; absent:
+                                              ; none, or the host sends no positions
+  ? 61 => [+ driver-report],                  ; installed preamp driver packages; absent: none
 }
 
-rack-fault = &( miss: 0, worker: 1, latency: 2 )  ; latency: above the rack's reserve
+; What the host sent to an object renderer since the renderer's socket
+; opened (a new address or port opens a new one). UDP gives no promise of
+; arrival: sent is not received.
+renderer-report = {
+  0 => renderer-id,
+  1 => uint,                                  ; datagrams sent
+  2 => uint,                                  ; send errors
+  ? 3 => tstr,                                ; the last error; absent: none
+}
+
+; The gain compensation of the engine inputs (architecture 8.10): when
+; another controller steps a preamp's gain, the host of an engine that is
+; not the owner applies the opposite digital gain to each engine input
+; that the preamp feeds, from the frame of the step. The host keeps these
+; offsets outside the show; an engine restart loses them. An offset stays
+; within the device's gain span.
+compensation-report = {
+  0 => [* input-offset],                      ; inputs whose offset is not 0, in input order
+  1 => uint,                                  ; steps applied late (after their frame)
+  2 => uint,                                  ; the most frames that one came late
+  3 => uint,                                  ; device reports dropped: malformed, not finite,
+                                              ; or outside the offer
+}
+
+input-offset = [io-channel, f32]              ; dB
+
+; A preamp target that a host backend knows, with the device's true values.
+preamp-report = {
+  0 => preamp-target,
+  1 => tstr,                                  ; display name
+  2 => [* io-channel],                        ; the engine inputs it feeds now
+  3 => preamp-offer,
+  ? 4 => preamp-values,                       ; true values; absent: the device does not answer
+  5 => bool,                                  ; owner: the settings name it, the engine is in
+                                              ; control, the device takes its values
+  ? 6 => [+ preamp-value],                    ; the owner's values that the device has not
+                                              ; confirmed, or that wait behind one
+  ? 7 => bool,                                ; the show's phantom power, while the owner's
+                                              ; device differs: only a held press switches it
+}
+
+preamp-offer = {
+  0 => [* gain-span],                         ; ascending; empty: no gain control
+  1 => bool,                                  ; has a pad
+  2 => bool,                                  ; has phantom power
+  ? 3 => [min: f32, max: f32],                ; high-pass range, Hz; absent: no filter
+  ? 4 => uint,                                ; settle time of a pad change, ms; absent: 0
+}
+
+; Why the host refuses an offer: a limit or step not finite; limits the wrong
+; way round or spans not ascending; a step below 0, or 0 in a span of more
+; than one value; more than 8 spans; more than 512 gain values.
+offer-fault = &( not-finite: 0, order: 1, step: 2, spans: 3, values: 4 )
+
+; An installed preamp driver package (spec/preamp-driver.cddl).
+driver-report = {
+  0 => tstr,                                  ; package name
+  1 => tstr,                                  ; title; empty when the manifest does not read
+  2 => tstr,                                  ; version; empty when the manifest does not read
+  3 => driver-state,
+  4 => uint,                                  ; messages and values dropped since the host
+                                              ; started: not the schema, not finite, out of
+                                              ; the offer, over a limit
+  5 => uint,                                  ; gains in range but not offered: shown, counted
+  6 => uint,                                  ; starts since the host started
+  ? 7 => [+ bad-offer],                       ; inputs whose offer is refused; absent: none
+  ? 8 => [+ manifest-setting],                ; the manifest's text settings, in its order;
+                                              ; absent: none, or the manifest does not read
+}
+
+; One text setting that a driver's manifest lists.
+manifest-setting = {
+  0 => tstr,                                  ; the key, as DriverSetting names it
+  1 => tstr,                                  ; the label of its text field
+}
+
+driver-state = [0]                            ; Off: not turned on
+             / [1]                            ; Changed: a file changed since it was turned
+                                              ; on; off until it is turned on again
+             / [2, tstr]                      ; Unusable: another platform or protocol, or
+                                              ; a manifest that is not valid
+             / [3]                            ; Starting: waits for its hello
+             / [4]                            ; Running
+             / [5, tstr]                      ; Stopped, with the reason; after 5 starts in a
+                                              ; minute only StartDriver starts it
+
+bad-offer = [device: tstr, input: u16, fault: offer-fault]
+
+gain-span = [min: f32, max: f32, step: f32]   ; dB; min == max: one value
+
+rack-fault = &( miss: 0, worker: 1,
+                latency: 2,                   ; above the rack's reserve
+                switch: 42 )                  ; the workers did not switch its slots in time,
+                                              ; or the host cannot switch them now
 
 rack-state = [0]                              ; Starting: waits for its first worker
            / [1]                              ; Running: plays the plug-ins
@@ -591,6 +808,32 @@ rack-report = {
   5 => u64,                                   ; replacements: new workers after a fault
   6 => u32,                                   ; latency the plug-ins report, frames
   7 => rack-runtime,
+  ? 8 => rack-time,                           ; last period of about 1 s; absent:
+                                              ; no block time yet
+  ? 9 => [+ fx-id],                           ; plug-ins with no imported cost:
+                                              ; admission does not count their CPU
+  ? 10 => u32,                                ; worker window, ns; absent or 0: not sent
+  ? 49 => [+ plugin-cost-line],               ; stored costs of its enabled plug-ins
+                                              ; (from the host)
+  ? 50 => 1..4294967295,                      ; ns it needs with every stored cost, learned
+                                              ; ones included (from the host)
+}
+
+; The stored costs of one enabled plug-in of a running rack, at the plan's
+; block size and rate (architecture 8.9, "Plug-in costs"). Only an imported
+; cost counts for admission; a learned one is advisory.
+plugin-cost-line = {
+  0 => fx-id,
+  ? 1 => u32,                                 ; imported cost, ns
+  ? 2 => true,                                ; the imported cost is from another machine
+  ? 3 => u32,                                 ; learned cost, ns: lowest of the last sessions
+}
+
+; The worker's time for one block of the whole rack, claim to completion.
+; It is one time for all the rack's plug-ins, not one for each plug-in.
+rack-time = {
+  0 => u32,                                   ; 99th percentile, ns (2 µs resolution)
+  1 => u32,                                   ; largest, ns
 }
 
 ; Where the host runs a rack. A rack with no runtime plays its fallback; it
@@ -627,6 +870,8 @@ redundancy-report = {
   3 => protect-side,                          ; the side that this engine's flows are
   ? 4 => [* not-ready],                       ; in control: the other engine's last status;
                                               ; empty: ready; absent: it does not follow
+  ? 5 => u32,                                 ; in control: changes of the engine that was in
+                                              ; control that this one lost when it took over
 }
 
 protect-side = &( main: 0, backup: 1 )        ; Tunnel protect-role
@@ -637,11 +882,16 @@ redundancy-state = &( in-control: 0,          ; accepts edits
                       following: 1 )          ; follows the engine in control; refuses edits
 
 not-ready = [0, tstr]                         ; Link: no link to the engine in control, why
-          / [1]                               ; Syncing: waits for a snapshot
+          / [1]                               ; Syncing: waits for a snapshot, or its audio
+                                              ; side has not installed the last change yet
           / [2, tstr]                         ; Diverged: a change did not apply, why
           / [3]                               ; Inventory: FX kinds or plug-ins differ
           / [4, control: u32, own: u32]       ; Latency: declared latencies differ, samples
           / [5]                               ; Inputs: no clock, engine down or show not admitted
+          / [6, u32]                          ; States: plug-in states still to fetch by hash
+          / [16, alignment-group-id / nil, control: u32, own: u32]
+                                              ; GroupLatency: an alignment group's latencies
+                                              ; differ; nil: the default group; 0: no such group
 
 clock-report = [0]                            ; Running
              / [1, tstr]                      ; Waiting: why the clock did not open
@@ -666,13 +916,48 @@ host-settings = {
   ? 11 => [* tstr],                           ; MIDI outputs that exist now; absent: unknown
   ? 12 => [+ extra-device],                   ; extra local devices, in channel order; absent: none
   ? 13 => plugin-limits,                      ; absent: the host runs no plug-ins
+  ? 14 => [+ preamp-target],                  ; preamp targets this engine owns; absent: none
+  ? 24 => [+ driver-setting],                 ; preamp driver packages that are on or have
+                                              ; setting values; absent: none
 }
+
+; A driver runs only while it is on and its package has the hash that the
+; host took when the operator turned it on.
+driver-setting = {
+  0 => tstr,                                  ; package name
+  ? 1 => package-hash,                        ; on, for this package hash; absent: off
+  ? 2 => [+ driver-value],                    ; text setting values; absent: none
+}
+
+driver-value = [key: tstr, value: tstr]
+
+package-hash = bstr .size 32                  ; the hash of every file of the package
 
 ; A rack is refused when it has less time in a block than its row's floor.
 plugin-limits = {
   0 => [* rack-floor],                        ; rows of the platforms the host runs
   1 => u16,                                   ; most worker processes for one show
+  ? 41 => [+ stored-cost],                    ; stored plug-in costs; absent: none
 }
+
+; One plug-in cost: the worker's time for one block of a rack that held
+; only this plug-in, for one build at one block size and rate.
+stored-cost = {
+  0 => tstr,                                  ; VST3 class ID
+  1 => tstr,                                  ; plug-in name
+  2 => tstr,                                  ; plug-in version that ran
+  3 => plugin-platform,
+  4 => u16,                                   ; block size, frames
+  5 => u32,                                   ; rate, Hz
+  6 => u32,                                   ; cost, ns
+  7 => cost-kind,
+  ? 8 => true,                                ; measured in the Windows plug-in VM
+}
+
+; imported: from a plugins check report of this machine, admission counts
+; it; foreign: from another machine, forced by the operator, counted too;
+; learned: from a running rack, advisory, it never refuses a show.
+cost-kind = &( imported: 0, foreign: 1, learned: 2 )
 
 rack-floor = {
   0 => rack-platform,
@@ -759,18 +1044,25 @@ layer-id    = uuid
 dca-id      = uuid
 mute-group-id = uuid
 soft-key-id = uuid
+preamp-id   = uuid
+alignment-group-id = uuid
+renderer-id = uuid
 preset-id   = uuid                            ; factory: 6c616d62-6461-8000-8000-00000000xxxx
 
 strip-ref  = [0, channel-id] / [1, bus-id]
 object-ref = [0, channel-id] / [1, bus-id] / [2, fx-id] / [3, scene-id]
            / [4, template-id] / [5, stream-id] / [6, layer-id] / [7, dca-id]
-           / [8, mute-group-id] / [9, soft-key-id]
+           / [8, mute-group-id] / [9, soft-key-id] / [30, preamp-id]
+           / [20, alignment-group-id] / [51, renderer-id]
 group-ref  = [0, dca-id] / [1, mute-group-id]    ; GroupRef: Dca, Mute
 
 ; ---------------------------------------------------------------- values
 
 rate          = 48000 / 96000                 ; Hz
 width         = 1 / 2                         ; mono, stereo
+; A bus format, by its channel count: mono, stereo, LCR, 5.1, 7.1, 5.1.4,
+; 7.1.4 (spec/dsp/base.md, "Bus formats", for the channel order).
+bus-format    = 1 / 2 / 3 / 6 / 8 / 10 / 12
 fx-kind       = 1..27                         ; 12: Plugin, a hosted VST3 plug-in;
                                               ; new kind needs a new major protocol version
 param-id      = u16                           ; catalogue parameter ID
@@ -787,6 +1079,7 @@ ptp-domain    = uint .le 127
 packet-time   = &( ms1: 0, us125: 1 )
 receive-delay = 1..100000                     ; µs
 ip4           = bstr .size 4                  ; IPv4 address, network order
+ip-addr       = [0, ip4] / [1, bstr .size 16] ; IPv4 or IPv6 address, network order
 
 ; ---------------------------------------------------------------- show
 
@@ -814,6 +1107,87 @@ show = {
   ? 20 => [* soft-key],                       ; operator order, at most 24; absent: none
   ? 21 => generator,                          ; absent: the default generator
   ? 22 => talkback,                           ; absent: the default talkback
+  ? 24 => loudness,                           ; absent: no metered tap, no marks
+  ? 43 => [* preamp],                         ; at most one per target; absent: none
+  ? 64 => [* renderer],                       ; object renderers, at most 16; absent: none
+}
+
+; An object renderer (architecture 8.5, docs/osc.md "Object renderers"):
+; an outside device that places each channel's audio, which leaves on a
+; direct output. The host sends each channel's position to the renderer
+; object that the channel names. A renderer that the host cannot reach
+; stays in the show. Edits 134 to 137 change renderers and objects.
+renderer-protocol = &( adm-osc: 0 )           ; ADM-OSC v1.0 over UDP
+
+renderer = {
+  0 => renderer-id,
+  1 => tstr,                                  ; name
+  2 => renderer-protocol,
+  3 => ip-addr,                               ; an address: the host does no name lookup
+  4 => 1..65535,                              ; UDP port
+}
+
+; The renderer object of a channel. Two channels cannot name one object of
+; a renderer. While a channel names one, it has the position parameters
+; (also with no surround send) and the distance.
+channel-object = {
+  0 => renderer-id,
+  1 => 1..65535,                              ; object number on the renderer
+  ? 2 => f32,                                 ; distance, normalised, 0..1; absent: 1
+}
+
+; The metered taps of the show (spec/dsp/meters.md): the engine measures
+; their loudness, true peak and correlation for the whole show, with no
+; client connected. Edits 72 and 73 change them; no plan.
+loudness-tap = [strip-ref, meter-tap]
+
+loudness = {
+  ? 0 => [* loudness-tap],                    ; at most 4, each once; absent: none
+  ? 1 => loudness-marks,                      ; absent: no marks
+}
+
+; Marks that a view draws; the engine enforces neither.
+loudness-marks = {
+  ? 0 => f32,                                 ; loudness target, LUFS, -60..0
+  ? 1 => f32,                                 ; true-peak limit, dBTP, -24..0
+}
+
+; A remote preamp names a physical input, not a channel or an io-channel:
+; one input can feed many channels, and the values follow the socket. No
+; engine runs it; the owner's host pushes its values (architecture 8.10).
+; A preamp whose device is away or whose target no backend knows stays,
+; with its values. The device clamps a value it does not offer; the show
+; keeps its own. Edits 90 to 92, 147 and 148 change preamps; they need no
+; plan. A driver target names a preamp driver package
+; (spec/preamp-driver.cddl), the device ID that its driver gives the box,
+; and the input.
+preamp-target = [0, bstr .size 16, u16]       ; Tunnel: endpoint ID, input of the endpoint
+              / [1, tstr, u16]                ; Local: device UID, input of the device
+              / [2, driver-name, tstr .size (1..128), u16]  ; Driver: package name, device
+                                              ; ID, input of the box
+
+driver-name = tstr .regexp "[a-z0-9-]{1,32}"  ; a preamp driver package name
+
+preamp-values = {
+  0 => f32,                                   ; gain, dB, -30..90
+  1 => bool,                                  ; pad in
+  2 => bool,                                  ; phantom power on
+  ? 3 => f32,                                 ; high-pass, Hz, 10..1000; absent: off
+}
+
+preamp-value = [0, f32]                       ; Gain, dB
+             / [1, bool]                      ; Pad
+             / [2, bool]                      ; Phantom
+             / [3, ? f32]                     ; HighPass, Hz; absent: off
+
+preamp = {
+  0 => preamp-id,
+  1 => preamp-target,
+  2 => preamp-values,
+  ? 3 => [+ io-channel],                      ; link: the engine inputs a driver preamp
+                                              ; feeds, each once, at most 16; only a driver
+                                              ; target has one; no two preamps share an
+                                              ; input; absent: none
 }
 
 ; The signal generator and talkback (spec/dsp/generator.md). Each is one
@@ -873,6 +1247,22 @@ send = {
   2 => f32,                                   ; pan, -100..100
   3 => tap,
   4 => bool,                                  ; on
+  ? 5 => position,                            ; own position into a surround bus;
+                                              ; absent: the default (encoders leave it out)
+  ? 6 => f32,                                 ; LFE level, dB, -inf..10, into a format with
+                                              ; LFE; absent: -inf, off
+}
+
+; The position of a source on a surround bus. Each key is absent at its
+; default (encoders leave it out).
+position = {
+  ? 0 => f32,                                 ; azimuth, degrees, -180..180, positive right;
+                                              ; absent: 0
+  ? 1 => f32,                                 ; elevation, degrees, 0..90; absent: 0
+  ? 2 => f32,                                 ; divergence, %, 0..100; absent: 0
+  ? 3 => f32,                                 ; centre share, %, 0..100; absent: 100
+  ? 4 => f32,                                 ; spread of a stereo source, degrees, 0..90;
+                                              ; absent: 30
 }
 
 channel = {
@@ -885,7 +1275,7 @@ channel = {
   5 => source-side,                           ; active source
   6 => f32,                                   ; trim, dB, -24..24
   7 => [bool, bool],                          ; polarity invert: left, right
-  8 => f32,                                   ; alignment delay, ms, 0..10
+  8 => f32,                                   ; alignment delay, ms, 0..340 (capabilities key 15)
   9 => bool,                                  ; mute
   10 => f32,                                  ; fader, dB, -inf..10
   11 => f32,                                  ; pan or balance, -100..100
@@ -895,6 +1285,10 @@ channel = {
                                               ; (encoders leave it out)
   ? 15 => f32,                                ; stereo width, %, 0..100, stereo channel only;
                                               ; absent: 100 (encoders leave out 100)
+  ? 16 => position,                           ; for sends to a surround bus and the renderer
+                                              ; object; absent: the default (encoders leave
+                                              ; it out)
+  ? 37 => channel-object,                     ; absent: none
 }
 
 ; How a stereo channel reads its input sides. mid-side: left is mid, right is side.
@@ -906,7 +1300,7 @@ bus = {
   1 => tstr,                                  ; name
   2 => colour,
   3 => bus-preset,
-  4 => width,
+  4 => bus-format,                            ; 1 and 2 are the widths of older shows
   5 => bus-profile,
   6 => [* fx-id / null],                      ; inserts; 8 positions; a list of
                                               ; 4 (older shows) reads as 8
@@ -916,10 +1310,12 @@ bus = {
   10 => [* send],
   11 => solo,
   ? 12 => pre-fader-point,                    ; absent: after-inserts (encoders leave it out)
-  ? 13 => bool,                               ; follow pan, stereo bus only; absent: true
+  ? 13 => bool,                               ; follow pan, not a mono bus; absent: true
                                               ; (encoders leave out true)
   ? 14 => f32,                                ; trim, dB, -24..24; absent: 0
-  ? 15 => [bool, bool],                       ; polarity invert: left, right; absent: both false
+  ? 15 => [bool, bool],                       ; polarity invert: left (every channel of a
+                                              ; surround bus), right (stereo only); absent:
+                                              ; both false
   ? 16 => f32,                                ; delay, ms, 0..680; absent: 0
 }
 
@@ -940,12 +1336,20 @@ fx = {
   ? 5 => plugin-fx,                           ; present exactly when fx-kind is 12
   ? 6 => key-source,                          ; side-chain key; absent: the instance's own input
   ? 7 => bool,                                ; disabled; absent: false (encoders leave out false)
+  ? 8 => bool,                                ; uncompensated: latency compensation off;
+                                              ; absent: false (encoders leave out false)
 }
 
 ; A disabled instance keeps its position and every setting, and stays in
 ; scenes and presets. The plan treats its position as empty: no DSP, no
 ; latency, no rack slot. It is structure: edit 68 sets it; scenes do not
 ; hold it.
+
+; An uncompensated instance (key 8) still delays its own audio, but the
+; compiler leaves its latency out of the alignment: its strip arrives late
+; by that latency and no other path is padded for it. Structure, as
+; disabled: edit 85 sets it; scenes do not hold it; templates and presets
+; keep it (key 5 of template-fx and preset-fx).
 
 ; A side-chain key: a strip at one of its taps. Only the kinds that take a
 ; key (FxKind::takes_key: 5, 6, 7, 17, 18) may hold one. A key from the
@@ -976,10 +1380,21 @@ plugin-values = { * uint => f32 }
 
 plugin-fx = {
   0 => plugin-ref,
-  1 => bstr .size (0..262144),                ; state blob, at most MAX_PLUGIN_STATE_BYTES
+  1 => plugin-state,                          ; the plug-in's own state
   2 => plugin-values,
   3 => 0..65536,                              ; latency reserve, frames
 }
+
+; A plug-in state: its bytes (document form) or its reference (wire form).
+; One state is at most MAX_PLUGIN_STATE_BYTES = 16777216 bytes; the
+; different states of one show at most MAX_SHOW_STATE_BYTES = 125829120.
+plugin-state = plugin-state-bytes / state-ref
+plugin-state-bytes = bstr .size (0..16777216)
+state-ref = {
+  0 => state-hash,
+  1 => 1..16777216,                           ; size in bytes
+}
+state-hash = bstr .size 32                    ; SHA-256 of the bytes
 
 cue-source = [0]                              ; Silent
            / [1, bus-id]
@@ -1016,11 +1431,25 @@ output-source = [0, bus-id]                   ; a bus
 output-patch = {
   0 => output-source,
   1 => io-channel,                            ; first output; stereo takes two
+  ? 2 => alignment-group-id,                  ; absent: the default group
 }
 
 patch = {
   0 => [* input-patch],
   1 => [* output-patch],
+  ? 2 => [* alignment-group],                 ; at most 16; absent: none
+  ? 3 => u32,                                 ; fixed latency of the default group, µs,
+                                              ; 0..100000; absent: automatic
+}
+
+; An output alignment group: the engine aligns its outputs among
+; themselves (architecture section 5, "Alignment groups"). A fixed latency
+; covers the one block and the compensated path, not the AES67 receive
+; delay.
+alignment-group = {
+  0 => alignment-group-id,
+  1 => tstr,                                  ; name
+  ? 2 => u32,                                 ; fixed latency, µs, 0..100000; absent: automatic
 }
 
 template-fx = {
@@ -1028,6 +1457,7 @@ template-fx = {
   1 => param-values,
   ? 2 => bool,                                ; bypass; absent: false (encoders leave out false)
   ? 4 => bool,                                ; disabled; absent: false (key 3 is the plug-in of preset-fx)
+  ? 5 => bool,                                ; uncompensated; absent: false
 }
 
 ; AES67 streams run only with the AES67 clock. The engine has 128 AES67
@@ -1128,6 +1558,7 @@ preset-fx = {
   ? 2 => bool,                                ; bypass; absent: false
   ? 3 => plugin-fx,                           ; present exactly when fx-kind is 12
   ? 4 => bool,                                ; disabled; absent: false
+  ? 5 => bool,                                ; uncompensated; absent: false
 }
 
 ; No sends: they name the buses of one show.
@@ -1140,7 +1571,7 @@ strip-preset = {
 preset-input = {
   0 => f32,                                   ; trim, dB, -24..24
   1 => [bool, bool],                          ; polarity invert: left, right
-  2 => f32,                                   ; alignment delay, ms, 0..10
+  2 => f32,                                   ; alignment delay, ms, 0..340
   3 => f32,                                   ; pan or balance, -100..100
   ? 4 => stereo-mode,                         ; a stereo channel only takes it;
                                               ; absent: left-right (encoders leave it out)
@@ -1158,11 +1589,18 @@ preset-label = {
 channel-param = &( source: 0, trim: 1, invert-left: 2, invert-right: 3,
                    align: 4, mute: 5, fader: 6, pan: 7,
                    stereo-mode: 8,            ; a Number: the stereo-mode code
-                   stereo-width: 9 )          ; invert-right and both stereo-*: stereo only
+                   stereo-width: 9,           ; invert-right and both stereo-*: stereo only
+                   azimuth: 10, elevation: 11, divergence: 12, centre-share: 13,
+                   spread: 14,                ; the position: while a send feeds a surround
+                                              ; bus or the channel names a renderer object
+                   distance: 35 )             ; while the channel names a renderer object
 bus-param     = &( mute: 0, fader: 1, pan: 2, trim: 3, invert-left: 4,
                    invert-right: 5, delay: 6,
-                   follow-pan: 7 )            ; invert-right, follow-pan: stereo bus only
-send-param    = &( level: 0, pan: 1, tap: 2, on: 3 )
+                   follow-pan: 7 )            ; invert-right: stereo; follow-pan: not mono
+send-param    = &( level: 0, pan: 1, tap: 2, on: 3,
+                   azimuth: 4, elevation: 5, divergence: 6, centre-share: 7,
+                   spread: 8,                 ; the send's position: to a surround bus only
+                   lfe: 9 )                   ; to a format with LFE only
 ; Cue bus monitor values; scenes do not store them.
 cue-param     = &( dim: 0, dim-level: 1, mono: 2, pfl-trim: 3 )
 ; Generator and talkback values; scenes do not store them.
@@ -1199,10 +1637,13 @@ param-set = {
 
 ; ---------------------------------------------------------------- scenes
 
-; groups: the DCA faders and mutes and the mute group switches. They belong
-; to no strip: only a scope rule with strip-set All holds them.
-param-group  = &( input: 0, inserts: 1, fader-mute: 2, sends: 3, pan: 4, groups: 5 )
-group-set    = 0..63                          ; bit n is the group with code n
+; groups: the DCA faders and mutes and the mute group switches. preamps:
+; the gain and pad of every preamp (scene key 8). Both belong to no strip:
+; only a scope rule with strip-set All holds them. A new show's safes hold
+; preamps. Phantom power and the high-pass filter are in no scene.
+param-group  = &( input: 0, inserts: 1, fader-mute: 2, sends: 3, pan: 4, groups: 5,
+                  preamps: 6 )
+group-set    = 0..127                         ; bit n is the group with code n
 ; An FX rule ([2, fx-id]) decides for its instance before the strip rules:
 ; groups 2 (inserts only) holds the instance's bypass, parameters and
 ; plug-in values; groups 0 holds none of them. Other groups are invalid.
@@ -1224,6 +1665,13 @@ scene = {
   5 => [* setting],                           ; each target occurs at most once
   ? 6 => tstr,                                ; notes; absent: none
   ? 7 => bool,                                ; locked; absent: false
+  ? 8 => [* preamp-setting],                  ; each preamp at most once; absent: none
+}
+
+preamp-setting = {
+  0 => preamp-id,
+  1 => f32,                                   ; gain, dB
+  2 => bool,                                  ; pad in
 }
 
 ; Scenes are in number order. Go recalls next, sets last to it and moves
@@ -1286,7 +1734,7 @@ edit = [0, channel, u32]                      ; AddChannel: channel, at
      / [14, bus-id, bus-profile]              ; SetBusProfile
      / [15, input-patch]                      ; PatchInput
      / [16, channel-id, source-side]          ; UnpatchInput
-     / [17, output-patch]                     ; PatchOutput
+     / [17, output-patch]                     ; PatchOutput; no group keeps the replaced entry's
      / [18, io-channel]                       ; UnpatchOutput
      / [19, cue-source]                       ; SetCueSource
      / [20, rate]                             ; SetRate
@@ -1302,13 +1750,14 @@ edit = [0, channel, u32]                      ; AddChannel: channel, at
      / [30, aes67-send]                       ; PutSend: add, or replace by ID
      / [31, stream-id]                        ; RemoveStream
      / [32, receive-delay]                    ; SetReceiveDelay
-     / [33, fx-id, bstr .size (0..262144)]    ; SetPluginState
+     / [33, fx-id, plugin-state]              ; SetPluginState: by reference from a client
      / [34, fx-id, u32]                       ; SetLatencyReserve: frames, 0..65536
      / [35, layer]                            ; PutLayer: add at the end, or replace by ID
      / [36, layer-id]                         ; RemoveLayer
      / [37, layer-id, u32]                    ; MoveLayer: layer, to
      / [38, layer-size]                       ; SetLayerSize
      / [39, strip-ref, width]                 ; SetWidth: the strip keeps its ID
+     / [113, bus-id, bus-format]              ; SetBusFormat: the bus keeps its ID; new plan
      / [40, bus-id, pre-fader-point]          ; SetPreFaderPoint
      / [45, scene-pointers]                   ; SetScenePointers
      / [48, dca, u32]                         ; AddDca: group, at
@@ -1335,6 +1784,33 @@ edit = [0, channel, u32]                      ; AddChannel: channel, at
                                               ; values into the scenes; [] is every scene
                                               ; that is not locked; a named locked scene
                                               ; refuses the edit; no plan
+     / [72, loudness-tap, bool]               ; SetLoudnessTap: true adds at the end, false
+                                              ; removes; no plan
+     / [73, loudness-marks]                   ; SetLoudnessMarks; no plan
+     / [90, preamp]                           ; AddPreamp: a target no preamp names; no plan
+     / [91, preamp-id, preamp-value]          ; SetPreamp; no plan
+     / [92, preamp-id]                        ; RemovePreamp: also its scene values; no plan
+     / [80, alignment-group]                  ; AddAlignmentGroup: at the end; new plan
+     / [81, alignment-group-id, tstr]         ; RenameAlignmentGroup; no plan
+     / [82, alignment-group-id]               ; RemoveAlignmentGroup: its outputs return to
+                                              ; the default group; new plan
+     / [83, io-channel, ? alignment-group-id] ; SetOutputGroup: the entry that starts at the
+                                              ; channel; without a group, the default group
+     / [84, ? (alignment-group-id / nil, ? u32)] ; SetGroupLatency: group (nil: the default
+                                              ; group), fixed µs (without: automatic)
+     / [85, fx-id, bool]                      ; SetFxUncompensated: true leaves the FX's
+                                              ; latency out of the alignment; new plan
+     / [134, renderer]                        ; AddRenderer: at the end; no plan
+     / [135, renderer]                        ; SetRenderer: replaces the one with its ID;
+                                              ; its objects stay; no plan
+     / [136, renderer-id]                     ; RemoveRenderer: its channels name no object
+                                              ; after it; no plan
+     / [137, channel-id, ? channel-object]    ; SetChannelObject: without it, clears it;
+                                              ; no plan
+     / [147, preamp-id, [* io-channel]]       ; SetPreampLink: the engine inputs a driver
+                                              ; preamp feeds, each once; no plan
+     / [148, preamp-id, preamp-target]        ; MovePreamp: another target; ID, values,
+                                              ; link and scene values stay; no plan
 
 change = [0, [* edit]]                        ; Edits
        / [1, [* param-set]]                   ; Sets
@@ -1393,3 +1869,26 @@ model-error = [0, object-ref]                         ; DuplicateId
             / [54, signal, bus-id]                    ; DuplicateSignalBus
             / [58, fx-id]                             ; FxRule: an FX twice in a scope, or a group
                                                       ; other than inserts
+            / [59, u64]                               ; ShowStateSize: bytes of all states,
+                                                      ; once for each instance
+            / [62, u32]                               ; LoudnessTaps: more than 4, or one twice
+            / [63]                                    ; LoudnessMark: out of range
+            / [79, preamp-id]                         ; PreampTarget: another preamp names it
+            / [80, preamp-id]                         ; PreampRange: a value is out of range
+            / [69, u32]                               ; TooManyAlignmentGroups: count
+            / [70, u32]                               ; FixedLatency: µs, above 100000
+            / [71, io-channel]                        ; NotPatched: no output starts there
+            / [90, u32]                               ; TextSize: bytes of the longest text
+            / [111, preamp-id]                        ; PhantomNotAlone: a phantom edit with
+                                                      ; other edits in one client transaction
+            / [112, bus-id, bus-id]                   ; SendFormat: a surround bus to a bus
+                                                      ; of another surround format
+            / [133, renderer-id, u16]                 ; ObjectTaken: two channels name this
+                                                      ; object of the renderer
+            / [134, u32]                              ; Renderers: more than 16, the count
+            / [144, preamp-id]                        ; PreampLink: a link on a preamp that is
+                                                      ; not a driver's, an input twice, or
+                                                      ; more than 16 inputs
+            / [145, io-channel]                       ; LinkTaken: two preamps link to it
+            / [146, preamp-id]                        ; PreampDriver: the driver name or the
+                                                      ; device ID is not valid

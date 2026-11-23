@@ -1,6 +1,7 @@
 # Limiter
 
-Status: **draft, PC only**, 10 November 2026. Kernel:
+Status: **draft, PC only**, 10 November 2026; true-peak mode 14 November
+2026; mode change by frame 14 November 2026. Kernel:
 `crates/lambda-dsp/src/fx/limiter.rs`, `Limiter`, FX wire code 27. Qubit
 does not run this kind yet. The requirements in [README.md](README.md) also
 apply.
@@ -10,16 +11,19 @@ apply.
 A look-ahead peak limiter for the main bus and for in-ear monitor mixes. It
 protects loudspeakers and ears. For every finite input, no output sample is
 above the ceiling: in steady state, during attacks, after parameter changes
-and for any split into blocks. The guarantee is on **sample peaks**, not on
-inter-sample (true) peaks: see "Ceiling guarantee".
+and for any split into blocks. The exact guarantee is on **sample peaks**.
+In true-peak mode (`detect` = True peak) the gain computer also reads the
+oversampled peak, and inter-sample (true) peaks stay within a stated margin
+of the ceiling: see "Ceiling guarantee".
 
 The audio goes through a delay of the look-ahead time. A gain computer on
 the undelayed signal finds the gain that each sample needs to meet the
 ceiling. A sliding minimum holds that gain over the look-ahead window, a
 release stage lets it recover, and a moving average over the window
 smooths it. The smoothed gain reaches the needed gain by the time the peak
-leaves the delay. The design has no clipper, no oversampling, no key input
-and no automatic make-up.
+leaves the delay. The design has no clipper, no key input and no automatic
+make-up. Only the true-peak detector oversamples; the audio is never
+resampled.
 
 The look-ahead is **fixed at 1.5 ms**. Kernel latency is fixed for the kind
 and rate (`Kernel::latency` takes no parameters), and the compiler
@@ -43,6 +47,7 @@ either channel.
 | 1 | `drive_db` | Drive | dB | 0 | 24 | 0 | linear | continuous | Ramp in dB |
 | 2 | `ceiling_db` | Ceiling | dB | -12 | 0 | -1 | linear | continuous | None; the next input frame. The gain path smooths it |
 | 3 | `release_ms` | Release | ms | 10 | 1000 | 100 | log | continuous | None; immediate time coefficient |
+| 4 | `detect` | Detect | none | 0 | 1 | 0 | linear | choice: Sample, True peak | None; the next frame (see "Mode change") |
 
 No parameter has a group.
 
@@ -56,6 +61,12 @@ No parameter has a group.
 - `release_ms` is the e-fold time of the gain recovery, in the dB domain.
   A change replaces the coefficient before the next frame and keeps the
   state.
+- `detect` selects what the gain computer reads. **Sample** (0, the
+  default) is the sample-peak limiter of this spec as it was on
+  10 November 2026: its audio is bit-identical to that version, and every
+  vector of that version still holds. **True peak** (1) adds the
+  oversampled detector of "True-peak detector". A value of 0.5 or more is
+  True peak.
 
 ## Signal flow
 
@@ -78,7 +89,10 @@ Per frame, in this order. `x_c` is the input of channel c, `n` the frame.
    frames.
 
 The detector path is steps 2 to 6, on the undelayed driven signal. The
-audio path is steps 1 and 7.
+audio path is steps 1 and 7. In true-peak mode, step 2 also computes the
+true-peak needed gain `t[n - D]` of frame `n - D` (`D = 6`), step 3 takes
+`min(r[n], t[n - D])` in place of `r[n]`, and step 6 also takes the
+minimum with `t[n - L]`.
 
 ## Equations
 
@@ -166,6 +180,81 @@ created, so creation does not allocate. It keeps `S` as a running sum: add
 and gives the same value for any split into blocks. `floor` keeps
 `q[n] / Q <= e[n]`.
 
+### True-peak detector
+
+In true-peak mode only. The interpolator is the 48-tap FIR of ITU-R
+BS.1770-4 annex 2, in 4 phases of 12 taps (the table and its source are in
+[meters.md](meters.md), "True peak"). The limiter uses all 4 phases at both
+rates (4× oversampling), so its margin at 96 kHz is that of 48 kHz; the
+loudness meters use 2× at 96 kHz. With `h_p[k]` the taps of phase p and
+`s` the driven signal of one channel:
+
+```text
+D       = 6
+v_p[n]  = sum(h_p[k] * s[n - k] for k = 0 .. 11)   // f32, k in order
+i[n]    = max over p and c of abs(v_p,c[n])        // points between n - 6 and n - 5
+z[n-D]  = max(a[n - D], i[n - 1], i[n])
+t[n-D]  = needed gain of z[n - D] for the ceiling c of frame n
+```
+
+Phase p gives the point `(p + 0.5) / 4` of a frame after `s[n - 6]`, so
+`i[n]` is the largest point between frames `n - 6` and `n - 5`, and
+`z[n - D]` is the largest of the sample `n - D` and the points within one
+frame on both sides of it, over both channels of a stereo instance.
+`a[n - D] = max_c(abs(s_c[n - D]))`. Samples before creation or reset are 0.
+`t` uses the same `needed_gain` rule as `r`, so `t <= r` for the same frame.
+The reference reads `s[n - 1 .. n - 11]` from the audio delay, which holds
+the driven samples.
+
+A frame is a **true-peak frame** if `detect` was True peak when it entered
+(step 1). The detector runs at frame n while frame n or one of the D frames
+before it is a true-peak frame, and the guard of step 6 takes `t` only for
+a true-peak frame:
+
+```text
+T[n]    = frame n is a true-peak frame
+run[n]  = T[n] or T[n - 1] or ... or T[n - D]
+u[n]    = min(r[n], t[n - D])  if run[n],  else r[n]      // step 3 input
+m[n]    = min(u[k] for k = n - L .. n)
+t'[k]   = t[k]  if T[k],  else 1
+g[n]    = min(g_avg[n], r[n - L], t'[n - L])              // step 6
+```
+
+`t'[n - L]` entered the gain path at frame `n - L + D`. While `run[n]` is
+false, `u[n] = r[n]`, `t' = 1` and step 6 is the Sample-mode step, so
+Sample mode keeps its bits. The reference keeps the last 8 values of `T`
+as the bits of one byte. At creation and reset the frames before (the zero
+history) count as entered in the mode that is set.
+
+### Mode change
+
+A change of `detect` applies to the frames that enter after it, with no
+new plan and no change of latency. Each frame keeps the mode that it
+entered with through the delay. The gain computer takes the larger of the
+two detector levels (`min(r, t)` as a gain), so a change never raises a
+gain that the sliding minimum or the release already hold:
+
+- Sample to True peak: the frames already in the delay are sample frames
+  (`t' = 1`) and keep the sample guarantee; true peaks are limited from
+  the first frame that enters after the change. The detector starts at
+  once, so the window takes the true-peak gains of the D frames before it
+  as an early attack: the first guarded frame leaves the delay after a
+  full window of W frames, and the gain falls as an attack ramp, with no
+  step. (Before this rule the first delayed guard applied to a frame
+  already in the delay, after only `W - D` frames of the ramp: 0.23 dB in
+  one frame at 48 kHz.)
+- True peak to Sample: the true-peak frames in the delay keep their guard,
+  and the detector runs D more frames for those whose points were not
+  computed yet. The window still holds the lower true-peak gains; they
+  leave it and release with the release time, as after any peak.
+
+A mode change never puts a sample above the ceiling. The largest change of
+the applied gain from one frame to the next at a mode change is at most
+the last step of an attack ramp, `(1 - t) / (W t)` relative. Measured on a
+settled sine at fs/4 and 45° with samples at 0.9 times the ceiling (`t` =
+0.782): 0.0332 dB at 48 kHz and 0.0167 dB at 96 kHz when True peak goes on,
+0.0004 and 0.0002 dB when it goes off.
+
 ### Ceiling guarantee
 
 **Claim.** For every frame n and every channel c,
@@ -194,12 +283,28 @@ The guarantee holds for any input whose driven samples are finite
 (`abs(x) * 10^(drive_db / 20) < 3.4e38`). It does not depend on the drive
 ramp, the release time, a ceiling change or the block size.
 
-**Inter-sample peaks.** The ceiling holds for the samples, not for the
-continuous signal that a converter reconstructs from them. A signal can
-peak between samples above the ceiling. For example, a sine at `fs / 4`
-sampled at ±45° of phase has sample peaks 3.01 dB below its true peak. Set
-the ceiling lower where a true-peak limit matters; this kind does not
-oversample.
+The claim holds in true-peak mode too: step 6 there takes a minimum with
+one more term, so `g[n] <= r[n - L]` still.
+
+**Inter-sample peaks.** In Sample mode the ceiling holds for the samples,
+not for the continuous signal that a converter reconstructs from them. A
+signal can peak between samples above the ceiling. For example, a sine at
+`fs / 4` sampled at ±45° of phase has sample peaks 3.01 dB below its true
+peak, and Sample mode lets it out about 3 dB over the ceiling between the
+samples.
+
+**True-peak margin.** In true-peak mode the 4× true peak of the output
+(the annex 2 filter, every phase, and the samples) stays at or under the
+ceiling plus **0.1 dB** for the test signals of "Vector tolerances". The
+largest measured value is 0.057 dB, at 48 kHz, on the impulse train every
+frame with drive 12 dB and ceiling -6 dBFS; at 96 kHz it is lower. This is
+a measured margin, not a proof: the gain changes between samples, so the
+output's true peak is not exactly the gain times the input's. Two causes
+are known: the moving average lacks the true-peak gain of a frame for the
+first D of its W terms, so step 6 cuts the gain by up to `D / W` of the
+difference between `r` and `t` when the frame leaves; and the interpolator
+sees only its own points. A converter's reconstruction filter is not the
+annex 2 filter, so a real converter can differ by more.
 
 ### Attack and release behaviour
 
@@ -239,10 +344,16 @@ audio.
 | ID | key | name | unit | read | group |
 | --- | --- | --- | --- | --- | --- |
 | 1 | `detector_db` | Detector level | dB | max | none |
+| 2 | `detected_peak_db` | Detected peak | dB | max | none |
 
 `detector_db` is the largest input sample peak of the last block, before
 the drive and the delay, in dBFS: `20 * log10(max(max_n max_c abs(x_c[n]),
 F))`. Silence reads -400 dB. A view places this level on the static curve.
+
+`detected_peak_db` is the largest level that the gain computer compared
+with the ceiling in the last block, after the drive, in dBFS: `a[n]` in
+Sample mode, `z[n - D]` in true-peak mode. A view shows it as the true peak
+in true-peak mode. Silence reads -400 dB.
 
 `gain_reduction_db()` is `-20 * log10(min_n g[n])` over the frames of the
 last block: the largest applied reduction, at the output. It is 0 when no
@@ -317,6 +428,9 @@ channel.
 | Stereo link | A peak on the left only, right below the ceiling | Equal gain on both sides within 1e-6; right output is right input times the left gain |
 | Reset and partition | Block sizes 1, 7, 64 and 1024; parameter changes at fixed frames | PC audio bit-identical; reset replays a new instance |
 | Silence | 60 s of zeros after a 12 dB reduction | `E = 0` and every state value is 0 or at least `F` in magnitude |
+| True-peak margin | `detect` = True peak; defaults, and drive 12 dB, ceiling -6 dBFS, release 10 ms; the worst cases above (steps, impulse trains, 1 kHz and 10 kHz bursts, noise of peak 8), and bursts of sines at fs/4 (45° of phase), fs/3 and 0.45 fs, 12 dB over the ceiling, on and off for 20 ms, three times; right input -0.7 times left; blocks of 64 | Every sample `abs(y) <= c`; the 4× true peak of each output channel at or under `c` + 0.1 dB |
+| Mode change | Noise of peak 8 for 0.3 s, `detect` switched every 64 frames | Every sample `abs(y) <= c`; the same output for blocks of 7 and 64 |
+| Mode-change gain step | A settled sine at fs/4 and 45°, samples 0.9 times the ceiling; True peak on after 200 ms, off after 400 ms | The largest frame-to-frame change of the applied gain at most the last step of the attack ramp, `(1 - t) / (W t)` (1 % allowance) |
 
 The reference meets the ceiling exactly. Another implementation MUST meet
 `abs(y) <= c * (1 + 2^-20)` on every sample of every case: the ceiling is a
@@ -325,10 +439,16 @@ sample it MUST also meet
 `abs(y_test - y_reference) <= 1e-5 + 2e-3 * abs(y_reference)`, and the
 pass-through and latency cases are exact.
 
+The vector file lists `detect` in the initial parameters of every case (0
+in each case of the 10 November version, whose audio is unchanged) and has
+the point `true_peak` (`detect` = 1) with its impulse and sine cases.
+
 The focused Rust tests cover the ceiling on each worst-case stimulus at both
 rates, mono and stereo, for block sizes 1, 7, 64 and 1024 (asserted on every
 sample); the latency; pass-through; the static curve against
 `Transfer`; the release time; stereo linking; 1-frame and 1024-frame
-blocks; reset; subnormal-free state after a long silence; and the meters.
+blocks; reset; subnormal-free state after a long silence; the meters; the
+true-peak margin; the inter-sample peaks that Sample mode leaves; mode
+changes; and the gain step at a mode change.
 Processing, parameter changes, reset and meter reads use no heap
 allocation, lock, I/O or blocking call.

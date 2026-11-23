@@ -38,6 +38,14 @@
 //! hello. Tests can name the channels of the local device and count the
 //! host requests.
 //!
+//! Preamp drivers are the ones of the host report that a test sends, with
+//! their states and counters; their settings are in the host settings.
+//! `DriverOn` stores the switch and moves the driver to running or off;
+//! `DriverSetting` stores the value; `StartDriver` moves a stopped driver
+//! to running. Each refuses a driver that is not installed and sends the
+//! host report again, as a host does. Driver targets, with their offers
+//! and names, are preamps of the report that a test sends.
+//!
 //! It runs AES67 as a PC engine declares it. With the AES67 clock, its
 //! host report carries an AES67 part that it makes itself, as a host does:
 //! the PTP state, three streams that SAP finds, and the state of each show
@@ -60,10 +68,11 @@ use lambda_model::{
 };
 use lambda_protocol::{
     Accepted, Aes67Report, Aes67Support, Backend, BackendKind, Budget, BudgetBasis, Capabilities,
-    ClientHello, ClientMessage, ClockIdentity, ClockReport, Delta, DspLoad, EditorInput,
-    EditorMode, EngineHello, EngineId, EngineKind, EngineMessage, ExtraDevice, Failure,
-    FoundStream, FxSupport, HostChange, HostReport, HostRequest, HostSettings, InputReport, Limit,
-    MAX_PRESET_PAGE, MeterFrame, MeterSupport, PROTOCOL_VERSION, Picture, PictureRect,
+    ClientHello, ClientMessage, ClockIdentity, ClockReport, Delta, DriverReport, DriverSettings,
+    DriverState, DriverValue, DspLoad, EditorInput, EditorMode, EngineHello, EngineId, EngineKind,
+    EngineMessage, ExtraDevice, Failure, FoundStream, FxSupport, GroupLatency, HostChange,
+    HostReport, HostRequest, HostSettings, InputReport, Limit, LoudnessRequest, LoudnessSupport,
+    MAX_PRESET_PAGE, MeterFrame, MeterSupport, PROTOCOL_VERSION, PackageHash, Picture, PictureRect,
     PictureWindow, PluginLimits, PluginParam, PluginRequest, PresetEntry, PresetPage,
     PresetRequest, PtpState, RackFloor, RackPlatform, Reason, RefClock, Refusal, RefusalReason,
     Rejected, Request, RequestId, Response, Revision, RunId, SceneRequest, ScreenRequest,
@@ -128,6 +137,8 @@ struct FakeEngine {
     /// The local devices in place of the JACK device, if set.
     local_backends: Option<Vec<Backend>>,
     meters: Option<MeterSupport>,
+    loudness: Option<LoudnessSupport>,
+    loudness_requests: Vec<LoudnessRequest>,
     /// How the capabilities declare plug-in editors.
     editors: Option<EditorMode>,
     /// The window of the streamed editor of an instance, or of the VM
@@ -172,6 +183,10 @@ impl FakeLink {
                 redundancy: None,
                 devices: None,
                 vm: None,
+                preamps: Vec::new(),
+                compensation: None,
+                renderers: Vec::new(),
+                drivers: Vec::new(),
             },
             fx: FxKind::ALL.to_vec(),
             local: false,
@@ -197,11 +212,15 @@ impl FakeLink {
                 midi_outputs_available: Some(vec!["X-Touch".to_owned(), "Lamps".to_owned()]),
                 devices: Vec::new(),
                 plugins: Some(fake_plugin_limits()),
+                preamp_owner: Vec::new(),
+                drivers: Vec::new(),
             },
             host_requests: Vec::new(),
             port_names: (Vec::new(), Vec::new()),
             local_backends: None,
             meters: None,
+            loudness: None,
+            loudness_requests: Vec::new(),
             editors: None,
             window: None,
             window_sent: false,
@@ -219,6 +238,12 @@ impl FakeLink {
     /// The host settings of the fake.
     pub fn host_settings(&self) -> HostSettings {
         self.0.borrow().settings.clone()
+    }
+
+    /// The preamp drivers of the fake's host report, as the driver changes
+    /// leave them.
+    pub fn drivers(&self) -> Vec<DriverReport> {
+        self.0.borrow().host.drivers.clone()
     }
 
     /// Replaces the host settings, as a change on the engine's machine
@@ -309,9 +334,14 @@ impl FakeLink {
     /// The change does not apply to the running show (a test error).
     pub fn commit(&self, change: Change) {
         let mut engine = self.0.borrow_mut();
+        let groups = FakeLink::group_latencies(&engine.show);
         let applied = engine.show.apply_change(&change);
         assert_eq!(applied, Ok(()), "a fake commit must apply");
         engine.commit(change);
+        if FakeLink::group_latencies(&engine.show) != groups {
+            let capabilities = engine.capabilities_message();
+            engine.outbox.push_back(capabilities);
+        }
         engine.flush();
         engine.report_aes67();
     }
@@ -364,6 +394,17 @@ impl FakeLink {
     /// the next hello. `None` (the default): strip meters only.
     pub fn set_meters(&self, meters: Option<MeterSupport>) {
         self.0.borrow_mut().meters = meters;
+    }
+
+    /// Declares the metered-tap meters in the capabilities, from the next
+    /// hello. `None` (the default): none.
+    pub fn set_loudness(&self, loudness: Option<LoudnessSupport>) {
+        self.0.borrow_mut().loudness = loudness;
+    }
+
+    /// The loudness requests that the fake took, in order.
+    pub fn loudness_requests(&self) -> Vec<LoudnessRequest> {
+        self.0.borrow().loudness_requests.clone()
     }
 
     /// The latest subscription, while the link is open.
@@ -523,7 +564,34 @@ impl FakeLink {
             meters: None,
             key_lags: Vec::new(),
             plugin_editors: None,
+            max_channel_delay_ms: *lambda_model::range::ALIGN_MS.end(),
+            bus_formats: lambda_model::BusFormat::ALL.to_vec(),
+            loudness: None,
+            groups: FakeLink::group_latencies(show),
+            renderers: vec![lambda_model::RendererProtocol::AdmOsc],
         }
+    }
+
+    /// The latency of each alignment group of `show`, as an engine with no
+    /// path latency gives it: one block, or the fixed latency if that is
+    /// longer; "over" when the fixed latency is under one block.
+    pub fn group_latencies(show: &Show) -> Vec<GroupLatency> {
+        let block = u32::from(BLOCK_FRAMES);
+        let group = |group, fixed_us: Option<u32>| {
+            let fixed = fixed_us.map(|us| {
+                let frames = (u64::from(us) * u64::from(show.rate.hz())).div_ceil(1_000_000);
+                u32::try_from(frames).unwrap_or(u32::MAX)
+            });
+            GroupLatency {
+                group,
+                latency: fixed.map_or(block, |fixed| fixed.max(block)),
+                fixed,
+                over: fixed.is_some_and(|fixed| fixed < block),
+            }
+        };
+        std::iter::once(group(None, show.patch.default_fixed_us))
+            .chain((show.patch.groups.iter()).map(|g| group(Some(g.id), g.fixed_us)))
+            .collect()
     }
 }
 
@@ -613,6 +681,7 @@ impl FakeEngine {
     fn capabilities_message(&self) -> EngineMessage {
         let mut capabilities = FakeLink::capabilities(&self.show, &self.fx, self.aes67);
         capabilities.meters = self.meters;
+        capabilities.loudness = self.loudness;
         if let Some(local) = &self.local_backends {
             capabilities
                 .backends
@@ -655,13 +724,18 @@ impl FakeEngine {
             },
             HostRequest::Change(changes) => {
                 let mut settings = self.settings.clone();
+                let mut drivers = self.host.drivers.clone();
                 for change in &changes {
                     let local = self.local_backends.as_deref().unwrap_or_default();
-                    if let Err(reason) = fake_change(&mut settings, change, local) {
+                    if let Err(reason) = fake_change(&mut settings, &mut drivers, change, local) {
                         return Response::HostRefused(reason.to_owned());
                     }
                 }
                 self.settings = settings;
+                if drivers != self.host.drivers {
+                    self.host.drivers = drivers;
+                    then.push(EngineMessage::Host(Box::new(self.host.clone())));
+                }
                 Response::HostSettings {
                     settings: Box::new(self.settings.clone()),
                     effects: changes
@@ -674,7 +748,32 @@ impl FakeEngine {
                 then.push(self.capabilities_message());
                 Response::Done
             }
-            HostRequest::ScanPlugins | HostRequest::Restart => Response::Done,
+            HostRequest::ClearPluginCosts(class) => {
+                if let Some(limits) = &mut self.settings.plugins {
+                    (limits.costs)
+                        .retain(|cost| class.as_ref().is_some_and(|c| cost.class_id != *c));
+                }
+                Response::Done
+            }
+            HostRequest::ScanPlugins | HostRequest::Restart | HostRequest::ClearCompensation(_) => {
+                Response::Done
+            }
+            HostRequest::StartDriver(name) => {
+                let Some(driver) = (self.host.drivers.iter_mut()).find(|d| d.name == name) else {
+                    return Response::HostRefused(NOT_INSTALLED.to_owned());
+                };
+                match driver.state {
+                    DriverState::Off | DriverState::Changed | DriverState::Unusable(_) => {
+                        Response::HostRefused("the preamp driver is not on".to_owned())
+                    }
+                    DriverState::Starting | DriverState::Running => Response::Done,
+                    DriverState::Stopped(_) => {
+                        driver.state = DriverState::Running;
+                        then.push(EngineMessage::Host(Box::new(self.host.clone())));
+                        Response::Done
+                    }
+                }
+            }
         }
     }
 
@@ -751,6 +850,10 @@ impl FakeEngine {
                 return;
             }
             Request::Host(host) => self.host_request(host, &mut then),
+            Request::Loudness(request) => {
+                self.loudness_requests.push(request);
+                Response::Done
+            }
         };
         // The response goes before the deltas that the request committed.
         self.outbox
@@ -865,8 +968,13 @@ impl FakeEngine {
                 }],
             });
         }
+        let groups_before = FakeLink::group_latencies(&self.show);
         self.show = candidate;
         self.commit(Change::Edits(transaction.edits));
+        if FakeLink::group_latencies(&self.show) != groups_before {
+            let capabilities = self.capabilities_message();
+            self.outbox.push_back(capabilities);
+        }
         Response::Accepted(Accepted {
             revision: self.revision,
             load: DspLoad {
@@ -1015,7 +1123,9 @@ impl FakeEngine {
             }
             PluginRequest::Picture { .. }
             | PluginRequest::StopPicture
-            | PluginRequest::Input(..) => Response::Failed(Failure::Unsupported),
+            | PluginRequest::Input(..)
+            | PluginRequest::PutState(_)
+            | PluginRequest::GetState { .. } => Response::Failed(Failure::Unsupported),
             PluginRequest::Params(fx) => {
                 let params = plugin_of(fx).and_then(|data| {
                     let (_, params) = fake_plugins()
@@ -1303,13 +1413,35 @@ pub fn fake_plugin_limits() -> PluginLimits {
     PluginLimits {
         rows: vec![row(64, 300), row(128, 600)],
         max_workers: 16,
+        costs: Vec::new(),
     }
 }
 
+/// The refusal of a change for a driver that is not installed.
+const NOT_INSTALLED: &str = "no preamp driver of this name is installed";
+
+/// The stored settings of driver `name`, added when it has none.
+fn driver_settings<'a>(settings: &'a mut HostSettings, name: &str) -> &'a mut DriverSettings {
+    let index = (settings.drivers.iter())
+        .position(|stored| stored.name == name)
+        .unwrap_or_else(|| {
+            settings.drivers.push(DriverSettings {
+                name: name.to_owned(),
+                on: None,
+                values: Vec::new(),
+            });
+            settings.drivers.len() - 1
+        });
+    &mut settings.drivers[index]
+}
+
 /// Applies one settings change as the fake host checks it. A new extra
-/// device takes its name and counts from the `local` backends.
+/// device takes its name and counts from the `local` backends. A driver
+/// change needs the driver in `drivers`; the switch moves its state.
+#[allow(clippy::too_many_lines, reason = "one arm per settings change")]
 fn fake_change(
     settings: &mut HostSettings,
+    drivers: &mut [DriverReport],
     change: &HostChange,
     local: &[Backend],
 ) -> Result<(), &'static str> {
@@ -1319,6 +1451,33 @@ fn fake_change(
             .is_some_and(|address| address.parse::<Ipv4Addr>().is_ok())
     };
     match change {
+        HostChange::PreampOwner(targets) => settings.preamp_owner.clone_from(targets),
+        HostChange::DriverOn { name, on } => {
+            let driver = (drivers.iter_mut())
+                .find(|driver| driver.name == *name)
+                .ok_or(NOT_INSTALLED)?;
+            driver_settings(settings, name).on = on.then_some(PackageHash([0; 32]));
+            if !matches!(driver.state, DriverState::Unusable(_)) {
+                driver.state = if *on {
+                    DriverState::Running
+                } else {
+                    DriverState::Off
+                };
+            }
+        }
+        HostChange::DriverSetting { name, key, value } => {
+            if !drivers.iter().any(|driver| driver.name == *name) {
+                return Err(NOT_INSTALLED);
+            }
+            let stored = driver_settings(settings, name);
+            match stored.values.iter_mut().find(|stored| stored.key == *key) {
+                Some(stored) => stored.value.clone_from(value),
+                None => stored.values.push(DriverValue {
+                    key: key.clone(),
+                    value: value.clone(),
+                }),
+            }
+        }
         HostChange::Block(frames) => {
             if !(1..=1024).contains(frames) {
                 return Err("the block size must be 1 to 1024 frames");

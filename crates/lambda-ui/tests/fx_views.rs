@@ -531,3 +531,41 @@ fn the_key_row_picks_a_source_shows_refusals_and_listens() {
         "listen ends with the view"
     );
 }
+
+/// The limiter's view has the Detect choice (Sample by default), and the
+/// detected peak reads `Detected peak` in sample mode and `True peak` in
+/// true-peak mode.
+#[test]
+fn the_limiter_view_has_the_detect_choice_and_its_reading() {
+    let (fake, mut ui) = open(FxKind::Limiter, Some(METERS));
+    let painted = ui.frames(2);
+    assert!(contains(&painted, "Detect"), "the Detect choice");
+    assert!(contains(&painted, "Sample"), "Sample by default");
+    let meters = || MeterFrame {
+        fx: vec![FxMeters {
+            fx: FX,
+            input: vec![-6.0],
+            output: vec![-6.0],
+            values: vec![
+                FxMeter { id: 1, value: -6.0 },
+                FxMeter { id: 2, value: -2.5 },
+            ],
+            plugin: None,
+        }],
+        ..MeterFrame::default()
+    };
+    fake.send_meters(meters());
+    let painted = ui.frames(2);
+    assert!(contains(&painted, "Detected peak") && contains(&painted, "-2.5 dB"));
+    fake.commit(Change::Sets(vec![ParamSet {
+        target: ParamRef::Fx(FX, ParamId(4)),
+        value: ParamValue::Number(1.0),
+        ramp: None,
+    }]));
+    fake.send_meters(meters());
+    let painted = ui.frames(2);
+    assert!(
+        contains(&painted, "True peak"),
+        "the reading in true-peak mode"
+    );
+}

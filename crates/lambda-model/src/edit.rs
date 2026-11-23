@@ -4,27 +4,31 @@
 //! model applies them deterministically: the engine broadcasts committed
 //! changes, and every client replays them on its own copy of the show.
 
-use lambda_dsp::{SampleRate, Width};
+use lambda_dsp::{BusFormat, SampleRate, Width};
 use minicbor::{Decode, Encode};
 
 use crate::aes67::{Aes67Receive, Aes67Send, ReceiveDelay};
 use crate::control::{MidiAction, MidiMap, OscSettings};
 use crate::error::ModelError;
-use crate::fx::{FxInstance, KeySource, PluginFx};
+use crate::fx::{FxInstance, KeySource, PluginFx, PluginState};
 use crate::groups::{Dca, MuteGroup, SoloMode};
 use crate::id::{
-    BusId, ChannelId, DcaId, FxId, GroupRef, LayerId, MuteGroupId, ObjectRef, SceneId, SoftKeyId,
-    StreamId, StripRef, TemplateId,
+    AlignmentGroupId, BusId, ChannelId, DcaId, FxId, GroupRef, LayerId, MuteGroupId, ObjectRef,
+    PreampId, RendererId, SceneId, SoftKeyId, StreamId, StripRef, TemplateId,
 };
 use crate::layer::{Layer, LayerItem, LayerSize};
-use crate::param::{BusParam, ChannelParam, ParamRef, ParamSet};
-use crate::patch::{InputPatch, IoChannel, OutputPatch, OutputSource};
+use crate::loudness::{LoudnessMarks, LoudnessTap};
+use crate::param::{BusParam, ChannelParam, ParamRef, ParamSet, SendParam};
+use crate::patch::{AlignmentGroup, InputPatch, IoChannel, OutputPatch, OutputSource};
+use crate::preamp::{Preamp, PreampTarget, PreampValue};
+use crate::renderer::{ChannelObject, Renderer};
 use crate::scene::{RecallScope, Scene, ScenePointers, StripSet};
 use crate::show::{ClockSource, CueSource, Show};
 use crate::signals::Signal;
 use crate::softkey::{SoftKey, SoftKeyAction};
 use crate::strip::{
     Bus, BusProfile, BusSend, Channel, Colour, PreFaderPoint, SourceSide, Strip, channel_count,
+    format_channels,
 };
 use crate::template::ChannelTemplate;
 
@@ -187,7 +191,10 @@ pub enum Edit {
         side: SourceSide,
     },
     /// Patches a source to outputs. Removes every earlier output patch that
-    /// uses one of the same output channels.
+    /// uses one of the same output channels. A patch that names no group
+    /// and replaces the entry at the same first output keeps that entry's
+    /// alignment group (the group belongs to the output); `SetOutputGroup`
+    /// moves it.
     #[n(17)]
     PatchOutput(#[n(0)] OutputPatch),
     /// Removes the output patch that feeds this output channel, if there is
@@ -245,9 +252,10 @@ pub enum Edit {
         /// The plug-in instance.
         #[n(0)]
         fx: FxId,
-        /// The new state.
-        #[cbor(n(1), with = "minicbor::bytes")]
-        state: Vec<u8>,
+        /// The new state, by reference on the wire. The engine must have
+        /// its bytes: from the show, a preset, or an upload.
+        #[n(1)]
+        state: PluginState,
     },
     /// Sets the latency reserve of a plug-in instance. This changes the
     /// declared latency of its rack.
@@ -294,6 +302,25 @@ pub enum Edit {
         /// The new width.
         #[cbor(n(1), with = "crate::cbor::width")]
         width: Width,
+    },
+    /// Sets the format of a bus: mono, stereo, LCR or a surround format
+    /// (`spec/dsp/base.md`, "Bus formats"). The bus keeps its ID, its
+    /// values, its sends and its place in scenes, safes, the MIDI map and
+    /// the layers; each of its FX instances gets the format's kernel width.
+    /// The values that the new format does not have go back to their
+    /// defaults, and every reference to them goes (the right polarity off
+    /// stereo, follow pan on mono, the surround values of the sends to the
+    /// bus off a surround format). The patch does not move: the show must
+    /// validate in the new format. A structure change: a new plan with the
+    /// strip fade. The same format changes nothing.
+    #[n(113)]
+    SetBusFormat {
+        /// The bus.
+        #[n(0)]
+        bus: BusId,
+        /// The new format.
+        #[cbor(n(1), with = "crate::cbor::bus_format")]
+        format: BusFormat,
     },
     /// Sets where a bus takes its pre-fader sources. It changes the
     /// buffers and the compensation of the bus's sources.
@@ -462,6 +489,143 @@ pub enum Edit {
         #[n(1)]
         scenes: Vec<SceneId>,
     },
+    /// Adds a metered tap at the end of the list, or removes it. A tap that
+    /// already is (or is not) metered stays so. No new plan: the engine
+    /// starts or ends the tap's meters.
+    #[n(72)]
+    SetLoudnessTap {
+        /// The strip at a meter tap.
+        #[n(0)]
+        tap: LoudnessTap,
+        /// True to add, false to remove.
+        #[n(1)]
+        on: bool,
+    },
+    /// Sets the loudness marks: the target and the true-peak limit. No new
+    /// plan.
+    #[n(73)]
+    SetLoudnessMarks(#[n(0)] LoudnessMarks),
+    /// Adds a preamp for a target that no preamp names. No new plan.
+    #[n(90)]
+    AddPreamp(#[n(0)] Preamp),
+    /// Sets one value of a preamp. The owner's host pushes it to the
+    /// device. No new plan.
+    #[n(91)]
+    SetPreamp {
+        /// The preamp.
+        #[n(0)]
+        preamp: PreampId,
+        /// The new value.
+        #[n(1)]
+        value: PreampValue,
+    },
+    /// Removes a preamp and its values in every scene. The device keeps
+    /// its state. No new plan.
+    #[n(92)]
+    RemovePreamp(#[n(0)] PreampId),
+    /// Adds an output alignment group at the end of the group order. A
+    /// new plan (it changes no output until an output names it).
+    #[n(80)]
+    AddAlignmentGroup(#[n(0)] AlignmentGroup),
+    /// Renames an alignment group. No new plan.
+    #[n(81)]
+    RenameAlignmentGroup {
+        /// The group.
+        #[n(0)]
+        group: AlignmentGroupId,
+        /// The new name.
+        #[n(1)]
+        name: String,
+    },
+    /// Removes an alignment group. The outputs that named it return to
+    /// the default group. A new plan.
+    #[n(82)]
+    RemoveAlignmentGroup(#[n(0)] AlignmentGroupId),
+    /// Puts the output patch entry that starts at `output` in an alignment
+    /// group, or in the default group (`None`). A new plan.
+    #[n(83)]
+    SetOutputGroup {
+        /// The first output channel of the entry.
+        #[n(0)]
+        output: IoChannel,
+        /// The group, or `None` for the default group.
+        #[n(1)]
+        group: Option<AlignmentGroupId>,
+    },
+    /// Sets the fixed latency of an alignment group (`None`: the default
+    /// group), in µs, or makes it automatic (`None`). A new plan.
+    #[n(84)]
+    SetGroupLatency {
+        /// The group, or `None` for the default group.
+        #[n(0)]
+        group: Option<AlignmentGroupId>,
+        /// The fixed latency in µs, or `None`: automatic.
+        #[n(1)]
+        fixed_us: Option<u32>,
+    },
+    /// Leaves the latency of an FX instance out of the alignment, or puts
+    /// it back. The instance still delays its own audio. A new plan.
+    #[n(85)]
+    SetFxUncompensated {
+        /// The FX instance.
+        #[n(0)]
+        fx: FxId,
+        /// True to leave its latency out of the alignment.
+        #[n(1)]
+        uncompensated: bool,
+    },
+    /// Adds an object renderer at the end of the renderer list. No new
+    /// plan.
+    #[n(134)]
+    AddRenderer(#[n(0)] Renderer),
+    /// Replaces the renderer with the same ID: its name, protocol,
+    /// address and port. Its objects stay. No new plan.
+    #[n(135)]
+    SetRenderer(#[n(0)] Renderer),
+    /// Removes a renderer. Each channel that names one of its objects
+    /// names none after it, and loses the parameters that it had only for
+    /// the object (with their scene values, MIDI bindings and soft keys).
+    /// No new plan: object positions drive no audio in Lambda.
+    #[n(136)]
+    RemoveRenderer(#[n(0)] RendererId),
+    /// Sets or clears the renderer object of a channel. With an object the
+    /// channel has the position parameters and the distance; without one
+    /// it keeps the position parameters only while it sends to a surround
+    /// bus. No new plan: object positions drive no audio in Lambda.
+    #[n(137)]
+    SetChannelObject {
+        /// The channel.
+        #[n(0)]
+        channel: ChannelId,
+        /// The object, or `None`.
+        #[n(1)]
+        object: Option<ChannelObject>,
+    },
+    /// Sets the engine inputs that a driver preamp feeds: the complete new
+    /// list, each input once. Only a driver preamp has a link, and no two
+    /// preamps link to one input. No new plan.
+    #[n(147)]
+    SetPreampLink {
+        /// The preamp.
+        #[n(0)]
+        preamp: PreampId,
+        /// The engine inputs; empty for none.
+        #[n(1)]
+        link: Vec<IoChannel>,
+    },
+    /// Moves a preamp to another target, for example a spare box in place
+    /// of a broken one. Its ID, values, link and scene values stay. Refused
+    /// when another preamp names the target, and for a link on a target
+    /// that is not a driver's. No new plan.
+    #[n(148)]
+    MovePreamp {
+        /// The preamp.
+        #[n(0)]
+        preamp: PreampId,
+        /// The new target.
+        #[n(1)]
+        target: PreampTarget,
+    },
 }
 
 /// A committed change, as the engine broadcasts it. CDDL `change`.
@@ -486,8 +650,14 @@ enum Gone {
     Fx(FxId),
     Send(StripRef, BusId),
     Scene(SceneId),
-    /// The stereo-only parameters of a strip that became mono.
+    /// The stereo-only parameters of a strip that became mono, or of a bus
+    /// that is no longer stereo (follow pan stays on a surround bus).
     StereoParams(StripRef),
+    /// The right polarity of a bus that is no longer stereo.
+    RightPolarity(BusId),
+    /// The surround values of every send to a bus that is no longer a
+    /// surround bus, or (true) only their LFE level.
+    SurroundSends(BusId, bool),
     Group(GroupRef),
 }
 
@@ -514,6 +684,14 @@ impl Gone {
             (Self::StereoParams(StripRef::Bus(gone)), ParamRef::Bus(id, param)) => {
                 gone == id && stereo_only_bus(param)
             }
+            (Self::SurroundSends(gone, lfe_only), ParamRef::Send { to, param, .. }) => {
+                gone == to
+                    && match param {
+                        SendParam::Lfe => true,
+                        SendParam::Level | SendParam::Pan | SendParam::Tap | SendParam::On => false,
+                        _ => !lfe_only,
+                    }
+            }
             (
                 Self::Strip(StripRef::Channel(gone)),
                 ParamRef::Channel(id, _)
@@ -522,7 +700,8 @@ impl Gone {
                     ..
                 },
             ) => gone == id,
-            (Self::Strip(StripRef::Bus(gone)), ParamRef::Bus(id, _)) => gone == id,
+            (Self::Strip(StripRef::Bus(gone)), ParamRef::Bus(id, _))
+            | (Self::RightPolarity(gone), ParamRef::Bus(id, BusParam::InvertRight)) => gone == id,
             (Self::Strip(StripRef::Bus(gone)), ParamRef::Send { from, to, .. }) => {
                 from == StripRef::Bus(gone) || to == gone
             }
@@ -575,7 +754,11 @@ fn move_to<T>(list: &mut Vec<T>, from: usize, to: u32) -> Result<(), ModelError>
 impl Show {
     /// Applies a transaction: every edit in order, then a full validation.
     /// Either the whole transaction applies or none of it: the show is
-    /// unchanged on error. The result depends only on the show and the
+    /// unchanged on error. Before the validation, the references to the
+    /// position parameters (and the distance) of each channel that no
+    /// longer has them go: scene values, MIDI bindings and soft keys. So
+    /// no edit fails because a channel's last surround send or its
+    /// renderer object went. The result depends only on the show and the
     /// edits, so every copy that applies the same edits stays equal.
     ///
     /// # Errors
@@ -586,6 +769,7 @@ impl Show {
         for edit in edits {
             next.apply_edit(edit)?;
         }
+        next.drop_lost_positions();
         next.validate()?;
         *self = next;
         Ok(())
@@ -695,9 +879,15 @@ impl Show {
                 Ok(())
             }
             Edit::PatchOutput(patch) => {
+                let kept = (self.patch.outputs.iter())
+                    .find(|entry| entry.output == patch.output)
+                    .and_then(|entry| entry.group);
                 let used = self.output_width(patch.source);
                 self.unpatch_outputs(patch.output, used);
-                self.patch.outputs.push(*patch);
+                self.patch.outputs.push(OutputPatch {
+                    group: patch.group.or(kept),
+                    ..*patch
+                });
                 Ok(())
             }
             Edit::UnpatchOutput(channel) => {
@@ -812,6 +1002,7 @@ impl Show {
                 Ok(())
             }
             Edit::SetWidth { strip, width } => self.set_width(*strip, *width),
+            Edit::SetBusFormat { bus, format } => self.set_bus_format(*bus, *format),
             Edit::SetPreFaderPoint { bus, point } => {
                 let index = self.bus_index(*bus)?;
                 self.buses[index].pre_point = *point;
@@ -929,7 +1120,88 @@ impl Show {
                 Ok(())
             }
             Edit::UpdateFxInScenes { fx, scenes } => self.update_fx_in_scenes(*fx, scenes),
+            Edit::SetLoudnessTap { tap, on } => {
+                let taps = &mut self.loudness.taps;
+                match (taps.contains(tap), *on) {
+                    (false, true) => taps.push(*tap),
+                    (true, false) => taps.retain(|old| old != tap),
+                    _ => {}
+                }
+                Ok(())
+            }
+            Edit::SetLoudnessMarks(marks) => {
+                self.loudness.marks = *marks;
+                Ok(())
+            }
+            Edit::AddPreamp(preamp) => {
+                self.preamps.push(preamp.clone());
+                Ok(())
+            }
+            Edit::SetPreamp { preamp, value } => self.set_preamp(*preamp, *value),
+            Edit::RemovePreamp(id) => self.remove_preamp(*id),
+            Edit::SetPreampLink { preamp, link } => self.set_preamp_link(*preamp, link),
+            Edit::MovePreamp { preamp, target } => self.move_preamp(*preamp, target),
+            Edit::AddRenderer(renderer) => {
+                self.renderers.push(renderer.clone());
+                Ok(())
+            }
+            Edit::SetRenderer(renderer) => self.set_renderer(renderer),
+            Edit::RemoveRenderer(id) => self.remove_renderer(*id),
+            Edit::SetChannelObject { channel, object } => {
+                self.set_channel_object(*channel, *object)
+            }
+            Edit::AddAlignmentGroup(group) => {
+                self.patch.groups.push(group.clone());
+                Ok(())
+            }
+            Edit::RenameAlignmentGroup { group, name } => {
+                let index = self.alignment_group_index(*group)?;
+                name.clone_into(&mut self.patch.groups[index].name);
+                Ok(())
+            }
+            Edit::RemoveAlignmentGroup(id) => {
+                let index = self.alignment_group_index(*id)?;
+                self.patch.groups.remove(index);
+                for output in &mut self.patch.outputs {
+                    output.group = output.group.filter(|group| group != id);
+                }
+                Ok(())
+            }
+            Edit::SetOutputGroup { output, group } => {
+                if let Some(group) = group {
+                    self.alignment_group_index(*group)?;
+                }
+                let entry = (self.patch.outputs.iter_mut())
+                    .find(|entry| entry.output == *output)
+                    .ok_or(ModelError::NotPatched(*output))?;
+                entry.group = *group;
+                Ok(())
+            }
+            Edit::SetGroupLatency { group, fixed_us } => {
+                let slot = match group {
+                    Some(group) => {
+                        let index = self.alignment_group_index(*group)?;
+                        &mut self.patch.groups[index].fixed_us
+                    }
+                    None => &mut self.patch.default_fixed_us,
+                };
+                *slot = *fixed_us;
+                Ok(())
+            }
+            Edit::SetFxUncompensated { fx, uncompensated } => {
+                let index = self.fx_index(*fx)?;
+                self.fx[index].uncompensated = *uncompensated;
+                Ok(())
+            }
         }
+    }
+
+    fn alignment_group_index(&self, id: AlignmentGroupId) -> Result<usize, ModelError> {
+        self.patch
+            .groups
+            .iter()
+            .position(|group| group.id == id)
+            .ok_or(ModelError::NotFound(ObjectRef::AlignmentGroup(id)))
     }
 
     fn soft_key_index(&self, id: SoftKeyId) -> Result<usize, ModelError> {
@@ -966,15 +1238,7 @@ impl Show {
                 }
                 &channel.inserts
             }
-            StripRef::Bus(id) => {
-                let index = self.bus_index(id)?;
-                let bus = &mut self.buses[index];
-                bus.width = width;
-                if width == Width::Mono {
-                    bus.clear_stereo_values();
-                }
-                &bus.inserts
-            }
+            StripRef::Bus(id) => return self.set_bus_format(id, width.into()),
         };
         for fx in &mut self.fx {
             if inserts.contains(&Some(fx.id)) {
@@ -984,6 +1248,47 @@ impl Show {
         if width == Width::Mono {
             self.purge_all(&[Gone::StereoParams(strip)]);
         }
+        Ok(())
+    }
+
+    /// Sets the format of a bus and the width of its FX instances, and
+    /// clears the values that the new format does not have. Validation
+    /// checks the patch, the sends and the bus inputs in the new format.
+    fn set_bus_format(&mut self, id: BusId, format: BusFormat) -> Result<(), ModelError> {
+        let index = self.bus_index(id)?;
+        let bus = &mut self.buses[index];
+        let old = bus.format;
+        if old == format {
+            return Ok(());
+        }
+        bus.format = format;
+        bus.clear_format_values();
+        let inserts = bus.inserts.clone();
+        for fx in &mut self.fx {
+            if inserts.contains(&Some(fx.id)) {
+                fx.width = format.kernel_width();
+            }
+        }
+        let mut gone = Vec::new();
+        if format == BusFormat::Mono {
+            gone.push(Gone::StereoParams(StripRef::Bus(id)));
+        } else if old == BusFormat::Stereo {
+            gone.push(Gone::RightPolarity(id));
+        }
+        if old.is_surround() && !format.is_surround() {
+            gone.push(Gone::SurroundSends(id, false));
+        } else if old.lfe().is_some() && format.lfe().is_none() {
+            gone.push(Gone::SurroundSends(id, true));
+        }
+        if !format.is_surround() || format.lfe().is_none() {
+            for strip in self.channels.iter_mut().map(|ch| &mut ch.sends) {
+                reset_surround_sends(strip, id, format);
+            }
+            for strip in self.buses.iter_mut().map(|bus| &mut bus.sends) {
+                reset_surround_sends(strip, id, format);
+            }
+        }
+        self.purge_all(&gone);
         Ok(())
     }
 
@@ -1157,6 +1462,7 @@ impl Show {
                 fx.key = None;
             }
         }
+        self.loudness.taps.retain(|tap| !strip_gone(&tap.strip));
         let group_gone = |group: GroupRef| {
             gone.iter()
                 .any(|g| matches!(g, Gone::Group(gone) if *gone == group))
@@ -1197,11 +1503,24 @@ impl Show {
     /// missing bus or channel counts 1; validation rejects its patch.
     pub(crate) fn output_width(&self, source: OutputSource) -> u16 {
         match source {
-            OutputSource::Bus(id) => self.bus(id).map_or(1, |bus| channel_count(bus.width)),
+            OutputSource::Bus(id) => self.bus(id).map_or(1, |bus| format_channels(bus.format)),
             OutputSource::Cue => 2,
             OutputSource::Direct { channel, .. } => self
                 .channel(channel)
                 .map_or(1, |ch| channel_count(ch.width)),
+        }
+    }
+}
+
+/// Sets the surround values of the sends to `bus` in `sends` that `format`
+/// does not have back to their defaults.
+fn reset_surround_sends(sends: &mut [BusSend], bus: BusId, format: BusFormat) {
+    for send in sends.iter_mut().filter(|send| send.bus == bus) {
+        if !format.is_surround() {
+            send.position = crate::strip::Position::DEFAULT;
+        }
+        if format.lfe().is_none() {
+            send.lfe_db = f32::NEG_INFINITY;
         }
     }
 }

@@ -13,9 +13,11 @@ use crate::plan::BlockFrames;
 /// mute gain that its pre-fader sends read, a source op applies it, and the
 /// bus input and stereo image ops are new. Version 3 (10 November 2026):
 /// the limiter kind (27) is new; an older table has no cost for it.
-/// Version 4 (10 November 2026): the generator and talkback ops are new. A
+/// Version 4 (10 November 2026): the generator and talkback ops are new.
+/// Version 5 (14 November 2026): the limiter has a true-peak mode, which
+/// costs more than the sample mode that a version 4 table measured. A
 /// table of an older version does not decode, so the host measures again.
-const FORMAT_VERSION: u16 = 4;
+const FORMAT_VERSION: u16 = 5;
 
 /// A stored calibration could not be read.
 #[derive(Debug, thiserror::Error)]
@@ -99,9 +101,12 @@ impl CostModel {
                     FxKind::PitchShift => [240, 270],
                     FxKind::Rotary => [400, 450],
                     FxKind::BassEnhancer => [120, 130],
-                    // 1.17 times the compressor, timed side by side at
-                    // 48 kHz and 256 frames.
-                    FxKind::Limiter => [85, 95],
+                    // True-peak mode, the costlier choice: the sample mode
+                    // (1.17 times the compressor, timed side by side at
+                    // 48 kHz and 256 frames) plus 48 multiply-adds per
+                    // channel and frame for the 4× detector. A guess, not
+                    // measured on the reference machine.
+                    FxKind::Limiter => [150, 220],
                     // Plug-ins run in worker processes; v1 does not cost them.
                     FxKind::Plugin => [0, 0],
                 });
@@ -181,6 +186,13 @@ impl CostModel {
 
     /// The p99 time of one op, or the model's conservative fallback.
     pub fn op_ns(&self, op: Op) -> u64 {
+        if let Op::Wide(base, channels) = op {
+            let mono = self.op_ns(base.at(Width::Mono));
+            let stereo = self.op_ns(base.at(Width::Stereo));
+            return mono
+                .max(stereo.div_ceil(2))
+                .saturating_mul(u64::from(channels));
+        }
         self.ops.get(&op).copied().unwrap_or(self.missing_ns)
     }
 
@@ -211,7 +223,7 @@ impl CostModel {
         let mut ops: Vec<_> = self
             .ops
             .iter()
-            .map(|(&op, &ns)| StoredOp::new(op, ns))
+            .filter_map(|(&op, &ns)| StoredOp::new(op, ns))
             .collect();
         ops.sort_unstable_by_key(|op| (op.tag, op.width, op.kind));
         let stored = StoredModel {
@@ -319,25 +331,28 @@ struct StoredOp {
 }
 
 impl StoredOp {
-    fn new(op: Op, ns: u64) -> Self {
+    /// The table entry of `op`; `None` for [`Op::Wide`], which the table
+    /// does not hold (its price comes from the mono and stereo entries).
+    fn new(op: Op, ns: u64) -> Option<Self> {
         let (tag, width, kind) = match op {
             Op::Strip(width) => (0, width, 0),
             Op::Fx(kind, width) => (1, width, u16::from(kind)),
             Op::Source(width) => (2, width, 0),
             Op::BusInput(width) => (4, width, 0),
             Op::IoChannel => {
-                return Self {
+                return Some(Self {
                     tag: 3,
                     width: 0,
                     kind: 0,
                     ns,
-                };
+                });
             }
+            Op::Wide(..) => return None,
             Op::StereoImage => (5, Width::Stereo, 0),
             Op::Generator => (6, Width::Mono, 0),
             Op::Talkback => (7, Width::Mono, 0),
         };
-        Self {
+        Some(Self {
             tag,
             width: match width {
                 Width::Mono => 1,
@@ -345,7 +360,7 @@ impl StoredOp {
             },
             kind,
             ns,
-        }
+        })
     }
 
     fn op(&self) -> Result<Op, CalibrationError> {

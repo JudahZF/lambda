@@ -300,6 +300,10 @@ fn text(reasons: &[NotReady]) -> String {
                 format!("its declared latency is {own} samples, this engine's {control}")
             }
             NotReady::Inputs => "its clock, engine or show does not run".into(),
+            NotReady::States(count) => format!("it fetches {count} plug-in states"),
+            NotReady::GroupLatency { control, own, .. } => {
+                format!("an alignment group's latency is {own} samples, this engine's {control}")
+            }
         })
         .collect();
     reasons.join("; ").replace(['\n', '\r'], " ")

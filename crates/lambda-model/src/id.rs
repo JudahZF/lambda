@@ -104,6 +104,18 @@ object_id!(
     /// The ID of a soft key. CDDL `soft-key-id`.
     SoftKeyId
 );
+object_id!(
+    /// The ID of a preamp. CDDL `preamp-id`.
+    PreampId
+);
+object_id!(
+    /// The ID of an output alignment group. CDDL `alignment-group-id`.
+    AlignmentGroupId
+);
+object_id!(
+    /// The ID of an object renderer. CDDL `renderer-id`.
+    RendererId
+);
 
 /// A channel or a bus. CDDL `strip-ref`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Encode, Decode)]
@@ -152,6 +164,15 @@ pub enum ObjectRef {
     /// A soft key.
     #[n(9)]
     SoftKey(#[n(0)] SoftKeyId),
+    /// A preamp.
+    #[n(30)]
+    Preamp(#[n(0)] PreampId),
+    /// An output alignment group.
+    #[n(20)]
+    AlignmentGroup(#[n(0)] AlignmentGroupId),
+    /// An object renderer.
+    #[n(51)]
+    Renderer(#[n(0)] RendererId),
 }
 
 impl ObjectRef {
@@ -167,7 +188,10 @@ impl ObjectRef {
             | Self::Layer(LayerId(id))
             | Self::Dca(DcaId(id))
             | Self::MuteGroup(MuteGroupId(id))
-            | Self::SoftKey(SoftKeyId(id)) => id,
+            | Self::SoftKey(SoftKeyId(id))
+            | Self::Preamp(PreampId(id))
+            | Self::AlignmentGroup(AlignmentGroupId(id))
+            | Self::Renderer(RendererId(id)) => id,
         }
     }
 }

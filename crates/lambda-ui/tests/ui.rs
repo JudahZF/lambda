@@ -257,6 +257,7 @@ fn patch_editor_patches_inputs_and_outputs() {
     let main = OutputPatch {
         source: OutputSource::Bus(MAIN),
         output: IoChannel(0),
+        group: None,
     };
     assert_eq!(fake.show().patch.outputs, vec![main]);
     // The cue bus takes the same pair: it replaces Main there.
@@ -270,6 +271,7 @@ fn patch_editor_patches_inputs_and_outputs() {
         vec![OutputPatch {
             source: OutputSource::Cue,
             output: IoChannel(0),
+            group: None,
         }]
     );
     // One click on a patched output opens its picker and changes nothing:
@@ -421,6 +423,10 @@ fn the_host_report_shows_as_notices() {
         redundancy: None,
         devices: None,
         vm: None,
+        preamps: Vec::new(),
+        compensation: None,
+        renderers: Vec::new(),
+        drivers: Vec::new(),
     });
     let painted = ui.frames(2);
     assert!(ui.app.shows_local_report());
@@ -462,6 +468,10 @@ fn a_start_fault_says_once_what_did_not_start() {
         redundancy: None,
         devices: None,
         vm: None,
+        preamps: Vec::new(),
+        compensation: None,
+        renderers: Vec::new(),
+        drivers: Vec::new(),
     };
     let notices = lambda_ui::screens::notice::report_notices(&report, 0.0, None, true);
     assert_eq!(
@@ -490,9 +500,14 @@ fn redundancy(
             not_ready,
             side,
             peer,
+            lost: None,
         }),
         devices: None,
         vm: None,
+        preamps: Vec::new(),
+        compensation: None,
+        renderers: Vec::new(),
+        drivers: Vec::new(),
     }
 }
 
@@ -611,6 +626,7 @@ fn direct_outputs_patch_change_tap_and_unpatch() {
     let direct = |tap| OutputPatch {
         source: OutputSource::Direct { channel: VOX, tap },
         output: IoChannel(2),
+        group: None,
     };
     assert_eq!(fake.show().patch.outputs, vec![direct(DirectTap::PreFader)]);
 
@@ -1357,6 +1373,11 @@ fn the_runtime_badge_and_the_vm_section_follow_the_host_report() {
             replacements: 0,
             latency: 0,
             runtime: RuntimeKind::None(NoRuntime::DeadPort),
+            window_ns: 0,
+            time: None,
+            unmeasured: Vec::new(),
+            costs: Vec::new(),
+            need_ns: 0,
         }],
         redundancy: None,
         devices: None,
@@ -1367,6 +1388,10 @@ fn the_runtime_badge_and_the_vm_section_follow_the_host_report() {
             update_needed: true,
             installing: false,
         }),
+        preamps: Vec::new(),
+        compensation: None,
+        renderers: Vec::new(),
+        drivers: Vec::new(),
     });
     ui.app.view_mut().select(StripRef::Channel(VOX));
     ui.app.view_mut().insert = Some(1);
@@ -1573,6 +1598,7 @@ fn a_new_main_bus_gets_the_sends_and_the_outputs_in_one_transaction() {
     assert!(show.patch.outputs.contains(&OutputPatch {
         source: OutputSource::Bus(main.id),
         output: IoChannel(0),
+        group: None,
     }));
 }
 

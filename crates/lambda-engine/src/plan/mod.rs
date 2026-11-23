@@ -17,8 +17,9 @@
 //!   renders the generator and takes the talkback input through its level
 //!   and on stages, once per block, into buffers that it owns. A
 //!   channel task runs: patch input (source A or B), trim, polarity,
-//!   alignment delay, inserts in order (bypass selects the delayed dry path), the
-//!   pre-fader tap, mute, fader, post-fader tap, pan or balance, meters.
+//!   alignment delay, inserts in order (bypass crossfades to the delayed dry
+//!   path), the strip fade, the pre-fader tap, mute, fader, post-fader tap,
+//!   pan or balance, meters.
 //! - Layers 1 to D: one layer per bus depth. Depth 1 holds the buses fed
 //!   only by channels (and buses with no source), depth 2 the buses fed by
 //!   depth-1 buses, and so on. A strip with a side-chain key runs at least
@@ -78,19 +79,32 @@
 //! - The cue bus is stereo. A mono strip feeds both sides at its PFL tap;
 //!   channel AFL is the panned tap. Bus AFL and the idle source use the bus
 //!   output signal; a mono bus feeds both cue sides before pan.
+//! - A surround bus (LCR and up, `spec/dsp/base.md`, "Bus formats") has
+//!   N-channel taps and no pan stage: its output is the post-fader tap. A
+//!   send into it reads the tap before pan and runs the panner
+//!   (`SurroundPan`: the send's own position, or with follow pan the
+//!   channel's) and the LFE level. From it, a send to its own format is
+//!   channel for channel; to a stereo or mono bus, the cue bus, a key or the
+//!   analyser it plays its fold to stereo. A native FX runs one kernel per
+//!   channel group; a keyed kind keys every group from the fold (linked). A
+//!   plug-in on it is a placeholder. Meters carry one peak per channel.
 //!
 //! Latency:
 //!
 //! - The latency of a strip is the fixed FX latency of its inserts (also
 //!   when bypassed: a bypassed insert delays by its latency) plus, for a
-//!   bus, the latest arrival of its sources.
+//!   bus, the latest arrival of its sources. Its aligned latency leaves out
+//!   uncompensated FX: alignment uses it; keys and fills use the real one.
 //! - Each bus source has a compensation delay, so that all sources of a bus
-//!   arrive aligned.
-//! - Every output plays at the plan latency ([`Layout::latency`]): the
-//!   longest path to any output. A bus or direct output delays its signal; the
-//!   cue bus delays each solo source and its idle source. If an output plays
-//!   the cue bus, the plan latency covers every strip, because any strip can
-//!   be soloed. The runtime adds one block.
+//!   arrive aligned, each at the tap that its send uses now.
+//! - Every output plays at the latency of its alignment group
+//!   ([`Plan::group_latencies`]): the longest path to an output of the
+//!   group, or the group's fixed latency less one block if that is longer.
+//!   A bus or direct output delays its signal; the cue bus delays each solo
+//!   source and its idle source. If an output of a group plays the cue bus,
+//!   the group's paths cover every strip, because any strip can be soloed.
+//!   The plan latency ([`Layout::latency`]) is the largest group latency.
+//!   The runtime adds one block.
 //! - A pre-insert direct tap has zero compensated latency. Other direct
 //!   taps have the channel insert latency. Placeholder inserts have no
 //!   kernel, latency or cost and leave samples unchanged. A disabled insert
@@ -108,16 +122,20 @@
 //!   place of the solos ([`Plan::request_listen`]).
 //!
 //! Meters (architecture section 5.2): each plan has its meter cells
-//! ([`Meters`]) and its analyser slots. FX detail meters, output meters and
-//! analyser slots run only while a client asks for them; the control
-//! thread sets them in every plan that the lead may run.
+//! ([`Meters`]) and its analyser slots, with the stereo meter slots of the
+//! metered taps after them. FX detail meters, output meters and spectrum
+//! slots run only while a client asks for them, the meter slots while the
+//! show meters a tap; the control thread sets them in every plan that the
+//! lead may run.
 //!
 //! Carry-over: [`Plan::build`] pairs the state of surviving objects with
 //! the previous plan; `Plan::install` swaps it in, so effects, delay
 //! lines (also output and cue compensation) and ramps continue. A new strip
 //! or send fades in. A strip whose width changed is new in this sense: its
-//! strip state, sends, FX kernels and rack start again at the new width,
-//! and it fades in.
+//! strip state, sends, FX kernels and rack start again at the new width.
+//! A change of a strip's structure first fades the strip down in the plan
+//! before ([`Plan::build`], architecture section 5, "Recompile"); the lead
+//! holds the new plan until then.
 
 mod analyser;
 mod buffer;
@@ -135,7 +153,10 @@ use std::time::Duration;
 use lambda_dsp::{MAX_BLOCK_FRAMES, SampleRate};
 use lambda_model::ParamValue;
 
-pub use analyser::{SPECTRUM_TAPS, TapSource};
+pub use analyser::{
+    METER_HEADER, METER_RING, METER_TAPS, MeterRx, MeterSource, MeterTx, SPECTRUM_TAPS, TapSource,
+    meter_rings,
+};
 pub use buffer::Planar;
 pub use build::Plan;
 pub use layout::Layout;

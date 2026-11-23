@@ -122,6 +122,9 @@ pub enum Overlay {
     /// A new channel direct output: the tap, then the channel. The channel
     /// opens the [`Overlay::OutputPicker`] of that direct output.
     AddDirect(DirectTap),
+    /// The alignment group of the output patch entry that starts at this
+    /// output channel.
+    OutputGroup(IoChannel),
     /// The source of the cue bus when no strip is soloed.
     CueSource,
     /// The first AES67 input of a receive of the stream that SAP announces
@@ -174,7 +177,7 @@ pub enum Overlay {
 
 /// A change that cannot be undone, after the first click on its action and
 /// before the second. See [`crate::theme::widgets::two_step`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Armed {
     /// Remove a scene.
     RemoveScene(SceneId),
@@ -215,6 +218,13 @@ pub enum Armed {
     RemoveGroup(GroupRef),
     /// Remove a soft key.
     RemoveSoftKey(SoftKeyId),
+    /// Remove an output alignment group; its outputs return to the default
+    /// group.
+    RemoveAlignmentGroup(lambda_model::AlignmentGroupId),
+    /// Remove an object renderer; its channels name no object after it.
+    RemoveRenderer(lambda_model::RendererId),
+    /// A host or driver change on the Setup screen.
+    Host(screens::setup::host::Armed),
     /// Reset the Windows plug-in VM: its plug-ins and licences on C: are
     /// lost.
     ResetVm,
@@ -262,6 +272,9 @@ pub struct View {
     /// The AES67 receive delay draft in microseconds, while it differs
     /// from the show.
     pub receive_delay: Option<u32>,
+    /// How the channel delay and the bus delay read: the unit and the air
+    /// temperature. It lasts for the session.
+    pub delay: crate::scale::DelayView,
     /// The plug-in catalogue and parameter lists.
     pub plugins: PluginView,
     /// The open preset library popover.
@@ -636,6 +649,7 @@ impl Default for View {
             connect: ConnectView::default(),
             direct_tap: None,
             receive_delay: None,
+            delay: crate::scale::DelayView::default(),
             plugins: PluginView::default(),
             library: LibraryView::default(),
             layer: 0,
@@ -813,6 +827,8 @@ pub enum Command {
     Preset(PresetRequest),
     /// A note of the UI, shown as the notice.
     Note(Notice),
+    /// A host request from a Setup group; its outcome shows under that group.
+    Host(screens::setup::host::Group, lambda_protocol::HostRequest),
     /// A file to run in the host's Windows plug-in VM.
     Install(Installer),
 }
@@ -998,6 +1014,9 @@ impl LambdaApp {
         self.view.scenes = ScenesView::default();
         // A new session counts its request IDs from 1 again.
         self.view.library = LibraryView::default();
+        self.view.plugins = screens::plugin::PluginView::default();
+        self.view.patch.group_name = None;
+        self.view.patch.group_latency = None;
         self.view.receive_delay = None;
         self.view.setup.forget_engine();
     }
@@ -1242,9 +1261,16 @@ impl LambdaApp {
                 }
                 Command::Plugin(request) => {
                     let asked = request.clone();
-                    self.session
-                        .request(Request::Plugin(request))
-                        .inspect(|id| self.view.plugins.sent(*id, &asked))
+                    match self.session.request(Request::Plugin(request)) {
+                        Ok(id) => {
+                            self.view.plugins.sent(id, &asked);
+                            Ok(id)
+                        }
+                        Err(error) => {
+                            self.view.plugins.failed(&asked);
+                            Err(error)
+                        }
+                    }
                 }
                 Command::Preset(request) => {
                     let asked = request.clone();
@@ -1252,6 +1278,10 @@ impl LambdaApp {
                         .request(Request::Preset(request))
                         .inspect(|id| self.view.library.sent(*id, &asked))
                 }
+                Command::Host(group, request) => self
+                    .session
+                    .request(Request::Host(request))
+                    .inspect(|id| self.view.setup.host.sent = Some((group, *id))),
             };
         }
     }

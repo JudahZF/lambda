@@ -18,6 +18,8 @@
 //! | [`redundancy`] | The two engines of a protected group of Tunnel flows: in control or following |
 //! | `plugins` | The plug-in supervisor: VST3 racks in Superposition's workers (Linux and macOS) |
 //! | [`plugin_settings`] | Plug-in cores (Linux), the worker cap and the qualification table |
+//! | [`renderers`] | Object positions to outside renderers (ADM-OSC) |
+//! | [`preamp`] | Remote preamps: the backend trait, the fake device, the draft Phonon backend, the owner's push and gain compensation |
 
 mod discovery;
 
@@ -38,8 +40,10 @@ pub mod paths;
 pub mod plugin_settings;
 #[cfg(unix)]
 pub mod plugins;
+pub mod preamp;
 mod racks;
 pub mod redundancy;
+pub mod renderers;
 pub mod server;
 pub mod tunnel;
 

@@ -75,6 +75,7 @@ fn add_bus(show: &mut Show, width: Width, output: Option<u16>) -> BusId {
         show.patch.outputs.push(OutputPatch {
             source: OutputSource::Bus(id),
             output: IoChannel(output),
+            group: None,
         });
     }
     id
@@ -93,7 +94,7 @@ fn parts(show: &mut Show, strip: StripRef) -> (&mut Vec<BusSend>, &mut Vec<Optio
         }
         StripRef::Bus(id) => {
             let bus = show.buses.iter_mut().find(|bus| bus.id == id).expect("bus");
-            (&mut bus.sends, &mut bus.inserts, bus.width)
+            (&mut bus.sends, &mut bus.inserts, bus.format.kernel_width())
         }
     }
 }
@@ -479,6 +480,7 @@ fn mixer_show() -> (Show, u16) {
     show.patch.outputs.push(OutputPatch {
         source: OutputSource::Cue,
         output: IoChannel(3),
+        group: None,
     });
     add_fx(&mut show, StripRef::Bus(fx_return), FxKind::Reverb, &[]);
     add_fx(&mut show, StripRef::Bus(main), FxKind::Compressor, &[]);
@@ -553,6 +555,7 @@ fn mixer_show() -> (Show, u16) {
                 tap,
             },
             output: IoChannel(output),
+            group: None,
         });
     }
     (show, input)
@@ -618,6 +621,7 @@ fn every_output_plays_at_the_declared_latency() {
     show.patch.outputs.push(OutputPatch {
         source: OutputSource::Cue,
         output: IoChannel(2),
+        group: None,
     });
     let config = plan_config(1, 4);
     let mut rig = Rig::new(compile(1, &show, config, 2, None), 2);
@@ -657,6 +661,40 @@ fn every_output_plays_at_the_declared_latency() {
     let output = rig.block(&impulse);
     assert_eq!(arrivals(&output), [Some(32); 4]);
     assert!(output.iter().all(|side| (side[32] - 0.5).abs() < 1e-6));
+
+    // In its own alignment group, the fast bus plays at its own latency;
+    // the default group keeps the delayed bus and the cue bus at 32.
+    rig.plan.apply(
+        solo.expect("solo slot"),
+        lambda_model::ParamValue::Solo(Solo::Off),
+    );
+    let group = lambda_model::AlignmentGroupId::generate();
+    show.apply(&[
+        lambda_model::Edit::AddAlignmentGroup(lambda_model::AlignmentGroup {
+            id: group,
+            name: "Fast".into(),
+            fixed_us: None,
+        }),
+        lambda_model::Edit::SetOutputGroup {
+            output: IoChannel(1),
+            group: Some(group),
+        },
+    ])
+    .expect("group edits");
+    rig.switch(compile(3, &show, config, 2, Some(&rig.plan)));
+    let latencies: Vec<_> = (rig.plan.group_latencies(0).iter())
+        .map(|group| (group.group, group.latency))
+        .collect();
+    assert_eq!(latencies, [(None, 64 + 32), (Some(group), 64)]);
+    assert_eq!(rig.plan.latency(), 32);
+    // The fast bus's output delay changes its stage count: the strip fades
+    // up after the install (5 ms, under 5 blocks).
+    for _ in 0..8 {
+        rig.block(&silence);
+    }
+    let output = rig.block(&impulse);
+    assert_eq!(arrivals(&output), [Some(32), Some(0), Some(32), Some(32)]);
+    assert!((output.channel(1)[0] - 0.5).abs() < 1e-6);
 }
 
 /// Any strip can be soloed, so an output of the cue bus makes the declared
@@ -674,6 +712,7 @@ fn a_cue_output_makes_latency_cover_every_strip() {
     show.patch.outputs.push(OutputPatch {
         source: OutputSource::Cue,
         output: IoChannel(1),
+        group: None,
     });
     let layout = Layout::new(&show, config, crate::FxKinds::ALL);
     assert_eq!(layout.latency(), 32);
@@ -693,6 +732,7 @@ fn bus_input_meters_and_mono_afl_use_the_bus_signal() {
     show.patch.outputs.push(OutputPatch {
         source: OutputSource::Cue,
         output: IoChannel(1),
+        group: None,
     });
     let mut rig = Rig::new(compile(1, &show, plan_config(1, 3), 1, None), 1);
     let mut input = Planar::new(1, usize::from(FRAMES));
@@ -750,7 +790,8 @@ fn bypass_advances_both_paths_without_replaying_audio_or_emptying_latency() {
             instance.params.0.insert(ParamId(1), 1000.0);
             instance.params.0.insert(ParamId(2), 0.0);
             instance.params.0.insert(ParamId(4), 50.0);
-            let mut insert = super::state::Insert::new(rate, 64, &instance);
+            let mut insert =
+                super::state::Insert::new(rate, 64, &instance, instance.width.into(), false);
             let mut signal = Planar::new(width.channels(), 64);
             signal.fill(0.5);
             insert.process(&mut signal, None, None);
@@ -775,7 +816,8 @@ fn bypass_advances_both_paths_without_replaying_audio_or_emptying_latency() {
                 .unwrap()
                 .id;
             instance.params.0.insert(mix, 0.0);
-            let mut insert = super::state::Insert::new(rate, 64, &instance);
+            let mut insert =
+                super::state::Insert::new(rate, 64, &instance, instance.width.into(), false);
             for _ in 0..100 {
                 signal.fill(0.5);
                 insert.process(&mut signal, None, None);
@@ -790,6 +832,68 @@ fn bypass_advances_both_paths_without_replaying_audio_or_emptying_latency() {
                         .flatten()
                         .all(|&sample| (sample - 0.5).abs() < 1e-6)
                 );
+            }
+        }
+    }
+}
+
+/// The bypass law of `spec/dsp/base.md` ("Insert bypass"), bit for bit: a
+/// toggle crossfades over the 10 ms gain ramp, frame `k` is
+/// `F(wet * g + dry * (1 - g))` with `g` the linear ramp value, and from
+/// frame `N` the output is the dry path. Wet and dry come from two inserts
+/// that never toggle.
+#[test]
+fn a_bypass_toggle_crossfades_linearly_over_the_gain_ramp() {
+    for (rate, ramp) in [(SampleRate::Hz48000, 480_usize), (SampleRate::Hz96000, 960)] {
+        let mut instance = FxInstance::new(FxId::generate(), FxKind::Eq4, Width::Mono);
+        let gain = (instance.kind.params().iter())
+            .find(|param| param.key == "band2_gain_db")
+            .unwrap()
+            .id;
+        instance.params.0.insert(gain, 6.0);
+        let mut toggled =
+            super::state::Insert::new(rate, 64, &instance, instance.width.into(), false);
+        let mut wet = super::state::Insert::new(rate, 64, &instance, instance.width.into(), false);
+        instance.bypass = true;
+        let mut dry = super::state::Insert::new(rate, 64, &instance, instance.width.into(), false);
+        for block in 0..ramp / 64 + 2 {
+            if block == 1 {
+                toggled.set_bypass(true);
+            }
+            let mut signals = [0; 3].map(|_| Planar::new(1, 64));
+            for signal in &mut signals {
+                for (i, sample) in signal.channel_mut(0).iter_mut().enumerate() {
+                    #[allow(clippy::cast_precision_loss, reason = "small frame counts")]
+                    let t = (block * 64 + i) as f32 / 1000.0;
+                    *sample = 0.5 * (t * std::f32::consts::TAU).sin();
+                }
+            }
+            let [out, wet_out, dry_out] = &mut signals;
+            toggled.process(out, None, None);
+            wet.process(wet_out, None, None);
+            dry.process(dry_out, None, None);
+            let frames = out
+                .channel(0)
+                .iter()
+                .zip(wet_out.channel(0))
+                .zip(dry_out.channel(0));
+            for (i, ((&out, &wet), &dry)) in frames.enumerate() {
+                // Frame k after the toggle, from 1 (the spec's ramp rule).
+                let k = (block * 64 + i + 1).saturating_sub(64);
+                let expected = match k {
+                    0 => wet,
+                    k if k < ramp => {
+                        #[allow(
+                            clippy::cast_possible_truncation,
+                            clippy::cast_precision_loss,
+                            reason = "the spec rounds the f64 ramp to f32"
+                        )]
+                        let g = (1.0 - k as f64 / ramp as f64) as f32;
+                        lambda_dsp::flush_subnormal(wet * g + dry * (1.0 - g))
+                    }
+                    _ => dry,
+                };
+                assert_eq!(out.to_bits(), expected.to_bits(), "{rate:?} frame {k}");
             }
         }
     }
@@ -820,6 +924,7 @@ fn channel_direct_taps_have_their_signal_and_the_declared_latency() {
                     tap,
                 },
                 output: IoChannel(output),
+                group: None,
             });
         }
         // A second channel without a pre-insert output keeps no extra buffer.
@@ -921,6 +1026,7 @@ fn direct_output_compensation_carries_by_channel_tap_and_destination() {
         show.patch.outputs.push(OutputPatch {
             source: OutputSource::Direct { channel: id, tap },
             output: IoChannel(output),
+            group: None,
         });
     }
     let config = plan_config(2, 7);
@@ -1070,9 +1176,11 @@ fn a_disabled_fx_is_an_empty_position() {
     assert_eq!(bits(&renders[0]), bits(&renders[1]));
 }
 
-/// Spec (architecture 5.1): a disabled instance is not in a rack, and its
-/// position does not split a run, whatever its kind: the plug-ins on both
-/// sides make one rack, without the disabled plug-in's reserve.
+/// Spec (architecture 5.1): a disabled insert between two plug-ins does
+/// not split their rack, whatever its kind. A disabled plug-in stays in the
+/// rack as a slot that is off, with its reserve (decision 2); another
+/// disabled kind is an empty position. A run whose plug-ins are all
+/// disabled is no rack.
 #[test]
 fn a_disabled_insert_between_two_plugins_does_not_split_their_rack() {
     use lambda_model::{PluginPlatform, PluginRef};
@@ -1105,10 +1213,200 @@ fn a_disabled_insert_between_two_plugins_does_not_split_their_rack() {
             show.fx.push(fx);
         }
         show.validate().expect("valid");
-        let layout = Layout::new(&show, plan_config(1, 1), crate::FxKinds::ALL);
-        let racks: Vec<_> = (layout.racks.iter())
-            .map(|rack| (rack.ids.clone(), rack.reserve))
+        let layout = |show: &Show| Layout::new(show, plan_config(1, 1), crate::FxKinds::ALL);
+        let racks: Vec<_> = (layout(&show).racks.iter())
+            .map(|rack| (rack.ids.clone(), rack.off.clone(), rack.reserve))
             .collect();
-        assert_eq!(racks, [(vec![ids[0], ids[2]], 1 + 4)], "{middle:?}");
+        let expected = if middle == FxKind::Plugin {
+            (ids.clone(), vec![false, true, false], 1 + 2 + 4)
+        } else {
+            (vec![ids[0], ids[2]], vec![false, false], 1 + 4)
+        };
+        assert_eq!(racks, [expected], "{middle:?}");
+
+        for fx in &mut show.fx {
+            fx.disabled = true;
+        }
+        let all = layout(&show);
+        assert!(all.racks.is_empty(), "{middle:?}: no rack");
+        assert_eq!(all.latency(), 0, "{middle:?}");
+    }
+}
+
+/// Re-check (architecture 5.1 and section 5, "Compensation off"): in a
+/// rack with an enabled plug-in and a disabled one (a slot that is off),
+/// alignment leaves out the reserve of each uncompensated plug-in, the
+/// disabled one included, and the rack's block only when both are
+/// uncompensated. An enable or a disable moves no latency.
+#[test]
+fn compensation_off_in_a_rack_with_a_disabled_plugin() {
+    use lambda_model::{PluginPlatform, PluginRef};
+
+    let block = u32::from(FRAMES);
+    // (A uncompensated, B uncompensated) → aligned latency; A has reserve
+    // 4, B reserve 2; the real latency is always one block and 6.
+    for (a_off, b_off, aligned) in [
+        (true, false, block + 2),
+        (false, true, block + 4),
+        (true, true, 0),
+        (false, false, block + 6),
+    ] {
+        for b_disabled in [true, false] {
+            let mut show = new_show();
+            add_channel(&mut show, Width::Mono, 0);
+            for (index, (reserve, uncompensated)) in
+                [(4, a_off), (2, b_off)].into_iter().enumerate()
+            {
+                let reference = PluginRef {
+                    class_id: "C1".into(),
+                    name: "P".into(),
+                    platform: PluginPlatform::Native,
+                    ..PluginRef::default()
+                };
+                let mut fx = FxInstance::plugin(FxId::generate(), Width::Mono, reference);
+                fx.plugin.as_mut().unwrap().reserve = reserve;
+                fx.uncompensated = uncompensated;
+                fx.disabled = index == 1 && b_disabled;
+                show.channels[0].inserts[index] = Some(fx.id);
+                show.fx.push(fx);
+            }
+            show.validate().expect("valid");
+            let layout = Layout::new(&show, plan_config(1, 1), crate::FxKinds::ALL);
+            let strip = &layout.strips[0];
+            let case = (a_off, b_off, b_disabled);
+            assert_eq!(strip.latency, block + 6, "{case:?}");
+            assert_eq!(strip.aligned, aligned, "{case:?}");
+        }
+    }
+}
+
+/// Meter slots (architecture section 5.2, "Metered taps"): a stereo tap
+/// keeps its sides apart in its ring, a mono tap writes its signal on both
+/// sides, a slot whose tap the plan lacks pushes silence of the same length
+/// and does not stop the others, and a full ring drops whole blocks and
+/// counts their frames. Each block's header holds the request's mark, the
+/// width that the task copied (0: silence) and the frame count.
+#[test]
+fn meter_slots_copy_stereo_and_read_silence_for_a_missing_tap() {
+    use lambda_protocol::{MeterTap, SpectrumTap};
+
+    let mut show = new_show();
+    let stereo = add_channel(&mut show, Width::Stereo, 0);
+    let mono = add_channel(&mut show, Width::Mono, 2);
+    let mut rig = Rig::new(compile(1, &show, plan_config(3, 0), 1, None), 1);
+    let source = |strip| {
+        let tap = SpectrumTap::Strip(strip, MeterTap::Input);
+        MeterSource::Tap(rig.plan.tap_source(tap).expect("the plan has the strip"))
+    };
+    let (first, third) = (source(stereo), source(mono));
+    rig.plan.request_meter(0, first, 7);
+    rig.plan.request_meter(1, MeterSource::Silent, 5);
+    rig.plan.request_meter(2, third, 9);
+    let (mut tx, mut rx) = meter_rings();
+    let mut input = Planar::new(3, usize::from(FRAMES));
+    for (channel, value) in [0.25, -0.5, 0.75].into_iter().enumerate() {
+        input.channel_mut(channel).fill(value);
+    }
+    let block = |rig: &mut Rig, tx: &mut MeterTx| {
+        assert!(rig.plan.latch_taps(true));
+        rig.block(&input);
+        rig.plan.push_taps(&mut [], tx);
+    };
+    for _ in 0..3 {
+        block(&mut rig, &mut tx);
+    }
+    let frames = 3 * usize::from(FRAMES);
+    let mut read = |slot: usize| -> (Vec<[u32; METER_HEADER]>, Vec<f32>) {
+        let consumer = rx.ring(slot).expect("a meter slot");
+        let chunk = consumer.read_chunk(consumer.slots()).expect("whole blocks");
+        let (a, b) = chunk.as_slices();
+        let samples = [a, b].concat();
+        chunk.commit_all();
+        let (mut headers, mut frames) = (Vec::new(), Vec::new());
+        let mut rest = &samples[..];
+        while let Some((header, after)) = rest.split_first_chunk::<METER_HEADER>() {
+            let header = header.map(f32::to_bits);
+            let (block, after) = after.split_at(2 * header[2] as usize);
+            headers.push(header);
+            frames.extend_from_slice(block);
+            rest = after;
+        }
+        (headers, frames)
+    };
+    let block_frames = u32::from(FRAMES);
+    let pairs = |samples: &[f32]| {
+        samples
+            .chunks_exact(2)
+            .map(|p| (p[0], p[1]))
+            .collect::<Vec<_>>()
+    };
+    let (headers, samples) = read(0);
+    assert_eq!(headers, vec![[7, 2, block_frames]; 3]);
+    assert_eq!(
+        pairs(&samples),
+        vec![(0.25, -0.5); frames],
+        "stereo sides apart"
+    );
+    let (headers, samples) = read(1);
+    assert_eq!(headers, vec![[5, 0, block_frames]; 3]);
+    assert_eq!(
+        pairs(&samples),
+        vec![(0.0, 0.0); frames],
+        "a missing tap is silence"
+    );
+    let (headers, samples) = read(2);
+    assert_eq!(headers, vec![[9, 1, block_frames]; 3]);
+    assert_eq!(
+        pairs(&samples),
+        vec![(0.75, 0.75); frames],
+        "mono on both sides"
+    );
+    assert!(read(3).0.is_empty(), "an idle slot pushes nothing");
+
+    let room = METER_RING / (METER_HEADER + 2 * usize::from(FRAMES));
+    for _ in 0..room + 5 {
+        block(&mut rig, &mut tx);
+    }
+    assert_eq!(rx.dropped(0), 5 * u64::from(FRAMES));
+    assert_eq!(rx.dropped(3), 0);
+}
+
+/// A plug-in on a surround bus is a placeholder (decision 8): no rack runs
+/// it and the plan reports it as not running; the same plug-in on a stereo
+/// bus has a rack. A native FX on the surround bus runs one kernel per
+/// channel group and is priced per group.
+#[test]
+fn a_plugin_on_a_surround_bus_is_a_placeholder() {
+    for (format, racks) in [
+        (lambda_dsp::BusFormat::Stereo, 1),
+        (lambda_dsp::BusFormat::Surround51, 0),
+    ] {
+        let mut show = new_show();
+        let bus = BusId::generate();
+        let mut wide = Bus::new(bus, BusPreset::Group, format, BusProfile::In32);
+        let plugin = FxInstance::plugin(
+            FxId::generate(),
+            format.kernel_width(),
+            crate::rack::fake::fake_catalog()[0].clone(),
+        );
+        let eq = FxInstance::new(FxId::generate(), FxKind::Eq4, format.kernel_width());
+        wide.inserts[0] = Some(plugin.id);
+        wide.inserts[1] = Some(eq.id);
+        let plugin_id = plugin.id;
+        show.fx.extend([plugin, eq]);
+        show.buses.push(wide);
+        show.validate().expect("valid show");
+        let layout = Layout::new(&show, plan_config(2, 6), crate::FxKinds::ALL);
+        assert_eq!(layout.racks.len(), racks, "{format:?}");
+        let plan = compile(1, &show, plan_config(2, 6), 1, None);
+        assert_eq!(plan.runs_plugin(plugin_id), racks == 1, "{format:?}");
+        let eq_ops: u32 = (layout.costs().iter().flatten())
+            .flat_map(|task| &task.ops)
+            .filter(|item| matches!(item.op, Op::Fx(FxKind::Eq4, _)))
+            .map(|item| item.count)
+            .sum();
+        // 5.1: L R, C, LFE, Ls Rs.
+        let groups = if format.is_surround() { 4 } else { 1 };
+        assert_eq!(eq_ops, groups, "{format:?}");
     }
 }

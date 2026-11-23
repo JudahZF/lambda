@@ -16,6 +16,18 @@
 //!   `os_sync_wake_by_address_any` on macOS.
 //! - `fresh_worker` advances the bank handoff that the supervisor drives and
 //!   reports each worker that it installed once.
+//! - `switch` writes the slots that the engine wants off
+//!   ([`LaneShared::wanted`], with a new sequence number for each new set)
+//!   and is done when the supervisor has applied that very request
+//!   ([`LaneShared::running`]). The supervisor polls it every 2 ms. While
+//!   the supervisor cannot apply it (a scan runs, or the rack gave up:
+//!   [`LaneShared::unserved`]) the answer is `Unavailable`, so the engine
+//!   plays its fallback at once.
+//!
+//! Each ready read gives the engine the worker's time for the block, from
+//! its claim of the request to its completion (the engine's rack report
+//! and measured cost), and records it in a [`Histogram`] (the lane's block
+//! timing; `plugins check` reads it with [`super::Plugins::take_block_times`]).
 //!
 //! A measurement can cap the window (`SupervisorConfig::window_cap`). Then
 //! a completion that the worker published after the publication plus the
@@ -29,13 +41,13 @@
 //! page fault on them.
 
 use std::hint::black_box;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use lambda_engine::plan::Planar;
-use lambda_engine::rack::{Publish, RackLane, Read};
+use lambda_engine::rack::{Publish, RackLane, Read, Switch};
 use sp_protocol::{BLOCK_EVENT_SLOT_BYPASS, BlockEvent, BlockRequest, BlockSlot};
 use sp_rack_lane::{FallbackReason, RackGateState};
 use sp_shared_memory::SharedBank;
@@ -54,6 +66,101 @@ pub(super) struct LaneShared {
     /// True while the first segment's worker process has exited and is not
     /// yet replaced.
     pub(super) exited: AtomicBool,
+    /// The worker's time for each block. The lane writes it.
+    pub(super) times: Histogram,
+    /// The slots that the engine wants off, as `sequence << 8 | mask` (bit
+    /// `i` for plug-in `i`). The lane writes it.
+    pub(super) wanted: AtomicU64,
+    /// The `wanted` value that the workers run. The supervisor writes it
+    /// after the last `DeactivateSlot` or `ActivateSlot` (and the values)
+    /// of that request, and before it counts a new worker.
+    pub(super) running: AtomicU64,
+    /// True while the supervisor cannot apply a new `wanted`: during a
+    /// plug-in scan, and for good after the rack used up its restarts.
+    pub(super) unserved: AtomicBool,
+}
+
+impl LaneShared {
+    /// The shared state of a new rack whose slots in `off` are off.
+    pub(super) fn new(off: u8) -> Self {
+        Self {
+            wanted: AtomicU64::new(u64::from(off)),
+            running: AtomicU64::new(u64::from(off)),
+            ..Self::default()
+        }
+    }
+}
+
+/// The width of one [`Histogram`] bucket.
+const BUCKET: Duration = Duration::from_micros(2);
+/// The buckets: 2 µs each, to 8.19 ms. The last one also holds every longer
+/// time.
+const BUCKETS: usize = 4096;
+
+/// A histogram of the claim-to-completion times of a lane's blocks. The
+/// lane records with relaxed atomics (real-time safe); the control thread
+/// takes and clears it ([`Histogram::take`]). A block that a take clears
+/// while the lane records it may be lost; that is all.
+#[derive(Debug)]
+pub(super) struct Histogram {
+    buckets: Box<[AtomicU32]>,
+    max_ns: AtomicU64,
+    window_ns: AtomicU64,
+}
+
+impl Default for Histogram {
+    fn default() -> Self {
+        Self {
+            buckets: (0..BUCKETS).map(|_| AtomicU32::new(0)).collect(),
+            max_ns: AtomicU64::new(0),
+            window_ns: AtomicU64::new(0),
+        }
+    }
+}
+
+impl Histogram {
+    fn record(&self, time: Duration) {
+        let bucket = usize::try_from(time.as_nanos() / BUCKET.as_nanos()).unwrap_or(usize::MAX);
+        self.buckets[bucket.min(BUCKETS - 1)].fetch_add(1, Ordering::Relaxed);
+        let nanos = u64::try_from(time.as_nanos()).unwrap_or(u64::MAX);
+        self.max_ns.fetch_max(nanos, Ordering::Relaxed);
+    }
+
+    fn set_window(&self, window: Duration) {
+        let nanos = u64::try_from(window.as_nanos()).unwrap_or(u64::MAX);
+        self.window_ns.store(nanos, Ordering::Relaxed);
+    }
+
+    /// The times since the last take, and clears them.
+    pub(super) fn take(&self) -> super::BlockTimes {
+        let counts: Vec<u64> = (self.buckets.iter())
+            .map(|bucket| u64::from(bucket.swap(0, Ordering::Relaxed)))
+            .collect();
+        let max = Duration::from_nanos(self.max_ns.swap(0, Ordering::Relaxed));
+        let blocks = counts.iter().sum();
+        // The upper edge of the bucket that holds the 99th percentile; the
+        // largest time if that is less, or if the bucket is the last one.
+        let rank = blocks - blocks / 100;
+        let mut seen = 0;
+        let p99 = (counts.iter().enumerate())
+            .find(|(_, count)| {
+                seen += **count;
+                blocks > 0 && seen >= rank
+            })
+            .map_or(Duration::ZERO, |(bucket, _)| {
+                if bucket == BUCKETS - 1 {
+                    max
+                } else {
+                    (BUCKET * u32::try_from(bucket + 1).unwrap_or(u32::MAX)).min(max)
+                }
+            });
+        super::BlockTimes {
+            blocks,
+            max,
+            p99,
+            window: Duration::from_nanos(self.window_ns.load(Ordering::Relaxed)),
+        }
+    }
 }
 
 /// The engine's lane of one rack.
@@ -72,8 +179,8 @@ pub(super) struct Lane {
     plugins: usize,
     /// The least window, in clock ticks.
     window: u64,
-    /// The measurement cap on the window, in clock ticks.
-    cap: Option<u64>,
+    /// The measurement cap on the window.
+    cap: Option<Duration>,
     /// The lane's own block count.
     block: u64,
     /// True once this block has called `begin_block`.
@@ -84,6 +191,8 @@ pub(super) struct Lane {
     latency: u32,
     /// The bypass that the current worker has, or `None` for a new worker.
     bypass: Option<u8>,
+    /// The last [`LaneShared::wanted`] that the lane wrote.
+    wanted: u64,
     /// Tells the supervisor when the engine drops the lane.
     close: Option<(RackId, Sender<Command>)>,
 }
@@ -113,8 +222,10 @@ impl Lane {
         // On macOS std's `Mutex` allocates its pthread mutex at the first
         // lock. Lock it here, so that `wake` on a DSP thread does not.
         drop(inner.try_lock());
-        let cap = cap.map(|cap| clock.duration_to_ticks(cap));
+        let window = cap.map_or(window, |cap| window.min(cap));
+        shared.times.set_window(window);
         let window = clock.duration_to_ticks(window);
+        let wanted = shared.wanted.load(Ordering::Acquire);
         Self {
             inner,
             shared,
@@ -122,13 +233,14 @@ impl Lane {
             channels,
             frames,
             plugins,
-            window: cap.map_or(window, |cap| window.min(cap)),
+            window,
             cap,
             block: 0,
             begun: false,
             seen: 0,
             latency: 0,
             bypass: None,
+            wanted,
             close: Some(close),
         }
     }
@@ -173,6 +285,17 @@ impl RackLane for Lane {
                 }
             }
             let timing = lane.completion_timing();
+            let time = (timing.is_valid() && timing.worker_claimed_tick != 0).then(|| {
+                // The ticks come from the worker's shared memory: a faulty
+                // worker must not make this subtraction overflow.
+                let ticks = timing
+                    .completion_published_tick
+                    .saturating_sub(timing.worker_claimed_tick);
+                self.clock.ticks_to_duration(ticks)
+            });
+            if let Some(time) = time {
+                self.shared.times.record(time);
+            }
             if self.cap.is_some()
                 && timing.is_valid()
                 && timing.completion_published_tick
@@ -184,6 +307,7 @@ impl RackLane for Lane {
             }
             return Read::Ready {
                 latency: self.latency,
+                time,
             };
         }
         match lane.gate_state() {
@@ -229,6 +353,28 @@ impl RackLane for Lane {
         true
     }
 
+    fn switch(&mut self, off: u8) -> Switch {
+        if self.wanted & u64::from(u8::MAX) != u64::from(off) {
+            self.wanted = ((self.wanted >> 8) + 1) << 8 | u64::from(off);
+            self.shared.wanted.store(self.wanted, Ordering::Release);
+        }
+        if self.shared.exited.load(Ordering::Acquire) {
+            // Closes the gate, so the supervisor replaces the worker.
+            self.begin();
+            let block = self.block;
+            self.lane().close_invalid(block);
+            self.end();
+            return Switch::Fault;
+        }
+        if self.shared.running.load(Ordering::Acquire) == self.wanted {
+            Switch::Done
+        } else if self.shared.unserved.load(Ordering::Acquire) {
+            Switch::Unavailable
+        } else {
+            Switch::Waiting
+        }
+    }
+
     fn wake(&self) {
         if let Ok(lane) = self.inner.try_lock() {
             lane.wake();
@@ -236,8 +382,9 @@ impl RackLane for Lane {
     }
 
     fn set_window(&mut self, window: Duration) {
-        let window = self.clock.duration_to_ticks(window);
-        self.window = self.cap.map_or(window, |cap| window.min(cap));
+        let window = self.cap.map_or(window, |cap| window.min(cap));
+        self.shared.times.set_window(window);
+        self.window = self.clock.duration_to_ticks(window);
     }
 }
 
@@ -398,7 +545,16 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
             input.fill(0.0);
             let read = assert_no_alloc(|| lane.read(&mut output));
-            assert_eq!(read, Read::Ready { latency: 0 });
+            assert!(
+                matches!(
+                    read,
+                    Read::Ready {
+                        latency: 0,
+                        time: Some(_)
+                    }
+                ),
+                "{read:?}"
+            );
             assert!(
                 output
                     .channel(0)
@@ -420,6 +576,52 @@ mod tests {
         assert!(matches!(closed.try_recv(), Ok(Command::Close(7))));
     }
 
+    /// Spec (architecture 8.9, "Slots that are off"): every switch request
+    /// gets an answer. A new set of slots waits for the supervisor, is
+    /// `Unavailable` while the supervisor cannot apply it (a scan, a rack
+    /// that gave up), and is `Done` once the supervisor runs that very
+    /// request, with no allocation.
+    #[test]
+    fn a_switch_is_answered_also_when_the_supervisor_cannot_serve_it() {
+        let banks = [
+            SharedMemoryRegion::create(1).unwrap(),
+            SharedMemoryRegion::create(2).unwrap(),
+        ];
+        let clock = MonotonicClock::new().unwrap();
+        let inner = sp_rack_lane::RackLane::from_live_regions(
+            clock,
+            [
+                SharedMemoryRegion::open(banks[0].name()).unwrap(),
+                SharedMemoryRegion::open(banks[1].name()).unwrap(),
+            ],
+            0,
+            Arc::new(RackRecoverySignal::new()),
+        )
+        .unwrap();
+        let shared = Arc::new(LaneShared::new(0));
+        let (commands, _closed) = std::sync::mpsc::channel();
+        let mut lane = Lane::new(
+            inner,
+            Arc::clone(&shared),
+            clock,
+            1,
+            FRAMES,
+            2,
+            Duration::from_millis(50),
+            None,
+            (7, commands),
+        );
+        assert_eq!(assert_no_alloc(|| lane.switch(0)), Switch::Done);
+        assert_eq!(assert_no_alloc(|| lane.switch(0b01)), Switch::Waiting);
+        shared.unserved.store(true, Ordering::Release);
+        assert_eq!(assert_no_alloc(|| lane.switch(0b01)), Switch::Unavailable);
+        shared.unserved.store(false, Ordering::Release);
+        let wanted = shared.wanted.load(Ordering::Acquire);
+        assert_eq!(wanted & 0xff, 0b01);
+        shared.running.store(wanted, Ordering::Release);
+        assert_eq!(assert_no_alloc(|| lane.switch(0b01)), Switch::Done);
+    }
+
     /// Spec (measurement window cap): with a cap, a completion that comes
     /// after the publication plus the capped window is a miss and asks the
     /// supervisor for a quiet bank, although it is there at the read. A
@@ -427,17 +629,9 @@ mod tests {
     /// test machine does not change the result.
     #[test]
     fn a_capped_lane_misses_a_completion_after_the_capped_window() {
-        for (delay, cap, expected) in [
-            (
-                Duration::ZERO,
-                Duration::from_millis(40),
-                Read::Ready { latency: 0 },
-            ),
-            (
-                Duration::from_millis(5),
-                Duration::from_millis(1),
-                Read::Late,
-            ),
+        for (delay, cap, late) in [
+            (Duration::ZERO, Duration::from_millis(40), false),
+            (Duration::from_millis(5), Duration::from_millis(1), true),
         ] {
             let banks = [
                 SharedMemoryRegion::create(1).unwrap(),
@@ -478,11 +672,16 @@ mod tests {
             lane.wake();
             // The read comes long after the cap, as in a device block.
             thread::sleep(Duration::from_millis(60));
-            assert_eq!(assert_no_alloc(|| lane.read(&mut output)), expected);
+            let read = assert_no_alloc(|| lane.read(&mut output));
+            if late {
+                assert_eq!(read, Read::Late);
+            } else {
+                assert!(matches!(read, Read::Ready { latency: 0, .. }), "{read:?}");
+            }
             // The next block drives the handoff: a miss makes the bank quiet.
             assert!(!lane.fresh_worker());
             let quiet = recovery.state() == RackRecoveryState::Quiescent;
-            assert_eq!(quiet, expected == Read::Late, "{delay:?}");
+            assert_eq!(quiet, late, "{delay:?}");
             stop.store(true, Ordering::Release);
             worker.join().unwrap();
         }

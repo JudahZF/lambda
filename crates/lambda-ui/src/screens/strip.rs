@@ -104,8 +104,11 @@ pub struct StripView<'a> {
     pub name: &'a str,
     /// The colour of the rail.
     pub colour: Colour,
-    /// Mono or stereo.
+    /// The width of its FX instances: mono or stereo.
     pub width: Width,
+    /// The audio channel count: the width of a channel, the format of a
+    /// bus.
+    pub channels: usize,
     /// The insert positions.
     pub inserts: &'a [Option<FxId>],
     /// Muted.
@@ -128,6 +131,7 @@ impl<'a> StripView<'a> {
             name: &channel.name,
             colour: channel.colour,
             width: channel.width,
+            channels: channel.width.channels(),
             inserts: &channel.inserts,
             mute: channel.mute,
             fader_db: channel.fader_db,
@@ -143,7 +147,8 @@ impl<'a> StripView<'a> {
             strip: StripRef::Bus(bus.id),
             name: &bus.name,
             colour: bus.colour,
-            width: bus.width,
+            width: bus.format.kernel_width(),
+            channels: bus.format.channels(),
             inserts: &bus.inserts,
             mute: bus.mute,
             fader_db: bus.fader_db,
@@ -195,8 +200,8 @@ fn rail_bar(ui: &Ui, rect: Rect, colour: Color32) {
 
 /// The input peaks, pre-fader and post-fader peaks of a strip; silence
 /// when no frame came yet.
-pub fn peaks(cx: &Cx<'_>, strip: StripRef, width: Width) -> [Vec<Peak>; 3] {
-    let silent = || vec![Peak::default(); usize::from(channel_count(width))];
+pub fn peaks(cx: &Cx<'_>, strip: StripRef, channels: usize) -> [Vec<Peak>; 3] {
+    let silent = || vec![Peak::default(); channels];
     cx.mirror.levels(strip).map_or_else(
         || [silent(), silent(), silent()],
         |levels| {
@@ -243,16 +248,25 @@ pub enum SlotState {
     /// The host runs the plug-in's rack nowhere: it passes dry audio. The
     /// host report gives the reason ([`plugin::runtime_text`]).
     NoRuntime,
+    /// The plug-in's rack is in fallback: it passes dry audio. The host
+    /// report gives the fault ([`plugin::rack_state_text`]).
+    Fallback,
     /// The latest rejection names the position.
     Rejected,
     /// The position names an FX that the show does not have.
     Missing,
 }
 
+/// True if the engine runs `fx` in its current place in `show`.
+pub fn runs_instance(cx: &Cx<'_>, show: &Show, fx: &FxInstance) -> bool {
+    cx.mirror.runs_fx(fx.kind) && !on_surround_bus(show, fx)
+}
+
 impl SlotState {
     /// The state of position `index` of `strip`, which holds `position`,
     /// and its FX. A rejection comes first, then disabled, then a
-    /// placeholder, then a rack with no runtime, then bypass.
+    /// placeholder, then a rack with no runtime, then a rack in fallback,
+    /// then bypass.
     pub fn of<'a>(
         cx: &Cx<'_>,
         show: &'a Show,
@@ -275,17 +289,20 @@ impl SlotState {
         let Ok(instance) = show.fx(fx) else {
             return (Self::Missing, None);
         };
+        let rack = cx.mirror.rack(fx);
         let state = if rejected {
             Self::Rejected
         } else if instance.disabled {
             Self::Disabled
-        } else if !cx.mirror.runs_fx(instance.kind) {
+        } else if !runs_instance(cx, show, instance) {
             Self::NotRunning
-        } else if matches!(
-            cx.mirror.rack(fx).map(|rack| rack.runtime),
-            Some(RuntimeKind::None(_))
-        ) {
+        } else if matches!(rack.map(|rack| rack.runtime), Some(RuntimeKind::None(_))) {
             Self::NoRuntime
+        } else if matches!(
+            rack.map(|rack| rack.state),
+            Some(lambda_protocol::RackState::Fallback(_))
+        ) {
+            Self::Fallback
         } else if instance.bypass {
             Self::Bypassed
         } else {
@@ -303,6 +320,7 @@ impl SlotState {
             Self::Disabled => (Token::Faint, "Disabled"),
             Self::NotRunning => (Token::Faint, "Not running"),
             Self::NoRuntime => (Token::Warn, "No runtime"),
+            Self::Fallback => (Token::Fault, "Fallback"),
             Self::Rejected => (Token::Fault, "Rejected"),
             Self::Missing => (Token::Fault, "Missing"),
         }
@@ -313,16 +331,26 @@ impl SlotState {
         match self {
             Self::Ready => Token::Text,
             Self::Bypassed | Self::NoRuntime => Token::Dim,
+            Self::Fallback => Token::Warn,
             Self::Missing | Self::Rejected => Token::Fault,
             Self::Empty | Self::Disabled | Self::NotRunning => Token::Faint,
         }
     }
 }
 
-/// Adds the reason why the rack of `fx` runs nowhere to a slot's hover text.
+/// Adds why the rack of `fx` runs nowhere or plays its fallback to a slot's
+/// hover text.
 pub fn no_runtime_hover(cx: &Cx<'_>, response: egui::Response, fx: FxId) -> egui::Response {
     match cx.mirror.rack(fx) {
-        Some(rack) => response.on_hover_text(plugin::runtime_text(rack.runtime)),
+        Some(rack) => {
+            if matches!(rack.runtime, RuntimeKind::None(_)) {
+                response.on_hover_text(plugin::runtime_text(rack.runtime))
+            } else if let Some((line, _)) = plugin::rack_state_text(rack) {
+                response.on_hover_text(line)
+            } else {
+                response
+            }
+        }
         None => response,
     }
 }
@@ -422,9 +450,10 @@ pub fn column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: StripView<'_>, wi
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
     body.spacing_mut().item_spacing = Vec2::new(space::S4, space::S6);
-    let [input, _, post] = peaks(cx, view.strip, view.width);
+    let [input, _, post] = peaks(cx, view.strip, view.channels);
     chips(&mut body, cx, show, &view);
-    input_meter(&mut body, cx, &input);
+    input_meter(&mut body, cx, show, view.strip, &input);
+    crate::screens::loudness::column_readings(&mut body, cx, show, view.strip);
     slots(&mut body, cx, show, &view);
     toggles(&mut body, cx, show, &view);
     mix_toggle(&mut body, cx, show, &view);
@@ -1219,18 +1248,22 @@ fn send_controls(
     {
         cx.transact(vec![Edit::RemoveSend { from, to }]);
     }
-    if bus.width == Width::Stereo
-        && let Some(value) = inline_slider(
-            ui,
-            lower.id.with("send-pan"),
-            "Send pan",
-            send.map_or(0.0, |send| send.pan),
-            Scale::PAN,
-            0.0,
-            enabled,
-        )
-    {
+    if matches!(
+        bus.format,
+        lambda_model::BusFormat::Stereo | lambda_model::BusFormat::Lcr
+    ) && let Some(value) = inline_slider(
+        ui,
+        lower.id.with("send-pan"),
+        "Send pan",
+        send.map_or(0.0, |send| send.pan),
+        Scale::PAN,
+        0.0,
+        enabled,
+    ) {
         cx.set(target(SendParam::Pan), ParamValue::Number(value));
+    }
+    if let Some(send) = &send {
+        crate::screens::surround::send_controls(ui, cx, show, from, send);
     }
     let (shown, moved) = send_fader(ui, cx, lower, bus, from, send, colour);
     let label = if send.is_some() { "send" } else { "no send" };
@@ -1360,8 +1393,10 @@ fn chips(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: &StripView<'_>) {
     }
 }
 
-/// `in` and a horizontal segmented meter of the input tap.
-fn input_meter(ui: &mut Ui, cx: &Cx<'_>, input: &[Peak]) {
+/// `in` and a horizontal segmented meter of the input tap. A channel
+/// whose input has a remote preamp reads its gain at the right, in dB
+/// (faint while the device is offline).
+fn input_meter(ui: &mut Ui, cx: &Cx<'_>, show: &Show, strip: StripRef, input: &[Peak]) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), LINE), Sense::hover());
     let label = paint_text(
         ui,
@@ -1372,9 +1407,33 @@ fn input_meter(ui: &mut Ui, cx: &Cx<'_>, input: &[Peak]) {
         Token::Dim,
         f32::INFINITY,
     );
+    let channel = match strip {
+        StripRef::Channel(id) => show.channel(id).ok(),
+        StripRef::Bus(_) => None,
+    };
+    let gain = channel.and_then(|channel| crate::screens::preamp::readout(cx, show, channel));
+    let right = gain.map_or(rect.right(), |(gain, online)| {
+        let token = if online { Token::Dim } else { Token::Faint };
+        let reading = paint_text(
+            ui,
+            rect.right_center(),
+            Align2::RIGHT_CENTER,
+            &gain,
+            Role::Mono,
+            token,
+            f32::INFINITY,
+        );
+        ui.interact(
+            reading,
+            ui.id().with(("preamp-gain", strip)),
+            Sense::hover(),
+        )
+        .on_hover_text("Preamp gain, dB");
+        reading.left() - space::S4
+    });
     let meter = Rect::from_min_max(
         Pos2::new(label.right() + space::S6, rect.center().y - 3.0),
-        Pos2::new(rect.right(), rect.center().y + 3.0),
+        Pos2::new(right, rect.center().y + 3.0),
     );
     horizontal_meter(ui, meter, input, cx.now, cx.online);
 }
@@ -1410,14 +1469,18 @@ fn slots(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: &StripView<'_>) {
                 continue;
             }
             let response = match (state, instance) {
-                (SlotState::NotRunning, Some(fx)) => response.on_hover_text(placeholder_text(fx)),
-                (SlotState::NoRuntime, Some(fx)) => no_runtime_hover(cx, response, fx.id),
+                (SlotState::NotRunning, Some(fx)) => {
+                    response.on_hover_text(placeholder_text(show, fx))
+                }
+                (SlotState::NoRuntime | SlotState::Fallback, Some(fx)) => {
+                    no_runtime_hover(cx, response, fx.id)
+                }
                 _ => response,
             };
             if response.double_clicked()
                 && let Some(fx) = instance
             {
-                plugin::open_editor(cx, fx);
+                plugin::open_editor(cx, show, fx);
             }
             if !response.clicked() {
                 continue;
@@ -1572,11 +1635,27 @@ pub fn safe_mark(ui: &Ui, right_center: Pos2, text: &str) -> Rect {
 }
 
 /// Why a placeholder does nothing, for operators.
-pub fn placeholder_text(fx: &FxInstance) -> String {
+pub fn placeholder_text(show: &Show, fx: &FxInstance) -> String {
+    if on_surround_bus(show, fx) {
+        return format!(
+            "Plug-ins do not run on a surround bus. {} passes audio through; the settings are kept.",
+            fx.name()
+        );
+    }
     format!(
         "This engine does not run {}. Audio passes through; the settings are kept.",
         fx.name()
     )
+}
+
+/// True for a plug-in on a surround bus: the engine keeps it as a
+/// placeholder (the worker ABI has two channels).
+pub fn on_surround_bus(show: &Show, fx: &FxInstance) -> bool {
+    fx.plugin.is_some()
+        && matches!(
+            show.fx_owner(fx.id),
+            Some(StripRef::Bus(id)) if show.bus(id).is_ok_and(|bus| bus.format.is_surround())
+        )
 }
 
 /// Mute on one row; PFL and AFL on the next, or on a row each in a
@@ -1676,10 +1755,13 @@ pub fn fader(
 ) -> (f32, Option<f32>) {
     let scale = Scale::FADER;
     let enabled = cx.online;
+    // A surround bus: a narrow bar per channel, 2 px and a 1 px gap.
+    #[allow(clippy::cast_precision_loss, reason = "at most 12 channels")]
     let meter_width = match peaks.len() {
         0 => 0.0,
         1 => 6.0,
-        _ => 14.0,
+        2 => 14.0,
+        n => n as f32 * 3.0 - 1.0,
     };
     let meter = Rect::from_min_max(
         Pos2::new(area.right() - meter_width, area.top()),

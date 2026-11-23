@@ -308,6 +308,7 @@ fn desk_session(link: &mut Link, vocal: ChannelId, main: BusId) {
                     params: ParamValues::defaults(kind),
                     bypass: false,
                     disabled: false,
+                    uncompensated: false,
                 })
             })
             .collect(),

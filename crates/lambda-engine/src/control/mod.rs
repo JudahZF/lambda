@@ -64,12 +64,16 @@
 //!   that the lead may run; a new plan gets them before it is sent.
 //!   Spectrum taps get slots in client order; a tap past
 //!   [`SPECTRUM_TAPS`](crate::plan::SPECTRUM_TAPS) is refused
-//!   ([`TapLimit`](lambda_protocol::TapLimit)) until a slot frees.
+//!   ([`TapLimit`](lambda_protocol::TapLimit)) until a slot frees. The
+//!   show's metered taps have meter slots of their own; their meters run
+//!   on this thread at every tick, with or without a client, and survive
+//!   plan swaps (`loudness`).
 //! - Telemetry: about every [`TELEMETRY_INTERVAL`], from the pool telemetry
 //!   and the runtime counters.
 
 mod groups;
 mod history;
+mod loudness;
 mod ramp;
 mod spectrum;
 

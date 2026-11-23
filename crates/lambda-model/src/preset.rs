@@ -55,16 +55,16 @@ impl PresetId {
 /// The most bytes of a preset name.
 pub const MAX_PRESET_NAME_BYTES: usize = 64;
 
-/// The most bytes of an encoded preset: 960 KiB. A preset then fits in one
-/// WebSocket message of 1 MiB with its envelope. One plug-in state (at most
-/// [`MAX_PLUGIN_STATE_BYTES`]) always fits; a strip preset with large
-/// plug-in states can pass this limit.
+/// The most bytes of an encoded preset in the wire form (its plug-in
+/// states by reference): 960 KiB. A preset then fits in one WebSocket
+/// message of 1 MiB with its envelope. A preset file holds the states'
+/// bytes, so it can be larger.
 pub const MAX_PRESET_BYTES: usize = 960 * 1024;
 
 /// The settings of one FX: its kind, every parameter value, the bypass
-/// state, the disabled state, and for a plug-in its plug-in data. No ID and
+/// state, the disabled and compensation states, and for a plug-in its plug-in data. No ID and
 /// no width: a recall makes a new FX at the width of the strip. CDDL
-/// `preset-fx`; keys 0 to 2 and 4 are those of `template-fx`.
+/// `preset-fx`; keys 0 to 2, 4 and 5 are those of `template-fx`.
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 #[cbor(map)]
 pub struct PresetFx {
@@ -86,6 +86,10 @@ pub struct PresetFx {
     /// its inserts. Absent while false.
     #[cbor(n(4), default, skip_if = "std::ops::Not::not")]
     pub disabled: bool,
+    /// Key 5: true if latency compensation is off
+    /// ([`FxInstance::uncompensated`]). Absent while false.
+    #[cbor(n(5), default, skip_if = "std::ops::Not::not")]
+    pub uncompensated: bool,
 }
 
 impl PresetFx {
@@ -97,6 +101,7 @@ impl PresetFx {
             bypass: fx.bypass,
             plugin: fx.plugin.clone(),
             disabled: fx.disabled,
+            uncompensated: fx.uncompensated,
         }
     }
 
@@ -111,6 +116,7 @@ impl PresetFx {
             plugin: self.plugin.clone(),
             key: None,
             disabled: self.disabled,
+            uncompensated: self.uncompensated,
         }
     }
 }
@@ -280,7 +286,12 @@ impl Preset {
                 }
             }
         }
-        let bytes = cbor::encode(self).len();
+        // The wire form: a message holds the states by reference.
+        let mut wire = self.clone();
+        for state in wire.states_mut() {
+            state.detach();
+        }
+        let bytes = cbor::encode(&wire).len();
         if bytes > MAX_PRESET_BYTES {
             return Err(PresetError::Size(bytes));
         }
@@ -395,7 +406,7 @@ mod tests {
                 version: "1.2.0".into(),
                 platform: PluginPlatform::Native,
             },
-            state: vec![7; state],
+            state: vec![7; state].into(),
             reserve: 64,
             ..PluginFx::default()
         };
@@ -406,6 +417,7 @@ mod tests {
             bypass: true,
             plugin: Some(Box::new(plugin)),
             disabled: false,
+            uncompensated: false,
         }
     }
 
@@ -418,6 +430,7 @@ mod tests {
             bypass: false,
             plugin: None,
             disabled: false,
+            uncompensated: false,
         }
     }
 
@@ -543,11 +556,18 @@ mod tests {
             strip(reserve).validate(),
             Err(PresetError::LatencyReserve { .. })
         ));
-        let large = preset(PresetBody::Strip(StripPreset {
+        // States count by reference: only values make the wire form large.
+        let states = preset(PresetBody::Strip(StripPreset {
             inserts: vec![Some(plugin_fx(MAX_PLUGIN_STATE_BYTES)); 4],
             input: None,
             label: None,
         }));
+        assert_eq!(states.validate(), Ok(()));
+        let mut values = plugin_fx(0);
+        if let Some(plugin) = &mut values.plugin {
+            plugin.values.0 = (0..150_000).map(|id| (PluginParamId(id), 0.5)).collect();
+        }
+        let large = preset(PresetBody::Fx(values));
         assert!(matches!(large.validate(), Err(PresetError::Size(_))));
         let long = preset(PresetBody::Strip(StripPreset {
             inserts: vec![None; MAX_TEMPLATE_INSERTS + 1],
@@ -563,7 +583,7 @@ mod tests {
             input: Some(PresetInput {
                 trim_db: 0.0,
                 invert: [false; 2],
-                align_ms: 11.0,
+                align_ms: 341.0,
                 pan: 0.0,
                 stereo_mode: StereoMode::LeftRight,
                 stereo_width: 100.0,

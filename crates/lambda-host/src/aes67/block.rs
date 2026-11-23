@@ -16,8 +16,11 @@
 //! The engine's I/O side gives back the outputs of the block before (one
 //! block of engine latency). So the source frame with media time t comes
 //! out of a send with RTP media time t + D + B, plus the DSP latency of
-//! the show: the latency that the engine declares
-//! (`EngineControl::latency`). A received frame has a margin of D − P
+//! the alignment group of the send's outputs (architecture section 5,
+//! "Alignment groups"; the capabilities give each group's latency, and
+//! the declared latency, `EngineControl::latency`, is the largest). A send
+//! whose outputs are in two groups does not run. A received frame has a
+//! margin of D − P
 //! after the end of its packet (packet time P), whatever the sender's
 //! packet phase. A send's packets leave when their last frame has passed,
 //! as from any AES67 sender; 125 µs packets leave in bursts of eight.

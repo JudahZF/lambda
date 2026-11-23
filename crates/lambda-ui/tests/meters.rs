@@ -200,6 +200,7 @@ fn clip_latches_until_cleared() {
     show.patch.outputs.push(OutputPatch {
         source: OutputSource::Bus(MAIN),
         output: IoChannel(0),
+        group: None,
     });
     let (fake, mut ui) = start(show, Some(METERS));
     ui.open(Screen::Mixer);
@@ -274,6 +275,7 @@ fn output_row_shows_its_meter() {
         show.patch.outputs.push(OutputPatch {
             source: OutputSource::Bus(MAIN),
             output: IoChannel(2),
+            group: None,
         });
         let (fake, mut ui) = start(show, meters);
         let painted = ui.open(Screen::Patch);

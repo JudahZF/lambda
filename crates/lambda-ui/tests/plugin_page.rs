@@ -6,8 +6,9 @@ mod support;
 
 use lambda_model::{FxId, FxInstance, PluginParamId, Show, StripRef, Width};
 use lambda_protocol::{
-    ClockReport, EditorMode, EditorState, FxMeters, HostReport, InputReport, MeterFrame, ParamText,
-    PluginLive, PluginRequest, RackReport, RackState,
+    ClockReport, CostKind, EditorMode, EditorState, FxMeters, HostReport, HostRequest, InputReport,
+    MeterFrame, ParamText, PluginCostLine, PluginLive, PluginRequest, RackReport, RackState,
+    RackTime, StoredCost,
 };
 use lambda_ui::fake::fake_plugins;
 use lambda_ui::{FakeLink, Screen};
@@ -51,6 +52,7 @@ fn live(fake: &FakeLink, fx: FxId, editor: EditorState, texts: Vec<ParamText>) {
                 texts,
                 params: false,
                 touched: None,
+                refused: None,
             }),
         }],
         ..MeterFrame::default()
@@ -228,10 +230,19 @@ fn the_plugin_page_shows_the_rack_latency() {
             replacements: 0,
             latency,
             runtime: lambda_protocol::RuntimeKind::Linux,
+            window_ns: 0,
+            time: None,
+            unmeasured: Vec::new(),
+            costs: Vec::new(),
+            need_ns: 0,
         }],
         redundancy: None,
         devices: None,
         vm: None,
+        preamps: Vec::new(),
+        compensation: None,
+        renderers: Vec::new(),
+        drivers: Vec::new(),
     };
     fake.send_host(report(24));
     let (mut ui, painted) = open_page(&fake);
@@ -240,4 +251,298 @@ fn the_plugin_page_shows_the_rack_latency() {
     assert!(!contains(&painted, "The report is above the reserve"));
     fake.send_host(report(40));
     assert!(contains(&ui.frames(2), "The report is above the reserve"));
+}
+
+/// Spec (architecture section 8.9, "Editors"): a state that the engine
+/// did not keep shows on the plug-in page with the reason, so the operator
+/// knows that the show has the earlier state.
+#[test]
+fn the_plugin_page_shows_a_refused_state() {
+    use lambda_model::ModelError;
+    use lambda_protocol::StateRefusal;
+
+    let (show, id) = plugin_show(0.0);
+    let fake = FakeLink::new(show);
+    let (mut ui, painted) = open_page(&fake);
+    assert!(!contains(&painted, "did not keep"));
+    fake.send_meters(MeterFrame {
+        fx: vec![FxMeters {
+            fx: id,
+            input: vec![],
+            output: vec![],
+            values: vec![],
+            plugin: Some(PluginLive {
+                editor: EditorState::None,
+                texts: vec![],
+                params: false,
+                touched: None,
+                refused: Some(StateRefusal::Invalid(ModelError::PluginStateSize {
+                    fx: id,
+                    bytes: 20_000_000,
+                })),
+            }),
+        }],
+        ..MeterFrame::default()
+    });
+    let painted = ui.frames(2);
+    assert!(contains(&painted, "did not keep the plug-in's last state"));
+    assert!(contains(&painted, "20000000"), "the reason gives the size");
+}
+
+/// Spec: the page shows the rack's time for a block as a part of its
+/// window (99th percentile and peak of the last second), and warns when
+/// the peak is above 70 %. A rack of more plug-ins says that the time is
+/// the whole rack's. A plug-in with no measured cost is "not measured".
+#[test]
+fn the_plugin_page_shows_the_rack_time_and_warns_above_70_percent() {
+    let (show, id) = plugin_show(0.0);
+    let fake = FakeLink::new(show);
+    let report = |fx: Vec<FxId>, time: Option<RackTime>| HostReport {
+        clock: ClockReport::Running,
+        fault: None,
+        unadmitted: Vec::new(),
+        midi: InputReport::Off,
+        osc: InputReport::Off,
+        aes67: None,
+        racks: vec![RackReport {
+            fx: fx.clone(),
+            state: RackState::Running,
+            misses: 0,
+            faults: 0,
+            fallbacks: 0,
+            replacements: 0,
+            latency: 0,
+            runtime: lambda_protocol::RuntimeKind::Linux,
+            window_ns: 300_000,
+            unmeasured: if time.is_none() {
+                vec![fx[0]]
+            } else {
+                Vec::new()
+            },
+            time,
+            costs: Vec::new(),
+            need_ns: 0,
+        }],
+        redundancy: None,
+        devices: None,
+        vm: None,
+        preamps: Vec::new(),
+        compensation: None,
+        renderers: Vec::new(),
+        drivers: Vec::new(),
+    };
+    let warning = "The rack uses more than 70 % of its time";
+    let unmeasured = "CPU cost not measured: admission does not count this plug-in's time";
+    fake.send_host(report(vec![id], None));
+    let (mut ui, painted) = open_page(&fake);
+    assert!(shows(
+        &painted,
+        "Rack time: no block time yet · window 300 µs"
+    ));
+    assert!(shows(&painted, unmeasured));
+
+    let light = RackTime {
+        p99_ns: 150_000,
+        max_ns: 180_400,
+    };
+    fake.send_host(report(vec![id], Some(light)));
+    let painted = ui.frames(2);
+    assert!(shows(
+        &painted,
+        "Rack time 150 µs of 300 µs, 50 % · peak 180 µs, 60 %"
+    ));
+    assert!(!contains(&painted, warning));
+    assert!(!shows(&painted, unmeasured));
+
+    let heavy = RackTime {
+        p99_ns: 212_000,
+        max_ns: 251_000,
+    };
+    fake.send_host(report(vec![id, FxId::generate()], Some(heavy)));
+    let painted = ui.frames(2);
+    assert!(shows(
+        &painted,
+        "Rack time (all 2 plug-ins) 212 µs of 300 µs, 70 % · peak 251 µs, 83 %"
+    ));
+    assert!(contains(&painted, warning));
+}
+
+/// Spec (architecture 8.9, "Plug-in costs"; review of 14 November,
+/// findings 2 and 5): the page shows the plug-in's stored costs and their
+/// kind. A learned cost is advisory; the page warns when it is above the
+/// imported one, and when the rack needs more than its window with it
+/// ("measured 450 µs of a 600 µs window"). A plug-in with a learned cost
+/// is not "not measured".
+#[test]
+fn the_plugin_page_shows_the_stored_costs_and_warns_for_a_learned_one() {
+    let (show, id) = plugin_show(0.0);
+    let fake = FakeLink::new(show);
+    fake.send_host(HostReport {
+        clock: ClockReport::Running,
+        fault: None,
+        unadmitted: Vec::new(),
+        midi: InputReport::Off,
+        osc: InputReport::Off,
+        aes67: None,
+        racks: vec![RackReport {
+            fx: vec![id],
+            state: RackState::Running,
+            misses: 0,
+            faults: 0,
+            fallbacks: 0,
+            replacements: 0,
+            latency: 0,
+            runtime: lambda_protocol::RuntimeKind::Linux,
+            window_ns: 600_000,
+            time: None,
+            unmeasured: vec![id],
+            costs: vec![PluginCostLine {
+                fx: id,
+                imported_ns: Some(300_000),
+                foreign: true,
+                learned_ns: Some(450_000),
+            }],
+            need_ns: 662_500,
+        }],
+        redundancy: None,
+        devices: None,
+        vm: None,
+        preamps: Vec::new(),
+        compensation: None,
+        renderers: Vec::new(),
+        drivers: Vec::new(),
+    });
+    let (_ui, painted) = open_page(&fake);
+    for line in [
+        "Imported cost 300 µs from another machine: admission counts it",
+        "Learned cost 450 µs: advisory, admission does not count it",
+    ] {
+        assert!(shows(&painted, line), "the page lacks {line:?}");
+    }
+    assert!(contains(
+        &painted,
+        "This machine measured 450 µs, more than the imported 300 µs"
+    ));
+    assert!(contains(&painted, "Measured 450 µs of a 600 µs window"));
+    assert!(contains(&painted, "needs 663 µs, so it may miss"));
+    assert!(!contains(&painted, "CPU cost not measured"));
+}
+
+/// Spec (review of 14 November, finding 2): Setup, Plug-ins lists each
+/// stored cost with its kind; "Clear" of a plug-in sends
+/// `ClearPluginCosts` with its class ID on the second click, then reads
+/// the settings again, and the list is empty after it.
+#[test]
+fn setup_lists_the_stored_costs_and_clears_them_on_a_second_click() {
+    let (show, _) = plugin_show(0.0);
+    let fake = FakeLink::new(show);
+    let mut settings = fake.host_settings();
+    let class = "FA4E0000000000000000000000000001".to_owned();
+    settings
+        .plugins
+        .as_mut()
+        .expect("the fake runs plug-ins")
+        .costs = vec![StoredCost {
+        class_id: class.clone(),
+        name: "Glue Compressor".into(),
+        version: "1.2.0".into(),
+        platform: lambda_model::PluginPlatform::Native,
+        block: 64,
+        rate: 48_000,
+        time_ns: 450_000,
+        kind: CostKind::Learned,
+        vm: false,
+    }];
+    fake.set_host_settings(settings);
+    let mut ui = support::harness::Harness::new(&fake);
+    ui.frames(4);
+    ui.open(Screen::Setup);
+    let painted = ui.frames(2);
+    assert!(shows(&painted, "Glue Compressor 1.2.0 · Native"));
+    assert!(shows(
+        &painted,
+        "64 frames, 48000 Hz · 450 µs · learned, advisory"
+    ));
+    let before = fake.host_requests().len();
+    ui.click_text("Clear");
+    assert_eq!(fake.host_requests().len(), before, "one click asks");
+    ui.click_text("Confirm clear");
+    ui.frames(2);
+    let sent = fake.host_requests();
+    assert_eq!(
+        sent[before..],
+        [
+            HostRequest::ClearPluginCosts(Some(class)),
+            HostRequest::Read
+        ]
+    );
+    let painted = ui.frames(2);
+    assert!(contains(&painted, "None stored"));
+}
+
+/// B1, B2, B6: a rack in fallback shows its state and counters on the
+/// plug-in page, marks its strip slot "Fallback", and raises a banner
+/// notice; a VM rack notes where its window opens; VM failure and a
+/// stopped preamp driver also raise notices.
+#[test]
+fn fallback_rack_and_host_faults_show_on_page_slot_and_banners() {
+    let (show, fx) = plugin_show(0.0);
+    let fake = FakeLink::new(show);
+    let report = HostReport {
+        clock: ClockReport::Running,
+        fault: None,
+        unadmitted: Vec::new(),
+        midi: InputReport::Off,
+        osc: InputReport::Off,
+        aes67: None,
+        racks: vec![RackReport {
+            fx: vec![fx],
+            state: RackState::Fallback(lambda_protocol::RackFault::Switch),
+            misses: 2,
+            faults: 1,
+            fallbacks: 1,
+            replacements: 1,
+            latency: 0,
+            runtime: lambda_protocol::RuntimeKind::Vm,
+            window_ns: 1_333_333,
+            time: None,
+            unmeasured: Vec::new(),
+            costs: Vec::new(),
+            need_ns: 0,
+        }],
+        redundancy: None,
+        devices: None,
+        vm: Some(lambda_protocol::VmReport {
+            state: lambda_protocol::VmState::Failed,
+            ports: 2,
+            dead_ports: vec![1],
+            update_needed: false,
+            installing: false,
+        }),
+        preamps: Vec::new(),
+        compensation: None,
+        renderers: Vec::new(),
+        drivers: vec![lambda_protocol::DriverReport {
+            name: "example".into(),
+            title: "Example Preamps".into(),
+            version: "1.0".into(),
+            state: lambda_protocol::DriverState::Stopped("driver crashed".into()),
+            dropped: 0,
+            off_offer: 0,
+            starts: 2,
+            bad_offers: Vec::new(),
+            settings: Vec::new(),
+        }],
+    };
+    fake.send_host(report);
+    let (_ui, painted) = open_page(&fake);
+    assert!(shows(&painted, "Fallback"));
+    assert!(contains(&painted, "slot switch did not finish"));
+    assert!(contains(
+        &painted,
+        "2 misses · 1 faults · 1 fallbacks · 1 replacements"
+    ));
+    assert!(contains(&painted, "VM screen in Setup"));
+    assert!(contains(&painted, "The Windows VM failed"));
+    assert!(contains(&painted, "Example Preamps stopped"));
 }

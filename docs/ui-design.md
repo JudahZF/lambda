@@ -273,7 +273,8 @@ the bar, so the pointer reaches each one.
 A double-click on a fader's level (a strip, send, DCA or cue column) or on
 a slider's reading opens a small text field in its place, with the
 reading as the hint. The operator types a number; the unit is optional
-(`-6`, `-6 dB`; `2k` or `2 kHz` for hertz; `1.5 s` for milliseconds),
+(`-6`, `-6 dB`; `2k` or `2 kHz` for hertz; `1.5 s` for milliseconds; a
+delay in its shown unit, so `12` is 12 m when the delay shows metres),
 `L30`, `C` or `R30` for pan, and `off` or `-inf` for the bottom of a
 fader. Enter sets it, in the control's range, as the same parameter set
 as a drag; Esc or a click elsewhere closes the field with no change. A
@@ -388,7 +389,11 @@ Confirm, which removes the template and leaves the form open. "Patch inputs" (on
 each new channel to the next input that no channel uses, in order; a
 stereo channel takes the next free pair. Channels past the last free input
 stay unpatched. The add-bus form starts on Main when the show has no main
-bus, else on Aux. For a main bus, "Send strips to it" adds a post-fader
+bus, else on Aux. Its Format row offers the formats that the engine runs
+(`Capabilities::bus_formats`): Mono, Stereo, LCR, 5.1, 7.1, 5.1.4, 7.1.4;
+"Patch outputs" then takes the first free run of that many outputs, at
+any start (a 5.1 main on Out 3–8 beside a stereo main on Out 1–2); the
+output pickers offer every such start too. For a main bus, "Send strips to it" adds a post-fader
 send from every channel, group and FX return that sends to no main bus,
 and "Patch outputs" patches it to the first free outputs. Both are on, and
 everything goes in one transaction. For an FX return, "Effect" offers None
@@ -397,7 +402,14 @@ families (`FxKind::family`) that the engine runs. Each has a mix
 parameter (`mix_percent` in the catalogue). With an effect, the one transaction adds
 the bus, named after the effect (`Reverb`, then `Reverb 2`), the effect in
 its first insert at 100 % mix, and the send to each main bus. Then the new
-bus is the active mix, so the next move raises a send to it.
+bus is the active mix, so the next move raises a send to it. The automatic
+sends to main follow the send rule of the formats: a new group or FX return
+sends only to the mains that its format can feed (the same format, or a
+mono or stereo main through the fold; any main from a mono or stereo bus),
+and "Send strips to it" leaves out a group or FX return of another surround
+format. A dim line in the form names the buses left out, before Add. The
+source picker, Paste sends and a ganged send move offer no such send
+either (`edits::can_send`).
 
 A strip that a DCA or mute group mutes says so on the line over its
 fader: `Muted · Band` beside a warn dot, with every such group's name. Its
@@ -405,7 +417,12 @@ own Mute stays as it is: the two are apart.
 
 A column is a card, 112 px in the main section. Top to bottom: the colour
 rail; the input chip (`In 3`, or `No input` in warn; a click opens the
-input picker) and the source side; the input meter; eight insert slots;
+input picker) and the source side; the input meter, with the preamp gain
+at its right in dB (`39.6`, faint while the device is offline) only where
+the input has a remote preamp; on a main bus that the
+show meters (§5a, Loudness), one line with the short-term loudness
+(`S -23.4`, LUFS, in mono 10 px) and, for a stereo bus, a correlation bar
+from -1 to +1 (the warn colour under 0); eight insert slots;
 Mute; PFL and AFL; Mix; pan; the fader with its post-fader meter and
 scales; `fader` and the level, or `Rejected`. A double-click on the level
 types one (§3.3). Every selected strip has the accent ring (§3.4). The
@@ -456,7 +473,9 @@ section) has one of three roles:
 - A strip that can send to B (every channel, and a bus that B does not
   feed) shows its send to B in place of its own pan and fader, in a frame
   of B's colour: On and Pre, Remove (two steps: Remove, then Confirm), the
-  send pan when B is stereo, and the send level on the fader, with its
+  send pan when B is stereo or LCR (LCR adds its centre share), the
+  surround controls when B is a surround bus (below, §5), and the send
+  level on the fader, with its
   thumb in B's colour. The footer says `send`. The strip's own meter, Mute,
   PFL, AFL and Mix stay and act on the strip.
 - A bus that B feeds, through any chain of sends, cannot send to B: a send
@@ -591,6 +610,50 @@ strips…" and Remove.
 
 Under the header, the reasons of a rejection that names the strip.
 
+Then, on a channel, the preamp part (`screens/preamp.rs`; architecture
+§8.10). It shows the remote preamp of the input of the active source (A
+or B, the one in use; a stereo channel, its first input): the host report
+says which inputs each known target feeds, a driver preamp's link names
+them too, and the show holds at most one preamp per target. With none it
+reads "Preamp  Digital trim only". A driver preamp that the host does not
+report stays in the show and reads why, in warn, after its name
+(`ah-dt · 1234 · In 3`, or with the driver's title once the driver is
+installed): "Driver ah-dt is not installed", "Driver ah-dt is off" (also
+when its package changed), "Driver ah-dt cannot run here", "Driver ah-dt
+is starting", "Driver ah-dt has stopped", or, while it runs, "Driver ah-dt
+does not find 1234" (the device ID: the show holds no device name). Under
+it the show's values in words, faint (`gain 40.0 dB, pad out, 48 V off`),
+the trim, and a note that the show keeps the preamp. Else a
+title row (`Preamp`, the target's name, `Offline` in warn or `Read-only`
+in dim, and `Shared: this input feeds 2 channels` when more than one
+channel uses the input), then Gain with − and + in the device's steps and
+the reading (`39.6 dB`), Pad, 48V, and HPF with − and + and the
+frequency while it is on. The values are the device's true values from
+the host report; a device may clamp what the show holds, and a gain that is
+not one of the offered steps shows as the box reports it (`40.3 dB`). A
+driver target's name is the driver's title, then the host's name of the
+target (`Allen & Heath DT · DT168 · Input 3`). 48V needs a
+press held for one second: the button fills from the left as the press
+goes on, and only then sends; a click alone does nothing, and a key never
+holds it. The press counts only while the pointer stays on the button: a
+drag off it, or a touch that slides off, cancels the press and its
+progress until the release. The held press sends one phantom edit as a
+transaction of its own, the only change that makes the host switch
+phantom power. While the device's phantom power differs from the show's
+(the host report's `phantom_differs`: after a show load, a recall or an
+ownership change, the host switched nothing), a row in warn reads
+`48 V differs: show on, device off. Hold 48V to apply the show's value.`
+(or the reverse), with "Keep the device's 48 V", which sets the show to
+the device's value and switches nothing; the held press then applies the
+show's value instead of turning it over. Values that the device has not
+confirmed read in a warn note, `Not confirmed by the device: gain
+45.6 dB. The host sends it again.` When this
+engine is not the owner, every control is off and a dim note says
+"Another controller sets this preamp. Use the channel's trim here.";
+when the device does not answer, `Offline`, the show's values in the
+faint token, and a note that the show keeps them. Each change is one
+`SetPreamp` edit.
+
 The block row follows the signal: the input block (trim, polarity and
 alignment of a channel; preset, inputs and the count of sources of a bus),
 then the
@@ -604,23 +667,66 @@ the drag (§5.3).
 
 The selected block opens in a popout under the row, with a caret that
 points at it. `View::insert` selects the block: `None` is the input. The
-input popout of a channel has the source, trim, polarity and alignment; a
-stereo channel also has its stereo mode (L/R, R/L, Mono, L/L, R/R, M/S, one
-lit) and its width (0 to 100 %), between polarity and alignment, as in the
-signal. A mono channel shows neither. The
+input popout of a channel has the source, trim, polarity, the delay unit
+and alignment; a stereo channel also has its stereo mode (L/R, R/L, Mono,
+L/L, R/R, M/S, one lit) and its width (0 to 100 %), between polarity and
+the delay unit, as in the signal. A mono channel shows neither. The
+alignment scale ends at the engine's largest channel delay
+(`Capabilities::max_channel_delay_ms`: 340 ms on the PC engine, 10 ms on
+an engine that does not state one); before the capabilities arrive, at
+the show model's 340 ms. The
 input popout of a bus has its input connections (32, 64, 128 or 256, as
 the engine offers; a pick sends `SetBusProfile`, and a refusal shows as
-usual), then its trim, polarity (Invert, or Invert L and R), and delay (0
-to 680 ms; the label also gives the distance at 343 m/s, `Delay · 34.3 m`,
-a reading and not a second control). "Pre-fader sends" picks After inserts
+usual), then its trim, its Format (the formats that the engine runs; a
+pick sends `SetBusFormat`, a new plan, so it fades the bus and can be
+refused), on a surround bus its channel meters (one narrow bar per
+channel with its label under it: `L R C LFE Ls Rs` and so on), its
+polarity (Invert, or Invert L and R on a stereo bus), the delay
+unit and the delay (0 to 680 ms). "Pre-fader sends" picks After inserts
 or Before inserts: a pick sends `SetPreFaderPoint` (a new plan, so it can
-be refused). A stereo bus has "Post-fader sends: Follow pan", a parameter.
+be refused). A stereo or surround bus has "Post-fader sends: Follow
+pan", a parameter.
 Then Mix (the bus becomes the active mix and the
 mixer shows), "+ Add source" (a picker of the strips that can send to the
 bus and do not; a click adds the send at the bus's preset tap), and its
 sources: each strip that sends to it, with On, Pre fader, Remove (two
-steps), the level, and the pan when the bus is stereo. A click on a
-source's name selects that strip. An insert
+steps), the level, the pan when the bus is stereo or LCR, and the
+surround controls. A click on a source's name selects that strip.
+
+**Surround sends** (`screens/surround.rs`). A send to an LCR bus adds
+"Centre share" (0 to 100 %) under its pan. A send to a surround bus has a
+position pad: the loudspeakers of the format from above (the front at the
+top, the ear layer on the outer ring, the height layer inside it), the
+source as a dot, and its reading `30°, up 0°`; a click or a drag sets the
+azimuth by the angle and the elevation by the distance in. Under it:
+Divergence, Centre share, Spread (a stereo source) and LFE (a format with
+LFE; off by default). With follow pan on a post-fader send from a channel,
+a dim line says the send follows the channel, and the controls set the
+channel's position; otherwise the send's own.
+
+**Object** (`screens/object.rs`), on a channel, under its sends in the
+Sends card: the channel's direct outputs (`Direct out, post-fader: Out
+7`; with none, a dim line points to the Patch screen), then, when the show
+has renderers, a row of toggles, None and each renderer by name, one lit;
+a pick sends `SetChannelObject` with the first object number that no
+channel of that renderer uses. With an object: "Object number" (a number
+field; a number that another channel uses reads `Object 3 is Vox.` in
+warn and sends nothing), the position pad of the surround sends (the same
+pad; its loudspeakers are those of the first surround bus that the channel
+feeds, else the stereo pair, as a guide only) and Distance (0 to 1). With
+no renderer, a dim line points to Setup. The pad and Distance send
+parameter sets.
+
+"Delay unit" picks ms, m, ft or samples (one lit) for the channel alignment
+and the bus delay: one choice for both, in `View::delay`. The show always
+holds ms. Metres and feet are the distance that sound travels in the
+delay, at c = 331.3 + 0.606·T m/s; with m or ft, "Air temperature" (-20 to
+50 °C, whole degrees, 20 °C at first) follows the pick. Samples are whole
+samples at the show's rate, rounded as the engine rounds. The readings of
+the sliders and of the input block use the unit (`34.3 m`, `113 ft`,
+`4800 samples` for 100 ms at 48 kHz and 20 °C), and a typed value is read
+in it. The UI keeps no settings between runs, so the unit and the
+temperature are session state: a new run starts at ms and 20 °C. An insert
 popout has the FX state and the effect view of the FX (§5.1). An
 empty insert's popout offers Add FX. A plug-in insert's tile, block and
 popout title show the plug-in's name, not "Plug-in"; a long name ends in
@@ -642,7 +748,27 @@ an ellipsis. A plug-in's page (`screens/plugin.rs`) has, in order:
   recompiles" (a new reserve recompiles the show), and under it one line:
   the latency that the rack's plug-ins report and the latency that the rack
   declares (one block and the reserves), in frames and ms, in the warning
-  token with a note when the report is above the reserve;
+  token with a note when the report is above the reserve; and one line for
+  the rack's time for a block as a part of its window, from the host
+  report: "Rack time 212 µs of 300 µs, 70 % · peak 251 µs, 83 %" (the 99th
+  percentile and the largest time of the last second). The lane gives one
+  time for the whole rack, so a rack of more plug-ins says "Rack time (all
+  3 plug-ins)"; there is no split per plug-in. Before the first time:
+  "Rack time: no block time yet · window 300 µs". In the warning token
+  with a note when the peak is above 70 % of the window. Then the
+  plug-in's stored costs (`RackReport::costs`): "Imported cost 300 µs:
+  admission counts it" (dim; in the warning token with "from another
+  machine" for a forced import) and "Learned cost 450 µs: advisory,
+  admission does not count it" (dim). A warning note when the learned
+  cost is above the imported one ("This machine measured 450 µs, more
+  than the imported 300 µs. Run plugins check here and import its
+  report."), and when the rack needs more than its window with a learned
+  cost ("Measured 450 µs of a 600 µs window: with the floor and the 25 %
+  margin the rack needs 663 µs, so it may miss. Use a larger block or
+  fewer plug-ins in this rack."). For a plug-in with no stored cost and no
+  imported one (`RackReport::unmeasured`), one dim line: "CPU cost not
+  measured: admission does not count this plug-in's time". No other
+  screen shows rack times;
 - "Store state in show": the engine keeps a plug-in's state in the show
   only when a client asks (`PluginRequest::State`; it commits
   `SetPluginState` when the state changed), and when the plug-in's window
@@ -701,7 +827,8 @@ the plug-in's window: it comes here for fine control." A write is a normal
 parameter set.
 
 At the right: the sends card (on, pre fader, remove, level and pan of each
-send, and Add send) and the output card (pan, fader and meter, Mute, PFL,
+send, the surround controls of a send to an LCR or surround bus, and Add
+send) and the output card (pan, fader and meter, Mute, PFL,
 AFL).
 
 ### 5.1 Effect views
@@ -776,7 +903,10 @@ the detector dot and the analyser move.
   both axes, lines every 20 dB and a dashed unity line. Beside it (under it
   when the popout is narrower than 544 px): the meter rows, Detector (the
   detector level in dBFS), and for the gate `Gate` with `Open` (success
-  dot) or `Closed` (faint dot). Handles: `T` on the threshold drags across
+  dot) or `Closed` (faint dot); for the limiter, `True peak` (or
+  `Detected peak` in sample mode), the largest level that its gain
+  computer read, in dBFS. The limiter's `Detect` choice (Sample, True
+  peak) is with its other controls. Handles: `T` on the threshold drags across
   (the dual-threshold expander has `U` and `L`). A kind with one threshold
   has a depth handle between the threshold and the end that the curve
   moves: `R` for the ratio or range, `A` for the de-esser's amount; drag
@@ -881,7 +1011,9 @@ drag, for the mixer slots and the strip page blocks), `screens/editor.rs`
 
 A tile (a mixer slot or a strip page block) shows the first state that
 applies: Rejected or Missing (fault), Disabled, Not running (a
-placeholder), Bypassed, Ready.
+placeholder, including a plug-in on a surround bus), No runtime (a
+plug-in rack with no runtime), Fallback (a plug-in rack playing dry
+audio after a fault), Bypassed, Ready.
 
 | State | Outline | Dot and word | Name | IN |
 | --- | --- | --- | --- | --- |
@@ -889,6 +1021,8 @@ placeholder), Bypassed, Ready.
 | Bypassed | card | faint, `Bypassed` | dim | off |
 | Disabled | faint dashed | faint, `Disabled` | faint | none |
 | Not running | card | faint, `Not running` | faint | off, inert |
+| No runtime | card | warn, `No runtime` | dim | as before |
+| Fallback | card | fault, `Fallback` | warn | as before |
 | Rejected | card | fault, `Rejected` | fault | as before |
 
 Bypassed keeps the FX in the chain with its latency. Disabled takes it out
@@ -921,6 +1055,11 @@ insert menu. Its entries, in order, each only where it applies:
   placeholder.
 - Disable (`No DSP, no latency`), or Enable: one `SetFxDisabled`. A
   refused Enable shows the engine's reason on the banner.
+- Latency compensation, `✓` while on: an FX with latency (a native kind
+  with latency at the show rate, or a plug-in) that is not disabled. A
+  click sends one `SetFxUncompensated`. While it is off, a warn line under
+  it says that the strip arrives late by the FX's latency and can comb
+  where the same signal reaches a sum by two paths (architecture §5).
 - Copy, into the clipboard of §3.1. For a plug-in whose state is not in
   the show, a dim line says that a copy holds its values only; "Store
   state in show" on its page (§5) puts the state in the show.
@@ -973,11 +1112,13 @@ FX.
 ## 5a. Meters
 
 The Meters screen (`screens/meters.rs`, the tab after Strip) shows every
-meter at once, in sections: Channels, Buses, Outputs and Cue. Each section
+meter at once, in sections: Loudness (when the engine has the meters of
+the metered taps, `Capabilities::loudness`), Channels, Buses, Outputs and
+Cue. Each section
 is a row of cells that wraps to the window width; the screen scrolls when
 the show is large, and only the cells in view are drawn. A cell is 48 px
 wide: the latch line, a vertical meter 132 px tall (one bar per audio
-channel), then the number in mono 10 px and the name, cut to fit.
+channel: up to 12 narrow bars with hairline gaps for a surround bus), then the number in mono 10 px and the name, cut to fit.
 
 - Channels and Buses, in show order, numbered as on the mixer (`01`, `M1`,
   `B1`). A strip's meter reads the tap of the tap choice over the
@@ -992,6 +1133,26 @@ channel), then the number in mono 10 px and the name, cut to fit.
   (`Capabilities::meters`).
 - A show with no channels and no buses shows one line: `Nothing to meter:
   the show has no channels and no buses.`
+- Loudness (`screens/loudness.rs`). One row of actions: `Target: -23 LUFS`
+  and `True-peak limit: -1 dBTP` each step to the next mark (none, then
+  -23, -24, -18, -16 and -14 LUFS; none, then -1, -2 and -3 dBTP; one
+  `SetLoudnessMarks`), and `Meter 02 Vox · Post fader` adds the selected
+  strip at the tap choice (`SetLoudnessTap`; off at 4 taps). Then a card
+  per metered tap, in show order, 720 px wide: the tap's name (`M1 Main ·
+  Post fader`), `Running` (success dot) or `Stopped` (faint dot), and
+  Stop or Start, Reset and Remove at the right; a line in mono with
+  `M -22.0  S -23.4  I -23.0 LUFS   LRA 6.5 LU` (`--` with no value, and
+  `480 frames lost` after a full ring); a line with `TP -1.5 / -2.0 dBTP
+  max -0.8   Corr +0.75` (no correlation on a mono tap); and three bars:
+  short-term loudness and the true peak from -60 to 0 with the target and
+  the limit as accent lines (the fill is warn over the mark), and the
+  correlation from -1 to +1. A click on a card selects its tap (UI state,
+  `MetersView::loudness`; the first by default) for the goniometer at the
+  right: 168 px square, the pairs as dots rotated by 45°, so a mono signal
+  is a vertical line (`M`) and an inverted side a horizontal one (`S`),
+  with the tap's name under it. With no tap: `No metered tap. Select a
+  strip, pick its tap above, and meter it.` LUFS and dBTP are loudness and
+  signal peaks; nothing on the screen is a sound level in the room.
 
 Every meter shows the level with the held peak (1.5 s, then 20 dB/s). The
 segments over -3 dBFS are in the fault colour when lit. The top segment
@@ -1016,15 +1177,19 @@ every strip on the DSP side anyway (architecture §5.2); a subscription
 only adds the strips to the 30 Hz frame. When `Capabilities::meters` says
 so, it also subscribes to the cue and output meters, on every screen; an
 engine without them gets no such request, and the UI shows no cue or
-output meter.
+output meter. With `Capabilities::loudness` it subscribes to the meters of
+the metered taps (`Subscribe::loudness`) on every screen, and to the
+goniometer of the selected tap while the Meters screen shows it
+(`Mirror::watch_goniometer`, as `Mirror::watch`).
 
 ## 6. Setup
 
-Four columns. The first: the engine status, with the engine settings
-(name, workers, budget, and Apply), DSP time and the backends. The second:
-the show, the show library, "Audio and I/O" and OSC. The third: the MIDI
+Four columns in a two-axis scroll area. The first: the engine status,
+with the engine settings (name, workers, budget, and Apply), DSP time,
+the backends and (on a host with one) the Windows VM. The second:
+the show, the show library, "Audio and I/O", OSC and Object renderers. The third: the MIDI
 map, the new binding, the MIDI inputs and the MIDI outputs. The fourth:
-network audio, plug-ins and the session.
+network audio, plug-ins, the preamp drivers and the session.
 
 A MIDI map row says what the binding does in words: "Ch 1  CC 7 → Kick
 fader", "Ch 1  CC 20 → toggle bypass, Compressor on Vox insert 2", "Ch 1
@@ -1069,6 +1234,50 @@ names of the open device. The block size is a control only for a local
 device that takes one; for JACK, Tunnel and AES67 it is read-only and says
 who sets it.
 
+Under it, Preamps (`screens/setup/preamps.rs`), when the host knows a
+preamp target or the show holds a preamp: each target with its inputs
+(`In 3`) and `Offline` when its device does not answer; then Owner, a
+switch that sends the whole new owner list (`HostChange::PreampOwner`):
+only the owner changes a preamp; and "Add to show" (a preamp with the
+device's true values, so nothing moves) or "Remove from show". A preamp
+of the show that no backend knows reads "Offline: no backend knows its
+input", with Remove; a driver preamp reads why instead, in the words of
+the strip page. An input whose offer the host refuses (the offer's own
+check, or the driver's list of bad offers) has no "Add to show" and a warn
+line with the fault: "Its offer has more than 8 gain spans: it takes no
+value and cannot be added." (also "a value that is not a number", "limits
+in the wrong order", "a gain step that is not valid", "more than 512 gain
+values"). A driver target is named by the driver's title and the host's
+name of the target, and lists no inputs on its first row: its link does.
+A driver preamp of the show then has "Feeds" with a picker of its link
+(`In 3`, or "Not linked" with the warn hint "Link it to the input that
+carries its audio."). The picker opens a list of the engine inputs by
+their patch names, each with the channels that it feeds, or "linked to"
+the preamp that has it; the linked inputs are lit, and a click adds an
+input or takes it out (`SetPreampLink`, the whole new link). An input of
+another preamp stays in the list: the engine refuses it, and the notice
+says "Input 3 is already linked to another preamp". Every preamp of the
+show has "Move to…": it opens, first, the warn line "Lambda then owns the
+input of the new device and sends gain and pad; 48 V stays as the box has
+it.", then the free targets (no preamp names them, the offer is good, and
+a preamp with a link moves only to a driver target); a click sends
+`MovePreamp`. With no owner, a dim line says that this engine
+changes no preamp.
+
+Object renderers (`screens/setup/renderers.rs`), under OSC: each renderer
+of the show with its address, port and protocol (`192.0.2.10:4001 ·
+ADM-OSC`), then the host report's counters (`Sent 1200`, or in warn
+`Sent 1200 · 3 errors · Connection refused (os error 111)`; `Nothing
+sent` before a report), Change and Remove (a second click, "Confirm
+remove": the channels that name its objects name none after it). "+ Add
+renderer" and Change open one form: Name, Address (an IP address; any
+other text says `Not an IP address. The host does no name lookup.` and
+the button stays off), UDP port (4001 at first), Protocol (ADM-OSC, the
+only one), then "Add renderer" or Apply, and Cancel. With none, a dim line
+says what a renderer gets; when the engine's host sends no positions
+(capabilities key 62 empty), a warn line says so and that the show keeps
+them.
+
 The host settings are host requests, the same on the in-process and a
 remote link. MIDI inputs and MIDI outputs are switches, one per port that
 the host lists; a set port that is missing says so. A MIDI output gets the
@@ -1080,7 +1289,47 @@ row per qualified platform and block size ("Native, 64 frames: rack time
 [300] µs", with "changed" on a row that the operator changed), the worker
 cap, Apply, "Reset to measured values" (only while a row is changed) and
 one line of help: a rack is refused when it has less time than this in a
-block; a lower value admits more plug-ins and can cause drop-outs. The session has "Restart the engine". A
+block; a lower value admits more plug-ins and can cause drop-outs. Under
+it, "Plug-in costs": for each plug-in class its stored costs, one line
+each ("Glue Compressor 1.2.0 · Native", then "64 frames, 48000 Hz · 450 µs ·
+learned, advisory"; "imported", or "imported from another machine" in the
+warning token), a "Clear" per class and "Clear all costs", each on a
+second click ("Confirm clear"; the first click of a "Clear" arms its
+class, not its row, so a row that moves keeps the arm); the screen reads the settings again
+after it. With none: "None stored: admission does not count plug-in
+CPU." One line of help: an imported cost can refuse a show, and clearing
+one starts a new session; a learned cost only warns.
+
+Preamp drivers (`screens/setup/drivers.rs`) follow: each installed driver
+of the host report with its title, then its name and version (`ah-dt
+0.1.0`), a state with a dot (Off, Starting, Running, Stopped, "Cannot run")
+and its action. Above the list, one dim line: "A driver is a program that
+runs with the engine's rights. Turn on only drivers that you trust." "Turn
+on" needs a second click ("Confirm turn on", with the warn line "Turning
+it on runs its program with the engine's rights. Esc cancels."). The
+first click arms the driver by its name and its state, not by its row: a
+package that sorts in above it does not take the second click, and a
+change of its state disarms it. "Turn off" is one click; each is
+`HostChange::DriverOn`. After the second click the driver reads Starting
+while the host hashes its package. A driver that cannot
+run has "Turn on" off (or "Turn off", while the host settings still have
+it on). Why a driver does not run is a warn line: "Changed
+since it was turned on: turn it on again to run the new files.", "Not for
+this platform or protocol: <reason>.", "Stopped: <reason>."; a stopped one
+that the settings have on also has "Start again"
+(`HostRequest::StartDriver`), and one whose turn-on failed has "Turn on"
+again. Its counters, when not
+0, are one line (`2 dropped · 1 gains off the offer · started 3 times`;
+the starts from 2), in warn when it dropped a value or a gain was off the
+offer. Each text setting that the driver's manifest lists (the host
+report's driver `settings`) has a field, labelled with its title, also
+before a value is stored; a stored value whose key the manifest does not
+list (an older version's key, or a manifest that does not read) has a
+field labelled by its key. A change is sent (`HostChange::DriverSetting`)
+when the field is committed (Enter, or the focus leaves it), not on each
+key, and Esc drops it. With no driver installed, one line: "No driver is
+installed. To install one, copy its folder into <data
+directory>/preamp-drivers/." The session has "Restart the engine". A
 change that starts a new session (workers, budget, a new rate, the block
 size, the extra devices, a rack time, the plug-in worker cap, a reset of the rack times or an interface of the running clock, a restart) needs a second
 click and says that audio stops for a moment; Esc cancels. Under each
@@ -1088,20 +1337,25 @@ group, the host's answer: "Saved.", or "Not saved" with the reason.
 
 On a host with a Windows plug-in VM (`HostReport::vm`), "Windows VM"
 follows the engine status: the state (Off, Starting, Ready, Failed), the
-live ports, and a line each for a needed update and a running installer.
+live ports (with dead port numbers when any), and a line each for a
+needed update and a running installer.
 "Restart VM" goes at once; "Reset VM" needs a second click and says that
 the plug-ins and licences on C: are deleted. "Show screen" docks the VM
-screen under them, as the plug-in page docks a streamed editor (section 5,
-"Plug-in editor"): the same picture, pointer, wheel and keys, with the
-positions in screen pixels. The client that shows the screen holds it;
-another client sees the picture and "Take control". "Hide screen" ends the
-pictures. One dim line says how to install: the operator drops an
-installer (`.exe` or `.msi`) on the window while Setup shows; the UI has no
-file dialog (section 7). The session sends the file to the engine, the
-line becomes "Sending NAME: X of Y MB", and the installer then runs on the
-VM screen. A drop while the VM is not ready, or while an installer runs,
-gives the notice "The VM is not ready for an installer." A plug-in insert whose rack runs nowhere has the state "No
-runtime", and its plug-in page says why.
+screen full-width above the Setup columns, as the plug-in page docks a
+streamed editor (section 5, "Plug-in editor"): the same picture,
+pointer, wheel and keys, with the positions in screen pixels. The client
+that shows the screen holds it; another client sees the picture and
+"Take control". "Hide screen" ends the pictures. One dim line says how
+to install: the operator drops an installer (`.exe` or `.msi`) on the
+window while Setup shows; the UI has no file dialog (section 7). The
+session sends the file to the engine, the line becomes "Sending NAME: X
+of Y MB", and the installer then runs on the VM screen. A drop while an
+upload is in progress gives the notice "An installer is already being
+sent."; a drop of another file type or while the VM is not ready gives a
+refusal notice. A plug-in insert whose rack runs nowhere has the state
+"No runtime", and its plug-in page says why; a rack in fallback has the
+state "Fallback", its fault and counters on the plug-in page, and a
+banner notice.
 
 ## 6a. Patch
 
@@ -1114,10 +1368,33 @@ Over the input list, "All to A" and "All to B" put every channel on one
 source in one request: a virtual soundcheck plays the recording on source
 B.
 
+A surround bus in the output list shows its format (`5.1`) and, under its
+row, each output it feeds by its channel's name: `Out 1 Main L · Out 2
+Main R · Out 3 Main C · Out 4 Main LFE · …`.
+
 In the list, each output that a bus, the cue bus or a direct output feeds
 has a small vertical meter after its picker, one bar per channel, of the
 signal as it leaves the engine, when the engine sends the output meters.
 The matrix has no meters.
+
+**Alignment groups** (architecture §5). The list ends with an "Alignment
+groups" part: a dim line says what a group does, then one row per group,
+the default group first. A row has the name (a text field for a show
+group: Enter or a click elsewhere renames it), the latency now from the
+capabilities (`2.83 ms · 136`; in warn with `, over` while the longest
+path is over the fixed latency, and a hover gives both numbers; `–`
+before the engine says), and the fixed latency: Fix holds the group at its
+latency now (less the AES67 receive delay, which the fixed value leaves
+out); a fixed group has its value in ms with Apply, and Auto. A show group
+has Remove, then Confirm remove; its outputs return to the default group.
+Add group makes `Group N`, up to 16. While the show has a group, each
+output in the lists has a group picker after its output picker (and
+meter): `Default` in dim, or the group's name. It opens a popover of the
+groups; a pick sends one `SetOutputGroup`. A moved output and a new tap of
+a direct output keep the output's group; a patch from the matrix that
+replaces the source of an output keeps the output's group too (the
+model's rule for `PatchOutput`), and a patch on a new output is in the
+default group.
 
 The matrix has two grids in scroll areas: channels against backend inputs
 (Source A or B, chosen over the grid), and output sources (buses, the cue
@@ -1125,7 +1402,10 @@ bus, the direct outputs in use) against backend outputs. The row names and
 the column numbers stay in view. A cross point is a 22 px cell: accent when
 patched, dim when patched on the side the channel does not play, a dim dot
 when the I/O channel feeds or is fed by another row. A stereo row has one
-cell per pair. A click patches or removes; a press and a drag down the grid
+cell per pair. A surround row can start at any output where its channels
+fit, so it has one cell per column, its patched range one accent cell
+over its columns; a click patches it from that column, or from the last
+column where it fits. A click patches or removes; a press and a drag down the grid
 patches the rows one to one to the next channels, in one transaction. An
 output patch that replaces another source names it and waits for Replace.
 
@@ -1202,7 +1482,11 @@ Remove, each with a second click. A locked scene has Update and Remove off,
 and their hover says why. Then Notes, a text field that commits on Enter or
 when it loses focus, the Locked switch, and the ramp times.
 
-The scope editor shows the selected scene's scope or the recall safes. For
+The scope editor shows the selected scene's scope or the recall safes.
+Its Preamps column (the gain and pad of every preamp) has a mark only in
+the "Every strip" row, as Groups. A new show's safes hold Preamps, so the
+"Every strip" Preamps mark of the safes is on until the operator turns it
+off. For
 a locked scene, a line says that the scope is locked, and the grid does not
 react and gives the reason on hover.
 Under the grid, each FX rule is a row: the FX as `Kick · Insert 2 ·
@@ -1226,6 +1510,10 @@ Compressor` (a plug-in's own name), what it does (`Safe`, `Not safe`,
   not exist yet), and soft keys on MIDI controllers (the MIDI map binds the
   same actions).
 - A keyboard map of the operator's own.
+- Remote preamps: a gain slider (− and + step the device's values), a
+  preamp part for each input of a stereo channel, identify, and the two
+  values (analogue gain and digital compensation) that gain compensation
+  will show (architecture §10).
 - Gangs stored in the show (the selection of many is UI state), and
   ganged pan, Pre and inserts. The strip page's output card does not
   gang.

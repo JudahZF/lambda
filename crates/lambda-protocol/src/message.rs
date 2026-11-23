@@ -10,6 +10,12 @@ use crate::request::{Request, RequestId};
 use crate::response::Response;
 use crate::stream::{Delta, MeterFrame, Telemetry};
 
+/// The most bytes of one encoded message in either direction: 1 MiB. The
+/// WebSocket transport refuses a larger frame, and the engine refuses a
+/// change after which its snapshot or its delta would be larger
+/// ([`crate::Limit::Message`]).
+pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+
 /// A message from a client to an engine. CDDL `client-message`.
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 #[cbor(flat)]

@@ -167,13 +167,44 @@ pub fn open_menu(cx: &mut Cx<'_>, slot: InsertSlot, at: Pos2) {
 /// A menu row for a change that cannot be undone: the first click arms it
 /// and shows `confirm`; the second returns true.
 fn two_step_row(cx: &mut Cx<'_>, ui: &mut Ui, this: Armed, label: &str, confirm: &str) -> bool {
-    let confirming = cx.view.armed == Some(this);
+    let confirming = cx.view.armed.as_ref() == Some(&this);
     let shown = if confirming { confirm } else { label };
     if !list_row(ui, shown, "", confirming, cx.online).clicked() {
         return false;
     }
     cx.view.armed = if confirming { None } else { Some(this) };
     confirming
+}
+
+/// Latency compensation, `✓` while on, for an FX with latency that is
+/// not disabled: a native kind with latency at the show rate, or a plug-in
+/// (its rack has latency). While it is off, a line says what that costs.
+/// Returns true when a click sent the switch (a new plan).
+fn compensation_row(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, fx: &FxInstance) -> bool {
+    let latency = fx.kind == FxKind::Plugin || fx.kind.latency(show.rate) > 0;
+    if !latency || fx.disabled {
+        return false;
+    }
+    let mark = if fx.uncompensated { "" } else { "✓" };
+    if list_row(ui, "Latency compensation", mark, false, cx.online)
+        .on_hover_text("On: the other paths wait for this FX, so every sum stays aligned")
+        .clicked()
+    {
+        cx.transact(vec![Edit::SetFxUncompensated {
+            fx: fx.id,
+            uncompensated: !fx.uncompensated,
+        }]);
+        return true;
+    }
+    if fx.uncompensated {
+        note(
+            ui,
+            "Off: the strip arrives late by this FX's latency. Where the same \
+             signal reaches a sum by two paths, it can comb.",
+            Token::Warn,
+        );
+    }
+    false
 }
 
 /// The insert menu of `slot`. Returns the overlay that shows next: the
@@ -189,12 +220,12 @@ pub fn menu(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -> Opti
     ui.spacing_mut().item_spacing.y = 0.0;
     let online = cx.online;
     let id = fx.id;
-    if editor_rows(ui, cx, fx) {
+    if editor_rows(ui, cx, show, fx) {
         return None;
     }
     // A disabled FX has no bypass to hear; a placeholder's is read-only.
     let bypass = if fx.bypass { "In" } else { "Bypass" };
-    let runs = cx.mirror.runs_fx(fx.kind);
+    let runs = super::strip::runs_instance(cx, show, fx);
     if !fx.disabled && list_row(ui, bypass, "", false, online && runs).clicked() {
         cx.set(ParamRef::FxBypass(id), ParamValue::Switch(!fx.bypass));
         return None;
@@ -209,6 +240,9 @@ pub fn menu(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -> Opti
             fx: id,
             disabled: !fx.disabled,
         }]);
+        return None;
+    }
+    if compensation_row(ui, cx, show, fx) {
         return None;
     }
     if list_row(ui, "Copy", "", false, true).clicked() {
@@ -280,12 +314,16 @@ pub fn menu(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -> Opti
 /// Open editor or Close editor: for a plug-in that runs, when the engine
 /// shows editors and the plug-in did not say that it has none. Returns
 /// true after a click.
-fn editor_rows(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance) -> bool {
+fn editor_rows(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, fx: &FxInstance) -> bool {
     let shows = cx
         .mirror
         .capabilities()
         .is_some_and(|caps| caps.plugin_editors.is_some());
-    if !shows || fx.kind != FxKind::Plugin || fx.disabled || !cx.mirror.runs_fx(fx.kind) {
+    if !shows
+        || fx.kind != FxKind::Plugin
+        || fx.disabled
+        || !super::strip::runs_instance(cx, show, fx)
+    {
         return false;
     }
     let state = cx.mirror.plugin(fx.id).map(|live| &live.editor);

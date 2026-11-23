@@ -8,7 +8,7 @@ use std::ops::RangeInclusive;
 
 use lambda_dsp::base::StereoMode;
 use lambda_dsp::generator::GeneratorKind;
-use lambda_dsp::{ParamDesc, ParamId, ParamKind, Width};
+use lambda_dsp::{BusFormat, ParamDesc, ParamId, ParamKind, Width};
 use minicbor::decode::{self, Decoder};
 use minicbor::encode::{self, Encoder, Write};
 use minicbor::{Decode, Encode};
@@ -18,7 +18,7 @@ use crate::fx::PluginParamId;
 use crate::id::{BusId, ChannelId, DcaId, FxId, MuteGroupId, StripRef};
 use crate::show::{CueBus, Show};
 use crate::signals::{GeneratorParam, TalkbackParam};
-use crate::strip::{Solo, SourceSide, Tap};
+use crate::strip::{Position, Solo, SourceSide, Tap};
 
 /// The value ranges of the base strip, sends and the cue bus. The model
 /// owns these ranges; FX ranges come from the `lambda-dsp` catalogue.
@@ -27,8 +27,9 @@ pub mod range {
 
     /// Channel and bus trim, dB.
     pub const TRIM_DB: RangeInclusive<f32> = -24.0..=24.0;
-    /// Alignment delay, ms.
-    pub const ALIGN_MS: RangeInclusive<f32> = 0.0..=10.0;
+    /// Channel alignment delay, ms. An engine runs up to the maximum in its
+    /// capabilities and clamps a larger value; the Qubit role runs 10 ms.
+    pub const ALIGN_MS: RangeInclusive<f32> = 0.0..=340.0;
     /// Bus delay, ms.
     pub const BUS_DELAY_MS: RangeInclusive<f32> = 0.0..=680.0;
     /// Stereo mode code of a stereo channel, a whole number (see
@@ -61,6 +62,18 @@ pub mod range {
         lambda_dsp::generator::MIN_LEVEL_DB..=lambda_dsp::generator::MAX_LEVEL_DB;
     /// Talkback level, dB. `-inf` is off.
     pub const TALKBACK_DB: RangeInclusive<f32> = f32::NEG_INFINITY..=10.0;
+    /// Azimuth of a position, degrees: 0 at the front, positive to the
+    /// right.
+    pub const AZIMUTH: RangeInclusive<f32> = -180.0..=180.0;
+    /// Elevation of a position, degrees.
+    pub const ELEVATION: RangeInclusive<f32> = 0.0..=90.0;
+    /// Divergence and centre share of a position, percent.
+    pub const SHARE: RangeInclusive<f32> = 0.0..=100.0;
+    /// Spread of a stereo source, degrees.
+    pub const SPREAD: RangeInclusive<f32> = 0.0..=90.0;
+    /// Distance of a renderer object, normalised: 0 at the centre, 1 at
+    /// the renderer's own reference distance.
+    pub const DISTANCE: RangeInclusive<f32> = 0.0..=1.0;
 }
 
 /// A parameter of a channel's base strip. CDDL `channel-param`.
@@ -97,6 +110,26 @@ pub enum ChannelParam {
     /// The stereo width, percent. Stereo only.
     #[n(9)]
     StereoWidth,
+    /// The azimuth of the position, for sends to a surround bus and for a
+    /// renderer object.
+    #[n(10)]
+    Azimuth,
+    /// The elevation of the position.
+    #[n(11)]
+    Elevation,
+    /// The divergence of the position.
+    #[n(12)]
+    Divergence,
+    /// The centre share of the position (also the LCR control with pan).
+    #[n(13)]
+    CentreShare,
+    /// The spread of the position: a stereo source's half-angle.
+    #[n(14)]
+    Spread,
+    /// The distance of the channel's renderer object. Only a channel that
+    /// names an object has it.
+    #[n(35)]
+    Distance,
 }
 
 /// A parameter of a bus's base strip. CDDL `bus-param`.
@@ -125,7 +158,7 @@ pub enum BusParam {
     #[n(6)]
     Delay,
     /// True if a post-fader source arrives through the sending strip's
-    /// pan. Stereo only.
+    /// pan and position. Stereo and surround buses only.
     #[n(7)]
     FollowPan,
 }
@@ -146,6 +179,25 @@ pub enum SendParam {
     /// On or off.
     #[n(3)]
     On,
+    /// The azimuth of the send's own position. A send to a surround bus
+    /// only.
+    #[n(4)]
+    Azimuth,
+    /// The elevation of the send's own position. Surround only.
+    #[n(5)]
+    Elevation,
+    /// The divergence of the send's own position. Surround only.
+    #[n(6)]
+    Divergence,
+    /// The centre share of the send's own position. Surround only.
+    #[n(7)]
+    CentreShare,
+    /// The spread of the send's own position. Surround only.
+    #[n(8)]
+    Spread,
+    /// The LFE level. A send to a format with LFE only.
+    #[n(9)]
+    Lfe,
 }
 
 /// A monitor parameter of the cue bus. Scenes do not store them. CDDL
@@ -255,17 +307,23 @@ pub enum ParamGroup {
     /// strip: only a scope rule for every strip holds them.
     #[n(5)]
     Groups,
+    /// The gain and pad of every preamp (`Scene::preamps`). They belong to
+    /// no strip: only a scope rule for every strip holds them. Phantom
+    /// power and the high-pass filter are in no group.
+    #[n(6)]
+    Preamps,
 }
 
 impl ParamGroup {
     /// Every group.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Input,
         Self::Inserts,
         Self::FaderMute,
         Self::Sends,
         Self::Pan,
         Self::Groups,
+        Self::Preamps,
     ];
 }
 
@@ -299,7 +357,17 @@ impl ParamRef {
             ) => ParamGroup::Input,
             Self::Channel(_, ChannelParam::Mute | ChannelParam::Fader)
             | Self::Bus(_, BusParam::Mute | BusParam::Fader) => ParamGroup::FaderMute,
-            Self::Channel(_, ChannelParam::Pan) | Self::Bus(_, BusParam::Pan) => ParamGroup::Pan,
+            Self::Channel(
+                _,
+                ChannelParam::Pan
+                | ChannelParam::Azimuth
+                | ChannelParam::Elevation
+                | ChannelParam::Divergence
+                | ChannelParam::CentreShare
+                | ChannelParam::Spread
+                | ChannelParam::Distance,
+            )
+            | Self::Bus(_, BusParam::Pan) => ParamGroup::Pan,
             Self::Send { .. } | Self::Bus(_, BusParam::FollowPan) => ParamGroup::Sends,
             Self::Fx(..) | Self::FxBypass(_) | Self::Plugin(..) => ParamGroup::Inserts,
             Self::DcaFader(_) | Self::DcaMute(_) | Self::MuteGroup(_) => ParamGroup::Groups,
@@ -425,6 +493,55 @@ fn cue_param(cue: &CueBus, param: CueParam) -> (ParamValue, ValueSpec) {
     }
 }
 
+/// The current value of a position parameter (one of the position values
+/// of [`ChannelParam`]) and the values that it accepts. Any other
+/// parameter reads as the azimuth.
+fn position_param(position: &Position, param: ChannelParam) -> (ParamValue, ValueSpec) {
+    let (value, range) = match param {
+        ChannelParam::Elevation => (position.elevation, range::ELEVATION),
+        ChannelParam::Divergence => (position.divergence, range::SHARE),
+        ChannelParam::CentreShare => (position.centre, range::SHARE),
+        ChannelParam::Spread => (position.spread, range::SPREAD),
+        _ => (position.azimuth, range::AZIMUTH),
+    };
+    (ParamValue::Number(value), ValueSpec::number(range))
+}
+
+/// The place of a position parameter, as [`position_param`].
+fn position_slot(position: &mut Position, param: ChannelParam) -> &mut f32 {
+    match param {
+        ChannelParam::Elevation => &mut position.elevation,
+        ChannelParam::Divergence => &mut position.divergence,
+        ChannelParam::CentreShare => &mut position.centre,
+        ChannelParam::Spread => &mut position.spread,
+        _ => &mut position.azimuth,
+    }
+}
+
+/// The position parameters of a send, as the channel parameter of the same
+/// value. `None` for the other send parameters.
+pub const fn send_position(param: SendParam) -> Option<ChannelParam> {
+    Some(match param {
+        SendParam::Azimuth => ChannelParam::Azimuth,
+        SendParam::Elevation => ChannelParam::Elevation,
+        SendParam::Divergence => ChannelParam::Divergence,
+        SendParam::CentreShare => ChannelParam::CentreShare,
+        SendParam::Spread => ChannelParam::Spread,
+        SendParam::Level | SendParam::Pan | SendParam::Tap | SendParam::On | SendParam::Lfe => {
+            return None;
+        }
+    })
+}
+
+/// The position parameters of a channel, in order.
+pub const POSITION_PARAMS: [ChannelParam; 5] = [
+    ChannelParam::Azimuth,
+    ChannelParam::Elevation,
+    ChannelParam::Divergence,
+    ChannelParam::CentreShare,
+    ChannelParam::Spread,
+];
+
 /// The largest ramp time, in milliseconds: 10 minutes.
 pub const MAX_RAMP_MS: u32 = 600_000;
 
@@ -509,39 +626,9 @@ impl Show {
         use ParamValue::{Number, Switch};
         let no_param = || ModelError::NoSuchParam(*target);
         Ok(match *target {
-            ParamRef::Channel(id, param) => {
-                let ch = self.channel(id)?;
-                match param {
-                    ChannelParam::Source => (ParamValue::Source(ch.source), ValueSpec::Source),
-                    ChannelParam::Trim => (Number(ch.trim_db), ValueSpec::number(range::TRIM_DB)),
-                    ChannelParam::InvertLeft => (Switch(ch.invert[0]), ValueSpec::Switch),
-                    ChannelParam::InvertRight if ch.width == Width::Stereo => {
-                        (Switch(ch.invert[1]), ValueSpec::Switch)
-                    }
-                    ChannelParam::StereoMode if ch.width == Width::Stereo => (
-                        Number(f32::from(ch.stereo_mode.code())),
-                        ValueSpec::Number {
-                            range: range::STEREO_MODE,
-                            whole: true,
-                        },
-                    ),
-                    ChannelParam::StereoWidth if ch.width == Width::Stereo => (
-                        Number(ch.stereo_width),
-                        ValueSpec::number(range::STEREO_WIDTH),
-                    ),
-                    ChannelParam::InvertRight
-                    | ChannelParam::StereoMode
-                    | ChannelParam::StereoWidth => return Err(no_param()),
-                    ChannelParam::Align => {
-                        (Number(ch.align_ms), ValueSpec::number(range::ALIGN_MS))
-                    }
-                    ChannelParam::Mute => (Switch(ch.mute), ValueSpec::Switch),
-                    ChannelParam::Fader => {
-                        (Number(ch.fader_db), ValueSpec::number(range::FADER_DB))
-                    }
-                    ChannelParam::Pan => (Number(ch.pan), ValueSpec::number(range::PAN)),
-                }
-            }
+            ParamRef::Channel(id, param) => self
+                .channel_param(self.channel(id)?, param)
+                .ok_or_else(no_param)?,
             ParamRef::Bus(id, param) => {
                 let bus = self.bus(id)?;
                 match param {
@@ -550,13 +637,13 @@ impl Show {
                     BusParam::Pan => (Number(bus.pan), ValueSpec::number(range::PAN)),
                     BusParam::Trim => (Number(bus.trim_db), ValueSpec::number(range::TRIM_DB)),
                     BusParam::InvertLeft => (Switch(bus.invert[0]), ValueSpec::Switch),
-                    BusParam::InvertRight if bus.width == Width::Stereo => {
+                    BusParam::InvertRight if bus.format == BusFormat::Stereo => {
                         (Switch(bus.invert[1]), ValueSpec::Switch)
                     }
                     BusParam::Delay => {
                         (Number(bus.delay_ms), ValueSpec::number(range::BUS_DELAY_MS))
                     }
-                    BusParam::FollowPan if bus.width == Width::Stereo => {
+                    BusParam::FollowPan if bus.format != BusFormat::Mono => {
                         (Switch(bus.follow_pan), ValueSpec::Switch)
                     }
                     BusParam::InvertRight | BusParam::FollowPan => return Err(no_param()),
@@ -569,11 +656,26 @@ impl Show {
                     .iter()
                     .find(|send| send.bus == to)
                     .ok_or(ModelError::NoSuchSend { from, to })?;
+                let format = self.bus(to)?.format;
                 match param {
                     SendParam::Level => (Number(send.level_db), ValueSpec::number(range::SEND_DB)),
                     SendParam::Pan => (Number(send.pan), ValueSpec::number(range::PAN)),
                     SendParam::Tap => (ParamValue::Tap(send.tap), ValueSpec::Tap),
                     SendParam::On => (Switch(send.on), ValueSpec::Switch),
+                    SendParam::Lfe if format.lfe().is_some() => {
+                        (Number(send.lfe_db), ValueSpec::number(range::SEND_DB))
+                    }
+                    SendParam::Lfe => return Err(no_param()),
+                    _ if !format.is_surround() => return Err(no_param()),
+                    SendParam::Azimuth => position_param(&send.position, ChannelParam::Azimuth),
+                    SendParam::Elevation => position_param(&send.position, ChannelParam::Elevation),
+                    SendParam::Divergence => {
+                        position_param(&send.position, ChannelParam::Divergence)
+                    }
+                    SendParam::CentreShare => {
+                        position_param(&send.position, ChannelParam::CentreShare)
+                    }
+                    SendParam::Spread => position_param(&send.position, ChannelParam::Spread),
                 }
             }
             ParamRef::Fx(id, param) => {
@@ -605,6 +707,60 @@ impl Show {
             }
             ParamRef::Cue(param) => cue_param(&self.cue, param),
             ParamRef::Generator(_) | ParamRef::Talkback(_) => self.signal_param(target)?,
+        })
+    }
+
+    /// The current value of a parameter of channel `ch` and the values
+    /// that it accepts, or `None` if the channel does not have it.
+    fn channel_param(
+        &self,
+        ch: &crate::strip::Channel,
+        param: ChannelParam,
+    ) -> Option<(ParamValue, ValueSpec)> {
+        use ParamValue::{Number, Switch};
+        Some(match param {
+            ChannelParam::Source => (ParamValue::Source(ch.source), ValueSpec::Source),
+            ChannelParam::Trim => (Number(ch.trim_db), ValueSpec::number(range::TRIM_DB)),
+            ChannelParam::InvertLeft => (Switch(ch.invert[0]), ValueSpec::Switch),
+            ChannelParam::InvertRight if ch.width == Width::Stereo => {
+                (Switch(ch.invert[1]), ValueSpec::Switch)
+            }
+            ChannelParam::StereoMode if ch.width == Width::Stereo => (
+                Number(f32::from(ch.stereo_mode.code())),
+                ValueSpec::Number {
+                    range: range::STEREO_MODE,
+                    whole: true,
+                },
+            ),
+            ChannelParam::StereoWidth if ch.width == Width::Stereo => (
+                Number(ch.stereo_width),
+                ValueSpec::number(range::STEREO_WIDTH),
+            ),
+            ChannelParam::Align => (Number(ch.align_ms), ValueSpec::number(range::ALIGN_MS)),
+            ChannelParam::Mute => (Switch(ch.mute), ValueSpec::Switch),
+            ChannelParam::Fader => (Number(ch.fader_db), ValueSpec::number(range::FADER_DB)),
+            ChannelParam::Pan => (Number(ch.pan), ValueSpec::number(range::PAN)),
+            ChannelParam::Azimuth
+            | ChannelParam::Elevation
+            | ChannelParam::Divergence
+            | ChannelParam::CentreShare
+            | ChannelParam::Spread
+                if self.has_position(ch) =>
+            {
+                position_param(&ch.position, param)
+            }
+            ChannelParam::Distance => (
+                Number(ch.object?.distance),
+                ValueSpec::number(range::DISTANCE),
+            ),
+            ChannelParam::InvertRight
+            | ChannelParam::StereoMode
+            | ChannelParam::StereoWidth
+            | ChannelParam::Azimuth
+            | ChannelParam::Elevation
+            | ChannelParam::Divergence
+            | ChannelParam::CentreShare
+            | ChannelParam::Spread => return None,
         })
     }
 
@@ -668,12 +824,19 @@ impl Show {
                     ChannelParam::Fader,
                     ChannelParam::Pan,
                 ]);
+                let ch = self.channel(id).ok();
+                if ch.is_some_and(|ch| self.has_position(ch)) {
+                    base.extend(POSITION_PARAMS);
+                }
+                if ch.is_some_and(|ch| ch.object.is_some()) {
+                    base.push(ChannelParam::Distance);
+                }
                 params.extend(base.into_iter().map(|p| ParamRef::Channel(id, p)));
             }
             StripRef::Bus(id) => {
-                let stereo = view.width() == Width::Stereo;
+                let format = view.format();
                 let mut base = vec![BusParam::Trim, BusParam::InvertLeft];
-                if stereo {
+                if format == BusFormat::Stereo {
                     base.push(BusParam::InvertRight);
                 }
                 base.extend([
@@ -682,26 +845,37 @@ impl Show {
                     BusParam::Fader,
                     BusParam::Pan,
                 ]);
-                if stereo {
+                if format != BusFormat::Mono {
                     base.push(BusParam::FollowPan);
                 }
                 params.extend(base.into_iter().map(|p| ParamRef::Bus(id, p)));
             }
         }
         for send in view.sends() {
-            params.extend(
-                [
-                    SendParam::Level,
-                    SendParam::Pan,
-                    SendParam::Tap,
-                    SendParam::On,
-                ]
-                .map(|param| ParamRef::Send {
-                    from: strip,
-                    to: send.bus,
-                    param,
-                }),
-            );
+            let format = self.bus(send.bus).map_or(BusFormat::Mono, |bus| bus.format);
+            let mut send_params = vec![
+                SendParam::Level,
+                SendParam::Pan,
+                SendParam::Tap,
+                SendParam::On,
+            ];
+            if format.is_surround() {
+                send_params.extend([
+                    SendParam::Azimuth,
+                    SendParam::Elevation,
+                    SendParam::Divergence,
+                    SendParam::CentreShare,
+                    SendParam::Spread,
+                ]);
+            }
+            if format.lfe().is_some() {
+                send_params.push(SendParam::Lfe);
+            }
+            params.extend(send_params.into_iter().map(|param| ParamRef::Send {
+                from: strip,
+                to: send.bus,
+                param,
+            }));
         }
         for fx in view.inserts().iter().flatten() {
             params.push(ParamRef::FxBypass(*fx));
@@ -720,6 +894,14 @@ impl Show {
         }
         params.push(ParamRef::Solo(strip));
         params
+    }
+
+    /// True if one of `sends` feeds a surround bus: then the sending
+    /// channel has the position parameters (see also [`Show::has_position`]).
+    pub fn sends_to_surround(&self, sends: &[crate::strip::BusSend]) -> bool {
+        sends
+            .iter()
+            .any(|send| self.bus(send.bus).is_ok_and(|bus| bus.format.is_surround()))
     }
 
     /// The parameters of the groups in a fixed order: each DCA group's fader
@@ -791,6 +973,9 @@ impl Show {
                     ChannelParam::Pan => Slot::Number(&mut ch.pan),
                     ChannelParam::StereoMode => Slot::Mode(&mut ch.stereo_mode),
                     ChannelParam::StereoWidth => Slot::Number(&mut ch.stereo_width),
+                    ChannelParam::Distance => Slot::Number(&mut ch.object.as_mut()?.distance),
+                    // The position values.
+                    _ => Slot::Number(position_slot(&mut ch.position, param)),
                 }
             }
             ParamRef::Bus(id, param) => {
@@ -817,6 +1002,15 @@ impl Show {
                     SendParam::Pan => Slot::Number(&mut send.pan),
                     SendParam::Tap => Slot::Tap(&mut send.tap),
                     SendParam::On => Slot::Switch(&mut send.on),
+                    SendParam::Lfe => Slot::Number(&mut send.lfe_db),
+                    SendParam::Azimuth
+                    | SendParam::Elevation
+                    | SendParam::Divergence
+                    | SendParam::CentreShare
+                    | SendParam::Spread => Slot::Number(position_slot(
+                        &mut send.position,
+                        send_position(param).unwrap_or(ChannelParam::Azimuth),
+                    )),
                 }
             }
             ParamRef::Fx(id, param) => {

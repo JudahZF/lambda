@@ -29,8 +29,8 @@ use lambda_model::{
 };
 
 use super::{
-    curve_key, drag_by, drag_set, find, grouped, in_group, keep_graph, meter_rows, modifiers, rate,
-    state_row, value_of, values,
+    METERS, curve_key, drag_by, drag_set, find, grouped, in_group, keep_graph, level_text,
+    meter_row, meter_rows, modifiers, rate, state_row, value_of, values,
 };
 use crate::app::Cx;
 use crate::screens::notice::object_name;
@@ -138,8 +138,10 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
     };
     let detector = meter("detector_db");
     let open = meter("open");
+    let detected = detected_peak(fx, &values, meter("detected_peak_db"));
     let Some(curve) = cached(ui, (fx.id, 0), fx.kind, 0, &values, rate(cx)) else {
         meter_rows(ui, cx, fx, detector);
+        detected_row(ui, detected);
         key_row(ui, cx, fx, editable);
         grouped(ui, cx, fx, editable, |_| true);
         return;
@@ -155,6 +157,7 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
             };
             state_row(ui, "Gate", dot, word, ui.available_width());
         }
+        detected_row(ui, detected);
     };
     let curve = TransferGraph {
         fx,
@@ -182,6 +185,33 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
     ui.add_space(space::S8);
     key_row(ui, cx, fx, editable);
     grouped(ui, cx, fx, editable, |_| true);
+}
+
+/// The limiter's detected peak (`detected_peak_db`) with its name: `True
+/// peak` in true-peak mode, `Detected peak` in sample mode. `None` for other
+/// kinds and with no reading.
+fn detected_peak(
+    fx: &FxInstance,
+    values: &[(ParamId, f32)],
+    db: Option<f32>,
+) -> Option<(&'static str, f32)> {
+    let detect = (fx.kind == FxKind::Limiter)
+        .then(|| fx.kind.params().iter().find(|desc| desc.key == "detect"))
+        .flatten()?;
+    let name = if value_of(values, detect) >= 0.5 {
+        "True peak"
+    } else {
+        "Detected peak"
+    };
+    Some((name, db?))
+}
+
+/// The row of [`detected_peak`], if any.
+fn detected_row(ui: &mut Ui, detected: Option<(&'static str, f32)>) {
+    if let Some((name, db)) = detected {
+        let width = ui.available_width().min(METERS);
+        meter_row(ui, name, &level_text(db), width);
+    }
 }
 
 /// The width of the key picker.

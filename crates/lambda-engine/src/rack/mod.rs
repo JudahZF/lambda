@@ -6,6 +6,21 @@
 //! rack, which the host makes ([`RackHost::open`]). This module has no OS
 //! code.
 //!
+//! # Disabled plug-ins
+//!
+//! A disabled plug-in stays in its rack as a slot that is off, while
+//! another plug-in of the rack is enabled: the rack keeps its workers, its
+//! lane and its latency. A disable or an enable fades the strip down; the
+//! new plan's rack then turns the slot off or on with
+//! [`RackLane::switch`], publishes nothing until the workers run the new
+//! slots, and holds the strip down until the new path is full.
+//!
+//! The hold has a limit: [`SWITCH_WAIT`] of blocks. Past it, or at once
+//! when the host answers [`Switch::Unavailable`], the strip comes back up
+//! and the rack plays its fallback
+//! ([`RackFault::Switch`](lambda_protocol::RackFault)) until the workers
+//! run the show's slots. Silence is never the end state.
+//!
 //! # One block
 //!
 //! The strip task reaches the rack in insert order. It reads the rack
@@ -64,11 +79,21 @@
 //! is below `(segments − 1) × hop margin + floor`, when it needs more Linux
 //! worker processes than the cap, when it has more VM racks than live VM
 //! ports, or when a Linux rack has no plug-in core. A rack with no runtime
-//! counts only for the ABI limits. Plug-in CPU is not costed in v1.
+//! counts only for the ABI limits.
+//!
+//! Plug-in CPU counts only where the operator imported a measured cost
+//! ([`RackRules::costs`]): a rack needs `(segments − 1) × hop margin +
+//! floor + Σ cost × 1.25` ([`COST_MARGIN_PERCENT`]), else it is refused
+//! ([`lambda_protocol::Limit::PluginCost`]). A plug-in with no such cost
+//! adds nothing; the rack report lists it as not measured. A cost that the
+//! host learned from a running rack is advisory: the host does not pass it
+//! here. A cost is looked up under the version that the host runs for the
+//! show's reference ([`RackRules::versions`]), not the show's version.
 
 pub mod fake;
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use lambda_dsp::{SampleRate, Width};
@@ -97,6 +122,19 @@ pub const DRY_DELAY_CAPACITY: u32 = 65_536;
 /// The least hop margin between two segments of a mixed rack.
 pub const MIN_HOP_MARGIN: Duration = Duration::from_micros(100);
 
+/// The safety factor on a stored plug-in cost, in percent: admission adds
+/// each cost × 1.25 to what a rack needs. The cost is a 99th percentile: a
+/// single late block is a miss, so the rack needs room above it for the
+/// plug-in's own spread and for other audio than in the measurement. The
+/// floor already holds the wake latency and the system's jitter.
+pub const COST_MARGIN_PERCENT: u32 = 125;
+
+/// The block times of one measurement of a rack's cost: the rack gives the
+/// 99th percentile of each span of this many timed blocks. 20 000 blocks
+/// put 200 blocks above the percentile, so a few outliers do not set it;
+/// that is 27 s at 48 kHz and 64 frames, 107 s at 256 frames.
+pub const MEASURE_BLOCKS: u32 = 20_000;
+
 /// What a [`RackLane::read`] found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Read {
@@ -105,6 +143,9 @@ pub enum Read {
     Ready {
         /// The reported latency, in frames.
         latency: u32,
+        /// The worker's time for the block, from its claim of the request
+        /// to its completion, if the worker gives one.
+        time: Option<Duration>,
     },
     /// The output is not ready: a miss. The slot is abandoned.
     Late,
@@ -118,6 +159,33 @@ pub enum Publish {
     /// The request is in the bank.
     Sent,
     /// The request could not be published: the lane is faulted.
+    Fault,
+}
+
+/// The longest time that a rack holds its strip down while it waits for a
+/// switch of its slots, counted in blocks (`rate × 250 ms / block`, at
+/// least one): 188 blocks at 48 kHz and 64 frames. A switch is a few
+/// worker commands of at most 8 ms each; a longer wait is a worker that is
+/// busy (an editor request) or a host that does not answer. Past it the
+/// strip comes back up and the rack plays its fallback.
+pub const SWITCH_WAIT: Duration = Duration::from_millis(250);
+
+/// What a [`RackLane::switch`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Switch {
+    /// The workers run the slots as asked: every request that the engine
+    /// publishes from now on is processed so.
+    Done,
+    /// The host has not applied the slots yet. The engine asks again at the
+    /// next block and publishes nothing until then, for at most
+    /// [`SWITCH_WAIT`]; then it plays its fallback and keeps asking.
+    Waiting,
+    /// The host cannot apply the slots now: a plug-in scan runs, or the
+    /// rack's supervision stopped. The engine plays its fallback at once
+    /// (the strip does not wait) and asks again at each block.
+    Unavailable,
+    /// The worker failed. The engine closes the rack, as after
+    /// [`Read::Fault`].
     Fault,
 }
 
@@ -142,7 +210,8 @@ pub enum Publish {
 ///   when the gate refuses (for example a slot that is still pending).
 /// - [`RackLane::read`] is the lane's non-blocking consume for the ticket of
 ///   the last publish: ready gives [`Read::Ready`] with the rack's
-///   `worker_latency_samples`, late gives [`Read::Late`], and a protocol
+///   `worker_latency_samples` and the block's claim-to-completion time,
+///   late gives [`Read::Late`], and a protocol
 ///   fault or worker exit gives [`Read::Fault`]. Do not wait. The engine
 ///   keeps its own gate state, fallback, dry delay and fades, so the lane's
 ///   own fades must be off.
@@ -153,6 +222,16 @@ pub enum Publish {
 ///   replacement after a fault), and the lane has switched to that bank.
 ///   After a `Late` or `Fault`, the engine stops using the lane until this
 ///   returns true.
+/// - [`RackLane::switch`] asks the supervisor to turn slots off or on
+///   (`DeactivateSlot`, `ActivateSlot`) and says when the workers run them
+///   so. The engine calls it only between a read and the next publish, so
+///   no request is in flight; it publishes nothing until `Done`. A slot
+///   that is off passes audio and does no processing. A slot that comes on
+///   must play the show's values: write them after the activation. Every
+///   request needs an answer: `Unavailable` when the host cannot apply it
+///   now. `Done` must mean the newest request: the engine asks again with
+///   the plan's slots after a `Waiting`, also when they are the slots that
+///   the workers had before.
 ///
 /// Dropping the lane (on the control thread) ends the rack: the host stops
 /// its workers.
@@ -167,6 +246,12 @@ pub trait RackLane: Send + Sync + 'static {
 
     /// True once after the host has installed a new worker and bank.
     fn fresh_worker(&mut self) -> bool;
+
+    /// Asks the workers to run plug-in `i` of the rack as a slot that is
+    /// off where bit `i` of `off` is set, and on where it is clear. Returns
+    /// [`Switch::Done`] once they run exactly that, also at once when they
+    /// do already.
+    fn switch(&mut self, off: u8) -> Switch;
 
     /// Wakes the rack's workers for the request that was just published.
     fn wake(&self);
@@ -224,7 +309,10 @@ pub struct RackSpec {
     /// while the schedule holds. The lane sends it as the read deadline.
     pub window: Duration,
     /// The plug-in instances in signal order, with their plug-in data,
-    /// state, values and bypass. Each has [`FxInstance::plugin`].
+    /// state, values and bypass. Each has [`FxInstance::plugin`]. A
+    /// disabled instance ([`FxInstance::disabled`]) is a slot that is off:
+    /// load it, keep it off, and keep its values for when it comes on
+    /// ([`RackLane::switch`]). At least one instance is enabled.
     pub plugins: Vec<FxInstance>,
     /// Where the rack runs: the host's answer to [`RackHost::runtime`].
     /// Never [`RuntimeKind::None`]: a rack with no runtime gets no lane.
@@ -267,13 +355,13 @@ pub trait RackHost: Send + 'static {
     /// it.
     fn save_state(&mut self, fx: FxId) -> Option<Vec<u8>>;
 
-    /// Where the rack `key` with `plugins` (in signal order) runs. The
-    /// compiler asks for each rack of every compiled show, also for a
-    /// candidate that admission then refuses: a query is not an open.
+    /// Where the rack `key` of `width` with `plugins` (in signal order)
+    /// runs. The compiler asks for each rack of every compiled show, also
+    /// for a candidate that admission then refuses: a query is not an open.
     ///
     /// The default is Linux, epoch 0: every rack runs on Linux.
-    fn runtime(&mut self, key: &RackKey, plugins: &[PluginRef]) -> RackRuntime {
-        let _ = (key, plugins);
+    fn runtime(&mut self, key: &RackKey, width: Width, plugins: &[PluginRef]) -> RackRuntime {
+        let _ = (key, width, plugins);
         RackRuntime::LINUX
     }
 
@@ -347,6 +435,28 @@ pub struct MixedQualification {
     pub floor: Duration,
 }
 
+/// The measured cost of one plug-in: the worker's time for one block (the
+/// 99th percentile, claim to completion) of a rack that holds only this
+/// plug-in, for one build at one block size and rate. Admission counts it,
+/// so the host passes only the costs that the operator imported.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginCost {
+    /// The VST3 class ID.
+    pub class_id: String,
+    /// The plug-in version.
+    pub version: String,
+    /// The worker build.
+    pub platform: PluginPlatform,
+    /// True if measured in the Windows plug-in VM, not on a Linux worker.
+    pub vm: bool,
+    /// The block size.
+    pub block: BlockFrames,
+    /// The rate.
+    pub rate: SampleRate,
+    /// The 99th percentile of the worker's time for one block.
+    pub time: Duration,
+}
+
 /// A block size at which VM racks qualified, with the measured window
 /// floor of one guest worker (the windows-vm qualification row).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -378,7 +488,53 @@ pub struct RackRules {
     /// False: Linux racks are refused
     /// ([`lambda_protocol::Limit::PluginCores`]). VM racks do not need it.
     pub worker_cores: bool,
+    /// The imported plug-in costs. A plug-in with no cost here is admitted
+    /// and its CPU is not counted.
+    pub costs: Vec<PluginCost>,
+    /// The version that the host runs for a plug-in reference. `None`, or
+    /// no answer: the show's version.
+    pub versions: Option<PluginVersions>,
 }
+
+/// Finds the version of a plug-in that the host will run for a show's
+/// reference, by the host's catalogue rule (the same class and platform;
+/// the build in the catalogue). The host's catalogue can change with a
+/// scan, so admission asks at each check. Control thread; it may lock.
+#[derive(Clone)]
+pub struct PluginVersions(Arc<FindVersion>);
+
+/// The host's lookup of [`PluginVersions`]: the reference and whether it
+/// runs in the Windows plug-in VM.
+type FindVersion = dyn Fn(&PluginRef, bool) -> Option<String> + Send + Sync;
+
+impl PluginVersions {
+    /// Versions from `find`: the version that runs for a reference (in the
+    /// VM when `vm` is true, else on the host), or `None` if the host does
+    /// not know the class (yet).
+    pub fn new(find: impl Fn(&PluginRef, bool) -> Option<String> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(find))
+    }
+
+    /// The version that the host runs for `plugin` (in the VM when `vm` is
+    /// true), if it knows the class.
+    pub fn find(&self, plugin: &PluginRef, vm: bool) -> Option<String> {
+        (self.0)(plugin, vm)
+    }
+}
+
+impl fmt::Debug for PluginVersions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PluginVersions")
+    }
+}
+
+impl PartialEq for PluginVersions {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for PluginVersions {}
 
 impl RackRules {
     /// The window floor of `platform` at `block`, or `None` if it is not
@@ -388,6 +544,32 @@ impl RackRules {
             .iter()
             .find(|q| q.platform == platform && q.block == block)
             .map(|q| q.floor)
+    }
+
+    /// The stored cost of `plugin` at `block` and `rate` (in the VM when
+    /// `vm` is true), without the margin, or `None` if it is not measured:
+    /// the cost of the version that the host runs for it
+    /// ([`RackRules::versions`]).
+    pub fn cost(
+        &self,
+        plugin: &PluginRef,
+        vm: bool,
+        block: BlockFrames,
+        rate: SampleRate,
+    ) -> Option<Duration> {
+        let running = (self.versions.as_ref()).and_then(|versions| versions.find(plugin, vm));
+        let version = running.as_deref().unwrap_or(&plugin.version);
+        self.costs
+            .iter()
+            .find(|cost| {
+                cost.class_id == plugin.class_id
+                    && cost.version == version
+                    && cost.platform == plugin.platform
+                    && cost.vm == vm
+                    && cost.block == block
+                    && cost.rate == rate
+            })
+            .map(|cost| cost.time)
     }
 
     /// The window floor of a mixed rack at `block`, or `None` if mixed

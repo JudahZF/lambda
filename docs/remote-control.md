@@ -12,7 +12,16 @@ loopback with advertisement disabled, except the ignored discovery test.
 "Pairing on a service"). The default TCP port is
 **5190**; the host settings keep the port (`--port` on both apps). Each binary
 message contains exactly one CBOR item. The server caps both a frame and a
-reassembled message at **1 MiB**.
+reassembled message at **1 MiB** (`MAX_MESSAGE_BYTES`). So that every client
+can still subscribe, the engine refuses a change after which its snapshot or
+the change's delta could be larger: `Rejected` with `Limit::Message` (needed
+and available in bytes). Every change that commits passes this check: edits,
+show loads, new shows, Save As, renames, scene recalls and their undo, and
+the changes of a followed engine. A structural change counts the snapshot
+with every value at its widest, so a later parameter set that adds no
+parameter key always fits; a set that adds plug-in or FX parameter keys
+counts 16 bytes for each. An answer that is larger anyway comes as
+`Failed(TooLarge)`, and the client stays connected.
 
 ## Operators
 
@@ -110,7 +119,9 @@ master to switch the protected group to the other engine. It sends
 answers `Done` once the request is sent to the master; the switch comes
 later, and the other engine takes control only when it has every edit. It
 answers `PeerNotReady` with the reasons while the other engine is not
-ready (none: it does not follow this engine), `Failed(NotInControl)` on
+ready (none: it does not follow this engine), and `PeerNotReady([Syncing])`
+while the other engine's last status is from before the last commit here:
+ask again a moment later. It answers `Failed(NotInControl)` on
 the engine that follows, `Failed(NotProtected)` on a standalone engine,
 and `Failed(NoMaster)` when the request could not be sent. A remote
 client sends the same request; the desktop shows it as "Return to main"
@@ -268,7 +279,16 @@ WebSocket is invalid. Responses and broadcasts preserve the hub's order.
 Unknown top-level ClientMessage variants are optional extensions and are ignored.
 A known Request with an unknown inner enum value receives a matching
 `Response::Failed(Failure::Unsupported)`; it is not silently dropped. Show uploads
-have a total document cap of 16 MiB, separate from the 64 KiB chunk cap.
+have a total document cap of 128 MiB (`MAX_SHOW_BYTES`), separate from the
+64 KiB chunk cap. A client has at most one show upload and one state upload
+in progress; offset 0 starts a new one in place of the old. The uploads of
+all clients together hold at most 160 MiB by their declared totals
+(`UPLOAD_BYTES`): a first chunk past it fails with `UploadBusy`, and
+nothing starts. An upload with no chunk for 30 s (`UPLOAD_EXPIRY`) expires:
+its next chunk fails with `UploadExpired`; start again at offset 0. An
+uploaded show holds its states' bytes, or names only states that the engine
+has (the stored file then gets their bytes); a state that the engine does
+not have fails the upload with `StateNotFound`, and nothing is stored.
 
 ### Rust remote client API
 
@@ -349,16 +369,37 @@ host (architecture section 8.4):
   by session name), and the state of each show stream. The host does not
   fill it yet (AES67 plan, phase A4).
 - `racks`: one entry per plug-in rack of the running plan, in strip order:
-  its plug-in instances, its state (`Starting`, `Running`, `Recovering`, or
-  `Fallback` with `Miss`, `Worker` or `Latency`), the counts of misses,
+  its plug-in instances (also the disabled ones of the rack: slots that
+  are off), its state (`Starting`, `Running`, `Recovering`, or
+  `Fallback` with `Miss`, `Worker`, `Latency` or `Switch`), the counts of misses,
   worker faults, fallbacks and replacements, the latency that the
-  plug-ins report, and where the rack runs (`runtime`: `Linux` for native
-  and Wine workers, `Vm` for the Windows plug-in VM, or `None` with the
-  reason `NotInstalled`, `DeadPort`, `VmUpdate` or `NotAdmitted`). A rack
-  with runtime `None` plays its fallback; it does not stop the show.
+  plug-ins report, and where the rack runs (`runtime`, key 7: `Linux` for
+  native and Wine workers, `Vm` for the Windows plug-in VM, or `None` with
+  the reason `NotInstalled`, `DeadPort`, `VmUpdate` or `NotAdmitted`). A
+  rack with runtime `None` plays its fallback; it does not stop the show.
   `Fallback(Latency)` tells the operator that the plug-ins report more
   latency than the rack's reserve: raise the reserve with
   `Edit::SetLatencyReserve` (a recompile) to bring the rack back.
+  `Fallback(Switch)` (index 42): the workers did not turn a disabled or
+  enabled plug-in's slot off or on within 250 ms, or the host cannot now
+  (a plug-in scan runs, or the rack used up its restarts); the strip plays
+  the rack's dry fallback and the plug-ins return when the switch is done.
+  Each
+  entry also has the rack's worker window in ns (`window_ns`; 0 from an
+  engine that does not send it), the worker's time for one block over the
+  last second (`time`: the 99th percentile and the largest, in ns; absent
+  before the first time), and the plug-ins with no imported cost
+  (`unmeasured`: admission does not count their CPU). The time is one time
+  for the whole rack, not one for each plug-in. A client warns when the
+  largest time is above 70 % of the window. The host adds `costs` (key
+  49): for each enabled plug-in with a stored cost at the plan's block size
+  and rate, the imported cost (admission counts it; `foreign` when the
+  operator forced a report of another machine) and the learned cost (the
+  lowest of the last 5 sessions' measurements; advisory, it never refuses
+  a show); and `need_ns` (key 50): the time that the rack needs with every
+  stored cost, learned ones included. A client warns when `need_ns` is
+  above `window_ns` and a learned cost is in it, and when a learned cost
+  is above the imported one.
 - `redundancy`: absent on a standalone engine. The protected group, this
   engine's side (`main` or `backup`), the state (`in-control` or
   `following`) and, for an engine that follows, why it is not ready: `Link`
@@ -366,13 +407,16 @@ host (architecture section 8.4):
   for a snapshot), `Diverged` (a change did not apply here, with the
   reason), `Inventory` (the engines run different FX or plug-ins),
   `Latency` (the declared latencies differ), `Inputs` (no clock, the engine
-  is down, or the show is not admitted). Empty: ready. For an engine in
-  control, `peer` is the other engine's last status in the same terms;
-  absent while the other engine does not follow it.
+  is down, or the show is not admitted), `States` (plug-in states still to
+  fetch). Empty: ready. For an engine in control, `peer` is the other
+  engine's last status in the same terms; absent while the other engine
+  does not follow it. `lost` (absent: none) is, for an engine that took
+  control, the changes of the other engine that it did not apply first,
+  because the other engine was gone or did not send a state within 10 s.
 - `devices`: why connected extra Core Audio devices are silent in this
   session: Core Audio did not join them to the clock device, or left one
   out. Absent: every connected extra device runs, or there is none.
-- `vm`: absent on a host without a Windows plug-in VM. The state (`Off`:
+- `vm` (key 9): absent on a host without a Windows plug-in VM. The state (`Off`:
   systemd starts it again within seconds; `Starting`: the VM runs and its
   agent does not answer yet, or its heartbeat is late; `Ready`; `Failed`:
   it stayed off, and only a VM restart or reset brings it back), the
@@ -382,6 +426,72 @@ host (architecture section 8.4):
   restart) and `installing` (an installer runs in the VM; VM racks play
   their fallback). The host tells `Off` from `Failed` by time alone: QEMU
   did not run for 15 s.
+- `preamps` (key 10, absent: none): each remote preamp target that the
+  host's backends know (architecture section 8.10): the target, its
+  display name, the engine inputs that it feeds now, what it offers (gain
+  spans in dB, pad, phantom, a high-pass range, and the settle time of a
+  pad change in ms, key 4, absent: 0), the device's true values
+  (absent: the device does not answer, "Offline") and `owner`: this engine
+  changes the device. `unconfirmed` (key 6, absent: none) lists the
+  owner's values that the device has not confirmed after a second, or
+  that wait behind one (a change that raises the level waits until the
+  device confirms the one that lowers it); the host sends them again with
+  a back-off. `phantom_differs` (key 7, absent: they agree, or not the
+  owner) is the show's phantom power while the device's differs: the host
+  switched nothing (a show load, a recall, an ownership change, a
+  takeover), and only a phantom edit of the operator's own switches it.
+  A client finds a channel's preamp from the input of its active source,
+  and shows the true values; the show keeps the values that were set,
+  which the device may clamp.
+- `drivers` (key 61, absent: none): each installed preamp driver package,
+  by name (at most 64; [preamp-drivers.md](preamp-drivers.md) is the
+  driver contract): key 0 its name, 1 its title and 2 its version (both
+  empty when the manifest does not read), 3 its state, 4 `dropped`
+  (messages and values that the host dropped since it started: not the
+  schema, not finite, out of the offer, or over a limit), 5 `off_offer`
+  (gains in range that are not offered values: shown as the box reports
+  them), 6 `starts` (since the host started), 7 `bad_offers` (absent:
+  none; each input whose offer the host refuses: device ID, input and
+  `offer-fault`), and 8 `settings` (absent: none, or the manifest does not
+  read): each text setting that the manifest lists, in its order, its key
+  and title, so that a client offers a field before a value is stored.
+  The state is `Off` (not turned on), `Changed` (a file of the package
+  changed since it was turned on: off until it is turned on again),
+  `Unusable` with the reason (another platform, a protocol other than 1,
+  or a manifest that does not read or breaks a rule), `Starting` (the
+  host makes the hash of a `DriverOn`, or starts it and waits for its
+  hello), `Running`, or `Stopped` with the reason ("it was not turned on:
+  …" when the hash of a `DriverOn` failed). A `Stopped` reason that ends "it starts again" waits for its
+  back-off (1 s, doubling to 30 s); after 5 starts in a minute the reason
+  says that it stays stopped until `StartDriver`. A driver target's `name`
+  in `preamps` is the box's name and the input's name ("Simulated DT · In
+  1"), without the driver's title, which a client adds. A driver's inputs
+  are in `preamps` while the driver is on and its boxes are known: Offline
+  (no `state`) while it is stopped or an input sent no state for 10 s;
+  their `inputs` are the show's link. Turned off, changed or removed, its
+  inputs leave `preamps`.
+- `compensation` (key 30, absent: no offset and nothing late): the gain
+  compensation of the engine inputs (architecture section 8.10). When
+  another controller steps the gain of a preamp that this engine does not
+  own, the engine applies the opposite digital gain to each engine input
+  that the preamp feeds, from the sample of the step. `offsets` (key 0)
+  lists each input whose offset is not 0, in dB, in input order. `late`
+  (key 1) counts the steps whose report came after their sample (the
+  engine applied them at the next block), and `late_frames` (key 2) is the
+  most frames by which one came late. `rejected` (key 3) counts the device
+  reports that the host dropped: malformed, not finite, or outside what
+  the device offers. The host keeps the offsets outside the show: a scene
+  or an edit does not change them, a link outage keeps them, a reboot of
+  the device or a route change clears its inputs' offsets, and an engine
+  restart sets them all to 0. An offset stays within the device's gain
+  span. A client shows the analogue gain, the offset and the channel's
+  trim as three values.
+- `renderers` (key 51, absent: none, or the host sends no positions):
+  for each object renderer of the show, in show order, the datagrams that
+  the host sent to it (`sent`), the send errors (`errors`) and the last
+  error text (`last_error`, absent: none), since its socket opened (a new
+  address or port opens a new one). The host reads them about once a
+  second. UDP gives no promise of arrival: `sent` is not "received".
 
 The host sends the report after each hello and capabilities, and again to every
 client with an accepted hello whenever it changes, also while the engine is
@@ -410,7 +520,13 @@ may send it.
   it has in the channel layout and whether the host lists it now; and the
   plug-in rack limits (key 13, only on a host that runs plug-ins): the
   qualification rows of the platforms that it runs (platform, block size,
-  floor in µs, and whether the operator changed it) and the worker cap. The choices that the host knows: the MIDI inputs and the MIDI
+  floor in µs, and whether the operator changed it), the worker cap and
+  the stored plug-in costs (key 41: class ID, name, version, platform,
+  block size, rate, time in ns and kind: `imported`, `foreign` or
+  `learned`);
+  and the preamp targets that this engine owns (key 14, absent: none), and
+  the preamp driver packages that are on (with the hash of the package as
+  it was turned on) or have setting values (key 24, absent: none). The choices that the host knows: the MIDI inputs and the MIDI
   outputs (key 11) that exist now (each absent when it cannot list them),
   and the smallest and largest block size of the show's local device, when
   the device reports them.
@@ -446,6 +562,41 @@ may send it.
   puts the default rows back. `PluginWorkers` (12) sets the worker cap, 1
   to 64. Each starts a new session; a host that runs no plug-ins refuses
   them. A lower floor admits more plug-ins and can cause drop-outs.
+- `HostChange::PreampOwner(targets)` (index 13, effect `Now`) is the
+  complete new list of the preamp targets that this engine owns, each
+  once (a target twice is refused). The owner's host pushes the show's
+  gain, pad and high-pass to the device, the change that lowers the level
+  first, and again after the device reboots. It switches phantom power
+  only for an operator's phantom edit (below), and after a reboot back to
+  the phantom power that it had confirmed on that device. An engine of a
+  protected pair pushes only while it is in control; the pair is one
+  owner, so give both engines the same list. With no owner set, the host
+  changes no device. The list lives in the data directory's `preamps`
+  file.
+- `HostChange::DriverOn { name, on }` (index 23, effect `Now`) turns a
+  preamp driver package on or off. On holds for the package as it is then:
+  the host takes the SHA-256 of every file of it on a worker thread, and
+  stores it with the driver (host settings key 24, the `drivers` file)
+  when it is done. So the answer comes before the hash: the driver's state
+  is `Starting` meanwhile, and a client reads the settings again for the
+  hash. A hash that fails (a link that leaves the package, an entry that
+  is not a file, a link or a folder, more than 10 000 files, more than
+  128 MiB of files) leaves the driver off, with the state `Stopped` and
+  the reason "it was not turned on: …". Each start runs a copy of the
+  package and checks the copy's hash. A package whose files change is off
+  at its next start (state `Changed`) until it is turned on again; turning
+  it on again takes the new hash. `DriverSetting { name,
+  key, value }` (24, effect `Now`) sets one text setting of a driver: a
+  key that its manifest lists, at most 128 bytes, empty to remove it. A
+  value can be set while the driver is off; a running driver starts again
+  with a new value. The host sends the values to the driver in its hello.
+  Both answer `HostRefused` with the reason for a package that is not in
+  the host's last list of packages (it lists them every 2 s). `DriverOn`
+  with `on` true also refuses a package that cannot run here (another
+  platform, a protocol other than 1, a manifest that does not read), and
+  answers `HostRefused` when the host's disk worker does not run.
+  `DriverSetting` also refuses a key that the manifest does not list, and
+  a value over 128 bytes. The command line cannot set either.
 - `Devices` lists the audio devices again. When the backends changed,
   every client gets new `Capabilities` before the answer, `Done`. The host
   lists devices only when a client asks.
@@ -454,6 +605,20 @@ may send it.
   `PluginRequest::Catalog` answers the new catalogue. A host that does not
   run plug-ins answers `Failed(Unsupported)`.
 - `Restart` answers `Done` and starts a new session.
+- `ClearCompensation(input)` (index 25) sets the gain compensation offset
+  of an engine input back to 0 over 10 ms, so the preamp's gain now is the
+  new reference. Answer: `Done`, also when the input had no offset.
+- `ClearPluginCosts(class)` (index 65) clears the stored costs of one
+  plug-in class (its VST3 class ID: every version, platform, block size
+  and rate), or of every plug-in when absent, imported and learned. Answer:
+  `Done`; when an imported cost went, a new session starts after it, so
+  admission no longer counts it. A client reads the settings again for
+  the new list. A host that does not run plug-ins answers
+  `Failed(Unsupported)`.
+- `StartDriver(name)` (index 75) starts a stopped preamp driver again,
+  with a fresh count of starts; a driver that runs keeps running. Answer:
+  `Done`; `HostRefused` for a package that is not installed, is off, or
+  changed since it was turned on.
 - `Failed(Storage)`: the settings file could not be written; nothing
   changed.
 
@@ -511,7 +676,11 @@ the static catalogue: the engine gives them.
   `PluginLive::touched` names the parameter of the newest such change (a
   client can give it a large control: "touch and slide"). When the window
   closes and the show holds a state for the instance, the engine stores the
-  new state (`Edit::SetPluginState` in a `Delta`).
+  new state (`Edit::SetPluginState` in a `Delta`). A state that the engine
+  refuses there (or at `PluginRequest::State`) leaves the show's earlier
+  state, and `PluginLive::refused` gives the reason (`StateRefusal`: a model
+  error, or rejection reasons) until the engine keeps a state of the
+  instance.
 - **Streamed editors** (`Stream`). A client asks for the picture of one
   instance's window with `PluginRequest::Picture { fx, full }` and keeps
   one such request in flight. The engine answers `Response::Picture` when
@@ -541,8 +710,25 @@ the static catalogue: the engine gives them.
   `Failed(NotInControl)`; a client that goes holds nothing.
 - `Request::Plugin(PluginRequest::State(fx))` saves the plug-in's current
   state blob into the show (as a committed `Edit::SetPluginState` delta when
-  it changed) and answers `Response::PluginState`. `Edit::SetPluginState`
-  loads a state, for example a preset. A state blob is at most 256 KiB.
+  it changed) and answers `Response::PluginState` with the state by
+  reference. `Edit::SetPluginState` loads a state, for example a preset. A
+  state blob is at most 16 MiB; the states of one show at most 120 MiB
+  together, each counted once for each instance that holds it (the show
+  file holds the bytes once for each).
+- **States by reference** (architecture section 6). In every message a
+  plug-in state is its SHA-256 and size (`state-ref`), never its bytes: the
+  snapshot, deltas, edits and presets. Show documents (download, upload)
+  and preset files hold the bytes. To set a new state, send its bytes
+  first: `PluginRequest::PutState(Chunk)` in order from offset 0, at most
+  64 KiB each (answer `Done`, then `Response::PluginState` with the
+  reference after the last chunk), then name the reference in the edit or
+  the preset save. Bytes inside an edit or a preset save fail with
+  `Unsupported`; a reference that the engine does not have, by hash and
+  size, fails with `StateNotFound`. The engine keeps the show's states, and the most recent
+  64 MiB of others (uploads, states of presets that a client read, replaced
+  states), so a paste or a preset recall can name them for a while. To read
+  the bytes, ask `PluginRequest::GetState { state, offset }` for each
+  chunk (`Response::StateChunk`). A UI needs neither for normal work.
 - An engine that does not run plug-ins answers an empty catalogue and
   `Failed(Unsupported)` for parameters; it keeps plug-in instances as
   placeholders that pass audio through. An engine that runs no workers
@@ -554,7 +740,10 @@ report's `unadmitted` gives the reason: `Racks` (more than 64),
 `RackPlugins` (more than 8 in one rack), `RackBlock` (block over 256
 frames), `PluginPlatform` (the platform is not qualified at this block
 size), `RackWindow` (too little worker time in the block: the floor of the
-host setting, `HostChange::RackFloor`), `PluginWorkers`
+host setting, `HostChange::RackFloor`), `PluginCost` (the window does not
+hold the floor and the imported costs of the rack's plug-ins × 1.25; the
+objects are the plug-ins with a cost; `ClearPluginCosts` removes them; a
+learned cost never refuses), `PluginWorkers`
 (more worker processes than the cap), `VmPorts` (more racks in the
 Windows plug-in VM than it has live ports) or `PluginCores` (no plug-in
 core set; Linux only, macOS has no plug-in cores).
@@ -671,6 +860,12 @@ engine sends each result to every client as deltas.
   first makes the instance safe from every recall. A scope names an
   instance in at most one rule, with no other group; else
   `Invalid(FxRule)`. Removing the instance removes its rules.
+- Preamps: a scene stores the gain and pad of every preamp when its scope
+  holds `ParamGroup::Preamps` in a rule for every strip (`Scene::preamps`).
+  A recall that is not stopped by the safes commits `Edit::SetPreamp`
+  edits with the scene pointers. A new show's safes hold `Preamps`, so a
+  recall moves no preamp until the operator changes them. Phantom power
+  and the high-pass filter are never in a scene.
 - `Edit::UpdateFxInScenes { fx, scenes }` (index 69), in a transaction,
   copies the instance's current values into the listed scenes, or into
   every scene that is not locked when the list is empty. A named locked
@@ -752,15 +947,80 @@ that goes away cannot leave key listen on. It changes no other output. An
 engine without a cue output, or an instance that the engine does not run,
 plays nothing for it.
 
+### Metered taps
+
+The show names at most 4 metered taps (`Show::loudness`, key 24): a strip
+at a meter tap. The engine measures their loudness (LUFS, BS.1770-4 and EBU
+R 128), the true peak of each side (dBTP) and the correlation for the
+whole show, also with no client (`spec/dsp/meters.md`). An engine that
+does this has `Capabilities::loudness` (key 20); without it, keep the taps
+and show no values.
+
+- `Edit::SetLoudnessTap { tap, on }` (72) adds a tap at the end or removes
+  it; `Edit::SetLoudnessMarks` (73) sets the loudness target and the
+  true-peak limit, marks for views only. A fifth tap, or one twice, is
+  `ModelError::LoudnessTaps` (62); a mark out of range is
+  `ModelError::LoudnessMark` (63). Removing the strip removes its taps.
+- `Request::Loudness` (14) starts, stops or resets one tap's integration.
+  The answer is `Done`, or `Failed(Unsupported)` for a tap that the show
+  does not meter. The state is the engine's: it is not in the show, not in
+  a delta and not undone, and each engine of a protected group has its own.
+  The action applies to the audio from the next DSP block on: audio that
+  was captured before it but not measured yet counts as before it. A reset
+  clears I, LRA and the held true peak at once; M and S show the signal
+  on. Edits 72 and 73 make no plan, so they never wait for one and a
+  show that is not admitted takes them.
+- `LoudnessMeter::integrated` and `range` read `+inf` when the tap was over
+  range (a block at or above +61.072 LUFS) since the last reset: show
+  "over", not a number. `-inf` is no value yet.
+- `Subscribe::loudness` (key 12) puts every tap's `LoudnessMeter` in each
+  meter frame (key 5); `Subscribe::goniometer` (key 13) names one tap for
+  its `Goniometer` (key 6): 256 thinned (left, right) pairs as signed
+  bytes.
+
 ### Disabled FX
 
 `Edit::SetFxDisabled { fx, disabled }` (index 68), in a transaction,
 disables or enables an FX instance (`FxInstance::disabled`, key 7). A
 disabled instance keeps its position and settings and stays in scenes,
-but the engine does not run it: no cost, no latency, no rack slot. The
-edit needs a new plan, so enabling can be `Rejected` (a DSP budget reason
+but the engine does not run it: no cost and no latency. A disabled
+plug-in in a rack with an enabled plug-in is the exception: it stays in
+the rack as a slot that is off, with its latency reserve, so a disable or
+an enable moves no latency and does not restart the rack (the strip dips
+for about 10 ms). The edit needs a new plan, so enabling can be `Rejected` (a DSP budget reason
 names the instance). Scenes do not hold the state. Show an insert as
 disabled from this flag, before placeholder and bypass.
+
+### Alignment groups and compensation off
+
+The engine aligns every bus's sources, and aligns the outputs of each
+output alignment group among themselves (architecture section 5,
+"Alignment groups"). The patch holds the groups (`Patch` key 2, at most 16,
+each with a stable ID, a name and an optional fixed latency in µs) and the
+default group's fixed latency (key 3); an output patch entry names its
+group (`OutputPatch` key 2, absent: the default group). The edits, each in
+a transaction:
+
+- `AddAlignmentGroup` (80), `RenameAlignmentGroup` (81, no plan) and
+  `RemoveAlignmentGroup` (82: its outputs return to the default group);
+- `SetOutputGroup` (83): the output patch entry that starts at an output
+  channel, into a group or the default group; `NotPatched` (71) if no
+  entry starts there;
+- `SetGroupLatency` (84): a fixed latency in µs (0 to 100 000, else
+  `FixedLatency`, 70), or automatic, for a group or the default group;
+- `SetFxUncompensated` (85): `FxInstance` key 8. The FX still delays its
+  own audio, but no other path waits for it, so its strip arrives late by
+  that latency. Structure, as disabled: scenes do not hold it.
+
+More than 16 groups is `TooManyAlignmentGroups` (69); a group that does
+not exist is `NotFound` with `object-ref` 20. The capabilities list the
+latency of each group (key 16, the default group first): the latency that
+its outputs play at, its fixed latency, and `over` while the longest path
+is over the fixed latency; key 3 stays the largest. Show a group's latency
+from that list. A send's tap is a parameter; where the bus takes its
+pre-fader sources before the inserts and the sending strip's inserts have
+latency, a change of the tap makes a new plan, so the capabilities can
+change after the `Set`.
 
 ### Signal generator and talkback
 
@@ -784,6 +1044,68 @@ not a bus (`ModelError::SignalBus`, 53) and a repeated one
   bus plays at its dim level; the `CueBus` Dim switch does not change.
 - An engine that follows in a protected group refuses these sets as it
   refuses every parameter set.
+
+### Remote preamps
+
+`Edit::AddPreamp(preamp)` (index 90) adds a preamp for a target that no
+preamp names (`Invalid(PreampTarget)` else); `SetPreamp { preamp, value }`
+(91) sets one value: `Gain(dB)`, `Pad`, `Phantom` or `HighPass(Hz or
+none)`; `RemovePreamp` (92) removes it and its scene values; the device
+keeps its state. None needs a plan. The model takes a gain of −30 to 90 dB
+and a high-pass of 10 to 1000 Hz (`Invalid(PreampRange)` else); the device
+clamps to what it offers. Only the owner's host sends values to the device
+(see "Host settings"); on another engine the edit changes the show only,
+and a client shows the preamp read-only, with the channel's trim as the
+control. Ask for a held press before a client sends `Phantom`, and send
+it as a transaction of its own: a transaction with a `Phantom` edit and
+another edit is refused (`Invalid(PhantomNotAlone)`, model error 111).
+That transaction is the only change that makes the owner's host switch
+phantom power, and only on the target that the preamp has when it
+commits: a move or a link change of the preamp before the device
+confirms it ends the action, and the report gives the difference; a show load, a recall or any other edit leaves the device
+as it is, and the host report gives the difference (`phantom_differs`).
+To apply the show's value, send it again as such a transaction.
+
+A target is a Tunnel endpoint input, a local device input, or an input of
+a box behind a preamp driver package (`PreampTarget::Driver { driver,
+device, input }`: the package name, the device ID that the driver gives
+the box, at most 128 bytes, and the input; `Invalid(PreampDriver)`, model
+error 146, else). A driver preamp has a link: the engine inputs that it
+feeds, which the operator sets with `Edit::SetPreampLink { preamp, link }`
+(index 147, the complete list). Only a driver preamp has a link, and an
+engine input is in one link at most (`Invalid(PreampLink)`, 144, and
+`Invalid(LinkTaken)`, 145). `Edit::MovePreamp { preamp, target }` (148)
+moves a preamp to another target, for example a spare box: its ID,
+values, link and scene values stay; a target that another preamp names
+is refused (`Invalid(PreampTarget)`). Neither edit needs a plan. The
+owner's host of a moved preamp moves its own owner entry from the old
+target to the new one (`preamp_owner` changes; read the settings again),
+and sends the new target gain, pad and high-pass, never phantom power.
+The moves of one transaction move the owner entries as one mapping: two
+preamps that swap targets each keep their own ownership. A
+driver preamp whose driver is not installed, is off, or does not know the
+box stays in the show and is not in the report's `preamps`; the report's
+`drivers` tells which.
+
+### Object renderers
+
+The show's object renderers (`Show.renderers`) and a channel's object
+(`Channel.object`) are described in [osc.md](osc.md), "Object renderers".
+`Edit::AddRenderer(renderer)` (index 134) adds one at the end;
+`SetRenderer(renderer)` (135) replaces the one with its ID (its objects
+stay); `RemoveRenderer(id)` (136) removes it, and its channels name no
+object after it; `SetChannelObject { channel, object }` (137) sets or
+clears a channel's object (the renderer, the number from 1, the distance
+0 to 1). None needs a plan. Two channels cannot name one object of a
+renderer (`Invalid(ObjectTaken)`, model error 133); more than 16
+renderers is `Invalid(Renderers)` (134); a channel object that names no
+renderer is `Dangling` with `object-ref` 51. While a channel names an
+object it has the position parameters (`channel-param` 10 to 14) also
+with no surround send, and the distance (`channel-param` 35). An edit
+that takes them away also takes their scene values, MIDI bindings and
+soft keys. `Capabilities::renderers` (key 62) lists the protocols that
+the engine's host sends; empty (absent) on an engine that sends none,
+which keeps the renderers and objects of a show as they are.
 
 ### Not in version 1
 

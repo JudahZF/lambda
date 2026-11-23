@@ -10,6 +10,9 @@
 //! The field codecs are for types that `lambda-dsp` owns, and for fields
 //! whose stored form needs a rule. Use them with `#[cbor(with = "...")]`.
 
+use std::cell::Cell;
+use std::convert::Infallible;
+
 use minicbor::decode::{Decoder, Error as DecodeError};
 use minicbor::encode::{Encoder, Error as EncodeError, Write};
 use minicbor::{Decode, Encode};
@@ -48,6 +51,43 @@ pub fn encode<T: Encode<()>>(value: &T) -> Vec<u8> {
     minicbor::to_vec(value).expect("encoding to a Vec does not fail")
 }
 
+/// The number of bytes that [`encode`] gives for `value`, with no buffer.
+pub fn encoded_len<T: Encode<()>>(value: &T) -> usize {
+    let mut count = Count(0);
+    // A counter never fails, and no impl of this crate reports an error.
+    let _ = minicbor::encode(value, &mut count);
+    count.0
+}
+
+/// The number of bytes of `value` with every value at its widest: each
+/// float in single precision, and each key that holds its default (left out
+/// by `skip_if`) present. A parameter set changes only such values (and adds
+/// parameter keys), so no set makes a show encode longer than this. The
+/// engine's message guard uses it (architecture section 6, "Limits").
+pub fn wide_len<T: Encode<()>>(value: &T) -> usize {
+    WIDE.set(true);
+    let len = encoded_len(value);
+    WIDE.set(false);
+    len
+}
+
+thread_local! {
+    /// True while [`wide_len`] encodes on this thread.
+    static WIDE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A writer that counts bytes.
+struct Count(usize);
+
+impl Write for Count {
+    type Error = Infallible;
+
+    fn write_all(&mut self, buf: &[u8]) -> Result<(), Infallible> {
+        self.0 += buf.len();
+        Ok(())
+    }
+}
+
 /// Decodes one `T` that fills all of `bytes`.
 ///
 /// # Errors
@@ -82,7 +122,9 @@ pub mod float {
         _: &mut Ctx,
     ) -> Result<(), EncodeError<W::Error>> {
         let value = if value.is_nan() { f32::NAN } else { *value };
-        if value.is_nan() || half::f16::from_f32(value).to_f32().to_bits() == value.to_bits() {
+        let half =
+            value.is_nan() || half::f16::from_f32(value).to_f32().to_bits() == value.to_bits();
+        if half && !super::WIDE.get() {
             e.f16(value)?;
         } else {
             e.f32(value)?;
@@ -97,6 +139,43 @@ pub mod float {
     /// The decoder error, also for a double-precision float.
     pub fn decode<Ctx>(d: &mut Decoder<'_>, _: &mut Ctx) -> Result<f32, DecodeError> {
         d.f32()
+    }
+}
+
+/// Codec for an `Option<f32>` field: `Some` as [`float`] encodes it. The
+/// derive leaves a `None` field out (a map key, or the last element of an
+/// array); a `null` decodes as `None`.
+pub mod float_or_nil {
+    use super::{DecodeError, Decoder, EncodeError, Encoder, Write};
+
+    /// Encodes `value`.
+    ///
+    /// # Errors
+    ///
+    /// The writer's error.
+    pub fn encode<Ctx, W: Write>(
+        value: &Option<f32>,
+        e: &mut Encoder<W>,
+        ctx: &mut Ctx,
+    ) -> Result<(), EncodeError<W::Error>> {
+        match value {
+            Some(value) => super::float::encode(value, e, ctx),
+            None => e.null().map(|_| ()),
+        }
+    }
+
+    /// Decodes a value.
+    ///
+    /// # Errors
+    ///
+    /// The decoder error.
+    pub fn decode<Ctx>(d: &mut Decoder<'_>, _: &mut Ctx) -> Result<Option<f32>, DecodeError> {
+        if d.datatype()? == minicbor::data::Type::Null {
+            d.null()?;
+            Ok(None)
+        } else {
+            d.f32().map(Some)
+        }
     }
 }
 
@@ -138,7 +217,7 @@ pub mod floats {
 /// holds its default is left out, so a document written before the key
 /// existed loads unchanged.
 pub(crate) fn is_default<T: Default + PartialEq>(value: &T) -> bool {
-    *value == T::default()
+    !WIDE.get() && *value == T::default()
 }
 
 /// Codec for a `bool` key whose default is true. Use it with `has_nil`: the
@@ -367,6 +446,119 @@ pub mod width {
     }
 }
 
+/// Codec for [`lambda_dsp::BusFormat`]: its channel count, 1, 2, 3, 6, 8,
+/// 10 or 12. CDDL `bus-format`. An engine that does not know a code fails
+/// to decode the document.
+pub mod bus_format {
+    use lambda_dsp::BusFormat;
+
+    use super::{DecodeError, Decoder, EncodeError, Encoder, Write};
+
+    /// Encodes `format`.
+    ///
+    /// # Errors
+    ///
+    /// The writer's error.
+    pub fn encode<Ctx, W: Write>(
+        format: &BusFormat,
+        e: &mut Encoder<W>,
+        _: &mut Ctx,
+    ) -> Result<(), EncodeError<W::Error>> {
+        e.u8(format.code())?.ok()
+    }
+
+    /// Decodes a format.
+    ///
+    /// # Errors
+    ///
+    /// The decoder error, or an unknown-variant error.
+    pub fn decode<Ctx>(d: &mut Decoder<'_>, _: &mut Ctx) -> Result<BusFormat, DecodeError> {
+        let position = d.position();
+        let code = d.u8()?;
+        BusFormat::from_code(code)
+            .ok_or_else(|| DecodeError::unknown_variant(i64::from(code)).at(position))
+    }
+}
+
+/// Codec for a stereo spread in degrees whose default is 30. Use it with
+/// `has_nil`, as [`full_width`].
+pub mod spread {
+    use super::{DecodeError, Decoder, EncodeError, Encoder, Write, float};
+    use lambda_dsp::surround::DEFAULT_SPREAD_DEG;
+
+    /// Encodes `value`.
+    ///
+    /// # Errors
+    ///
+    /// The writer's error.
+    pub fn encode<Ctx, W: Write>(
+        value: &f32,
+        e: &mut Encoder<W>,
+        ctx: &mut Ctx,
+    ) -> Result<(), EncodeError<W::Error>> {
+        float::encode(value, e, ctx)
+    }
+
+    /// Decodes a value.
+    ///
+    /// # Errors
+    ///
+    /// The decoder error.
+    pub fn decode<Ctx>(d: &mut Decoder<'_>, ctx: &mut Ctx) -> Result<f32, DecodeError> {
+        float::decode(d, ctx)
+    }
+
+    /// The value of a missing key.
+    #[allow(clippy::unnecessary_wraps, reason = "the derive needs this signature")]
+    pub const fn nil() -> Option<f32> {
+        Some(DEFAULT_SPREAD_DEG)
+    }
+
+    /// True if the key is left out.
+    pub fn is_nil(value: &f32) -> bool {
+        !super::WIDE.get() && value.to_bits() == DEFAULT_SPREAD_DEG.to_bits()
+    }
+}
+
+/// Codec for a level in dB whose default is `-inf` (off). Use it with
+/// `has_nil`, as [`full_width`].
+pub mod off_db {
+    use super::{DecodeError, Decoder, EncodeError, Encoder, Write, float};
+
+    /// Encodes `value`.
+    ///
+    /// # Errors
+    ///
+    /// The writer's error.
+    pub fn encode<Ctx, W: Write>(
+        value: &f32,
+        e: &mut Encoder<W>,
+        ctx: &mut Ctx,
+    ) -> Result<(), EncodeError<W::Error>> {
+        float::encode(value, e, ctx)
+    }
+
+    /// Decodes a value.
+    ///
+    /// # Errors
+    ///
+    /// The decoder error.
+    pub fn decode<Ctx>(d: &mut Decoder<'_>, ctx: &mut Ctx) -> Result<f32, DecodeError> {
+        float::decode(d, ctx)
+    }
+
+    /// The value of a missing key.
+    #[allow(clippy::unnecessary_wraps, reason = "the derive needs this signature")]
+    pub const fn nil() -> Option<f32> {
+        Some(f32::NEG_INFINITY)
+    }
+
+    /// True if the key is left out.
+    pub fn is_nil(value: &f32) -> bool {
+        !super::WIDE.get() && value.to_bits() == f32::NEG_INFINITY.to_bits()
+    }
+}
+
 /// Codec for [`lambda_dsp::FxKind`]: its wire code. CDDL `fx-kind`.
 pub mod fx_kind {
     use lambda_dsp::FxKind;
@@ -499,5 +691,60 @@ mod tests {
             let back: Float = decode(bytes).unwrap();
             assert_eq!(back.0.to_bits(), value.to_bits(), "{value}");
         }
+    }
+}
+
+/// Codec for an optional `f32` as [`float`] encodes it. Use it with
+/// `has_nil`: `None` leaves the key out, and a missing key decodes as
+/// `None`.
+#[allow(
+    clippy::ref_option,
+    reason = "the derive passes the field by reference"
+)]
+pub mod opt_float {
+    use minicbor::decode::{Decoder, Error as DecodeError};
+    use minicbor::encode::{Encoder, Error as EncodeError, Write};
+
+    use super::float;
+
+    /// Encodes `value`; `None` as null.
+    ///
+    /// # Errors
+    ///
+    /// The writer's error.
+    pub fn encode<Ctx, W: Write>(
+        value: &Option<f32>,
+        e: &mut Encoder<W>,
+        ctx: &mut Ctx,
+    ) -> Result<(), EncodeError<W::Error>> {
+        match value {
+            Some(value) => float::encode(value, e, ctx),
+            None => e.null().map(|_| ()),
+        }
+    }
+
+    /// Decodes a value or null.
+    ///
+    /// # Errors
+    ///
+    /// The decoder error.
+    pub fn decode<Ctx>(d: &mut Decoder<'_>, ctx: &mut Ctx) -> Result<Option<f32>, DecodeError> {
+        if d.datatype()? == minicbor::data::Type::Null {
+            d.null()?;
+            Ok(None)
+        } else {
+            float::decode(d, ctx).map(Some)
+        }
+    }
+
+    /// The value of a missing key.
+    #[allow(clippy::unnecessary_wraps, reason = "the derive needs this signature")]
+    pub const fn nil() -> Option<Option<f32>> {
+        Some(None)
+    }
+
+    /// True if the key is left out.
+    pub fn is_nil(value: &Option<f32>) -> bool {
+        value.is_none()
     }
 }

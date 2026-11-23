@@ -9,11 +9,11 @@
 use egui::{Align2, Id, Pos2, Sense, Ui};
 use lambda_dsp::FxFamily;
 use lambda_model::{
-    AES67_CHANNELS, Aes67Receive, BusId, BusPreset, BusProfile, BusSend, ChannelId, CueParam,
-    CueSource, DirectTap, Edit, FxKind, GroupRef, InputPatch, InsertSlot, IoChannel, LayerItem,
-    MAX_DCAS, MAX_LAYERS, MAX_MUTE_GROUPS, MAX_STREAM_CHANNELS, OutputPatch, OutputSource,
-    PacketTime, ParamRef, ParamValue, Show, SourceSide, StreamId, Strip, StripRef, Width,
-    channel_count, range,
+    AES67_CHANNELS, Aes67Receive, BusFormat, BusId, BusPreset, BusProfile, BusSend, ChannelId,
+    CueParam, CueSource, DirectTap, Edit, FxKind, GroupRef, InputPatch, InsertSlot, IoChannel,
+    LayerItem, MAX_DCAS, MAX_LAYERS, MAX_MUTE_GROUPS, MAX_STREAM_CHANNELS, OutputPatch,
+    OutputSource, PacketTime, ParamRef, ParamValue, Show, SourceSide, StreamId, Strip, StripRef,
+    Width, channel_count, format_channels, range,
 };
 use lambda_protocol::{PluginRequest, PresetFilter};
 
@@ -21,7 +21,7 @@ use crate::app::{Armed, Command, Cx, Overlay, PairingAction, PairingRequest, Scr
 use crate::edits;
 use crate::edits::{
     NewBus, NewChannels, SendForm, add_bus, add_channels, can_send, create_fx, create_plugin,
-    remove_strip, return_effects,
+    main_sends_note, remove_strip, return_effects,
 };
 use crate::scale::{Curve, Format, Scale};
 use crate::screens::editor::{PALETTE, kind_text};
@@ -29,7 +29,7 @@ use crate::screens::library;
 use crate::screens::mixer;
 use crate::screens::notice::{NoticeText, object_name};
 use crate::screens::patch::{
-    active_backend, covers, io_label, offered_taps, packet_time_name, source_name, source_width,
+    active_backend, covers, io_label, offered_taps, packet_time_name, source_format, source_name,
     starts, tap_name,
 };
 use crate::screens::plugin::plugin_detail;
@@ -98,6 +98,9 @@ pub fn show(ctx: &egui::Context, cx: &mut Cx<'_>) {
             }
             (Overlay::AddDirect(tap), Some(show)) => direct_form(ui, cx, show, tap),
             (Overlay::CueSource, Some(show)) => cue_source_picker(ui, cx, show),
+            (Overlay::OutputGroup(output), Some(show)) => {
+                output_group_picker(ui, cx, show, *output)
+            }
             (Overlay::ReceiveInput { id, session }, Some(show)) => {
                 receive_input_picker(ui, cx, show, *id, session)
             }
@@ -214,6 +217,31 @@ fn width_choice(ui: &mut Ui, width: &mut Width) {
         for (label, choice) in [("Mono", Width::Mono), ("Stereo", Width::Stereo)] {
             if toggle(ui, label, true, *width == choice, Token::Text, None).clicked() {
                 *width = choice;
+            }
+        }
+    });
+}
+
+/// The bus formats that the engine runs, and a choice of one. Before the
+/// capabilities come, every format.
+fn format_choice(ui: &mut Ui, cx: &Cx<'_>, format: &mut BusFormat) {
+    let formats = cx
+        .mirror
+        .capabilities()
+        .map_or_else(|| BusFormat::ALL.to_vec(), |caps| caps.bus_formats.clone());
+    choice_row(ui, "Format", |ui| {
+        for choice in formats {
+            if toggle(
+                ui,
+                choice.name(),
+                true,
+                *format == choice,
+                Token::Text,
+                None,
+            )
+            .clicked()
+            {
+                *format = choice;
             }
         }
     });
@@ -340,7 +368,7 @@ fn bus_form(ui: &mut Ui, cx: &Cx<'_>, show: &Show, form: &mut NewBus) -> Outcome
             }
         }
     });
-    width_choice(ui, &mut form.width);
+    format_choice(ui, cx, &mut form.format);
     let profiles = cx.mirror.capabilities().map_or_else(
         || BusProfile::ALL.to_vec(),
         |caps| caps.bus_profiles.clone(),
@@ -395,6 +423,9 @@ fn bus_form(ui: &mut Ui, cx: &Cx<'_>, show: &Show, form: &mut NewBus) -> Outcome
                 }
             }
         });
+    }
+    if let Some(words) = main_sends_note(show, form) {
+        note(ui, &words, Token::Dim);
     }
     let outputs =
         active_backend(show, cx.mirror.capabilities()).map_or(0, |backend| backend.outputs);
@@ -478,7 +509,9 @@ fn picker_row(
     kind: FxKind,
 ) -> Option<Outcome> {
     if kind == FxKind::Plugin {
-        if !list_row(ui, "Plug-in…", "VST3", false, cx.online).clicked() {
+        let surround = matches!(slot.strip, StripRef::Bus(id) if show.bus(id).is_ok_and(|bus| bus.format.is_surround()));
+        let detail = if surround { "Not on surround" } else { "VST3" };
+        if !list_row(ui, "Plug-in…", detail, false, cx.online && !surround).clicked() {
             return None;
         }
         // The browser asks for a fresh catalogue each time it opens.
@@ -1399,12 +1432,12 @@ fn output_picker(
     source: OutputSource,
     current: Option<IoChannel>,
 ) -> Outcome {
-    let width = source_width(show, source);
+    let width = source_format(show, source);
     let name = source_name(show, source);
     let title = match current {
         Some(output) => format!(
             "{name} on {}",
-            io_label("Out", output, channel_count(width))
+            io_label("Out", output, format_channels(width))
         ),
         None => format!("{name} to output"),
     };
@@ -1412,8 +1445,9 @@ fn output_picker(
         ui,
         &title,
         match width {
-            Width::Mono => "mono",
-            Width::Stereo => "stereo pair",
+            BusFormat::Mono => "mono",
+            BusFormat::Stereo => "stereo pair",
+            format => format.name(),
         },
     );
     let count = active_backend(show, cx.mirror.capabilities()).map_or(0, |b| b.outputs);
@@ -1428,14 +1462,14 @@ fn output_picker(
         outcome = Outcome::Commit(vec![Edit::UnpatchOutput(output)]);
     }
     // Widths once per frame: a direct output looks up its channel.
-    let patched: Vec<(IoChannel, Width, OutputSource)> = show
+    let patched: Vec<(IoChannel, BusFormat, OutputSource)> = show
         .patch
         .outputs
         .iter()
         .map(|output| {
             (
                 output.output,
-                source_width(show, output.source),
+                source_format(show, output.source),
                 output.source,
             )
         })
@@ -1467,13 +1501,20 @@ fn output_picker(
                 let label = crate::screens::patch::port_label(
                     "Out",
                     first,
-                    channel_count(width),
+                    format_channels(width),
                     crate::screens::patch::port_names(show, cx.mirror.capabilities()).1,
                 );
                 if list_row(ui, &label, &detail, feeds_here, cx.online && !feeds_here).clicked() {
+                    // A moved output keeps its alignment group.
+                    let group = current.and_then(|old| {
+                        (show.patch.outputs.iter())
+                            .find(|output| output.output == old)
+                            .and_then(|output| output.group)
+                    });
                     let patch = Edit::PatchOutput(OutputPatch {
                         source,
                         output: first,
+                        group,
                     });
                     outcome = Outcome::Commit(match current {
                         Some(old) => vec![Edit::UnpatchOutput(old), patch],
@@ -1555,6 +1596,27 @@ fn cue_source_picker(ui: &mut Ui, cx: &Cx<'_>, show: &Show) -> Outcome {
         let current = show.cue.idle == source;
         if list_row(ui, &label, detail, current, cx.online).clicked() && !current {
             outcome = Outcome::Commit(vec![Edit::SetCueSource(source)]);
+        }
+    }
+    cancel(ui, outcome)
+}
+
+/// The alignment group of the output that starts at `output`: the default
+/// group or one of the show's groups.
+fn output_group_picker(ui: &mut Ui, cx: &Cx<'_>, show: &Show, output: IoChannel) -> Outcome {
+    let label = crate::screens::patch::io_label("Out", output, 1);
+    popover_title(ui, "Alignment group", &label);
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let current = (show.patch.outputs.iter())
+        .find(|patch| patch.output == output)
+        .map(|patch| patch.group);
+    let choices = std::iter::once((None, "Default"))
+        .chain((show.patch.groups.iter()).map(|group| (Some(group.id), group.name.as_str())));
+    let mut outcome = Outcome::Open;
+    for (group, name) in choices {
+        let here = current == Some(group);
+        if list_row(ui, name, "", here, cx.online && current.is_some()).clicked() && !here {
+            outcome = Outcome::Commit(vec![Edit::SetOutputGroup { output, group }]);
         }
     }
     cancel(ui, outcome)

@@ -2,6 +2,7 @@
 //! and meter taps. The signal contract is in `spec/dsp/base.md`.
 
 use crate::flush_subnormal;
+use crate::surround::MAX_BUS_CHANNELS;
 use crate::{Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Unit, Width};
 
 /// The trim, fader and send gain ramp time, in milliseconds.
@@ -10,8 +11,14 @@ pub const GAIN_RAMP_MS: f32 = 10.0;
 pub const MUTE_RAMP_MS: f32 = 5.0;
 /// The alignment tap crossfade time, in milliseconds.
 pub const DELAY_CROSSFADE_MS: f32 = 5.0;
-/// The largest alignment delay of a channel, in milliseconds.
-pub const MAX_ALIGNMENT_MS: f32 = 10.0;
+/// The largest alignment delay of a channel on the PC engine, in
+/// milliseconds. An engine states its own maximum in its capabilities; the
+/// Qubit role keeps 10 ms.
+pub const MAX_ALIGNMENT_MS: f32 = 340.0;
+/// The largest delay of one stage of a compensation chain, in milliseconds.
+/// This is not the channel range: a change to that range does not change
+/// the memory or the stage count of a compensation delay.
+pub const COMPENSATION_STAGE_MS: f32 = 10.0;
 /// The largest delay of a bus, in milliseconds.
 pub const MAX_BUS_DELAY_MS: f32 = 680.0;
 
@@ -34,7 +41,7 @@ pub fn delay_samples(rate: SampleRate, delay_ms: f32, max_ms: f32) -> usize {
 // Evaluate a ramp from its start, not by repeated addition. This keeps every
 // step between the endpoints and makes block boundaries irrelevant.
 #[derive(Debug)]
-struct Ramp {
+pub(crate) struct Ramp {
     value: f32,
     start: f32,
     target: f32,
@@ -43,7 +50,7 @@ struct Ramp {
 }
 
 impl Ramp {
-    fn new(value: f32, frames: u32) -> Self {
+    pub(crate) fn new(value: f32, frames: u32) -> Self {
         let value = flush_subnormal(value);
         Self {
             value,
@@ -54,7 +61,7 @@ impl Ramp {
         }
     }
 
-    fn set_target(&mut self, target: f32) {
+    pub(crate) fn set_target(&mut self, target: f32) {
         let target = flush_subnormal(target);
         if self.target.to_bits() != target.to_bits() {
             self.start = self.value;
@@ -67,7 +74,7 @@ impl Ramp {
         clippy::cast_possible_truncation,
         reason = "audio gains use f32 precision"
     )]
-    fn tick(&mut self) -> f32 {
+    pub(crate) fn tick(&mut self) -> f32 {
         if self.elapsed < self.frames {
             self.elapsed += 1;
             self.value = if self.elapsed == self.frames {
@@ -84,10 +91,20 @@ impl Ramp {
         self.value
     }
 
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.value = self.target;
         self.start = self.target;
         self.elapsed = self.frames;
+    }
+
+    /// True while no ramp runs.
+    pub(crate) const fn is_settled(&self) -> bool {
+        self.elapsed >= self.frames
+    }
+
+    /// The value of the last frame.
+    pub(crate) const fn value(&self) -> f32 {
+        self.value
     }
 }
 
@@ -96,7 +113,7 @@ impl Ramp {
     clippy::cast_sign_loss,
     reason = "only fixed positive 5..20 ms constants reach this helper"
 )]
-fn ramp_frames(rate: SampleRate, milliseconds: f32) -> u32 {
+pub(crate) fn ramp_frames(rate: SampleRate, milliseconds: f32) -> u32 {
     (f64::from(rate.hz()) * f64::from(milliseconds) / 1000.0).round() as u32
 }
 
@@ -196,7 +213,8 @@ impl Polarity {
 
 /// A mono integer-sample delay, with a 5 ms linear tap crossfade.
 /// Changes during a crossfade queue the latest target for the next crossfade.
-/// The channel alignment delay holds up to 10 ms, the bus delay up to 680 ms.
+/// The channel alignment delay holds up to 340 ms on the PC engine, the bus
+/// delay up to 680 ms.
 #[derive(Debug)]
 pub struct AlignmentDelay {
     history: Vec<f32>,
@@ -661,25 +679,31 @@ pub fn sum_into(source: &[f32], gain: f32, destination: &mut [f32]) {
     }
 }
 
-/// Absolute sample peaks since the last read, independently per channel side.
+/// Absolute sample peaks since the last read, independently per channel.
 #[derive(Debug)]
 pub struct PeakMeter {
-    width: Width,
-    peaks: [f32; 2],
+    channels: usize,
+    peaks: [f32; MAX_BUS_CHANNELS],
 }
 
 impl PeakMeter {
     /// Makes a zeroed meter. A mono meter leaves the right peak at zero.
     pub fn new(width: Width) -> Self {
+        Self::with_channels(width.channels())
+    }
+
+    /// Makes a zeroed meter of `channels` (1 to [`MAX_BUS_CHANNELS`]; more
+    /// are not metered), for a bus format.
+    pub fn with_channels(channels: usize) -> Self {
         Self {
-            width,
-            peaks: [0.0; 2],
+            channels: channels.min(MAX_BUS_CHANNELS),
+            peaks: [0.0; MAX_BUS_CHANNELS],
         }
     }
 
     /// Accumulates equal-length planar channels at the meter's width.
     pub fn accumulate(&mut self, channels: &[&[f32]]) {
-        debug_assert_eq!(channels.len(), self.width.channels());
+        debug_assert!(channels.len() <= self.channels);
         for (peak, samples) in self.peaks.iter_mut().zip(channels) {
             for &sample in *samples {
                 *peak = peak.max(flush_subnormal(sample.abs()));
@@ -687,12 +711,20 @@ impl PeakMeter {
         }
     }
 
-    /// Returns left and right peaks and clears them. Mono's right peak is zero.
+    /// Returns left and right peaks and clears every peak. Mono's right
+    /// peak is zero.
     pub fn read_and_reset(&mut self) -> [f32; 2] {
-        std::mem::replace(&mut self.peaks, [0.0; 2])
+        let [left, right, ..] = self.read_channels_and_reset();
+        [left, right]
     }
 
-    /// Clears both accumulated peaks.
+    /// Returns the peak of every channel, in order, and clears them.
+    /// Channels past the meter's count read zero.
+    pub fn read_channels_and_reset(&mut self) -> [f32; MAX_BUS_CHANNELS] {
+        std::mem::replace(&mut self.peaks, [0.0; MAX_BUS_CHANNELS])
+    }
+
+    /// Clears every accumulated peak.
     pub fn reset(&mut self) {
         self.peaks.fill(0.0);
     }
@@ -757,7 +789,15 @@ impl Kernel for Base {
     const PARAMS: &'static [ParamDesc] = &[
         ParamDesc::linear(1, "trim_db", "Trim", Unit::Db, -24.0, 24.0, 0.0),
         ParamDesc::toggle(2, "polarity_invert", "Polarity invert (mono/left)", false),
-        ParamDesc::linear(3, "delay_ms", "Alignment delay", Unit::Ms, 0.0, 10.0, 0.0),
+        ParamDesc::linear(
+            3,
+            "delay_ms",
+            "Alignment delay",
+            Unit::Ms,
+            0.0,
+            MAX_ALIGNMENT_MS,
+            0.0,
+        ),
         ParamDesc::toggle(4, "mute", "Mute", false),
         ParamDesc::linear(
             5,
@@ -1008,15 +1048,15 @@ mod tests {
             let config = KernelConfig::new(rate, Width::Mono, 32).unwrap();
             let mut base = Base::new(&config);
             let (hz, half_sample_tie_ms, maximum) = match rate {
-                SampleRate::Hz48000 => (48_000.0, 0.03125, 480),
-                SampleRate::Hz96000 => (96_000.0, 0.015_625, 960),
+                SampleRate::Hz48000 => (48_000.0, 0.03125, 16_320),
+                SampleRate::Hz96000 => (96_000.0, 0.015_625, 32_640),
             };
             assert_eq!(base.delay[0].max_delay_samples(), maximum);
             assert_eq!(delay_samples(rate, half_sample_tie_ms, MAX_ALIGNMENT_MS), 2);
             for delay_ms in [f32::NEG_INFINITY, -1.0, 0.0, f32::NAN] {
                 assert_eq!(delay_samples(rate, delay_ms, MAX_ALIGNMENT_MS), 0);
             }
-            for delay_ms in [MAX_ALIGNMENT_MS, 11.0, f32::INFINITY] {
+            for delay_ms in [MAX_ALIGNMENT_MS, 341.0, f32::INFINITY] {
                 assert_eq!(delay_samples(rate, delay_ms, MAX_ALIGNMENT_MS), maximum);
             }
             for (sample_time, expected_index) in [(23.49_f32, 23), (23.51, 24)] {
@@ -1059,10 +1099,13 @@ mod tests {
 
     #[test]
     fn integer_delay_moves_an_impulse_by_exactly_the_requested_samples() {
-        // The channel alignment ring and the bus delay ring.
+        // A compensation stage, the channel alignment ring and the bus delay
+        // ring.
         for (rate, max_ms, maximum) in [
-            (SampleRate::Hz48000, MAX_ALIGNMENT_MS, 480),
-            (SampleRate::Hz96000, MAX_ALIGNMENT_MS, 960),
+            (SampleRate::Hz48000, COMPENSATION_STAGE_MS, 480),
+            (SampleRate::Hz96000, COMPENSATION_STAGE_MS, 960),
+            (SampleRate::Hz48000, MAX_ALIGNMENT_MS, 16_320),
+            (SampleRate::Hz96000, MAX_ALIGNMENT_MS, 32_640),
             (SampleRate::Hz48000, MAX_BUS_DELAY_MS, 32_640),
             (SampleRate::Hz96000, MAX_BUS_DELAY_MS, 65_280),
         ] {

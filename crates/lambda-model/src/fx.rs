@@ -2,11 +2,15 @@
 //! plug-in ([`PluginFx`]).
 
 use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
 
 use lambda_dsp::{FxKind, ParamDesc, ParamId, Width};
+use minicbor::data::Type;
 use minicbor::decode::{self, Decoder};
 use minicbor::encode::{self, Encoder, Write};
 use minicbor::{Decode, Encode};
+use sha2::{Digest, Sha256};
 
 use crate::cbor::float;
 use crate::id::{FxId, StripRef};
@@ -63,8 +67,280 @@ impl<'b, C> Decode<'b, C> for ParamValues {
     }
 }
 
-/// The most bytes of a plug-in state blob: 256 KiB.
-pub const MAX_PLUGIN_STATE_BYTES: usize = 256 * 1024;
+/// The most bytes of one plug-in state blob: 16 MiB.
+pub const MAX_PLUGIN_STATE_BYTES: usize = 16 * 1024 * 1024;
+
+/// The most bytes of the plug-in states of one show together, each state
+/// counted once for each instance that holds it: 120 MiB. The show
+/// document holds the bytes once for each instance, so with the snapshot
+/// limit (1 MiB) it stays under its file and transfer limit (128 MiB), and
+/// the engine's memory for one show's states is bounded.
+pub const MAX_SHOW_STATE_BYTES: u64 = 120 * 1024 * 1024;
+
+/// The SHA-256 of a plug-in state's bytes: the state's identity on the
+/// wire and in the engine's state store. CDDL `state-hash`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub struct StateHash(pub [u8; 32]);
+
+impl StateHash {
+    /// The hash of `bytes`.
+    pub fn of(bytes: &[u8]) -> Self {
+        Self(Sha256::digest(bytes).into())
+    }
+}
+
+impl fmt::Debug for StateHash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for byte in &self.0[..8] {
+            write!(f, "{byte:02x}")?;
+        }
+        f.write_str("…")
+    }
+}
+
+impl<C> Encode<C> for StateHash {
+    fn encode<W: Write>(
+        &self,
+        e: &mut Encoder<W>,
+        _: &mut C,
+    ) -> Result<(), encode::Error<W::Error>> {
+        e.bytes(&self.0)?;
+        Ok(())
+    }
+}
+
+impl<'b, C> Decode<'b, C> for StateHash {
+    fn decode(d: &mut Decoder<'b>, _: &mut C) -> Result<Self, decode::Error> {
+        let position = d.position();
+        d.bytes()?
+            .try_into()
+            .map(Self)
+            .map_err(|_| decode::Error::message("a state hash has 32 bytes").at(position))
+    }
+}
+
+/// A plug-in state by its hash and size: the wire form. CDDL `state-ref`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Encode, Decode)]
+#[cbor(map)]
+pub struct StateRef {
+    /// Key 0: the SHA-256 of the bytes.
+    #[n(0)]
+    pub hash: StateHash,
+    /// Key 1: the number of bytes.
+    #[n(1)]
+    pub size: u32,
+}
+
+impl StateRef {
+    /// The reference of `bytes`.
+    pub fn of(bytes: &[u8]) -> Self {
+        Self {
+            hash: StateHash::of(bytes),
+            size: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
+        }
+    }
+}
+
+/// A plug-in's state: none, or a state by reference, with its bytes
+/// attached or not. CDDL `plugin-state`.
+///
+/// Two values are equal when they name the same bytes, attached or not.
+/// The encoding has two forms. With the bytes attached it is the bytes
+/// (the document form: show files, downloads, preset files, and every
+/// document from before states by reference). Without them it is the
+/// reference (the wire form: snapshots, deltas, edits and presets in
+/// messages). No state is an empty byte string in both forms. A decoded
+/// byte string has its bytes attached.
+#[derive(Clone, Default)]
+pub struct PluginState {
+    reference: Option<StateRef>,
+    bytes: Option<Arc<[u8]>>,
+}
+
+impl PluginState {
+    /// The state of `bytes`, attached. Empty bytes are no state.
+    pub fn new(bytes: impl Into<Arc<[u8]>>) -> Self {
+        let bytes: Arc<[u8]> = bytes.into();
+        if bytes.is_empty() {
+            return Self::default();
+        }
+        Self {
+            reference: Some(StateRef::of(&bytes)),
+            bytes: Some(bytes),
+        }
+    }
+
+    /// The state that `reference` names, with no bytes.
+    pub fn named(reference: StateRef) -> Self {
+        Self {
+            reference: (reference.size > 0).then_some(reference),
+            bytes: None,
+        }
+    }
+
+    /// The reference, or `None` for no state.
+    pub fn reference(&self) -> Option<StateRef> {
+        self.reference
+    }
+
+    /// True for no state.
+    pub fn is_empty(&self) -> bool {
+        self.reference.is_none()
+    }
+
+    /// The number of bytes.
+    pub fn len(&self) -> usize {
+        self.reference
+            .map_or(0, |reference| reference.size as usize)
+    }
+
+    /// The attached bytes, or `None` in the wire form or for no state.
+    pub fn bytes(&self) -> Option<&Arc<[u8]>> {
+        self.bytes.as_ref()
+    }
+
+    /// A copy of the attached bytes; empty for no state and in the wire
+    /// form. A rack host gets every state attached ([`crate::Show`] as
+    /// the engine's plan has it).
+    pub fn to_vec(&self) -> Vec<u8> {
+        self.bytes
+            .as_deref()
+            .map(<[u8]>::to_vec)
+            .unwrap_or_default()
+    }
+
+    /// Takes the attached bytes: the state is in the wire form after it.
+    pub fn detach(&mut self) -> Option<Arc<[u8]>> {
+        self.bytes.take()
+    }
+
+    /// Attaches the bytes of this state: the state is in the document
+    /// form after it. `bytes` must be the bytes that the reference names.
+    pub fn attach(&mut self, bytes: Arc<[u8]>) {
+        if self.reference.is_some() {
+            self.bytes = Some(bytes);
+        }
+    }
+}
+
+impl crate::Show {
+    /// The plug-in state of each FX instance that has plug-in data.
+    pub fn states(&self) -> impl Iterator<Item = &PluginState> {
+        (self.fx.iter()).filter_map(|fx| fx.plugin.as_deref().map(|data| &data.state))
+    }
+
+    /// The plug-in state of each FX instance that has plug-in data, to
+    /// attach or detach its bytes.
+    pub fn states_mut(&mut self) -> impl Iterator<Item = &mut PluginState> {
+        (self.fx.iter_mut()).filter_map(|fx| fx.plugin.as_deref_mut().map(|data| &mut data.state))
+    }
+}
+
+impl crate::Edit {
+    /// The plug-in states that the edit carries: a new instance's, or a
+    /// state edit's.
+    pub fn states(&self) -> impl Iterator<Item = &PluginState> {
+        let state = match self {
+            Self::CreateFx { fx, .. } => fx.plugin.as_deref().map(|data| &data.state),
+            Self::SetPluginState { state, .. } => Some(state),
+            _ => None,
+        };
+        state.into_iter()
+    }
+
+    /// The plug-in states that the edit carries, to attach or detach their
+    /// bytes.
+    pub fn states_mut(&mut self) -> impl Iterator<Item = &mut PluginState> {
+        let state = match self {
+            Self::CreateFx { fx, .. } => fx.plugin.as_deref_mut().map(|data| &mut data.state),
+            Self::SetPluginState { state, .. } => Some(state),
+            _ => None,
+        };
+        state.into_iter()
+    }
+}
+
+impl crate::Preset {
+    /// The plug-in state of each FX of the preset that has plug-in data.
+    pub fn states_mut(&mut self) -> impl Iterator<Item = &mut PluginState> {
+        let fx: Vec<&mut crate::PresetFx> = match &mut self.body {
+            crate::PresetBody::Fx(fx) => vec![fx],
+            crate::PresetBody::Strip(strip) => strip.inserts.iter_mut().flatten().collect(),
+        };
+        (fx.into_iter()).filter_map(|fx| fx.plugin.as_deref_mut().map(|data| &mut data.state))
+    }
+}
+
+impl PartialEq for PluginState {
+    fn eq(&self, other: &Self) -> bool {
+        self.reference == other.reference
+    }
+}
+
+impl fmt::Debug for PluginState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.reference {
+            None => f.write_str("PluginState(none)"),
+            Some(reference) => write!(
+                f,
+                "PluginState({:?}, {} bytes{})",
+                reference.hash,
+                reference.size,
+                if self.bytes.is_some() {
+                    ", attached"
+                } else {
+                    ""
+                }
+            ),
+        }
+    }
+}
+
+impl From<&[u8]> for PluginState {
+    fn from(bytes: &[u8]) -> Self {
+        Self::new(bytes)
+    }
+}
+
+impl From<Vec<u8>> for PluginState {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::new(bytes)
+    }
+}
+
+impl<C> Encode<C> for PluginState {
+    fn encode<W: Write>(
+        &self,
+        e: &mut Encoder<W>,
+        ctx: &mut C,
+    ) -> Result<(), encode::Error<W::Error>> {
+        match (&self.reference, &self.bytes) {
+            (None, _) => {
+                e.bytes(&[])?;
+            }
+            (Some(_), Some(bytes)) => {
+                e.bytes(bytes)?;
+            }
+            (Some(reference), None) => reference.encode(e, ctx)?,
+        }
+        Ok(())
+    }
+}
+
+impl<'b, C> Decode<'b, C> for PluginState {
+    fn decode(d: &mut Decoder<'b>, ctx: &mut C) -> Result<Self, decode::Error> {
+        if d.datatype()? == Type::Bytes {
+            Ok(Self::new(d.bytes()?))
+        } else {
+            let position = d.position();
+            let reference = StateRef::decode(d, ctx)?;
+            if reference.size == 0 {
+                return Err(decode::Error::message("a state reference has bytes").at(position));
+            }
+            Ok(Self::named(reference))
+        }
+    }
+}
 
 /// The most bytes of a plug-in class ID (as Superposition's worker ABI).
 pub const MAX_CLASS_ID_BYTES: usize = 64;
@@ -134,9 +410,10 @@ pub struct PluginFx {
     #[n(0)]
     pub plugin: PluginRef,
     /// Key 1: the plug-in's own state blob (VST3 component and controller
-    /// state, as the worker saves it). At most [`MAX_PLUGIN_STATE_BYTES`].
-    #[cbor(n(1), with = "minicbor::bytes")]
-    pub state: Vec<u8>,
+    /// state, as the worker saves it), by reference on the wire. At most
+    /// [`MAX_PLUGIN_STATE_BYTES`].
+    #[n(1)]
+    pub state: PluginState,
     /// Key 2: normalized parameter values by VST3 parameter ID.
     #[n(2)]
     pub values: PluginValues,
@@ -223,6 +500,15 @@ pub struct FxInstance {
     /// and scenes do not hold it. Left out of the document while false.
     #[cbor(n(7), default, skip_if = "std::ops::Not::not")]
     pub disabled: bool,
+    /// Key 8: true if the compiler leaves the instance's latency out of
+    /// the alignment ("latency compensation off"). The instance still
+    /// delays its own audio, so its strip arrives late by that latency and
+    /// no other path is padded for it. Structure, as `disabled`: an edit
+    /// sets it ([`crate::Edit::SetFxUncompensated`]), scenes do not hold
+    /// it, templates and presets keep it. Left out of the document while
+    /// false.
+    #[cbor(n(8), default, skip_if = "std::ops::Not::not")]
+    pub uncompensated: bool,
 }
 
 /// Where a side-chain key comes from: a strip at one of its taps. CDDL
@@ -241,8 +527,8 @@ pub struct KeySource {
 }
 
 impl FxInstance {
-    /// A new instance with every parameter at its default, not bypassed and
-    /// not disabled.
+    /// A new instance with every parameter at its default, not bypassed,
+    /// not disabled and compensated.
     /// A [`FxKind::Plugin`] instance gets empty plug-in data; use
     /// [`FxInstance::plugin`] to name the plug-in.
     pub fn new(id: FxId, kind: FxKind, width: Width) -> Self {
@@ -255,6 +541,7 @@ impl FxInstance {
             plugin: (kind == FxKind::Plugin).then(Box::default),
             key: None,
             disabled: false,
+            uncompensated: false,
         }
     }
 

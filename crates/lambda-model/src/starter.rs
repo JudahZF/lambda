@@ -8,7 +8,9 @@ use crate::edit::{Edit, InsertSlot};
 use crate::error::ModelError;
 use crate::fx::{FxInstance, ParamValues};
 use crate::id::{BusId, ChannelId, FxId, StripRef, TemplateId};
+use crate::loudness::{LoudnessTap, MeterTap};
 use crate::patch::{InputPatch, IoChannel, OutputPatch, OutputSource};
+use crate::scene::RecallScope;
 use crate::strip::{Bus, BusPreset, BusProfile, BusSend, Channel, SourceSide};
 use crate::template::{ChannelTemplate, TemplateFx};
 
@@ -23,12 +25,12 @@ pub enum Starter {
     /// The Standard template only.
     #[n(0)]
     Empty,
-    /// A stereo main bus on outputs 1 and 2.
+    /// A stereo main bus on outputs 1 and 2, metered after its fader.
     #[n(1)]
     MainOnly,
     /// Main, one mono channel per input (at most 16) with a send to main
     /// and its fader off, four monitor auxes, and a reverb and a delay
-    /// return into main.
+    /// return into main. Main is metered after its fader.
     #[n(2)]
     FrontOfHouse,
     /// One mono channel per input (at most 16), and one mono monitor aux
@@ -47,7 +49,8 @@ impl Starter {
     ];
 
     /// The edits that fill an empty show with this starter, for a backend
-    /// with `inputs` input and `outputs` output channels. A count of 0
+    /// with `inputs` input and `outputs` output channels. Every starter
+    /// sets the recall safes to [`RecallScope::new_show_safes`]. A count of 0
     /// means "not known". Every object gets a new ID. Objects that the
     /// backend has no I/O channel for stay unpatched.
     ///
@@ -73,6 +76,7 @@ impl Starter {
                 patches.push(Edit::PatchOutput(OutputPatch {
                     source: OutputSource::Bus(main.id),
                     output: IoChannel(0),
+                    group: None,
                 }));
             }
             let id = main.id;
@@ -120,43 +124,68 @@ impl Starter {
                 patches.push(Edit::PatchOutput(OutputPatch {
                     source: OutputSource::Bus(aux.id),
                     output: IoChannel(index),
+                    group: None,
                 }));
             }
             buses.push(aux);
         }
         if self == Self::FrontOfHouse {
             for (name, kind) in [("Reverb", FxKind::Reverb), ("Delay", FxKind::Delay)] {
-                let mut bus = Bus::new(
-                    BusId::generate(),
-                    BusPreset::FxReturn,
-                    Width::Stereo,
-                    BusProfile::In64,
-                );
-                name.clone_into(&mut bus.name);
-                bus.sends.extend(main_send);
-                let mut fx = FxInstance::new(FxId::generate(), kind, Width::Stereo);
-                if let Some(mix) = kind.params().iter().find(|p| p.key == "mix_percent") {
-                    fx.params.0.insert(mix.id, 100.0);
-                }
-                inserts.push(Edit::CreateFx {
-                    fx,
-                    slot: InsertSlot {
-                        strip: StripRef::Bus(bus.id),
-                        index: 0,
-                    },
-                });
+                let (bus, insert) = fx_return(name, kind, main_send);
+                inserts.push(insert);
                 buses.push(bus);
             }
         }
         let buses = (0u32..)
             .zip(buses)
             .map(|(at, bus)| Edit::AddBus { bus, at });
-        Ok(std::iter::once(Edit::PutTemplate(template))
+        let metered = main.map(meter_main);
+        let safes = Edit::SetSafes(RecallScope::new_show_safes());
+        Ok([Edit::PutTemplate(template), safes]
+            .into_iter()
             .chain(buses)
             .chain(channels)
             .chain(inserts)
             .chain(patches)
+            .chain(metered)
             .collect())
+    }
+}
+
+/// A stereo FX return bus named `name` with a fully wet `kind` in its first
+/// insert and `send` to the main bus, and the edit that makes the FX.
+fn fx_return(name: &str, kind: FxKind, send: Option<BusSend>) -> (Bus, Edit) {
+    let mut bus = Bus::new(
+        BusId::generate(),
+        BusPreset::FxReturn,
+        Width::Stereo,
+        BusProfile::In64,
+    );
+    name.clone_into(&mut bus.name);
+    bus.sends.extend(send);
+    let mut fx = FxInstance::new(FxId::generate(), kind, Width::Stereo);
+    if let Some(mix) = kind.params().iter().find(|p| p.key == "mix_percent") {
+        fx.params.0.insert(mix.id, 100.0);
+    }
+    let insert = Edit::CreateFx {
+        fx,
+        slot: InsertSlot {
+            strip: StripRef::Bus(bus.id),
+            index: 0,
+        },
+    };
+    (bus, insert)
+}
+
+/// The edit that meters the main bus `bus` after its fader: loudness, true
+/// peak and correlation for the whole show.
+fn meter_main(bus: BusId) -> Edit {
+    Edit::SetLoudnessTap {
+        tap: LoudnessTap {
+            strip: StripRef::Bus(bus),
+            tap: MeterTap::PostFader,
+        },
+        on: true,
     }
 }
 
@@ -171,6 +200,7 @@ pub fn standard_template(id: TemplateId) -> ChannelTemplate {
             params: ParamValues::default(),
             bypass,
             disabled: false,
+            uncompensated: false,
         })
     };
     ChannelTemplate {

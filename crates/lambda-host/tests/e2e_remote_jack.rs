@@ -65,6 +65,7 @@ fn seed_show(data: &DataRoot, device: String) -> BusId {
         Edit::PatchOutput(OutputPatch {
             source: OutputSource::Bus(main.id),
             output: IoChannel(0),
+            group: None,
         }),
     ];
     for input in 1..=4 {

@@ -191,6 +191,7 @@ mod tests {
             bypass: false,
             plugin: None,
             disabled: false,
+            uncompensated: false,
         })
     }
 

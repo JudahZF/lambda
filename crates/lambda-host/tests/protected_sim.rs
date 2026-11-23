@@ -345,6 +345,7 @@ fn show() -> Show {
         show.patch.outputs.push(OutputPatch {
             source: OutputSource::Bus(bus.id),
             output: IoChannel(index),
+            group: None,
         });
         show.channels.push(channel);
         show.buses.push(bus);
@@ -435,6 +436,10 @@ impl Node {
             redundancy: self.role.report(),
             devices: None,
             vm: None,
+            preamps: Vec::new(),
+            compensation: None,
+            renderers: Vec::new(),
+            drivers: Vec::new(),
         }
     }
 
@@ -1059,7 +1064,12 @@ impl Rig {
             Response::Accepted(_)
         ));
         let from = self.media_now();
-        assert_eq!(self.hand_over(Side::Backup), Response::Done);
+        // A hand-over waits for the main's status of the edit (architecture
+        // section 8.8), so the operator asks until it is done.
+        let handed = self.run_until(Duration::from_secs(1), |rig| {
+            rig.hand_over(Side::Backup) == Response::Done
+        });
+        assert!(handed, "the main did not report the edit");
         self.run(Duration::from_secs(2));
         assert_eq!(
             self.states(),

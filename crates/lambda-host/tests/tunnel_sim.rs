@@ -120,6 +120,7 @@ fn passthrough() -> Show {
         show.patch.outputs.push(OutputPatch {
             source: OutputSource::Bus(bus.id),
             output: IoChannel(index),
+            group: None,
         });
         show.channels.push(channel);
         show.buses.push(bus);

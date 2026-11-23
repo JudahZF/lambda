@@ -72,6 +72,32 @@ fn save_host_options(options: &cli::Options) -> Result<(), Box<dyn std::error::E
             .or(settings.budget_percent);
         settings.save(&paths)?;
     }
+    if options.plugin_cores.is_some() && !cfg!(target_os = "linux") {
+        return Err("--plugin-cores is for Linux: this system has no core pinning".into());
+    }
+    if options.plugin_cores.is_some()
+        || options.plugin_workers.is_some()
+        || !options.qualify.is_empty()
+        || options.plugin_costs.is_some()
+    {
+        let paths = Paths::open(&options.data)?;
+        let mut plugins = lambda_host::plugin_settings::PluginSettings::load(&paths)?;
+        if let Some(cores) = &options.plugin_cores {
+            plugins.cores.clone_from(cores);
+        }
+        if let Some(workers) = options.plugin_workers {
+            plugins.max_workers = workers;
+        }
+        if !options.qualify.is_empty() {
+            plugins.table = Some(options.qualify.clone());
+        }
+        if let Some((path, force)) = &options.plugin_costs {
+            plugins
+                .import_report(path, *force)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+        }
+        plugins.save(&paths)?;
+    }
     Ok(())
 }
 
@@ -81,6 +107,9 @@ fn run(options: cli::Options) -> Result<(), Box<dyn std::error::Error>> {
         data: options.data,
         #[cfg(unix)]
         plugins: Some(lambda_host::plugins::helper_dir()),
+        fake_preamps: options
+            .fake_preamps
+            .map(lambda_host::preamp::FakePreamps::new),
         ..HostConfig::default()
     })?);
     let server = Server::start(

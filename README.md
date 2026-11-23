@@ -28,6 +28,20 @@ through the control protocol. The repository was spelled `lamda` until
   state on Setup) are done. The AES67 interface and the PTP master settings
   are on Setup → Network audio and on the command line. The checks with
   real devices (A6) are not done.
+- [Faults and console features plan](plans/2026-11-13-lambda-faults-and-console-features-plan.html)
+ : the known plug-in and
+  click faults, a longer channel delay with alignment groups, loudness,
+  true-peak and correlation meters, LCR and surround buses, and remote
+  preamp control. Status: built on 16 November 2026 on the branch
+  `t3/assess-mixer-product-gaps`, with what is not done in the plan's
+  status section. No audio hardware, stage box or renderer was used.
+- [Preamp driver packages plan](plans/2026-11-16-lambda-preamp-driver-packages-plan.html)
+ :
+  a driver process for each family of stage boxes, installed as a folder,
+  with the safety rules kept in the host. Status: built on 16 November
+  2026 on the branch `t3/assess-mixer-product-gaps` (phases P1 to P4,
+  after five review rounds of the plan by three models), with what is open
+  in the plan's status section. No real box was used.
 - [Windows plug-in VM plan](plans/2026-11-06-windows-plugin-vm.html), part
   B of [Plug-in windows and iLok](plans/2026-11-06-plugin-windows-and-ilok.html):
   iLok-protected Windows plug-ins in a real-time Windows VM on the Linux
@@ -54,6 +68,9 @@ through the control protocol. The repository was spelled `lamda` until
 - [Remote control](docs/remote-control.md): the TLS WebSocket server,
   pairing, certificate pins and DNS-SD.
 - [OSC](docs/osc.md): OSC addresses, feedback and limits.
+- [Preamp drivers](docs/preamp-drivers.md): how to write, package,
+  install and test a preamp driver, and the driver contract
+  ([schema](spec/preamp-driver.cddl)).
 - [Protocol schema](spec/protocol.cddl), [DSP specs](spec/dsp/README.md) and
   [DSP reference vectors](spec/vectors/README.md).
 
@@ -68,10 +85,12 @@ through the control protocol. The repository was spelled `lamda` until
 | `crates/lambda-host` | The host: clocks, audio, Tunnel, MIDI, OSC, WebSocket server, pairing, data directory |
 | `crates/lambda-client` | The remote engine link, with no audio: TLS WebSocket transport, reconnect, pairing, DNS-SD, credential storage |
 | `crates/lambda-ui` | The egui operator UI |
+| `crates/lambda-preamp-driver` | The preamp driver protocol, and the crate for driver authors: the `Driver` trait, `run` and a test harness |
 | `apps/lambda` | The desktop app: UI and engine in one process |
 | `apps/lambda-engine` | The headless engine (`lambda-engine`) |
 | `apps/lambda-web` | The web client: `lambda-ui` in a browser, served by the engine |
 | `tools/lambda-vectors` | Generates and checks `spec/vectors/` |
+| `tools/preamp-driver-example` | An example preamp driver with a simulated box in the shape of an Allen & Heath DT |
 | `tools/vm-v0` | The hand-built Windows VM of phase V0 of the plug-in VM plan: the probe and the VM tests use it |
 
 Dependencies outside this repository:
@@ -92,13 +111,15 @@ Dependencies outside this repository:
   revision as the `sp-*` crates in `Cargo.toml`, because the package
   builds Superposition's plug-in helpers from it.
 
-The plug-in tests run in the `plugins` shell: the JACK tests on Linux, and
-on macOS the paced tests, which need no audio device:
+The plug-in tests run in the `plugins` shell: the JACK and editor tests on
+Linux, and the paced tests and the check test (`plugins check` on the test
+plug-ins), which need no audio device, on Linux and macOS:
 
 ```sh
 nix develop .#plugins -c cargo test -p lambda-host --test plugins_jack -- --include-ignored
 nix develop .#plugins -c cargo test -p lambda-host --test plugins_editor -- --include-ignored
 nix develop .#plugins -c cargo test -p lambda-host --test plugins_paced -- --include-ignored
+nix develop .#plugins -c cargo test -p lambda-host --test plugins_check -- --include-ignored
 ```
 
 Some tests are `#[ignore]` because they need more than the build:
@@ -108,7 +129,8 @@ Some tests are `#[ignore]` because they need more than the build:
 | `lambda-host` `host_jack`, `e2e_remote_jack` | `jackd` from the dev shell. Each test starts a private server with the dummy driver. |
 | `lambda-host` `plugins_jack` (JACK tests) | The `plugins` dev shell: `jackd`, the plug-in helpers, the test plug-ins (built from source), the pinned Wine and Xvfb. The Wine prefix is kept in `LAMBDA_TEST_WINE_PREFIX` (default `$TMPDIR/lambda-test-wine`); the first run makes it, which takes a minute. |
 | `lambda-host` `plugins_editor` (Linux) | The `plugins` dev shell: the native plug-in helpers with the window streamer, the native test plug-ins, Xvfb, and `jackd` for the streamed-editor test. No Wine. The window opens on the private display, never on the desktop. |
-| `lambda-host` `plugins_paced` (macOS) | The `plugins` dev shell on macOS: the native plug-in helpers and the native test plug-ins (built from source). No audio device. The scan visits only `LAMBDA_TEST_VST3`. |
+| `lambda-host` `plugins_check` | The `plugins` dev shell: the native plug-in helpers and the native test plug-ins; on Linux also Xvfb and the window streamer, for ZamComp's editor. No audio device, no Wine. The scan visits only a temporary folder with links to `LAMBDA_TEST_VST3` and one broken bundle. |
+| `lambda-host` `plugins_paced` (Linux, macOS) | The `plugins` dev shell: the native plug-in helpers and the native test plug-ins (built from source). No audio device, no JACK. The scan visits only `LAMBDA_TEST_VST3`. |
 | `lambda-host` `plugins_vm`, `plugins::vm::e2e` (Linux) | The Windows VM of `tools/vm-v0` in agent mode, with the Lambda test plug-in, and its directory in `LAMBDA_TEST_VM_DIR`; `plugins_vm` also needs `jackd`. A quiet machine: a loaded host makes the rack miss blocks. |
 | `lambda-host` `midi_osc_control` (ALSA test) | Access to `/dev/snd/seq`. Without it, the test prints a skip message. |
 | `lambda-host` `server_control` (DNS-SD test) | A network interface with multicast. |
@@ -285,6 +307,7 @@ nix develop -c cargo run -p lambda-engine-bin -- calibrate
 nix develop -c cargo run -p lambda-engine-bin -- devices
 nix develop -c cargo run -p lambda-engine-bin -- midi
 nix develop -c cargo run -p lambda-engine-bin -- render --show S --input in.wav --output out.wav
+nix develop -c cargo run -p lambda-engine-bin -- plugins check DIR --report report.json
 ```
 
 - `serve` runs until Ctrl-C or SIGTERM. Options: `--data-dir D`, `--port P`
@@ -301,8 +324,11 @@ nix develop -c cargo run -p lambda-engine-bin -- render --show S --input in.wav 
   and refuses the option), `--plugin-workers N` (16 by default) and
   `--qualify PLATFORM:BLOCK:FLOOR_US` (repeat; replaces the default
   qualification table: on Linux the P1 smoke values, on macOS the values
-  measured on 10 November 2026). `serve` prints the qualification table
-  and the plug-in notes. The Setup screen, "Plug-ins", changes the rack
+  measured on 10 November 2026), and `--plugin-costs REPORT` (imports the
+  block times of a `plugins check` JSON report of this machine as imported
+  plug-in costs; `--plugin-costs-force REPORT` takes a report of another
+  machine and marks its costs foreign). `serve` prints the qualification
+  table, the count of imported and learned costs and the plug-in notes. The Setup screen, "Plug-ins", changes the rack
   time of each row and the worker cap too, and "Reset to measured values"
   puts the default rows back; both write the same plug-in settings file.
   The host saves these options in
@@ -319,6 +345,26 @@ nix develop -c cargo run -p lambda-engine-bin -- render --show S --input in.wav 
   network from the next start.
 - `serve --web DIR` serves the web client from `DIR` on the control port
   (not saved). Build `DIR` with `nix build .#lambda-web`; see "Web client".
+- `--fake-preamps N` (on `serve` and the desktop) is a development option:
+  N fake remote preamps with Phonon's ranges on the first N inputs, so
+  the preamp controls can be tried with no hardware (not saved). Make the
+  engine the owner on Setup → "Audio and I/O" → Preamps, and add each
+  preamp to the show there.
+- `serve --phonon-draft on` is a development option: on the Tunnel clock,
+  the host controls Phonon preamps over the Tunnel product channel with
+  Lambda's draft schema, which Tunnel and Phonon have not accepted
+  ([docs/preamp-phonon-draft.md](docs/preamp-phonon-draft.md)). Off by
+  default, not saved; it runs beside `--fake-preamps` and the preamp
+  drivers.
+- Preamp drivers control the preamps of stage boxes from other makers
+  ([docs/preamp-drivers.md](docs/preamp-drivers.md)). A driver is a
+  package folder in `<data directory>/preamp-drivers/<name>/`: its
+  `driver.json` and its program. The host finds a new folder within 2 s.
+  A driver is off until the operator turns it on in Setup, "Preamp
+  drivers", and it runs only while its files are as they were then. A
+  driver is a program with the engine's rights: install only drivers that
+  you trust. `tools/preamp-driver-example` is an example to install and
+  try with no hardware ([its README](tools/preamp-driver-example/README.md)).
 - Under systemd, `serve` reports readiness and sends watchdog keep-alives
   while its control loop runs (`Type=notify`, `WatchdogSec`).
 - `pair` prints a pairing code of the `serve` that runs with the same data
@@ -341,6 +387,12 @@ nix develop -c cargo run -p lambda-engine-bin -- render --show S --input in.wav 
   names for `--midi-output`.
 - `render` runs a show file through the offline engine and writes a 32-bit
   float WAV at the show's rate.
+- `plugins check DIR` checks each plug-in in `DIR` (see "Plug-ins" below).
+  It needs no audio device. Options: `--report FILE` (the JSON report),
+  `--block 32,64,128` (default 64), `--rate 48000|96000` (default 48000),
+  `--blocks N` (default 2000) and `--timeout SECONDS` for each plug-in
+  (default 120). It exits with 0 when the check ran, also when plug-ins
+  failed, and with 1 when it could not run (no folder, no helpers).
 
 **Plug-ins** (Linux and macOS) are installed on the machine, from the
 console or over SSH; there is no remote installer in v1. On Linux, put
@@ -380,6 +432,48 @@ nix build .#plugin-helpers -o result-helpers
 LAMBDA_PLUGIN_HELPERS=$PWD/result-helpers/libexec/lambda \
     nix develop -c cargo run --release -p lambda-engine-bin -- serve
 ```
+
+To check plug-ins before a show, run `lambda-engine plugins check DIR` on
+the folder that holds them, with the engine's helpers
+(`LAMBDA_PLUGIN_HELPERS`, as for `serve`). It scans only `DIR` into a
+temporary data directory, and runs each plug-in class in its own rack,
+with no audio device: the scan result and the quarantine, the load, one
+block of audio, the latency that the plug-in reports, the state size
+(against the show's limit), a state save and restore that must give the
+same output back, the editor (Linux only, on the private display), and
+the worker's time for a block (largest and 99th percentile) at each
+`--block` size. A plug-in that crashes, hangs or fails to load is
+recorded, and the check goes on. It prints a table, for example on the
+test plug-ins (Linux, `--block 32,64,128`):
+
+```text
+Plug-in         Platform  Scan       Load  Audio  Latency  State       Round trip  Editor  Block time max/p99 µs
+ZamComp         native    supported  pass  pass   0        pass 154 B  pass        pass    32: 6/6, 64: 12/8, 128: 10/10
+Lambda Test FX  native    supported  pass  pass   0        pass 115 B  pass        skip    32: 22/6, 64: 16/6, 128: 9/8
+```
+
+`--report FILE` writes the same as JSON (format 1, documented in
+`lambda_host::plugins::check::Report`): the Lambda version, the platform,
+the Superposition revision, and one entry per plug-in with each step's
+`status` (`pass`, `fail` or `skip`) and `detail`. On Linux, Windows
+plug-ins in `DIR` run under Wine when the helpers have the Windows
+worker. Set `SUPERPOSITION_WINE_PREFIX` to the engine's prefix to use its
+licences; without it the check makes a new prefix, which takes a minute.
+On macOS Windows plug-ins are reported as not run.
+
+Admission counts a plug-in's CPU only when the operator imported a
+measured cost for it (at that block size and rate, for the version that
+runs): `serve --plugin-costs REPORT` imports the 99th percentiles of a
+report of this machine (the same CPU model and count; at most 8 MiB and
+4096 plug-ins). A rack then needs its window to hold the floor plus each
+imported cost × 1.25, or the show is refused with the plug-in named. A
+plug-in that runs alone in a rack gets a learned cost from the running
+engine after 20 000 blocks: the lowest of the last 5 sessions. It is
+advisory: it never refuses a show, and the plug-in page warns when the
+rack needs more than its window with it. A plug-in with no cost is
+admitted; the plug-in page says "not measured". Setup, "Plug-ins", lists
+the stored costs and clears them. The page also shows the rack's time for
+a block as a part of its window, and warns above 70 %.
 
 On macOS the system places the plug-in workers (there are no plug-in
 cores), and the default DSP pool leaves one more performance core free
@@ -487,6 +581,93 @@ Verified by tests on Linux (x86_64):
 - Channel direct outputs at the pre-insert, pre-fader and post-fader taps
   play their signal at the declared latency, never panned. The Patch
   screen patches them ("Direct outputs").
+- A change of structure in a running show does not click: an FX with no
+  latency crosses from or to dry over 10 ms (also bypass), and other
+  changes (an FX with latency, a plug-in, a removed channel, a width
+  change) fade the strip 5 ms down and up. Offline renders of each edit
+  keep every sample step within the signal's own (`engine_fades`).
+- LCR and surround buses (package E1 of the faults and console features
+  plan): a bus is mono, stereo, LCR, 5.1, 7.1, 5.1.4 or 7.1.4, one object
+  with N outputs. Offline renders: a mono send on 5.1 plays from C, L, R,
+  Ls or Rs alone at their azimuths, the power sum of a send is 1 over a
+  grid of positions, an LCR send at centre share 0 equals a stereo send
+  bit for bit, a stereo channel lands on L and R, LFE plays only through
+  the send's LFE level, AFL and a send to a stereo bus play the BS.775
+  fold, a compressor on a 5.1 bus links its channel groups, and renders
+  are bit-identical for 1, 2 and 8 workers; the median block time of a
+  7.1.4 show stays under its admitted cost. A plug-in on a surround bus is
+  a placeholder. Not built: dynamics kinds without a key input run their
+  groups unlinked; nobody has listened. An edit that takes a channel's
+  position values away (its last surround send, the bus, the format)
+  also takes their scene values and MIDI bindings.
+- Object positions to a renderer (package E2): the show names object
+  renderers (ADM-OSC v1.0, an IP address and port; Setup, "Object
+  renderers"), and a channel names one object of one renderer (its strip
+  page: direct output, renderer, object number, the position pad and the
+  distance). The host sends each object's position as `/adm/obj/<n>/aed`
+  (the azimuth sign changed to ADM's) and its name, paced as OSC
+  feedback, with a recall's ramp and its exact target last; the host
+  report counts sends and errors per renderer. Tested only with a UDP
+  socket on loopback as the renderer: no real renderer was used.
+- Remote preamps (package F1 of the faults and console features plan),
+  against a fake device only: a show holds a preamp per physical input
+  (gain, pad, phantom, high-pass), and the owner's host pushes gain, pad
+  and high-pass to the device, the change that lowers the level first,
+  each until the device confirms it (else reported "not confirmed"); a
+  target that another controller holds gets nothing. Phantom power
+  switches only on an operator's held press (a transaction of its own),
+  and after a reboot back to the state that the host confirmed; a show
+  load or recall that differs reads "48 V differs". A protected pair is
+  one owner. The host report gives the
+  device's true values, also when it clamps. A recall moves gain and pad
+  only when the safes allow it (a new show keeps preamps safe), never
+  phantom. The strip page has the preamp part (a held press for phantom)
+  and the mixer column reads the gain. Gain compensation (F2): when
+  another controller steps a preamp's gain, an engine that does not own
+  it applies the opposite gain to the input from the exact sample of the
+  step, before every channel that reads it; the host report gives each
+  input's offset, the late ones and the dropped device reports, and the
+  strip page shows gain, offset and trim with "Clear compensation". An
+  offset survives a link outage, clears on a reboot or a route change, and
+  stays within the device's gain span; the engine refuses an input gain
+  outside ±72 dB. A draft Phonon backend (F3) runs
+  against a simulated Phonon on Tunnel's simulated product channel, behind
+  `--phonon-draft on`. Not built: the Core Audio backend (it needs code in
+  `quanta-audio-io` and a Mac), ALSA and AES70; no real device was set,
+  and the Phonon schema is Lambda's draft until Phonon writes its own.
+- Preamp driver packages (the driver packages plan): a stage box family's
+  driver is a program in a folder of the data directory's
+  `preamp-drivers/`, turned on in Setup for the exact content of its
+  files. The host runs each driver that is on as its own process beside
+  the fake device and the Phonon draft, with the rules above for its
+  inputs, a pad's settle time before a raising change, no 48 V re-push
+  without the box's boot number, Offline after 10 s of silence, a restart
+  back-off that stops after 5 starts in a minute, and a move of a preamp
+  to a spare box that takes the ownership with it. Each set has a number,
+  and a value counts as set only from a state whose `done` reaches it, so
+  a box that still shows its old record during a mute confirms nothing.
+  Each start runs a hashed copy of the package, and the host lists, reads
+  and hashes packages on a worker, not on its control thread. A driver
+  preamp is linked to the engine inputs that it feeds on Setup,
+  "Preamps". An independent review found 12 defects and the documents
+  phase 3 gaps; all 15 are fixed, each with a test. Checked
+  on Linux with the example driver (`tools/preamp-driver-example`, one
+  simulated box in the shape of an Allen & Heath DT): each driver rule as
+  a harness session, and the host rules through real driver processes
+  installed as packages of a test's data directory, also from a remote
+  client. UI tests draw the driver list, the link and the move with no
+  window. Not checked: no real box was controlled, no driver for a real
+  box exists, and nothing was built or run on macOS.
+- Output alignment groups: the outputs of a group arrive on the same
+  sample, and a faster group exactly its latency difference earlier; a
+  fixed group latency keeps the group's other outputs bit-identical
+  through an edit inside it, and the capabilities say "over" above it. A
+  monitor bus that takes its sends before the inserts is not padded for
+  them, and a limiter with latency compensation off arrives 72 frames late
+  with nothing else padded (`engine_alignment`, impulse renders). The
+  Patch screen groups outputs; the insert menu switches compensation. A
+  redundant pair compares each group's latency, and an AES67 send over two
+  groups does not run.
 - An FX kind that the engine does not run stays in the show as a
   placeholder: it keeps its settings and passes audio through unchanged.
   The UI shows it as "Not running". The PC engine runs every catalogue
@@ -495,12 +676,26 @@ Verified by tests on Linux (x86_64):
   lists them); on Linux and macOS with the plug-in helpers, plug-ins run
   in racks; elsewhere they are placeholders. On macOS a Windows plug-in is
   a placeholder.
+- Loudness, true-peak and correlation meters of up to 4 metered taps of
+  the show (`spec/dsp/meters.md`): EBU Tech 3341 and 3342 level, gating
+  and range cases, the true peak of a sine at a quarter of the rate, and
+  the correlation of equal, inverted and unrelated sides read within their
+  tolerances, at 48 and 96 kHz. The integrated value survives a plan swap
+  and a client that subscribes again; the stereo copy on the DSP side does
+  not allocate. The Meters screen has a Loudness part with a goniometer,
+  and the main bus column shows its short-term loudness. The limiter has
+  a true-peak mode (Detect). The BS.1770 true-peak table is not checked
+  against the published document.
 - Plug-in racks in the engine, with an in-process fake worker: a rack
   plays at its declared latency (one block plus its reserve), a crash, a
   hang and a latency change beyond the reserve fall back and recover as
   Superposition does, other outputs stay bit-identical, and admission
   refuses rack shows with the reason. The real-time side does not
-  allocate.
+  allocate. The rack report gives the rack's window and its block time
+  (99th percentile and peak of the last second), and admission counts
+  the measured cost of each plug-in that has one (an import of a `plugins
+  check` report, or the running rack of one plug-in); tested with a slow
+  fake worker (`engine_rack_cost`) and an imported report.
 - Plug-in inserts show the plug-in's name. The generic page hides hidden
   parameters, shows the plug-in's own display text with the unit, a toggle
   for an on/off parameter, a snapping slider for a stepped one, and the
@@ -712,13 +907,24 @@ runs comes from the probe stream that `best_path` opens on the same
 device, and whether a workgroup can span a worker process (Superposition
 has no workgroup code).
 
-Known problem (seen on macOS, not checked on Linux, where the worker code
-is the same): plug-in values that a new worker gets before its first
-block do not change the test plug-in. The supervisor writes them while
-the slot is inactive; Superposition flushes them at activation with a
-zero-frame process call, and the DPF plug-in keeps its default. So a
-replacement worker plays the plug-in's defaults until a value changes.
-A state restored into a new worker is not checked.
+Checked on Linux on 13 November 2026, values and states in a new worker
+(`plugins_paced`, Superposition `39f6b9e`): before the fix, a worker that
+replaced a crashed one played the test plug-in's default gain until a
+value changed (first seen on macOS). The supervisor wrote the show's values
+while the slot was off; Superposition sends such values at activation in a
+process call with 0 frames, and the DPF plug-in does not apply them. Now it
+writes them to the active slot, and the first real block delivers them.
+After a crash and after a hang, the new worker plays the show's half gain
+with no second write, and the output fades from the dry level to it with
+no step. A state saved from a worker restores the plug-in in a new rack's
+first worker and in the worker that replaces it after a crash. The show
+keeps Crash and Hang at 1; the new worker gets them before its first
+block, where the test plug-in ignores them, so it does not fail again
+(since 14 November the test reads the new worker's own Crash and Hang
+values, so it shows that the replacement restores them).
+3 tests; they passed in each of 3 runs (about 12 s each, with other builds
+running on the machine). Not checked on macOS since the fix: these tests,
+and the best_path rack runs above.
 
 Not checked on macOS: any audible audio or listening test, device inputs
 and the microphone permission, a device that runs at another rate than the
@@ -760,7 +966,11 @@ Not done:
   loaded machine: the rack ran in the VM, the VM screen and an upload
   worked, and the 10 s without a miss passed in 1 run of 5.
 - macOS: AES67 and Tunnel, Windows plug-ins, plug-in editor windows, AU
-  plug-ins, and the helpers inside an app bundle.
+  plug-ins, and the helpers inside an app bundle. Plug-in CPU on macOS:
+  the workers share cores with the DSP pool, and the DSP budget does not
+  count their time (architecture 5.1, "Not covered by the cost").
+- Plug-in CPU of a plug-in with no measured cost is not counted, and a
+  rack of more plug-ins gives no cost (its one time cannot be split).
 - Distribution: a signed macOS app. The Linux tarball needs a new glibc
   (2.43); a build against an older glibc is not done.
 - The appliance on its hardware (plan phase P3): the disk image, the BIOS and

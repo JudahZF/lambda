@@ -210,7 +210,7 @@ impl Aes67Io {
             engine: self.config.engine,
             found: &found,
         };
-        let wants = streams::plan(&show.aes67, &network);
+        let wants = streams::plan(show, &network);
         self.retire(&wants);
         let mut states = Vec::with_capacity(wants.len());
         for (id, want) in wants {

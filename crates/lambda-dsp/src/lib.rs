@@ -12,20 +12,27 @@
 //!   [`Smoother`], [`db_to_gain`], [`gain_to_db`], [`flush_subnormal`].
 //! - [`generator::Generator`] is the signal generator: sine, white or pink
 //!   noise.
+//! - [`loudness::Loudness`], [`true_peak::TruePeak`] and
+//!   [`correlation::Correlation`] are the meters of the metered taps, for the
+//!   control thread (`spec/dsp/meters.md`).
 //!
 //! `spec/dsp/` is the written contract for every kernel. Units, buffers and
 //! real-time rules follow `docs/architecture.md` sections 3 and 4.
 
 pub mod base;
 mod catalog;
+pub mod correlation;
 mod curve;
 pub mod fx;
 pub mod generator;
 mod kernel;
+pub mod loudness;
 mod math;
 mod meter;
 mod param;
 mod smooth;
+pub mod surround;
+pub mod true_peak;
 
 pub use catalog::{FxFamily, FxKind, UnknownFxKind};
 pub use curve::{Response, Transfer};
@@ -35,3 +42,4 @@ pub use math::{SUBNORMAL_FLOOR, db_to_gain, flush_subnormal, gain_to_db};
 pub use meter::{MAX_METERS, MeterDesc, MeterId, MeterRead};
 pub use param::{ParamDesc, ParamGroup, ParamId, ParamKind, Taper, Unit};
 pub use smooth::{PARAM_RAMP_MS, Smoother};
+pub use surround::{BusFormat, MAX_BUS_CHANNELS};

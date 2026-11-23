@@ -8,6 +8,9 @@
 //! needs a confirmation. "Audio and I/O" lists the devices as clock
 //! sources, with the rate, the block size and the channels; with the AES67
 //! clock it shows the PTP state, the grandmaster and the offset from it.
+//! The remote preamps follow, with the owner switch of each target, the
+//! link of a driver preamp and "Move to…" ([`preamps`]). The installed
+//! preamp driver packages ([`drivers`]) come after the plug-ins.
 //! The host settings ([`host`]) are host requests: the engine name,
 //! workers and budget, the block size, the MIDI inputs and outputs, the network audio
 //! interfaces, a new plug-in scan and a new session. The show library uses show
@@ -19,7 +22,10 @@
 //! update and a running installer, with Restart and Reset. Reset deletes
 //! the plug-ins and licences on C:, so it needs a second click.
 
-mod host;
+mod drivers;
+pub mod host;
+mod preamps;
+mod renderers;
 
 use std::num::NonZeroU16;
 
@@ -82,6 +88,10 @@ pub struct SetupView {
     pub library: ShowLibrary,
     /// The host settings drafts.
     pub host: host::HostView,
+    /// The object renderer form.
+    pub renderers: renderers::RenderersView,
+    /// The open pickers of the preamp list.
+    pub preamps: preamps::PreampsView,
     /// True while the VM section shows the VM screen.
     pub vm_screen: bool,
 }
@@ -126,12 +136,16 @@ impl SetupView {
     pub fn forget_engine(&mut self) {
         // A link can give MIDI messages that came before it was in use.
         self.learning = false;
+        self.osc_port = None;
         self.clock = None;
         self.show_name = None;
         self.save_as = None;
         self.new_show = None;
         self.library = ShowLibrary::default();
         self.host = host::HostView::default();
+        self.renderers = renderers::RenderersView::default();
+        self.preamps = preamps::PreampsView::default();
+        self.vm_screen = false;
     }
 }
 
@@ -202,41 +216,44 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
     };
     learn(cx, show);
     host::ask(cx);
-    host::escape(ui, cx);
-    egui::ScrollArea::vertical()
-        .auto_shrink(false)
-        .show(ui, |ui| {
-            ui.horizontal_top(|ui| {
-                ui.add_space(space::S16);
-                ui.spacing_mut().item_spacing.x = space::S24;
-                ui.vertical(|ui| {
-                    ui.set_width(COLUMN);
-                    engine(ui, cx, show);
-                    vm(ui, cx);
-                });
-                ui.vertical(|ui| {
-                    ui.set_width(COLUMN);
-                    running_show(ui, cx, show);
-                    library(ui, cx, show);
-                    audio_io(ui, cx, show);
-                    osc(ui, cx, show);
-                });
-                ui.vertical(|ui| {
-                    ui.set_width(MIDI_COLUMN);
-                    midi_map(ui, cx, show);
-                    new_binding(ui, cx, show);
-                    host::midi_ports(ui, cx, host::Direction::Inputs);
-                    host::midi_ports(ui, cx, host::Direction::Outputs);
-                });
-                ui.vertical(|ui| {
-                    ui.set_width(COLUMN);
-                    host::network(ui, cx, show);
-                    host::plugins(ui, cx, show);
-                    host::restart(ui, cx);
-                });
+    egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
+        if cx.view.setup.vm_screen && cx.mirror.vm().is_some() {
+            vm_screen_panel(ui, cx);
+            ui.add_space(space::S16);
+        }
+        ui.horizontal_top(|ui| {
+            ui.add_space(space::S16);
+            ui.spacing_mut().item_spacing.x = space::S24;
+            ui.vertical(|ui| {
+                ui.set_width(COLUMN);
+                engine(ui, cx, show);
+                vm(ui, cx);
             });
-            ui.add_space(space::S24);
+            ui.vertical(|ui| {
+                ui.set_width(COLUMN);
+                running_show(ui, cx, show);
+                library(ui, cx, show);
+                audio_io(ui, cx, show);
+                osc(ui, cx, show);
+                renderers::list(ui, cx, show);
+            });
+            ui.vertical(|ui| {
+                ui.set_width(MIDI_COLUMN);
+                midi_map(ui, cx, show);
+                new_binding(ui, cx, show);
+                host::midi_ports(ui, cx, host::Direction::Inputs);
+                host::midi_ports(ui, cx, host::Direction::Outputs);
+            });
+            ui.vertical(|ui| {
+                ui.set_width(COLUMN);
+                host::network(ui, cx, show);
+                host::plugins(ui, cx, show);
+                drivers::list(ui, cx);
+                host::restart(ui, cx);
+            });
         });
+        ui.add_space(space::S24);
+    });
 }
 
 /// Binds the MIDI message that came while learn waits.
@@ -376,6 +393,7 @@ fn engine(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
 /// and runs no other installer). Shows how far the upload is.
 fn install(ui: &mut Ui, cx: &mut Cx<'_>, free: bool) {
     let megabytes = |bytes: u64| bytes.div_ceil(1024 * 1024);
+    let dropped = ui.input(|input| input.raw.dropped_files.first().cloned());
     if let Some(progress) = cx.mirror.install() {
         let line = format!(
             "Sending {}: {} of {} MB",
@@ -385,6 +403,13 @@ fn install(ui: &mut Ui, cx: &mut Cx<'_>, free: bool) {
         );
         note(ui, &line, Token::Text);
         ui.ctx().request_repaint();
+        if dropped.is_some() {
+            cx.commands.push(Command::Note(Notice::Note {
+                title: "Install",
+                line: "An installer is already being sent.".to_owned(),
+                refused: true,
+            }));
+        }
         return;
     }
     note(
@@ -393,7 +418,7 @@ fn install(ui: &mut Ui, cx: &mut Cx<'_>, free: bool) {
          this window. It runs on the VM screen.",
         Token::Dim,
     );
-    let Some(file) = ui.input(|input| input.raw.dropped_files.first().cloned()) else {
+    let Some(file) = dropped else {
         return;
     };
     if !(free && cx.online) {
@@ -411,6 +436,17 @@ fn install(ui: &mut Ui, cx: &mut Cx<'_>, free: bool) {
     let name = (path.as_deref())
         .and_then(|path| Some(path.file_name()?.to_string_lossy().into_owned()))
         .unwrap_or(file.name);
+    let installer_ext = std::path::Path::new(&name)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("msi"));
+    if !installer_ext {
+        cx.commands.push(Command::Note(Notice::Note {
+            title: "Install",
+            line: format!("{name}: only .exe and .msi installers can run in the VM."),
+            refused: true,
+        }));
+        return;
+    }
     let source = match (file.bytes, path) {
         (Some(bytes), _) => InstallSource::Bytes(bytes),
         #[cfg(not(target_arch = "wasm32"))]
@@ -420,9 +456,45 @@ fn install(ui: &mut Ui, cx: &mut Cx<'_>, free: bool) {
     (cx.commands).push(Command::Install(Installer { name, source }));
 }
 
+/// Full-width docked VM screen at the top of Setup so guest desktops,
+/// installers and licence managers show at full resolution.
+fn vm_screen_panel(ui: &mut Ui, cx: &mut Cx<'_>) {
+    let mut take = false;
+    ui.horizontal(|ui| {
+        ui.add_space(space::S16);
+        ui.vertical(|ui| {
+            let width = (ui.available_width() - space::S16).max(COLUMN * 2.0);
+            ui.set_width(width);
+            section(ui, "VM screen");
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = space::S8;
+                if action(ui, "Hide screen", true, true).clicked() {
+                    cx.view.setup.vm_screen = false;
+                }
+                let held = (cx.mirror.picture())
+                    .is_some_and(|picture| picture.shown == Shown::VmScreen && !picture.control);
+                if held && action(ui, "Take control", cx.online, false).clicked() {
+                    take = true;
+                }
+                note(
+                    ui,
+                    "Installers, licence managers and the windows of VM plug-ins. Click it to \
+                     type in it; Esc gives the keys back.",
+                    Token::Dim,
+                );
+            });
+            super::plugin::docked(ui, cx, Shown::VmScreen);
+        });
+    });
+    if take {
+        let open = HostRequest::VmScreen(ScreenRequest::Open);
+        cx.commands.push(Command::Request(Request::Host(open)));
+    }
+}
+
 /// The Windows plug-in VM, on a host that has one: its state, its live
 /// ports, a needed update and a running installer, then Restart and Reset,
-/// the VM screen and the installer drop.
+/// the VM screen toggle and the installer drop.
 fn vm(ui: &mut Ui, cx: &mut Cx<'_>) {
     let Some(report) = cx.mirror.vm() else {
         return;
@@ -436,17 +508,20 @@ fn vm(ui: &mut Ui, cx: &mut Cx<'_>) {
     };
     status(ui, "State", state, token);
     let live = usize::from(report.ports).saturating_sub(report.dead_ports.len());
-    let token = if report.dead_ports.is_empty() {
-        Token::Text
+    let (ports_text, token) = if report.dead_ports.is_empty() {
+        (format!("{live} of {} live", report.ports), Token::Text)
     } else {
-        Token::Warn
+        let dead: Vec<String> = report.dead_ports.iter().map(u16::to_string).collect();
+        (
+            format!(
+                "{live} of {} live (dead: {})",
+                report.ports,
+                dead.join(", ")
+            ),
+            Token::Warn,
+        )
     };
-    status(
-        ui,
-        "Ports",
-        &format!("{live} of {} live", report.ports),
-        token,
-    );
+    status(ui, "Ports", &ports_text, token);
     if report.update_needed {
         note(
             ui,
@@ -476,10 +551,9 @@ fn vm(ui: &mut Ui, cx: &mut Cx<'_>) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S8;
         let shown = cx.view.setup.vm_screen;
-        let label = if shown { "Hide screen" } else { "Show screen" };
-        if action(ui, label, cx.online || shown, shown).clicked() {
-            cx.view.setup.vm_screen = !shown;
-            take = !shown;
+        if !shown && action(ui, "Show screen", cx.online, false).clicked() {
+            cx.view.setup.vm_screen = true;
+            take = true;
         }
         if action(ui, "Restart VM", cx.online, false).clicked() {
             request = Some(VmRequest::Restart);
@@ -496,29 +570,15 @@ fn vm(ui: &mut Ui, cx: &mut Cx<'_>) {
         }
     });
     if let Some(request) = request {
-        cx.commands
-            .push(Command::Request(Request::Host(HostRequest::Vm(request))));
+        host::send_request(cx, host::Group::Vm, HostRequest::Vm(request));
     }
     note(
         ui,
         "VM plug-ins pass dry audio while the VM restarts.",
         Token::Dim,
     );
+    host::outcome(ui, cx, host::Group::Vm);
     install(ui, cx, report.state == VmState::Ready && !report.installing);
-    if cx.view.setup.vm_screen {
-        let held = (cx.mirror.picture())
-            .is_some_and(|picture| picture.shown == Shown::VmScreen && !picture.control);
-        if held && action(ui, "Take control", cx.online, false).clicked() {
-            take = true;
-        }
-        note(
-            ui,
-            "The VM screen: installers, licence managers and the windows of VM plug-ins. \
-             Click it to type in it; Esc gives the keys back.",
-            Token::Dim,
-        );
-        super::plugin::docked(ui, cx, Shown::VmScreen);
-    }
     if take {
         let open = HostRequest::VmScreen(ScreenRequest::Open);
         cx.commands.push(Command::Request(Request::Host(open)));
@@ -914,6 +974,7 @@ fn audio_io(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         "One clock domain per show: the other backend is not available in this show.",
         Token::Dim,
     );
+    preamps::list(ui, cx, show);
 }
 
 /// The confirmation of the clock source that the operator picked: Switch
@@ -1034,6 +1095,12 @@ fn param_text(show: &Show, target: ParamRef) -> (String, String) {
             ChannelParam::Pan => "pan",
             ChannelParam::StereoMode => "stereo mode",
             ChannelParam::StereoWidth => "stereo width",
+            ChannelParam::Azimuth => "azimuth",
+            ChannelParam::Elevation => "elevation",
+            ChannelParam::Divergence => "divergence",
+            ChannelParam::CentreShare => "centre share",
+            ChannelParam::Spread => "spread",
+            ChannelParam::Distance => "distance",
         }
         .to_owned(),
         ParamRef::Bus(_, param) => match param {
@@ -1053,6 +1120,12 @@ fn param_text(show: &Show, target: ParamRef) -> (String, String) {
                 SendParam::Pan => "pan",
                 SendParam::Tap => "tap",
                 SendParam::On => "on",
+                SendParam::Azimuth => "azimuth",
+                SendParam::Elevation => "elevation",
+                SendParam::Divergence => "divergence",
+                SendParam::CentreShare => "centre share",
+                SendParam::Spread => "spread",
+                SendParam::Lfe => "LFE level",
             };
             format!("send to {} {what}", name(ObjectRef::Bus(to)))
         }

@@ -141,7 +141,10 @@ fn going_to_mono_resets_the_stereo_image_and_the_bus_stereo_values() {
     let mut show = example_show();
     let kick = StripRef::Channel(KICK);
     let main = StripRef::Bus(MAIN);
-    assert_eq!(show.bus(MAIN).unwrap().width, Width::Stereo);
+    assert_eq!(
+        show.bus(MAIN).unwrap().format,
+        lambda_dsp::BusFormat::Stereo
+    );
     show.apply(&[set_width(kick, Width::Stereo)]).unwrap();
     show.channels[0].stereo_mode = StereoMode::MidSide;
     show.channels[0].stereo_width = 50.0;
@@ -252,6 +255,7 @@ fn refused_width_changes_leave_the_show_unchanged() {
             tap: DirectTap::PostFader,
         },
         output: IoChannel(7),
+        group: None,
     });
     // Output 3, the pair of Mon at 2, feeds Vox too.
     base.patch.outputs.push(OutputPatch {
@@ -260,6 +264,7 @@ fn refused_width_changes_leave_the_show_unchanged() {
             tap: DirectTap::PreFader,
         },
         output: IoChannel(3),
+        group: None,
     });
     // Vox's source B starts at the last input.
     base.patch.inputs[2].input = last;

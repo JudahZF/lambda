@@ -1,7 +1,8 @@
 # Base strip
 
 Status: **reference contract**, 3 October 2026. Implementation:
-`crates/lambda-dsp/src/base.rs`. These operations have no FX wire code.
+`crates/lambda-dsp/src/base.rs`; the bus formats, the panner and the fold:
+`crates/lambda-dsp/src/surround.rs`. These operations have no FX wire code.
 
 ## Purpose
 
@@ -24,7 +25,7 @@ between `-inf` and a finite value. It selects off explicitly.
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 1 | `trim_db` | Trim | dB | -24 | +24 | 0 | linear | continuous | 10 ms, linear gain |
 | 2 | `polarity_invert` | Polarity invert (mono/left) | none | 0 | 1 | 0 | linear | toggle | none |
-| 3 | `delay_ms` | Alignment delay | ms | 0 | 10 | 0 | linear | continuous | whole-sample quantization, then 5 ms linear tap crossfade |
+| 3 | `delay_ms` | Alignment delay | ms | 0 | 340 | 0 | linear | continuous | whole-sample quantization, then 5 ms linear tap crossfade |
 | 4 | `mute` | Mute | none | 0 | 1 | 0 | linear | toggle | 5 ms, linear gain |
 | 5 | `fader_db` | Fader | dB | -inf | +10 | 0 | linear | continuous | 10 ms, linear gain |
 | 6 | `pan_percent` | Pan or balance | percent | -100 | +100 | 0 | linear | continuous | 20 ms, linear position |
@@ -41,7 +42,7 @@ The direct operations do not have FX parameter IDs. Their controls are:
 | --- | --- | --- | --- |
 | `GainStage` | `set_gain_db(dB)` | -inf..+24 dB; creation chooses its settled initial gain | 10 ms linear gain |
 | `Polarity` | `Normal` / `Inverted` | default normal | immediate sign change |
-| `AlignmentDelay` | `set_delay_samples(n)` | Channel alignment (10 ms ring): 0..480 at 48 kHz, 0..960 at 96 kHz. Bus delay (680 ms ring): 0..32640 at 48 kHz, 0..65280 at 96 kHz. Default 0 | 5 ms linear tap crossfade |
+| `AlignmentDelay` | `set_delay_samples(n)` | Channel alignment, PC engine (340 ms ring): 0..16320 at 48 kHz, 0..32640 at 96 kHz; Qubit role (10 ms ring): 0..480 at 48 kHz, 0..960 at 96 kHz. Bus delay (680 ms ring): 0..32640 at 48 kHz, 0..65280 at 96 kHz. Default 0 | 5 ms linear tap crossfade |
 | `Mute` | `set_muted(bool)` | default false | 5 ms linear gain |
 | `StereoImage` | `set_mode(mode)`, `set_width(w)` | mode L/R, R/L, mono, L/L, R/R or M/S, default L/R; `w` 0..1, default 1 | mode: 5 ms linear crossfade, queued as the alignment delay; width: 20 ms linear |
 | `Pan` | `set_position(p)` | -1..+1; default 0 | 20 ms linear position |
@@ -145,7 +146,8 @@ rates, these lengths are exact integers:
 | Ramp | T | N at 48 kHz | N at 96 kHz |
 | --- | --- | --- | --- |
 | Trim, fader, send gain | 10 ms | 480 | 960 |
-| Mute / unmute | 5 ms | 240 | 480 |
+| Insert bypass crossfade | 10 ms | 480 | 960 |
+| Mute / unmute, strip fade | 5 ms | 240 | 480 |
 | Alignment tap crossfade | 5 ms | 240 | 480 |
 | Pan / balance position | 20 ms | 960 | 1920 |
 
@@ -188,8 +190,16 @@ audio. They are deliberately not represented as a gain ramp or delay.
 
 The Base millisecond control becomes
 `D = floor(clamp(delay_ms,0,Max) * Fs / 1000 + 0.5)` samples, computed in
-`f64`, with `Max` 10 ms for a channel alignment and 680 ms for a bus delay.
-Thus ties round upward. The PC helper `delay_samples(rate, delay_ms, max_ms)`
+`f64`, with `Max` the engine's channel alignment maximum for a channel and
+680 ms for a bus delay. Thus ties round upward.
+
+The channel maximum belongs to the engine, and the engine states it in its
+capabilities (`Capabilities` key 15, in ms; see `spec/protocol.cddl`). The
+PC engine and `Base` run 340 ms (`MAX_ALIGNMENT_MS`). An engine that does
+not state a maximum runs 10 ms: the Qubit role keeps 10 ms and its memory
+size. An engine clamps a larger show value to its own maximum. For every
+value up to 10 ms, both maximums give the same samples, so a show made
+for 10 ms sounds the same on both. The PC helper `delay_samples(rate, delay_ms, max_ms)`
 implements this rule for both the executor and the compiler. It maps NaN to
 zero and clamps infinities to the range endpoints. The Base delay setter
 ignores nonfinite controls. The direct delay API already receives whole samples.
@@ -355,7 +365,8 @@ forbidden for bit-identical worker-count determinism.
 For each source side independently, start `P=0` and update
 `P=max(P,F(abs(x[n])))` for every observed sample. `read_and_reset` returns
 `[left,right]` and clears both peaks to zero. A mono meter's right value is
-always zero. The read occurs between blocks on the engine's scheduled owner,
+always zero. A meter made for N channels (1 to 12, a bus format) keeps one
+peak per channel the same way and reads them in channel order. The read occurs between blocks on the engine's scheduled owner,
 not concurrently with accumulation. There is no decay, window, RMS, dB
 conversion, true-peak oversampling or clamp at 1.0. A value of 1.25 is a valid
 sample peak. Reset also clears both peaks.
@@ -370,7 +381,8 @@ sample peak. Reset also clears both peaks.
 
 **The requested alignment offset is separate from fixed FX latency.** Unlike
 an FX kind, alignment delay is intentionally variable: its settled signal
-offset is `D` frames, 0..480 at 48 kHz and 0..960 at 96 kHz. During a crossfade
+offset is `D` frames, up to the channel maximum (16320 frames at 48 kHz and
+32640 at 96 kHz on the PC engine; 480 and 960 on the Qubit role). During a crossfade
 there are two taps and no single group delay. `Base::latency` reports no fixed
 algorithmic latency.
 
@@ -381,7 +393,9 @@ not recompile the plan. A channel with offset `D` reaches its buses and
 outputs `D` frames after the other paths, as the operator asked; a bus with
 delay `D` plays and sends `D` frames after its sources arrive. The delay
 memory of every bus exists from the plan's start: `680 ms * Fs + 1` samples
-per side. The compiler compensates only fixed FX
+per side. The alignment memory of every channel also exists from the plan's
+start: `Max * Fs + 1` samples per side (on the PC engine 16321 samples,
+65 284 bytes, at 48 kHz and 32641 samples, 130 564 bytes, at 96 kHz). The compiler compensates only fixed FX
 latency (`FxKind::latency`, also while an insert is bypassed), so that every
 output plays at the declared latency. These operations do not insert block
 latency. Ramp duration and crossfade duration are transition times, not
@@ -401,18 +415,20 @@ Meters are independent per side, with no maximum-of-stereo linkage.
 
 These are the width rules of the PC engine compiler
 (`crates/lambda-engine/src/plan`). A Qubit engine MUST follow the same rules.
-A strip (channel or bus) is mono or stereo. A stereo input patch reads two
-consecutive I/O inputs; a stereo output patch writes two consecutive I/O
-outputs.
+A channel is mono or stereo. A bus has a format ([Bus formats](#bus-formats)):
+mono, stereo, or one of the formats with more than two channels, whose rules
+are in that section. This section holds for mono and stereo buses. A stereo
+input patch reads two consecutive I/O inputs; an output patch of a strip
+with N channels writes N consecutive I/O outputs.
 
 Each strip has these taps:
 
 | Tap | Position | Width |
 | --- | --- | --- |
 | Pre-insert | Before the inserts: after trim, polarity, stereo mode and width, and alignment of a channel; after the sum, trim and polarity of a bus | Strip width |
-| Pre-fader (PFL) | After the inserts (and the delay of a bus), before mute | Strip width |
+| Pre-fader (PFL) | After the inserts (and the delay of a bus) and the strip fade (section Structure changes), before mute | Strip width |
 | Post-fader | After mute and fader, before pan | Strip width |
-| Panned (AFL) | After mono pan or stereo balance | Always stereo |
+| Panned (AFL) | After mono pan or stereo balance | Always stereo (a bus with more than two channels has no panned tap: [Bus formats](#bus-formats)) |
 
 Each bus has a **pre-fader point**, for every pre-fader send to it: after
 the inserts (the default) or before the inserts. A pre-fader send to a bus
@@ -516,6 +532,252 @@ the engine also turns every other solo off in the same commit, for every
 sender (a client, MIDI, OSC). A clear request turns every solo off in one
 commit.
 
+## Bus formats
+
+*Added 14 November 2026 (faults and console features plan, package E1).*
+A bus has a format. A channel stays mono or stereo, and an FX kernel stays
+mono or stereo. A bus of any format is one object: one ID, one trim,
+polarity, delay, mute and fader, one place in scenes, layers, DCA groups and
+the output patch.
+
+| Format | Code | Channels, in order |
+| --- | --- | --- |
+| Mono | 1 | M |
+| Stereo | 2 | L R |
+| LCR | 3 | L R C |
+| 5.1 | 6 | L R C LFE Ls Rs |
+| 7.1 | 8 | L R C LFE Lss Rss Lrs Rrs |
+| 5.1.4 | 10 | L R C LFE Ls Rs Ltf Rtf Ltr Rtr |
+| 7.1.4 | 12 | L R C LFE Lss Rss Lrs Rrs Ltf Rtf Ltr Rtr |
+
+The code is the channel count. The order is fixed: an output patch of a bus
+writes its channels in this order to consecutive I/O outputs. A
+**surround bus** is a bus with more than two channels (LCR included).
+
+### Loudspeaker directions
+
+The panner places each channel (except LFE) at a nominal direction.
+Azimuth `a` is in degrees, −180 to +180, 0 at the front, positive to the
+**right** (the ITU tables count positive to the left; the signs below are
+turned). Elevation is in degrees above the ear layer. Source: ITU-R
+BS.2051-3 (05/2022) Table 1 and the tables of Sound Systems B (0+5+0),
+I (0+7+0), D (4+5+0) and J (4+7+0), nominal values; ITU-R BS.775 for the
+5.1 surrounds (110°, inside its 100° to 120° range). Checked against the
+BS.2051-2 and -3 PDFs on 14 November 2026 for the upper layer of System J
+(U±045 and U±135 at 30° elevation); the other values are the same
+recommendation's nominal values from memory.
+
+| Channel | Azimuth | Elevation | Side | Formats |
+| --- | --- | --- | --- | --- |
+| L, R | −30, +30 | 0 | left, right | all but mono |
+| C | 0 | 0 | centre | LCR and up |
+| LFE | none | none | LFE | 5.1 and up |
+| Ls, Rs | −110, +110 | 0 | left, right | 5.1, 5.1.4 |
+| Lss, Rss | −90, +90 | 0 | left, right | 7.1, 7.1.4 |
+| Lrs, Rrs | −135, +135 | 0 | left, right | 7.1, 7.1.4 |
+| Ltf, Rtf | −30, +30 (5.1.4); −45, +45 (7.1.4) | 30 | left, right | 5.1.4, 7.1.4 |
+| Ltr, Rtr | −110, +110 (5.1.4); −135, +135 (7.1.4) | 30 | left, right | 5.1.4, 7.1.4 |
+
+The **ear layer** holds the channels at elevation 0, the **height layer**
+those at 30. LCR's ear layer is L, C, R and is not a ring: L and R are its
+ends. Every other ear layer and every height layer is a ring: its last
+loudspeaker is next to its first across the back.
+
+### Position
+
+A channel has a position, and a send to a surround bus has its own:
+
+| Value | Range | Default | Meaning |
+| --- | --- | --- | --- |
+| Azimuth `a` | −180 to +180° | 0 | The direction of a mono source; of the centre of a stereo source |
+| Elevation `e` | 0 to 90° | 0 | 0 the ear layer; 30 and above the height layer. Ignored by a format with no height layer |
+| Divergence `d` | 0 to 100 % | 0 | How much of the source spreads to the directions 30° to each side |
+| Centre share `c` | 0 to 100 % | 100 | 100: a source between L and R uses C as a loudspeaker; 0: C is not used, and a centred source is a phantom centre on L and R |
+| Spread `w` | 0 to 90° | 30 | A stereo source only: its left side is at `a − w`, its right side at `a + w` |
+
+The engine divides `d` and `c` by 100. Each value ramps in linear value
+over 20 ms with the common ramp rule (the pan ramp). An azimuth ramp is
+linear in degrees and does not wrap: a ramp from +170 to −170 passes the
+front. While every value of a source is settled, its gains do not change.
+
+**Moving positions.** On every format but LCR the panner computes its
+gains once per segment of 16 frames (`PAN_SEGMENT_FRAMES`): at the start
+of a segment the values advance 16 frames (fewer where every ramp ends
+sooner, which ends the segment there), and the gains `g1` of those values
+are computed. Over the `n` frames of the segment each gain moves linearly
+from its value before, `g0`: frame `i` (1 to `n`) uses
+`round_f32(g0 + (g1 − g0) * i / n)`, computed in `f64`, and the last frame
+exactly `g1`. So a settled position has the exact gains of
+[Panner gains](#panner-gains); during a move the power sum may stay below 1
+by the bend of the gain curves over one segment. A segment carries over
+block boundaries. LCR computes its gains on every frame, so it matches a
+stereo bus also while its pan ramps. A width change of the source takes
+the gains of the current values at once. A panner whose gains are not in
+use (a send's own position under follow pan, the channel's copy without
+it) advances its values only.
+
+**Which control.** On a mono or stereo bus nothing of this section acts;
+the pan or balance rules above hold. On an LCR bus the control is the pan
+or balance position `p` (the send's or, with follow pan, the channel's)
+and the centre share `c`; azimuth, elevation, divergence and spread are not
+used. With follow pan the send's own pan still acts, as balance on L and R
+after the send gain, as on a stereo bus (see the LCR row of the table
+below). On every other surround bus the control is the position; the pan is
+not used. **Follow pan.** A post-fader send to a surround bus with follow
+pan on uses the sending channel's pan and position; with follow pan off,
+and for every pre-fader send, it uses its own. A bus that sends to a
+surround bus has no position: its send always uses its own.
+
+### Panner gains
+
+The panner gives one gain `g_k` per channel `k` of the bus, LFE excluded
+(its gain is 0). All arithmetic is `f64`; each gain is rounded once to
+`f32`. A gain vector of one direction on one layer:
+
+**Pair gains.** Let the layer's loudspeakers (with C or without it, see
+below) be sorted by azimuth, `a_0 < a_1 < … < a_(K−1)`. On a ring, bring `a`
+into `[a_0, a_0 + 360)` by adding or subtracting 360, and let the pair after
+`a_(K−1)` be `(a_(K−1), a_0 + 360)`. Find the pair `(a_i, a_j)` with
+`a_i <= a < a_j`. Then
+
+```text
+t   = (a - a_i) / (a_j - a_i)        0 <= t < 1
+g_i = cos(t * pi/2)
+g_j = sin(t * pi/2)
+```
+
+and every other gain of the layer is 0. At `t = 0` the gains are exactly
+`g_i = 1, g_j = 0`. `G(a)` is this vector; `P(a)` is its squares.
+
+**Centre share.** On the ear layer of a format with C: `G_C(a)` is `G(a)`
+with C in the layer, `G_N(a)` without C. The layer power is
+
+```text
+P_c(a) = c * P_C(a) + (1 - c) * P_N(a)
+```
+
+On the height layer, and with no C, `P_c(a) = P(a)`.
+
+**Divergence.**
+
+```text
+P_d(a) = (1 - 2d/3) * P_c(a) + (d/3) * P_c(a - 30) + (d/3) * P_c(a + 30)
+```
+
+At `d = 1` a source at C on 5.1 plays with equal power from L, C and R.
+
+**Elevation.** For a format with a height layer, `h = min(e / 30, 1)`,
+`u = cos(h * pi/2)`, `v = sin(h * pi/2)` (exactly 1 and 0 at `h = 0`, 0 and 1
+at `h = 1`), and
+
+```text
+P = u^2 * P_d,ear(a) + v^2 * P_d,height(a)
+```
+
+Without a height layer, `P = P_d,ear(a)`.
+
+**Gains.** `g_k = sqrt(P_k)`. **Exact terms:** where every weight in the
+sums above is 0 or 1 (for example `d = 0`, `c` 0 or 1, `h` 0 or 1), `g` is
+the one term's gain vector `G`, not the square root of its squares. So a
+source exactly at a loudspeaker's azimuth, with `d = 0` and `h` 0 or 1,
+plays from that loudspeaker alone with gain exactly 1.
+
+**LCR.** The ear layer is L, C, R with the pan position `p` (−1 to +1):
+`G_N` is the mono pan law of [Mono pan and stereo
+balance](#mono-pan-and-stereo-balance) on L and R, bit for bit (C 0), and
+`G_C` is the pair law on the line L, C, R with `t = p + 1` between L and C
+for `p < 0` and `t = p` between C and R for `p >= 0` (at `p = +1`, exactly
+R alone). Then the centre
+share as above. At `c = 0` an LCR bus's L and R get exactly the gains of a
+stereo bus; at `c = 1` and `p = 0` C alone plays, gain exactly 1.
+
+**Power.** Each term is a unit power vector and the weights of each sum add
+to 1, so `sum_k g_k^2 = 1` for every position, up to rounding: within
+`1e-6` of 1 after the rounding of each gain to `f32`.
+
+### Sends to a surround bus
+
+A send reads its tap, passes the strip's mute (taps before the mute), its
+compensation delay and its on/off gate as above. Then, with the send gain
+`G` and the destination channels `y_k`:
+
+| Source | Rule |
+| --- | --- |
+| Mono, into LCR or a surround format | `s = round_f32(x * G)`; for each channel `k` but LFE, `y_k = round_f32(y_k + round_f32(s * g_k))` with the panner gains of the source |
+| Mono or stereo, post-fader with follow pan, into LCR | The order of a stereo bus: for each side and each channel `k`, `q = round_f32(F(x * g_k) * G)` with the channel's panner gains, then `y_k = round_f32(y_k + round_f32(q * b_k))` on L and R with `b` the send pan as balance, and `y_C = round_f32(y_C + q)` on C. At `c = 0`, L and R are bit-identical to the same send into a stereo bus |
+| Stereo, into LCR | The stereo rule into a stereo bus on L and R (send gain, then the position `p` as balance); C gets nothing |
+| Stereo, into another surround format | Each side as a mono source: the left at azimuth `a − w`, the right at `a + w`, with the same `e`, `d` and `c`; the left side's contributions first |
+| Surround bus, into a bus of the same format | Channel for channel, LFE included: `s_k = F(x_k * G)`, then `sum_into(s_k, 1, y_k)`. No pan |
+| Surround bus, into a stereo bus | The [fold](#fold-to-stereo), then the stereo rule (send gain, send pan as balance) |
+| Surround bus, into a mono bus | The fold, then the stereo-to-mono rule: the bus receives `(Lo + Ro) / 2` |
+| Surround bus, into a surround bus of another format | Not valid: validation refuses the show |
+| Mono or stereo bus, into a surround bus | As a channel of its width, with the send's own position |
+
+**LFE.** A send to a format with LFE has an LFE level (dB, −inf to +10,
+default −inf: off) with the 10 ms gain ramp, `L[n]`. The main channels of a
+source reach LFE only through it:
+
+```text
+m = x                                  (mono source)
+m = round_f32(0.5 * round_f32(xL + xR))  (stereo source)
+s = round_f32(m * G)
+y_LFE = round_f32(y_LFE + round_f32(s * L[n]))
+```
+
+The LFE contribution comes after the source's main channels. While `L` is
+settled at 0 (off), it adds nothing. A same-format send carries LFE channel
+for channel and has no LFE level.
+
+### Fold to stereo
+
+A surround bus plays as stereo where a stereo signal is needed: PFL and
+AFL of the bus and its idle-source path on the cue bus, the analyser, the
+metered taps ([meters.md](meters.md)), a side-chain key from the bus, and a
+send from the bus to a stereo or mono bus. The fold is ITU-R BS.775's
+downmix with every surround and height channel at the same gain:
+
+```text
+k  = round_f32(1/sqrt(2)) = 0.7071067690849304
+Lo = L, then for each further channel x of the bus in channel order:
+     C:          Lo = round_f32(Lo + round_f32(k * x))
+     left side:  Lo = round_f32(Lo + round_f32(k * x))
+Ro likewise with R and the right side
+```
+
+LFE is dropped. There is no normalising gain and no flush. A mono fold is
+the stereo-to-mono rule applied to `Lo, Ro`. LCR folds to
+`Lo = L + k·C, Ro = R + k·C`.
+
+### The bus stages of a surround bus
+
+The bus order holds with N channels. Trim, the strip fade, mute and fader
+are linked: one gain per frame on every channel. **Polarity** is one switch
+for the whole bus (the left switch); a surround bus has no right switch.
+The delay runs per channel with a common setting. A surround bus has no
+pan stage: its pan has no effect, and its output signal (outputs, AFL,
+the idle source) is the post-fader tap, as for a mono bus.
+
+**Inserts.** A native FX instance on a surround bus has the stereo width
+in the model. The engine runs it on **channel groups**: each left and right
+pair (L R, Ls Rs, Lss Rss, Lrs Rrs, Ltf Rtf, Ltr Rtr) as a stereo kernel, C
+and LFE each as a mono kernel, every kernel with the same parameters and
+bypass. The groups are consecutive channels in the format's order. Each
+group has its own dry path and bypass crossfade, with one wet share `g[n]`
+for every group. The latency is the kind's; the plan compensates it once.
+A kind that takes a key ([dynamics.md](dynamics.md), "Linked groups") keys
+every group from the same signal, so the groups act as one processor.
+A plug-in on a surround bus is a placeholder: its settings stay, the audio
+passes, it does not run (the worker ABI has two channels).
+
+**Meters.** Each meter of a surround bus has one peak per channel, in the
+format's order (at most 12).
+
+**Capabilities.** An engine states the formats that it runs. An engine that
+states none runs mono and stereo, as the Qubit role. A show with a bus in
+a format that the engine does not run is not admitted; it is never folded
+silently.
+
+
 ## DCA groups and mute groups
 
 A DCA group has a fader `d` (dB, −inf to +10, default 0) and a mute. A
@@ -567,16 +829,18 @@ two reads, and a meter frame gives it in dBFS, `20 log10(P)`; a zero peak is
 | Strip input | Channel: after source selection, before trim. Bus: the summed sources, before the inserts | Strip width |
 | Strip pre-fader | After the inserts, before mute: the pre-fader tap | Strip width |
 | Strip post-fader | After mute and fader: before pan on a mono strip, after balance on a stereo strip | Strip width |
-| Insert input and output | Before and after one insert. A bypassed insert's output is its delayed dry signal. A plug-in insert reads the input and output of its rack | Strip width |
+| Insert input and output | Before and after one insert. A bypassed insert's output is its delayed dry signal once the bypass crossfade ends. A plug-in insert reads the input and output of its rack | Strip width |
 | Cue | The cue bus, after mono, the cue level and dim | Stereo |
+| (Any of the above on a surround bus) | As above | One per channel of the format |
 | Output | Each I/O output channel, as the engine writes it (after the output patch) | One per channel |
 
 The engine computes the cue bus only while an output plays it; otherwise the
 cue meter reads silence. An output channel that no patch entry writes reads
 silence.
 
-The analyser reads the strip taps and the cue bus at the same points. It
-analyses a stereo tap as the mean of its sides, `round_f32(0.5 * round_f32(L
+The analyser reads the strip taps and the cue bus at the same points. A
+tap of a surround bus is its fold to stereo ([Fold to
+stereo](#fold-to-stereo)). It analyses a stereo tap as the mean of its sides, `round_f32(0.5 * round_f32(L
 + R))` per frame. `docs/architecture.md` section 5.2 and `spec/protocol.cddl`
 (`spectrum`) give its bands.
 
@@ -632,6 +896,8 @@ match exactly. Do not shift vectors to hide a latency difference.
 | Ordered sum | Sources [2^24, 1, -2^24] in that order, then [2^24, -2^24, 1], unit gain | CPU results exactly 0 then 1; FPGA arithmetic may differ but each vector MUST use one declared fixed source order and meet its separately declared fixed-point precision budget |
 | Meter | Left peaks -0.75 then 0.5; right 0.2 then -0.9; mono -1.25; read twice and reset | Peak magnitude within 2e-7; second read and reset read exactly [0,0]; mono right exactly zero |
 | Flush | Values of +/-1e-25 in gain output, delay storage and meter input | Exactly zero; no stored subnormal state |
+| Panner gains | Every surround format; the named points of [Panner gains](#panner-gains) (each loudspeaker's azimuth, between pairs, the back of the ring, centre share 0, 50, 100, divergence 0, 50, 100, elevation 0, 15, 30, 60); LCR at `p` −1, −0.5, 0, +0.5, +1. In `panner.cbor` | Gains within `2e-7` of the stored values; exact 0 and 1 where the exact-terms rule applies; LCR at `c = 0` bit-identical to the pan law; power sum within `1e-6` of 1 |
+| Fold | Each surround format; one frame per channel with distinct values. In `panner.cbor` | Within `2e-7` of the stored `Lo, Ro`; LFE has no effect |
 | Block determinism | Mixed trim, polarity, delay, fader and pan automation at fixed sample indices; compare up to 1024-frame blocks with repeated [1,31,480,512] and 1-frame blocks; cut each partition at the control indices | PC output and meter peaks bit-identical; FPGA output independent of block splits within its precision tolerance |
 
 The `2^24` summing vector documents CPU rounding, not a requirement that the
@@ -641,6 +907,72 @@ precision; this helper cannot set a graph-wide precision budget. There is no
 allocation-checking allocator in this module because the workspace forbids
 unsafe code. The engine's allocation-checking tests cover these operations.
 
-An insert's bypass runs both the kernel and its latency-matched dry path on
-every block. Bypass selects the delayed dry output. It does not freeze or
-reset histories or parameter smoothers.
+## Insert bypass
+
+An insert runs its kernel and its latency-matched dry path on every block,
+bypassed or not. Bypass does not freeze or reset either history or any
+parameter smoother, and a bypassed insert keeps its latency.
+
+The output is a crossfade with the wet share `g`:
+
+```text
+y[n] = F(w[n] * g[n] + d[n] * (1 - g[n]))
+```
+
+`w` is the kernel's output, `d` the dry path (the input delayed by the
+kernel's latency) and `F` the flush. `g` is a linear ramp with the common
+ramp rule (section Linear ramps) over 10 ms: target 1 while the insert is
+not bypassed, 0 while it is. One `g[n]` acts on both sides of a frame. While
+`g` is settled at 1 the output is `w`, and at 0 it is `d`, bit for bit: a
+steady insert plays as a hard select did. A toggle during a ramp starts a
+full 10 ms ramp from the current `g`. Each sample is evaluated in `f32`.
+
+A plug-in rack applies the same rule to its whole output, with `d` the
+rack's dry signal delayed to the declared latency: `g` goes to 0 while every
+plug-in of the rack is bypassed. The bypass of a single plug-in is the
+plug-in's own: the worker receives it as an event.
+
+Before 13 November 2026 the PC engine selected `d` at once (decision 1 of
+the faults and console features plan). Only the 10 ms after a toggle
+differ.
+
+## Structure changes
+
+A structure change (an FX enabled, disabled, added, removed or moved; a
+strip added or removed; a width change; a send, an output patch entry or
+a side-chain key added, removed or changed; a pre-fader point) makes a
+new plan (a change of a bus's format is a width change). The PC engine
+makes it click-free with the rules below; a Qubit
+engine SHOULD follow them.
+
+- **Inserts with no latency.** A new instance of a kind with no latency
+  starts at `g = 0` and crosses to wet with the bypass rule. One that goes
+  crosses to dry first (`g` to 0 over 10 ms, whatever its bypass), so a
+  reverb tail fades and is not cut; then the new plan takes effect.
+- **The strip fade.** Each strip has one more ramp, with the mute rule
+  (5 ms, linear, `y = F(x*M)`, stereo-linked), after the inserts and the
+  delay of a bus, before the pre-fader tap. So every send, direct output,
+  key and solo after the inserts follows it. It also acts on the
+  pre-insert tap when the change reaches that tap (a new strip, a width
+  change, or a delay that reads that tap and starts empty). Every other
+  change of a strip's path uses it: an FX with latency or a plug-in comes
+  or goes, an FX moves, the strip is removed or changes width, or a delay
+  that reads the strip (a bus source, an output, a cue source) changes its
+  memory size and starts empty, a send changes between the pre-insert tap
+  and the tap after the inserts (then the fade acts on the pre-insert tap
+  too), or the side-chain key of an instance of the strip changes. The
+  old plan fades the strip to 0. The new plan takes effect when every
+  delay after the fade that it drops holds only silence. The new path stays at 0 until its new delays (its insert
+  latency, a new alignment or bus delay) are full, then fades to 1.
+- **New and removed paths.** A new bus source and a new output patch
+  entry apply one more 5 ms ramp from 0 to 1 (the mute rule) at the input
+  of their delay, so the delay fills with silence first. A bus source that
+  the new plan leaves out closes its on/off gate (the 5 ms mute ramp after
+  its delay) before the new plan takes effect. An output entry that the
+  new plan leaves out ramps to 0 at the input of its delay, and the new
+  plan takes effect when that delay holds only silence.
+- **Keys.** A new key delay starts empty. Until it holds only key, the
+  instance's detector reads the instance's own input, as with no key.
+
+While these ramps are settled at unity they pass samples unchanged, so a
+show with no structure change renders as before, bit for bit.

@@ -33,6 +33,11 @@ pub struct TemplateFx {
     /// plug-in data, and both types use key 4 for this flag.
     #[cbor(n(4), default, skip_if = "std::ops::Not::not")]
     pub disabled: bool,
+    /// Key 5: true if the new FX instance has latency compensation off
+    /// ([`FxInstance::uncompensated`]). Absent while false; `preset-fx`
+    /// uses the same key.
+    #[cbor(n(5), default, skip_if = "std::ops::Not::not")]
+    pub uncompensated: bool,
 }
 
 /// A named list of insert contents, for example HPF, gate, 4-band EQ and
@@ -54,8 +59,8 @@ pub struct ChannelTemplate {
 
 impl ChannelTemplate {
     /// The edits that add `channel` at position `at` and fill its inserts
-    /// from this template, each FX instance bypassed and disabled as its
-    /// template position says. `new_id` makes the ID of each new FX instance.
+    /// from this template, each FX instance bypassed, disabled and
+    /// compensated as its template position says. `new_id` makes the ID of each new FX instance.
     /// The channel's own inserts must be empty.
     ///
     /// # Errors
@@ -84,6 +89,7 @@ impl ChannelTemplate {
             fx.params.0.extend(&content.params.0);
             fx.bypass = content.bypass;
             fx.disabled = content.disabled;
+            fx.uncompensated = content.uncompensated;
             edits.push(Edit::CreateFx {
                 fx,
                 slot: InsertSlot { strip, index },

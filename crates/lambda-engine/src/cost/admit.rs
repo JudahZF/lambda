@@ -2,14 +2,17 @@
 
 use std::time::Duration;
 
-use lambda_dsp::Width;
-use lambda_model::{BusProfile, ClockSource, ObjectRef, OutputSource, Show, channel_count};
+use lambda_model::{
+    BusFormat, BusProfile, ClockSource, ObjectRef, OutputSource, Show, channel_count,
+    format_channels,
+};
 use lambda_protocol::{DspLoad, Limit, Reason};
 
-use super::{BUS_PROFILES, CostModel, Policy, TaskCost, WorkerChoice};
+use super::{BUS_FORMATS, BUS_PROFILES, CostModel, Policy, TaskCost, WorkerChoice};
 use crate::plan::{BlockFrames, Layout, PlanConfig, RackPlan};
 use crate::rack::{
-    MAX_RACK_FRAMES, MAX_RACK_PLUGINS, MAX_RACKS, RackRules, RuntimeKind, hop_margin,
+    COST_MARGIN_PERCENT, MAX_RACK_FRAMES, MAX_RACK_PLUGINS, MAX_RACKS, RackRules, RuntimeKind,
+    hop_margin,
 };
 
 /// An admitted plan: its worker count and schedule bound.
@@ -59,7 +62,7 @@ pub fn admit(
     policy: &Policy,
     aes67: bool,
 ) -> Result<Admission, Vec<Reason>> {
-    let mut reasons = check_caps(show, *plan, BUS_PROFILES, aes67);
+    let mut reasons = check_caps(show, *plan, BUS_PROFILES, BUS_FORMATS, aes67);
     let budget_ns = u64::try_from(plan.period().as_nanos() * u128::from(policy.budget.get()) / 100)
         .unwrap_or(u64::MAX);
     let layers = layer_costs(costs, model);
@@ -142,12 +145,20 @@ fn layer_costs(costs: &[Vec<TaskCost>], model: &CostModel) -> Vec<(u64, u64)> {
 /// layout has none. Control thread.
 ///
 /// Rack reasons follow the others, in this order: block size, rack count,
-/// plug-ins per rack, platform qualification, worker window, worker
-/// processes, VM ports, plug-in cores. A rack's window is one block period
-/// less the schedule bound up to the end of its layer, at the admitted
-/// worker count; it is checked only when the DSP budget fits. Admission
-/// stores it in the rack's plan ([`RackPlan::window`]): the lane's read
-/// deadline uses the same value.
+/// plug-ins per rack, platform qualification, worker window or plug-in
+/// cost, worker processes, VM ports, plug-in cores. A rack's window is one
+/// block period less the schedule bound up to the end of its layer, at the
+/// admitted worker count; it is checked only when the DSP budget fits.
+/// Admission stores it in the rack's plan ([`RackPlan::window`]): the
+/// lane's read deadline uses the same value.
+///
+/// The window must hold `(segments − 1) × hop margin + floor`
+/// ([`Limit::RackWindow`]), and also the imported costs of the rack's
+/// plug-ins ([`RackRules::costs`], under the version that the host runs)
+/// × [`COST_MARGIN_PERCENT`] ([`Limit::PluginCost`], with the measured
+/// plug-ins as its objects). A plug-in with no imported cost adds nothing;
+/// admission lists it in [`RackPlan::unmeasured`]. A learned cost never
+/// reaches the rules: it is advisory.
 ///
 /// Each check uses the rack's runtime ([`RackPlan::runtime`]):
 ///
@@ -178,7 +189,7 @@ pub(crate) fn admit_layout(
         return admitted;
     };
     let workers = admitted.as_ref().ok().map(|admission| admission.workers);
-    let rack_reasons = check_racks(layout, model, workers, rules);
+    let rack_reasons = check_racks(show, layout, model, workers, rules);
     match admitted {
         Ok(admission) if rack_reasons.is_empty() => Ok(admission),
         Ok(_) => Err(rack_reasons),
@@ -190,6 +201,7 @@ pub(crate) fn admit_layout(
 }
 
 fn check_racks(
+    show: &Show,
     layout: &mut Layout,
     model: &CostModel,
     workers: Option<usize>,
@@ -229,7 +241,7 @@ fn check_racks(
             objects: objects([rack]),
         });
     }
-    check_windows(layout, model, workers, rules, &mut reasons);
+    check_windows(show, layout, model, workers, rules, &mut reasons);
     let segments: usize = (layout.racks.iter().filter(linux))
         .map(RackPlan::segments)
         .sum();
@@ -265,6 +277,7 @@ fn check_racks(
 /// each rack's window ([`RackPlan::window`]) when the DSP budget fits
 /// (`workers` is some).
 fn check_windows(
+    show: &Show,
     layout: &mut Layout,
     model: &CostModel,
     workers: Option<usize>,
@@ -302,19 +315,15 @@ fn check_windows(
             continue;
         };
         let hops = u32::try_from(rack.segments() - 1).unwrap_or(u32::MAX);
-        let needed = u64::try_from((hop * hops + floor).as_nanos()).unwrap_or(u64::MAX);
-        let window = u64::try_from(period.as_nanos())
-            .unwrap_or(u64::MAX)
-            .saturating_sub(end);
-        rack.window = Duration::from_nanos(window);
-        if window < needed {
-            reasons.push(Reason {
-                limit: Limit::RackWindow,
-                needed,
-                available: window,
-                objects: objects([&*rack]),
-            });
-        }
+        let window = period.saturating_sub(Duration::from_nanos(end));
+        reasons.extend(check_window(
+            show,
+            rack,
+            rules,
+            plan,
+            window,
+            hop * hops + floor,
+        ));
     }
 }
 
@@ -323,6 +332,61 @@ fn objects<'a>(racks: impl IntoIterator<Item = &'a RackPlan>) -> Vec<ObjectRef> 
     (racks.into_iter())
         .flat_map(|rack| rack.ids.iter().map(|id| ObjectRef::Fx(*id)))
         .collect()
+}
+
+/// Sets the `window` of `rack`, checks that it holds `needed` (the hop
+/// margins and the floor) and then also the imported costs of its plug-ins
+/// at the plan's block size and rate, with the margin
+/// ([`COST_MARGIN_PERCENT`]). Sets [`RackPlan::unmeasured`] to the
+/// plug-ins with no cost. A disabled plug-in (a slot that is off) does no
+/// processing, so it has no cost and is not unmeasured.
+fn check_window(
+    show: &Show,
+    rack: &mut RackPlan,
+    rules: &RackRules,
+    plan: PlanConfig,
+    window: Duration,
+    needed: Duration,
+) -> Option<Reason> {
+    let mut cost = Duration::ZERO;
+    let mut measured = Vec::new();
+    rack.unmeasured.clear();
+    let vm = rack.runtime.kind == RuntimeKind::Vm;
+    let on = (rack.ids.iter().zip(&rack.off)).filter(|(_, off)| !**off);
+    for (&id, _) in on {
+        let stored = (show.fx(id).ok())
+            .and_then(|fx| fx.plugin.as_deref())
+            .and_then(|data| rules.cost(&data.plugin, vm, plan.block, plan.rate));
+        match stored {
+            Some(time) => {
+                cost = cost.saturating_add(time);
+                measured.push(ObjectRef::Fx(id));
+            }
+            None => rack.unmeasured.push(id),
+        }
+    }
+    let cost = cost
+        .checked_mul(COST_MARGIN_PERCENT)
+        .map_or(Duration::MAX, |cost| cost / 100);
+    rack.window = window;
+    let nanos = |time: Duration| u64::try_from(time.as_nanos()).unwrap_or(u64::MAX);
+    let (needed, available) = (nanos(needed), nanos(window));
+    let with_cost = needed.saturating_add(nanos(cost));
+    if available < needed {
+        Some(Reason {
+            limit: Limit::RackWindow,
+            needed,
+            available,
+            objects: rack.ids.iter().map(|id| ObjectRef::Fx(*id)).collect(),
+        })
+    } else {
+        (available < with_cost).then_some(Reason {
+            limit: Limit::PluginCost,
+            needed: with_cost,
+            available,
+            objects: measured,
+        })
+    }
 }
 
 /// The window floor of `rack` at `block`: the largest floor of its
@@ -343,6 +407,7 @@ fn check_caps(
     show: &Show,
     plan: PlanConfig,
     bus_profiles: &[BusProfile],
+    bus_formats: &[BusFormat],
     aes67: bool,
 ) -> Vec<Reason> {
     let mut reasons = Vec::new();
@@ -363,11 +428,29 @@ fn check_caps(
         });
     }
     check_patch(show, plan, &mut reasons);
+    // A format that the engine does not run is refused, never folded.
+    let largest = bus_formats
+        .iter()
+        .map(|format| format.code())
+        .max()
+        .unwrap_or(0);
+    for bus in show
+        .buses
+        .iter()
+        .filter(|bus| !bus_formats.contains(&bus.format))
+    {
+        reasons.push(Reason {
+            limit: Limit::BusFormat,
+            needed: u64::from(bus.format.code()),
+            available: u64::from(largest),
+            objects: vec![ObjectRef::Bus(bus.id)],
+        });
+    }
     for bus in &show.buses {
         let inputs = show
             .strips()
             .filter(|strip| strip.sends().iter().any(|send| send.bus == bus.id))
-            .map(|strip| u64::from(channel_count(strip.width())))
+            .map(|strip| u64::from(strip.channels()))
             .fold(0, u64::saturating_add);
         let supported = bus_profiles.contains(&bus.profile);
         let available = if supported {
@@ -401,7 +484,7 @@ fn check_patch(show: &Show, plan: PlanConfig, reasons: &mut Vec<Reason>) {
             check_io(
                 reasons,
                 patch.input.0,
-                channel.width,
+                channel_count(channel.width),
                 plan.io.inputs,
                 Some(ObjectRef::Channel(channel.id)),
             );
@@ -414,25 +497,19 @@ fn check_patch(show: &Show, plan: PlanConfig, reasons: &mut Vec<Reason>) {
                     check_io(
                         reasons,
                         patch.output.0,
-                        bus.width,
+                        format_channels(bus.format),
                         plan.io.outputs,
                         Some(ObjectRef::Bus(id)),
                     );
                 }
             }
-            OutputSource::Cue => check_io(
-                reasons,
-                patch.output.0,
-                Width::Stereo,
-                plan.io.outputs,
-                None,
-            ),
+            OutputSource::Cue => check_io(reasons, patch.output.0, 2, plan.io.outputs, None),
             OutputSource::Direct { channel, .. } => {
                 if let Ok(channel) = show.channel(channel) {
                     check_io(
                         reasons,
                         patch.output.0,
-                        channel.width,
+                        channel_count(channel.width),
                         plan.io.outputs,
                         Some(ObjectRef::Channel(channel.id)),
                     );
@@ -445,11 +522,11 @@ fn check_patch(show: &Show, plan: PlanConfig, reasons: &mut Vec<Reason>) {
 fn check_io(
     reasons: &mut Vec<Reason>,
     first: u16,
-    width: Width,
+    channels: u16,
     available: u16,
     object: Option<ObjectRef>,
 ) {
-    let needed = u64::from(first) + u64::from(channel_count(width));
+    let needed = u64::from(first) + u64::from(channels);
     if needed > u64::from(available) {
         reasons.push(Reason {
             limit: Limit::IoChannels,
@@ -465,7 +542,7 @@ mod tests {
     use std::collections::HashMap;
     use std::num::NonZeroU16;
 
-    use lambda_dsp::SampleRate;
+    use lambda_dsp::{SampleRate, Width};
     use lambda_model::{
         Bus, BusId, BusPreset, BusSend, Channel, ChannelId, ClockSource, InputPatch, IoChannel,
         OutputPatch, ShowId, SourceSide, Tap,
@@ -630,10 +707,11 @@ mod tests {
         show.patch.outputs.push(OutputPatch {
             source: OutputSource::Bus(bus.id),
             output: IoChannel(u16::MAX),
+            group: None,
         });
         let bus_id = bus.id;
         show.buses.push(bus);
-        let reasons = check_caps(&show, plan, BUS_PROFILES, true);
+        let reasons = check_caps(&show, plan, BUS_PROFILES, BUS_FORMATS, true);
         assert_eq!(
             reasons
                 .iter()
@@ -658,6 +736,35 @@ mod tests {
         assert_eq!(live, reasons);
     }
 
+    /// An engine that does not run a bus format refuses the show with the
+    /// format reason, naming the bus (decision 9: never a silent fold);
+    /// an engine that runs it admits the format.
+    #[test]
+    fn a_format_that_the_engine_does_not_run_is_refused() {
+        let (mut show, plan, _) = setup();
+        let bus = Bus::new(
+            BusId::generate(),
+            BusPreset::Main,
+            lambda_dsp::BusFormat::Surround51,
+            BusProfile::In32,
+        );
+        let bus_id = bus.id;
+        show.buses.push(bus);
+        let stereo_only = [lambda_dsp::BusFormat::Mono, lambda_dsp::BusFormat::Stereo];
+        let reasons = check_caps(&show, plan, BUS_PROFILES, &stereo_only, true);
+        assert_eq!(
+            reasons,
+            [Reason {
+                limit: Limit::BusFormat,
+                needed: 6,
+                available: 2,
+                objects: vec![ObjectRef::Bus(bus_id)],
+            }]
+        );
+        let every = lambda_dsp::BusFormat::ALL;
+        assert!(check_caps(&show, plan, BUS_PROFILES, &every, true).is_empty());
+    }
+
     #[test]
     fn stereo_patch_endpoints_and_bus_profile_boundaries_are_exact() {
         let (mut show, plan, policy) = setup();
@@ -677,6 +784,7 @@ mod tests {
         show.patch.outputs.push(OutputPatch {
             source: OutputSource::Cue,
             output: IoChannel(0),
+            group: None,
         });
         for _ in 0..16 {
             let mut source = channel.clone();

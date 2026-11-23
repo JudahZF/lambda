@@ -1,5 +1,6 @@
 //! The patch: backend I/O channels to channel sources, and buses, the cue
-//! bus and channel direct outputs to output channels.
+//! bus and channel direct outputs to output channels; and the output
+//! alignment groups.
 //!
 //! The I/O channels are those of the active backend: the channels of the
 //! local device, of the engine's Tunnel input and output endpoints, or of
@@ -8,7 +9,7 @@
 
 use minicbor::{Decode, Encode};
 
-use crate::id::{BusId, ChannelId};
+use crate::id::{AlignmentGroupId, BusId, ChannelId};
 use crate::strip::SourceSide;
 
 /// A 0-based input or output channel of the active backend. CDDL
@@ -88,6 +89,47 @@ pub struct OutputPatch {
     /// next one. One output channel has at most one source.
     #[n(1)]
     pub output: IoChannel,
+    /// Key 2: the alignment group of the output, or `None`: the default
+    /// group. Absent in the document for the default group.
+    #[n(2)]
+    pub group: Option<AlignmentGroupId>,
+}
+
+impl OutputPatch {
+    /// An output of `source` from `output`, in the default group.
+    pub const fn new(source: OutputSource, output: IoChannel) -> Self {
+        Self {
+            source,
+            output,
+            group: None,
+        }
+    }
+}
+
+/// The most alignment groups that a show holds, beside the default group.
+pub const MAX_ALIGNMENT_GROUPS: usize = 16;
+
+/// The largest fixed latency of an alignment group, in µs: 100 ms.
+pub const MAX_FIXED_LATENCY_US: u32 = 100_000;
+
+/// A named set of outputs that the engine aligns among themselves
+/// (architecture section 5, "Alignment groups"). Outputs name their group
+/// ([`OutputPatch::group`]). CDDL `alignment-group`.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct AlignmentGroup {
+    /// Key 0: the ID.
+    #[n(0)]
+    pub id: AlignmentGroupId,
+    /// Key 1: the operator name.
+    #[n(1)]
+    pub name: String,
+    /// Key 2: the fixed latency of the group, in µs, at most
+    /// [`MAX_FIXED_LATENCY_US`], or `None`: automatic. It covers the one
+    /// block of engine latency and the compensated path, not the AES67
+    /// receive delay.
+    #[n(2)]
+    pub fixed_us: Option<u32>,
 }
 
 /// The patch of a show. CDDL `patch`.
@@ -100,4 +142,29 @@ pub struct Patch {
     /// Key 1: the outputs.
     #[n(1)]
     pub outputs: Vec<OutputPatch>,
+    /// Key 2: the alignment groups, in operator order, at most
+    /// [`MAX_ALIGNMENT_GROUPS`]. An output that names none is in the
+    /// default group. Absent in the document while empty.
+    #[cbor(n(2), skip_if = "Vec::is_empty")]
+    pub groups: Vec<AlignmentGroup>,
+    /// Key 3: the fixed latency of the default group, in µs, as
+    /// [`AlignmentGroup::fixed_us`]. Absent: automatic.
+    #[n(3)]
+    pub default_fixed_us: Option<u32>,
+}
+
+impl Patch {
+    /// The alignment group `id`.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::ModelError::NotFound`] if the patch has no such group.
+    pub fn group(&self, id: AlignmentGroupId) -> Result<&AlignmentGroup, crate::ModelError> {
+        self.groups
+            .iter()
+            .find(|group| group.id == id)
+            .ok_or(crate::ModelError::NotFound(
+                crate::ObjectRef::AlignmentGroup(id),
+            ))
+    }
 }

@@ -1,9 +1,13 @@
 //! Engine capabilities: what an engine runs and what it admits.
 
-use lambda_model::{BusProfile, DirectTap, FxId, FxKind, PacketTime, SampleRate};
+use lambda_model::{
+    AlignmentGroupId, BusFormat, BusProfile, DirectTap, FxId, FxKind, PacketTime, RendererProtocol,
+    SampleRate,
+};
 use minicbor::{Decode, Encode};
 
 use crate::editor::EditorMode;
+use crate::loudness::LoudnessSupport;
 
 /// The kind of engine. CDDL `engine-kind`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
@@ -162,7 +166,8 @@ pub struct Capabilities {
     /// Key 2: the block size, in frames.
     #[n(2)]
     pub block_frames: u16,
-    /// Key 3: the declared engine latency, input to output, in samples.
+    /// Key 3: the declared engine latency, input to output, in samples:
+    /// the largest latency of the alignment groups ([`Capabilities::groups`]).
     /// With the AES67 clock it includes the receive delay D.
     /// Path alignment and Tunnel flow budgets use it.
     #[n(3)]
@@ -206,6 +211,145 @@ pub struct Capabilities {
     /// ([`crate::PluginRequest::OpenEditor`]). Absent: it does not.
     #[n(14)]
     pub plugin_editors: Option<EditorMode>,
+    /// Key 15: the largest channel alignment delay that the engine runs, in
+    /// ms. The engine clamps a larger show value to it. Absent:
+    /// [`DEFAULT_CHANNEL_DELAY_MS`], as on the Qubit role.
+    #[cbor(n(15), with = "channel_delay", has_nil)]
+    pub max_channel_delay_ms: f32,
+    /// Key 20: how the engine meters the metered taps of the show
+    /// (loudness, true peak, correlation, goniometer). Absent: it does
+    /// not, as on the Qubit role; the show keeps its taps.
+    #[n(20)]
+    pub loudness: Option<LoudnessSupport>,
+    /// Key 16: the latency of each output alignment group, the default
+    /// group first, then the show's groups in order. Empty: the engine has
+    /// no alignment groups, and every output plays at key 3.
+    #[cbor(n(16), default, skip_if = "Vec::is_empty")]
+    pub groups: Vec<GroupLatency>,
+    /// Key 41: the bus formats that the engine runs (`spec/dsp/base.md`,
+    /// "Bus formats"). Absent: mono and stereo, as on the Qubit role. A
+    /// show with a bus in another format is not admitted
+    /// ([`crate::Limit::BusFormat`]).
+    #[cbor(n(41), with = "bus_formats", has_nil)]
+    pub bus_formats: Vec<BusFormat>,
+    /// Key 62: the renderer protocols that the engine's host sends object
+    /// positions in. Empty (absent): it sends none, as on the Qubit role;
+    /// the show keeps its renderers and objects.
+    #[cbor(n(62), default, skip_if = "Vec::is_empty")]
+    pub renderers: Vec<RendererProtocol>,
+}
+
+/// The formats of an engine that states none: mono and stereo.
+pub const DEFAULT_BUS_FORMATS: [BusFormat; 2] = [BusFormat::Mono, BusFormat::Stereo];
+
+/// Codec for [`Capabilities::bus_formats`]: an array of format codes. The
+/// key is left out while it holds [`DEFAULT_BUS_FORMATS`]; a missing key
+/// decodes as them.
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    clippy::ptr_arg,
+    reason = "the derive passes the field by reference"
+)]
+mod bus_formats {
+    use lambda_model::BusFormat;
+    use minicbor::decode::{self, Decoder};
+    use minicbor::encode::{self, Encoder, Write};
+
+    use super::DEFAULT_BUS_FORMATS;
+
+    pub fn encode<Ctx, W: Write>(
+        formats: &Vec<BusFormat>,
+        e: &mut Encoder<W>,
+        _: &mut Ctx,
+    ) -> Result<(), encode::Error<W::Error>> {
+        e.array(formats.len() as u64)?;
+        for format in formats {
+            e.u8(format.code())?;
+        }
+        Ok(())
+    }
+
+    pub fn decode<Ctx>(d: &mut Decoder<'_>, _: &mut Ctx) -> Result<Vec<BusFormat>, decode::Error> {
+        let mut formats = Vec::new();
+        for code in d.array_iter::<u8>()? {
+            let code = code?;
+            formats.push(
+                BusFormat::from_code(code)
+                    .ok_or_else(|| decode::Error::unknown_variant(i64::from(code)))?,
+            );
+        }
+        Ok(formats)
+    }
+
+    #[allow(clippy::unnecessary_wraps, reason = "the derive needs this signature")]
+    pub fn nil() -> Option<Vec<BusFormat>> {
+        Some(DEFAULT_BUS_FORMATS.to_vec())
+    }
+
+    pub fn is_nil(formats: &Vec<BusFormat>) -> bool {
+        formats[..] == DEFAULT_BUS_FORMATS
+    }
+}
+
+/// The latency of one output alignment group. CDDL `group-latency`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct GroupLatency {
+    /// Key 0: the group, or `None`: the default group.
+    #[n(0)]
+    pub group: Option<AlignmentGroupId>,
+    /// Key 1: the latency that the group's outputs play at, input to
+    /// output, in samples, as [`Capabilities::latency`].
+    #[n(1)]
+    pub latency: u32,
+    /// Key 2: the fixed latency of the group, in samples, with the AES67
+    /// receive delay as key 1. Absent: automatic.
+    #[n(2)]
+    pub fixed: Option<u32>,
+    /// Key 3: true if the longest path of the group is over its fixed
+    /// latency: the group plays at `latency`, more than `fixed`. Absent
+    /// while false.
+    #[cbor(n(3), default, skip_if = "std::ops::Not::not")]
+    pub over: bool,
+}
+
+/// The largest channel alignment delay of an engine that does not state one
+/// ([`Capabilities::max_channel_delay_ms`]), in ms.
+pub const DEFAULT_CHANNEL_DELAY_MS: f32 = 10.0;
+
+/// Codec for [`Capabilities::max_channel_delay_ms`]: the key is left out at
+/// [`DEFAULT_CHANNEL_DELAY_MS`], and a missing key decodes as it.
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "the derive passes the field by reference"
+)]
+mod channel_delay {
+    use lambda_model::cbor::float;
+    use minicbor::decode::{Decoder, Error as DecodeError};
+    use minicbor::encode::{Encoder, Error as EncodeError, Write};
+
+    use super::DEFAULT_CHANNEL_DELAY_MS;
+
+    pub fn encode<Ctx, W: Write>(
+        value: &f32,
+        e: &mut Encoder<W>,
+        ctx: &mut Ctx,
+    ) -> Result<(), EncodeError<W::Error>> {
+        float::encode(value, e, ctx)
+    }
+
+    pub fn decode<Ctx>(d: &mut Decoder<'_>, ctx: &mut Ctx) -> Result<f32, DecodeError> {
+        float::decode(d, ctx)
+    }
+
+    #[allow(clippy::unnecessary_wraps, reason = "the derive needs this signature")]
+    pub const fn nil() -> Option<f32> {
+        Some(DEFAULT_CHANNEL_DELAY_MS)
+    }
+
+    pub fn is_nil(value: &f32) -> bool {
+        value.to_bits() == DEFAULT_CHANNEL_DELAY_MS.to_bits()
+    }
 }
 
 /// A side-chain key that arrives late at its instance. CDDL `key-lag`.

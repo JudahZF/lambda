@@ -14,6 +14,11 @@
 //! The AES67 streams run only with the AES67 clock. A show with another
 //! clock keeps them, so the screen shows them while the show has any.
 //!
+//! Outputs can be in alignment groups: each group plays aligned inside
+//! itself, at its own latency. With groups, each output has a group picker,
+//! and the "Alignment groups" list gives each group's latency now and its
+//! fixed latency.
+//!
 //! A switch at the top shows the patch as lists, as a matrix
 //! ([`matrix`]), or as the routing overview ([`super::routing`]). Where
 //! the backend names its channels, every label of an I/O channel has the
@@ -23,13 +28,14 @@ pub mod matrix;
 
 use egui::{Sense, Ui, Vec2};
 use lambda_model::{
-    Bus, Channel, ChannelId, ChannelParam, ClockSource, DirectTap, Edit, IoChannel, OutputPatch,
-    OutputSource, PacketTime, ParamRef, ParamValue, ReceiveDelay, Show, SourceSide, StreamId,
-    Width, channel_count,
+    AlignmentGroup, AlignmentGroupId, Bus, BusFormat, Channel, ChannelId, ChannelParam,
+    ClockSource, DirectTap, Edit, IoChannel, MAX_ALIGNMENT_GROUPS, MAX_FIXED_LATENCY_US,
+    OutputPatch, OutputSource, PacketTime, ParamRef, ParamValue, ReceiveDelay, SampleRate, Show,
+    SourceSide, StreamId, Width, channel_count, format_channels,
 };
 use lambda_protocol::{
-    Aes67Report, Backend, BackendKind, Capabilities, ClockIdentity, FoundStream, PtpState,
-    RefClock, Request, StreamEncoding, StreamState,
+    Aes67Report, Backend, BackendKind, Capabilities, ClockIdentity, FoundStream, GroupLatency,
+    PtpState, RefClock, Request, StreamEncoding, StreamState,
 };
 
 use crate::app::{Armed, Command, Cx, Overlay};
@@ -38,7 +44,8 @@ use crate::meters::Peak;
 use crate::screens::meters;
 use crate::screens::strip::width_name;
 use crate::theme::widgets::{
-    action, cell, note, number, picker, section, tabs, text, toggle, two_step, vertical_meter,
+    action, cell, note, number, picker, section, tabs, text, text_field, toggle, two_step,
+    vertical_meter,
 };
 use crate::theme::{LINE, ROW, Role, Token, space};
 
@@ -63,6 +70,11 @@ pub struct PatchView {
     pub matrix: matrix::MatrixView,
     /// The state of the routing overview.
     pub routing: super::routing::RoutingView,
+    /// The name draft of an alignment group while the operator renames it.
+    pub group_name: Option<(AlignmentGroupId, String)>,
+    /// The fixed latency draft in ms of an alignment group (`None`: the
+    /// default group), while it differs from the show.
+    pub group_latency: Option<(Option<AlignmentGroupId>, f32)>,
 }
 
 /// A view of the Patch screen, chosen at its top.
@@ -99,6 +111,10 @@ impl PatchMode {
 }
 /// The width of a stream state cell.
 const STATE: f32 = 64.0;
+/// The width of the group picker of an output.
+const GROUP: f32 = 104.0;
+/// The width of the latency cell of an alignment group.
+const LATENCY: f32 = 136.0;
 /// The width of the format cell of a found stream.
 const FORMAT: f32 = 168.0;
 
@@ -192,21 +208,22 @@ pub fn port_names<'a>(show: &Show, caps: Option<&'a Capabilities>) -> (&'a [Stri
     })
 }
 
-/// The first channels that an object of `width` can take of `count`:
-/// every channel for mono, every pair for stereo.
-pub fn starts(count: u16, width: Width) -> impl Iterator<Item = IoChannel> {
-    let step = usize::from(channel_count(width));
+/// The first channels that an object of `format` can take of `count`:
+/// every channel for mono, every pair for stereo, and for a surround bus
+/// every channel from which its channels fit, so it can take any free run
+/// (a 5.1 bus on Out 3–8 beside a stereo bus on Out 1–2).
+pub fn starts(count: u16, format: impl Into<BusFormat>) -> impl Iterator<Item = IoChannel> {
+    let size = format_channels(format.into());
+    let step = if size > 2 { 1 } else { size };
     (0..count)
-        .step_by(step)
-        .filter(move |first| {
-            u32::from(*first) + u32::from(channel_count(width)) <= u32::from(count)
-        })
+        .step_by(usize::from(step))
+        .filter(move |first| u32::from(*first) + u32::from(size) <= u32::from(count))
         .map(IoChannel)
 }
 
-/// True if the range from `first` of `width` covers `channel`.
-pub fn covers(first: IoChannel, width: Width, channel: IoChannel) -> bool {
-    (first.0..first.0.saturating_add(channel_count(width))).contains(&channel.0)
+/// True if the range from `first` of `format` covers `channel`.
+pub fn covers(first: IoChannel, format: impl Into<BusFormat>, channel: IoChannel) -> bool {
+    (first.0..first.0.saturating_add(format_channels(format.into()))).contains(&channel.0)
 }
 
 /// The operator name of a direct output tap.
@@ -232,14 +249,15 @@ pub fn offered_taps(caps: Option<&Capabilities>) -> Vec<DirectTap> {
     )
 }
 
-/// The width of an output source.
-pub fn source_width(show: &Show, source: OutputSource) -> Width {
+/// The format of an output source: a channel's width, a bus's format, the
+/// stereo cue bus.
+pub fn source_format(show: &Show, source: OutputSource) -> BusFormat {
     match source {
-        OutputSource::Bus(id) => show.bus(id).map_or(Width::Stereo, |bus| bus.width),
-        OutputSource::Cue => Width::Stereo,
-        OutputSource::Direct { channel, .. } => {
-            show.channel(channel).map_or(Width::Mono, |ch| ch.width)
-        }
+        OutputSource::Bus(id) => show.bus(id).map_or(BusFormat::Stereo, |bus| bus.format),
+        OutputSource::Cue => BusFormat::Stereo,
+        OutputSource::Direct { channel, .. } => show
+            .channel(channel)
+            .map_or(BusFormat::Mono, |ch| ch.width.into()),
     }
 }
 
@@ -322,6 +340,7 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
                     }
                     outputs(ui, cx, show);
                     direct_outputs(ui, cx, show);
+                    alignment_groups(ui, cx, show);
                 });
             });
             ui.add_space(space::S24);
@@ -493,12 +512,33 @@ fn outputs(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
             cell(ui, detail, 72.0, Role::Body, Token::Dim);
             cell(
                 ui,
-                width_name(source_width(show, source)),
+                source_format(show, source).name(),
                 WIDTH,
                 Role::Body,
                 Token::Dim,
             );
         });
+        // The outputs of a surround bus, each by its channel's name.
+        if let OutputSource::Bus(id) = source
+            && let Ok(bus) = show.bus(id)
+            && bus.format.is_surround()
+        {
+            let names = super::surround::channel_names(&bus.name, bus.format);
+            for patch in show
+                .patch
+                .outputs
+                .iter()
+                .filter(|patch| patch.source == source)
+            {
+                let labels: Vec<String> = (patch.output.0..)
+                    .zip(&names)
+                    .map(|(output, name)| {
+                        format!("{} {name}", io_label("Out", IoChannel(output), 1))
+                    })
+                    .collect();
+                note(ui, &labels.join(" · "), Token::Dim);
+            }
+        }
     }
 }
 
@@ -607,7 +647,7 @@ fn tap_choice(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, source: OutputSource, t
                     .map(|output| {
                         Edit::PatchOutput(OutputPatch {
                             source: OutputSource::Direct { channel, tap },
-                            output: output.output,
+                            ..*output
                         })
                     })
                     .collect();
@@ -627,7 +667,7 @@ fn output_row(
     source: OutputSource,
     head: impl FnOnce(&mut Ui, &mut Cx<'_>),
 ) {
-    let width = source_width(show, source);
+    let width = source_format(show, source);
     let (_, names) = port_names(show, cx.mirror.capabilities());
     let patch = if names.is_empty() { PATCH } else { NAMED_PATCH };
     let metered = meters::cue_and_outputs(cx.mirror);
@@ -640,7 +680,7 @@ fn output_row(
             .iter()
             .filter(|output| output.source == source);
         for output in feeds {
-            let label = port_label("Out", output.output, channel_count(width), names);
+            let label = port_label("Out", output.output, format_channels(width), names);
             let response = picker(ui, &label, Token::Text, patch).on_hover_text(format!(
                 "{label}: move this output to another, or remove it"
             ));
@@ -651,7 +691,21 @@ fn output_row(
                 ));
             }
             if metered {
-                output_meter(ui, cx, output.output, channel_count(width));
+                output_meter(ui, cx, output.output, format_channels(width));
+            }
+            if !show.patch.groups.is_empty() {
+                let (name, token) = match output.group.and_then(|id| show.patch.group(id).ok()) {
+                    Some(group) => (group.name.as_str(), Token::Text),
+                    None => ("Default", Token::Dim),
+                };
+                let response = picker(ui, name, token, GROUP)
+                    .on_hover_text(format!("{label}: its alignment group"));
+                if response.clicked() && cx.online {
+                    cx.view.overlay = Some((
+                        Overlay::OutputGroup(output.output),
+                        response.rect.left_bottom(),
+                    ));
+                }
             }
         }
         let add = action(ui, "Add output", cx.online, false);
@@ -660,6 +714,192 @@ fn output_row(
         }
     });
     ui.add_space(space::S4);
+}
+
+/// The output alignment groups: the default group, then the show's groups,
+/// each with its latency now (from the capabilities), its fixed latency
+/// and, for a show group, its name and Remove. Then Add group.
+fn alignment_groups(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
+    section(ui, "Alignment groups");
+    note(
+        ui,
+        "The outputs of a group play aligned with each other, at the group's \
+         latency: its longest path, or its fixed latency while the path fits in it.",
+        Token::Dim,
+    );
+    let latencies: Vec<GroupLatency> = cx
+        .mirror
+        .capabilities()
+        .map_or_else(Vec::new, |caps| caps.groups.clone());
+    let rows = std::iter::once((None, "Default", show.patch.default_fixed_us)).chain(
+        (show.patch.groups.iter())
+            .map(|group| (Some(group.id), group.name.as_str(), group.fixed_us)),
+    );
+    for (group, name, fixed) in rows {
+        let now = latencies.iter().find(|latency| latency.group == group);
+        table_row(ui, |ui| {
+            match group {
+                None => cell(ui, name, NAME, Role::Title, Token::Text),
+                Some(id) => group_name(ui, cx, id, name),
+            }
+            latency_cell(ui, now, show.rate);
+            fixed_latency(ui, cx, show, group, fixed, now);
+            if let Some(id) = group
+                && two_step(
+                    ui,
+                    &mut cx.view.armed,
+                    Armed::RemoveAlignmentGroup(id),
+                    "Remove",
+                    "Confirm remove",
+                    cx.online,
+                )
+            {
+                cx.transact(vec![Edit::RemoveAlignmentGroup(id)]);
+            }
+        });
+        ui.add_space(space::S4);
+    }
+    let full = show.patch.groups.len() >= MAX_ALIGNMENT_GROUPS;
+    if action(ui, "Add group", cx.online && !full, false).clicked() {
+        cx.transact(vec![Edit::AddAlignmentGroup(AlignmentGroup {
+            id: AlignmentGroupId::generate(),
+            name: format!("Group {}", show.patch.groups.len() + 1),
+            fixed_us: None,
+        })]);
+    }
+}
+
+/// The name field of an alignment group. Enter or a click elsewhere
+/// renames the group.
+fn group_name(ui: &mut Ui, cx: &mut Cx<'_>, id: AlignmentGroupId, name: &str) {
+    let mut value = match &cx.view.patch.group_name {
+        Some((draft, value)) if *draft == id => value.clone(),
+        _ => name.to_owned(),
+    };
+    let response = text_field(ui, &mut value, "Name", NAME - space::S16);
+    if response.changed() {
+        cx.view.patch.group_name = Some((id, value));
+    }
+    if response.lost_focus()
+        && let Some((draft, value)) = cx.view.patch.group_name.take_if(|(draft, _)| *draft == id)
+        && !value.trim().is_empty()
+        && value != name
+    {
+        cx.transact(vec![Edit::RenameAlignmentGroup {
+            group: draft,
+            name: value,
+        }]);
+    }
+}
+
+/// A latency in frames as ms at `rate`, with the frames: `2.83 ms · 136`.
+fn latency_text(frames: u32, rate: SampleRate) -> String {
+    format!(
+        "{:.2} ms · {frames}",
+        f64::from(frames) * 1000.0 / f64::from(rate.hz())
+    )
+}
+
+/// The latency of a group now: in the warn colour with "over" while its
+/// longest path is over its fixed latency. A dash before the engine says.
+fn latency_cell(ui: &mut Ui, now: Option<&GroupLatency>, rate: SampleRate) {
+    let (label, token) = match now {
+        Some(now) if now.over => (
+            format!("{}, over", latency_text(now.latency, rate)),
+            Token::Warn,
+        ),
+        Some(now) => (latency_text(now.latency, rate), Token::Text),
+        None => ("–".to_owned(), Token::Faint),
+    };
+    let response = ui
+        .scope(|ui| cell(ui, &label, LATENCY, Role::Body, token))
+        .response;
+    if let Some(GroupLatency {
+        over: true,
+        fixed: Some(fixed),
+        latency,
+        ..
+    }) = now
+    {
+        response.on_hover_text(format!(
+            "The longest path, {}, is over the fixed latency, {}",
+            latency_text(*latency, rate),
+            latency_text(*fixed, rate)
+        ));
+    }
+}
+
+/// The fixed latency of a group. Automatic: Fix holds the group at its
+/// latency now. Fixed: the value in ms with Apply, and Auto.
+fn fixed_latency(
+    ui: &mut Ui,
+    cx: &mut Cx<'_>,
+    show: &Show,
+    group: Option<AlignmentGroupId>,
+    fixed: Option<u32>,
+    now: Option<&GroupLatency>,
+) {
+    let set = |fixed_us| Edit::SetGroupLatency { group, fixed_us };
+    let Some(us) = fixed else {
+        // The fixed latency leaves out the AES67 receive delay.
+        let receive = match show.clock {
+            ClockSource::Aes67 { .. } => show.aes67.delay.frames(show.rate),
+            _ => 0,
+        };
+        let hold = now.map(|now| {
+            let frames = u64::from(now.latency.saturating_sub(receive));
+            let us = frames * 1_000_000 / u64::from(show.rate.hz());
+            u32::try_from(us)
+                .unwrap_or(u32::MAX)
+                .min(MAX_FIXED_LATENCY_US)
+        });
+        if action(ui, "Fix", cx.online && hold.is_some(), false)
+            .on_hover_text("Hold the group at its latency now, so a longer path inside it moves none of its outputs")
+            .clicked()
+        {
+            cx.transact(vec![set(hold)]);
+        }
+        return;
+    };
+    #[allow(clippy::cast_precision_loss, reason = "at most 100 000 µs")]
+    let current = us as f32 / 1000.0;
+    let mut ms = match cx.view.patch.group_latency {
+        Some((draft, ms)) if draft == group => ms,
+        _ => current,
+    };
+    #[allow(clippy::cast_precision_loss, reason = "at most 100 000 µs")]
+    let most = MAX_FIXED_LATENCY_US as f32 / 1000.0;
+    number(ui, &mut ms, 0.0..=most, 64.0);
+    text(ui, "ms", Role::Body, Token::Dim);
+    if ms.to_bits() == current.to_bits() {
+        if cx
+            .view
+            .patch
+            .group_latency
+            .is_some_and(|(draft, _)| draft == group)
+        {
+            cx.view.patch.group_latency = None;
+        }
+    } else {
+        cx.view.patch.group_latency = Some((group, ms));
+        if action(ui, "Apply", cx.online, false).clicked() {
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "the field keeps 0 to 100 ms"
+            )]
+            let us = (ms * 1000.0).round() as u32;
+            cx.transact(vec![set(Some(us))]);
+            cx.view.patch.group_latency = None;
+        }
+    }
+    if action(ui, "Auto", cx.online, false)
+        .on_hover_text("Play the group at its longest path")
+        .clicked()
+    {
+        cx.transact(vec![set(None)]);
+        cx.view.patch.group_latency = None;
+    }
 }
 
 /// A small vertical meter of the `count` output channels from `first`, as

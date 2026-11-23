@@ -1,10 +1,12 @@
 //! Plug-in messages: the catalogue, parameter lists, state, the plug-in
 //! editor, the live state of a running plug-in, and the rack report.
 
-use lambda_model::{FxId, PluginParamId};
+use lambda_model::{FxId, ModelError, PluginParamId, StateHash};
 use minicbor::{Decode, Encode};
 
 use crate::editor::EditorInput;
+use crate::request::Chunk;
+use crate::response::Reason;
 
 /// A request about plug-ins. CDDL `plugin-request`.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
@@ -19,10 +21,10 @@ pub enum PluginRequest {
     /// instance. The answer is [`crate::Response::PluginParams`].
     #[n(1)]
     Params(#[n(0)] FxId),
-    /// Saves the current state of a plug-in instance into the show and
-    /// sends it back. The engine commits it as
-    /// [`lambda_model::Edit::SetPluginState`] when it changed. The answer
-    /// is [`crate::Response::PluginState`].
+    /// Saves the current state of a plug-in instance into the show. The
+    /// engine commits it as [`lambda_model::Edit::SetPluginState`] when it
+    /// changed. The answer is [`crate::Response::PluginState`]: the state
+    /// by reference.
     #[n(2)]
     State(#[n(0)] FxId),
     /// Opens the plug-in's own window (its editor), or brings it to the
@@ -67,6 +69,28 @@ pub enum PluginRequest {
     /// when the engine does not stream editors.
     #[n(7)]
     Input(#[n(0)] FxId, #[n(1)] EditorInput),
+    /// Sends the next chunk of a plug-in state to the engine, before an
+    /// edit names it. Chunks come in order from offset 0; offset 0 starts
+    /// a new upload. The answer is `Done`, and after the last chunk
+    /// [`crate::Response::PluginState`] with the state's reference, which
+    /// an edit or a preset save then names. The engine keeps a state that
+    /// no show names among its recent states (architecture section 6).
+    /// `Failed(ChunkOrder)` for a chunk out of order or a total over
+    /// [`lambda_model::MAX_PLUGIN_STATE_BYTES`].
+    #[n(8)]
+    PutState(#[n(0)] Chunk),
+    /// Asks for the chunk of a plug-in state that starts at `offset`, by
+    /// hash. The answer is [`crate::Response::StateChunk`], or
+    /// `Failed(StateNotFound)` when the engine does not have the state.
+    #[n(9)]
+    GetState {
+        /// The state.
+        #[n(0)]
+        state: StateHash,
+        /// The byte offset.
+        #[n(1)]
+        offset: u64,
+    },
 }
 
 /// One parameter of a plug-in, as the plug-in declares it. Values on the
@@ -167,6 +191,24 @@ pub struct PluginLive {
     /// window, if any (the newest window edit).
     #[n(3)]
     pub touched: Option<PluginParamId>,
+    /// Key 4: why the engine did not keep the last state that the plug-in
+    /// saved by itself (at a window close) or on a client's request. The
+    /// show keeps its earlier state. Absent after the next state that the
+    /// engine keeps.
+    #[n(4)]
+    pub refused: Option<StateRefusal>,
+}
+
+/// Why the engine refused a plug-in state. CDDL `state-refusal`.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+#[cbor(flat)]
+pub enum StateRefusal {
+    /// The state breaks a model rule, for example its size.
+    #[n(0)]
+    Invalid(#[n(0)] ModelError),
+    /// The state does not fit the engine, for these reasons.
+    #[n(1)]
+    Rejected(#[n(0)] Vec<Reason>),
 }
 
 /// Why a rack plays its fallback. CDDL `rack-fault`.
@@ -185,6 +227,12 @@ pub enum RackFault {
     /// rack) or the latency falls.
     #[n(2)]
     Latency,
+    /// The workers did not switch the rack's slots (a plug-in disabled or
+    /// enabled) within the switch wait, or the host cannot switch them now
+    /// (a plug-in scan runs, or the rack's supervision stopped). The rack
+    /// returns when the workers run the show's slots.
+    #[n(42)]
+    Switch,
 }
 
 /// The state of one rack. CDDL `rack-state`.
@@ -272,4 +320,87 @@ pub struct RackReport {
     /// Key 7: where the rack runs.
     #[n(7)]
     pub runtime: RuntimeKind,
+    /// Key 8: the worker's time for one block of the whole rack (all its
+    /// plug-ins), over the last period of about one second. `None` before
+    /// the first period with a block time, and from a worker that gives no
+    /// times.
+    #[n(8)]
+    pub time: Option<RackTime>,
+    /// Key 9: the plug-ins of the rack with no measured cost, in signal
+    /// order. Admission does not count their CPU time.
+    #[cbor(n(9), default, skip_if = "Vec::is_empty")]
+    pub unmeasured: Vec<FxId>,
+    /// Key 10: the rack's worker window, in nanoseconds: one block period
+    /// less the schedule bound up to the end of the rack's layer. 0 from an
+    /// engine that does not send it.
+    #[cbor(n(10), default)]
+    pub window_ns: u32,
+    /// Key 49: the stored costs of the rack's enabled plug-ins that have
+    /// one, in signal order. The host fills it; empty from the engine.
+    #[cbor(n(49), default, skip_if = "Vec::is_empty")]
+    pub costs: Vec<PluginCostLine>,
+    /// Key 50: the rack time that the rack needs with every stored cost,
+    /// the learned ones included (the larger of the two of a plug-in):
+    /// (segments − 1) × hop margin + floor + Σ cost × 1.25, in
+    /// nanoseconds. Above the window, a learned cost warns: the rack may
+    /// miss. 0: no stored cost, or an engine or host that does not send it.
+    #[cbor(n(50), default, skip_if = "is_zero")]
+    pub need_ns: u32,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref, reason = "minicbor's skip_if")]
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
+/// Where a stored plug-in cost came from (architecture 8.9, "Plug-in
+/// costs"). CDDL `cost-kind`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
+#[cbor(index_only)]
+pub enum CostKind {
+    /// Imported from a `plugins check` report of this machine. Admission
+    /// counts it and can refuse a show with it.
+    #[n(0)]
+    Imported,
+    /// Imported from a report of another machine, because the operator
+    /// forced it. Admission counts it as an imported cost.
+    #[n(1)]
+    Foreign,
+    /// Learned by the engine from a running rack. Advisory: admission
+    /// never refuses a show with it; the host warns instead.
+    #[n(2)]
+    Learned,
+}
+
+/// The stored costs of one enabled plug-in of a running rack, at the
+/// plan's block size and rate. CDDL `plugin-cost-line`.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct PluginCostLine {
+    /// Key 0: the plug-in instance.
+    #[n(0)]
+    pub fx: FxId,
+    /// Key 1: the imported cost, in nanoseconds. Admission counts it.
+    #[n(1)]
+    pub imported_ns: Option<u32>,
+    /// Key 2: true if the imported cost is from another machine.
+    #[cbor(n(2), default, skip_if = "std::ops::Not::not")]
+    pub foreign: bool,
+    /// Key 3: the cost that the engine learned, in nanoseconds: the lowest
+    /// of the last sessions' measurements. Advisory only.
+    #[n(3)]
+    pub learned_ns: Option<u32>,
+}
+
+/// The worker's time for the blocks of one rack in one period, from its
+/// claim of the request to its completion. CDDL `rack-time`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
+#[cbor(map)]
+pub struct RackTime {
+    /// Key 0: the 99th percentile, in nanoseconds (2 µs resolution).
+    #[n(0)]
+    pub p99_ns: u32,
+    /// Key 1: the largest time, in nanoseconds.
+    #[n(1)]
+    pub max_ns: u32,
 }

@@ -16,7 +16,7 @@
 //! [`Session::mirror`] and send requests with [`Session::request`] and
 //! [`Session::transact`].
 
-use lambda_model::{Edit, FxId, MidiPattern, Strip, StripRef};
+use lambda_model::{Edit, FxId, LoudnessTap, MidiPattern, Strip, StripRef};
 use lambda_protocol::{
     ClientHello, ClientMessage, ClientToken, EditorMode, EngineMessage, PROTOCOL_VERSION, Request,
     RequestId, Response, SpectrumTap, StateMode, Subscribe, Transaction,
@@ -39,6 +39,8 @@ pub struct Session {
     metered: Option<Metered>,
     /// What an effect view asked to meter in the last frame.
     watch: Option<Watch>,
+    /// The metered tap whose goniometer a view showed in the last frame.
+    goniometer: Option<LoudnessTap>,
     /// The instance whose key an effect view listened to in the last frame.
     listen: Option<FxId>,
     /// The first MIDI message since the last [`Session::take_midi`].
@@ -62,6 +64,8 @@ struct Metered {
     fx: Option<FxId>,
     spectrum: Option<SpectrumTap>,
     listen: Option<FxId>,
+    loudness: bool,
+    goniometer: Option<LoudnessTap>,
 }
 
 impl Session {
@@ -76,6 +80,7 @@ impl Session {
             greeted: false,
             metered: None,
             watch: None,
+            goniometer: None,
             listen: None,
             midi: None,
             picture: None,
@@ -129,6 +134,7 @@ impl Session {
     pub fn pump(&mut self, now: f64) {
         self.watch = self.mirror.take_watch();
         self.listen = self.mirror.take_listen();
+        self.goniometer = self.mirror.take_goniometer_watch();
         let connected = self.link.state() == LinkState::Connected;
         if connected && !self.greeted {
             let hello = ClientHello {
@@ -191,8 +197,19 @@ impl Session {
         let Some(mut upload) = self.install.take() else {
             return;
         };
-        if self.mirror.take_install_failed() || !self.mirror.is_live() {
+        let failed = self.mirror.take_install_failed();
+        if failed || !self.mirror.is_live() {
             self.mirror.set_install(None);
+            if !failed {
+                self.mirror.note(Notice::Note {
+                    title: "Install",
+                    line: format!(
+                        "{} stopped: the link to the engine closed.",
+                        upload.progress.name
+                    ),
+                    refused: true,
+                });
+            }
             return;
         }
         if (upload.asked).is_some_and(|id| self.mirror.pending().contains_key(&id)) {
@@ -208,6 +225,14 @@ impl Session {
                 Ok(Ok(asked)) => upload.asked = Some(asked),
                 Ok(Err(_)) => {
                     self.mirror.set_install(None);
+                    self.mirror.note(Notice::Note {
+                        title: "Install",
+                        line: format!(
+                            "{} stopped: the link to the engine closed.",
+                            upload.progress.name
+                        ),
+                        refused: true,
+                    });
                     return;
                 }
                 Err(error) => {
@@ -324,7 +349,14 @@ impl Session {
             listen: self
                 .listen
                 .filter(|_| support.is_some_and(|support| support.cue_and_outputs)),
+            loudness: self.loudness_support(),
+            goniometer: self.goniometer.filter(|_| self.loudness_support()),
         }
+    }
+
+    /// True if the engine meters the metered taps.
+    fn loudness_support(&self) -> bool {
+        (self.mirror.capabilities()).is_some_and(|capabilities| capabilities.loudness.is_some())
     }
 
     fn subscribe(&mut self, state: StateMode) {
@@ -340,6 +372,8 @@ impl Session {
             outputs: metered.cue_and_outputs,
             spectrum: metered.spectrum,
             listen: metered.listen,
+            loudness: metered.loudness,
+            goniometer: metered.goniometer,
         };
         if self.request(Request::Subscribe(subscribe)).is_ok() {
             self.metered = Some(metered);

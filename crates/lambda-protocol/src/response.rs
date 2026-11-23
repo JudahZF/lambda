@@ -1,6 +1,6 @@
 //! Engine responses to requests.
 
-use lambda_model::{ModelError, ObjectRef, PluginRef, Show, ShowId};
+use lambda_model::{ModelError, ObjectRef, PluginRef, PluginState, Show, ShowId};
 use minicbor::decode::{Decoder, Error as DecodeError};
 use minicbor::{Decode, Encode};
 
@@ -87,6 +87,23 @@ pub enum Limit {
     /// the VM has live ports (configured, less the dead ones).
     #[n(13)]
     VmPorts,
+    /// A rack's worker window, in nanoseconds, with the measured costs of
+    /// its plug-ins: needed is (segments − 1) × hop margin + the floor +
+    /// the stored costs with their margin. The objects are the plug-ins
+    /// with a stored cost.
+    #[n(14)]
+    PluginCost,
+    /// The show's snapshot, or the change's delta, in encoded bytes: at
+    /// most [`crate::MAX_MESSAGE_BYTES`], so that every client can still
+    /// subscribe and follow.
+    #[n(15)]
+    Message,
+    /// A bus in a format that the engine does not run
+    /// ([`crate::Capabilities::bus_formats`]): needed is the format code
+    /// (its channel count), available the largest code that the engine
+    /// runs. The object is the bus. The engine never folds it silently.
+    #[n(35)]
+    BusFormat,
 }
 
 /// One reason for a rejection. CDDL `reason`.
@@ -143,7 +160,8 @@ pub struct Subscribed {
     pub revision: Revision,
     /// Key 1: the running show, if the client asked for a snapshot, its run
     /// ID differs, or its revision is past the history. Absent when deltas
-    /// replay.
+    /// replay. Its plug-in states are by reference: a client that needs
+    /// the bytes fetches them ([`crate::PluginRequest::GetState`]).
     #[n(1)]
     pub snapshot: Option<Box<Show>>,
 }
@@ -213,6 +231,23 @@ pub enum Failure {
     /// file could not be written.
     #[n(13)]
     VmControl,
+    /// The answer does not fit one message ([`crate::MAX_MESSAGE_BYTES`]).
+    /// The server sends this in its place.
+    #[n(14)]
+    TooLarge,
+    /// The engine does not have the plug-in state that the request or an
+    /// edit names by hash. Upload it first ([`crate::PluginRequest::PutState`]).
+    #[n(15)]
+    StateNotFound,
+    /// The engine holds as many partial uploads of all clients as it takes
+    /// (`UPLOAD_BYTES` by their declared totals). Nothing started; try
+    /// again later.
+    #[n(44)]
+    UploadBusy,
+    /// The upload had no chunk for 30 s, and its bytes went. Start again
+    /// at offset 0.
+    #[n(45)]
+    UploadExpired,
 }
 
 /// The engine's response to a request. CDDL `response`.
@@ -269,10 +304,12 @@ pub enum Response {
     /// The parameters of a plug-in.
     #[n(11)]
     PluginParams(#[n(0)] Vec<PluginParam>),
-    /// The state blob of a plug-in instance, at most
-    /// [`lambda_model::MAX_PLUGIN_STATE_BYTES`].
+    /// A plug-in state by reference: the state of an instance
+    /// ([`crate::PluginRequest::State`]), or an uploaded state
+    /// ([`crate::PluginRequest::PutState`]). An edit names it with this
+    /// value.
     #[n(12)]
-    PluginState(#[cbor(n(0), with = "minicbor::bytes")] Vec<u8>),
+    PluginState(#[n(0)] PluginState),
     /// The engine in control released control to the engine that claimed
     /// it. It accepts no edits after this revision, its last.
     #[n(13)]
@@ -307,4 +344,7 @@ pub enum Response {
     /// ([`crate::PluginRequest::Picture`]).
     #[n(19)]
     Picture(#[n(0)] Box<crate::Picture>),
+    /// A chunk of a plug-in state ([`crate::PluginRequest::GetState`]).
+    #[n(20)]
+    StateChunk(#[n(0)] Chunk),
 }

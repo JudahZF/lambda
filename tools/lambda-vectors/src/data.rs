@@ -125,6 +125,12 @@ pub(crate) enum Operation {
     StereoImage,
     #[n(12)]
     Generator,
+    #[n(13)]
+    ChannelDelay,
+    #[n(14)]
+    Panner,
+    #[n(15)]
+    Fold,
 }
 
 #[derive(Clone, Debug, Encode, Decode)]

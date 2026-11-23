@@ -1,12 +1,15 @@
 //! Client requests.
 
 use lambda_model::{
-    ClockSource, Edit, FxId, ParamSet, Ramp, RecallScope, SceneId, ShowId, Starter, StripRef,
+    ClockSource, Edit, FxId, LoudnessTap, ParamSet, Ramp, RecallScope, SceneId, ShowId, Starter,
+    StripRef,
 };
 use minicbor::decode::{Decoder, Error as DecodeError};
 use minicbor::{Decode, Encode};
 
-use crate::{EditorInput, PluginRequest, PresetRequest, Revision, RunId, SpectrumTap};
+use crate::{
+    EditorInput, LoudnessRequest, PluginRequest, PresetRequest, Revision, RunId, SpectrumTap,
+};
 
 /// A request ID, chosen by the client. The response echoes it. CDDL
 /// `request-id`.
@@ -81,6 +84,15 @@ pub struct Subscribe {
     /// it or when the client goes.
     #[n(8)]
     pub listen: Option<FxId>,
+    /// Key 12: true for the meters of every metered tap of the show
+    /// ([`crate::LoudnessMeter`]).
+    #[cbor(n(12), default, skip_if = "std::ops::Not::not")]
+    pub loudness: bool,
+    /// Key 13: the metered tap whose goniometer the client wants
+    /// ([`crate::Goniometer`]). A tap that the show does not meter sends
+    /// none.
+    #[n(13)]
+    pub goniometer: Option<LoudnessTap>,
 }
 
 /// Structural edits that commit together or not at all. CDDL
@@ -99,14 +111,17 @@ pub struct Transaction {
     pub edits: Vec<Edit>,
 }
 
-/// The largest chunk of a show transfer, in bytes.
+/// The largest chunk of a show or state transfer, in bytes.
 pub const MAX_CHUNK: usize = 65_536;
 
-/// Maximum show document accepted by a chunked upload (16 MiB).
-pub const MAX_SHOW_BYTES: u64 = 16 * 1024 * 1024;
+/// The largest show document that the engine stores, loads, sends or takes
+/// in a chunked upload: 128 MiB. A show document holds its plug-in states'
+/// bytes: at most [`lambda_model::MAX_SHOW_STATE_BYTES`] (120 MiB), and the
+/// rest of the show fits one message (1 MiB).
+pub const MAX_SHOW_BYTES: u64 = 128 * 1024 * 1024;
 
-/// Part of a show document, or of an installer for the VM, in transfer.
-/// CDDL `chunk`.
+/// Part of a show document, a plug-in state, or an installer for the VM,
+/// in transfer. CDDL `chunk`.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[cbor(map)]
 pub struct Chunk {
@@ -316,6 +331,9 @@ pub enum Request {
     /// current revision and no delta when no strip is soloed.
     #[n(10)]
     ClearSolo,
+    /// Starts, stops or resets the meters of a metered tap.
+    #[n(14)]
+    Loudness(#[n(0)] LoudnessRequest),
 }
 
 /// A request that the engine's host answers. CDDL `host-request`.
@@ -380,6 +398,25 @@ pub enum HostRequest {
         #[n(1)]
         chunk: Chunk,
     },
+    /// Sets the gain compensation offset of an engine input back to 0
+    /// over 10 ms: the preamp's gain now is the new reference. Answer:
+    /// `Done`, also when the input had no offset.
+    #[n(25)]
+    ClearCompensation(#[n(0)] lambda_model::IoChannel),
+    /// Clears the stored costs of one plug-in class (by VST3 class ID: every
+    /// version, platform, block size and rate), or of every plug-in, the
+    /// imported and the learned ones. Answer: `Done`; when an imported cost
+    /// went, a new session starts after the answer, so admission no longer
+    /// counts it. `Failed(Unsupported)` on a host that does not run
+    /// plug-ins.
+    #[n(65)]
+    ClearPluginCosts(#[n(0)] Option<String>),
+    /// Starts a stopped preamp driver again, by package name, with a fresh
+    /// count of starts. Answer: `Done`; `HostRefused` for a driver that is
+    /// not installed or not on; `Failed(Unsupported)` on a host that runs
+    /// no drivers.
+    #[n(75)]
+    StartDriver(#[n(0)] String),
 }
 
 /// The largest file that [`HostRequest::VmInstall`] takes (2 GiB).
@@ -497,6 +534,37 @@ pub enum HostChange {
     /// The most plug-in worker processes for one show: 1 to 64.
     #[n(12)]
     PluginWorkers(#[n(0)] u16),
+    /// The preamp targets that this engine owns: the complete new list,
+    /// each target once. An engine of a protected pair pushes only while
+    /// it is in control.
+    #[n(13)]
+    PreampOwner(#[n(0)] Vec<lambda_model::PreampTarget>),
+    /// Turns a preamp driver package on or off, by name. On holds for the
+    /// package as it is now: the host takes its hash, and a changed package
+    /// is off again.
+    #[n(23)]
+    DriverOn {
+        /// The package name.
+        #[n(0)]
+        name: String,
+        /// True to turn it on.
+        #[n(1)]
+        on: bool,
+    },
+    /// Sets one text setting of a preamp driver package. A running driver
+    /// starts again with it.
+    #[n(24)]
+    DriverSetting {
+        /// The package name.
+        #[n(0)]
+        name: String,
+        /// The key, as in the manifest.
+        #[n(1)]
+        key: String,
+        /// The text.
+        #[n(2)]
+        value: String,
+    },
 }
 
 /// The platform of a row of the plug-in qualification table: one worker

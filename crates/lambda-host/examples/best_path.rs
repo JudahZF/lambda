@@ -246,6 +246,7 @@ fn best_path_show(device: &str, rate: SampleRate, front_of_house: bool) -> Resul
             tap,
         },
         output: channel(WIRING.from_engine),
+        group: None,
     });
     show.validate().map_err(|e| e.to_string())?;
     Ok(show)
@@ -548,6 +549,9 @@ fn run() -> Result<(), String> {
         plugins: None,
         vst3_folders: (!options.folders.is_empty()).then(|| options.folders.clone()),
         rack_window_cap: options.rack_window,
+        fake_preamps: None,
+        phonon_draft: false,
+        driver_time_scale: 0,
     })
     .map_err(|e| e.to_string())?;
 

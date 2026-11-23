@@ -19,6 +19,7 @@ tunnel-host.workspace = true
 tunnel-device.workspace = true
 tunnel-ptp.workspace = true
 tunnel-os.workspace = true
+tunnel-product.workspace = true
 quanta-aes67.workspace = true
 socket2 = { version = "0.6", features = ["all"] }
 thiserror.workspace = true
@@ -37,6 +38,10 @@ rosc = "0.11.4"
 directories = "6.0.0"
 mdns-sd = { version = "0.21", default-features = false }
 minicbor.workspace = true
+# The preamp driver protocol and the package manifest.
+lambda-preamp-driver.workspace = true
+# The hash of a preamp driver package.
+sha2 = "0.11.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1.1", features = ["thread"] }
@@ -53,14 +58,17 @@ sp-ivshmem.workspace = true
 sp-vm-agent.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-# geteuid for the local socket's peer check.
-rustix = { version = "1.1", features = ["process"] }
+# geteuid for the local socket's peer check, and non-blocking opens for driver packages.
+rustix = { version = "1.1", features = ["fs", "process"] }
 # The plug-in supervisor (Linux and macOS, product plan D4).
 sp-rack-lane.workspace = true
 sp-shared-memory.workspace = true
 sp-shared-memory-os.workspace = true
 sp-supervisor.workspace = true
 sp-protocol.workspace = true
+# The JSON report of the plug-in check.
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
 
 [dev-dependencies]
 assert_no_alloc = "1.1.2"

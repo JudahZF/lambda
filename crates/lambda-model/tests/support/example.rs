@@ -49,7 +49,7 @@ pub fn example_plugin() -> FxInstance {
         },
     );
     let data = fx.plugin.as_mut().expect("a plug-in instance");
-    data.state = vec![1, 2, 3, 4];
+    data.state = vec![1, 2, 3, 4].into();
     data.values.0.insert(PluginParamId(7), 0.75);
     data.reserve = 32;
     fx
@@ -130,6 +130,7 @@ pub fn example_show() -> Show {
     let output = |source, n| OutputPatch {
         source,
         output: IoChannel(n),
+        group: None,
     };
     show.patch.outputs = vec![
         output(OutputSource::Bus(MAIN), 0),
@@ -153,6 +154,7 @@ pub fn example_show() -> Show {
                 params: ParamValues::default(),
                 bypass: false,
                 disabled: false,
+                uncompensated: false,
             }),
             None,
             Some(TemplateFx {
@@ -160,6 +162,7 @@ pub fn example_show() -> Show {
                 params: ParamValues::defaults(FxKind::Compressor),
                 bypass: true,
                 disabled: false,
+                uncompensated: false,
             }),
         ],
     }];

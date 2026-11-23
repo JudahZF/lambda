@@ -15,8 +15,10 @@ mod capabilities;
 mod editor;
 mod hello;
 mod host;
+mod loudness;
 mod message;
 mod plugin;
+mod preamp;
 mod preset;
 mod request;
 mod response;
@@ -27,8 +29,8 @@ pub use aes67::{
     StreamEncoding, StreamReport, StreamState,
 };
 pub use capabilities::{
-    Aes67Support, Backend, BackendKind, Budget, BudgetBasis, Capabilities, DspLoad, EngineKind,
-    FxSupport, KeyLag, MeterSupport,
+    Aes67Support, Backend, BackendKind, Budget, BudgetBasis, Capabilities, DEFAULT_BUS_FORMATS,
+    DEFAULT_CHANNEL_DELAY_MS, DspLoad, EngineKind, FxSupport, GroupLatency, KeyLag, MeterSupport,
 };
 pub use editor::{
     EditorButton, EditorInput, EditorMode, MAX_PICTURE_BYTES, Picture, PictureRect, PictureWindow,
@@ -39,12 +41,22 @@ pub use hello::{
 };
 pub use host::{
     ClockReport, ExtraDevice, HostFault, HostReport, HostSettings, InputReport, NotReady,
-    PluginLimits, ProtectSide, RackFloor, RedundancyReport, RedundancyState, VmReport, VmState,
+    PluginLimits, ProtectSide, RackFloor, RedundancyReport, RedundancyState, RendererReport,
+    StoredCost, VmReport, VmState,
 };
-pub use message::{ClientMessage, EngineMessage};
+pub use lambda_model::MeterTap;
+pub use loudness::{
+    GONIOMETER_PAIRS, Goniometer, LoudnessAction, LoudnessMeter, LoudnessRequest, LoudnessSupport,
+};
+pub use message::{ClientMessage, EngineMessage, MAX_MESSAGE_BYTES};
 pub use plugin::{
-    EditorState, NoRuntime, ParamText, PluginLive, PluginParam, PluginRequest, RackFault,
-    RackReport, RackState, RuntimeKind,
+    CostKind, EditorState, NoRuntime, ParamText, PluginCostLine, PluginLive, PluginParam,
+    PluginRequest, RackFault, RackReport, RackState, RackTime, RuntimeKind, StateRefusal,
+};
+pub use preamp::{
+    BadOffer, CompensationReport, DriverReport, DriverSettings, DriverState, DriverValue, GainSpan,
+    HighPassRange, InputOffset, MAX_GAIN_SPANS, MAX_GAIN_VALUES, ManifestSetting, OfferFault,
+    PackageHash, PreampOffer, PreampReport,
 };
 pub use preset::{MAX_PRESET_PAGE, PresetEntry, PresetFilter, PresetPage, PresetRequest};
 pub use request::{
@@ -56,6 +68,6 @@ pub use response::{
     Accepted, Failure, Limit, Reason, Rejected, Response, Revision, ShowEntry, Subscribed,
 };
 pub use stream::{
-    Delta, DspTime, FxMeter, FxMeters, FxReduction, MeterFrame, MeterTap, SPECTRUM_BANDS, Spectrum,
+    Delta, DspTime, FxMeter, FxMeters, FxReduction, MeterFrame, SPECTRUM_BANDS, Spectrum,
     SpectrumTap, StripMeters, TapLimit, Telemetry, TunnelCounters, spectrum_band_hz,
 };

@@ -50,6 +50,7 @@ fn live(fake: &FakeLink, fx: FxId, editor: EditorState, touched: Option<u32>) {
                 }],
                 params: false,
                 touched: touched.map(PluginParamId),
+                refused: None,
             }),
         }],
         ..MeterFrame::default()
@@ -310,6 +311,10 @@ fn vm_report() -> HostReport {
             update_needed: false,
             installing: false,
         }),
+        preamps: Vec::new(),
+        compensation: None,
+        renderers: Vec::new(),
+        drivers: Vec::new(),
     }
 }
 
@@ -343,6 +348,10 @@ fn setup_shows_the_vm_screen_and_sends_its_input_to_the_guest() {
         Some((SCREEN.0, SCREEN.1, [0, 90, 200]))
     );
     let rect = picture(&ui);
+    assert!(
+        rect.width() >= 600.0,
+        "VM screen should dock wide, not inside the 320 px column: {rect:?}"
+    );
     let before = screen_requests(&fake).len();
     ui.click(rect.left_top() + rect.size() * Vec2::new(0.5, 0.5));
     let presses: Vec<_> = (screen_requests(&fake)[before..].iter())
@@ -365,6 +374,39 @@ fn setup_shows_the_vm_screen_and_sends_its_input_to_the_guest() {
         Some(&ScreenRequest::StopPicture)
     );
     assert!(ui.images.is_empty());
+
+    // Reopening the VM screen at the same size after advancing the picture
+    // version starts a fresh picture stream and uploads the new pixels to the
+    // rendered texture (instead of skipping them against a higher cached version).
+    let first_stream = {
+        ui.click_text("Show screen");
+        ui.frames(4);
+        fake.set_vm_screen(SCREEN.0, SCREEN.1, [10, 100, 210]);
+        ui.frames(3);
+        fake.set_vm_screen(SCREEN.0, SCREEN.1, [20, 110, 220]);
+        ui.frames(3);
+        let tex_id = ui.images[0].0;
+        assert_eq!(ui.textures.get(&tex_id), Some(&[20, 110, 220]));
+        let picture = ui.app.session().mirror().picture().unwrap();
+        assert!(
+            picture.version > 1,
+            "version must exceed the reopened first frame"
+        );
+        picture.stream
+    };
+    ui.click_text("Hide screen");
+    ui.frames(2);
+    fake.set_vm_screen(SCREEN.0, SCREEN.1, [200, 40, 20]);
+    ui.click_text("Show screen");
+    ui.frames(4);
+    let reopened = ui.app.session().mirror().picture().unwrap();
+    assert_ne!(reopened.stream, first_stream);
+    let tex_id = ui.images[0].0;
+    assert_eq!(
+        ui.textures.get(&tex_id),
+        Some(&[200, 40, 20]),
+        "reopened VM screen must upload its new pixels instead of keeping stale texture"
+    );
 }
 
 /// Spec: a file that the operator drops on Setup goes to the host's VM in
@@ -415,4 +457,15 @@ fn a_dropped_installer_goes_to_the_vm_in_chunks() {
         ]
     );
     assert!(!contains(&ui.frames(1), "Sending Setup.exe"));
+
+    // A non-installer file type is refused before upload starts.
+    let before = installs(&fake).len();
+    ui.dropped = vec![egui::DroppedFile {
+        name: "notes.txt".into(),
+        bytes: Some(vec![1; 16].into()),
+        ..egui::DroppedFile::default()
+    }];
+    let painted = ui.frames(2);
+    assert_eq!(installs(&fake).len(), before);
+    assert!(contains(&painted, "only .exe and .msi"));
 }

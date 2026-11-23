@@ -3,9 +3,9 @@
 use egui::{Align2, Pos2, Sense, Ui};
 use lambda_model::{
     BusId, BusParam, ChannelParam, CueParam, Edit, FxId, GeneratorParam, InsertSlot, IoChannel,
-    MAX_DCAS, MAX_LAYER_COLUMNS, MAX_LAYERS, MAX_MUTE_GROUPS, MAX_SOFT_KEYS, ModelError, ObjectRef,
-    ParamRef, STRIP_INSERTS, SceneId, SendParam, Show, Signal, SourceSide, StreamId, StripRef,
-    TalkbackParam, TemplateId,
+    MAX_DCAS, MAX_LAYER_COLUMNS, MAX_LAYERS, MAX_LOUDNESS_TAPS, MAX_MUTE_GROUPS, MAX_SOFT_KEYS,
+    ModelError, ObjectRef, ParamRef, STRIP_INSERTS, SceneId, SendParam, Show, Signal, SourceSide,
+    StreamId, StripRef, TalkbackParam, TemplateId,
 };
 use lambda_protocol::{
     ClockReport, Failure, HostFault, HostReport, InputReport, Limit, NotReady, ProtectSide,
@@ -100,6 +100,20 @@ pub fn object_name(show: Option<&Show>, edits: &[Edit], object: ObjectRef) -> St
                 || format!("soft key {}", short_id(id.0)),
                 |index| format!("soft key {}", index + 1),
             ),
+        ObjectRef::Preamp(id) => show.and_then(|show| show.preamp(id).ok()).map_or_else(
+            || format!("preamp {}", short_id(id.0)),
+            |preamp| super::preamp::target_name(None, &preamp.target),
+        ),
+        ObjectRef::AlignmentGroup(id) => {
+            show.and_then(|show| show.patch.group(id).ok()).map_or_else(
+                || format!("alignment group {}", short_id(id.0)),
+                |group| group.name.clone(),
+            )
+        }
+        ObjectRef::Renderer(id) => show.and_then(|show| show.renderer(id).ok()).map_or_else(
+            || format!("renderer {}", short_id(id.0)),
+            |renderer| renderer.name.clone(),
+        ),
     }
 }
 
@@ -139,6 +153,12 @@ pub fn param_name(show: Option<&Show>, target: ParamRef) -> String {
                 ChannelParam::Pan => "pan",
                 ChannelParam::StereoMode => "stereo mode",
                 ChannelParam::StereoWidth => "stereo width",
+                ChannelParam::Azimuth => "azimuth",
+                ChannelParam::Elevation => "elevation",
+                ChannelParam::Divergence => "divergence",
+                ChannelParam::CentreShare => "centre share",
+                ChannelParam::Spread => "spread",
+                ChannelParam::Distance => "distance",
             };
             format!("{} {what}", name(ObjectRef::Channel(id)))
         }
@@ -161,6 +181,12 @@ pub fn param_name(show: Option<&Show>, target: ParamRef) -> String {
                 SendParam::Pan => "pan",
                 SendParam::Tap => "tap point",
                 SendParam::On => "switch",
+                SendParam::Azimuth => "azimuth",
+                SendParam::Elevation => "elevation",
+                SendParam::Divergence => "divergence",
+                SendParam::CentreShare => "centre share",
+                SendParam::Spread => "spread",
+                SendParam::Lfe => "LFE level",
             };
             format!(
                 "{} send to {} {what}",
@@ -371,6 +397,18 @@ pub fn model_error_text(error: &ModelError, show: Option<&Show>) -> String {
         ModelError::PluginStateSize { fx: id, bytes } => {
             format!("The state of {} has {bytes} bytes, too many", fx(*id))
         }
+        ModelError::ShowStateSize(bytes) => format!(
+            "The plug-in states of the show have {} MiB together, too many",
+            bytes.div_ceil(1024 * 1024)
+        ),
+        ModelError::TextSize(bytes) => {
+            format!("A name or note has {bytes} bytes, too many")
+        }
+        ModelError::SendFormat { from, to } => format!(
+            "{} cannot send to {}: a surround bus sends only to a bus of its own format, a stereo bus or a mono bus",
+            name(ObjectRef::Bus(*from)),
+            name(ObjectRef::Bus(*to))
+        ),
         ModelError::LatencyReserve { fx: id, frames } => format!(
             "The latency reserve of {} is {frames} frames, too large",
             fx(*id)
@@ -412,6 +450,10 @@ pub fn model_error_text(error: &ModelError, show: Option<&Show>) -> String {
         ModelError::TooManySoftKeys(count) => {
             format!("the show has {count} soft keys, at most {MAX_SOFT_KEYS}")
         }
+        ModelError::LoudnessTaps(count) => format!(
+            "the show meters {count} taps or one tap twice; at most {MAX_LOUDNESS_TAPS}, each once"
+        ),
+        ModelError::LoudnessMark => "a loudness target or true-peak limit is out of range".into(),
         ModelError::SoftKeyAction(id) => format!(
             "the action of {} does not fit its target",
             name(ObjectRef::SoftKey(*id))
@@ -430,6 +472,49 @@ pub fn model_error_text(error: &ModelError, show: Option<&Show>) -> String {
             "A scope names {} twice, or with a group other than Inserts",
             fx(*id)
         ),
+        ModelError::PreampTarget(id) => format!(
+            "{} names an input that another preamp names",
+            name(ObjectRef::Preamp(*id))
+        ),
+        ModelError::PreampRange(id) => {
+            format!(
+                "A value of {} is out of range",
+                name(ObjectRef::Preamp(*id))
+            )
+        }
+        ModelError::ObjectTaken { renderer, number } => format!(
+            "Another channel already is object {number} of {}",
+            name(ObjectRef::Renderer(*renderer))
+        ),
+        ModelError::Renderers(count) => format!(
+            "the show has {count} object renderers, at most {}",
+            lambda_model::MAX_RENDERERS
+        ),
+        ModelError::PreampLink(id) => format!(
+            "The engine inputs linked to {} are not valid",
+            name(ObjectRef::Preamp(*id))
+        ),
+        ModelError::LinkTaken(input) => {
+            format!("Input {} is already linked to another preamp", io(*input))
+        }
+        ModelError::PreampDriver(id) => format!(
+            "The driver or device of {} is not valid",
+            name(ObjectRef::Preamp(*id))
+        ),
+        ModelError::PhantomNotAlone(id) => format!(
+            "Phantom power of {} changes only on its own held press",
+            name(ObjectRef::Preamp(*id))
+        ),
+        ModelError::TooManyAlignmentGroups(count) => format!(
+            "the show has {count} alignment groups, at most {}",
+            lambda_model::MAX_ALIGNMENT_GROUPS
+        ),
+        ModelError::FixedLatency(us) => format!(
+            "a fixed latency of {:.2} ms is over {} ms",
+            f64::from(*us) / 1000.0,
+            lambda_model::MAX_FIXED_LATENCY_US / 1000
+        ),
+        ModelError::NotPatched(output) => format!("Out {} has no source", io(*output)),
     };
     capitalized(text)
 }
@@ -493,6 +578,19 @@ pub fn reason_text(reason: &Reason) -> String {
         Limit::VmPorts => {
             format!("Plug-in VM: needs {needed} VM racks, the VM has {available} ports")
         }
+        Limit::PluginCost => format!(
+            "Plug-in CPU: the imported costs need {:.3} ms per block, the rack has {:.3} ms. Use a larger block or fewer plug-ins in this rack, or clear the imported cost in Setup, Plug-ins",
+            ms(needed),
+            ms(available)
+        ),
+        Limit::Message => format!(
+            "Show size: the show would need a {} KiB message, a message holds {} KiB",
+            needed.div_ceil(1024),
+            available / 1024
+        ),
+        Limit::BusFormat => format!(
+            "Bus format: this engine does not run a {needed}-channel bus (it runs up to {available} channels). Change the bus format"
+        ),
     }
 }
 
@@ -542,6 +640,16 @@ impl NoticeText {
                     Failure::NothingToRecall => "There is no next scene, or no recall to undo.",
                     Failure::NoVm => "This engine has no Windows plug-in VM.",
                     Failure::VmControl => "The engine could not reach the Windows plug-in VM.",
+                    Failure::TooLarge => "The answer is larger than one message.",
+                    Failure::StateNotFound => {
+                        "The engine no longer has this plug-in state. Copy the effect or read the preset again."
+                    }
+                    Failure::UploadBusy => {
+                        "The engine takes no more uploads now. Try again when the others end."
+                    }
+                    Failure::UploadExpired => {
+                        "The upload stopped for too long and was dropped. Send it again."
+                    }
                 }
                 .to_owned(),
             ),
@@ -714,10 +822,140 @@ pub fn report_notices(
             });
         }
     }
+    subsystem_notices(report, show, &mut notices);
     if let Some(notice) = report.redundancy.as_ref().and_then(redundancy_notice) {
         notices.push(notice);
     }
     notices
+}
+
+/// Notices for plug-in racks in fallback, Windows VM faults, stopped or
+/// changed preamp drivers, and object renderer send errors. Each category
+/// emits at most one banner so simultaneous faults never flood the screen.
+fn subsystem_notices(report: &HostReport, show: Option<&Show>, notices: &mut Vec<HostNotice>) {
+    let fallbacks: Vec<_> = report
+        .racks
+        .iter()
+        .filter_map(|rack| match rack.state {
+            lambda_protocol::RackState::Fallback(fault) => Some((rack, fault)),
+            _ => None,
+        })
+        .collect();
+    if let Some(&(first, fault)) = fallbacks.first() {
+        let names: Vec<String> = (first.fx.iter())
+            .map(|id| object_name(show, &[], ObjectRef::Fx(*id)))
+            .collect();
+        let who = if names.is_empty() {
+            "A plug-in rack".to_owned()
+        } else {
+            names.join(", ")
+        };
+        let extra = match fallbacks.len() - 1 {
+            0 => String::new(),
+            n => format!(" (+{n} more)"),
+        };
+        notices.push(HostNotice {
+            level: NoticeLevel::Fault,
+            title: "Plug-in",
+            message: format!(
+                "{who} is in fallback ({}): dry audio only.{extra}",
+                super::plugin::rack_fault_text(fault)
+            ),
+            action: None,
+        });
+    }
+    if let Some(notice) = report.vm.as_ref().and_then(vm_notice) {
+        notices.push(notice);
+    }
+    let driver_issues: Vec<String> = report
+        .drivers
+        .iter()
+        .filter_map(|driver| {
+            let name = if driver.title.is_empty() {
+                driver.name.as_str()
+            } else {
+                driver.title.as_str()
+            };
+            match &driver.state {
+                lambda_protocol::DriverState::Stopped(why) => {
+                    Some(format!("{name} stopped: {why}."))
+                }
+                lambda_protocol::DriverState::Changed => Some(format!(
+                    "{name} changed on disk: turn it on again in Setup."
+                )),
+                _ => None,
+            }
+        })
+        .collect();
+    if let Some(first) = driver_issues.first() {
+        let extra = match driver_issues.len() - 1 {
+            0 => String::new(),
+            n => format!(" (+{n} more in Setup)"),
+        };
+        notices.push(HostNotice {
+            level: NoticeLevel::Warn,
+            title: "Preamp driver",
+            message: format!("{first}{extra}"),
+            action: None,
+        });
+    }
+    let renderer_errors: Vec<_> = report
+        .renderers
+        .iter()
+        .filter(|renderer| renderer.errors > 0)
+        .collect();
+    if let Some(&first) = renderer_errors.first() {
+        let name = object_name(show, &[], ObjectRef::Renderer(first.renderer));
+        let last = first.last_error.as_deref().unwrap_or("unknown");
+        let extra = match renderer_errors.len() - 1 {
+            0 => String::new(),
+            n => format!(" (+{n} more in Setup)"),
+        };
+        notices.push(HostNotice {
+            level: NoticeLevel::Warn,
+            title: "Renderer",
+            message: format!("{name}: {} send errors ({last}).{extra}", first.errors),
+            action: None,
+        });
+    }
+}
+
+/// Banner notice for a Windows VM failure, pending update or dead ports.
+fn vm_notice(vm: &lambda_protocol::VmReport) -> Option<HostNotice> {
+    if vm.state == lambda_protocol::VmState::Failed {
+        return Some(HostNotice {
+            level: NoticeLevel::Fault,
+            title: "Windows VM",
+            message:
+                "The Windows VM failed. VM plug-ins pass dry audio until you restart it in Setup."
+                    .to_owned(),
+            action: None,
+        });
+    }
+    if vm.update_needed {
+        return Some(HostNotice {
+            level: NoticeLevel::Warn,
+            title: "Windows VM",
+            message:
+                "The Windows VM needs a restart for an update. VM plug-ins pass dry audio until then."
+                    .to_owned(),
+            action: None,
+        });
+    }
+    if !vm.dead_ports.is_empty() {
+        let ports: Vec<String> = vm.dead_ports.iter().map(u16::to_string).collect();
+        return Some(HostNotice {
+            level: NoticeLevel::Warn,
+            title: "Windows VM",
+            message: format!(
+                "VM port{} {} dead. Restart the VM in Setup to free them.",
+                if ports.len() == 1 { "" } else { "s" },
+                ports.join(", ")
+            ),
+            action: None,
+        });
+    }
+    None
 }
 
 /// The notice of an engine in a protected group: one that follows, a
@@ -782,6 +1020,12 @@ fn not_ready_text(reason: &NotReady) -> String {
             format!("its latency is {own} samples, the other engine's {control}")
         }
         NotReady::Inputs => "its inputs are not valid".to_owned(),
+        NotReady::States(count) => format!("it fetches {count} plug-in states"),
+        NotReady::GroupLatency {
+            group: _,
+            control,
+            own,
+        } => format!("an alignment group's latency is {own} samples, the other engine's {control}"),
     }
 }
 

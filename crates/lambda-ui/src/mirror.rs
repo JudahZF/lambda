@@ -29,13 +29,15 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use lambda_model::{
-    Edit, FxId, FxKind, InsertSlot, ModelError, ObjectRef, PluginParamId, Show, StripRef,
+    Edit, FxId, FxKind, InsertSlot, LoudnessTap, ModelError, ObjectRef, PluginParamId, Show,
+    StripRef,
 };
 use lambda_protocol::{
     Aes67Report, Capabilities, Delta, DspLoad, EditorState, EngineHello, EngineMessage, Failure,
-    HostEffect, HostReport, HostRequest, HostSettings, MeterFrame, NotReady, PluginRequest,
-    RackReport, Reason, RefusalReason, Rejected, Request, RequestId, Response, Revision, RunId,
-    ScreenRequest, Spectrum, SpectrumTap, StateMode, TapLimit, Telemetry, VmReport,
+    Goniometer, HostEffect, HostReport, HostRequest, HostSettings, LoudnessMeter, MeterFrame,
+    NotReady, PluginRequest, RackReport, Reason, RefusalReason, Rejected, Request, RequestId,
+    Response, Revision, RunId, ScreenRequest, Spectrum, SpectrumTap, StateMode, StateRefusal,
+    TapLimit, Telemetry, VmReport,
 };
 
 use crate::install::Progress;
@@ -54,8 +56,8 @@ pub enum Pending {
     Set,
     /// A show request. Its response waits for [`Mirror::take_answer`].
     Show,
-    /// A scene request. Its result comes as a delta; a failure becomes the
-    /// notice.
+    /// A scene request, or a loudness request. A scene's result comes as a
+    /// delta; a failure becomes the notice.
     Scene,
     /// A plug-in request. Its response waits for [`Mirror::take_answer`].
     Plugin,
@@ -76,13 +78,18 @@ pub enum Pending {
     Host(HostRequest),
 }
 
-/// What became of the last settings change.
+/// What became of the last host settings change or host action.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostOutcome {
     /// The host saved it. When each change takes effect, in order.
     Applied(Vec<HostEffect>),
+    /// The host accepted a non-settings host action (start driver, clear
+    /// costs, VM control).
+    Done,
     /// The host refused it, for this reason. Nothing changed.
     Refused(String),
+    /// The request failed with this engine/host failure.
+    Failed(Failure),
 }
 
 impl Pending {
@@ -94,7 +101,7 @@ impl Pending {
             Request::Set(_) | Request::ClearSolo => Self::Set,
             // A preset answer waits for `take_answer`, as a show answer does.
             Request::Show(_) | Request::Preset(_) => Self::Show,
-            Request::Scene(_) => Self::Scene,
+            Request::Scene(_) | Request::Loudness(_) => Self::Scene,
             Request::Plugin(PluginRequest::Picture { .. } | PluginRequest::StopPicture)
             | Request::Host(HostRequest::VmScreen(
                 ScreenRequest::Picture { .. } | ScreenRequest::StopPicture,
@@ -135,7 +142,10 @@ impl Rejection {
                 | ObjectRef::Layer(_)
                 | ObjectRef::Dca(_)
                 | ObjectRef::MuteGroup(_)
-                | ObjectRef::SoftKey(_) => None,
+                | ObjectRef::SoftKey(_)
+                | ObjectRef::Preamp(_)
+                | ObjectRef::AlignmentGroup(_)
+                | ObjectRef::Renderer(_) => None,
             })
             .collect()
     }
@@ -236,7 +246,8 @@ pub struct Mirror {
     telemetry: Option<Telemetry>,
     host: Option<(HostReport, f64)>,
     host_settings: Option<HostSettings>,
-    host_outcome: Option<HostOutcome>,
+    host_request: Option<RequestId>,
+    host_outcome: Option<(RequestId, HostOutcome)>,
     fx_levels: HashMap<FxId, FxLevels>,
     plugins: HashMap<FxId, PluginState>,
     picture: Option<EditorPicture>,
@@ -254,6 +265,12 @@ pub struct Mirror {
     /// The instance whose key an effect view listens to in the frame
     /// since the session last took it.
     listen: Cell<Option<FxId>>,
+    /// The meters of the metered taps, from the latest frame that had them.
+    loudness: Vec<LoudnessMeter>,
+    goniometer: Option<Goniometer>,
+    /// The metered tap whose goniometer a view showed in the frame since
+    /// the session last took it.
+    goniometer_watch: Cell<Option<LoudnessTap>>,
 }
 
 /// What an open effect view asks to meter: the detail meters of one FX
@@ -279,6 +296,8 @@ pub struct PluginState {
     /// The parameter that the operator changed last in the plug-in's
     /// window.
     pub touched: Option<PluginParamId>,
+    /// Why the engine did not keep the plug-in's last saved state.
+    pub refused: Option<StateRefusal>,
 }
 
 /// The latest spectrum of one tap.
@@ -322,9 +341,16 @@ impl Mirror {
         self.host_settings.as_ref()
     }
 
-    /// What became of the last settings change.
+    /// What became of the last settings change or host action.
     pub fn host_outcome(&self) -> Option<&HostOutcome> {
-        self.host_outcome.as_ref()
+        self.host_outcome.as_ref().map(|(_, outcome)| outcome)
+    }
+
+    /// What became of the tracked host request `id`, once its reply came.
+    pub fn host_outcome_for(&self, id: RequestId) -> Option<&HostOutcome> {
+        self.host_outcome
+            .as_ref()
+            .and_then(|(got, outcome)| (*got == id).then_some(outcome))
     }
 
     /// True while a host request like `matches` waits for its answer.
@@ -517,6 +543,29 @@ impl Mirror {
             .filter(|spectrum| spectrum.tap == tap)
     }
 
+    /// The meters of the metered taps, in show order. Empty before the
+    /// first frame that has them, or on an engine without them.
+    pub fn loudness(&self) -> &[LoudnessMeter] {
+        &self.loudness
+    }
+
+    /// The latest goniometer of `tap`.
+    pub fn goniometer(&self, tap: LoudnessTap) -> Option<&Goniometer> {
+        self.goniometer.as_ref().filter(|gonio| gonio.tap == tap)
+    }
+
+    /// Asks for the goniometer of `tap`. A view calls it in every frame that
+    /// shows it; the session subscribes at its next pump and stops after a
+    /// frame with no call.
+    pub fn watch_goniometer(&self, tap: LoudnessTap) {
+        self.goniometer_watch.set(Some(tap));
+    }
+
+    /// Takes the tap whose goniometer a view showed since the last call.
+    pub(crate) fn take_goniometer_watch(&self) -> Option<LoudnessTap> {
+        self.goniometer_watch.take()
+    }
+
     /// Asks to meter an open effect view. A view calls it in every frame
     /// that it shows; the session subscribes at its next pump and stops
     /// after a frame with no call. The last call of a frame wins.
@@ -548,6 +597,18 @@ impl Mirror {
 
     /// Records a request that was sent.
     pub fn sent(&mut self, id: RequestId, pending: Pending) {
+        if matches!(
+            &pending,
+            Pending::Host(
+                HostRequest::Change(_)
+                    | HostRequest::StartDriver(_)
+                    | HostRequest::ClearPluginCosts(_)
+                    | HostRequest::Vm(_)
+            )
+        ) {
+            self.host_request = Some(id);
+            self.host_outcome = None;
+        }
         self.pending.insert(id, pending);
     }
 
@@ -568,6 +629,7 @@ impl Mirror {
         self.subscribed = false;
         self.pending.clear();
         self.accepted.clear();
+        self.host_request = None;
     }
 
     /// Takes one engine message at UI time `now`. Returns the state mode
@@ -612,6 +674,7 @@ impl Mirror {
 
     fn respond(&mut self, id: RequestId, response: Response) {
         let pending = self.pending.remove(&id);
+        self.record_host_outcome(id, pending.as_ref(), &response);
         match &response {
             Response::Subscribed(subscribed) => {
                 if let Some(snapshot) = &subscribed.snapshot {
@@ -660,20 +723,16 @@ impl Mirror {
             Response::PeerNotReady(reasons) => {
                 self.notice = Some(Notice::PeerNotReady(reasons.clone()));
             }
-            Response::HostSettings { settings, effects } => {
+            Response::HostSettings { settings, .. } => {
                 self.host_settings = Some(HostSettings::clone(settings));
-                if matches!(pending, Some(Pending::Host(HostRequest::Change(_)))) {
-                    self.host_outcome = Some(HostOutcome::Applied(effects.clone()));
-                }
             }
-            Response::HostRefused(reason) => {
-                self.host_outcome = Some(HostOutcome::Refused(reason.clone()));
-            }
-            Response::Done
+            Response::HostRefused(_)
+            | Response::Done
             | Response::Released(_)
             | Response::Committed(_)
             | Response::ShowList(_)
             | Response::ShowChunk(_)
+            | Response::StateChunk(_)
             | Response::Plugins(_)
             | Response::PluginParams(_)
             | Response::PluginState(_)
@@ -683,6 +742,41 @@ impl Mirror {
         if matches!(pending, Some(Pending::Show | Pending::Plugin)) {
             self.answers.insert(id, response);
         }
+    }
+
+    /// Records the inline Setup outcome for the latest tracked host request.
+    fn record_host_outcome(
+        &mut self,
+        id: RequestId,
+        pending: Option<&Pending>,
+        response: &Response,
+    ) {
+        if self.host_request != Some(id) {
+            return;
+        }
+        self.host_outcome = match response {
+            Response::HostSettings { effects, .. }
+                if matches!(pending, Some(Pending::Host(HostRequest::Change(_)))) =>
+            {
+                Some((id, HostOutcome::Applied(effects.clone())))
+            }
+            Response::HostRefused(reason) => Some((id, HostOutcome::Refused(reason.clone()))),
+            Response::Done
+                if matches!(
+                    pending,
+                    Some(Pending::Host(
+                        HostRequest::StartDriver(_)
+                            | HostRequest::ClearPluginCosts(_)
+                            | HostRequest::Vm(_)
+                    ))
+                ) =>
+            {
+                Some((id, HostOutcome::Done))
+            }
+            Response::Failed(failure) => Some((id, HostOutcome::Failed(*failure))),
+            Response::Invalid { .. } | Response::Stale(_) => None,
+            _ => self.host_outcome.take(),
+        };
     }
 
     /// Applies the next delta. Skips one that the show already holds.
@@ -742,10 +836,12 @@ impl Mirror {
                         texts: HashMap::new(),
                         params: false,
                         touched: None,
+                        refused: None,
                     });
                 state.editor = live.editor.clone();
                 state.params = live.params;
                 state.touched = live.touched;
+                state.refused.clone_from(&live.refused);
                 for text in &live.texts {
                     state.texts.insert(text.id, (text.value, text.text.clone()));
                 }
@@ -754,6 +850,10 @@ impl Mirror {
         if let Some(spectrum) = &frame.spectrum {
             self.spectrum_frame(spectrum, now);
         }
+        if !frame.loudness.is_empty() {
+            self.loudness.clone_from(&frame.loudness);
+        }
+        self.goniometer.clone_from(&frame.goniometer);
     }
 
     fn spectrum_frame(&mut self, spectrum: &Spectrum, now: f64) {
