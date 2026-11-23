@@ -42,7 +42,7 @@ pub use hello::{
 pub use host::{
     ClockReport, ExtraDevice, HostFault, HostReport, HostSettings, InputReport, NotReady,
     PluginLimits, ProtectSide, RackFloor, RedundancyReport, RedundancyState, RendererReport,
-    StoredCost,
+    StoredCost, VmReport, VmState,
 };
 pub use lambda_model::MeterTap;
 pub use loudness::{
@@ -50,8 +50,8 @@ pub use loudness::{
 };
 pub use message::{ClientMessage, EngineMessage, MAX_MESSAGE_BYTES};
 pub use plugin::{
-    CostKind, EditorState, ParamText, PluginCostLine, PluginLive, PluginParam, PluginRequest,
-    RackFault, RackReport, RackState, RackTime, StateRefusal,
+    CostKind, EditorState, NoRuntime, ParamText, PluginCostLine, PluginLive, PluginParam,
+    PluginRequest, RackFault, RackReport, RackState, RackTime, RuntimeKind, StateRefusal,
 };
 pub use preamp::{
     BadOffer, CompensationReport, DriverReport, DriverSettings, DriverState, DriverValue, GainSpan,
@@ -60,8 +60,9 @@ pub use preamp::{
 };
 pub use preset::{MAX_PRESET_PAGE, PresetEntry, PresetFilter, PresetPage, PresetRequest};
 pub use request::{
-    Chunk, HostChange, HostEffect, HostRequest, MAX_CHUNK, MAX_SHOW_BYTES, PeerRequest, PeerStatus,
-    RackPlatform, Request, RequestId, SceneRequest, ShowRequest, StateMode, Subscribe, Transaction,
+    Chunk, HostChange, HostEffect, HostRequest, MAX_CHUNK, MAX_INSTALLER_BYTES, MAX_SHOW_BYTES,
+    PeerRequest, PeerStatus, RackPlatform, Request, RequestId, SceneRequest, ScreenRequest,
+    ShowRequest, StateMode, Subscribe, Transaction, VmRequest,
 };
 pub use response::{
     Accepted, Failure, Limit, Reason, Rejected, Response, Revision, ShowEntry, Subscribed,

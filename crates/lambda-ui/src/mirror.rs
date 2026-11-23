@@ -16,7 +16,7 @@
 //! [`Mirror::watch`] in each frame; the session subscribes to them. The
 //! detail meters of a plug-in also carry its live state: its window and
 //! the display texts of its values ([`Mirror::plugin`]). A plug-in page
-//! that shows a streamed editor asks for its picture with
+//! that shows a streamed editor or the VM screen asks for its picture with
 //! [`Mirror::watch_picture`] in each frame; the session asks the engine for
 //! the pictures, and the mirror keeps the pixels ([`Mirror::picture`]). The
 //! meters of every strip, the cue bus and the outputs keep the time of
@@ -35,12 +35,14 @@ use lambda_model::{
 use lambda_protocol::{
     Aes67Report, Capabilities, Delta, DspLoad, EditorState, EngineHello, EngineMessage, Failure,
     Goniometer, HostEffect, HostReport, HostRequest, HostSettings, LoudnessMeter, MeterFrame,
-    NotReady, PluginRequest, Reason, RefusalReason, Rejected, Request, RequestId, Response,
-    Revision, RunId, Spectrum, SpectrumTap, StateMode, StateRefusal, TapLimit, Telemetry,
+    NotReady, PluginRequest, RackReport, Reason, RefusalReason, Rejected, Request, RequestId,
+    Response, Revision, RunId, ScreenRequest, Spectrum, SpectrumTap, StateMode, StateRefusal,
+    TapLimit, Telemetry, VmReport,
 };
 
+use crate::install::Progress;
 use crate::meters::{FxLevels, Levels, MeterId, Peak, StripLevels};
-use crate::picture::EditorPicture;
+use crate::picture::{EditorPicture, Shown};
 
 /// What a request that waits for its response was.
 #[derive(Clone, Debug, PartialEq)]
@@ -65,6 +67,9 @@ pub enum Pending {
     /// Input for a streamed plug-in editor. Its answer, also a failure, is
     /// not a notice: the picture says who holds the editor.
     Input,
+    /// A chunk of an installer for the VM. A failure ends the upload
+    /// ([`Mirror::take_install_failed`]) and becomes the notice.
+    Install,
     /// A hand-over or another redundancy request. Its result comes in the
     /// host report; a refusal becomes the notice.
     Redundancy,
@@ -92,11 +97,14 @@ impl Pending {
             // A preset answer waits for `take_answer`, as a show answer does.
             Request::Show(_) | Request::Preset(_) => Self::Show,
             Request::Scene(_) | Request::Loudness(_) => Self::Scene,
-            Request::Plugin(PluginRequest::Picture { .. } | PluginRequest::StopPicture) => {
-                Self::Picture
-            }
-            Request::Plugin(PluginRequest::Input(..)) => Self::Input,
+            Request::Plugin(PluginRequest::Picture { .. } | PluginRequest::StopPicture)
+            | Request::Host(HostRequest::VmScreen(
+                ScreenRequest::Picture { .. } | ScreenRequest::StopPicture,
+            )) => Self::Picture,
+            Request::Plugin(PluginRequest::Input(..))
+            | Request::Host(HostRequest::VmScreen(ScreenRequest::Input(_))) => Self::Input,
             Request::Plugin(_) => Self::Plugin,
+            Request::Host(HostRequest::VmInstall { .. }) => Self::Install,
             Request::HandOver | Request::Peer(_) => Self::Redundancy,
             Request::Host(request) => Self::Host(request.clone()),
         }
@@ -237,9 +245,13 @@ pub struct Mirror {
     fx_levels: HashMap<FxId, FxLevels>,
     plugins: HashMap<FxId, PluginState>,
     picture: Option<EditorPicture>,
-    /// The plug-in whose editor picture a page showed in the frame since
-    /// the session last took it.
-    picture_watch: Cell<Option<FxId>>,
+    /// The installer that the session sends to the VM, and how far it is.
+    install: Option<Progress>,
+    /// True when the host refused a chunk of that installer.
+    install_failed: bool,
+    /// The picture that a page showed in the frame since the session last
+    /// took it.
+    picture_watch: Cell<Option<Shown>>,
     spectrum: Option<SpectrumLevels>,
     /// What an effect view asked to meter in the frame since the session
     /// last took it.
@@ -340,6 +352,19 @@ impl Mirror {
     /// the show clock is AES67.
     pub fn aes67(&self) -> Option<&Aes67Report> {
         self.host.as_ref()?.0.aes67.as_ref()
+    }
+
+    /// The rack of the running plan that holds plug-in instance `fx`, from
+    /// the latest host report.
+    pub fn rack(&self, fx: FxId) -> Option<&RackReport> {
+        let (report, _) = self.host.as_ref()?;
+        report.racks.iter().find(|rack| rack.fx.contains(&fx))
+    }
+
+    /// The host's Windows plug-in VM, from the latest host report. `None`
+    /// on a host without a VM.
+    pub fn vm(&self) -> Option<&VmReport> {
+        self.host.as_ref()?.0.vm.as_ref()
     }
 
     /// The local copy of the running show, after the first snapshot. It
@@ -453,26 +478,42 @@ impl Mirror {
         self.plugins.get(&fx)
     }
 
-    /// The picture of the streamed editor that the session asks for.
+    /// The picture that the session asks for: a streamed editor or the VM
+    /// screen.
     pub fn picture(&self) -> Option<&EditorPicture> {
         self.picture.as_ref()
     }
 
-    /// Asks for the picture of the editor of `fx`. A page calls it in every
-    /// frame that shows the editor; the session asks the engine at its
-    /// next pump and stops after a frame with no call.
-    pub fn watch_picture(&self, fx: FxId) {
-        self.picture_watch.set(Some(fx));
+    /// Asks for the picture of `shown`. A page calls it in every frame
+    /// that shows it; the session asks the engine at its next pump and
+    /// stops after a frame with no call.
+    pub fn watch_picture(&self, shown: Shown) {
+        self.picture_watch.set(Some(shown));
     }
 
-    /// Takes the plug-in whose picture a page asked for since the last call.
-    pub(crate) fn take_picture_watch(&self) -> Option<FxId> {
+    /// Takes the picture that a page asked for since the last call.
+    pub(crate) fn take_picture_watch(&self) -> Option<Shown> {
         self.picture_watch.take()
     }
 
-    /// Starts an empty picture of `fx`, or ends the picture.
-    pub(crate) fn set_picture(&mut self, fx: Option<FxId>) {
-        self.picture = fx.map(EditorPicture::new);
+    /// Starts an empty picture of `shown`, or ends the picture.
+    pub(crate) fn set_picture(&mut self, shown: Option<Shown>) {
+        self.picture = shown.map(EditorPicture::new);
+    }
+
+    /// The installer that the session sends to the host's VM, and how far
+    /// it is.
+    pub fn install(&self) -> Option<&Progress> {
+        self.install.as_ref()
+    }
+
+    pub(crate) fn set_install(&mut self, install: Option<Progress>) {
+        self.install = install;
+    }
+
+    /// True once after the host refused a chunk of the installer.
+    pub(crate) fn take_install_failed(&mut self) -> bool {
+        std::mem::take(&mut self.install_failed)
     }
 
     /// The picture of `fx` needs every pixel again: it did not decode.
@@ -641,9 +682,14 @@ impl Mirror {
             Response::Invalid { error, .. } => self.notice = Some(Notice::Invalid(error.clone())),
             Response::Stale(_) => self.notice = Some(Notice::Stale),
             Response::Failed(_) if matches!(pending, Some(Pending::Input | Pending::Picture)) => {}
-            Response::Failed(failure) => self.notice = Some(Notice::Failed(*failure)),
+            Response::Failed(failure) => {
+                self.install_failed |= matches!(pending, Some(Pending::Install));
+                self.notice = Some(Notice::Failed(*failure));
+            }
             Response::Picture(picture) => {
-                if let Some(shown) = self.picture.as_mut().filter(|shown| shown.fx == picture.fx) {
+                let shown =
+                    (self.picture.as_mut()).filter(|shown| shown.shown == Shown::of(picture));
+                if let Some(shown) = shown {
                     shown.apply(picture);
                 }
             }

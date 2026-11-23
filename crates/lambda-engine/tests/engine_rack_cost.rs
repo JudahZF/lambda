@@ -76,6 +76,7 @@ fn rules(costs: Vec<PluginCost>) -> RackRules {
             floor: Duration::from_micros(100),
         }],
         mixed: Vec::new(),
+        vm: Vec::new(),
         max_workers: 16,
         worker_cores: true,
         costs,

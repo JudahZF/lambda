@@ -86,7 +86,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use lambda_engine::rack::RackSpec;
+use lambda_engine::rack::{RackKey, RackSpec};
 use lambda_model::{FxId, PluginParamId, PluginPlatform};
 use lambda_protocol::{EditorState, PluginParam};
 use sp_protocol::control::{
@@ -99,6 +99,8 @@ use sp_protocol::payload::{
     StateRestore, StateTransferId,
 };
 use sp_shared_memory::RestartCursor;
+#[cfg(target_os = "linux")]
+use sp_shared_memory_os::MonotonicClock;
 use sp_shared_memory_os::{
     RackRecoverySignal, RackRecoveryState, SharedMemoryRegion, reset_reaped_region,
 };
@@ -114,15 +116,18 @@ use sp_wine::WineEnvironment;
 use super::catalog::{self, Entry};
 use super::lane::LaneShared;
 use super::live::{self, Feedback};
+use super::runtime::{Pass, Table, VmView};
 use super::state;
 #[cfg(target_os = "linux")]
 use super::stream::Owner;
+#[cfg(target_os = "linux")]
+use super::vm::{VmConfig, VmHost};
 
 /// One rack, for the supervisor's commands.
 pub(super) type RackId = u64;
 
 /// The timeout of one worker control request.
-const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
+pub(super) const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How often the supervisor checks its racks when no command comes.
 const POLL: Duration = Duration::from_millis(2);
@@ -168,6 +173,12 @@ pub(super) enum Command {
     State(FxId, Vec<u8>),
     /// The current state of a plug-in, or `None`.
     Save(FxId, SyncSender<Option<Vec<u8>>>),
+    /// A new VM rack: claim a VM port, write its banks, answer with the lane.
+    #[cfg(target_os = "linux")]
+    OpenVm(Box<OpenVmRack>),
+    /// Copy the file at this path to the VM under this name, and run it there.
+    #[cfg(target_os = "linux")]
+    InstallVm(String, PathBuf),
     /// Open (or bring to front) or close the editor window of a plug-in.
     Editor(FxId, bool),
     /// Scan the plug-in folders again. Running workers keep playing.
@@ -184,6 +195,17 @@ pub(super) struct OpenRack {
     pub(super) banks: [SharedMemoryRegion; 2],
     pub(super) recovery: Arc<RackRecoverySignal>,
     pub(super) shared: Arc<LaneShared>,
+}
+
+/// A VM rack that the control thread opens. The supervisor answers with the lane over
+/// the rack's VM port, or why there is none.
+#[cfg(target_os = "linux")]
+pub(super) struct OpenVmRack {
+    pub(super) id: RackId,
+    pub(super) spec: RackSpec,
+    pub(super) recovery: Arc<RackRecoverySignal>,
+    pub(super) shared: Arc<LaneShared>,
+    pub(super) reply: SyncSender<Result<sp_rack_lane::RackLane, String>>,
 }
 
 /// Where the helpers are, and what the supervisor runs with.
@@ -205,6 +227,9 @@ pub struct SupervisorConfig {
     /// The plug-in cores. Workers are pinned to them.
     #[cfg(target_os = "linux")]
     pub cores: Vec<usize>,
+    /// The Windows plug-in VM, if the host has one.
+    #[cfg(target_os = "linux")]
+    pub vm: Option<VmConfig>,
     /// Measurement only (`best_path --rack-window`), `None` in a product.
     /// Caps each rack's window; a worker that completes later than the
     /// capped window after the publication is a rack miss.
@@ -224,6 +249,16 @@ pub(super) struct Shared {
     pub(super) completed: u64,
     /// Messages for the operator, oldest first.
     pub(super) notes: Vec<String>,
+    /// The VM as the control thread needs it for runtimes and admission.
+    pub(super) vm: VmView,
+    /// True when the racks need a host-started recompile: the VM catalogue, its
+    /// generation or a port changed, or a promotion waits. The host's control loop takes
+    /// it.
+    pub(super) recompile: bool,
+    /// Who compiles the show now.
+    pub(super) pass: Pass,
+    /// The runtime of each rack of the last built plan: the sticky runtimes.
+    pub(super) table: Table,
     /// The live state of each plug-in instance of an open rack.
     pub(super) live: HashMap<FxId, LiveView>,
     /// The mark of the newest display text.
@@ -253,6 +288,10 @@ impl Default for Shared {
             states: Vec::new(),
             #[cfg(target_os = "linux")]
             owners: Vec::new(),
+            vm: VmView::default(),
+            recompile: false,
+            pass: Pass::default(),
+            table: Table::new(),
         }
     }
 }
@@ -400,10 +439,23 @@ struct Rack {
     restarts: VecDeque<Instant>,
     /// True when the rack stays in its fallback.
     given_up: bool,
+    /// The VM side of a VM rack.
+    vm: Option<VmRack>,
     /// When to read the parameter feedback next.
     feedback_poll: Instant,
     /// The [`LaneShared::wanted`] request that the plug-ins' `off` follow.
     applied: u64,
+}
+
+/// The VM side of a VM rack.
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(dead_code, reason = "VM racks run on Linux hosts")
+)]
+struct VmRack {
+    port: u32,
+    /// The rack's lane in [`VmView::lanes`]: its key and its epoch.
+    lane: (RackKey, u64),
 }
 
 /// The supervisor thread's state.
@@ -422,6 +474,11 @@ pub(super) struct Supervisor {
     /// first segment's banks.
     generations: Arc<AtomicU64>,
     next_worker: u32,
+    #[cfg(target_os = "linux")]
+    vm: Option<VmHost>,
+    /// True if a VM rack found no free port: it tries again when a rack frees one.
+    #[cfg(target_os = "linux")]
+    vm_waiting: bool,
     /// True when a worker started or stopped, so the owners change.
     #[cfg(target_os = "linux")]
     owners_changed: bool,
@@ -457,7 +514,21 @@ impl Supervisor {
         let (mut scanner, mut wine) = windows_side(&config, scanner, &mut notes);
         #[cfg(not(target_os = "linux"))]
         notes.push("Windows plug-ins do not run on this system: they are placeholders".to_owned());
-        lock(&shared).notes.extend(notes);
+        #[cfg(target_os = "linux")]
+        let vm = config.vm.clone().and_then(|vm| {
+            VmHost::new(vm, &config.dir)
+                .map_err(|error| notes.push(format!("the Windows VM is unavailable: {error}")))
+                .ok()
+        });
+        {
+            let mut shared = lock(&shared);
+            shared.notes.extend(notes);
+            #[cfg(target_os = "linux")]
+            if let Some(vm) = &vm {
+                shared.vm.report = Some(vm.report(Instant::now()));
+                shared.vm.entries = vm.entries().to_vec();
+            }
+        }
         #[cfg_attr(
             not(target_os = "linux"),
             expect(unused_mut, reason = "Linux sets the display")
@@ -490,6 +561,10 @@ impl Supervisor {
             racks: Vec::new(),
             generations,
             next_worker: 1,
+            #[cfg(target_os = "linux")]
+            vm,
+            #[cfg(target_os = "linux")]
+            vm_waiting: false,
             #[cfg(target_os = "linux")]
             owners_changed: false,
         }
@@ -580,7 +655,7 @@ impl Supervisor {
                     .unwrap_or_default()
             ));
         }
-        let entries = catalog::entries(scanner.catalog());
+        let entries = catalog::entries(scanner.catalog().entries(), false);
         let mut shared = lock(&self.shared);
         shared.notes.extend(notes);
         shared.notes.push(format!(
@@ -620,6 +695,20 @@ impl Supervisor {
             Command::State(fx, blob) => self.set_state(fx, blob),
             Command::Save(fx, reply) => {
                 let _ = reply.send(self.save_state(fx));
+            }
+            #[cfg(target_os = "linux")]
+            Command::OpenVm(open) => self.open_vm(*open),
+            #[cfg(target_os = "linux")]
+            Command::InstallVm(name, path) => {
+                let started = (self.vm.as_mut())
+                    .map_or(Err("the host has no VM".to_owned()), |vm| {
+                        vm.install(&name, path.clone())
+                    });
+                if let Err(error) = started {
+                    let _ = std::fs::remove_file(path);
+                    self.note(format!("VM install {name}: {error}"));
+                }
+                self.publish_vm(Instant::now());
             }
             Command::Editor(fx, open) => {
                 let shared = Arc::clone(&self.shared);
@@ -662,43 +751,8 @@ impl Supervisor {
             ));
             return;
         };
-        let plugins = spec
-            .plugins
-            .iter()
-            .filter_map(|fx| {
-                let data = fx.plugin.as_deref()?;
-                Some(Plugin {
-                    fx: fx.id,
-                    reference: data.plugin.clone(),
-                    state: data.state.to_vec(),
-                    values: data.values.0.clone(),
-                    entry: None,
-                    restart: RestartCursor::default(),
-                    feedback: Feedback::default(),
-                    stale: BTreeSet::new(),
-                    read: BTreeMap::new(),
-                    complete: false,
-                    editor: Editor::Closed,
-                    want: None,
-                    editor_poll: Instant::now(),
-                    preview: 0,
-                    unsent: BTreeSet::new(),
-                    restore: false,
-                    off: fx.disabled,
-                })
-            })
-            .collect::<Vec<_>>();
-        {
-            let mut shared = lock(&self.shared);
-            for plugin in &plugins {
-                shared.live.entry(plugin.fx).or_insert_with(|| LiveView {
-                    editor: EditorState::None,
-                    params: None,
-                    texts: BTreeMap::new(),
-                    touched: None,
-                });
-            }
-        }
+        let plugins = rack_plugins(&spec);
+        show_live(&self.shared, &plugins);
         self.racks.push(Rack {
             id,
             wire,
@@ -710,6 +764,7 @@ impl Supervisor {
             retry: None,
             restarts: VecDeque::new(),
             given_up: false,
+            vm: None,
             feedback_poll: Instant::now(),
             applied: shared.wanted.load(Ordering::Acquire),
             shared,
@@ -721,6 +776,8 @@ impl Supervisor {
     fn service(&mut self) {
         let _ = self.processes.reap();
         let now = Instant::now();
+        #[cfg(target_os = "linux")]
+        self.service_vm(now);
         let mut racks = std::mem::take(&mut self.racks);
         for rack in &mut racks {
             self.service_rack(rack, now);
@@ -740,6 +797,14 @@ impl Supervisor {
         if rack.given_up {
             return;
         }
+        // A VM rack waits for a program that an install runs in the VM (decision 14.3),
+        // and for a VM that is not ready: it tries no replacement then.
+        #[cfg(target_os = "linux")]
+        if rack.vm.is_some()
+            && !(self.vm.as_ref()).is_some_and(|vm| vm.running == 0 && vm.ready(now))
+        {
+            return;
+        }
         if rack.segments.is_empty() {
             if rack.retry.is_none_or(|retry| now >= retry)
                 && let Err(error) = self.start_rack(rack)
@@ -749,10 +814,11 @@ impl Supervisor {
             }
             return;
         }
-        if let Some(pid) = rack.segments[0]
-            .session
-            .as_ref()
-            .map(WorkerControlSession::process_id)
+        if rack.vm.is_none()
+            && let Some(pid) = rack.segments[0]
+                .session
+                .as_ref()
+                .map(WorkerControlSession::process_id)
             && self.processes.status(pid) == HelperStatus::Failed
         {
             rack.shared.exited.store(true, Ordering::Release);
@@ -1030,6 +1096,12 @@ impl Supervisor {
 
     /// Starts every segment of a new rack, last to first, and links them.
     fn start_rack(&mut self, rack: &mut Rack) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        let entries = match (&self.vm, &rack.vm) {
+            (Some(vm), Some(_)) => vm.entries().to_vec(),
+            _ => lock(&self.shared).entries.clone(),
+        };
+        #[cfg(not(target_os = "linux"))]
         let entries = lock(&self.shared).entries.clone();
         for plugin in &mut rack.plugins {
             plugin.entry = catalog::find(&entries, &plugin.reference).cloned();
@@ -1131,6 +1203,12 @@ impl Supervisor {
     }
 
     fn stop_rack(&mut self, rack: Rack) {
+        #[cfg(target_os = "linux")]
+        if let Some(vm) = rack.vm {
+            // A VM worker's process ID is the guest's: only the agent may end it.
+            self.close_vm(&vm);
+            return;
+        }
         self.stop_segments(rack.segments);
     }
 
@@ -1139,7 +1217,13 @@ impl Supervisor {
     fn replace_first(&mut self, rack: &mut Rack) -> Result<(), String> {
         let exited = rack.shared.exited.load(Ordering::Acquire);
         if let Some(session) = rack.segments[0].session.take() {
-            let _ = self.processes.stop(session.process_id());
+            if rack.vm.is_some() {
+                drop(session);
+                #[cfg(target_os = "linux")]
+                self.stop_vm_worker(rack)?;
+            } else {
+                let _ = self.processes.stop(session.process_id());
+            }
         }
         rack.segments[0].request = None;
         self.record_failure(rack, 0, exited);
@@ -1296,6 +1380,13 @@ impl Supervisor {
             &first.bundle_argument(),
             &first.plugin.class_id,
         );
+        #[cfg(target_os = "linux")]
+        if let Some(VmRack { port, .. }) = rack.vm {
+            let vm = self.vm.as_mut().ok_or("the host has no VM")?;
+            let mut session = vm.launch(port, &arguments, target)?;
+            configure(&mut session, plugins)?;
+            return Ok(session);
+        }
         let launch = match segment.platform {
             PluginPlatform::Native => HelperLaunch::native(
                 HelperKind::PluginWorker,
@@ -1534,7 +1625,7 @@ fn native_bundles(folders: Option<&[PathBuf]>) -> Vec<PathBuf> {
     bundles
 }
 
-fn worker_arguments(
+pub(super) fn worker_arguments(
     bank: &str,
     worker: u32,
     target: ControlTarget,
@@ -1565,12 +1656,12 @@ fn worker_arguments(
 }
 
 /// The worker's slot identity of local slot `index` (from 1).
-fn slot(index: usize) -> Result<SlotIdentity, String> {
+pub(super) fn slot(index: usize) -> Result<SlotIdentity, String> {
     SlotIdentity::new(u64::try_from(index).unwrap_or(u64::MAX).saturating_add(1))
         .map_err(|error| error.to_string())
 }
 
-fn request(
+pub(super) fn request(
     session: &mut WorkerControlSession,
     operation: ControlOperation,
     slot: Option<SlotIdentity>,
@@ -1588,6 +1679,269 @@ fn request(
             response.status()
         ))
     }
+}
+
+/// The VM racks (plan sections 07 and 08).
+#[cfg(target_os = "linux")]
+impl Supervisor {
+    /// Opens a VM rack: a free port, the agent's confirmation that no worker maps it, and
+    /// fresh banks in its region. The worker starts with the next service pass.
+    fn open_vm(&mut self, open: OpenVmRack) {
+        let OpenVmRack {
+            id,
+            spec,
+            recovery,
+            shared,
+            reply,
+        } = open;
+        let opened = self.open_vm_lane(id, &recovery);
+        self.publish_vm(Instant::now());
+        let (lane, port, banks) = match opened {
+            Ok(opened) => opened,
+            Err(error) => {
+                self.note(format!("VM rack on {:?}: {error}", spec.strip));
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        if reply.send(Ok(lane)).is_err() {
+            // The control thread stopped waiting and closes the rack next. Its port is
+            // free then, so the rack tries again.
+            self.vm_waiting = true;
+        }
+        let key = RackKey {
+            strip: spec.strip,
+            fx: spec.plugins.iter().map(|fx| fx.id).collect(),
+        };
+        let vm = VmRack {
+            port,
+            lane: (key, spec.runtime.epoch),
+        };
+        let plugins = rack_plugins(&spec);
+        show_live(&self.shared, &plugins);
+        lock(&self.shared).vm.lanes.insert(vm.lane.clone(), false);
+        let wire = (0..WIRE_RACKS)
+            .find(|wire| self.racks.iter().all(|rack| rack.wire != *wire))
+            .unwrap_or(0);
+        self.racks.push(Rack {
+            id,
+            wire,
+            rate: spec.rate.hz(),
+            plugins,
+            recovery,
+            first_banks: Some(banks),
+            segments: Vec::new(),
+            retry: None,
+            restarts: VecDeque::new(),
+            given_up: false,
+            vm: Some(vm),
+            feedback_poll: Instant::now(),
+            applied: shared.wanted.load(Ordering::Acquire),
+            shared,
+        });
+    }
+
+    #[allow(
+        clippy::type_complexity,
+        reason = "a lane, its port and the supervisor's handles to its banks"
+    )]
+    fn open_vm_lane(
+        &mut self,
+        id: RackId,
+        recovery: &Arc<RackRecoverySignal>,
+    ) -> Result<(sp_rack_lane::RackLane, u32, [SharedMemoryRegion; 2]), String> {
+        let first = self.generation();
+        // The lane's inactive bank takes the next generation.
+        let _ = self.generation();
+        let vm = self.vm.as_mut().ok_or("the host has no VM")?;
+        if !vm.ready(Instant::now()) {
+            return Err("the VM is not running".to_owned());
+        }
+        let Some(port) = vm.claim_port(id) else {
+            // The lane that this rack replaces can still hold the port.
+            self.vm_waiting = true;
+            return Err("no free VM port".to_owned());
+        };
+        let clock = MonotonicClock::new().map_err(|error| error.to_string())?;
+        let opened = vm
+            .open_lane(port, clock, first, Arc::clone(recovery))
+            .and_then(|lane| Ok((lane, vm.bank_handles(port)?)));
+        match opened {
+            Ok((lane, banks)) => Ok((lane, port, banks)),
+            Err(error) => {
+                vm.release(port);
+                Err(error)
+            }
+        }
+    }
+
+    /// Frees the port of a VM rack that the engine closed, and ends its worker.
+    fn close_vm(&mut self, rack: &VmRack) {
+        if let Some(vm) = self.vm.as_mut() {
+            vm.release(rack.port);
+        }
+        {
+            let mut shared = lock(&self.shared);
+            shared.vm.lanes.remove(&rack.lane);
+            // A rack that found no free port can open its lane now.
+            if std::mem::take(&mut self.vm_waiting) {
+                shared.vm.serial += 1;
+                shared.recompile = true;
+            }
+        }
+        self.publish_vm(Instant::now());
+    }
+
+    /// Reads the agent, and gives the control thread the VM's state. A VM start or stop
+    /// is a new generation: the host recompiles, and each VM rack gets a new lane.
+    fn service_vm(&mut self, now: Instant) {
+        let Some(serviced) = self.vm.as_mut().map(|vm| vm.service(now)) else {
+            return;
+        };
+        let mut notes = Vec::new();
+        if serviced.connected || serviced.lost {
+            notes.push(if serviced.connected {
+                "the Windows VM is running".to_owned()
+            } else {
+                "the Windows VM stopped".to_owned()
+            });
+        }
+        for (name, code) in &serviced.installed {
+            notes.push(format!("VM install {name} ended with {code:?}"));
+        }
+        for failure in &serviced.failed {
+            notes.push(format!("VM install failed: {failure}"));
+        }
+        let mut racks = std::mem::take(&mut self.racks);
+        for rack in &mut racks {
+            let Some(VmRack { port, .. }) = rack.vm else {
+                continue;
+            };
+            // A lane of the VM that stopped is gone for good: the recompile opens a new one.
+            if serviced.lost {
+                rack.given_up = true;
+                rack.shared.unserved.store(true, Ordering::Release);
+            }
+            if serviced.lost || serviced.started || serviced.exited.contains(&port) {
+                rack.shared.exited.store(true, Ordering::Release);
+            }
+            // An installer can replace the files of a plug-in: its worker ends now. That
+            // is not the plug-in's fault. The rack starts again when the installer ends.
+            if serviced.started
+                && let Some(first) = rack.segments.first_mut()
+                && first.session.take().is_some()
+            {
+                first.blameless = true;
+                if let Err(error) = self.stop_vm_worker(rack) {
+                    notes.push(format!("rack {}: {error}", rack.id));
+                }
+            }
+        }
+        self.racks = racks;
+        let mut catalogue = serviced.catalogue;
+        let Some(vm) = self.vm.as_mut() else {
+            return;
+        };
+        if !serviced.installed.is_empty() {
+            match vm.rescan() {
+                Ok(changed) => catalogue |= changed,
+                Err(error) => notes.push(format!("VM rescan failed: {error}")),
+            }
+        }
+        let changed = serviced.connected || serviced.lost || catalogue;
+        {
+            let mut shared = lock(&self.shared);
+            shared.notes.extend(notes);
+            if serviced.connected || serviced.lost {
+                shared.vm.generation += 1;
+            }
+            if serviced.lost {
+                shared.vm.lanes.clear();
+            }
+            shared.recompile |= changed;
+            if changed {
+                shared.vm.entries = vm.entries().to_vec();
+            }
+        }
+        // The state changes with time too: a late heartbeat, a VM that stays off.
+        self.publish_vm(now);
+    }
+
+    /// Gives the control thread the VM's state, ports and update. A change of the dead
+    /// ports asks for a recompile, in which the VM racks without a lane try again.
+    fn publish_vm(&self, now: Instant) {
+        let Some(vm) = &self.vm else {
+            return;
+        };
+        let report = vm.report(now);
+        let mut shared = lock(&self.shared);
+        let ports_changed = (shared.vm.report.as_ref())
+            .is_some_and(|published| published.dead_ports != report.dead_ports);
+        shared.vm.report = Some(report);
+        if ports_changed {
+            shared.vm.serial += 1;
+            shared.recompile = true;
+        }
+    }
+
+    /// Ends the worker of a VM rack before its replacement. A worker that does not exit
+    /// makes the port dead: the rack stays in its fallback until the recompile moves it
+    /// to a free port or gives it runtime none.
+    fn stop_vm_worker(&mut self, rack: &mut Rack) -> Result<(), String> {
+        let Some(VmRack { port, lane }) = &rack.vm else {
+            return Ok(());
+        };
+        if self.vm.as_mut().is_some_and(|vm| vm.stop_worker(*port)) {
+            return Ok(());
+        }
+        rack.given_up = true;
+        rack.shared.unserved.store(true, Ordering::Release);
+        lock(&self.shared).vm.lanes.insert(lane.clone(), true);
+        self.publish_vm(Instant::now());
+        Err(format!("VM port {port} is dead: its worker did not exit"))
+    }
+}
+
+/// Gives the control thread a live view of each plug-in of a new rack.
+fn show_live(shared: &Mutex<Shared>, plugins: &[Plugin]) {
+    let mut shared = lock(shared);
+    for plugin in plugins {
+        shared.live.entry(plugin.fx).or_insert_with(|| LiveView {
+            editor: EditorState::None,
+            params: None,
+            texts: BTreeMap::new(),
+            touched: None,
+        });
+    }
+}
+
+/// The plug-ins of a rack's spec, with their states and values.
+fn rack_plugins(spec: &RackSpec) -> Vec<Plugin> {
+    spec.plugins
+        .iter()
+        .filter_map(|fx| {
+            let data = fx.plugin.as_deref()?;
+            Some(Plugin {
+                fx: fx.id,
+                reference: data.plugin.clone(),
+                state: data.state.to_vec(),
+                values: data.values.0.clone(),
+                entry: None,
+                restart: RestartCursor::default(),
+                feedback: Feedback::default(),
+                stale: BTreeSet::new(),
+                read: BTreeMap::new(),
+                complete: false,
+                editor: Editor::Closed,
+                want: None,
+                editor_poll: Instant::now(),
+                preview: 0,
+                unsent: BTreeSet::new(),
+                restore: false,
+                off: fx.disabled,
+            })
+        })
+        .collect()
 }
 
 /// Loads the segment's plug-ins, then restores each state and value. The
@@ -1841,12 +2195,13 @@ fn next_editor_request(
     (None, changed)
 }
 
-/// The worker and slot of each instance of `racks` that runs, for the
-/// window stream.
+/// The worker and slot of each instance of `racks` that runs on this host,
+/// for the window stream.
 #[cfg(target_os = "linux")]
 fn owners(racks: &[Rack]) -> Vec<Owner> {
     let mut owners = Vec::new();
-    for rack in racks {
+    // A VM worker's process ID is the guest's, and its windows are on the VM screen.
+    for rack in racks.iter().filter(|rack| rack.vm.is_none()) {
         for segment in &rack.segments {
             let Some(pid) = (segment.session.as_ref())
                 .and_then(|session| u32::try_from(session.process_id()).ok())

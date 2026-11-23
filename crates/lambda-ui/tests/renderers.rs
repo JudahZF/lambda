@@ -54,6 +54,7 @@ fn report(renderers: Vec<RendererReport>) -> HostReport {
         racks: Vec::new(),
         redundancy: None,
         devices: None,
+        vm: None,
         preamps: Vec::new(),
         compensation: None,
         renderers,

@@ -114,6 +114,8 @@ fn start(state: PluginState, neighbour: bool) -> Rig {
         dir: dir.clone(),
         #[cfg(target_os = "linux")]
         cores: Vec::new(),
+        #[cfg(target_os = "linux")]
+        vm: None,
         window_cap: None,
     })
     .unwrap();
@@ -152,6 +154,7 @@ fn start(state: PluginState, neighbour: bool) -> Rig {
             floor: Duration::ZERO,
         }],
         mixed: Vec::new(),
+        vm: Vec::new(),
         max_workers: 16,
         worker_cores: true,
         costs: Vec::new(),

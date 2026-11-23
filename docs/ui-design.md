@@ -1330,6 +1330,23 @@ size, the extra devices, a rack time, the plug-in worker cap, a reset of the rac
 click and says that audio stops for a moment; Esc cancels. Under each
 group, the host's answer: "Saved.", or "Not saved" with the reason.
 
+On a host with a Windows plug-in VM (`HostReport::vm`), "Windows VM"
+follows the engine status: the state (Off, Starting, Ready, Failed), the
+live ports, and a line each for a needed update and a running installer.
+"Restart VM" goes at once; "Reset VM" needs a second click and says that
+the plug-ins and licences on C: are deleted. "Show screen" docks the VM
+screen under them, as the plug-in page docks a streamed editor (section 5,
+"Plug-in editor"): the same picture, pointer, wheel and keys, with the
+positions in screen pixels. The client that shows the screen holds it;
+another client sees the picture and "Take control". "Hide screen" ends the
+pictures. One dim line says how to install: the operator drops an
+installer (`.exe` or `.msi`) on the window while Setup shows; the UI has no
+file dialog (section 7). The session sends the file to the engine, the
+line becomes "Sending NAME: X of Y MB", and the installer then runs on the
+VM screen. A drop while the VM is not ready, or while an installer runs,
+gives the notice "The VM is not ready for an installer." A plug-in insert whose rack runs nowhere has the state "No
+runtime", and its plug-in page says why.
+
 ## 6a. Patch
 
 A switch at the top shows the patch as a list, a matrix or the routing

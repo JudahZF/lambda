@@ -846,6 +846,7 @@ fn rack_limits(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, limits: &PluginLimits)
             RackPlatform::Native => "Native",
             RackPlatform::Windows => "Windows",
             RackPlatform::Mixed => "Mixed",
+            RackPlatform::WindowsVm => "Windows VM",
         };
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = space::S8;

@@ -254,6 +254,42 @@ pub enum RackState {
     Fallback(#[n(0)] RackFault),
 }
 
+/// Why a rack has no runtime. The rack plays its fallback; this is never
+/// an admission refusal. CDDL `no-runtime`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
+#[cbor(index_only)]
+pub enum NoRuntime {
+    /// A plug-in of the rack is not in a catalogue of the host.
+    #[n(0)]
+    NotInstalled,
+    /// The rack's VM port is dead, and no free port is left. An operator
+    /// VM restart brings it back.
+    #[n(1)]
+    DeadPort,
+    /// The VM must restart to apply an update.
+    #[n(2)]
+    VmUpdate,
+    /// The host did not promote the rack: the show would break a limit.
+    #[n(3)]
+    NotAdmitted,
+}
+
+/// Where a rack runs. The host chooses it for each rack. CDDL
+/// `rack-runtime`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
+#[cbor(flat)]
+pub enum RuntimeKind {
+    /// On Linux: native and Wine worker processes.
+    #[n(0)]
+    Linux,
+    /// In the Windows plug-in VM: one guest worker process.
+    #[n(1)]
+    Vm,
+    /// Nowhere, for this reason. The rack plays its fallback.
+    #[n(2)]
+    None(#[n(0)] NoRuntime),
+}
+
 /// One rack: a contiguous run of plug-in inserts on one strip. CDDL
 /// `rack-report`.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
@@ -281,11 +317,9 @@ pub struct RackReport {
     /// Key 6: the latency that the plug-ins report, in frames.
     #[n(6)]
     pub latency: u32,
-    /// Key 7: the rack's worker window, in nanoseconds: one block period
-    /// less the schedule bound up to the end of the rack's layer. 0 from an
-    /// engine that does not send it.
-    #[cbor(n(7), default)]
-    pub window_ns: u32,
+    /// Key 7: where the rack runs.
+    #[n(7)]
+    pub runtime: RuntimeKind,
     /// Key 8: the worker's time for one block of the whole rack (all its
     /// plug-ins), over the last period of about one second. `None` before
     /// the first period with a block time, and from a worker that gives no
@@ -296,6 +330,11 @@ pub struct RackReport {
     /// order. Admission does not count their CPU time.
     #[cbor(n(9), default, skip_if = "Vec::is_empty")]
     pub unmeasured: Vec<FxId>,
+    /// Key 10: the rack's worker window, in nanoseconds: one block period
+    /// less the schedule bound up to the end of the rack's layer. 0 from an
+    /// engine that does not send it.
+    #[cbor(n(10), default)]
+    pub window_ns: u32,
     /// Key 49: the stored costs of the rack's enabled plug-ins that have
     /// one, in signal order. The host fills it; empty from the engine.
     #[cbor(n(49), default, skip_if = "Vec::is_empty")]

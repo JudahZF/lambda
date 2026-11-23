@@ -9,22 +9,24 @@
 //! to the cue and output meters, and to the detail meters and spectrum
 //! that an open effect view asks for ([`Mirror::watch`]), as far as the
 //! engine's `Capabilities::meters` offers them. Each subscription replaces
-//! the last one. While a plug-in page shows a streamed editor
+//! the last one. While a page shows a streamed editor or the VM screen
 //! ([`Mirror::watch_picture`]), it keeps one picture request in flight
-//! (`PluginRequest::Picture`), and stops them (`StopPicture`) after a frame
+//! ([`Shown::picture`]), and stops them ([`Shown::stop`]) after a frame
 //! that shows none. Screens read
 //! [`Session::mirror`] and send requests with [`Session::request`] and
 //! [`Session::transact`].
 
 use lambda_model::{Edit, FxId, LoudnessTap, MidiPattern, Strip, StripRef};
 use lambda_protocol::{
-    ClientHello, ClientMessage, ClientToken, EditorMode, EngineMessage, PROTOCOL_VERSION,
-    PluginRequest, Request, RequestId, Response, SpectrumTap, StateMode, Subscribe, Transaction,
+    ClientHello, ClientMessage, ClientToken, EditorMode, EngineMessage, PROTOCOL_VERSION, Request,
+    RequestId, Response, SpectrumTap, StateMode, Subscribe, Transaction,
 };
 
 use crate::connect::ConnectError;
+use crate::install::{Installer, Upload};
 use crate::link::{EngineLink, LinkClosed, LinkState};
 use crate::mirror::{Mirror, Notice, Pending, Watch};
+use crate::picture::Shown;
 
 /// One engine link and its mirror.
 pub struct Session {
@@ -43,10 +45,16 @@ pub struct Session {
     listen: Option<FxId>,
     /// The first MIDI message since the last [`Session::take_midi`].
     midi: Option<MidiPattern>,
-    /// The plug-in whose editor picture the session asks for, and the
-    /// picture request in flight.
-    picture: Option<(FxId, Option<RequestId>)>,
+    /// The picture that the session asks for, and the picture request in
+    /// flight.
+    picture: Option<(Shown, Option<RequestId>)>,
+    /// The installer on its way to the host's VM.
+    install: Option<Upload>,
 }
+
+/// The chunks of an installer that go in one pump. The next ones go when
+/// the engine answered the last of them.
+const INSTALL_CHUNKS: usize = 4;
 
 /// The meters that a subscription asks for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -76,6 +84,7 @@ impl Session {
             listen: None,
             midi: None,
             picture: None,
+            install: None,
         }
     }
 
@@ -155,30 +164,104 @@ impl Session {
             });
         }
         self.ask_picture();
+        self.send_install();
     }
 
-    /// Keeps one picture request in flight for the editor that a page
-    /// shows, and stops the pictures when no page shows one.
+    /// Starts to send `installer` to the host's VM, in place of one that
+    /// is on its way. [`Mirror::install`] shows how far it is; the host
+    /// runs it after its last chunk.
+    pub fn install(&mut self, installer: Installer) {
+        let name = installer.name.clone();
+        match Upload::open(installer) {
+            Ok(upload) => {
+                self.mirror.take_install_failed();
+                self.install = Some(upload);
+            }
+            Err(error) => self.install_stopped(&name, &error),
+        }
+    }
+
+    fn install_stopped(&mut self, name: &str, error: &std::io::Error) {
+        self.install = None;
+        self.mirror.set_install(None);
+        self.mirror.note(Notice::Note {
+            title: "Install",
+            line: format!("{name} could not be read: {error}"),
+            refused: true,
+        });
+    }
+
+    /// Sends the next chunks of the installer, when the engine answered
+    /// the last ones. A refused chunk or a closed link ends the upload.
+    fn send_install(&mut self) {
+        let Some(mut upload) = self.install.take() else {
+            return;
+        };
+        if self.mirror.take_install_failed() || !self.mirror.is_live() {
+            self.mirror.set_install(None);
+            return;
+        }
+        if (upload.asked).is_some_and(|id| self.mirror.pending().contains_key(&id)) {
+            self.install = Some(upload);
+            return;
+        }
+        if upload.done() {
+            self.mirror.set_install(None);
+            return;
+        }
+        for _ in 0..INSTALL_CHUNKS {
+            match upload.next().map(|chunk| self.request(chunk)) {
+                Ok(Ok(asked)) => upload.asked = Some(asked),
+                Ok(Err(_)) => {
+                    self.mirror.set_install(None);
+                    return;
+                }
+                Err(error) => {
+                    self.install_stopped(&upload.progress.name, &error);
+                    return;
+                }
+            }
+            if upload.done() {
+                break;
+            }
+        }
+        self.mirror.set_install(Some(upload.progress.clone()));
+        self.install = Some(upload);
+    }
+
+    /// Keeps one picture request in flight for the editor or the VM screen
+    /// that a page shows, and stops the pictures when no page shows one.
     fn ask_picture(&mut self) {
         let streams = (self.mirror.capabilities())
             .is_some_and(|caps| caps.plugin_editors == Some(EditorMode::Stream));
-        let wanted = self
-            .mirror
-            .take_picture_watch()
-            .filter(|_| streams && self.mirror.is_live());
+        let wanted = self.mirror.take_picture_watch().filter(|shown| {
+            self.mirror.is_live()
+                && match shown {
+                    Shown::Editor(_) => streams,
+                    Shown::VmScreen => self.mirror.vm().is_some(),
+                }
+        });
+        // The editors and the VM screen have a relay each: a change from
+        // one to the other ends the pictures of the first.
+        let other_relay = |a: Shown, b: Shown| (a == Shown::VmScreen) != (b == Shown::VmScreen);
         match (wanted, self.picture) {
             (None, None) => {}
-            (None, Some(_)) => {
+            (None, Some((shown, _))) => {
                 self.picture = None;
                 self.mirror.set_picture(None);
-                let _ = self.request(Request::Plugin(PluginRequest::StopPicture));
+                let _ = self.request(shown.stop());
             }
-            (Some(fx), shown) => {
+            (Some(wanted), shown) => {
+                if let Some((earlier, _)) =
+                    shown.filter(|(earlier, _)| other_relay(*earlier, wanted))
+                {
+                    let _ = self.request(earlier.stop());
+                }
                 // A new engine run forgets the pictures that it sent.
-                let new = shown.is_none_or(|(shown, _)| shown != fx)
-                    || self.mirror.picture().is_none_or(|picture| picture.fx != fx);
+                let new = shown.is_none_or(|(shown, _)| shown != wanted)
+                    || (self.mirror.picture()).is_none_or(|picture| picture.shown != wanted);
                 if new {
-                    self.mirror.set_picture(Some(fx));
+                    self.mirror.set_picture(Some(wanted));
                 }
                 let waiting = shown
                     .filter(|_| !new)
@@ -188,10 +271,8 @@ impl Session {
                     return;
                 }
                 let full = new || self.mirror.picture_broken();
-                let asked = self
-                    .request(Request::Plugin(PluginRequest::Picture { fx, full }))
-                    .ok();
-                self.picture = Some((fx, asked));
+                let asked = self.request(wanted.picture(full)).ok();
+                self.picture = Some((wanted, asked));
             }
         }
     }

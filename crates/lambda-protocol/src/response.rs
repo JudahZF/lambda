@@ -83,17 +83,21 @@ pub enum Limit {
     /// plug-in workers. Needed 1, available 0.
     #[n(12)]
     PluginCores,
-    /// The show's snapshot, or the change's delta, in encoded bytes: at
-    /// most [`crate::MAX_MESSAGE_BYTES`], so that every client can still
-    /// subscribe and follow.
+    /// VM ports: the show has more racks in the Windows plug-in VM than
+    /// the VM has live ports (configured, less the dead ones).
     #[n(13)]
-    Message,
+    VmPorts,
     /// A rack's worker window, in nanoseconds, with the measured costs of
     /// its plug-ins: needed is (segments − 1) × hop margin + the floor +
     /// the stored costs with their margin. The objects are the plug-ins
     /// with a stored cost.
     #[n(14)]
     PluginCost,
+    /// The show's snapshot, or the change's delta, in encoded bytes: at
+    /// most [`crate::MAX_MESSAGE_BYTES`], so that every client can still
+    /// subscribe and follow.
+    #[n(15)]
+    Message,
     /// A bus in a format that the engine does not run
     /// ([`crate::Capabilities::bus_formats`]): needed is the format code
     /// (its channel count), available the largest code that the engine
@@ -220,13 +224,20 @@ pub enum Failure {
     /// changed.
     #[n(11)]
     NothingToRecall,
+    /// The host has no Windows plug-in VM.
+    #[n(12)]
+    NoVm,
+    /// The host could not reach the VM: no QMP answer, and the request
+    /// file could not be written.
+    #[n(13)]
+    VmControl,
     /// The answer does not fit one message ([`crate::MAX_MESSAGE_BYTES`]).
     /// The server sends this in its place.
-    #[n(12)]
+    #[n(14)]
     TooLarge,
     /// The engine does not have the plug-in state that the request or an
     /// edit names by hash. Upload it first ([`crate::PluginRequest::PutState`]).
-    #[n(13)]
+    #[n(15)]
     StateNotFound,
     /// The engine holds as many partial uploads of all clients as it takes
     /// (`UPLOAD_BYTES` by their declared totals). Nothing started; try

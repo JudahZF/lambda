@@ -31,7 +31,7 @@ use lambda_model::{
     GroupRef, InsertSlot, LayerItem, ParamRef, ParamSet, ParamValue, SendParam, Show, Solo,
     SourceSide, StripRef, Tap, Width, channel_count, range,
 };
-use lambda_protocol::Request;
+use lambda_protocol::{Request, RuntimeKind};
 
 use crate::app::{Armed, Command, Cx, Overlay, Screen, SendDraft, Target, View, act};
 use crate::edits::{
@@ -245,6 +245,9 @@ pub enum SlotState {
     Disabled,
     /// The engine does not run the FX kind: a placeholder.
     NotRunning,
+    /// The host runs the plug-in's rack nowhere: it passes dry audio. The
+    /// host report gives the reason ([`plugin::runtime_text`]).
+    NoRuntime,
     /// The latest rejection names the position.
     Rejected,
     /// The position names an FX that the show does not have.
@@ -254,7 +257,7 @@ pub enum SlotState {
 impl SlotState {
     /// The state of position `index` of `strip`, which holds `position`,
     /// and its FX. A rejection comes first, then disabled, then a
-    /// placeholder, then bypass.
+    /// placeholder, then a rack with no runtime, then bypass.
     pub fn of<'a>(
         cx: &Cx<'_>,
         show: &'a Show,
@@ -283,6 +286,11 @@ impl SlotState {
             Self::Disabled
         } else if !cx.mirror.runs_fx(instance.kind) || on_surround_bus(show, instance) {
             Self::NotRunning
+        } else if matches!(
+            cx.mirror.rack(fx).map(|rack| rack.runtime),
+            Some(RuntimeKind::None(_))
+        ) {
+            Self::NoRuntime
         } else if instance.bypass {
             Self::Bypassed
         } else {
@@ -299,6 +307,7 @@ impl SlotState {
             Self::Bypassed => (Token::Faint, "Bypassed"),
             Self::Disabled => (Token::Faint, "Disabled"),
             Self::NotRunning => (Token::Faint, "Not running"),
+            Self::NoRuntime => (Token::Warn, "No runtime"),
             Self::Rejected => (Token::Fault, "Rejected"),
             Self::Missing => (Token::Fault, "Missing"),
         }
@@ -308,10 +317,18 @@ impl SlotState {
     pub const fn name_token(self) -> Token {
         match self {
             Self::Ready => Token::Text,
-            Self::Bypassed => Token::Dim,
+            Self::Bypassed | Self::NoRuntime => Token::Dim,
             Self::Missing | Self::Rejected => Token::Fault,
             Self::Empty | Self::Disabled | Self::NotRunning => Token::Faint,
         }
+    }
+}
+
+/// Adds the reason why the rack of `fx` runs nowhere to a slot's hover text.
+pub fn no_runtime_hover(cx: &Cx<'_>, response: egui::Response, fx: FxId) -> egui::Response {
+    match cx.mirror.rack(fx) {
+        Some(rack) => response.on_hover_text(plugin::runtime_text(rack.runtime)),
+        None => response,
     }
 }
 
@@ -1432,6 +1449,7 @@ fn slots(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: &StripView<'_>) {
                 (SlotState::NotRunning, Some(fx)) => {
                     response.on_hover_text(placeholder_text(show, fx))
                 }
+                (SlotState::NoRuntime, Some(fx)) => no_runtime_hover(cx, response, fx.id),
                 _ => response,
             };
             if response.double_clicked()

@@ -26,7 +26,8 @@
 //! keeps every plug-in request ([`FakeLink::plugin_requests`]). The live
 //! state of a plug-in comes in the detail meters that a test sends
 //! ([`FakeLink::send_meters`]). With streamed editors, a test gives the
-//! editor a window of one colour ([`FakeLink::set_window`]): a picture
+//! editor a window of one colour ([`FakeLink::set_window`]), or the VM a
+//! screen ([`FakeLink::set_vm_screen`]): a picture
 //! request gets the whole window first, then waits until the test paints
 //! a rectangle ([`FakeLink::paint`]). Input answers `Done`.
 //!
@@ -74,8 +75,9 @@ use lambda_protocol::{
     MAX_PRESET_PAGE, MeterFrame, MeterSupport, PROTOCOL_VERSION, PackageHash, Picture, PictureRect,
     PictureWindow, PluginLimits, PluginParam, PluginRequest, PresetEntry, PresetPage,
     PresetRequest, PtpState, RackFloor, RackPlatform, Reason, RefClock, Refusal, RefusalReason,
-    Rejected, Request, RequestId, Response, Revision, RunId, SceneRequest, ShowEntry, ShowRequest,
-    StateMode, StreamEncoding, StreamReport, StreamState, Subscribe, Subscribed, Transaction,
+    Rejected, Request, RequestId, Response, Revision, RunId, SceneRequest, ScreenRequest,
+    ShowEntry, ShowRequest, StateMode, StreamEncoding, StreamReport, StreamState, Subscribe,
+    Subscribed, Transaction, VmRequest,
 };
 use uuid::Uuid;
 
@@ -126,6 +128,7 @@ struct FakeEngine {
     ptp: PtpState,
     found: Vec<FoundStream>,
     hand_overs: usize,
+    vm_requests: Vec<VmRequest>,
     clear_solos: usize,
     held: bool,
     settings: HostSettings,
@@ -138,8 +141,9 @@ struct FakeEngine {
     loudness_requests: Vec<LoudnessRequest>,
     /// How the capabilities declare plug-in editors.
     editors: Option<EditorMode>,
-    /// The streamed editor's window: the instance, its size and colour.
-    window: Option<(FxId, u16, u16, [u8; 3])>,
+    /// The window of the streamed editor of an instance, or of the VM
+    /// screen (no instance): its size and colour.
+    window: Option<(Option<FxId>, u16, u16, [u8; 3])>,
     /// True once the client got the whole window.
     window_sent: bool,
     /// The picture request that waits for a change.
@@ -178,6 +182,7 @@ impl FakeLink {
                 racks: Vec::new(),
                 redundancy: None,
                 devices: None,
+                vm: None,
                 preamps: Vec::new(),
                 compensation: None,
                 renderers: Vec::new(),
@@ -189,6 +194,7 @@ impl FakeLink {
             ptp: PtpState::Following,
             found: found_streams(),
             hand_overs: 0,
+            vm_requests: Vec::new(),
             clear_solos: 0,
             held: false,
             settings: HostSettings {
@@ -262,6 +268,11 @@ impl FakeLink {
     /// The `HandOver` requests that the fake answered.
     pub fn hand_overs(&self) -> usize {
         self.0.borrow().hand_overs
+    }
+
+    /// The VM requests that the fake answered, in order.
+    pub fn vm_requests(&self) -> Vec<VmRequest> {
+        self.0.borrow().vm_requests.clone()
     }
 
     /// The user presets, in the order they were first saved.
@@ -425,6 +436,16 @@ impl FakeLink {
     /// Gives the streamed editor of `fx` a `width` × `height` window of one
     /// colour. A picture request that waits gets it at once.
     pub fn set_window(&self, fx: FxId, width: u16, height: u16, rgb: [u8; 3]) {
+        self.show_window(Some(fx), width, height, rgb);
+    }
+
+    /// Gives the VM a `width` × `height` screen of one colour. A picture
+    /// request that waits gets it at once.
+    pub fn set_vm_screen(&self, width: u16, height: u16, rgb: [u8; 3]) {
+        self.show_window(None, width, height, rgb);
+    }
+
+    fn show_window(&self, fx: Option<FxId>, width: u16, height: u16, rgb: [u8; 3]) {
         let mut engine = self.0.borrow_mut();
         engine.window = Some((fx, width, height, rgb));
         engine.window_sent = false;
@@ -682,6 +703,21 @@ impl FakeEngine {
     fn host_request(&mut self, request: HostRequest, then: &mut Vec<EngineMessage>) -> Response {
         self.host_requests.push(request.clone());
         match request {
+            HostRequest::Vm(request) if self.host.vm.is_some() => {
+                self.vm_requests.push(request);
+                Response::Done
+            }
+            HostRequest::VmScreen(_) if self.host.vm.is_some() => {
+                if let Some(earlier) = self.picture.take() {
+                    self.outbox
+                        .push_back(EngineMessage::Response(earlier, Box::new(Response::Done)));
+                }
+                Response::Done
+            }
+            HostRequest::VmInstall { .. } if self.host.vm.is_some() => Response::Done,
+            HostRequest::Vm(_) | HostRequest::VmScreen(_) | HostRequest::VmInstall { .. } => {
+                Response::Failed(Failure::NoVm)
+            }
             HostRequest::Read => Response::HostSettings {
                 settings: Box::new(self.settings.clone()),
                 effects: Vec::new(),
@@ -776,16 +812,19 @@ impl FakeEngine {
             {
                 self.plugin_requests
                     .push(PluginRequest::Picture { fx, full });
-                let shows = self.window.is_some_and(|(window, ..)| window == fx);
-                if let Some(earlier) = self.picture.take() {
-                    self.outbox
-                        .push_back(EngineMessage::Response(earlier, Box::new(Response::Done)));
-                }
-                if !shows || (self.window_sent && !full) {
-                    self.picture = Some(id);
+                let Some(picture) = self.picture_request(id, Some(fx), full) else {
                     return;
-                }
-                self.window_picture(None)
+                };
+                picture
+            }
+            Request::Host(HostRequest::VmScreen(ScreenRequest::Picture { full }))
+                if self.host.vm.is_some() =>
+            {
+                (self.host_requests).push(HostRequest::VmScreen(ScreenRequest::Picture { full }));
+                let Some(picture) = self.picture_request(id, None, full) else {
+                    return;
+                };
+                picture
             }
             Request::Plugin(plugin) => self.plugin_request(&plugin),
             Request::HandOver => {
@@ -1010,6 +1049,22 @@ impl FakeEngine {
             }
             Err(error) => self.invalid(error),
         }
+    }
+
+    /// A picture request for the window of `fx`: the whole window at once
+    /// when the client does not have it or asks for it, else `None`, and
+    /// the request waits for a change.
+    fn picture_request(&mut self, id: RequestId, fx: Option<FxId>, full: bool) -> Option<Response> {
+        let shows = self.window.is_some_and(|(window, ..)| window == fx);
+        if let Some(earlier) = self.picture.take() {
+            self.outbox
+                .push_back(EngineMessage::Response(earlier, Box::new(Response::Done)));
+        }
+        if !shows || (self.window_sent && !full) {
+            self.picture = Some(id);
+            return None;
+        }
+        Some(self.window_picture(None))
     }
 
     /// The window's picture: the whole window, or one painted rectangle.

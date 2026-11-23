@@ -372,9 +372,13 @@ host (architecture section 8.4):
   its plug-in instances (also the disabled ones of the rack: slots that
   are off), its state (`Starting`, `Running`, `Recovering`, or
   `Fallback` with `Miss`, `Worker`, `Latency` or `Switch`), the counts of misses,
-  worker faults, fallbacks and replacements, and the latency that the
-  plug-ins report. `Fallback(Latency)` tells the operator that the plug-ins
-  report more latency than the rack's reserve: raise the reserve with
+  worker faults, fallbacks and replacements, the latency that the
+  plug-ins report, and where the rack runs (`runtime`, key 7: `Linux` for
+  native and Wine workers, `Vm` for the Windows plug-in VM, or `None` with
+  the reason `NotInstalled`, `DeadPort`, `VmUpdate` or `NotAdmitted`). A
+  rack with runtime `None` plays its fallback; it does not stop the show.
+  `Fallback(Latency)` tells the operator that the plug-ins report more
+  latency than the rack's reserve: raise the reserve with
   `Edit::SetLatencyReserve` (a recompile) to bring the rack back.
   `Fallback(Switch)` (index 42): the workers did not turn a disabled or
   enabled plug-in's slot off or on within 250 ms, or the host cannot now
@@ -412,7 +416,17 @@ host (architecture section 8.4):
 - `devices`: why connected extra Core Audio devices are silent in this
   session: Core Audio did not join them to the clock device, or left one
   out. Absent: every connected extra device runs, or there is none.
-- `preamps` (key 9, absent: none): each remote preamp target that the
+- `vm` (key 9): absent on a host without a Windows plug-in VM. The state (`Off`:
+  systemd starts it again within seconds; `Starting`: the VM runs and its
+  agent does not answer yet, or its heartbeat is late; `Ready`; `Failed`:
+  it stayed off, and only a VM restart or reset brings it back), the
+  configured VM ports, the dead ports (the live ports are the configured
+  ports less these), `update_needed` (the VM runs the D: image of another
+  Lambda release; its racks have runtime `None` with `VmUpdate` until a VM
+  restart) and `installing` (an installer runs in the VM; VM racks play
+  their fallback). The host tells `Off` from `Failed` by time alone: QEMU
+  did not run for 15 s.
+- `preamps` (key 10, absent: none): each remote preamp target that the
   host's backends know (architecture section 8.10): the target, its
   display name, the engine inputs that it feeds now, what it offers (gain
   spans in dB, pad, phantom, a high-pass range, and the settle time of a
@@ -730,8 +744,57 @@ host setting, `HostChange::RackFloor`), `PluginCost` (the window does not
 hold the floor and the imported costs of the rack's plug-ins × 1.25; the
 objects are the plug-ins with a cost; `ClearPluginCosts` removes them; a
 learned cost never refuses), `PluginWorkers`
-(more worker processes than the cap) or `PluginCores` (no plug-in core
-set; Linux only, macOS has no plug-in cores).
+(more worker processes than the cap), `VmPorts` (more racks in the
+Windows plug-in VM than it has live ports) or `PluginCores` (no plug-in
+core set; Linux only, macOS has no plug-in cores).
+
+### Windows plug-in VM
+
+`Request::Host(HostRequest::Vm(..))` goes to the host's Windows plug-in VM
+(architecture section 8.9). The host answers `Done` once it sent the request to the VM; the
+host report's `vm` field shows the result. A host without a VM answers
+`Failed(NoVm)`; `Failed(VmControl)` means that the host could not reach
+the VM.
+
+- `VmRequest::Restart`: the VM stops and starts again. Every VM rack plays
+  its fallback until the VM is ready. A restart frees dead ports and
+  applies an update. It also starts a VM that stayed off (`Failed`).
+- `VmRequest::Reset`: a restart with a new C: drive from the installed
+  image. The plug-ins and licences on C: are lost; licences on the iLok
+  key stay. A client must ask the operator to confirm it.
+
+`Request::Host(HostRequest::VmScreen(..))` is the screen of that VM:
+installers, licence managers and the windows of VM plug-ins show there. It
+works as a streamed editor (above), with one window:
+
+- `ScreenRequest::Open`: this client holds the screen. Only its input
+  reaches the guest, until another client opens the screen.
+- `ScreenRequest::Picture { full }`: the next picture. The answer is
+  `Response::Picture` without an `fx`, when the screen changed since this
+  client's last picture, at most 30 times a second. The host holds the
+  request until then, also while the VM is away. One per client at a time.
+- `ScreenRequest::StopPicture`: ends this client's pictures. When no
+  client watches, the host closes its connection to the screen.
+- `ScreenRequest::Input`: the editor input (`EditorInput`), from the client
+  that holds the screen; positions are pixels of the screen. Another client
+  gets `Failed(NotInControl)`.
+
+`Request::Host(HostRequest::VmInstall { name, chunk })` sends a file to run
+in the VM: the installer of a plug-in or of a licence manager. Any paired
+client can send one. The chunks come in order from offset 0, as for a show
+upload (`Chunk`, at most 64 KiB of data each), with the file's size in
+each; offset 0 starts a new file. The name is a plain file name of at most
+128 bytes, and the file is at most 2 GiB (`MAX_INSTALLER_BYTES`). The
+answer to each chunk is `Done`. After the last chunk the host copies the
+file to the guest and runs it in the guest user's session (an `.msi`
+through the Windows installer), so its windows show on the VM screen. From
+then until the program ends, the host report's `vm.installing` is true and
+the VM racks play their fallback. Then the host scans the VM's plug-ins
+again. Failures: `NoVm` on a host without a VM; `VmControl` when a new file
+starts while the VM is not ready or `installing` is true; `ChunkOrder` for
+a chunk out of order, a wrong name or a file that is too large; `Storage`
+when the host could not keep the file. After a failure, start again at
+offset 0.
 
 ### Presets
 

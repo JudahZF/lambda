@@ -1,6 +1,7 @@
 //! The pictures of streamed editor windows for each client: which pixels a
-//! client has not seen, and their encoding. Pure logic for the relay
-//! ([`super::stream`]).
+//! client has not seen, and their encoding. Pure logic for the relays: the
+//! streamed editors ([`super::stream`]) and the VM screen
+//! (`super::vm::screen`), which is one window.
 //!
 //! - **Ages.** Each window is a grid of [`TILE`] × [`TILE`] tiles. Each
 //!   tile holds the sequence number of its last change ([`Screen::changed`]).
@@ -13,11 +14,18 @@
 //!   tiles that do not fit are owed, and the next picture has them.
 //! - **Encoding.** A run of changed tiles in one tile row is one rectangle:
 //!   its pixels as RGB rows, compressed with raw DEFLATE at level 1.
+//! - **Pace.** A client has one picture request at a time ([`Watch`]). It
+//!   gets its answer when something changed for it, at most every
+//!   [`PICTURE_INTERVAL`].
 
 use std::collections::{BTreeSet, HashMap};
+use std::time::{Duration, Instant};
 
 use lambda_model::FxId;
-use lambda_protocol::{Picture, PictureRect, PictureWindow};
+use lambda_protocol::{MAX_PICTURE_BYTES, Picture, PictureRect, PictureWindow, RequestId};
+
+/// The least time between two pictures for one client: 30 a second.
+pub(super) const PICTURE_INTERVAL: Duration = Duration::from_millis(33);
 
 /// The tile edge, in pixels: the streamer's tile size.
 pub(super) const TILE: u16 = 64;
@@ -125,17 +133,18 @@ struct Seen {
     owed: BTreeSet<usize>,
 }
 
-/// What one client saw of the editor of one plug-in instance.
+/// What one client saw of the editor of one plug-in instance, or of the VM
+/// screen (no instance).
 #[derive(Debug)]
 pub(super) struct Viewer {
-    pub(super) fx: FxId,
+    pub(super) fx: Option<FxId>,
     seen: HashMap<u32, Seen>,
     /// The windows and the control flag of the last picture.
     known: Option<(Vec<PictureWindow>, bool)>,
 }
 
 impl Viewer {
-    pub(super) fn new(fx: FxId) -> Self {
+    pub(super) fn new(fx: Option<FxId>) -> Self {
         Self {
             fx,
             seen: HashMap::new(),
@@ -240,6 +249,81 @@ impl Viewer {
     }
 }
 
+/// One client's pictures: what it saw, and its picture request that waits.
+#[derive(Debug)]
+pub(super) struct Watch {
+    pub(super) viewer: Viewer,
+    /// The picture request that waits, and whether it asks for every pixel.
+    asked: Option<(RequestId, bool)>,
+    /// When the client got its last picture.
+    sent: Option<Instant>,
+}
+
+/// What [`Watch::poll`] found for a client.
+#[derive(Debug)]
+pub(super) enum Poll {
+    /// No request waits, or nothing changed for the client.
+    Idle,
+    /// Something changed, and the next picture is due after this time.
+    Wait(Duration),
+    /// The answer to the request that waited.
+    Ready(RequestId, Picture),
+}
+
+impl Watch {
+    pub(super) fn new(fx: Option<FxId>) -> Self {
+        Self {
+            viewer: Viewer::new(fx),
+            asked: None,
+            sent: None,
+        }
+    }
+
+    /// The picture request that waits.
+    pub(super) fn asked(&self) -> Option<RequestId> {
+        self.asked.map(|(id, _)| id)
+    }
+
+    /// A new picture request. Returns the request that waited: the relay
+    /// answers it with `Done`.
+    pub(super) fn ask(&mut self, id: RequestId, full: bool) -> Option<RequestId> {
+        self.asked.replace((id, full)).map(|(earlier, _)| earlier)
+    }
+
+    /// The request does not wait any more: the relay answered it.
+    pub(super) fn answered(&mut self) -> Option<RequestId> {
+        self.asked.take().map(|(id, _)| id)
+    }
+
+    /// The picture of `layers` for the request that waits, when something
+    /// changed for the client and a picture is due at `now`.
+    pub(super) fn poll(
+        &mut self,
+        screen: &Screen,
+        layers: &[Layer<'_>],
+        control: bool,
+        now: Instant,
+    ) -> Poll {
+        let Some((id, full)) = self.asked else {
+            return Poll::Idle;
+        };
+        if !full && !self.viewer.waits(screen, layers, control) {
+            return Poll::Idle;
+        }
+        let due = self.sent.map_or(now, |sent| sent + PICTURE_INTERVAL);
+        if due > now {
+            return Poll::Wait(due - now);
+        }
+        let Some(picture) = (self.viewer).picture(screen, layers, full, control, MAX_PICTURE_BYTES)
+        else {
+            return Poll::Idle;
+        };
+        self.asked = None;
+        self.sent = Some(now);
+        Poll::Ready(id, picture)
+    }
+}
+
 /// The rectangle of tiles `first..=last` (one tile row) of `layer`.
 fn encode(ages: &Ages, layer: &Layer<'_>, first: usize, last: usize) -> PictureRect {
     let (x, y, _, height) = ages.rect(first);
@@ -306,7 +390,7 @@ mod tests {
         }];
         let mut screen = Screen::default();
         screen.changed(7, width, height, []);
-        let mut viewer = Viewer::new(FX);
+        let mut viewer = Viewer::new(Some(FX));
         let first = viewer
             .picture(&screen, &layers, false, true, usize::MAX)
             .expect("the first picture");
@@ -352,8 +436,8 @@ mod tests {
         }];
         let mut screen = Screen::default();
         screen.changed(7, width, height, []);
-        let mut fast = Viewer::new(FX);
-        let mut slow = Viewer::new(FX);
+        let mut fast = Viewer::new(Some(FX));
+        let mut slow = Viewer::new(Some(FX));
         fast.picture(&screen, &layers, false, false, usize::MAX);
         slow.picture(&screen, &layers, false, false, usize::MAX);
         for _ in 0..50 {
@@ -385,7 +469,7 @@ mod tests {
         let menu_rgba = pixels(40, 30);
         let mut screen = Screen::default();
         screen.changed(7, 100, 100, []);
-        let mut viewer = Viewer::new(FX);
+        let mut viewer = Viewer::new(Some(FX));
         let editor = Layer {
             window: window(100, 100),
             rgba: &rgba,

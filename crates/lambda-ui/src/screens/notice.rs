@@ -572,15 +572,18 @@ pub fn reason_text(reason: &Reason) -> String {
             format!("Plug-in workers: needs {needed}, the engine allows {available}")
         }
         Limit::PluginCores => "Plug-in cores: no core is set for plug-in workers".to_owned(),
-        Limit::Message => format!(
-            "Show size: the show would need a {} KiB message, a message holds {} KiB",
-            needed.div_ceil(1024),
-            available / 1024
-        ),
+        Limit::VmPorts => {
+            format!("Plug-in VM: needs {needed} VM racks, the VM has {available} ports")
+        }
         Limit::PluginCost => format!(
             "Plug-in CPU: the imported costs need {:.3} ms per block, the rack has {:.3} ms. Use a larger block or fewer plug-ins in this rack, or clear the imported cost in Setup, Plug-ins",
             ms(needed),
             ms(available)
+        ),
+        Limit::Message => format!(
+            "Show size: the show would need a {} KiB message, a message holds {} KiB",
+            needed.div_ceil(1024),
+            available / 1024
         ),
         Limit::BusFormat => format!(
             "Bus format: this engine does not run a {needed}-channel bus (it runs up to {available} channels). Change the bus format"
@@ -632,6 +635,8 @@ impl NoticeText {
                     Failure::PresetNotFound => "No preset has this ID.",
                     Failure::ReadOnly => "A factory preset cannot change.",
                     Failure::NothingToRecall => "There is no next scene, or no recall to undo.",
+                    Failure::NoVm => "This engine has no Windows plug-in VM.",
+                    Failure::VmControl => "The engine could not reach the Windows plug-in VM.",
                     Failure::TooLarge => "The answer is larger than one message.",
                     Failure::StateNotFound => {
                         "The engine no longer has this plug-in state. Copy the effect or read the preset again."

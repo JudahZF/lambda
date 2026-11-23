@@ -29,16 +29,18 @@ use lambda_protocol::{
     DEFAULT_CHANNEL_DELAY_MS, Delta, DspLoad, DspTime, EngineHello, EngineId, EngineKind,
     EngineMessage, ExtraDevice, Failure, FoundStream, FxReduction, FxSupport, HostChange,
     HostEffect, HostFault, HostReport, HostRequest, HostSettings, InputReport, Limit, MeterFrame,
-    NotReady, PROTOCOL_VERSION, PeerRequest, PeerStatus, PluginLimits, PluginParam, PluginRequest,
-    ProtectSide, ProtocolVersion, PtpState, RackFault, RackFloor, RackPlatform, RackReport,
-    RackState, RackTime, Reason, RedundancyReport, RedundancyState, RefClock, Refusal,
-    RefusalReason, Rejected, Request, RequestId, Response, Revision, RunId, SceneRequest,
-    ShowEntry, ShowRequest, StateMode, StreamCounters, StreamEncoding, StreamReport, StreamState,
-    StripMeters, Subscribe, Subscribed, Telemetry, Transaction, TunnelCounters,
+    NoRuntime, NotReady, PROTOCOL_VERSION, PeerRequest, PeerStatus, PluginLimits, PluginParam,
+    PluginRequest, ProtectSide, ProtocolVersion, PtpState, RackFault, RackFloor, RackPlatform,
+    RackReport, RackState, RackTime, Reason, RedundancyReport, RedundancyState, RefClock, Refusal,
+    RefusalReason, Rejected, Request, RequestId, Response, Revision, RunId, RuntimeKind,
+    SceneRequest, ShowEntry, ShowRequest, StateMode, StreamCounters, StreamEncoding, StreamReport,
+    StreamState, StripMeters, Subscribe, Subscribed, Telemetry, Transaction, TunnelCounters,
+    VmReport, VmRequest, VmState,
 };
 use lambda_protocol::{CostKind, PluginCostLine, StoredCost};
 use lambda_protocol::{
     EditorButton, EditorInput, EditorMode, MAX_PICTURE_BYTES, Picture, PictureRect, PictureWindow,
+    ScreenRequest,
 };
 use minicbor::{Decode, Encode};
 use uuid::Uuid;
@@ -249,6 +251,11 @@ fn client_messages() -> Vec<ClientMessage> {
                     block: 256,
                     floor_us: 100_000,
                 },
+                HostChange::RackFloor {
+                    platform: RackPlatform::WindowsVm,
+                    block: 32,
+                    floor_us: 300,
+                },
                 HostChange::ResetRackFloors,
                 HostChange::PluginWorkers(64),
             ])),
@@ -256,11 +263,37 @@ fn client_messages() -> Vec<ClientMessage> {
         request(26, Request::Host(HostRequest::Devices)),
         request(27, Request::Host(HostRequest::ScanPlugins)),
         request(28, Request::Host(HostRequest::Restart)),
+        request(29, Request::Host(HostRequest::Vm(VmRequest::Restart))),
+        request(30, Request::Host(HostRequest::Vm(VmRequest::Reset))),
     ]
 }
 
 fn engine_messages() -> Vec<EngineMessage> {
     let response = |n, response| EngineMessage::Response(RequestId(n), Box::new(response));
+    let vm_report = |state| {
+        EngineMessage::Host(Box::new(HostReport {
+            clock: ClockReport::Running,
+            fault: None,
+            unadmitted: vec![],
+            midi: InputReport::Off,
+            osc: InputReport::Off,
+            aes67: None,
+            racks: vec![],
+            redundancy: None,
+            devices: None,
+            vm: Some(VmReport {
+                state,
+                ports: 1,
+                dead_ports: vec![0],
+                update_needed: false,
+                installing: false,
+            }),
+            preamps: vec![],
+            compensation: None,
+            renderers: Vec::new(),
+            drivers: Vec::new(),
+        }))
+    };
     let load = DspLoad {
         used_ns: 412_000,
         budget_ns: 466_666,
@@ -476,6 +509,8 @@ fn engine_messages() -> Vec<EngineMessage> {
         response(17, Response::Failed(Failure::NotProtected)),
         response(18, Response::Failed(Failure::NotSwitched)),
         response(19, Response::Failed(Failure::NoMaster)),
+        response(20, Response::Failed(Failure::NoVm)),
+        response(21, Response::Failed(Failure::VmControl)),
         response(20, Response::Released(Revision(48))),
         response(21, Response::PeerNotReady(vec![NotReady::Inputs])),
         response(22, Response::PeerNotReady(vec![])),
@@ -703,6 +738,13 @@ fn engine_messages() -> Vec<EngineMessage> {
                 ],
             }),
             devices: Some("Core Audio did not take Loopback Audio: its channels are silent".into()),
+            vm: Some(VmReport {
+                state: VmState::Failed,
+                ports: 4,
+                dead_ports: vec![],
+                update_needed: false,
+                installing: false,
+            }),
             preamps: vec![],
             compensation: None,
             renderers: vec![lambda_protocol::RendererReport {
@@ -734,6 +776,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                     fallbacks: 0,
                     replacements: 0,
                     latency: 12,
+                    runtime: RuntimeKind::Linux,
                     window_ns: 300_000,
                     time: Some(RackTime {
                         p99_ns: 212_000,
@@ -751,6 +794,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                     fallbacks: 3,
                     replacements: 2,
                     latency: 0,
+                    runtime: RuntimeKind::Vm,
                     window_ns: 0,
                     time: None,
                     unmeasured: vec![COMP],
@@ -770,6 +814,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                     fallbacks: 1,
                     replacements: 0,
                     latency: 4_096,
+                    runtime: RuntimeKind::None(NoRuntime::NotInstalled),
                     window_ns: 666_666,
                     time: None,
                     unmeasured: vec![],
@@ -784,6 +829,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                     fallbacks: 1,
                     replacements: 1,
                     latency: 0,
+                    runtime: RuntimeKind::None(NoRuntime::DeadPort),
                     window_ns: 666_666,
                     time: None,
                     unmeasured: vec![],
@@ -798,6 +844,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                     fallbacks: 0,
                     replacements: 0,
                     latency: 0,
+                    runtime: RuntimeKind::None(NoRuntime::VmUpdate),
                     window_ns: 666_666,
                     time: None,
                     unmeasured: vec![],
@@ -812,6 +859,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                     fallbacks: 1,
                     replacements: 0,
                     latency: 0,
+                    runtime: RuntimeKind::None(NoRuntime::NotAdmitted),
                     window_ns: 666_666,
                     time: None,
                     unmeasured: vec![],
@@ -833,6 +881,13 @@ fn engine_messages() -> Vec<EngineMessage> {
                 lost: Some(2),
             }),
             devices: None,
+            vm: Some(VmReport {
+                state: VmState::Ready,
+                ports: 4,
+                dead_ports: vec![1, 3],
+                update_needed: true,
+                installing: true,
+            }),
             preamps: vec![],
             compensation: None,
             renderers: Vec::new(),
@@ -850,8 +905,9 @@ fn engine_messages() -> Vec<EngineMessage> {
                 (Limit::RackWindow, 137_500, 37_500),
                 (Limit::PluginWorkers, 17, 16),
                 (Limit::PluginCores, 1, 0),
-                (Limit::Message, 1_200_000, 1_048_576),
+                (Limit::VmPorts, 5, 4),
                 (Limit::PluginCost, 452_500, 300_000),
+                (Limit::Message, 1_200_000, 1_048_576),
                 (Limit::BusFormat, 6, 2),
             ]
             .map(|(limit, needed, available)| Reason {
@@ -867,11 +923,14 @@ fn engine_messages() -> Vec<EngineMessage> {
             racks: vec![],
             redundancy: None,
             devices: None,
+            vm: None,
             preamps: vec![],
             compensation: None,
             renderers: Vec::new(),
             drivers: Vec::new(),
         })),
+        vm_report(VmState::Off),
+        vm_report(VmState::Starting),
         EngineMessage::Midi(MidiPattern {
             channel: MidiChannel::new(9).unwrap(),
             message: MidiMessage::ControlChange(U7::new(7).unwrap()),
@@ -1528,8 +1587,9 @@ fn plugin_live_state_round_trips_and_matches_the_schema() {
     );
 }
 
-/// The streamed editor's requests, every input event and the picture
-/// answer round-trip and match the schema, at the limits of their fields.
+/// The requests of the streamed editor and of the VM screen, every input
+/// event and the picture answer round-trip and match the schema, at the
+/// limits of their fields.
 #[test]
 fn streamed_editor_messages_round_trip_and_match_the_schema() {
     let inputs = [
@@ -1577,6 +1637,29 @@ fn streamed_editor_messages_round_trip_and_match_the_schema() {
         ),
         ClientMessage::Request(RequestId(72), Request::Plugin(PluginRequest::StopPicture)),
     ]);
+    // The screen of the Windows plug-in VM takes the same input and gives the
+    // same picture, without a plug-in instance.
+    let screen = [
+        ScreenRequest::Open,
+        ScreenRequest::Picture { full: true },
+        ScreenRequest::StopPicture,
+        ScreenRequest::Input(EditorInput::Move { x: 1, y: 2 }),
+    ];
+    requests.extend(screen.into_iter().map(|request| {
+        ClientMessage::Request(RequestId(73), Request::Host(HostRequest::VmScreen(request)))
+    }));
+    // An installer for the VM goes up in chunks, as a show does.
+    requests.push(ClientMessage::Request(
+        RequestId(74),
+        Request::Host(HostRequest::VmInstall {
+            name: "Setup.msi".into(),
+            chunk: Chunk {
+                offset: 65_536,
+                total: lambda_protocol::MAX_INSTALLER_BYTES,
+                data: vec![7; 16],
+            },
+        }),
+    ));
     let editor = PictureWindow {
         id: 0x0040_0003,
         x: 0,
@@ -1595,7 +1678,7 @@ fn streamed_editor_messages_round_trip_and_match_the_schema() {
         EngineMessage::Response(
             RequestId(71),
             Box::new(Response::Picture(Box::new(Picture {
-                fx: PLUGIN,
+                fx: Some(PLUGIN),
                 windows: vec![editor, menu],
                 rects: vec![PictureRect {
                     window: menu.id,
@@ -1611,7 +1694,7 @@ fn streamed_editor_messages_round_trip_and_match_the_schema() {
         EngineMessage::Response(
             RequestId(71),
             Box::new(Response::Picture(Box::new(Picture {
-                fx: PLUGIN,
+                fx: None,
                 windows: vec![editor],
                 rects: vec![],
                 control: false,
@@ -1635,7 +1718,7 @@ fn streamed_editor_messages_round_trip_and_match_the_schema() {
         "editor pictures",
     );
     let large = Picture {
-        fx: PLUGIN,
+        fx: Some(PLUGIN),
         windows: vec![editor],
         rects: vec![PictureRect {
             window: editor.id,
@@ -3085,6 +3168,7 @@ fn preamp_messages_round_trip_and_match_the_schema() {
         racks: vec![],
         redundancy: None,
         devices: None,
+        vm: None,
         preamps: vec![
             PreampReport {
                 target: stage,

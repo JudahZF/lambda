@@ -1,16 +1,19 @@
 //! The streamed plug-in editor in the plug-in page, against the fake
 //! engine: the picture from the engine's pictures, input in window pixels,
-//! the "Editor | Parameters" switch and the touch-and-slide fader.
+//! the "Editor | Parameters" switch and the touch-and-slide fader. Also the
+//! screen of the Windows plug-in VM in Setup, which is the same picture.
 
 mod support;
 
 use egui::{Pos2, Rect, Vec2};
 use lambda_model::{FxId, FxInstance, PluginParamId, Show, StripRef, Width};
 use lambda_protocol::{
-    EditorButton, EditorInput, EditorMode, EditorState, FxMeters, MeterFrame, ParamText,
-    PluginLive, PluginRequest,
+    ClockReport, EditorButton, EditorInput, EditorMode, EditorState, FxMeters, HostReport,
+    HostRequest, InputReport, MeterFrame, ParamText, PluginLive, PluginRequest, ScreenRequest,
+    VmReport, VmState,
 };
 use lambda_ui::fake::fake_plugins;
+use lambda_ui::picture::Shown;
 use lambda_ui::{FakeLink, Screen};
 use support::harness::{Harness, contains, find, shows};
 use support::{VOX, demo_show};
@@ -86,7 +89,7 @@ fn picture(ui: &Harness) -> Rect {
 #[test]
 fn the_picture_comes_from_the_engine_and_a_click_maps_to_window_pixels() {
     let (fake, id, mut ui) = streamed();
-    let shown = ui.session_picture(id);
+    let shown = ui.session_picture(Shown::Editor(id));
     assert_eq!(shown, Some((WINDOW.0, WINDOW.1, [200, 40, 10])));
     let rect = picture(&ui);
     let scale = rect.width() / f32::from(WINDOW.0);
@@ -228,14 +231,14 @@ fn the_touch_fader_follows_the_touched_parameter_and_sets_it() {
 /// The picture as the session keeps it: size and the first pixel, and one
 /// pixel by position.
 trait SessionPicture {
-    fn session_picture(&self, fx: FxId) -> Option<(u16, u16, [u8; 3])>;
+    fn session_picture(&self, shown: Shown) -> Option<(u16, u16, [u8; 3])>;
     fn session_pixel(&self, x: usize, y: usize) -> Option<[u8; 3]>;
 }
 
 impl SessionPicture for Harness {
-    fn session_picture(&self, fx: FxId) -> Option<(u16, u16, [u8; 3])> {
+    fn session_picture(&self, shown: Shown) -> Option<(u16, u16, [u8; 3])> {
         let picture = self.app.session().mirror().picture()?;
-        let editor = picture.editor().filter(|_| picture.fx == fx)?;
+        let editor = picture.editor().filter(|_| picture.shown == shown)?;
         Some((
             editor.window.width,
             editor.window.height,
@@ -287,4 +290,134 @@ fn a_failed_editor_shows_the_parameters_and_the_screen_mode_has_the_fader() {
             >= 2,
         "the fader and the row"
     );
+}
+
+/// The report of a host with a Windows plug-in VM that is ready.
+fn vm_report() -> HostReport {
+    HostReport {
+        clock: ClockReport::Running,
+        fault: None,
+        unadmitted: Vec::new(),
+        midi: InputReport::Off,
+        osc: InputReport::Off,
+        aes67: None,
+        racks: Vec::new(),
+        redundancy: None,
+        devices: None,
+        vm: Some(VmReport {
+            state: VmState::Ready,
+            ports: 2,
+            dead_ports: Vec::new(),
+            update_needed: false,
+            installing: false,
+        }),
+        preamps: Vec::new(),
+        compensation: None,
+        renderers: Vec::new(),
+        drivers: Vec::new(),
+    }
+}
+
+/// Spec: on a host with a VM, "Show screen" in Setup takes the VM screen
+/// for this client and docks its picture; a click goes to the guest at the
+/// screen pixel under the pointer; "Hide screen" ends the pictures.
+#[test]
+fn setup_shows_the_vm_screen_and_sends_its_input_to_the_guest() {
+    const SCREEN: (u16, u16) = (800, 600);
+    let fake = FakeLink::new(demo_show());
+    fake.set_vm_screen(SCREEN.0, SCREEN.1, [0, 90, 200]);
+    let mut ui = Harness::new(&fake);
+    ui.frames(4);
+    fake.send_host(vm_report());
+    ui.open(Screen::Setup);
+    assert!(ui.images.is_empty(), "the screen shows on request only");
+    let screen_requests = |fake: &FakeLink| -> Vec<ScreenRequest> {
+        (fake.host_requests().into_iter())
+            .filter_map(|request| match request {
+                HostRequest::VmScreen(request) => Some(request),
+                _ => None,
+            })
+            .collect()
+    };
+
+    ui.click_text("Show screen");
+    ui.frames(4);
+    assert_eq!(screen_requests(&fake)[0], ScreenRequest::Open);
+    assert_eq!(
+        ui.session_picture(Shown::VmScreen),
+        Some((SCREEN.0, SCREEN.1, [0, 90, 200]))
+    );
+    let rect = picture(&ui);
+    let before = screen_requests(&fake).len();
+    ui.click(rect.left_top() + rect.size() * Vec2::new(0.5, 0.5));
+    let presses: Vec<_> = (screen_requests(&fake)[before..].iter())
+        .filter_map(|request| match request {
+            ScreenRequest::Input(EditorInput::Button { x, y, pressed, .. }) => {
+                Some((*x, *y, *pressed))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(presses.len(), 2, "press and release: {presses:?}");
+    for (x, y, _) in &presses {
+        assert!((x - 400).abs() <= 1 && (y - 300).abs() <= 1, "{presses:?}");
+    }
+
+    ui.click_text("Hide screen");
+    ui.frames(2);
+    assert_eq!(
+        screen_requests(&fake).last(),
+        Some(&ScreenRequest::StopPicture)
+    );
+    assert!(ui.images.is_empty());
+}
+
+/// Spec: a file that the operator drops on Setup goes to the host's VM in
+/// chunks, in order, with its name and size; Setup shows how far it is. A
+/// host without a VM gets no chunk.
+#[test]
+fn a_dropped_installer_goes_to_the_vm_in_chunks() {
+    let installs = |fake: &FakeLink| -> Vec<(String, u64, u64, usize)> {
+        (fake.host_requests().into_iter())
+            .filter_map(|request| match request {
+                HostRequest::VmInstall { name, chunk } => {
+                    Some((name, chunk.offset, chunk.total, chunk.data.len()))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let installer = || egui::DroppedFile {
+        name: "Setup.exe".into(),
+        bytes: Some(vec![7; 150_000].into()),
+        ..egui::DroppedFile::default()
+    };
+    let fake = FakeLink::new(demo_show());
+    let mut ui = Harness::new(&fake);
+    ui.frames(4);
+    ui.open(Screen::Setup);
+    ui.dropped = vec![installer()];
+    ui.frames(3);
+    assert!(installs(&fake).is_empty(), "no VM: no VM section");
+
+    fake.send_host(vm_report());
+    let painted = ui.frames(2);
+    assert!(contains(&painted, "drop its installer"));
+    ui.dropped = vec![installer()];
+    let painted = ui.frames(2);
+    assert!(
+        contains(&painted, "Sending Setup.exe"),
+        "the progress shows"
+    );
+    ui.frames(4);
+    let name = || "Setup.exe".to_owned();
+    assert_eq!(
+        installs(&fake),
+        [
+            (name(), 0, 150_000, 65_536),
+            (name(), 65_536, 150_000, 65_536),
+            (name(), 131_072, 150_000, 18_928),
+        ]
+    );
+    assert!(!contains(&ui.frames(1), "Sending Setup.exe"));
 }

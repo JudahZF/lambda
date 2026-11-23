@@ -103,6 +103,7 @@ fn start(show: Show, workers: u16) -> (Offline, FakeRacks) {
             floor: Duration::ZERO,
         }],
         mixed: Vec::new(),
+        vm: Vec::new(),
         max_workers: 16,
         worker_cores: true,
         costs: Vec::new(),

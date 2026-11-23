@@ -29,8 +29,9 @@ use crate::scale::{Curve, DelayUnit, Format, Scale, fader_label};
 use crate::screens::mixer::{self, strip_label};
 use crate::screens::notice::reason_text;
 use crate::screens::strip::{
-    Base, FaderLook, SlotState, base_param, fader, find_send, input_label, paint_rail, peaks,
-    placeholder_text, rail_colour, reduction, rejected, safe_mark, verb_target, width_name,
+    Base, FaderLook, SlotState, base_param, fader, find_send, input_label, no_runtime_hover,
+    paint_rail, peaks, placeholder_text, rail_colour, reduction, rejected, safe_mark, verb_target,
+    width_name,
 };
 use crate::screens::{fx, inserts, plugin, preamp};
 use crate::theme::widgets::{
@@ -657,6 +658,7 @@ fn insert_block(
             Some(show) => response.on_hover_text(placeholder_text(show, fx)),
             None => response,
         },
+        (SlotState::NoRuntime, Some(fx)) => no_runtime_hover(cx, response, fx.id),
         (SlotState::Disabled, Some(_)) => {
             response.on_hover_text("Disabled: it uses no DSP and adds no latency")
         }

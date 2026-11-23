@@ -11,7 +11,8 @@ use lambda_protocol::{DspLoad, Limit, Reason};
 use super::{BUS_FORMATS, BUS_PROFILES, CostModel, Policy, TaskCost, WorkerChoice};
 use crate::plan::{BlockFrames, Layout, PlanConfig, RackPlan};
 use crate::rack::{
-    COST_MARGIN_PERCENT, MAX_RACK_FRAMES, MAX_RACK_PLUGINS, MAX_RACKS, RackRules, hop_margin,
+    COST_MARGIN_PERCENT, MAX_RACK_FRAMES, MAX_RACK_PLUGINS, MAX_RACKS, RackRules, RuntimeKind,
+    hop_margin,
 };
 
 /// An admitted plan: its worker count and schedule bound.
@@ -145,8 +146,8 @@ fn layer_costs(costs: &[Vec<TaskCost>], model: &CostModel) -> Vec<(u64, u64)> {
 ///
 /// Rack reasons follow the others, in this order: block size, rack count,
 /// plug-ins per rack, platform qualification, worker window or plug-in
-/// cost, worker processes, plug-in cores. A rack's window is one block
-/// period less the schedule bound up to the end of its layer, at the
+/// cost, worker processes, VM ports, plug-in cores. A rack's window is one
+/// block period less the schedule bound up to the end of its layer, at the
 /// admitted worker count; it is checked only when the DSP budget fits.
 /// Admission stores it in the rack's plan ([`RackPlan::window`]): the
 /// lane's read deadline uses the same value.
@@ -159,9 +160,17 @@ fn layer_costs(costs: &[Vec<TaskCost>], model: &CostModel) -> Vec<(u64, u64)> {
 /// admission lists it in [`RackPlan::unmeasured`]. A learned cost never
 /// reaches the rules: it is advisory.
 ///
-/// A mixed rack (more than one platform) needs each of its platforms and
-/// [`RackRules::mixed`] at the block size; the mixed floor replaces the
-/// per-platform floors.
+/// Each check uses the rack's runtime ([`RackPlan::runtime`]):
+///
+/// - Linux: a mixed rack (more than one platform) needs each of its
+///   platforms and [`RackRules::mixed`] at the block size; the mixed floor
+///   replaces the per-platform floors. Its segments count against
+///   [`RackRules::max_workers`], and it needs a plug-in core.
+/// - VM: [`RackRules::vm`] at the block size, and a window for one
+///   segment. The VM racks count against the live VM ports
+///   ([`Layout::ask_runtimes`]), not against the workers or the cores.
+/// - None: only the block size, rack count and plug-ins per rack, which
+///   are the same for every runtime. The rack gets no lane.
 ///
 /// # Errors
 ///
@@ -199,12 +208,9 @@ fn check_racks(
     rules: &RackRules,
 ) -> Vec<Reason> {
     let plan = *layout.config();
-    let objects = |ids: &[lambda_model::FxId]| ids.iter().map(|id| ObjectRef::Fx(*id)).collect();
-    let all: Vec<ObjectRef> = layout
-        .racks
-        .iter()
-        .flat_map(|rack| objects(&rack.ids))
-        .collect();
+    let linux = |rack: &&RackPlan| rack.runtime.kind == RuntimeKind::Linux;
+    let vm = |rack: &&RackPlan| rack.runtime.kind == RuntimeKind::Vm;
+    let all = objects(&layout.racks);
     let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
     let mut reasons = Vec::new();
     if plan.block.get() > MAX_RACK_FRAMES {
@@ -212,7 +218,7 @@ fn check_racks(
             limit: Limit::RackBlock,
             needed: u64::from(plan.block.get()),
             available: u64::from(MAX_RACK_FRAMES),
-            objects: all.clone(),
+            objects: all,
         });
     }
     if layout.racks.len() > MAX_RACKS {
@@ -220,10 +226,7 @@ fn check_racks(
             limit: Limit::Racks,
             needed: count(layout.racks.len()),
             available: count(MAX_RACKS),
-            objects: layout.racks[MAX_RACKS..]
-                .iter()
-                .flat_map(|rack| objects(&rack.ids))
-                .collect(),
+            objects: objects(&layout.racks[MAX_RACKS..]),
         });
     }
     for rack in layout
@@ -235,9 +238,53 @@ fn check_racks(
             limit: Limit::RackPlugins,
             needed: count(rack.ids.len()),
             available: count(MAX_RACK_PLUGINS),
-            objects: objects(&rack.ids),
+            objects: objects([rack]),
         });
     }
+    check_windows(show, layout, model, workers, rules, &mut reasons);
+    let segments: usize = (layout.racks.iter().filter(linux))
+        .map(RackPlan::segments)
+        .sum();
+    if segments > usize::from(rules.max_workers) {
+        reasons.push(Reason {
+            limit: Limit::PluginWorkers,
+            needed: count(segments),
+            available: u64::from(rules.max_workers),
+            objects: objects(layout.racks.iter().filter(linux)),
+        });
+    }
+    let vm_racks = layout.racks.iter().filter(vm).count();
+    if vm_racks > layout.vm_ports {
+        reasons.push(Reason {
+            limit: Limit::VmPorts,
+            needed: count(vm_racks),
+            available: count(layout.vm_ports),
+            objects: objects(layout.racks.iter().filter(vm)),
+        });
+    }
+    if !rules.worker_cores && layout.racks.iter().any(|rack| linux(&rack)) {
+        reasons.push(Reason {
+            limit: Limit::PluginCores,
+            needed: 1,
+            available: 0,
+            objects: objects(layout.racks.iter().filter(linux)),
+        });
+    }
+    reasons
+}
+
+/// The platform and window checks of each rack with a runtime. Stores
+/// each rack's window ([`RackPlan::window`]) when the DSP budget fits
+/// (`workers` is some).
+fn check_windows(
+    show: &Show,
+    layout: &mut Layout,
+    model: &CostModel,
+    workers: Option<usize>,
+    rules: &RackRules,
+    reasons: &mut Vec<Reason>,
+) {
+    let plan = *layout.config();
     let period = plan.period();
     let hop = hop_margin(period);
     let ends: Vec<u64> = workers.map_or_else(Vec::new, |workers| {
@@ -250,46 +297,41 @@ fn check_racks(
             .collect()
     });
     for rack in &mut layout.racks {
-        let Some(floor) = rack_floor(rack, rules, plan.block) else {
+        let floor = match rack.runtime.kind {
+            RuntimeKind::Linux => rack_floor(rack, rules, plan.block),
+            RuntimeKind::Vm => rules.vm_floor(plan.block),
+            RuntimeKind::None(_) => continue,
+        };
+        let Some(floor) = floor else {
             reasons.push(Reason {
                 limit: Limit::PluginPlatform,
                 needed: u64::from(plan.block.get()),
                 available: 0,
-                objects: objects(&rack.ids),
+                objects: objects([&*rack]),
             });
             continue;
         };
-        if let Some(&end) = ends.get(rack.layer) {
-            let hops = u32::try_from(rack.segments() - 1).unwrap_or(u32::MAX);
-            let window = period.saturating_sub(Duration::from_nanos(end));
-            reasons.extend(check_window(
-                show,
-                rack,
-                rules,
-                plan,
-                window,
-                hop * hops + floor,
-            ));
-        }
+        let Some(&end) = ends.get(rack.layer) else {
+            continue;
+        };
+        let hops = u32::try_from(rack.segments() - 1).unwrap_or(u32::MAX);
+        let window = period.saturating_sub(Duration::from_nanos(end));
+        reasons.extend(check_window(
+            show,
+            rack,
+            rules,
+            plan,
+            window,
+            hop * hops + floor,
+        ));
     }
-    let segments: usize = layout.racks.iter().map(RackPlan::segments).sum();
-    if segments > usize::from(rules.max_workers) {
-        reasons.push(Reason {
-            limit: Limit::PluginWorkers,
-            needed: count(segments),
-            available: u64::from(rules.max_workers),
-            objects: all.clone(),
-        });
-    }
-    if !rules.worker_cores {
-        reasons.push(Reason {
-            limit: Limit::PluginCores,
-            needed: 1,
-            available: 0,
-            objects: all,
-        });
-    }
-    reasons
+}
+
+/// The plug-ins of `racks`, as reason objects.
+fn objects<'a>(racks: impl IntoIterator<Item = &'a RackPlan>) -> Vec<ObjectRef> {
+    (racks.into_iter())
+        .flat_map(|rack| rack.ids.iter().map(|id| ObjectRef::Fx(*id)))
+        .collect()
 }
 
 /// Sets the `window` of `rack`, checks that it holds `needed` (the hop

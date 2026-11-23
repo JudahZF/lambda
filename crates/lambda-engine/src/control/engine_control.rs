@@ -905,8 +905,8 @@ impl EngineControl {
             if objects.is_empty() {
                 objects = touched_objects(&edits, &self.show);
             }
-            if let Err(response) = self.compile(&candidate, &objects, now) {
-                return response;
+            if let Err(reasons) = self.compile(&candidate, &objects, now) {
+                return self.rejected(reasons);
             }
         }
         let before = std::mem::replace(&mut self.show, candidate);
@@ -950,6 +950,45 @@ impl EngineControl {
         }
     }
 
+    /// Recompiles the running show so that new rack runtimes apply: the
+    /// host calls it after a catalogue change, a dead port, a port move or
+    /// a new VM generation. The compiler asks the host for every rack's
+    /// runtime again ([`RackHost::runtime`](crate::rack::RackHost::runtime));
+    /// a rack whose runtime kind or epoch changed gets a new lane, and the
+    /// others keep theirs. It never changes the show or the revision.
+    ///
+    /// The result is the admission of the recompiled show. On a refusal the
+    /// running plan stays. The engine does not know which runtimes add
+    /// load: when the host needs a recompile that cannot be refused, it
+    /// must answer only runtimes that do not add load (a new epoch, a
+    /// change to none) and keep its promotions (none to Linux or VM) for a
+    /// later recompile. A recompile of a show that the engine did not admit
+    /// at start can admit it.
+    ///
+    /// # Errors
+    ///
+    /// All failing limits, as for a transaction.
+    pub fn recompile_racks(
+        &mut self,
+        now: Instant,
+        out: &mut Vec<Outgoing>,
+    ) -> Result<(), Vec<Reason>> {
+        let previous_capabilities = self.capabilities();
+        let show = self.show.clone();
+        self.compile(&show, &[], now)?;
+        if previous_capabilities != self.capabilities() {
+            self.publish_capabilities(out);
+        }
+        Ok(())
+    }
+
+    fn rejected(&self, reasons: Vec<Reason>) -> Response {
+        Response::Rejected(Rejected {
+            revision: self.revision,
+            reasons,
+        })
+    }
+
     /// Compiles only after admission. The plan chain also covers ring backpressure.
     ///
     /// A runtime has one rate. A show at another rate gets only the hard caps
@@ -960,13 +999,16 @@ impl EngineControl {
         candidate: &Show,
         added: &[ObjectRef],
         now: Instant,
-    ) -> Result<(), Response> {
+    ) -> Result<(), Vec<Reason>> {
         if candidate.rate != self.plan_config.rate {
             let plan = PlanConfig {
                 rate: candidate.rate,
                 ..self.plan_config
             };
             let mut layout = Layout::new(candidate, plan, self.fx);
+            if let Some(racks) = &mut self.racks {
+                layout.ask_runtimes(candidate, &mut *racks.host);
+            }
             let costs = CostModel::free(plan.rate, plan.block);
             return cost::admit_layout(
                 candidate,
@@ -976,13 +1018,7 @@ impl EngineControl {
                 self.aes67,
                 self.racks.as_ref().map(|racks| &racks.rules),
             )
-            .map(drop)
-            .map_err(|reasons| {
-                Response::Rejected(Rejected {
-                    revision: self.revision,
-                    reasons,
-                })
-            });
+            .map(drop);
         }
         // Layout holds install targets too, so it must use current ramp
         // values. Racks open with their states' bytes: the change took
@@ -999,6 +1035,9 @@ impl EngineControl {
             }]);
         }
         let mut layout = Layout::new(&dsp_show, self.plan_config, self.fx);
+        if let Some(racks) = &mut self.racks {
+            layout.ask_runtimes(&dsp_show, &mut *racks.host);
+        }
         let admission = match cost::admit_layout(
             candidate,
             &mut layout,
@@ -1014,10 +1053,7 @@ impl EngineControl {
                         reason.objects = added.to_vec();
                     }
                 }
-                return Err(Response::Rejected(Rejected {
-                    revision: self.revision,
-                    reasons,
-                }));
+                return Err(reasons);
             }
         };
         let plan = Arc::new(Plan::build(
@@ -1766,9 +1802,9 @@ impl EngineControl {
         let added = added_objects(&self.show, &candidate);
         // Show loads cancel all ramps. Do not carry their values to the loaded show.
         let ramps = std::mem::take(&mut self.ramps);
-        if let Err(response) = self.compile(&candidate, &added, now) {
+        if let Err(reasons) = self.compile(&candidate, &added, now) {
             self.ramps = ramps;
-            return response;
+            return self.rejected(reasons);
         }
         self.recall_ends.clear();
         self.undo = None;

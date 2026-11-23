@@ -90,7 +90,10 @@ fn pixel_data<Ctx>(d: &mut Decoder<'_>, _: &mut Ctx) -> Result<Vec<u8>, DecodeEr
 }
 
 /// The picture of a plug-in's editor since the client's last picture: the
-/// answer to [`crate::PluginRequest::Picture`]. CDDL `picture`.
+/// answer to [`crate::PluginRequest::Picture`]. Also the picture of the
+/// screen of the Windows plug-in VM, the answer to
+/// [`crate::ScreenRequest::Picture`]: then the screen is its one window.
+/// CDDL `picture`.
 ///
 /// A window that is new to the client, or that has a new size, comes with
 /// rectangles that cover it all; the client starts it black. A window that
@@ -98,9 +101,9 @@ fn pixel_data<Ctx>(d: &mut Decoder<'_>, _: &mut Ctx) -> Result<Vec<u8>, DecodeEr
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[cbor(map)]
 pub struct Picture {
-    /// Key 0: the plug-in instance.
+    /// Key 0: the plug-in instance. Absent: the screen of the VM.
     #[n(0)]
-    pub fx: FxId,
+    pub fx: Option<FxId>,
     /// Key 1: the editor window first, then its pop-ups, bottom to top.
     #[n(1)]
     pub windows: Vec<PictureWindow>,

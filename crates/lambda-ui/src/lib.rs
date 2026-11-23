@@ -15,6 +15,7 @@
 //! | [`picture`] | [`picture::EditorPicture`]: the pixels of a streamed plug-in editor |
 //! | [`meters`] | Meter ballistics |
 //! | [`fake`] | [`FakeLink`], a test double that answers like an engine |
+//! | [`install`] | An installer on its way to the host's Windows plug-in VM |
 //! | [`edits`] | Transactions and requests of the screens |
 //! | [`scope`] | [`ScopeGrid`]: recall scopes as the scope editor shows them |
 //! | [`scale`] | Value scales: tapers, units, readings |
@@ -29,6 +30,7 @@ pub mod app;
 pub mod connect;
 pub mod edits;
 pub mod fake;
+pub mod install;
 pub mod link;
 pub mod meters;
 pub mod mirror;

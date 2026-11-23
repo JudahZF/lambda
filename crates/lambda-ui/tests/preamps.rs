@@ -114,6 +114,7 @@ fn report(state: Option<PreampValues>) -> HostReport {
         racks: Vec::new(),
         redundancy: None,
         devices: None,
+        vm: None,
         preamps: vec![preamp(0, true), preamp(1, false)],
         compensation: None,
         renderers: Vec::new(),

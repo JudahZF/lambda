@@ -42,6 +42,16 @@ through the control protocol. The repository was spelled `lamda` until
   2026 on the branch `t3/assess-mixer-product-gaps` (phases P1 to P4,
   after five review rounds of the plan by three models), with what is open
   in the plan's status section. No real box was used.
+- [Windows plug-in VM plan](plans/2026-11-06-windows-plugin-vm.html), part
+  B of [Plug-in windows and iLok](plans/2026-11-06-plugin-windows-and-ilok.html):
+  iLok-protected Windows plug-ins in a real-time Windows VM on the Linux
+  appliance. Status (section 12 of the plan): the VM port, the guest agent
+  and the worker in the guest (in Superposition), VM racks in the host, the
+  NixOS module, the VM section of Setup with the VM screen and the
+  installer drop are written and tested with a hand-built VM
+  (`tools/vm-v0`). The go/no-go measurement (32 frames at 96 kHz, 8 hours
+  on isolated cores), the iLok test and the NixOS units on a machine are
+  not done.
 - [Quanta product split](../plans/2026-10-02-quanta-product-split.html)
  : Lambda owns all mixing
   and effects, including later effects racks and bus placement across
@@ -81,6 +91,7 @@ through the control protocol. The repository was spelled `lamda` until
 | `apps/lambda-web` | The web client: `lambda-ui` in a browser, served by the engine |
 | `tools/lambda-vectors` | Generates and checks `spec/vectors/` |
 | `tools/preamp-driver-example` | An example preamp driver with a simulated box in the shape of an Allen & Heath DT |
+| `tools/vm-v0` | The hand-built Windows VM of phase V0 of the plug-in VM plan: the probe and the VM tests use it |
 
 Dependencies outside this repository:
 
@@ -91,10 +102,11 @@ Dependencies outside this repository:
   agent (`.cargo/config.toml`).
 - Superposition (Linux and macOS): `sp-rack-lane`, `sp-shared-memory`,
   `sp-shared-memory-os`, `sp-supervisor` and `sp-protocol`, and on Linux
-  `sp-wine`, for plug-in racks, pinned to `39f6b9e` on its `main`. The
-  package ships its `sp-plugin-worker`, `sp-plugin-scanner` and, on Linux,
-  the Wine bridge (`nix/plugin-helpers.nix`).
-- Tunnel is pinned to `473102d` and Superposition to `39f6b9e`, both on
+  `sp-wine`, `sp-ivshmem` and `sp-vm-agent`, for plug-in racks and the
+  Windows plug-in VM, pinned to `2e73582` on its `main`. The package ships
+  its `sp-plugin-worker`, `sp-plugin-scanner` and, on Linux, the Wine bridge
+  (`nix/plugin-helpers.nix`).
+- Tunnel is pinned to `473102d` and Superposition to `2e73582`, both on
   their `main`. The flake's Superposition input must be at the same
   revision as the `sp-*` crates in `Cargo.toml`, because the package
   builds Superposition's plug-in helpers from it.
@@ -119,6 +131,7 @@ Some tests are `#[ignore]` because they need more than the build:
 | `lambda-host` `plugins_editor` (Linux) | The `plugins` dev shell: the native plug-in helpers with the window streamer, the native test plug-ins, Xvfb, and `jackd` for the streamed-editor test. No Wine. The window opens on the private display, never on the desktop. |
 | `lambda-host` `plugins_check` | The `plugins` dev shell: the native plug-in helpers and the native test plug-ins; on Linux also Xvfb and the window streamer, for ZamComp's editor. No audio device, no Wine. The scan visits only a temporary folder with links to `LAMBDA_TEST_VST3` and one broken bundle. |
 | `lambda-host` `plugins_paced` (Linux, macOS) | The `plugins` dev shell: the native plug-in helpers and the native test plug-ins (built from source). No audio device, no JACK. The scan visits only `LAMBDA_TEST_VST3`. |
+| `lambda-host` `plugins_vm`, `plugins::vm::e2e` (Linux) | The Windows VM of `tools/vm-v0` in agent mode, with the Lambda test plug-in, and its directory in `LAMBDA_TEST_VM_DIR`; `plugins_vm` also needs `jackd`. A quiet machine: a loaded host makes the rack miss blocks. |
 | `lambda-host` `midi_osc_control` (ALSA test) | Access to `/dev/snd/seq`. Without it, the test prints a skip message. |
 | `lambda-host` `server_control` (DNS-SD test) | A network interface with multicast. |
 | `lambda-host` `aes67_gstreamer` | Unprivileged user namespaces (`unshare`) and the `aes67` dev shell: GStreamer with its Python bindings, and `ptp4l`. |
@@ -390,6 +403,12 @@ installers in the engine's Wine prefix, `<data directory>/plugins/wine`:
 the engine's user. Then press Setup → Plug-ins → Scan again (or restart
 the engine, which scans at start). Running racks keep playing during the
 scan. Licence managers such as iLok may not run under Wine.
+
+On an appliance with the Windows plug-in VM (`services.lambda-engine.pluginVm`),
+Windows plug-ins that are installed in the VM run there. Setup → Windows VM
+shows the VM's state, restarts and resets it, and shows its screen. To
+install a plug-in or a licence manager, drop its installer on the Setup
+screen of a client: it runs on the VM screen.
 
 On Linux a plug-in's own window (its editor) shows inside the Lambda UI,
 in the plug-in page, also on a remote UI and in the browser. For that the
@@ -939,6 +958,13 @@ Not done:
   today), a full plug-in show through a cycle change, the real session
   start time after a cycle change, and a client that reconnects to the
   backup. The simulated checks above stand in for them until then.
+- The Windows plug-in VM (see its plan): the 8-hour measurement on
+  isolated cores, an iLok-protected plug-in with its key, the NixOS units
+  on a machine, the `windows-vm` rack times, the iLok key in the host
+  report, and the editor button for a VM plug-in (its window opens on the
+  VM screen). After the merge of `main`, `plugins_vm` has run only on a
+  loaded machine: the rack ran in the VM, the VM screen and an upload
+  worked, and the 10 s without a miss passed in 1 run of 5.
 - macOS: AES67 and Tunnel, Windows plug-ins, plug-in editor windows, AU
   plug-ins, and the helpers inside an app bundle. Plug-in CPU on macOS:
   the workers share cores with the DSP pool, and the DSP budget does not

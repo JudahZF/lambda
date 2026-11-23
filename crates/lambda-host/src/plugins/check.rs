@@ -347,6 +347,7 @@ impl Paced {
                 })
                 .to_vec(),
             mixed: Vec::new(),
+            vm: Vec::new(),
             max_workers: 16,
             worker_cores: true,
             costs: Vec::new(),
@@ -505,6 +506,8 @@ pub fn run(
         dir: dir.clone(),
         #[cfg(target_os = "linux")]
         cores: Vec::new(),
+        #[cfg(target_os = "linux")]
+        vm: None,
         window_cap: None,
     })?;
     let mut handle = host.handle();

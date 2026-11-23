@@ -232,7 +232,9 @@ chunk = {
   0 => u64,                                   ; offset
   1 => u64,                                   ; total size: a show at most MAX_SHOW_BYTES =
                                               ; 134217728, a plug-in state at most
-                                              ; MAX_PLUGIN_STATE_BYTES = 16777216
+                                              ; MAX_PLUGIN_STATE_BYTES = 16777216, a VM
+                                              ; installer at most MAX_INSTALLER_BYTES =
+                                              ; 2147483648
   2 => bstr .size (0..65536),                 ; data, at most MAX_CHUNK
 }
 
@@ -281,7 +283,7 @@ editor-button = &( left: 0, middle: 1, right: 2 )
 ; that is new to the client or has a new size comes with rects that cover it;
 ; a window that is not in the list is gone.
 picture = {
-  0 => fx-id,
+  ? 0 => fx-id,                               ; absent: the screen of the Windows plug-in VM
   1 => [* picture-window],                    ; the editor first, then its pop-ups, bottom to top
   ? 2 => [* picture-rect],                    ; new pixels; absent: none
   ? 3 => true,                                ; this client holds the window; absent: it does not
@@ -323,6 +325,15 @@ host-request = [0]                            ; Read: answer HostSettings, no ef
              / [3]                            ; ScanPlugins: Done when the scan ended;
                                               ; failed unsupported without plug-ins
              / [4]                            ; Restart: Done, then a new session
+             / [5, vm-request]                ; Vm: the host's Windows plug-in VM; failed no-vm
+                                              ; without one
+             / [6, screen-request]            ; VmScreen: the screen of that VM; failed no-vm
+                                              ; without one
+             / [7, tstr .size (1..128), chunk]  ; VmInstall: the next chunk of a file to run in
+                                              ; the VM, by its plain file name; chunks in order
+                                              ; from offset 0, at most MAX_INSTALLER_BYTES =
+                                              ; 2147483648 in all; Done for each; the host runs
+                                              ; the file after the last one
              / [25, io-channel]               ; ClearCompensation: the offset to 0 over
                                               ; 10 ms; Done
              / [65, ? tstr]                   ; ClearPluginCosts: of one class ID; absent:
@@ -332,6 +343,20 @@ host-request = [0]                            ; Read: answer HostSettings, no ef
              / [75, tstr]                     ; StartDriver: a stopped preamp driver again;
                                               ; Done, or host-refused; failed unsupported
                                               ; on a host that runs no drivers
+
+; Answer done once the host sent it to the VM; the host report shows the
+; result. reset: a new C: drive; its plug-ins and licences are lost, so a
+; client asks the operator to confirm it.
+vm-request = &( restart: 0, reset: 1 )
+
+; The screen of the VM works as a streamed editor: the picture has no fx-id
+; and one window, and positions are pixels of the screen.
+screen-request = [0]                          ; Open: this client holds the screen; answer Done
+               / [1, bool]                    ; Picture: the next picture, true: every pixel;
+                                              ; answer picture when it changed; one per client
+               / [2]                          ; StopPicture: answer Done
+               / [3, editor-input]            ; Input: from the client that holds the screen;
+                                              ; else failed not-in-control
 
 ; Interfaces are IPv4[/PREFIX] text, prefix 0 to 32, 24 by default.
 host-change = [0, 1..1024]                    ; Block: frames to ask a local device for
@@ -423,16 +448,18 @@ accepted = {
 ; the block size, available 0. rack-window: ns, needed (segments - 1) x hop
 ; margin + floor. plugin-workers: worker processes (segments) against the cap.
 ; plugin-cores: racks with no plug-in core set; needed 1, available 0.
-; message: bytes of the show's snapshot or of the change's delta, at most
-; MAX_MESSAGE_BYTES = 1048576, so every client can still subscribe.
+; vm-ports: racks in the Windows plug-in VM against its live ports.
 ; plugin-cost: ns, rack-window's need + the measured plug-in costs x 1.25;
 ; objects: the plug-ins with a measured cost.
+; message: bytes of the show's snapshot or of the change's delta, at most
+; MAX_MESSAGE_BYTES = 1048576, so every client can still subscribe.
 ; bus-format: a bus in a format that the engine does not run; needed the
 ; format code, available the largest code that it runs; objects: the bus.
 limit = &( dsp-budget: 0, io-channels: 1, bus-inputs: 3,
            rate: 4, aes67: 5, racks: 6, rack-plugins: 7, rack-block: 8,
            plugin-platform: 9, rack-window: 10, plugin-workers: 11,
-           plugin-cores: 12, message: 13, plugin-cost: 14, bus-format: 35 )
+           plugin-cores: 12, vm-ports: 13, plugin-cost: 14, message: 15,
+           bus-format: 35 )
 
 reason = {
   0 => limit,
@@ -489,17 +516,20 @@ plugin-param = {
 ; the request could not be sent to the Tunnel master. bad-document: also a
 ; preset save that is not valid. read-only: a factory preset.
 ; nothing-to-recall: Go with no next scene, or Undo with no recall to take
-; back. too-large: the answer is over MAX_MESSAGE_BYTES; the server sends
-; this in its place. state-not-found: the engine does not have a state that
-; the request, an edit or an uploaded show names by hash and size.
-; unsupported: also state bytes in a client's edit or preset save (states go
-; up with PutState). upload-busy: the partial uploads of all clients would
-; pass 160 MiB by their declared totals; nothing started. upload-expired: no
-; chunk for 30 s; start again at offset 0.
+; back. no-vm: the host has no Windows plug-in VM. vm-control: no QMP answer,
+; and the VM's request file could not be written. too-large: the answer is
+; over MAX_MESSAGE_BYTES; the server sends this in its place.
+; state-not-found: the engine does not have a state that the request, an edit
+; or an uploaded show names by hash and size. unsupported: also state bytes
+; in a client's edit or preset save (states go up with PutState).
+; upload-busy: the partial uploads of all clients would pass 160 MiB by their
+; declared totals; nothing started. upload-expired: no chunk for 30 s; start
+; again at offset 0.
 failure = &( show-not-found: 0, storage: 1, chunk-order: 2, bad-document: 3, unsupported: 4,
              not-in-control: 5, not-protected: 6, not-switched: 7, no-master: 8,
-             preset-not-found: 9, read-only: 10, nothing-to-recall: 11, too-large: 12,
-             state-not-found: 13, upload-busy: 44, upload-expired: 45 )
+             preset-not-found: 9, read-only: 10, nothing-to-recall: 11, no-vm: 12,
+             vm-control: 13, too-large: 14, state-not-found: 15, upload-busy: 44,
+             upload-expired: 45 )
 
 ; ---------------------------------------------------------------- pushed
 
@@ -658,7 +688,8 @@ host-report = {
   6 => [* rack-report],                       ; racks of the running plan, in strip order
   ? 7 => redundancy-report,                   ; absent on a standalone engine
   ? 8 => tstr,                                ; why connected extra devices are silent
-  ? 9 => [+ preamp-report],                   ; preamp targets the backends know; absent: none
+  ? 9 => vm-report,                           ; absent on a host without a VM
+  ? 10 => [+ preamp-report],                  ; preamp targets the backends know; absent: none
   ? 30 => compensation-report,                ; absent: no offset and nothing late
   ? 51 => [+ renderer-report],                ; the show's renderers, in show order; absent:
                                               ; none, or the host sends no positions
@@ -776,11 +807,12 @@ rack-report = {
   4 => u64,                                   ; fallbacks after it played the plug-ins
   5 => u64,                                   ; replacements: new workers after a fault
   6 => u32,                                   ; latency the plug-ins report, frames
-  7 => u32,                                   ; worker window, ns; 0: not sent
+  7 => rack-runtime,
   ? 8 => rack-time,                           ; last period of about 1 s; absent:
                                               ; no block time yet
   ? 9 => [+ fx-id],                           ; plug-ins with no imported cost:
                                               ; admission does not count their CPU
+  10 => u32,                                  ; worker window, ns; 0: not sent
   ? 49 => [+ plugin-cost-line],               ; stored costs of its enabled plug-ins
                                               ; (from the host)
   ? 50 => 1..4294967295,                      ; ns it needs with every stored cost, learned
@@ -803,6 +835,31 @@ rack-time = {
   0 => u32,                                   ; 99th percentile, ns (2 µs resolution)
   1 => u32,                                   ; largest, ns
 }
+
+; Where the host runs a rack. A rack with no runtime plays its fallback; it
+; is never an admission refusal.
+rack-runtime = [0]                            ; Linux: native and Wine workers
+             / [1]                            ; Vm: the Windows plug-in VM
+             / [2, no-runtime]                ; None
+
+; not-admitted: the host did not promote the rack because of a limit.
+; dead-port: the rack's VM port is dead and no free port is left.
+no-runtime = &( not-installed: 0, dead-port: 1, vm-update: 2, not-admitted: 3 )
+
+; The Windows plug-in VM. Live ports: the configured ports less the dead ones.
+vm-report = {
+  0 => vm-state,
+  1 => u16,                                   ; configured VM ports
+  2 => [* u16],                               ; dead ports, in order; a VM restart frees them
+  3 => bool,                                  ; update needed: a VM restart applies it
+  4 => bool,                                  ; an installer runs; VM racks play their fallback
+}
+
+; off: systemd starts it again within seconds. starting: the VM runs, the
+; agent does not answer yet or its heartbeat is late. failed: it stayed off;
+; only a VM restart or reset brings it back. The host tells off from failed
+; by time alone.
+vm-state = &( off: 0, starting: 1, ready: 2, failed: 3 )
 
 ; The role of an engine in a protected group of Tunnel flows (architecture
 ; section 8.8). Only an engine in control accepts edits.
@@ -908,7 +965,7 @@ rack-floor = {
   3 => bool,                                  ; changed by the operator; false: default
 }
 
-rack-platform = &( native: 0, windows: 1, mixed: 2 )
+rack-platform = &( native: 0, windows: 1, mixed: 2, windows-vm: 3 )  ; windows-vm: in the VM
 
 ; Channels follow the clock device's, in list order. The counts are the
 ; counts when the device was added, so the layout does not move.

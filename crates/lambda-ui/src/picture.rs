@@ -1,6 +1,7 @@
-//! The picture of a streamed plug-in editor, as the UI keeps it: one RGBA
-//! framebuffer per window (the editor and its pop-ups), built from the
-//! engine's pictures ([`lambda_protocol::Picture`]).
+//! The picture of a streamed plug-in editor, or of the screen of the host's
+//! Windows plug-in VM ([`Shown`]), as the UI keeps it: one RGBA framebuffer
+//! per window (the editor and its pop-ups; the VM screen is one window),
+//! built from the engine's pictures ([`lambda_protocol::Picture`]).
 //!
 //! A window that is new, or has a new size, starts black; each rectangle
 //! is raw DEFLATE of RGB rows. The picture counts its changes
@@ -10,7 +11,49 @@
 use std::collections::VecDeque;
 
 use lambda_model::FxId;
-use lambda_protocol::{Picture, PictureWindow};
+use lambda_protocol::{
+    EditorInput, HostRequest, Picture, PictureWindow, PluginRequest, Request, ScreenRequest,
+};
+
+/// What a picture shows. Each has its own requests on the engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Shown {
+    /// The streamed editor of a plug-in instance.
+    Editor(FxId),
+    /// The screen of the host's Windows plug-in VM.
+    VmScreen,
+}
+
+impl Shown {
+    /// What `picture` shows.
+    pub fn of(picture: &Picture) -> Self {
+        picture.fx.map_or(Self::VmScreen, Self::Editor)
+    }
+
+    /// The request for the next picture; `full` asks for every pixel.
+    pub fn picture(self, full: bool) -> Request {
+        match self {
+            Self::Editor(fx) => Request::Plugin(PluginRequest::Picture { fx, full }),
+            Self::VmScreen => Request::Host(HostRequest::VmScreen(ScreenRequest::Picture { full })),
+        }
+    }
+
+    /// The request that ends the pictures.
+    pub fn stop(self) -> Request {
+        match self {
+            Self::Editor(_) => Request::Plugin(PluginRequest::StopPicture),
+            Self::VmScreen => Request::Host(HostRequest::VmScreen(ScreenRequest::StopPicture)),
+        }
+    }
+
+    /// The request that sends `input`.
+    pub fn input(self, input: EditorInput) -> Request {
+        match self {
+            Self::Editor(fx) => Request::Plugin(PluginRequest::Input(fx, input)),
+            Self::VmScreen => Request::Host(HostRequest::VmScreen(ScreenRequest::Input(input))),
+        }
+    }
+}
 
 /// The changed rectangles that a window keeps for uploads. Older changes
 /// make a texture upload the whole window.
@@ -47,11 +90,11 @@ impl WindowPixels {
     }
 }
 
-/// The picture of the editor of one plug-in instance.
+/// The picture of the editor of one plug-in instance, or of the VM screen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EditorPicture {
-    /// The plug-in instance.
-    pub fx: FxId,
+    /// What it shows.
+    pub shown: Shown,
     /// The editor window first, then its pop-ups, bottom to top. Empty
     /// until the first picture.
     pub windows: Vec<WindowPixels>,
@@ -65,10 +108,10 @@ pub struct EditorPicture {
 }
 
 impl EditorPicture {
-    /// An empty picture of `fx`.
-    pub fn new(fx: FxId) -> Self {
+    /// An empty picture of `shown`.
+    pub fn new(shown: Shown) -> Self {
         Self {
-            fx,
+            shown,
             windows: Vec::new(),
             control: false,
             version: 0,

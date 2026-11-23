@@ -40,7 +40,7 @@ Other documents:
 External: `quanta-audio-io` (AUHAL on macOS, the JACK API on Linux),
 Tunnel (`tunnel-host`, `tunnel-device`, `tunnel-types`) and, on Linux,
 Superposition's plug-in crates (section 8.9). All are pinned git revisions
-on SSH remotes. Superposition is pinned at `39f6b9e` on its `main`; the
+on SSH remotes. Superposition is pinned at `2e73582` on its `main`; the
 flake's Superposition input, which builds the plug-in helpers, must be at
 the same revision.
 
@@ -632,11 +632,43 @@ code.
   which is `Capabilities::plugin_editors`) and the plan runs the plug-in.
   The pictures and the input of a streamed editor never reach the engine:
   the host answers them (section 8.9, "Streamed editors"). A rack carries over a
-  recompile (same strip, width and plug-in IDs, the disabled ones included)
-  with its lane, counters, delays and the bypass and slots that its worker
-  has; the lane gets the new plan's window (`RackLane::set_window`, at plan
-  install). A dropped lane ends the rack. An editor request and a state
-  save need an enabled plug-in (`Plan::runs_plugin`).
+  recompile (same strip, format, plug-in IDs — the disabled ones
+  included — and runtime kind and epoch) with its lane, counters, delays
+  and the bypass and slots that its worker has; the lane gets the new
+  plan's window (`RackLane::set_window`, at plan install). A change of
+  runtime kind or epoch ends the rack and opens a new lane; the old lane
+  retires with the old plan. A dropped lane ends the rack. An editor
+  request and a state save need an enabled plug-in (`Plan::runs_plugin`).
+- **Runtime.** When the compiler groups a rack, it asks the host where the
+  rack runs: `RackHost::runtime` with the rack's `RackKey` (strip and
+  plug-in IDs in signal order) and its plug-in references. It asks for
+  every compiled show, also for a candidate that admission then refuses,
+  so the query changes nothing in the host. When a plan is built, the host
+  gets the runtime of every rack in it (`RackHost::planned`): that is what
+  a host may remember of a rack.
+  The answer, `RackRuntime { kind, epoch }`, is in `RackPlan::runtime` and
+  in `RackSpec::runtime`. The kind is `Linux` (native and Wine segments),
+  `Vm` (one worker in the Windows plug-in VM) or `None` with a reason
+  (`NoRuntime`: not installed, dead port, VM restart needed for an update,
+  not admitted). The epoch is the host's: it increments it when a rack
+  needs a new lane with the same kind (a VM port move, a new VM
+  generation). The defaults of `RackHost::runtime` (Linux, epoch 0) and
+  `RackHost::live_vm_ports` (0) give a host without a VM the behaviour
+  before runtimes. Where each rack runs, and which runtimes are sticky, is
+  host policy (section 8.9).
+- **Runtime none.** A rack with no runtime gets no lane and plays its
+  fallback. It skips the platform, window, worker and core checks, so it
+  never refuses a show; it still counts for the worker ABI limits (rack
+  count, plug-ins per rack, block size), which are the same for every
+  runtime. The report gives the reason.
+- **Host-started recompile.** `EngineControl::recompile_racks` recompiles
+  the running show, so that new runtimes apply (a catalogue change, a dead
+  port, a port move, a new VM generation). It does not change the show or
+  the revision. It returns the admission result; on a refusal the running
+  plan stays. The engine does not know which runtimes add load: a host
+  that needs a recompile that cannot be refused answers only runtimes that
+  add no load (a new epoch, a change to none) and keeps promotions (none
+  to Linux or VM) for a later recompile.
 - **Slots that are off** (the faults and console features plan, item A2
   and decision 2). A disabled plug-in stays in its rack while another
   plug-in of the rack is enabled: `RackPlan::ids` holds it and
@@ -723,8 +755,9 @@ code.
   plug-in and its input delayed by its latency, over 16 frames
   (Superposition's `SLOT_FADE_FRAMES`): no step, but shorter than 10 ms.
 - **Report.** The engine counts misses, worker faults, fallbacks and
-  replacements per rack, with the reported latency and the state
-  (`EngineControl::racks`, `HostReport::racks`). The report also has the
+  replacements per rack, with the reported latency, the state and the
+  runtime kind with its none reason (`EngineControl::racks`,
+  `HostReport::racks`). The report also has the
   rack's window (`RackReport::window_ns`), the worker's time for a block
   over the last period (`RackReport::time`: the 99th percentile and the
   largest, claim to completion), and the plug-ins with no imported cost
@@ -745,17 +778,20 @@ code.
   256 frames (`RackBlock`), more than 64 racks (`Racks`), more than 8
   plug-ins in a rack (`RackPlugins`), a platform that is not qualified at
   the block size (`PluginPlatform`; a mixed rack also needs a mixed-rack
-  entry, `RackRules::mixed`, whose floor replaces the platform floors), a
-  window below (segments − 1) × hop margin + the measured floor
-  (`RackWindow`), more
-  worker processes than the cap (`PluginWorkers`; one per segment, a run of
-  one platform), and racks when the host has no place for the workers
-  (`PluginCores`, `RackRules::worker_cores`: on Linux, no plug-in core is
-  set; macOS has no plug-in cores and never refuses for this). The
-  window is one block period less the schedule bound up to the end of the
-  rack's layer, at the admitted worker count. The hop margin is an eighth
-  of a block, at least 100 µs. A rack's insert costs two sources (its
-  delays) in the DSP budget.
+  entry, `RackRules::mixed`, whose floor replaces the platform floors; a
+  VM rack needs a windows-vm entry, `RackRules::vm`), a window below
+  (segments − 1) × hop margin + the measured floor (`RackWindow`; a VM
+  rack has one segment), more Linux worker processes than the cap
+  (`PluginWorkers`; one per segment, a run of one platform), more VM racks
+  than live VM ports (`VmPorts`; `RackHost::live_vm_ports`, the configured
+  ports less the dead ones), and Linux racks when the host has no place
+  for the workers (`PluginCores`, `RackRules::worker_cores`: on Linux, no
+  plug-in core is set; macOS has no plug-in cores and never refuses for
+  this). VM racks need no plug-in core and are not Linux worker
+  processes. The window is one block period less the schedule bound up to
+  the end of the rack's layer, at the admitted worker count. The hop
+  margin is an eighth of a block, at least 100 µs. A rack's insert costs
+  two sources (its delays) in the DSP budget.
 - **Plug-in cost.** Admission counts plug-in CPU only where the operator
   imported a measured cost. A slot that is off does no processing: it has
   no cost and is not in `unmeasured`. It still has its worker slot: the
@@ -808,14 +844,14 @@ code.
   plug-ins, so they are placeholders there.
 - **Tests.** `rack::fake::FakeRacks` is an in-process host whose workers
   run inside the wake, so offline renders with racks are deterministic for
-  any worker count. It can crash, hang, change its latency and take a
-  time for each block (`FakeRack::set_time`: a time over the window is a
-  miss). A slot that is off passes audio with no gain; a switch applies at
-  once or after a number of blocks (`FakeRack::set_switch_wait`; never, at
-  `u32::MAX`), on the fake's own clock like the supervisor: the newest
-  request applies after its wait also when the engine stops asking. The
-  fake can answer that it cannot switch now
-  (`FakeRack::set_switch_unavailable`).
+  any worker count. It can crash, hang, change its latency, take a time
+  for each block (`FakeRack::set_time`: a time over the window is a miss),
+  and set the runtime of a rack and the live VM ports. A slot that is off
+  passes audio with no gain; a switch applies at once or after a number of
+  blocks (`FakeRack::set_switch_wait`; never, at `u32::MAX`), on the
+  fake's own clock like the supervisor: the newest request applies after
+  its wait also when the engine stops asking. The fake can answer that it
+  cannot switch now (`FakeRack::set_switch_unavailable`).
 
 ### 5.2 Meters and the analyser
 
@@ -1257,6 +1293,7 @@ loop and its inputs. Both applications use it (section 9).
 | `lambda-devices` | normal | Lists the audio devices for a `HostRequest::Devices` (section 8.2), then ends. |
 | `lambda-plugins` | normal | The plug-in supervisor (Linux and macOS, section 8.9): scans, starts and replaces worker processes, sends values and states. |
 | `lambda-editors`, `lambda-editors-read` | normal | Linux: the relay of the streamed editor (section 8.9): reads the window streamer's socket, keeps the windows' pixels, makes each client's pictures, sends input. |
+| `lambda-vm-screen`, `lambda-vm-screen-read` | normal | Linux, with a VM: the relay of the VM screen (section 8.9): reads QEMU's VNC socket while a client watches, keeps the screen's pixels, makes each client's pictures, sends input. |
 | `lambda-midi`, `lambda-osc` | normal | The MIDI and OSC workers: input, and feedback to MIDI outputs and OSC subscribers (section 8.5). Each is a hub client. |
 | `lambda-websocket` | normal | The server's single-thread Tokio runtime (section 8.7). |
 | `lambda-driver-<name>-read`, `-write`, `-errors` | normal | One set for each preamp driver process (section 8.10): reads its output into its mailbox, writes its queue to its input, logs its error output. A `-start` thread makes the run copy of the package, hashes it and starts its program; an `-abandon` thread waits for a start that the host left and stops the process that it gives; a `-stop` thread waits for a stopped driver, kills it and reaps it. |
@@ -1754,6 +1791,8 @@ directory for Quanta Systems / Lambda (from the `directories` crate:
 | `plugins/settings` | Plug-in settings, CBOR, version 2: cores, worker cap, qualification table, measured plug-in costs (section 8.9) | `PluginSettings`, `lambda-engine serve`, the host |
 | `plugins/catalog.json`, `plugins/quarantine.json` | Superposition's scan catalogue and quarantine | plug-in supervisor |
 | `plugins/wine/` | The Wine prefix: Windows plug-ins and their licences (unless `SUPERPOSITION_WINE_PREFIX` names another) | Wine, installers |
+| `plugins/vm-catalog.json` | The VM catalogue: the guest's scans, from the VM agent (section 8.9) | plug-in supervisor |
+| `vm/` | The Windows plug-in VM: `base.qcow2`, the C: overlay `user.qcow2`, the firmware variables (`nix/vm-module.nix`) | `lambda-vm.service` |
 
 The settings hold the stable engine ID (made at first start), the engine
 name, the control port (default 5190), the MIDI input and output names and the Tunnel
@@ -2147,7 +2186,8 @@ answers `Unavailable` (`LaneShared::unserved`), so the engine plays the
 rack's fallback at once, and the first pass after the scan applies the
 switch. The scan keeps the private display, which running Windows
 workers use. After it, `PluginRequest::Catalog` answers the new
-catalogue. There is no remote installer in v1.
+catalogue. Plug-ins in the Windows VM install through
+`Plugins::install_in_vm` (below); there is no other remote installer in v1.
 
 **Workers.** A rack's plug-ins split into segments, runs of one platform.
 Each segment has one worker process (native, or the Windows worker under
@@ -2386,8 +2426,10 @@ opens on the private Xvfb display, and the host streams it to the clients
 
 **Qualification table.** `plugins/settings` holds the plug-in cores
 (Linux), the worker cap (16 by default) and the table that `RackRules`
-comes from: rows of platform (native, Windows or mixed) × block size with
-a window floor. `lambda-engine serve` prints it. Refusals are admission
+comes from: rows of platform (native, Windows, mixed or windows-vm) × block size with
+a window floor. The windows-vm rows are `RackRules::vm`; there are none by
+default, so VM racks are refused until the soaks of the VM plan give them.
+`lambda-engine serve` prints it. Refusals are admission
 reasons, so the host report gives them (`unadmitted`). On Linux the
 default table holds the P1 smoke values (Ryzen 5 9600X, 96 kHz, 2-minute
 runs under load). They are smoke values: the 8-hour soaks replace them.
@@ -2529,6 +2571,106 @@ supervisor maps memory or starts a process; that is not measured. The
 rack test replaces a worker twice while an output without a rack stays
 bit-identical (no lost engine block at 128 frames); the 8-hour P2 gate
 (`best_path --rack`) counts replacements and underruns at 32 frames.
+
+**Windows plug-in VM** (`plugins::vm`, `plans/2026-11-06-windows-plugin-vm.html`).
+With `LAMBDA_VM_RUN` (the NixOS module sets it, with `LAMBDA_VM_PORTS`,
+`LAMBDA_VM_WINDOWS_VCPUS` and `LAMBDA_VM_IMAGE_ID`), the supervisor has a
+`VmHost`. `lambda-vm.service` runs QEMU and one `sp-ivshmem-server` per VM
+port; an engine restart does not restart it. `VmHost` connects to the guest
+agent (`agent.sock`, JSON lines over virtio-serial) and sends a hello once a
+second until the agent answers; it does not wait for the answer, so a VM
+that boots or hangs does not hold the supervisor. Then it checks the
+agent's D: image ID against `LAMBDA_VM_IMAGE_ID`, scans the guest's VST3
+folder through the agent (on the supervisor thread, like the scan of the
+host's folders) and saves the VM catalogue in `plugins/vm-catalog.json`, so
+a rack's runtime is known before the VM boots. A heartbeat older than 2 s
+means the agent is gone. A VM start and a VM stop each begin a new VM
+generation.
+
+- *Runtime* (`plugins::runtime`). The answer of `RackHost::runtime` is a
+  pure function of three things: the table (the runtime of each rack of the
+  last built plan, from `RackHost::planned`), the VM view (report,
+  catalogue, generation and the open VM lanes, from the supervisor) and the
+  pass (who compiles). A rack keeps the kind that the table has. A new rack
+  runs in the VM when every plug-in is a Windows plug-in in the VM
+  catalogue, else on Linux. A VM rack whose lane is open on a live port
+  keeps its epoch. A VM rack without such a lane gets the epoch of now (the
+  VM generation and a count of port events), so it opens a lane again after
+  a VM start, a dead port or a port that came free, and not before. A dead
+  port moves its rack to a free port, else the rack has runtime none until
+  the next VM generation. With more VM racks than live ports, the racks
+  without a lane get runtime none. A D: image of another release gives
+  runtime none. `live_vm_ports` is the configured ports less the dead ones.
+- *Host-started recompile* (`Plugins::follow`). The supervisor sets a flag
+  when the VM catalogue, the VM generation or the dead ports change, and
+  when a VM rack that found no free port can try again. An operator's edit
+  that leaves a rack "not admitted" sets it too. The control loop takes the
+  flag after each tick and runs `EngineControl::recompile_racks` in the
+  pass *promote*: racks with runtime none go to the VM again if the reason
+  has gone. If admission refuses that, it runs again in the pass *hold*:
+  the required changes only, which add no load, so it is admitted; those
+  racks stay "not admitted". In an operator's edit a rack with runtime none
+  stays so: a promotion cannot refuse an edit that has nothing to do with
+  it.
+- *Open.* For a rack with runtime VM, `open` asks the supervisor thread and
+  waits (10 s at most): it claims a free live port, has the agent end any
+  worker there and confirm its exit (500 ms; else the port is dead), and
+  writes the port's two banks (`RackLane::over_vm_port`). The lane is the
+  same `plugins::lane::Lane`; its wake is one eventfd write to the guest's
+  doorbell. The supervisor keeps its own mapping of both banks
+  (`attach_port_bank`) for the resets of a replacement. A rack that gets no
+  port (the VM is not ready, or the lane that it replaces still holds the
+  port) gets a lane that never has a worker: it plays its fallback until
+  the next VM generation or until a rack frees a port. If the supervisor
+  does not answer in time, the control thread closes the rack, and it tries
+  again in the same way.
+- *Workers.* A VM rack has one segment. The agent starts the worker in the
+  guest user's session with the worker arguments of a local worker (the
+  bank is `vmport-N-bank-B`), its real-time vCPU and the Windows vCPU mask.
+  The control session runs over the port's virtio-serial channel
+  (`WorkerControlSession::attach_remote`). A VM worker's process ID is the
+  guest's: only the agent stops it. Exits come from the agent's events.
+  Replacement is the local one, with the agent's stop first; a worker that
+  does not exit makes the port dead. While the VM is not ready, a VM rack
+  tries no replacement; the lanes of a VM that stopped are never used again.
+  A VM plug-in has no editor window in the clients yet: its window would
+  open on the VM screen.
+- *Installs* (`HostRequest::VmInstall`, `plugins::vm::install`). The
+  control thread keeps the file that a client sends in chunks in
+  `plugins/vm-install/` (`Spool`), and gives the whole file to the
+  supervisor. `VmHost` copies it to the guest through the agent, one part
+  (48 KiB) for each answer of the agent, without a wait in a service pass,
+  then has the agent run it in the guest user's session and deletes the
+  host's copy. One file goes at a time. The report's `installing` is true
+  from the start of the copy to the end of the program. While the program
+  runs, the VM racks play their fallback (their workers end when it
+  starts); then the supervisor scans the guest again.
+- *Restart and reset* (`plugins::vm::control`, `HostRequest::Vm`). The control
+  thread answers them, not the supervisor, which can wait on the agent. A
+  restart sends QMP `quit` on `qmp.sock`; systemd starts the unit again. If
+  QEMU does not answer, the host writes the request file `recover`, and the
+  root-owned `lambda-vm-recover.path` clears the start limit and starts the
+  VM. A reset first writes `reset`, so the unit's start script makes a new
+  C: overlay. The engine never runs as root and never calls systemctl.
+- *Report.* `HostReport::vm` gives the VM's state, its ports and dead
+  ports, a needed update and a running installer. The host cannot ask
+  systemd: a VM whose QEMU refuses the agent's socket for 15 s is
+  `Failed`, before that `Off`.
+- *Screen* (`plugins::vm::screen`, `plugins::vm::rfb`, `HostRequest::VmScreen`).
+  QEMU serves the guest's screen as VNC on the Unix socket `vnc.sock`,
+  without a password: only the engine's user can open the socket. The relay
+  thread `lambda-vm-screen` connects while a client asks for pictures (a
+  small RFB 3.8 client: raw pixels and the `DesktopSize` pseudo-encoding)
+  and closes the connection when the last client stops. The screen is one
+  window of a picture, so the clients get it as they get a streamed editor
+  (`plugins::picture`: changed tiles, at most 30 pictures a second for each
+  client). The relay asks QEMU for the next update only while a client
+  waits. The client that opened the screen last holds it; only its input
+  reaches the guest, as RFB pointer and key events (the X keysyms of
+  `EditorInput` are RFB's). The control thread never waits for the relay.
+- *Clocks.* The guest's ticks are its own (QPC). A VM worker writes its
+  claim and completion ticks anchored at the host's publication tick
+  (`MonotonicClock::slot_tick`); the host's deadline decides late or fault.
 
 ### 8.10 Remote preamps
 
