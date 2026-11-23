@@ -18,7 +18,7 @@ use lambda_protocol::{KeyLag, MeterTap, RackReport, SpectrumTap};
 use rtrb::Producer;
 
 use crate::exec::{Program, Task};
-use crate::rack::{RackHost, RackSpec};
+use crate::rack::{RackHost, RackKey, RackRuntime, RackSpec, RuntimeKind};
 
 use super::analyser::{Analyser, TapSource};
 use super::layout::{Job, OutputPlan, OutputSignal, Target, side_index};
@@ -132,12 +132,23 @@ struct Carry {
     cue_idle: bool,
 }
 
+/// What a rack carries over by: its strip, width, plug-in IDs and runtime
+/// (kind and epoch).
+fn rack_identity<'a>(
+    layout: &'a Layout,
+    rack: &'a super::layout::RackPlan,
+) -> impl Eq + std::hash::Hash + 'a {
+    let strip = &layout.strips[rack.strip];
+    (strip.strip, strip.width, rack.ids.as_slice(), rack.runtime)
+}
+
 impl Carry {
     /// Pairs every strip by ID and width, every FX instance by ID, kind and
     /// width, every bus source by (sending strip, its width, bus), every output by
     /// (origin including direct tap, first channel), the cue delays by
-    /// strip, and every rack by strip, width and plug-in IDs. Delays pair
-    /// only when their stages match.
+    /// strip, and every rack by strip, width, plug-in IDs and runtime (kind,
+    /// with the none reason, and epoch). Delays pair only when their stages
+    /// match.
     fn new(old: &Plan, new: &Layout, rate: SampleRate) -> Self {
         let before = &old.layout;
         let by_strip: HashMap<_, _> = (before.strips.iter().enumerate())
@@ -160,10 +171,7 @@ impl Carry {
             .map(|(i, key)| (key_identity(before, key), i))
             .collect();
         let by_rack: HashMap<_, _> = (before.racks.iter().enumerate())
-            .map(|(i, rack)| {
-                let strip = &before.strips[rack.strip];
-                ((strip.strip, strip.width, rack.ids.as_slice()), i)
-            })
+            .map(|(i, rack)| (rack_identity(before, rack), i))
             .collect();
         let by_output: HashMap<_, _> = before
             .outputs
@@ -222,8 +230,7 @@ impl Carry {
                 .collect(),
             racks: (new.racks.iter().enumerate())
                 .filter_map(|(n, rack)| {
-                    let strip = &new.strips[rack.strip];
-                    let o = *by_rack.get(&(strip.strip, strip.width, rack.ids.as_slice()))?;
+                    let o = *by_rack.get(&rack_identity(new, rack))?;
                     Some((o, n, before.racks[o].reserve == rack.reserve))
                 })
                 .collect(),
@@ -253,15 +260,16 @@ impl Plan {
     /// it: an FX instance carries over if its ID, kind and width are
     /// unchanged (also after `MoveFx`); strip state carries over by strip
     /// ID and width; send and compensation state by (sending strip, its
-    /// width, bus); a rack by strip, width and plug-in IDs. With a
-    /// `previous` plan, a new strip or send fades in from off, and so does
-    /// a strip whose width changed, with its sends. Without a `previous`
-    /// plan (an engine start), the generator and talkback start off,
-    /// whatever the show holds, so power-on never starts a tone.
+    /// width, bus); a rack by strip, width, plug-in IDs and runtime (kind
+    /// and epoch). With a `previous` plan, a new strip or send fades in
+    /// from off, and so does a strip whose width changed, with its sends.
+    /// Without a `previous` plan (an engine start), the generator and
+    /// talkback start off, whatever the show holds, so power-on never
+    /// starts a tone.
     ///
     /// `racks` opens the lane of each new rack ([`RackHost::open`]); a
-    /// carried rack keeps its lane. Without it, a new rack has no lane and
-    /// plays its fallback.
+    /// carried rack keeps its lane. Without it, and for a rack with no
+    /// runtime, a new rack has no lane and plays its fallback.
     pub fn build(
         id: PlanId,
         layout: Layout,
@@ -463,6 +471,7 @@ impl Plan {
                     fallbacks: counts.fallbacks,
                     replacements: counts.replacements,
                     latency: counts.latency,
+                    runtime: rack.runtime.kind,
                 }
             })
             .collect()
@@ -1017,7 +1026,7 @@ struct Racks {
 impl Racks {
     /// Makes every rack of `layout`. A carried rack shares the counters of
     /// `previous` and gets its lane at install; `host` opens a lane for each
-    /// new rack.
+    /// new rack that has a runtime.
     fn build(
         layout: &Layout,
         show: &Show,
@@ -1036,8 +1045,9 @@ impl Racks {
         let cells = (layout.racks.iter().enumerate())
             .map(|(n, plan)| {
                 let width = layout.strips[plan.strip].width;
+                let runs = !matches!(plan.runtime.kind, RuntimeKind::None(_));
                 let lane = match &mut host {
-                    Some(host) if carried(n).is_none() => Some(
+                    Some(host) if runs && carried(n).is_none() => Some(
                         host.open(&RackSpec {
                             strip: layout.strips[plan.strip].strip,
                             width,
@@ -1047,6 +1057,7 @@ impl Racks {
                             plugins: (plan.ids.iter())
                                 .filter_map(|fx| show.fx(*fx).ok().cloned())
                                 .collect(),
+                            runtime: plan.runtime,
                         }),
                     ),
                     _ => None,
@@ -1062,6 +1073,18 @@ impl Racks {
                 ))
             })
             .collect();
+        if let Some(host) = &mut host {
+            let planned: Vec<(RackKey, RackRuntime)> = (layout.racks.iter())
+                .map(|plan| {
+                    let key = RackKey {
+                        strip: layout.strips[plan.strip].strip,
+                        fx: plan.ids.clone(),
+                    };
+                    (key, plan.runtime)
+                })
+                .collect();
+            host.planned(&planned);
+        }
         let layers = (0..layout.layers.len())
             .map(|layer| {
                 (layout.racks.iter().enumerate())

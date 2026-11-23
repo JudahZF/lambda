@@ -7,11 +7,12 @@ use std::time::Duration;
 use lambda_dsp::{FxKind, ParamId, Width};
 use lambda_model::{
     BusId, BusParam, ChannelParam, CueParam, CueSource, DirectTap, FxId, GeneratorParam,
-    OutputSource, ParamRef, ParamValue, PluginPlatform, PreFaderPoint, SendParam, Show, Signal,
-    SourceSide, StripRef, TalkbackParam,
+    OutputSource, ParamRef, ParamValue, PluginPlatform, PluginRef, PreFaderPoint, SendParam, Show,
+    Signal, SourceSide, StripRef, TalkbackParam,
 };
 
 use crate::cost::{Op, OpCount, TaskCost};
+use crate::rack::{RackHost, RackKey, RackRuntime, RuntimeKind};
 
 use super::signals::{Reads, SignalsPlan};
 use super::{BATCH_CHANNELS, OUTPUT_BATCH, ParamSlot, PlanConfig};
@@ -56,6 +57,9 @@ pub struct Layout {
     pub(super) fx: Vec<FxPlan>,
     /// Every plug-in rack, by strip, then in insert order.
     pub(crate) racks: Vec<RackPlan>,
+    /// The live VM ports that the host gave with the runtimes
+    /// ([`Layout::ask_runtimes`]); 0 before.
+    pub(crate) vm_ports: usize,
     /// Every bus source, by bus, then in source order.
     pub(super) sources: Vec<SourcePlan>,
     /// Every side-chain key that runs, by keyed strip, then in insert
@@ -169,17 +173,26 @@ pub(crate) struct RackPlan {
     /// up to the end of `layer`. Admission sets it; until then it is one
     /// block period.
     pub(crate) window: Duration,
+    /// Where the rack runs, from the host ([`Layout::ask_runtimes`]).
+    /// Linux, epoch 0, until the host answers.
+    pub(crate) runtime: RackRuntime,
 }
 
 impl RackPlan {
-    /// The worker processes of the rack: one per run of plug-ins of one
-    /// platform.
+    /// The worker processes of the rack: on Linux one per run of plug-ins
+    /// of one platform, in the VM one, with no runtime none.
     pub(crate) fn segments(&self) -> usize {
-        1 + self
-            .platforms
-            .windows(2)
-            .filter(|pair| pair[0] != pair[1])
-            .count()
+        match self.runtime.kind {
+            RuntimeKind::Linux => {
+                1 + self
+                    .platforms
+                    .windows(2)
+                    .filter(|pair| pair[0] != pair[1])
+                    .count()
+            }
+            RuntimeKind::Vm => 1,
+            RuntimeKind::None(_) => 0,
+        }
     }
 }
 
@@ -399,6 +412,7 @@ impl Layout {
             strips,
             fx,
             racks,
+            vm_ports: 0,
             sources,
             keys,
             outputs,
@@ -409,6 +423,25 @@ impl Layout {
             targets,
             values,
         }
+    }
+
+    /// Asks `host` where each rack runs ([`RackHost::runtime`]) and how
+    /// many VM ports are live ([`RackHost::live_vm_ports`]), for
+    /// admission. `show` is the show of [`Layout::new`]. Call it before
+    /// admission.
+    pub(crate) fn ask_runtimes(&mut self, show: &Show, host: &mut dyn RackHost) {
+        for rack in &mut self.racks {
+            let key = RackKey {
+                strip: self.strips[rack.strip].strip,
+                fx: rack.ids.clone(),
+            };
+            let plugins: Vec<PluginRef> = (rack.ids.iter())
+                .filter_map(|id| show.fx(*id).ok()?.plugin.as_deref())
+                .map(|data| data.plugin.clone())
+                .collect();
+            rack.runtime = host.runtime(&key, &plugins);
+        }
+        self.vm_ports = host.live_vm_ports();
     }
 
     /// The facts that the layout was made for.
@@ -501,6 +534,7 @@ fn strip_plans(
                     reserve: plugin.reserve,
                     layer: 0,
                     window: config.period(),
+                    runtime: RackRuntime::LINUX,
                 }),
             }
         }

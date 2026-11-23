@@ -83,6 +83,10 @@ pub enum Limit {
     /// plug-in workers. Needed 1, available 0.
     #[n(12)]
     PluginCores,
+    /// VM ports: the show has more racks in the Windows plug-in VM than
+    /// the VM has live ports (configured, less the dead ones).
+    #[n(13)]
+    VmPorts,
 }
 
 /// One reason for a rejection. CDDL `reason`.
@@ -202,6 +206,13 @@ pub enum Failure {
     /// changed.
     #[n(11)]
     NothingToRecall,
+    /// The host has no Windows plug-in VM.
+    #[n(12)]
+    NoVm,
+    /// The host could not reach the VM: no QMP answer, and the request
+    /// file could not be written.
+    #[n(13)]
+    VmControl,
 }
 
 /// The engine's response to a request. CDDL `response`.

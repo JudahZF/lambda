@@ -490,6 +490,9 @@ pub fn reason_text(reason: &Reason) -> String {
             format!("Plug-in workers: needs {needed}, the engine allows {available}")
         }
         Limit::PluginCores => "Plug-in cores: no core is set for plug-in workers".to_owned(),
+        Limit::VmPorts => {
+            format!("Plug-in VM: needs {needed} VM racks, the VM has {available} ports")
+        }
     }
 }
 
@@ -537,6 +540,8 @@ impl NoticeText {
                     Failure::PresetNotFound => "No preset has this ID.",
                     Failure::ReadOnly => "A factory preset cannot change.",
                     Failure::NothingToRecall => "There is no next scene, or no recall to undo.",
+                    Failure::NoVm => "This engine has no Windows plug-in VM.",
+                    Failure::VmControl => "The engine could not reach the Windows plug-in VM.",
                 }
                 .to_owned(),
             ),

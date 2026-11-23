@@ -9,8 +9,9 @@ use crate::plugin::RackReport;
 use crate::response::Reason;
 
 /// What the host of an engine runs: its clock, why the engine is down, why
-/// the show does not run, its MIDI and OSC inputs, its AES67 state and its
-/// plug-in racks and the redundancy role. The host sends it
+/// the show does not run, its MIDI and OSC inputs, its AES67 state, its
+/// plug-in racks, the redundancy role and the Windows plug-in VM. The host
+/// sends it
 /// after each engine hello and whenever it changes, also while the engine
 /// is down. CDDL `host-report`.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
@@ -49,6 +50,55 @@ pub struct HostReport {
     /// extra device runs, or there is none.
     #[n(8)]
     pub devices: Option<String>,
+    /// Key 9: the Windows plug-in VM. Absent on a host without a VM.
+    #[n(9)]
+    pub vm: Option<VmReport>,
+}
+
+/// The Windows plug-in VM of a host. CDDL `vm-report`.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct VmReport {
+    /// Key 0: the state.
+    #[n(0)]
+    pub state: VmState,
+    /// Key 1: the configured VM ports, one per real-time vCPU.
+    #[n(1)]
+    pub ports: u16,
+    /// Key 2: the dead ports, in order. The live ports are the configured
+    /// ports less these. A VM restart frees them.
+    #[n(2)]
+    pub dead_ports: Vec<u16>,
+    /// Key 3: the VM runs the D: image of another Lambda release. VM racks
+    /// have no runtime until a VM restart.
+    #[n(3)]
+    pub update_needed: bool,
+    /// Key 4: an installer runs in the VM. VM racks play their fallback
+    /// until it exits.
+    #[n(4)]
+    pub installing: bool,
+}
+
+/// The state of the Windows plug-in VM, as the host sees it. The host
+/// cannot ask systemd, so it tells `Off` from `Failed` by time alone. CDDL
+/// `vm-state`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
+#[cbor(index_only)]
+pub enum VmState {
+    /// The VM does not run. systemd starts it again within seconds.
+    #[n(0)]
+    Off,
+    /// The VM runs, and its agent does not answer yet (Windows starts) or
+    /// its heartbeat is late. VM racks play their fallback.
+    #[n(1)]
+    Starting,
+    /// The agent answers. VM racks can run.
+    #[n(2)]
+    Ready,
+    /// The VM stayed off: it stopped after the start limit, or it cannot
+    /// start. Only a VM restart or reset brings it back.
+    #[n(3)]
+    Failed,
 }
 
 /// The role of an engine in a protected group of Tunnel flows, and its

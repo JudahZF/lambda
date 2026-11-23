@@ -434,6 +434,7 @@ impl Node {
             racks: Vec::new(),
             redundancy: self.role.report(),
             devices: None,
+            vm: None,
         }
     }
 

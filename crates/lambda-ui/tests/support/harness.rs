@@ -20,6 +20,8 @@ pub struct Harness {
     /// The images (not text) that the last frame painted: their texture
     /// and rectangle.
     pub images: Vec<(egui::TextureId, Rect)>,
+    /// Files that the operator drops on the window in the next frame.
+    pub dropped: Vec<egui::DroppedFile>,
 }
 
 /// One painted line of text and where it is.
@@ -40,6 +42,7 @@ impl Harness {
             host: HostState::default(),
             action: None,
             images: Vec::new(),
+            dropped: Vec::new(),
         }
     }
 
@@ -85,6 +88,7 @@ impl Harness {
             time: Some(self.time),
             modifiers: self.modifiers,
             events,
+            dropped_files: std::mem::take(&mut self.dropped),
             ..RawInput::default()
         };
         let output = self.ctx.run_ui(input, |ui| {

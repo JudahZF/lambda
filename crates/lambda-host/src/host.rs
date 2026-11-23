@@ -250,6 +250,8 @@ pub struct HostStatus {
     pub redundancy: Option<lambda_protocol::RedundancyReport>,
     /// The plug-in racks and their counters, read at each check.
     pub racks: Vec<lambda_protocol::RackReport>,
+    /// The Windows plug-in VM, read at each check. None on a host without a VM.
+    pub vm: Option<lambda_protocol::VmReport>,
 }
 
 impl HostStatus {
@@ -275,6 +277,7 @@ impl HostStatus {
             aes67: self.aes67.clone(),
             racks: self.racks.clone(),
             redundancy: self.redundancy.clone(),
+            vm: self.vm.clone(),
             devices: match &self.clock {
                 ClockStatus::Running(info) => info.devices.clone(),
                 ClockStatus::Waiting { .. } => None,
@@ -951,6 +954,7 @@ impl Session {
             aes67: None,
             redundancy: None,
             racks: engine.control.racks(),
+            vm: None,
         };
         let mut session = Self {
             control: engine.control,
@@ -1488,6 +1492,11 @@ impl ControlLoop {
                     let now = Instant::now();
                     if now >= next_tick {
                         session.control.tick(now, &mut self.clients.out);
+                        self.context.plugins.follow(
+                            &mut session.control,
+                            now,
+                            &mut self.clients.out,
+                        );
                         self.clients.inbox.deliver(self.clients.out.drain(..));
                         next_tick = now + TICK;
                     }
@@ -1553,6 +1562,17 @@ impl ControlLoop {
             HostRequest::Restart => {
                 self.manual.store(true, Ordering::Release);
                 Response::Done
+            }
+            HostRequest::Vm(request) => self.context.plugins.vm_request(request),
+            HostRequest::VmInstall { name, chunk } => {
+                self.context.plugins.vm_install(&name, &chunk)
+            }
+            HostRequest::VmScreen(request) => {
+                match self.clients.editors.screen(to.0, to.1, request) {
+                    Some(answer) => answer,
+                    // The relay of the VM screen answers it.
+                    None => return,
+                }
             }
         };
         self.clients.answer(to, answer);
@@ -1766,6 +1786,7 @@ impl ControlLoop {
         };
         *status = self.inputs.report(current);
         status.redundancy = self.redundancy.report();
+        status.vm = self.context.plugins.vm_report();
         let report = status.report();
         let retry = match (state, &report.fault) {
             (State::Down { retry, .. }, Some(HostFault::Dsp { .. })) => *retry,
@@ -2417,7 +2438,12 @@ mod tests {
     }
 
     fn handle_pending(control: &mut ControlLoop, session: &mut Session) {
-        for event in control.clients.inbox.drain() {
+        let events = control.clients.inbox.drain();
+        handle_events(control, session, events);
+    }
+
+    fn handle_events(control: &mut ControlLoop, session: &mut Session, events: Vec<Inbound>) {
+        for event in events {
             control
                 .clients
                 .handle(&mut session.control, &mut control.redundancy, event);
@@ -2621,11 +2647,8 @@ mod tests {
         let State::Running(mut session) = state else {
             panic!("manual restart must recover the engine");
         };
-        for event in std::mem::take(&mut control.clients.pending) {
-            control
-                .clients
-                .handle(&mut session.control, &mut control.redundancy, event);
-        }
+        let pending = std::mem::take(&mut control.clients.pending);
+        handle_events(&mut control, &mut session, pending);
         assert!(matches!(
             waiting.try_recv().unwrap(),
             Some(EngineMessage::Response(_, response))
@@ -2651,6 +2674,7 @@ mod tests {
             racks: Vec::new(),
             redundancy: None,
             devices: None,
+            vm: None,
         };
         let mut clients = Clients {
             inbox,
@@ -2738,6 +2762,7 @@ mod tests {
             racks: Vec::new(),
             redundancy: None,
             devices: None,
+            vm: None,
         };
         let mut clients = Clients {
             inbox,

@@ -23,6 +23,7 @@ use crate::edits::{
     Changes, Clipboard, Copied, NameStrips, NewBus, NewChannels, Recall, SendForm, copy_strip,
     paste_insert, paste_sends, paste_strip, reset_insert, reset_strip,
 };
+use crate::install::Installer;
 use crate::link::{EngineLink, LinkState};
 use crate::mirror::{Mirror, Notice};
 use crate::network::NetworkLink;
@@ -214,6 +215,9 @@ pub enum Armed {
     RemoveGroup(GroupRef),
     /// Remove a soft key.
     RemoveSoftKey(SoftKeyId),
+    /// Reset the Windows plug-in VM: its plug-ins and licences on C: are
+    /// lost.
+    ResetVm,
 }
 
 /// UI state that is not engine state.
@@ -809,6 +813,8 @@ pub enum Command {
     Preset(PresetRequest),
     /// A note of the UI, shown as the notice.
     Note(Notice),
+    /// A file to run in the host's Windows plug-in VM.
+    Install(Installer),
 }
 
 /// What a screen draws with.
@@ -1220,6 +1226,10 @@ impl LambdaApp {
             let _ = match command {
                 Command::Note(note) => {
                     self.session.note(note);
+                    continue;
+                }
+                Command::Install(installer) => {
+                    self.session.install(installer);
                     continue;
                 }
                 Command::Request(request) => self.session.request(request),

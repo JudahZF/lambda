@@ -45,6 +45,12 @@ sp-wine.workspace = true
 # The streamed plug-in editor (Linux): the window streamer's protocol and its pixels.
 sp-window-stream.workspace = true
 miniz_oxide.workspace = true
+# The parts of an installer for the VM's agent, whose protocol is text lines.
+base64 = "0.22"
+# The Windows plug-in VM (Linux only, plans/2026-11-06-windows-plugin-vm.html): the port
+# server's peer and the guest agent's protocol.
+sp-ivshmem.workspace = true
+sp-vm-agent.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # geteuid for the local socket's peer check.

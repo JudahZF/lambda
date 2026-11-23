@@ -122,6 +122,7 @@ fn start() -> Rig {
             floor: Duration::ZERO,
         }],
         mixed: Vec::new(),
+        vm: Vec::new(),
         max_workers: 16,
         worker_cores: true,
     };

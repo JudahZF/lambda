@@ -39,17 +39,18 @@ pub use hello::{
 };
 pub use host::{
     ClockReport, ExtraDevice, HostFault, HostReport, HostSettings, InputReport, NotReady,
-    PluginLimits, ProtectSide, RackFloor, RedundancyReport, RedundancyState,
+    PluginLimits, ProtectSide, RackFloor, RedundancyReport, RedundancyState, VmReport, VmState,
 };
 pub use message::{ClientMessage, EngineMessage};
 pub use plugin::{
-    EditorState, ParamText, PluginLive, PluginParam, PluginRequest, RackFault, RackReport,
-    RackState,
+    EditorState, NoRuntime, ParamText, PluginLive, PluginParam, PluginRequest, RackFault,
+    RackReport, RackState, RuntimeKind,
 };
 pub use preset::{MAX_PRESET_PAGE, PresetEntry, PresetFilter, PresetPage, PresetRequest};
 pub use request::{
-    Chunk, HostChange, HostEffect, HostRequest, MAX_CHUNK, MAX_SHOW_BYTES, PeerRequest, PeerStatus,
-    RackPlatform, Request, RequestId, SceneRequest, ShowRequest, StateMode, Subscribe, Transaction,
+    Chunk, HostChange, HostEffect, HostRequest, MAX_CHUNK, MAX_INSTALLER_BYTES, MAX_SHOW_BYTES,
+    PeerRequest, PeerStatus, RackPlatform, Request, RequestId, SceneRequest, ScreenRequest,
+    ShowRequest, StateMode, Subscribe, Transaction, VmRequest,
 };
 pub use response::{
     Accepted, Failure, Limit, Reason, Rejected, Response, Revision, ShowEntry, Subscribed,

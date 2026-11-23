@@ -11,7 +11,10 @@
 //! A test can make a rack's worker crash ([`FakeRack::crash`]: the next
 //! read or publish faults), hang ([`FakeRack::hang`]: the next read is
 //! late), or change its latency, and then replace the worker
-//! ([`FakeRack::replace`]).
+//! ([`FakeRack::replace`]). It can also set where a rack runs
+//! ([`FakeRacks::set_runtime`]) and the live VM ports
+//! ([`FakeRacks::set_vm_ports`]); by default every rack runs on Linux and
+//! there is no VM.
 //!
 //! Every fake plug-in has an editor. It opens at once; a new worker closes
 //! it, as a real window dies with its worker. A test turns a knob in it
@@ -27,7 +30,7 @@ use lambda_dsp::Width;
 use lambda_model::{FxId, PluginParamId, PluginPlatform, PluginRef};
 use lambda_protocol::{EditorState, ParamText, PluginLive, PluginParam};
 
-use super::{PluginNews, Publish, RackHost, RackLane, RackSpec, Read};
+use super::{PluginNews, Publish, RackHost, RackKey, RackLane, RackRuntime, RackSpec, Read};
 use crate::plan::Planar;
 
 /// The gain parameter of every fake plug-in.
@@ -64,6 +67,11 @@ struct Shared {
     racks: Vec<Arc<FakeRack>>,
     states: Vec<(FxId, Vec<u8>)>,
     values: Vec<(FxId, PluginParamId, f32)>,
+    /// The runtime of the racks that hold each plug-in.
+    runtimes: Vec<(FxId, RackRuntime)>,
+    vm_ports: usize,
+    /// The racks of the last built plan ([`RackHost::planned`]).
+    planned: Vec<(RackKey, RackRuntime)>,
 }
 
 impl FakeRacks {
@@ -101,6 +109,25 @@ impl FakeRacks {
     /// order.
     pub fn values(&self) -> Vec<(FxId, PluginParamId, f32)> {
         self.shared().values.clone()
+    }
+
+    /// From now on, a rack that holds `fx` runs on `runtime`. The latest
+    /// call for a plug-in of the rack wins.
+    pub fn set_runtime(&self, fx: FxId, runtime: RackRuntime) {
+        let mut shared = self.shared();
+        shared.runtimes.retain(|(id, _)| *id != fx);
+        shared.runtimes.push((fx, runtime));
+    }
+
+    /// The racks of the last plan that the engine built
+    /// ([`RackHost::planned`]).
+    pub fn planned(&self) -> Vec<(RackKey, RackRuntime)> {
+        self.shared().planned.clone()
+    }
+
+    /// From now on, the host has `ports` live VM ports.
+    pub fn set_vm_ports(&self, ports: usize) {
+        self.shared().vm_ports = ports;
     }
 }
 
@@ -148,6 +175,7 @@ impl RackHost for FakeRacks {
             .collect();
         let control = Arc::new(FakeRack {
             ids: rack.plugins.iter().map(|fx| fx.id).collect(),
+            runtime: rack.runtime,
             width: rack.width,
             editors: rack
                 .plugins
@@ -205,6 +233,21 @@ impl RackHost for FakeRacks {
         let rack = self.rack(fx)?;
         let position = rack.ids.iter().position(|id| *id == fx)?;
         Some(rack.lock_states()[position].clone())
+    }
+
+    fn runtime(&mut self, key: &RackKey, _plugins: &[PluginRef]) -> RackRuntime {
+        let shared = self.shared();
+        (shared.runtimes.iter().rev())
+            .find(|(fx, _)| key.fx.contains(fx))
+            .map_or(RackRuntime::LINUX, |(_, runtime)| *runtime)
+    }
+
+    fn planned(&mut self, racks: &[(RackKey, RackRuntime)]) {
+        self.shared().planned = racks.to_vec();
+    }
+
+    fn live_vm_ports(&mut self) -> usize {
+        self.shared().vm_ports
     }
 
     fn editor(&mut self, fx: FxId, open: bool) -> bool {
@@ -267,6 +310,7 @@ impl RackHost for FakeRacks {
 #[derive(Debug)]
 pub struct FakeRack {
     ids: Vec<FxId>,
+    runtime: RackRuntime,
     /// The width that the engine opened the rack at.
     width: Width,
     /// True while the editor of each plug-in is open.
@@ -292,6 +336,11 @@ impl FakeRack {
     /// The plug-in instances of the rack, in signal order.
     pub fn ids(&self) -> &[FxId] {
         &self.ids
+    }
+
+    /// The runtime that the rack was opened with.
+    pub fn runtime(&self) -> RackRuntime {
+        self.runtime
     }
 
     /// The width that the engine opened the rack at.

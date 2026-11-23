@@ -8,6 +8,9 @@
 //!   after three valid blocks.
 //! - Outputs that do not depend on a faulted rack stay bit-identical.
 //! - Admission refuses rack shows with the right reason.
+//! - The host's runtime of each rack (Linux, VM, none) decides its checks
+//!   and its lane: none plays the fallback and never refuses, VM racks
+//!   count against the live VM ports, and a new runtime opens a new lane.
 //! - Without racks, a plug-in is a pass-through placeholder.
 
 #![allow(clippy::float_cmp, reason = "the fake makes exact values")]
@@ -20,12 +23,15 @@ use lambda_dsp::{FxKind, SampleRate, Width};
 use lambda_engine::offline::{Offline, OfflineConfig};
 use lambda_engine::plan::{BlockFrames, IoChannels};
 use lambda_engine::rack::fake::{FAKE_GAIN, FakeRack, FakeRacks, fake_catalog};
-use lambda_engine::rack::{MixedQualification, Qualification, RackConfig, RackRules};
+use lambda_engine::rack::{
+    MixedQualification, NoRuntime, Qualification, RackConfig, RackRules, RackRuntime, RuntimeKind,
+    VmQualification,
+};
 use lambda_engine::{FxKinds, StartError};
 use lambda_model::{
-    Channel, ChannelId, ClockSource, DirectTap, Edit, FxId, FxInstance, InputPatch, IoChannel,
-    ObjectRef, OutputPatch, OutputSource, ParamRef, ParamSet, ParamValue, PluginParamId,
-    PluginPlatform, Show, ShowId, SourceSide,
+    Channel, ChannelId, ClockSource, DirectTap, Edit, FxId, FxInstance, InputPatch, InsertSlot,
+    IoChannel, ObjectRef, OutputPatch, OutputSource, ParamRef, ParamSet, ParamValue, PluginParamId,
+    PluginPlatform, Show, ShowId, SourceSide, StripRef,
 };
 use lambda_protocol::{
     EditorMode, Failure, Limit, PluginRequest, RackFault, RackReport, RackState, Reason, Request,
@@ -108,8 +114,13 @@ fn config(workers: u16, block: u16) -> OfflineConfig {
     }
 }
 
-/// Both platforms and mixed racks qualified at `block`, with no window
-/// floor.
+const WINDOWS: Plug = Plug {
+    platform: PluginPlatform::Windows,
+    ..NATIVE
+};
+
+/// Both platforms, mixed racks and VM racks qualified at `block`, with no
+/// window floor.
 fn rules(block: u16) -> RackRules {
     let block = BlockFrames::new(block).unwrap();
     RackRules {
@@ -121,6 +132,10 @@ fn rules(block: u16) -> RackRules {
             })
             .to_vec(),
         mixed: vec![MixedQualification {
+            block,
+            floor: Duration::ZERO,
+        }],
+        vm: vec![VmQualification {
             block,
             floor: Duration::ZERO,
         }],
@@ -673,6 +688,209 @@ fn plugin_requests_reach_the_host_and_values_reach_the_worker() {
     assert!(matches!(response, Response::Accepted(_)), "{response:?}");
     assert_eq!(fake.states(), [(ids[0], b"preset".to_vec())]);
     assert_eq!(fake.opened(), 1);
+}
+
+const VM: RackRuntime = RackRuntime {
+    kind: RuntimeKind::Vm,
+    epoch: 0,
+};
+
+/// Starts `show` on one worker with `fake` as the host, or gives the
+/// reasons of the refusal.
+fn try_start(show: Show, rules: RackRules, fake: &FakeRacks) -> Result<Offline, Vec<Reason>> {
+    let racks = RackConfig {
+        host: Box::new(fake.clone()),
+        rules,
+        editors: None,
+    };
+    match Offline::with_racks(show, config(1, BLOCK), Some(racks)) {
+        Ok(offline) => Ok(offline),
+        Err(StartError::Rejected(reasons)) => Err(reasons),
+        Err(error) => panic!("{error}"),
+    }
+}
+
+/// Spec (plug-in VM plan, section 08): a rack with no runtime skips the
+/// platform, window, worker and core checks, gets no lane and plays its
+/// fallback; the report gives the reason. A host-started recompile that
+/// the engine refuses keeps the running plan.
+#[test]
+fn a_rack_with_no_runtime_plays_its_fallback_and_never_refuses_the_show() {
+    let (show, ids) = show(&[Plug {
+        gain: Some(0.25),
+        ..NATIVE
+    }]);
+    let fake = FakeRacks::new();
+    let none = RackRuntime {
+        kind: RuntimeKind::None(NoRuntime::NotInstalled),
+        epoch: 0,
+    };
+    fake.set_runtime(ids[0], none);
+    let nothing_qualified = RackRules::default();
+    let offline = try_start(show, nothing_qualified, &fake).expect("none never refuses");
+    let mut rig = Rig { offline, frame: 0 };
+    assert_eq!(fake.opened(), 0, "no lane");
+    let output = rig.render(10, dc);
+    assert!(all(&output[9][0], 1.0), "the dry fallback, not the wet 0.5");
+    let report = rig.report();
+    assert_eq!(
+        (report.state, report.runtime),
+        (RackState::Starting, none.kind)
+    );
+
+    // A promotion that does not fit is refused and changes nothing.
+    fake.set_runtime(ids[0], RackRuntime::LINUX);
+    let revision = rig.offline.control().revision();
+    let reasons = rig.offline.recompile_racks().unwrap_err();
+    assert_eq!(
+        limits(&reasons),
+        [
+            Limit::PluginPlatform,
+            Limit::PluginWorkers,
+            Limit::PluginCores
+        ]
+    );
+    assert_eq!(rig.offline.control().revision(), revision);
+    assert_eq!(fake.opened(), 0);
+    assert_eq!(rig.report().runtime, none.kind);
+}
+
+/// Spec (plug-in VM plan, sections 08 and 11): a rack carries its lane
+/// over a recompile only when its runtime kind and epoch are unchanged. A
+/// host-started recompile applies the host's new runtimes and keeps the
+/// show and the revision.
+#[test]
+fn a_new_runtime_kind_or_epoch_opens_a_new_lane_and_an_unchanged_one_carries_it() {
+    let (show, ids) = show(&[Plug {
+        gain: Some(0.25),
+        ..WINDOWS
+    }]);
+    let (offline, fake) = start(show, 1, rules(BLOCK));
+    fake.set_vm_ports(1);
+    let mut rig = Rig { offline, frame: 0 };
+    let revision = rig.offline.control().revision();
+    let mut recompile = |runtime: RackRuntime| {
+        fake.set_runtime(ids[0], runtime);
+        rig.offline.recompile_racks().expect("the recompile fits");
+        fake.opened()
+    };
+    assert_eq!(recompile(RackRuntime::LINUX), 1, "unchanged: carried");
+    assert_eq!(recompile(VM), 2, "a new kind");
+    assert_eq!(recompile(VM), 2, "unchanged: carried");
+    assert_eq!(recompile(RackRuntime { epoch: 1, ..VM }), 3, "a new epoch");
+    let none = RackRuntime {
+        kind: RuntimeKind::None(NoRuntime::DeadPort),
+        epoch: 1,
+    };
+    assert_eq!(recompile(none), 3, "no lane for none");
+    assert_eq!(recompile(RackRuntime { epoch: 2, ..VM }), 4);
+    assert_eq!(rig.offline.control().revision(), revision);
+    let rack = fake_rack(&fake, &ids);
+    assert_eq!(rack.runtime(), RackRuntime { epoch: 2, ..VM });
+    let output = rig.render(10, dc);
+    assert!(all(&output[9][0], 0.5), "the new lane plays wet");
+    assert_eq!(rig.report().runtime, RuntimeKind::Vm);
+}
+
+/// Spec (plug-in VM plan, section 08): a VM rack needs the windows-vm
+/// qualification row at the block size and a window for one segment. It
+/// needs no Linux qualification, worker processes or plug-in cores.
+#[test]
+fn a_vm_rack_needs_a_vm_row_but_no_linux_workers_or_cores() {
+    let vm_start = |rules: RackRules| {
+        let (show, ids) = show(&[WINDOWS, WINDOWS]);
+        let fake = FakeRacks::new();
+        fake.set_runtime(ids[0], VM);
+        fake.set_vm_ports(1);
+        try_start(show, rules, &fake).map(|_| fake.opened())
+    };
+    let block = BlockFrames::new(BLOCK).unwrap();
+    let vm_only = |floor: Duration| RackRules {
+        vm: vec![VmQualification { block, floor }],
+        ..RackRules::default()
+    };
+    let period = Duration::from_nanos(666_666);
+    assert_eq!(
+        vm_start(vm_only(period)),
+        Ok(1),
+        "a floor of the whole period"
+    );
+
+    let reasons = vm_start(vm_only(period + Duration::from_nanos(1))).unwrap_err();
+    assert_eq!(limits(&reasons), [Limit::RackWindow]);
+    assert_eq!(
+        (reasons[0].needed, reasons[0].available),
+        (666_667, 666_666),
+        "one segment: no hop margin"
+    );
+
+    let mut no_vm_row = rules(BLOCK);
+    no_vm_row.vm.clear();
+    let reasons = vm_start(no_vm_row).unwrap_err();
+    assert_eq!(limits(&reasons), [Limit::PluginPlatform]);
+    assert_eq!((reasons[0].needed, reasons[0].available), (32, 0));
+}
+
+/// Spec (plug-in VM plan, sections 08 and 11): with 4 live VM ports, a
+/// fifth VM rack is refused with `VmPorts`, and the four keep their lanes.
+/// An unrelated edit is accepted and keeps the four. The host hears of the
+/// racks of each built plan, and not of a refused candidate.
+#[test]
+fn a_fifth_vm_rack_on_four_ports_is_refused_and_an_unrelated_edit_keeps_the_four() {
+    let (mut show, _) = show(&[]);
+    let fake = FakeRacks::new();
+    fake.set_vm_ports(4);
+    for _ in 0..4 {
+        let mut channel = Channel::new(ChannelId::generate(), "VM", Width::Mono);
+        let fx = FxInstance::plugin(FxId::generate(), Width::Mono, fake_catalog()[1].clone());
+        channel.inserts[0] = Some(fx.id);
+        fake.set_runtime(fx.id, VM);
+        show.fx.push(fx);
+        show.channels.push(channel);
+    }
+    let strip = StripRef::Channel(show.channels[1].id);
+    let mut offline = try_start(show, rules(BLOCK), &fake).expect("four VM racks fit");
+    assert_eq!(fake.opened(), 4);
+    let mut create = |platform: usize, runtime: RackRuntime| {
+        let fx = FxInstance::plugin(
+            FxId::generate(),
+            Width::Mono,
+            fake_catalog()[platform].clone(),
+        );
+        fake.set_runtime(fx.id, runtime);
+        let response = offline.request(Request::Transaction(Transaction {
+            base: offline.control().revision(),
+            edits: vec![Edit::CreateFx {
+                fx,
+                slot: InsertSlot { strip, index: 0 },
+            }],
+        }));
+        (response, fake.opened())
+    };
+
+    let (response, opened) = create(1, VM);
+    let Response::Rejected(rejected) = response else {
+        panic!("{response:?}");
+    };
+    assert_eq!(limits(&rejected.reasons), [Limit::VmPorts]);
+    assert_eq!(
+        (rejected.reasons[0].needed, rejected.reasons[0].available),
+        (5, 4)
+    );
+    assert_eq!(rejected.reasons[0].objects.len(), 5);
+    assert_eq!(opened, 4, "no lane for a refused rack");
+    assert_eq!(
+        fake.planned().len(),
+        4,
+        "a refused candidate is not planned"
+    );
+
+    let (response, opened) = create(0, RackRuntime::LINUX);
+    assert!(matches!(response, Response::Accepted(_)), "{response:?}");
+    assert_eq!(opened, 5, "one new Linux lane; the four VM racks carry");
+    let planned = fake.planned();
+    assert_eq!(planned.len(), 5, "every rack of the built plan");
+    assert_eq!(planned.iter().filter(|(_, run)| *run == VM).count(), 4);
 }
 
 /// The detail meters of `fx` in the meter frames to `client`, in order.

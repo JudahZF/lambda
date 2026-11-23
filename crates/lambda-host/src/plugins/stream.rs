@@ -42,8 +42,7 @@ use std::time::{Duration, Instant};
 use lambda_engine::control::ClientId;
 use lambda_model::FxId;
 use lambda_protocol::{
-    EditorButton, EditorInput, Failure, MAX_PICTURE_BYTES, PictureWindow, PluginRequest, RequestId,
-    Response,
+    EditorButton, EditorInput, Failure, PictureWindow, PluginRequest, RequestId, Response,
 };
 use sp_supervisor::PrivateDisplay;
 use sp_window_stream::{
@@ -51,14 +50,11 @@ use sp_window_stream::{
     ServerMessage, WindowId, WindowInfo, WindowKind, WindowStreamClient, WireMessage,
 };
 
-use super::picture::{Layer, Screen, Viewer};
+use super::picture::{Layer, Poll, Screen, Viewer, Watch};
 use super::supervisor::{Shared, lock};
 
 /// The streamer's file name in the helper directory.
 pub(super) const STREAMER: &str = "sp-window-streamer";
-
-/// The least time between two pictures to one client: 30 a second.
-const PICTURE_INTERVAL: Duration = Duration::from_millis(33);
 
 /// How long the streamer may take to listen.
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -304,15 +300,6 @@ fn stop(child: &mut Child, socket: &Path) {
     let _ = std::fs::remove_file(socket);
 }
 
-/// One client's pictures.
-struct Watch {
-    viewer: Viewer,
-    /// The picture request that waits, and whether it asks for every pixel.
-    asked: Option<(RequestId, bool)>,
-    /// When the client got its last picture.
-    sent: Option<Instant>,
-}
-
 /// The relay thread's state.
 struct Relay {
     writer: UnixStream,
@@ -394,7 +381,7 @@ impl Relay {
                 ));
                 self.lost = Some(error);
                 for (client, watch) in &mut self.viewers {
-                    if let Some((id, _)) = watch.asked.take() {
+                    if let Some(id) = watch.answered() {
                         let answer = (*client, id, Response::Failed(Failure::Unsupported));
                         (self.answers.lock().unwrap_or_else(PoisonError::into_inner)).push(answer);
                     }
@@ -419,22 +406,17 @@ impl Relay {
         }
         match request {
             PluginRequest::Picture { fx, full } => {
-                let watch = self.viewers.entry(client).or_insert_with(|| Watch {
-                    viewer: Viewer::new(fx),
-                    asked: None,
-                    sent: None,
-                });
-                if watch.viewer.fx != fx {
-                    watch.viewer = Viewer::new(fx);
+                let watch = (self.viewers.entry(client)).or_insert_with(|| Watch::new(Some(fx)));
+                if watch.viewer.fx != Some(fx) {
+                    watch.viewer = Viewer::new(Some(fx));
                 }
-                let earlier = watch.asked.replace((id, full));
-                if let Some((earlier, _)) = earlier {
+                if let Some(earlier) = watch.ask(id, full) {
                     self.answer(client, earlier, Response::Done);
                 }
             }
             PluginRequest::StopPicture => {
-                if let Some((earlier, _)) =
-                    (self.viewers.remove(&client)).and_then(|watch| watch.asked)
+                if let Some(earlier) =
+                    (self.viewers.remove(&client)).and_then(|watch| watch.asked())
                 {
                     self.answer(client, earlier, Response::Done);
                 }
@@ -526,17 +508,16 @@ impl Relay {
     /// Answers each waiting picture request that has something new and is
     /// due. Returns when to look again, or `None` to wait for an event.
     fn serve(&mut self, now: Instant) -> Option<Duration> {
-        if self.viewers.values().all(|watch| watch.asked.is_none()) {
+        if self.viewers.values().all(|watch| watch.asked().is_none()) {
             return None;
         }
         let owners = lock(&self.shared).owners.clone();
         let mut next: Option<Duration> = None;
         let mut answers = Vec::new();
         for (client, watch) in &mut self.viewers {
-            let Some((id, full)) = watch.asked else {
+            let (Some(_), Some(fx)) = (watch.asked(), watch.viewer.fx) else {
                 continue;
             };
-            let fx = watch.viewer.fx;
             let windows = windows(&self.frames, &owners, fx, self.last_input);
             // A window shows once its first pixels came.
             let layers: Vec<Layer<'_>> = (windows.iter())
@@ -556,21 +537,12 @@ impl Relay {
                 continue;
             }
             let control = self.holders.get(&fx) == Some(client);
-            if !full && !watch.viewer.waits(&self.screen, &layers, control) {
-                continue;
-            }
-            let due = watch.sent.map_or(now, |sent| sent + PICTURE_INTERVAL);
-            if due > now {
-                let wait = due - now;
-                next = Some(next.map_or(wait, |next| next.min(wait)));
-                continue;
-            }
-            if let Some(picture) =
-                (watch.viewer).picture(&self.screen, &layers, full, control, MAX_PICTURE_BYTES)
-            {
-                watch.asked = None;
-                watch.sent = Some(now);
-                answers.push((*client, id, Response::Picture(Box::new(picture))));
+            match watch.poll(&self.screen, &layers, control, now) {
+                Poll::Idle => {}
+                Poll::Wait(wait) => next = Some(next.map_or(wait, |next| next.min(wait))),
+                Poll::Ready(id, picture) => {
+                    answers.push((*client, id, Response::Picture(Box::new(picture))));
+                }
             }
         }
         (self.answers.lock().unwrap_or_else(PoisonError::into_inner)).extend(answers);
@@ -657,6 +629,7 @@ pub(super) fn streamer(helpers: &Path) -> Option<PathBuf> {
 mod tests {
     use sp_window_stream::{FrameUpdate, Rect, TileEncoder};
 
+    use super::super::picture::PICTURE_INTERVAL;
     use super::*;
 
     const FX: FxId = FxId(uuid::Uuid::from_u128(1));

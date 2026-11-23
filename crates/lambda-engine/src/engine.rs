@@ -207,6 +207,9 @@ fn start_inner<H: WorkerHooks>(
         config.fx.contains(FxKind::Plugin) && config.racks.is_some(),
     );
     let mut layout = Layout::new(&show, config.plan, config.fx);
+    if let Some(racks) = &mut config.racks {
+        layout.ask_runtimes(&show, &mut *racks.host);
+    }
     let admitted = cost::admit_layout(
         &show,
         &mut layout,

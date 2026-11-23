@@ -227,9 +227,11 @@ fn the_plugin_page_shows_the_rack_latency() {
             fallbacks: 0,
             replacements: 0,
             latency,
+            runtime: lambda_protocol::RuntimeKind::Linux,
         }],
         redundancy: None,
         devices: None,
+        vm: None,
     };
     fake.send_host(report(24));
     let (mut ui, painted) = open_page(&fake);

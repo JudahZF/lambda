@@ -116,6 +116,7 @@ fn racks_play_fail_and_recover_without_allocation_on_the_real_time_side() {
                     floor: Duration::ZERO,
                 }],
                 mixed: Vec::new(),
+                vm: Vec::new(),
                 max_workers: 9,
                 worker_cores: true,
             },

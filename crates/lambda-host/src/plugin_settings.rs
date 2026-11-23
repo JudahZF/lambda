@@ -9,7 +9,9 @@ use std::fmt;
 use std::time::Duration;
 
 use lambda_engine::plan::BlockFrames;
-use lambda_engine::rack::{MAX_RACK_FRAMES, MixedQualification, Qualification, RackRules};
+use lambda_engine::rack::{
+    MAX_RACK_FRAMES, MixedQualification, Qualification, RackRules, VmQualification,
+};
 use lambda_model::PluginPlatform;
 use lambda_model::cbor::{self, CborError};
 use lambda_protocol::{PluginLimits, RackFloor, RackPlatform};
@@ -38,6 +40,8 @@ pub enum QualifiedPlatform {
     Windows,
     /// Racks with native and Windows segments.
     Mixed,
+    /// Windows VST3 workers in the Windows plug-in VM (one segment, one VM port).
+    WindowsVm,
 }
 
 impl QualifiedPlatform {
@@ -46,6 +50,7 @@ impl QualifiedPlatform {
             Self::Native => "native",
             Self::Windows => "windows",
             Self::Mixed => "mixed",
+            Self::WindowsVm => "windows-vm",
         }
     }
 
@@ -62,6 +67,7 @@ impl From<RackPlatform> for QualifiedPlatform {
             RackPlatform::Native => Self::Native,
             RackPlatform::Windows => Self::Windows,
             RackPlatform::Mixed => Self::Mixed,
+            RackPlatform::WindowsVm => Self::WindowsVm,
         }
     }
 }
@@ -72,6 +78,7 @@ impl From<QualifiedPlatform> for RackPlatform {
             QualifiedPlatform::Native => Self::Native,
             QualifiedPlatform::Windows => Self::Windows,
             QualifiedPlatform::Mixed => Self::Mixed,
+            QualifiedPlatform::WindowsVm => Self::WindowsVm,
         }
     }
 }
@@ -214,6 +221,7 @@ impl PluginSettings {
                                 0 => QualifiedPlatform::Native,
                                 1 => QualifiedPlatform::Windows,
                                 2 => QualifiedPlatform::Mixed,
+                                3 => QualifiedPlatform::WindowsVm,
                                 _ => return Err(malformed()),
                             },
                             block: BlockFrames::new(block).ok_or_else(malformed)?,
@@ -329,7 +337,7 @@ impl PluginSettings {
         let platform = |platform| match platform {
             QualifiedPlatform::Native => Some(PluginPlatform::Native),
             QualifiedPlatform::Windows => Some(PluginPlatform::Windows),
-            QualifiedPlatform::Mixed => None,
+            QualifiedPlatform::Mixed | QualifiedPlatform::WindowsVm => None,
         };
         RackRules {
             qualified: (table.iter())
@@ -344,6 +352,13 @@ impl PluginSettings {
             mixed: (table.iter())
                 .filter(|row| row.platform == QualifiedPlatform::Mixed)
                 .map(|row| MixedQualification {
+                    block: row.block,
+                    floor: row.floor,
+                })
+                .collect(),
+            vm: (table.iter())
+                .filter(|row| row.platform == QualifiedPlatform::WindowsVm)
+                .map(|row| VmQualification {
                     block: row.block,
                     floor: row.floor,
                 })
@@ -375,6 +390,7 @@ impl fmt::Display for TableText<'_> {
             QualifiedPlatform::Native,
             QualifiedPlatform::Windows,
             QualifiedPlatform::Mixed,
+            QualifiedPlatform::WindowsVm,
         ] {
             let rows: Vec<String> = (self.table.iter())
                 .filter(|row| row.platform == platform)
@@ -385,7 +401,7 @@ impl fmt::Display for TableText<'_> {
             } else {
                 rows.join(", ")
             };
-            writeln!(f, "  {:<8} {rows}", format!("{}:", platform.name()))?;
+            writeln!(f, "  {:<11} {rows}", format!("{}:", platform.name()))?;
         }
         Ok(())
     }
@@ -417,7 +433,7 @@ pub fn parse_cores(text: &str) -> Result<Vec<usize>, String> {
 }
 
 /// Parses one qualification row, `PLATFORM:BLOCK:FLOOR_US`, for example
-/// `native:32:100`. The platform is `native`, `windows` or `mixed`.
+/// `native:32:100`. The platform is `native`, `windows`, `mixed` or `windows-vm`.
 ///
 /// # Errors
 ///
@@ -435,6 +451,7 @@ pub fn parse_row(text: &str) -> Result<QualifiedBlock, String> {
         "native" => QualifiedPlatform::Native,
         "windows" => QualifiedPlatform::Windows,
         "mixed" => QualifiedPlatform::Mixed,
+        "windows-vm" => QualifiedPlatform::WindowsVm,
         _ => return Err(invalid()),
     };
     let block = block
@@ -575,11 +592,19 @@ mod tests {
         let settings = PluginSettings {
             cores: parse_cores("6-8,11").unwrap(),
             max_workers: 4,
-            table: Some(vec![parse_row("windows:32:333").unwrap()]),
+            table: Some(vec![
+                parse_row("windows:32:333").unwrap(),
+                parse_row("windows-vm:32:300").unwrap(),
+            ]),
         };
         assert_eq!(settings.cores, [6, 7, 8, 11]);
         settings.save(&paths).unwrap();
         assert_eq!(PluginSettings::load(&paths).unwrap(), settings);
+        // A windows-vm row is a VM rule, not a Wine one.
+        let rules = settings.rules();
+        assert_eq!(rules.qualified.len(), 1);
+        assert_eq!(rules.vm.len(), 1);
+        assert_eq!(rules.vm[0].floor, Duration::from_micros(300));
         assert!(parse_row("arm:32:1").is_err());
         assert!(parse_cores("3-1").is_err());
         std::fs::remove_dir_all(root).unwrap();

@@ -45,15 +45,26 @@
 //! [`EngineControl::racks`](crate::EngineControl::racks) gives them to the
 //! host report.
 //!
+//! # Runtime
+//!
+//! When the compiler groups a rack, it asks the host where the rack runs
+//! ([`RackHost::runtime`], with the rack's [`RackKey`] and plug-ins). The
+//! answer is a [`RackRuntime`]: on Linux (native and Wine segments), in the
+//! Windows plug-in VM, or nowhere ([`RuntimeKind::None`], with the reason).
+//! A rack with no runtime gets no lane and plays its fallback; it never
+//! refuses a show. A rack carries over a recompile only when its runtime
+//! kind and epoch are unchanged: a new epoch opens a new lane.
+//!
 //! # Admission
 //!
 //! [`RackRules`] holds what the host qualified. A show is refused (with a
-//! reason) when a rack's platform is not qualified at the block size, when
-//! a rack's worker window is below `(segments − 1) × hop margin + floor`,
-//! when it breaks the worker ABI limits ([`MAX_RACKS`],
-//! [`MAX_RACK_PLUGINS`], [`MAX_RACK_FRAMES`]), when it needs more worker
-//! processes than the cap, or when no plug-in core is set. Plug-in CPU is
-//! not costed in v1.
+//! reason) when it breaks the worker ABI limits ([`MAX_RACKS`],
+//! [`MAX_RACK_PLUGINS`], [`MAX_RACK_FRAMES`]), when a rack's platform (or
+//! the VM) is not qualified at the block size, when a rack's worker window
+//! is below `(segments − 1) × hop margin + floor`, when it needs more Linux
+//! worker processes than the cap, when it has more VM racks than live VM
+//! ports, or when a Linux rack has no plug-in core. A rack with no runtime
+//! counts only for the ABI limits. Plug-in CPU is not costed in v1.
 
 pub mod fake;
 
@@ -62,6 +73,7 @@ use std::time::Duration;
 
 use lambda_dsp::{SampleRate, Width};
 use lambda_model::{FxId, FxInstance, PluginParamId, PluginPlatform, PluginRef, StripRef};
+pub use lambda_protocol::{NoRuntime, RuntimeKind};
 use lambda_protocol::{PluginLive, PluginParam};
 
 use crate::plan::{BlockFrames, Planar};
@@ -165,6 +177,36 @@ pub trait RackLane: Send + Sync + 'static {
     fn set_window(&mut self, window: Duration);
 }
 
+/// The identity of a rack for its runtime: its strip and its plug-in
+/// instances in signal order.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RackKey {
+    /// The strip that holds the rack.
+    pub strip: StripRef,
+    /// The plug-in instances, in signal order.
+    pub fx: Vec<FxId>,
+}
+
+/// Where a rack runs, as the host answers [`RackHost::runtime`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RackRuntime {
+    /// Linux, the VM, or none with the reason.
+    pub kind: RuntimeKind,
+    /// The host's generation of this runtime for the rack. The host
+    /// increments it when the rack must get a new lane with the same kind:
+    /// for example a VM rack that moves to another port, or a new VM
+    /// generation.
+    pub epoch: u64,
+}
+
+impl RackRuntime {
+    /// On Linux, epoch 0: the default runtime of every rack.
+    pub const LINUX: Self = Self {
+        kind: RuntimeKind::Linux,
+        epoch: 0,
+    };
+}
+
 /// One rack that the engine needs, as [`RackHost::open`] gets it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RackSpec {
@@ -184,6 +226,9 @@ pub struct RackSpec {
     /// The plug-in instances in signal order, with their plug-in data,
     /// state, values and bypass. Each has [`FxInstance::plugin`].
     pub plugins: Vec<FxInstance>,
+    /// Where the rack runs: the host's answer to [`RackHost::runtime`].
+    /// Never [`RuntimeKind::None`]: a rack with no runtime gets no lane.
+    pub runtime: RackRuntime,
 }
 
 /// The host's side of plug-in racks, on the control thread. It may block
@@ -222,6 +267,37 @@ pub trait RackHost: Send + 'static {
     /// it.
     fn save_state(&mut self, fx: FxId) -> Option<Vec<u8>>;
 
+    /// Where the rack `key` with `plugins` (in signal order) runs. The
+    /// compiler asks for each rack of every compiled show, also for a
+    /// candidate that admission then refuses: a query is not an open.
+    ///
+    /// The default is Linux, epoch 0: every rack runs on Linux.
+    fn runtime(&mut self, key: &RackKey, plugins: &[PluginRef]) -> RackRuntime {
+        let _ = (key, plugins);
+        RackRuntime::LINUX
+    }
+
+    /// The runtime of every rack of a plan that the engine built, `open`
+    /// calls included: the racks that run now, or after the plan's install.
+    /// A candidate that admission refused never gets here, so the host keeps
+    /// what it must remember of a rack (its sticky runtime) from this call
+    /// and not from [`Self::runtime`].
+    ///
+    /// The default does nothing.
+    fn planned(&mut self, racks: &[(RackKey, RackRuntime)]) {
+        let _ = racks;
+    }
+
+    /// The live VM ports: the configured ports less the dead ones. A VM
+    /// that is down, booting or failed does not reduce them. Admission
+    /// refuses more VM racks than this ([`Limit::VmPorts`]).
+    ///
+    /// The default is 0: no VM.
+    ///
+    /// [`Limit::VmPorts`]: lambda_protocol::Limit::VmPorts
+    fn live_vm_ports(&mut self) -> usize {
+        0
+    }
     /// Opens the window of plug-in `fx` (or brings it to the front), or
     /// closes it. It returns at once; [`RackHost::live`] gives the result.
     /// False if the plug-in has no editor or does not run.
@@ -271,6 +347,16 @@ pub struct MixedQualification {
     pub floor: Duration,
 }
 
+/// A block size at which VM racks qualified, with the measured window
+/// floor of one guest worker (the windows-vm qualification row).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VmQualification {
+    /// The block size.
+    pub block: BlockFrames,
+    /// The least worker window that passed.
+    pub floor: Duration,
+}
+
 /// What the host qualified for racks: admission checks a show against it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RackRules {
@@ -281,12 +367,16 @@ pub struct RackRules {
     /// another block size is refused, also when each of its platforms
     /// qualified there.
     pub mixed: Vec<MixedQualification>,
-    /// The most worker processes (segments) for the whole show.
+    /// The block sizes at which VM racks qualified. A VM rack at another
+    /// block size is refused.
+    pub vm: Vec<VmQualification>,
+    /// The most Linux worker processes (segments) for the whole show.
     pub max_workers: u16,
-    /// True when the host has a place for the plug-in workers apart from
-    /// the DSP pool: a host that pins workers sets it once its plug-in
+    /// True when the host has a place for the Linux plug-in workers apart
+    /// from the DSP pool: a host that pins workers sets it once its plug-in
     /// cores are set; a host whose system places them sets it always.
-    /// False: racks are refused ([`lambda_protocol::Limit::PluginCores`]).
+    /// False: Linux racks are refused
+    /// ([`lambda_protocol::Limit::PluginCores`]). VM racks do not need it.
     pub worker_cores: bool,
 }
 
@@ -307,6 +397,12 @@ impl RackRules {
             .iter()
             .find(|q| q.block == block)
             .map(|q| q.floor)
+    }
+
+    /// The window floor of a VM rack at `block`, or `None` if VM racks are
+    /// not qualified there.
+    pub fn vm_floor(&self, block: BlockFrames) -> Option<Duration> {
+        self.vm.iter().find(|q| q.block == block).map(|q| q.floor)
     }
 }
 

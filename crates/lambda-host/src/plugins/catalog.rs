@@ -1,12 +1,12 @@
 //! The plug-ins that the host can load: the supported results of
-//! Superposition's isolated scanner (`sp_supervisor::Scanner`), as Lambda
-//! plug-in references.
+//! Superposition's isolated scanner (`sp_supervisor::Scanner`), and of the
+//! scans that the Windows VM's agent runs, as Lambda plug-in references.
 
 use std::path::PathBuf;
 
 use lambda_model::{PluginParamId, PluginPlatform, PluginRef};
 use lambda_protocol::PluginParam;
-use sp_supervisor::{BundleFingerprint, PluginCatalog};
+use sp_supervisor::{BundleFingerprint, CachedScan};
 
 /// One loadable plug-in class.
 #[derive(Clone, Debug, PartialEq)]
@@ -22,6 +22,8 @@ pub(super) struct Entry {
     pub(super) outputs: u8,
     /// True if the class has an event input.
     pub(super) events: bool,
+    /// True if the plug-in is installed in the Windows VM: `bundle` is a guest path.
+    pub(super) vm: bool,
     /// True if the class has its own editor window.
     pub(super) editor: bool,
     /// The parameters, as the scan saw them. The scan has no hidden or list
@@ -31,10 +33,10 @@ pub(super) struct Entry {
 
 impl Entry {
     /// The bundle path as the worker sees it: through Wine's `Z:` drive for
-    /// a Windows worker.
+    /// a Windows worker under Wine, as it is for a native or a VM worker.
     pub(super) fn bundle_argument(&self) -> String {
         #[cfg(target_os = "linux")]
-        if self.plugin.platform == PluginPlatform::Windows {
+        if self.plugin.platform == PluginPlatform::Windows && !self.vm {
             return sp_wine::WineEnvironment::windows_path(&self.bundle);
         }
         self.bundle.display().to_string()
@@ -43,10 +45,10 @@ impl Entry {
 
 /// The insert-capable classes of every supported scan: a main audio input
 /// and output of one or two channels. Windows classes only on Linux, which
-/// runs them under Wine.
-pub(super) fn entries(catalog: &PluginCatalog) -> Vec<Entry> {
+/// runs them under Wine or in the Windows VM; `vm` marks scans from the VM.
+pub(super) fn entries<'a>(scans: impl Iterator<Item = &'a CachedScan>, vm: bool) -> Vec<Entry> {
     let mut entries = Vec::new();
-    for scan in catalog.entries().filter(|scan| scan.is_supported()) {
+    for scan in scans.filter(|scan| scan.is_supported()) {
         let platform = match scan.platform {
             sp_supervisor::PluginPlatform::Native => PluginPlatform::Native,
             sp_supervisor::PluginPlatform::Windows if cfg!(target_os = "linux") => {
@@ -81,7 +83,9 @@ pub(super) fn entries(catalog: &PluginCatalog) -> Vec<Entry> {
                 inputs,
                 outputs,
                 events: class.buses.inputs.iter().any(|bus| bus.event),
-                editor: class.editor_supported,
+                vm,
+                // A VM plug-in's window opens on the VM screen, which no client shows yet.
+                editor: class.editor_supported && !vm,
                 params: class
                     .parameters
                     .iter()

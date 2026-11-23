@@ -32,6 +32,10 @@
 //! click. Beside it, the latency that the rack's plug-ins report and the
 //! latency that the rack declares.
 //!
+//! The host chooses where each rack runs. The host report gives it, and the
+//! page says it; an insert whose rack runs nowhere shows the state "No
+//! runtime" (`SlotState::NoRuntime`).
+//!
 //! [`Mirror::plugin`]: crate::mirror::Mirror::plugin
 
 use std::collections::HashMap;
@@ -41,9 +45,13 @@ use lambda_model::{
     Edit, FxId, FxInstance, FxKind, MAX_LATENCY_RESERVE, ParamRef, ParamValue, PluginFx,
     PluginParamId, PluginPlatform, PluginRef, Show,
 };
-use lambda_protocol::{EditorMode, EditorState, PluginParam, PluginRequest, RequestId, Response};
+use lambda_protocol::{
+    EditorMode, EditorState, NoRuntime, PluginParam, PluginRequest, RequestId, Response,
+    RuntimeKind,
+};
 
 use crate::app::{Armed, Command, Cx};
+use crate::picture::Shown;
 use crate::scale::{Curve, Format, Scale};
 use crate::theme::widgets::{
     ButtonKind, action, button, note, number, paint_text, slider, tabs, text, toggle_at, two_step,
@@ -52,6 +60,7 @@ use crate::theme::widgets::{
 mod editor;
 
 use crate::theme::{LINE, ROW, Role, Token, radius, space};
+pub(super) use editor::docked;
 pub use editor::holds_keys;
 
 /// The scale of a normalized plug-in value.
@@ -234,6 +243,19 @@ pub fn plugin_detail(plugin: &PluginRef) -> String {
     )
 }
 
+/// Where a rack runs, as an operator reads it.
+pub fn runtime_text(runtime: RuntimeKind) -> String {
+    let reason = match runtime {
+        RuntimeKind::Linux => return "Runs on this machine (Linux).".to_owned(),
+        RuntimeKind::Vm => return "Runs in the Windows plug-in VM.".to_owned(),
+        RuntimeKind::None(NoRuntime::NotInstalled) => "a plug-in of the rack is not installed",
+        RuntimeKind::None(NoRuntime::DeadPort) => "its VM port is dead; restart the VM",
+        RuntimeKind::None(NoRuntime::VmUpdate) => "the VM needs a restart for an update",
+        RuntimeKind::None(NoRuntime::NotAdmitted) => "the show would break a limit",
+    };
+    format!("Does not run: {reason}. The rack passes dry audio.")
+}
+
 /// How the linked engine shows plug-in editors, if it does.
 fn mode(cx: &Cx<'_>) -> Option<EditorMode> {
     cx.mirror
@@ -364,6 +386,13 @@ fn with_unit(text: &str, unit: &str) -> String {
 pub fn page(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, data: &PluginFx, editable: bool) {
     text(ui, data.plugin.name.clone(), Role::Body, Token::Text);
     text(ui, plugin_detail(&data.plugin), Role::Body, Token::Dim);
+    if let Some(rack) = cx.mirror.rack(fx.id) {
+        let token = match rack.runtime {
+            RuntimeKind::None(_) => Token::Warn,
+            RuntimeKind::Linux | RuntimeKind::Vm => Token::Dim,
+        };
+        text(ui, runtime_text(rack.runtime), Role::Body, token);
+    }
     ui.add_space(space::S8);
     let state = (cx.mirror.plugin(fx.id))
         .map(|live| live.editor.clone())
@@ -386,7 +415,8 @@ pub fn page(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, data: &PluginFx, edit
 /// touch-and-slide fader, or the parameters. A failed open shows the
 /// reason and the parameters.
 fn streamed(ui: &mut Ui, cx: &mut Cx<'_>, fx: FxId, data: &PluginFx, state: &EditorState) {
-    let control = (cx.mirror.picture()).is_some_and(|picture| picture.fx == fx && picture.control);
+    let control = (cx.mirror.picture())
+        .is_some_and(|picture| picture.shown == Shown::Editor(fx) && picture.control);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S8;
         let selected = usize::from(cx.view.plugins.parameters);
@@ -436,7 +466,7 @@ fn streamed(ui: &mut Ui, cx: &mut Cx<'_>, fx: FxId, data: &PluginFx, state: &Edi
     }
     match state {
         EditorState::Open => {
-            editor::docked(ui, cx, fx);
+            editor::docked(ui, cx, Shown::Editor(fx));
             ui.add_space(space::S8);
             let params = parameter_list(ui, cx, fx).unwrap_or_default();
             editor::touch_fader(ui, cx, fx, data, &params, true);

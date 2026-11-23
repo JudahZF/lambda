@@ -108,6 +108,7 @@ fn a_native_plugin_gives_live_texts_and_its_window_opens_and_closes() {
         dir,
         cores: Vec::new(),
         window_cap: None,
+        vm: None,
     })
     .unwrap();
     let mut handle = host.handle();
@@ -130,6 +131,7 @@ fn a_native_plugin_gives_live_texts_and_its_window_opens_and_closes() {
         rate: SampleRate::Hz48000,
         block: BlockFrames::new(128).unwrap(),
         window: Duration::from_millis(1),
+        runtime: lambda_engine::rack::RackRuntime::LINUX,
         plugins: vec![fx.clone()],
     };
     let lane = handle.open(&spec);

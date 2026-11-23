@@ -69,6 +69,8 @@ impl PluginSide {
                 #[cfg(target_os = "linux")]
                 cores: settings.cores.clone(),
                 window_cap,
+                #[cfg(target_os = "linux")]
+                vm: crate::plugins::VmConfig::from_env(),
             };
             let supervisor =
                 crate::plugins::PluginHost::start(config).map_err(|source| PathsError::Io {
@@ -156,6 +158,70 @@ impl PluginSide {
         None
     }
 
+    /// Runs a host-started recompile when the plug-in supervisor asks for one
+    /// ([`crate::plugins::Plugins::follow`]; plan section 08).
+    pub(crate) fn follow(
+        &self,
+        control: &mut lambda_engine::EngineControl,
+        now: std::time::Instant,
+        out: &mut Vec<lambda_engine::control::Outgoing>,
+    ) {
+        #[cfg(unix)]
+        if let Some(supervisor) = &self.supervisor {
+            (supervisor.handle()).follow(|| control.recompile_racks(now, out).is_ok());
+        }
+        #[cfg(not(unix))]
+        let _ = (control, now, out);
+    }
+
+    /// The Windows plug-in VM for the host report, if the host has one.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(clippy::unused_self, reason = "only a Linux host has the VM")
+    )]
+    pub(crate) fn vm_report(&self) -> Option<lambda_protocol::VmReport> {
+        #[cfg(target_os = "linux")]
+        if let Some(supervisor) = &self.supervisor {
+            return supervisor.handle().vm_report();
+        }
+        None
+    }
+
+    /// The answer to an operator's VM restart or reset: `Done` once it went to the VM.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(clippy::unused_self, reason = "only a Linux host has the VM")
+    )]
+    pub(crate) fn vm_request(&self, request: lambda_protocol::VmRequest) -> Response {
+        #[cfg(target_os = "linux")]
+        if let Some(supervisor) = &self.supervisor {
+            return match supervisor.handle().vm_request(request) {
+                Ok(()) => Response::Done,
+                Err(failure) => Response::Failed(failure),
+            };
+        }
+        let _ = request;
+        Response::Failed(Failure::NoVm)
+    }
+
+    /// The answer to the next chunk of an installer for the VM: `Done` when the host
+    /// took it.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(clippy::unused_self, reason = "only a Linux host has the VM")
+    )]
+    pub(crate) fn vm_install(&self, name: &str, chunk: &lambda_protocol::Chunk) -> Response {
+        #[cfg(target_os = "linux")]
+        if let Some(supervisor) = &self.supervisor {
+            return match supervisor.handle().vm_install(name, chunk) {
+                Ok(()) => Response::Done,
+                Err(failure) => Response::Failed(failure),
+            };
+        }
+        let _ = (name, chunk);
+        Response::Failed(Failure::NoVm)
+    }
+
     /// The plug-in cores, which the DSP threads avoid (Linux; macOS has no
     /// core pinning).
     pub(crate) fn cores(&self) -> Arc<[usize]> {
@@ -203,10 +269,13 @@ impl PluginSide {
         expect(clippy::unused_self, reason = "only Linux streams editors")
     )]
     pub(crate) fn editors(&self) -> Editors {
+        #[cfg(target_os = "linux")]
+        let plugins = self.handle();
         Editors {
             #[cfg(target_os = "linux")]
-            stream: (self.supervisor.as_ref())
-                .and_then(|supervisor| supervisor.handle().stream().cloned()),
+            stream: (plugins.as_ref()).and_then(|plugins| plugins.stream().cloned()),
+            #[cfg(target_os = "linux")]
+            screen: (plugins.as_ref()).and_then(|plugins| plugins.vm_screen().cloned()),
         }
     }
 }
@@ -214,11 +283,15 @@ impl PluginSide {
 /// The control loop's side of the streamed editor (architecture section
 /// 8.9, "Streamed editors"): it gives the window stream's relay the
 /// picture and input requests and the editor holders, and takes its
-/// answers. Without a stream (macOS, or no streamer) it refuses them.
+/// answers. Without a stream (macOS, or no streamer) it refuses them. The
+/// screen of the Windows plug-in VM has a relay of its own, on a host with
+/// a VM.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Editors {
     #[cfg(target_os = "linux")]
     stream: Option<crate::plugins::StreamHandle>,
+    #[cfg(target_os = "linux")]
+    screen: Option<crate::plugins::ScreenHandle>,
 }
 
 impl Editors {
@@ -248,6 +321,31 @@ impl Editors {
         Some(Response::Failed(Failure::Unsupported))
     }
 
+    /// Takes a request of `client` about the VM screen. Returns the answer
+    /// to send now, or `None` when it comes from [`Editors::take`].
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(
+            clippy::unused_self,
+            clippy::unnecessary_wraps,
+            reason = "only a Linux host has the VM"
+        )
+    )]
+    pub(crate) fn screen(
+        &self,
+        client: ClientId,
+        id: RequestId,
+        request: lambda_protocol::ScreenRequest,
+    ) -> Option<Response> {
+        #[cfg(target_os = "linux")]
+        if let Some(screen) = &self.screen {
+            screen.request(client, id, request);
+            return None;
+        }
+        let _ = (client, id, request);
+        Some(Response::Failed(Failure::NoVm))
+    }
+
     /// `client` opened the editor of `fx`: it holds it now.
     #[cfg_attr(
         not(target_os = "linux"),
@@ -271,6 +369,10 @@ impl Editors {
         if let Some(stream) = &self.stream {
             stream.detached(client);
         }
+        #[cfg(target_os = "linux")]
+        if let Some(screen) = &self.screen {
+            screen.detached(client);
+        }
         let _ = client;
     }
 
@@ -280,10 +382,23 @@ impl Editors {
         expect(clippy::unused_self, reason = "only Linux streams editors")
     )]
     pub(crate) fn take(&self) -> Vec<(ClientId, RequestId, Response)> {
+        #[cfg_attr(
+            not(target_os = "linux"),
+            expect(unused_mut, reason = "only Linux has the relays")
+        )]
+        let mut answers = Vec::new();
         #[cfg(target_os = "linux")]
-        if let Some(stream) = &self.stream {
-            return stream.take();
-        }
-        Vec::new()
+        answers.extend(
+            self.stream
+                .iter()
+                .flat_map(crate::plugins::StreamHandle::take),
+        );
+        #[cfg(target_os = "linux")]
+        answers.extend(
+            self.screen
+                .iter()
+                .flat_map(crate::plugins::ScreenHandle::take),
+        );
+        answers
     }
 }
