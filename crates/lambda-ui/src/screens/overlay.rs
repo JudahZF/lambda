@@ -526,7 +526,11 @@ fn picker_row(
 ) -> Option<Outcome> {
     if kind == FxKind::Plugin {
         let surround = matches!(slot.strip, StripRef::Bus(id) if show.bus(id).is_ok_and(|bus| bus.format.is_surround()));
-        let detail = if surround { "Not on surround" } else { "VST3" };
+        let detail = match (surround, plugins_unavailable(cx)) {
+            (true, _) => "Not on surround",
+            (false, Some(_)) => "Do not run",
+            (false, None) => "VST3",
+        };
         if !list_row(ui, "Plug-in…", detail, false, cx.online && !surround).clicked() {
             return None;
         }
@@ -546,6 +550,12 @@ fn picker_row(
         })
 }
 
+/// Why plug-ins do not run on the engine's host, from its report, or
+/// `None`.
+fn plugins_unavailable<'a>(cx: &'a Cx<'_>) -> Option<&'a str> {
+    (cx.mirror.host()).and_then(|(report, _)| report.plugins.as_deref())
+}
+
 /// The engine's plug-in catalogue. A click creates a plug-in instance in
 /// `slot`, at the strip's width.
 fn plugin_browser(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -> Outcome {
@@ -558,6 +568,15 @@ fn plugin_browser(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -
     ui.spacing_mut().item_spacing.y = 0.0;
     let mut outcome = Outcome::Open;
     match cx.view.plugins.catalog.clone() {
+        // The host says why plug-ins do not run; Setup has the remedy.
+        _ if plugins_unavailable(cx).is_some() => {
+            note(
+                ui,
+                "Plug-ins do not run: the helper programs are missing. Setup, Plug-ins says \
+                 what to do.",
+                Token::Warn,
+            );
+        }
         None => {
             cx.view
                 .plugins

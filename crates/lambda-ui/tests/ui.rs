@@ -431,13 +431,14 @@ fn the_host_report_shows_as_notices() {
         recovery: None,
         recall: None,
         surface: Vec::new(),
+        plugins: None,
     });
     // The Mixer keeps one notice row; Meters shows every banner.
     ui.app.view_mut().screen = Screen::Meters;
     let painted = ui.frames(2);
     assert!(ui.app.shows_local_report());
     assert!(contains(&painted, "stays down until a restart"));
-    assert!(contains(&painted, "audio is silent. DSP budget"));
+    assert!(contains(&painted, "Audio is silent. DSP budget"));
     assert!(contains(&painted, "Change Vox"), "the notice names Vox");
     assert!(contains(&painted, "no input named \"X-Touch\""));
     ui.click_text("Restart engine");
@@ -481,6 +482,7 @@ fn a_start_fault_says_once_what_did_not_start() {
         recovery: None,
         recall: None,
         surface: Vec::new(),
+        plugins: None,
     };
     let notices = lambda_ui::screens::notice::report_notices(&report, 0.0, None, true);
     assert_eq!(
@@ -521,6 +523,7 @@ fn redundancy(
         recovery: None,
         recall: None,
         surface: Vec::new(),
+        plugins: None,
     }
 }
 
@@ -568,7 +571,7 @@ fn redundancy_notices_say_who_is_in_control() {
         unprotected[0].message,
         "The backup engine is not ready: its inputs are not valid."
     );
-    assert_eq!(unprotected[0].action, None);
+    assert!(unprotected[0].actions.is_empty());
 }
 
 /// Decision of 5 November 2026: on a backup in control, the operator
@@ -977,13 +980,13 @@ fn host_notices_and_pairing_draw_through_the_app() {
                 level: NoticeLevel::Warn,
                 title: "MIDI input",
                 message: "No MIDI device is open.".to_owned(),
-                action: None,
+                actions: Vec::new(),
             },
             HostNotice {
                 level: NoticeLevel::Fault,
                 title: "Local engine",
                 message: "The engine stopped after repeated DSP faults.".to_owned(),
-                action: Some(NoticeAction::RestartEngine),
+                actions: vec![NoticeAction::RestartEngine],
             },
         ],
         pairing: Some(PairingRequest {
@@ -1406,6 +1409,7 @@ fn the_runtime_badge_and_the_vm_section_follow_the_host_report() {
         recovery: None,
         recall: None,
         surface: Vec::new(),
+        plugins: None,
     });
     ui.app.view_mut().select(StripRef::Channel(VOX));
     ui.app.view_mut().insert = Some(1);
@@ -1678,7 +1682,7 @@ fn a_lost_link_shares_the_one_notice_row_on_the_mixer() {
         level: NoticeLevel::Warn,
         title: "Network",
         message: "The secondary link is down.".to_owned(),
-        action: None,
+        actions: Vec::new(),
     });
     ui.frames(4);
     // A refusal before the link drops goes into the list too.
@@ -1729,7 +1733,7 @@ fn hidden_warnings_stay_in_reach() {
         level: NoticeLevel::Warn,
         title: "Network",
         message: "The secondary link is down.".to_owned(),
-        action: None,
+        actions: Vec::new(),
     });
     ui.open(Screen::Mixer);
     let painted = ui.click_in_row("Network", "Hide");

@@ -13,7 +13,7 @@ mod raster;
 use std::path::{Path, PathBuf};
 
 use egui::{Event, Pos2, RawInput, Rect, Shape, Vec2};
-use lambda_model::{InsertSlot, StripRef};
+use lambda_model::{InsertSlot, ObjectRef, StripRef};
 use lambda_protocol::Access;
 use lambda_ui::screens::patch::PatchMode;
 use lambda_ui::screens::personal::SendGroup;
@@ -124,7 +124,7 @@ impl Rig {
                     title: "Network",
                     message: "Stage rack: the secondary link is down. Audio runs on the primary."
                         .into(),
-                    action: None,
+                    actions: Vec::new(),
                 }],
                 pairing: None,
             },
@@ -329,6 +329,26 @@ const SHOTS: &[Shot] = &[
     }),
     ("mixer-warnings", |rig| {
         warnings(rig);
+        true
+    }),
+    // A show over the DSP budget, as with a wrong cost table: the banner
+    // says what gives room, with Setup and "Measure again".
+    ("mixer-over-budget", |rig| {
+        let mut report = fixture::host_report(None);
+        report.unadmitted = vec![lambda_protocol::Reason {
+            limit: lambda_protocol::Limit::DspBudget,
+            needed: 2_190_000,
+            available: 930_000,
+            objects: {
+                let show = rig.fake.show();
+                let channels = show.channels.iter().map(|ch| ObjectRef::Channel(ch.id));
+                let buses = show.buses.iter().map(|bus| ObjectRef::Bus(bus.id));
+                let fx = show.fx.iter().map(|fx| ObjectRef::Fx(fx.id));
+                channels.chain(buses).chain(fx).collect()
+            },
+        }];
+        rig.fake.send_host(report);
+        rig.open(Screen::Mixer);
         true
     }),
     ("mixer-warnings-list", |rig| {

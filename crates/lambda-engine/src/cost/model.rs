@@ -18,9 +18,11 @@ use crate::plan::BlockFrames;
 /// costs more than the sample mode that a version 4 table measured.
 /// Version 6 (25 November 2026): the automix op is new. Version 7 (26
 /// November 2026): the automix op has the NOM mode, which costs more than
-/// the gain sharing that a version 6 table measured. A table of an older
-/// version does not decode, so the host measures again.
-const FORMAT_VERSION: u16 = 7;
+/// the gain sharing that a version 6 table measured. Version 8 (26 November
+/// 2026): on macOS the measuring thread is no longer real-time; a version 7
+/// table that was measured there can be many times too high. A table
+/// of an older version does not decode, so the host measures again.
+const FORMAT_VERSION: u16 = 8;
 
 /// A stored calibration could not be read.
 #[derive(Debug, thiserror::Error)]

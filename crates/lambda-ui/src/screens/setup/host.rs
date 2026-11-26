@@ -75,6 +75,9 @@ pub struct HostView {
     /// The group and request ID of the last tracked host action: its
     /// outcome shows there once that request replies.
     pub sent: Option<(Group, RequestId)>,
+    /// The engine run that "Measure again" ends: until a new run starts
+    /// (or the host refuses), the Costs row says that the engine measures.
+    pub measuring: Option<lambda_protocol::RunId>,
 }
 
 /// A group of settings on the screen.
@@ -104,6 +107,8 @@ pub enum Group {
     Vm,
     /// The paired clients and pairing codes.
     Remote,
+    /// "Measure again" of the costs.
+    Costs,
 }
 
 /// A change that waits for its second click.
@@ -122,6 +127,8 @@ pub enum Armed {
     ClearCosts,
     /// A new session.
     Restart,
+    /// Measure the costs again, in a new session.
+    MeasureCosts,
     /// Turn on the preamp driver of this name, in this state. A row that
     /// moves keeps its arm; one whose state changes loses it.
     DriverOn(String, lambda_protocol::DriverState),
@@ -741,6 +748,11 @@ fn aes67_fields(ui: &mut Ui, view: &mut HostView, settings: &HostSettings) {
 /// runs plug-ins.
 pub(super) fn plugins(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     section(ui, "Plug-ins");
+    // Why plug-ins do not run, with the remedy, from the host report.
+    if let Some(why) = (cx.mirror.host()).and_then(|(report, _)| report.plugins.clone()) {
+        note(ui, &why, Token::Warn);
+        ui.add_space(space::S4);
+    }
     let scanning = cx
         .mirror
         .waits_for_host(|request| *request == HostRequest::ScanPlugins);
@@ -934,6 +946,64 @@ fn rack_limits(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, limits: &PluginLimits)
         Token::Dim,
     );
     outcome(ui, cx, Group::Plugins);
+}
+
+/// The Costs row: where the admission costs come from, and "Measure
+/// again" on a second click, as "Restart the engine". While the engine
+/// measures, the row says so; a refusal shows its reason.
+pub(super) fn costs(ui: &mut Ui, cx: &mut Cx<'_>, basis: (&str, Token)) {
+    let run = cx.mirror.run();
+    let answer = (cx.view.setup.host.sent)
+        .filter(|(group, _)| *group == Group::Costs)
+        .and_then(|(_, id)| cx.mirror.host_outcome_for(id));
+    let refused = match answer {
+        Some(HostOutcome::Refused(reason)) => Some(reason.clone()),
+        Some(HostOutcome::Failed(failure)) => {
+            Some(NoticeText::of(&Notice::Failed(*failure), None).line)
+        }
+        _ => None,
+    };
+    let host = &mut cx.view.setup.host;
+    if host.measuring.is_some() && (host.measuring != run || refused.is_some()) {
+        host.measuring = None;
+    }
+    let measuring = host.measuring.is_some();
+    let armed = AppArmed::Host(Armed::MeasureCosts);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = space::S8;
+        cell(ui, "Costs", LABEL, Role::Body, Token::Dim);
+        if measuring {
+            text(ui, "Measuring on this machine…", Role::Body, Token::Warn);
+            return;
+        }
+        text(ui, basis.0, Role::Body, basis.1);
+        if two_step(
+            ui,
+            &mut cx.view.armed,
+            armed.clone(),
+            "Measure again",
+            "Confirm measure",
+            cx.online,
+        ) {
+            send_request(cx, Group::Costs, HostRequest::MeasureCosts);
+            cx.view.setup.host.measuring = run;
+        }
+    });
+    if let Some(reason) = refused {
+        note(ui, &format!("Not measured: {reason}"), Token::Warn);
+    } else if !measuring {
+        let token = if cx.view.armed == Some(armed) {
+            Token::Warn
+        } else {
+            Token::Dim
+        };
+        note(
+            ui,
+            "Measures how long each block of processing takes on this machine. Audio stops for \
+             some seconds. Close other heavy apps first.",
+            token,
+        );
+    }
 }
 
 /// A new session of the engine, on a second click.

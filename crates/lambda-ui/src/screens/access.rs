@@ -185,7 +185,7 @@ pub fn banner(access: &Access) -> Option<HostNotice> {
         level: NoticeLevel::Warn,
         title: "View only",
         message: "This client can see the show and meters but cannot change them.".into(),
-        action: None,
+        actions: Vec::new(),
     })
 }
 

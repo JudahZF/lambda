@@ -88,7 +88,9 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use lambda_engine::rack::{RackKey, RackSpec};
+#[cfg(target_os = "linux")]
+use lambda_engine::rack::RackKey;
+use lambda_engine::rack::RackSpec;
 use lambda_model::{FxId, PluginParamId, PluginPlatform};
 use lambda_protocol::{EditorState, PluginParam};
 use sp_protocol::control::{
@@ -607,8 +609,12 @@ impl Supervisor {
     /// On Linux, prepares Wine once. Then scans the native and, on Linux,
     /// the Windows VST3 folders, with quarantine.
     fn scan(&mut self) {
-        let Some(scanner) = self.scanner.as_mut() else {
+        // Without the helpers no scan starts: a missing scanner is no fault
+        // of a plug-in, so no bundle gets a failure record.
+        let missing = super::missing_helpers(&self.config.helpers);
+        let Some(scanner) = self.scanner.as_mut().filter(|_| missing.is_none()) else {
             let mut shared = lock(&self.shared);
+            shared.notes.extend(missing);
             shared.scanned = true;
             shared.completed += 1;
             return;
@@ -631,9 +637,30 @@ impl Supervisor {
             .unwrap_or_default();
         #[cfg(not(target_os = "linux"))]
         let windows: Vec<PathBuf> = Vec::new();
+        // A bundle whose scanner did not start (a missing helper then) is
+        // scanned again, with no failure record.
+        let relaunch: Vec<(PathBuf, sp_supervisor::BundleFingerprint)> = (scanner.catalog())
+            .entries()
+            .filter(|scan| launch_failed(scan))
+            .map(|scan| (scan.bundle.clone(), scan.fingerprint.clone()))
+            .collect();
+        for (_, fingerprint) in &relaunch {
+            let _ = scanner.clear_quarantine(fingerprint);
+        }
         for bundle in &native {
-            if let Err(error) = scanner.scan(bundle) {
-                notes.push(format!("scan of {} failed: {error}", bundle.display()));
+            let again = std::fs::canonicalize(bundle)
+                .is_ok_and(|path| relaunch.iter().any(|(failed, _)| *failed == path));
+            let result = if again {
+                scanner.rescan(bundle)
+            } else {
+                scanner.scan(bundle)
+            };
+            match result {
+                Ok(scan) if launch_failed(&scan) => {
+                    let _ = scanner.clear_quarantine(&scan.fingerprint);
+                }
+                Ok(_) => {}
+                Err(error) => notes.push(format!("scan of {} failed: {error}", bundle.display())),
             }
         }
         #[cfg(target_os = "linux")]
@@ -2553,6 +2580,14 @@ fn refusal(response: &ControlResponse) -> String {
         || format!("{:?}", response.status()),
         |error| error.message().to_owned(),
     )
+}
+
+/// True if the scan of `scan` could not start the scanner: Superposition
+/// catalogues that as a crash, with this detail, and records a scanner
+/// crash in the quarantine. It is no fault of the plug-in.
+fn launch_failed(scan: &sp_supervisor::CachedScan) -> bool {
+    (scan.metadata.detail.as_deref())
+        .is_some_and(|detail| detail.starts_with("could not launch scanner helper"))
 }
 
 /// The plug-in helper directory: `LAMBDA_PLUGIN_HELPERS`, else

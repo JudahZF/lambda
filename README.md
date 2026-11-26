@@ -227,7 +227,9 @@ nix develop -c cargo run --release -p lambda-engine-bin -- serve --data-dir /tmp
 
 Use a release build for audio. The first start at a new rate, block size
 or pool size measures a cost table before audio starts: 10 to 25 s in a
-release build on an Apple Silicon laptop, minutes in a debug build. The
+release build on an Apple Silicon laptop, minutes in a debug build. When a
+stored table is wrong (a show that should fit is over the DSP budget),
+Setup, Engine, "Measure again" measures it again. The
 `session_report` example of `lambda-host` runs the running show of a data
 directory for a time and prints the device format, the thread priorities,
 the misses and the underruns; it has no network listener.
@@ -445,7 +447,8 @@ that keeps its settings and passes audio. A scan starts each bundle in a
 scanner process, so a plug-in can show a licence window or contact its
 licence service at that time. The engine needs Superposition's helpers:
 build them and point `LAMBDA_PLUGIN_HELPERS` at them, or put them beside
-the binary. There is no app bundle yet.
+the binary. Without them the engine scans nothing and blames no plug-in,
+and Setup, Plug-ins says why. There is no app bundle yet.
 
 ```sh
 nix build .#plugin-helpers -o result-helpers

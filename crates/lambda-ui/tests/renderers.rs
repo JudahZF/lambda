@@ -62,6 +62,7 @@ fn report(renderers: Vec<RendererReport>) -> HostReport {
         recovery: None,
         recall: None,
         surface: Vec::new(),
+        plugins: None,
     }
 }
 

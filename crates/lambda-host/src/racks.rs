@@ -352,6 +352,17 @@ impl PluginSide {
         let _ = (control, now, out);
     }
 
+    /// Why plug-ins do not run, for the host report, or `None`: they run,
+    /// or the host runs no plug-in supervisor.
+    #[cfg_attr(not(unix), expect(clippy::unused_self, reason = "no plug-ins"))]
+    pub(crate) fn unavailable(&self) -> Option<String> {
+        #[cfg(unix)]
+        if let Some(supervisor) = &self.supervisor {
+            return supervisor.handle().unavailable();
+        }
+        None
+    }
+
     /// The Windows plug-in VM for the host report, if the host has one.
     #[cfg_attr(
         not(target_os = "linux"),

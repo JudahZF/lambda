@@ -319,6 +319,7 @@ fn vm_report() -> HostReport {
         recovery: None,
         recall: None,
         surface: Vec::new(),
+        plugins: None,
     }
 }
 

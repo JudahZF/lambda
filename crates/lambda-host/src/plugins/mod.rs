@@ -127,6 +127,7 @@ impl PluginHost {
         };
         let (commands, receiver) = mpsc::channel();
         let window_cap = config.window_cap;
+        let helpers = config.helpers.clone();
         #[cfg(target_os = "linux")]
         let (display, stream) = editor_display(&config.helpers, &shared);
         let supervisor = Supervisor::new(
@@ -153,6 +154,7 @@ impl PluginHost {
                 next_rack: Arc::new(AtomicU64::new(1)),
                 lanes: Arc::default(),
                 window_cap,
+                helpers,
                 #[cfg(target_os = "linux")]
                 stream: stream.as_ref().map(stream::EditorStream::handle),
             },
@@ -225,6 +227,8 @@ pub struct Plugins {
     next_rack: Arc<AtomicU64>,
     /// The open lanes, for [`Plugins::take_block_times`].
     lanes: Arc<Mutex<Vec<OpenLane>>>,
+    /// The helper directory, for [`Plugins::unavailable`].
+    helpers: std::path::PathBuf,
     /// [`SupervisorConfig::window_cap`].
     window_cap: Option<Duration>,
     /// The window stream's relay, when editors stream (Linux).
@@ -239,6 +243,13 @@ impl std::fmt::Debug for Plugins {
 }
 
 impl Plugins {
+    /// Why plug-ins do not run on this host, in words, or `None`: the
+    /// scanner or the worker is not in the helper directory
+    /// ([`missing_helpers`]). The host report carries it.
+    pub fn unavailable(&self) -> Option<String> {
+        missing_helpers(&self.helpers)
+    }
+
     /// The supervisor's messages since `from` (an index into all of them).
     pub fn notes(&self, from: usize) -> Vec<String> {
         lock(&self.shared)
@@ -690,6 +701,24 @@ fn cpu_set(cores: &[usize]) -> Option<rustix::thread::CpuSet> {
     any.then_some(set)
 }
 
+/// Why plug-ins do not run with the helpers in `dir`, in words with the
+/// remedy, or `None` when the scanner and the worker are there. A scan
+/// and the plug-in check test this before they start the scanner.
+pub fn missing_helpers(dir: &std::path::Path) -> Option<String> {
+    if ["sp-plugin-scanner", "sp-plugin-worker"]
+        .iter()
+        .all(|name| dir.join(name).is_file())
+    {
+        return None;
+    }
+    Some(format!(
+        "Plug-ins do not run: the helper programs sp-plugin-scanner and sp-plugin-worker are \
+         not in {}. Build them (README, Headless engine) and set LAMBDA_PLUGIN_HELPERS, or put \
+         them beside the engine.",
+        dir.display()
+    ))
+}
+
 /// Keeps the calling thread off the plug-in cores: a DSP thread runs on
 /// every core that it may use except those. Does nothing if that leaves no
 /// core.
@@ -732,6 +761,7 @@ mod tests {
             next_rack: Arc::default(),
             lanes: Arc::default(),
             window_cap: None,
+            helpers: std::path::PathBuf::new(),
             #[cfg(target_os = "linux")]
             stream: None,
         };
@@ -773,5 +803,50 @@ mod tests {
         // An operator's edit builds a plan with the rack still "not admitted".
         plugins.planned(&waiting);
         assert_eq!(recompile(&mut plugins, true), [Pass::Promote]);
+    }
+
+    /// Found on a Mac started without Superposition's helpers: every
+    /// bundle got a scanner crash record. Without the scanner and the
+    /// worker no scan starts, no bundle gets a failure record, and the
+    /// note names the cause and the remedy.
+    #[test]
+    fn without_the_helpers_no_scan_runs_and_no_plugin_is_blamed() {
+        let root = std::env::temp_dir().join(format!("lambda-helpers-{}", uuid::Uuid::now_v7()));
+        let folder = root.join("vst3");
+        std::fs::create_dir_all(folder.join("Gain.vst3/Contents")).unwrap();
+        let helpers = root.join("helpers");
+        std::fs::create_dir_all(&helpers).unwrap();
+        let dir = root.join("plugins");
+        std::fs::create_dir_all(&dir).unwrap();
+        let host = PluginHost::start(SupervisorConfig {
+            helpers: helpers.clone(),
+            folders: Some(vec![folder]),
+            dir: dir.clone(),
+            #[cfg(target_os = "linux")]
+            cores: Vec::new(),
+            #[cfg(target_os = "linux")]
+            vm: None,
+            window_cap: None,
+        })
+        .unwrap();
+        let handle = host.handle();
+        let started = std::time::Instant::now();
+        while !handle.scanned() {
+            assert!(started.elapsed() < Duration::from_secs(30), "the scan ends");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let why = handle.unavailable().expect("plug-ins do not run");
+        assert!(why.starts_with("Plug-ins do not run: the helper programs"));
+        assert!(why.contains(&helpers.display().to_string()), "{why}");
+        assert!(handle.notes(0).contains(&why), "the host notes say it");
+        let quarantine = std::fs::read_to_string(dir.join("quarantine.json")).unwrap_or_default();
+        assert!(
+            !quarantine.contains("Gain.vst3"),
+            "no failure record: {quarantine}"
+        );
+        let catalog = std::fs::read_to_string(dir.join("catalog.json")).unwrap_or_default();
+        assert!(!catalog.contains("Gain.vst3"), "no scan: {catalog}");
+        drop(host);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -206,6 +206,7 @@ impl FakeLink {
                 recovery: None,
                 recall: None,
                 surface: Vec::new(),
+                plugins: None,
             },
             fx: FxKind::ALL.to_vec(),
             local: false,
@@ -773,7 +774,6 @@ impl FakeEngine {
             HostRequest::SendNow(lambda_model::SceneSend::Midi { .. }) => {
                 Response::HostRefused("the host settings name no such MIDI output".to_owned())
             }
-            HostRequest::SendNow(lambda_model::SceneSend::Osc { .. }) => Response::Done,
             HostRequest::Read => Response::HostSettings {
                 settings: Box::new(self.settings.clone()),
                 effects: Vec::new(),
@@ -811,9 +811,11 @@ impl FakeEngine {
                 }
                 Response::Done
             }
-            HostRequest::ScanPlugins | HostRequest::Restart | HostRequest::ClearCompensation(_) => {
-                Response::Done
-            }
+            HostRequest::SendNow(lambda_model::SceneSend::Osc { .. })
+            | HostRequest::ScanPlugins
+            | HostRequest::Restart
+            | HostRequest::MeasureCosts
+            | HostRequest::ClearCompensation(_) => Response::Done,
             // The fake has no server: the paired clients are those set.
             HostRequest::Clients(_) => Response::Clients(self.clients.clone()),
             // The fake has no recorder; the requests are recorded above.

@@ -269,7 +269,15 @@ on this client until its words change ("View only" cannot be put away).
 When every notice is put away, a small "N hidden" in the row's place lists
 them with their actions and Show, which brings a notice's row back. In touch mode a banner is as high as its
 touch-size actions. A limit of the protected pair
-shows in the top bar only, not again in the Redundancy notice. A line of the UI itself, such as what a paste did, uses the
+shows in the top bar only, not again in the Redundancy notice. A show
+that the engine does not admit has a "Show" banner with the reason; for
+the DSP budget it gives the numbers and what gives room ("Audio is
+silent. DSP budget: the show needs 2.19 ms per block and the budget is
+0.93 ms. A larger block, more workers or a higher budget give more room
+(Setup, Engine).") and names the objects only when they are at most half
+of the show's strips and FX (a list of most of the show does not say what
+to change), with "Setup" and "Measure again" (two steps, as in the Costs
+row). Another limit names the objects to change. A line of the UI itself, such as what a paste did, uses the
 same banner as the engine's notice and replaces it: the title is the verb,
 in the info colour, or in the warn colour when the UI refused. It stays
 until Dismiss, Esc or the next notice.
@@ -1906,7 +1914,17 @@ field labelled by its key. A change is sent (`HostChange::DriverSetting`)
 when the field is committed (Enter, or the focus leaves it), not on each
 key, and Esc drops it. With no driver installed, one line: "No driver is
 installed. To install one, copy its folder into <data
-directory>/preamp-drivers/." The session has "Restart the engine". A
+directory>/preamp-drivers/." Plug-ins shows the host report's
+`plugins` line above "Scan again" in warn when plug-ins do not run (the
+helper programs are missing), and the plug-in browser of the FX picker
+says so in one line in place of its list. The engine status has "Costs":
+"Estimated costs" or "Measured on this machine", and "Measure again"
+(`HostRequest::MeasureCosts`), which needs a second click ("Confirm
+measure"), as "Restart the engine", with the note "Measures how long each
+block of processing takes on this machine. Audio stops for some seconds.
+Close other heavy apps first."; the row says "Measuring on this
+machine…" until the new session, and a refusal gives its reason. The
+session has "Restart the engine". A
 change that starts a new session (workers, budget, a new rate, the block
 size, the extra devices, a rack time, the plug-in worker cap, a reset of the rack times or an interface of the running clock, a restart) needs a second
 click and says that audio stops for a moment; Esc cancels. Under each

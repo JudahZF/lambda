@@ -520,6 +520,10 @@ host (architecture section 8.4):
   operator restarts it on its machine. `Start`: the engine did not start, with
   the reason; the host tries again.
 - `unadmitted`: why the show does not run on this engine. Empty: it runs.
+- `plugins` (key 12): absent unless plug-ins do not run on this host: the
+  helper programs `sp-plugin-scanner` and `sp-plugin-worker` are not in
+  the helper directory. In words, with the remedy. The host then scans
+  nothing and records no plug-in failure.
 - `recovery`: absent unless the stored running show did not load at the
   host's start. The reason, where each file that did not load is now (the
   host moved it aside and never deletes it), the autosave generation that
@@ -810,6 +814,12 @@ recorder's `Refresh`, a mix client none (see "Client access").
   `PluginRequest::Catalog` answers the new catalogue. A host that does not
   run plug-ins answers `Failed(Unsupported)`.
 - `Restart` answers `Done` and starts a new session.
+- `MeasureCosts` (index 11) answers `Done`, ends the session, measures the
+  cost table of the current rate, block and worker pool again (it
+  replaces the stored table) and starts a new session, which admits the
+  show against it. Audio stops for some seconds. `HostRefused` with the
+  reason on a follower of a protected pair, on a host started not to
+  measure (`Calibration::Never`), and while no clock runs. Full access.
 - `ClearCompensation(input)` (index 25) sets the gain compensation offset
   of an engine input back to 0 over 10 ms, so the preamp's gain now is the
   new reference. Answer: `Done`, also when the input had no offset.

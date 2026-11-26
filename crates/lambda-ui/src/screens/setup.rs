@@ -726,7 +726,7 @@ fn engine(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         BudgetBasis::Estimate => ("Estimated costs", Token::Warn),
         BudgetBasis::Measured => ("Measured on this machine", Token::Text),
     };
-    status(ui, "Costs", basis.0, basis.1);
+    host::costs(ui, cx, basis);
     host::engine(ui, cx, show, caps);
     if let Some(admitted) = mirror.load().filter(|load| load.budget_ns > 0) {
         let share = f64::from(admitted.used_ns) / f64::from(admitted.budget_ns);

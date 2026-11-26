@@ -124,6 +124,7 @@ fn report(state: Option<PreampValues>) -> HostReport {
         recovery: None,
         recall: None,
         surface: Vec::new(),
+        plugins: None,
     }
 }
 

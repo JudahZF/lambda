@@ -1,5 +1,7 @@
 //! The banners and the words for notices, reasons and objects.
 
+use std::fmt::Write as _;
+
 use egui::{Align2, Pos2, Sense, Ui};
 use lambda_model::{
     BusId, BusParam, ChannelParam, Edit, FxId, GeneratorParam, InsertSlot, IoChannel, MAX_DCAS,
@@ -890,14 +892,17 @@ pub fn report_notices(
             level: NoticeLevel::Fault,
             title: "Engine",
             message,
-            action: local.then_some(NoticeAction::RestartEngine),
+            actions: local
+                .then_some(NoticeAction::RestartEngine)
+                .into_iter()
+                .collect(),
         });
     } else if let ClockReport::Waiting(reason) = &report.clock {
         notices.push(HostNotice {
             level: NoticeLevel::Warn,
             title: "Audio",
             message: format!("Waiting for the clock: {reason}. Controls work; audio is silent."),
-            action: None,
+            actions: Vec::new(),
         });
     } else if let Some(aes67) = &report.aes67 {
         let message = match aes67.ptp {
@@ -912,7 +917,7 @@ pub fn report_notices(
                 level: NoticeLevel::Warn,
                 title: "PTP",
                 message: message.to_owned(),
-                action: None,
+                actions: Vec::new(),
             });
         }
     }
@@ -923,15 +928,7 @@ pub fn report_notices(
         notices.push(recall_notice(fault, show));
     }
     if !report.unadmitted.is_empty() {
-        notices.push(HostNotice {
-            level: NoticeLevel::Fault,
-            title: "Show",
-            message: format!(
-                "Cannot run on this engine; audio is silent. {}",
-                reasons_line(&report.unadmitted, show)
-            ),
-            action: None,
-        });
+        notices.push(unadmitted_notice(&report.unadmitted, show));
     }
     for (title, input) in [("MIDI input", &report.midi), ("OSC input", &report.osc)] {
         if let InputReport::Failed(reason) = input {
@@ -939,7 +936,7 @@ pub fn report_notices(
                 level: NoticeLevel::Warn,
                 title,
                 message: reason.clone(),
-                action: None,
+                actions: Vec::new(),
             });
         }
     }
@@ -948,6 +945,66 @@ pub fn report_notices(
         notices.push(notice);
     }
     notices
+}
+
+/// The notice of a show that the engine does not admit. For the DSP budget
+/// it says what gives room, with Setup and "Measure again" (a wrong cost
+/// table is the other cause), and names the objects only when they are at
+/// most half of the show's strips and FX: a list of most of the show does
+/// not say what to change. Other limits name their objects.
+fn unadmitted_notice(reasons: &[Reason], show: Option<&Show>) -> HostNotice {
+    let budget = reasons
+        .iter()
+        .position(|reason| reason.limit == Limit::DspBudget);
+    let Some(index) = budget else {
+        return HostNotice {
+            level: NoticeLevel::Fault,
+            title: "Show",
+            message: format!(
+                "Cannot run on this engine; audio is silent. {}",
+                reasons_line(reasons, show)
+            ),
+            actions: Vec::new(),
+        };
+    };
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "nanoseconds per block are small"
+    )]
+    let ms = |ns: u64| ns as f64 / 1_000_000.0;
+    let reason = &reasons[index];
+    let costed = show.map_or(0, |show| {
+        show.channels.len() + show.buses.len() + show.fx.len()
+    });
+    let change = if reason.objects.len() * 2 <= costed {
+        let names: Vec<String> = (reason.objects.iter())
+            .map(|object| object_name(show, &[], *object))
+            .collect();
+        format!(" Change {}.", name_list(&names, LINE_NAMES))
+    } else {
+        String::new()
+    };
+    let mut message = format!(
+        "Audio is silent. DSP budget: the show needs {:.2} ms per block and the budget is \
+         {:.2} ms.{change} A larger block, more workers or a higher budget give more room \
+         (Setup, Engine).",
+        ms(reason.needed),
+        ms(reason.available)
+    );
+    let others: Vec<Reason> = (reasons.iter())
+        .enumerate()
+        .filter(|(at, _)| *at != index)
+        .map(|(_, other)| other.clone())
+        .collect();
+    if !others.is_empty() {
+        let _ = write!(message, " Also: {}.", reasons_line(&others, show));
+    }
+    HostNotice {
+        level: NoticeLevel::Fault,
+        title: "Show",
+        message,
+        actions: vec![NoticeAction::OpenSetup, NoticeAction::MeasureCosts],
+    }
 }
 
 /// The notice of a running show that did not load at the host's start:
@@ -999,7 +1056,7 @@ fn recovery_notice(recovery: &ShowRecovery, show: Option<&Show>) -> HostNotice {
             "{runs}.{lost} The last running show did not load ({}). {kept}",
             recovery.reason
         ),
-        action: Some(NoticeAction::DismissRecovery),
+        actions: vec![NoticeAction::DismissRecovery],
     }
 }
 
@@ -1050,7 +1107,7 @@ fn recall_notice(fault: &RecallFault, show: Option<&Show>) -> HostNotice {
         level: NoticeLevel::Warn,
         title: "Scene",
         message,
-        action: None,
+        actions: Vec::new(),
     }
 }
 
@@ -1086,7 +1143,7 @@ fn subsystem_notices(report: &HostReport, show: Option<&Show>, notices: &mut Vec
                 "{who} is in fallback ({}): dry audio only.{extra}",
                 super::plugin::rack_fault_text(fault)
             ),
-            action: None,
+            actions: Vec::new(),
         });
     }
     if let Some(notice) = report.vm.as_ref().and_then(vm_notice) {
@@ -1121,7 +1178,7 @@ fn subsystem_notices(report: &HostReport, show: Option<&Show>, notices: &mut Vec
             level: NoticeLevel::Warn,
             title: "Preamp driver",
             message: format!("{first}{extra}"),
-            action: None,
+            actions: Vec::new(),
         });
     }
     let renderer_errors: Vec<_> = report
@@ -1140,7 +1197,7 @@ fn subsystem_notices(report: &HostReport, show: Option<&Show>, notices: &mut Vec
             level: NoticeLevel::Warn,
             title: "Renderer",
             message: format!("{name}: {} send errors ({last}).{extra}", first.errors),
-            action: None,
+            actions: Vec::new(),
         });
     }
 }
@@ -1154,7 +1211,7 @@ fn vm_notice(vm: &lambda_protocol::VmReport) -> Option<HostNotice> {
             message:
                 "The Windows VM failed. VM plug-ins pass dry audio until you restart it in Setup."
                     .to_owned(),
-            action: None,
+            actions: Vec::new(),
         });
     }
     if vm.update_needed {
@@ -1164,7 +1221,7 @@ fn vm_notice(vm: &lambda_protocol::VmReport) -> Option<HostNotice> {
             message:
                 "The Windows VM needs a restart for an update. VM plug-ins pass dry audio until then."
                     .to_owned(),
-            action: None,
+            actions: Vec::new(),
         });
     }
     if !vm.dead_ports.is_empty() {
@@ -1177,7 +1234,7 @@ fn vm_notice(vm: &lambda_protocol::VmReport) -> Option<HostNotice> {
                 if ports.len() == 1 { "" } else { "s" },
                 ports.join(", ")
             ),
-            action: None,
+            actions: Vec::new(),
         });
     }
     None
@@ -1231,7 +1288,7 @@ fn redundancy_notice(report: &RedundancyReport) -> Option<HostNotice> {
         level: NoticeLevel::Warn,
         title: "Redundancy",
         message,
-        action,
+        actions: action.into_iter().collect(),
     })
 }
 
@@ -1437,14 +1494,21 @@ pub fn host_line(ui: &mut Ui, notice: &HostNotice) -> Option<NoticeAction> {
         notice.title,
         token(notice.level),
         &notice.message,
-        |actions| {
-            if let Some(kind) = notice.action
-                && action(actions, kind.label(), true, false).clicked()
-            {
-                clicked = Some(kind);
-            }
-        },
+        |actions| clicked = notice_actions(actions, notice),
     );
+    clicked
+}
+
+/// The actions of `notice`, each a button; returns the one that the
+/// operator clicks. The confirm of a two-step action shows armed.
+fn notice_actions(ui: &mut Ui, notice: &HostNotice) -> Option<NoticeAction> {
+    let mut clicked = None;
+    for &kind in &notice.actions {
+        let armed = kind == NoticeAction::ConfirmMeasure;
+        if action(ui, kind.label(), true, armed).clicked() {
+            clicked = Some(kind);
+        }
+    }
     clicked
 }
 
@@ -1491,9 +1555,7 @@ pub fn compact_line(
             {
                 done = Some(Compact::Hide(key(notice)));
             }
-            if let Some(kind) = notice.action
-                && action(actions, kind.label(), true, false).clicked()
-            {
+            if let Some(kind) = notice_actions(actions, notice) {
                 done = Some(Compact::Act(kind));
             }
         },
@@ -1558,9 +1620,7 @@ fn list(actions: &mut Ui, label: &str, others: &[&HostNotice], show: bool) -> Op
                     });
                     ui.push_id(index, |ui| {
                         ui.horizontal(|ui| {
-                            if let Some(kind) = other.action
-                                && action(ui, kind.label(), true, false).clicked()
-                            {
+                            if let Some(kind) = notice_actions(ui, other) {
                                 done = Some(Compact::Act(kind));
                             }
                             if show && action(ui, "Show", true, false).clicked() {

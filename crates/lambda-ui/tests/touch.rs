@@ -470,6 +470,7 @@ fn preamp_report(
         recovery: None,
         recall: None,
         surface: Vec::new(),
+        plugins: None,
     }
 }
 
@@ -892,7 +893,7 @@ fn every_fader_has_its_share_of_the_column() {
         level: lambda_ui::NoticeLevel::Warn,
         title: "Network",
         message: "The secondary link is down.".into(),
-        action: None,
+        actions: Vec::new(),
     });
     ui.open(Screen::Mixer);
     ui.frames(4);
@@ -1304,6 +1305,7 @@ fn unprotected() -> lambda_protocol::HostReport {
         recovery: None,
         recall: None,
         surface: Vec::new(),
+        plugins: None,
     }
 }
 
@@ -1348,7 +1350,7 @@ fn a_touch_banner_holds_its_actions() {
         level: lambda_ui::NoticeLevel::Warn,
         title: "Network",
         message: "The secondary link is down.".to_owned(),
-        action: None,
+        actions: Vec::new(),
     });
     let painted = ui.open(Screen::Mixer);
     let title = support::harness::find(&painted, "Network").center();

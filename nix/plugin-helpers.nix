@@ -75,6 +75,14 @@ stdenv.mkDerivation {
   buildPhase = ''
     runHook preBuild
     export CARGO_HOME=$PWD/.cargo-home
+  ''
+  # macOS: the worker's wake code uses `@available`, whose runtime check
+  # (`__isPlatformVersionAtLeast`) is in the compiler's runtime library. Rust links
+  # without the compiler's default libraries, so name it.
+  + lib.optionalString stdenv.hostPlatform.isDarwin ''
+    export RUSTFLAGS="-C link-arg=$(cc -print-libgcc-file-name)"
+  ''
+  + ''
     cargo build --offline --release ${lib.escapeShellArgs native}
   ''
   + lib.optionalString linux ''

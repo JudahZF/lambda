@@ -63,6 +63,11 @@ pub struct HostReport {
     /// to right. Absent: the settings name no surface.
     #[cbor(n(11), default, skip_if = "Vec::is_empty")]
     pub surface: Vec<SurfaceState>,
+    /// Key 12: why plug-ins do not run on this host, in words with the
+    /// remedy (the helper programs are missing). Absent: they run, or the
+    /// host runs no plug-ins.
+    #[n(12)]
+    pub plugins: Option<String>,
     /// Key 30: the gain compensation of the engine inputs. Absent: no
     /// input has an offset and no compensation came late.
     #[n(30)]

@@ -251,7 +251,7 @@ fn a_mix_client_gets_no_operator_notice() {
         level: lambda_ui::NoticeLevel::Warn,
         title: "Network",
         message: "The secondary link is down.".into(),
-        action: None,
+        actions: Vec::new(),
     });
     let painted = ui.frames(4);
     assert!(shows(&painted, "Network"), "the operator sees it");

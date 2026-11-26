@@ -34,7 +34,11 @@ const SAMPLE_BLOCKS: usize = 1_024;
 ///
 /// Run only when the live engine is stopped. This takes seconds. Use a
 /// release build for a production table. With real-time helpers, the caller
-/// must first promote the measuring thread to at least their priority.
+/// must first promote the measuring thread to at least their priority,
+/// except on macOS: its time-constraint policy holds a thread to a
+/// computation of half a period, and this thread computes without a pause,
+/// so a promoted measuring thread is held back and measures costs that are
+/// many times too high.
 ///
 /// # Errors
 ///

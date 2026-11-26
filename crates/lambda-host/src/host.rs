@@ -271,6 +271,9 @@ pub struct HostStatus {
     pub racks: Vec<lambda_protocol::RackReport>,
     /// The Windows plug-in VM, read at each check. None on a host without a VM.
     pub vm: Option<lambda_protocol::VmReport>,
+    /// Why plug-ins do not run, in words. None: they run, or the host runs
+    /// no plug-ins.
+    pub plugins: Option<String>,
     /// The preamp targets that the backends know, and their true state.
     pub preamps: Vec<lambda_protocol::PreampReport>,
     /// The installed preamp driver packages and their state.
@@ -313,6 +316,7 @@ impl HostStatus {
             racks: self.racks.clone(),
             redundancy: self.redundancy.clone(),
             vm: self.vm.clone(),
+            plugins: self.plugins.clone(),
             devices: match &self.clock {
                 ClockStatus::Running(info) => info.devices.clone(),
                 ClockStatus::Waiting { .. } => None,
@@ -463,6 +467,7 @@ impl Host {
             plugins,
             devices: Vec::new(),
             recorder: Recorder::start(paths.root())?,
+            measure_again: false,
         };
         #[cfg(unix)]
         let plugins = context.plugins.handle();
@@ -644,6 +649,9 @@ struct Context {
     devices: Vec<DeviceInfo>,
     /// The recorder and the player, across sessions.
     recorder: Recorder,
+    /// True when the next session with a clock measures a new cost table
+    /// ([`HostRequest::MeasureCosts`]), whatever [`Calibration`] says.
+    measure_again: bool,
 }
 
 /// Lists the MIDI inputs that exist, for a settings read.
@@ -878,14 +886,15 @@ impl Context {
     }
 
     /// The cost model for `plan`. With a clock (`live`), it measures and
-    /// stores a table as [`Calibration`] says. Without one, it never
-    /// measures.
+    /// stores a table as [`Calibration`] says, or when `measure_again` is
+    /// set (it clears it). Without one, it never measures.
     fn costs(
-        &self,
+        &mut self,
         plan: PlanConfig,
         realtime: Option<RealTime>,
         live: bool,
     ) -> Result<(CostModel, CostSource), HostError> {
+        let again = std::mem::take(&mut self.measure_again);
         if !live {
             return Ok((
                 CostModel::free(plan.rate, plan.block),
@@ -896,8 +905,8 @@ impl Context {
             .paths
             .calibration_table(plan.rate, plan.block, self.pool.get());
         let stored = load_calibration(&path, plan);
-        let measure = live
-            && match self.calibration {
+        let measure = again
+            || match self.calibration {
                 Calibration::IfMissing => stored.is_none(),
                 Calibration::Always => true,
                 Calibration::Never => false,
@@ -1047,6 +1056,7 @@ impl Session {
             redundancy: None,
             racks: engine.control.racks(),
             vm: None,
+            plugins: context.plugins.unavailable(),
             preamps: Vec::new(),
             drivers: Vec::new(),
             compensation: None,
@@ -1885,6 +1895,15 @@ impl ControlLoop {
                 self.manual.store(true, Ordering::Release);
                 Response::Done
             }
+            HostRequest::MeasureCosts => {
+                if let Some(reason) = self.measure_refusal(state) {
+                    Response::HostRefused(reason.into())
+                } else {
+                    self.context.measure_again = true;
+                    self.manual.store(true, Ordering::Release);
+                    Response::Done
+                }
+            }
             HostRequest::DismissRecovery => {
                 if self.recovery.take().is_some() {
                     self.publish(state, Instant::now());
@@ -1949,6 +1968,28 @@ impl ControlLoop {
             }
         };
         self.clients.answer(to, answer);
+    }
+
+    /// Why this host does not measure its costs again, or `None`: a
+    /// follower takes the costs of the engine in control, a host started
+    /// with [`Calibration::Never`] never measures, and a session without a
+    /// clock has nothing to measure for.
+    fn measure_refusal(&self, state: &State) -> Option<&'static str> {
+        if !self.redundancy.in_control() {
+            return Some(
+                "This engine follows the engine in control. Measure the costs on the engine \
+                 in control.",
+            );
+        }
+        if self.context.calibration == Calibration::Never {
+            return Some("This engine was started not to measure its costs.");
+        }
+        match state {
+            State::Running(session) if session.status.costs == CostSource::Clockless => {
+                Some("No audio device runs. The engine measures its costs when its clock runs.")
+            }
+            _ => None,
+        }
     }
 
     /// Checks, saves and applies settings changes, all or none. A change
@@ -2229,6 +2270,7 @@ impl ControlLoop {
         status.redundancy = self.redundancy.report();
         status.recovery.clone_from(&self.recovery);
         status.vm = self.context.plugins.vm_report();
+        status.plugins = self.context.plugins.unavailable();
         status.preamps = self.preamps.report().to_vec();
         status.drivers = self.drivers.report().to_vec();
         if matches!(state, State::Down { .. }) {
@@ -2276,6 +2318,7 @@ impl ControlLoop {
                 status.redundancy = self.redundancy.report();
                 status.recovery.clone_from(&self.recovery);
                 status.vm = self.context.plugins.vm_report();
+                status.plugins = self.context.plugins.unavailable();
                 status.preamps = self.preamps.report().to_vec();
                 status.drivers = self.drivers.report().to_vec();
                 self.clients.report = status.report();
@@ -2370,7 +2413,10 @@ fn spawn_lead(
     Ok((thread, priority))
 }
 
-/// Measures a cost table on a thread at the helpers' priority.
+/// Measures a cost table on a thread at the helpers' priority. On macOS the
+/// measuring thread stays at normal priority (`cost::calibrate` says why);
+/// its helpers, which work only for a moment in each call, are real-time as
+/// in a session.
 fn calibrate(
     plan: PlanConfig,
     pool: NonZeroU16,
@@ -2380,7 +2426,7 @@ fn calibrate(
     let measured = thread::Builder::new()
         .name("lambda-calibrate".into())
         .spawn(move || {
-            let _promotion = exec::promote(realtime);
+            let _promotion = exec::promote(realtime.filter(|_| !cfg!(target_os = "macos")));
             cost::calibrate(
                 rate,
                 block,
@@ -2509,6 +2555,7 @@ mod tests {
             .unwrap(),
             devices: Vec::new(),
             recorder: Recorder::start(root).unwrap(),
+            measure_again: false,
         }
     }
 
@@ -3141,6 +3188,7 @@ mod tests {
             recovery: None,
             recall: None,
             surface: Vec::new(),
+            plugins: None,
         };
         let mut clients = Clients {
             inbox,
@@ -3238,6 +3286,7 @@ mod tests {
             recovery: None,
             recall: None,
             surface: Vec::new(),
+            plugins: None,
         };
         let mut clients = Clients {
             inbox,
@@ -3488,7 +3537,7 @@ mod tests {
     fn clockless_admission_is_free_even_when_a_table_is_stored() {
         use lambda_engine::plan::IoChannels;
         let root = std::env::temp_dir().join(format!("lambda-clockless-{}", uuid::Uuid::now_v7()));
-        let context = context(&root);
+        let mut context = context(&root);
         let plan = PlanConfig {
             rate: SampleRate::Hz96000,
             block: BlockFrames::new(128).unwrap(),
@@ -3508,6 +3557,128 @@ mod tests {
         assert_eq!(costs.encode(), measured.encode());
         drop(context);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Finding of the first Mac run: a wrong stored table stays until it is
+    /// measured again. With `measure_again` the next start with a clock
+    /// measures and replaces the stored table, once; then the stored one
+    /// serves again.
+    #[test]
+    fn measuring_again_replaces_the_stored_table_once() {
+        use lambda_engine::plan::IoChannels;
+        let root = std::env::temp_dir().join(format!("lambda-measure-{}", uuid::Uuid::now_v7()));
+        let mut context = context(&root);
+        context.calibration = Calibration::IfMissing;
+        let plan = PlanConfig {
+            rate: SampleRate::Hz48000,
+            block: BlockFrames::new(64).unwrap(),
+            io: IoChannels {
+                inputs: 8,
+                outputs: 8,
+            },
+        };
+        let path = context.paths.calibration_table(plan.rate, plan.block, 1);
+        // A table with no op: each op costs the unknown time, far too much.
+        let wrong = CostModel::measured(plan.rate, plan.block, HashMap::new(), Vec::new());
+        paths::write_atomic(&path, &wrong.encode()).unwrap();
+        let (_, source) = context.costs(plan, None, true).unwrap();
+        assert_eq!(source, CostSource::Stored);
+        context.measure_again = true;
+        let (costs, source) = context.costs(plan, None, true).unwrap();
+        assert_eq!(source, CostSource::Measured);
+        let stored = fs::read(&path).unwrap();
+        assert_ne!(stored, wrong.encode(), "the wrong table is replaced");
+        assert_eq!(stored, costs.encode());
+        let (_, source) = context.costs(plan, None, true).unwrap();
+        assert_eq!(source, CostSource::Stored, "it measures once");
+        drop(context);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Answers `request` as the control loop does, from a new client.
+    fn ask_host(
+        control: &mut ControlLoop,
+        state: &mut State,
+        hub: &Hub,
+        request: HostRequest,
+    ) -> Response {
+        let client = hub.attach();
+        client.send(client_hello()).unwrap();
+        client
+            .send(ClientMessage::Request(RequestId(1), Request::Host(request)))
+            .unwrap();
+        let State::Running(session) = state else {
+            panic!("the session runs");
+        };
+        let mut asked = Vec::new();
+        for event in control.clients.inbox.drain() {
+            asked.extend(control.clients.handle(
+                &mut session.control,
+                &mut control.redundancy,
+                event,
+            ));
+        }
+        for (from, id, host) in asked {
+            control.host_request(state, (from, id), host);
+        }
+        std::iter::from_fn(|| client.try_recv().unwrap())
+            .find_map(|message| match message {
+                EngineMessage::Response(RequestId(1), response) => Some(*response),
+                _ => None,
+            })
+            .expect("an answer")
+    }
+
+    /// `MeasureCosts` says in words why a host does not measure: a
+    /// follower, a host started not to measure, a session with no clock.
+    /// Else it answers `Done` and the next session measures first.
+    #[test]
+    fn measure_costs_refuses_in_words_or_measures_at_the_next_session() {
+        without_jack(
+            "host::tests::measure_costs_refuses_in_words_or_measures_at_the_next_session",
+            || {
+                let refused = |answer: Response, words: &str| {
+                    assert!(
+                        matches!(&answer, Response::HostRefused(why) if why.contains(words)),
+                        "{words}: {answer:?}"
+                    );
+                };
+                let root =
+                    std::env::temp_dir().join(format!("lambda-measure-{}", uuid::Uuid::now_v7()));
+                let role = crate::redundancy::Role::Protected {
+                    group: NonZeroU16::new(7).unwrap(),
+                    side: crate::tunnel::protect::Side::Backup,
+                    peer: None,
+                };
+                let (mut control, session, hub, _learn) = test_loop_as(&root, &role);
+                control.context.calibration = Calibration::IfMissing;
+                let mut state = State::Running(Box::new(session));
+                let answer = ask_host(&mut control, &mut state, &hub, HostRequest::MeasureCosts);
+                refused(answer, "follows the engine in control");
+                drop((control, state));
+                fs::remove_dir_all(&root).unwrap();
+
+                let (mut control, session, hub, _learn) = test_loop(&root);
+                let mut state = State::Running(Box::new(session));
+                let answer = ask_host(&mut control, &mut state, &hub, HostRequest::MeasureCosts);
+                refused(answer, "not to measure");
+                control.context.calibration = Calibration::IfMissing;
+                let answer = ask_host(&mut control, &mut state, &hub, HostRequest::MeasureCosts);
+                refused(answer, "No audio device runs");
+                assert!(!control.manual.load(Ordering::Acquire), "nothing restarts");
+
+                // As a session on a clock, with a stored table.
+                if let State::Running(session) = &mut state {
+                    session.status.costs = CostSource::Stored;
+                }
+                let answer = ask_host(&mut control, &mut state, &hub, HostRequest::MeasureCosts);
+                assert_eq!(answer, Response::Done);
+                assert!(control.manual.load(Ordering::Acquire), "a new session");
+                assert!(control.context.measure_again, "which measures first");
+                drop((control, state));
+                fs::remove_dir_all(root).unwrap();
+            },
+        );
     }
 
     /// Sends `request` from `client` and waits for its response. Other

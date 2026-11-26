@@ -488,10 +488,7 @@ pub fn run(
     if !config.folder.is_dir() {
         return Err(CheckError::NoFolder(config.folder.clone()));
     }
-    if !["sp-plugin-worker", "sp-plugin-scanner"]
-        .iter()
-        .all(|name| config.helpers.join(name).is_file())
-    {
+    if super::missing_helpers(&config.helpers).is_some() {
         return Err(CheckError::NoHelpers(config.helpers.clone()));
     }
     let first = *config.blocks.first().ok_or(CheckError::NoBlock)?;

@@ -356,6 +356,89 @@ fn calibration_is_stored_and_reused() {
     );
 }
 
+/// A stored cost table that is far too high (as on the first Mac run)
+/// refuses the show; `MeasureCosts` measures a new table, replaces the
+/// stored one and starts a session that admits the show.
+#[test]
+#[ignore = "requires jackd; starts a private dummy server, never the user's server"]
+fn measuring_again_replaces_a_wrong_table_and_admits_the_show() {
+    in_private_jack(
+        "measuring_again_replaces_a_wrong_table_and_admits_the_show",
+        "remeasure",
+        |server| {
+            let (_jack, device) = Jackd::start(server, SampleRate::Hz96000);
+            let data = DataRoot::new();
+            // One channel: a debug build's measured costs admit it.
+            let paths =
+                lambda_host::Paths::open(&lambda_host::DataDir::At(data.0.clone())).unwrap();
+            let store = lambda_engine::store::ShowStore::open(paths.shows()).unwrap();
+            let mut show = lambda_model::Show::new(
+                lambda_model::ShowId::generate(),
+                "One channel",
+                SampleRate::Hz96000,
+                lambda_model::ClockSource::Local(device),
+            );
+            show.channels
+                .push(Channel::new(ChannelId::generate(), "Vox", Width::Mono));
+            store
+                .write_running(&lambda_model::cbor::encode(&show))
+                .unwrap();
+            let host = Host::start(data.config(Calibration::IfMissing)).unwrap();
+            wait_for_clock(&host);
+            assert_eq!(host.status().costs, CostSource::Measured);
+            assert!(
+                host.status()
+                    .unadmitted
+                    .is_none_or(|reasons| reasons.is_empty()),
+                "a measured table admits the show"
+            );
+            let table = fs::read_dir(host.paths().calibration())
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            host.shutdown();
+            // Every op missing: each costs the unknown time.
+            let good = lambda_engine::cost::CostModel::decode(&fs::read(&table).unwrap()).unwrap();
+            let wrong = lambda_engine::cost::CostModel::measured(
+                good.rate(),
+                good.block(),
+                std::collections::HashMap::new(),
+                Vec::new(),
+            )
+            .encode();
+            fs::write(&table, &wrong).unwrap();
+
+            let host = Host::start(data.config(Calibration::IfMissing)).unwrap();
+            wait_for_clock(&host);
+            assert_eq!(host.status().costs, CostSource::Stored);
+            assert!(
+                host.status()
+                    .unadmitted
+                    .is_some_and(|reasons| !reasons.is_empty()),
+                "the wrong table refuses the show"
+            );
+            let (mut client, _) = TestClient::hello(host.attach());
+            let answer = client.request(Request::Host(HostRequest::MeasureCosts));
+            assert_eq!(answer, Response::Done);
+            // A debug build measures for minutes.
+            support::wait_long("a measured session", Duration::from_mins(15), || {
+                let status = host.status();
+                (status.costs == CostSource::Measured).then_some(status)
+            });
+            assert!(
+                host.status()
+                    .unadmitted
+                    .is_none_or(|reasons| reasons.is_empty()),
+                "the new table admits the show"
+            );
+            assert_ne!(fs::read(&table).unwrap(), wrong, "the stored table is new");
+            host.shutdown();
+        },
+    );
+}
+
 /// The capabilities name the channels of the open device: its JACK ports,
 /// as the clock has them.
 #[test]

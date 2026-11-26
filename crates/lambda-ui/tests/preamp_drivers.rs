@@ -111,6 +111,7 @@ fn report(preamps: Vec<PreampReport>, drivers: Vec<DriverReport>) -> HostReport 
         recovery: None,
         recall: None,
         surface: Vec::new(),
+        plugins: None,
     }
 }
 

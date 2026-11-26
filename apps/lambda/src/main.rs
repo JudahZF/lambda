@@ -297,7 +297,11 @@ impl eframe::App for DesktopApp {
             Some(HostAction::Notice(NoticeAction::RestartEngine)) => self.host.restart(),
             // The app sends the return to its engine itself.
             Some(HostAction::Notice(
-                NoticeAction::ReturnToMain | NoticeAction::DismissRecovery,
+                NoticeAction::ReturnToMain
+                | NoticeAction::DismissRecovery
+                | NoticeAction::OpenSetup
+                | NoticeAction::MeasureCosts
+                | NoticeAction::ConfirmMeasure,
             ))
             | None => {}
         }
@@ -324,7 +328,7 @@ impl DesktopApp {
         };
         if let Some(error) = &self.error {
             state.notices.push(HostNotice {
-                action: None,
+                actions: Vec::new(),
                 level: NoticeLevel::Fault,
                 title: "Pairing",
                 message: error.clone(),
@@ -332,7 +336,7 @@ impl DesktopApp {
         }
         if !self.server.is_running() {
             state.notices.push(HostNotice {
-                action: None,
+                actions: Vec::new(),
                 level: NoticeLevel::Fault,
                 title: "Remote control",
                 message: "The server stopped.".into(),
@@ -357,11 +361,11 @@ impl DesktopApp {
                 level: NoticeLevel::Fault,
                 title: "Local engine",
                 message: error.to_string(),
-                action: Some(NoticeAction::RestartEngine),
+                actions: vec![NoticeAction::RestartEngine],
             });
         } else if let ClockStatus::Waiting { error, .. } = status.clock {
             notices.push(HostNotice {
-                action: None,
+                actions: Vec::new(),
                 level: NoticeLevel::Warn,
                 title: "Local audio",
                 message: format!("Waiting for the clock: {error}. Controls work; audio is silent."),
@@ -369,7 +373,7 @@ impl DesktopApp {
         }
         if let Some(reasons) = status.unadmitted {
             notices.push(HostNotice {
-                action: None,
+                actions: Vec::new(),
                 level: NoticeLevel::Fault,
                 title: "Local show",
                 // Names come from the UI's show where it holds the same
@@ -387,7 +391,7 @@ impl DesktopApp {
         }
         if let InputStatus::Failed(error) = status.midi {
             notices.push(HostNotice {
-                action: None,
+                actions: Vec::new(),
                 level: NoticeLevel::Warn,
                 title: "Local MIDI",
                 message: error.to_string(),
@@ -395,7 +399,7 @@ impl DesktopApp {
         }
         if let InputStatus::Failed(error) = status.osc {
             notices.push(HostNotice {
-                action: None,
+                actions: Vec::new(),
                 level: NoticeLevel::Warn,
                 title: "Local OSC input",
                 message: error.to_string(),

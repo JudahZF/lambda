@@ -545,6 +545,15 @@ pub enum HostRequest {
     /// Answer: `Done`, then a new hello.
     #[n(4)]
     Restart,
+    /// Measures the cost table of the current rate, block and worker pool
+    /// again, as the engine's first start on a clock does: the session
+    /// ends, the host measures and replaces the stored table, and a new
+    /// session admits the show against it. Audio stops for some seconds.
+    /// Answer: `Done`, then a new hello. `HostRefused` with the reason on
+    /// a follower of a protected pair, on a host that does not measure,
+    /// and while no clock runs.
+    #[n(11)]
+    MeasureCosts,
     /// A request to the host's Windows plug-in VM. Answer: `Done` once the
     /// host sent it to the VM; the host report shows the result.
     /// `Failed(NoVm)` on a host without a VM, `Failed(VmControl)` if the

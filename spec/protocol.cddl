@@ -400,6 +400,10 @@ host-request = [0]                            ; Read: answer HostSettings, no ef
              / [3]                            ; ScanPlugins: Done when the scan ended;
                                               ; failed unsupported without plug-ins
              / [4]                            ; Restart: Done, then a new session
+             / [11]                           ; MeasureCosts: Done, then a new session that
+                                              ; measures and stores the cost table first;
+                                              ; host-refused on a follower, on a host that
+                                              ; does not measure, or with no clock
              / [5, vm-request]                ; Vm: the host's Windows plug-in VM; failed no-vm
                                               ; without one
              / [6, screen-request]            ; VmScreen: the screen of that VM; failed no-vm
@@ -979,6 +983,9 @@ host-report = {
   ? 10 => [+ preamp-report],                  ; preamp targets the backends know; absent: none
   ? 11 => [+ surface-state],                  ; each unit of the Mackie Control surface, left
                                               ; to right; absent: none set
+  ? 12 => tstr,                               ; why plug-ins do not run (the helper programs
+                                              ; are missing), with the remedy; absent: they
+                                              ; run, or the host runs no plug-ins
   ? 30 => compensation-report,                ; absent: no offset and nothing late
   ? 51 => [+ renderer-report],                ; the show's renderers, in show order; absent:
                                               ; none, or the host sends no positions

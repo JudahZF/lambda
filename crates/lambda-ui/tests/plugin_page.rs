@@ -247,6 +247,7 @@ fn the_plugin_page_shows_the_rack_latency() {
         recovery: None,
         recall: None,
         surface: Vec::new(),
+        plugins: None,
     };
     fake.send_host(report(24));
     let (mut ui, painted) = open_page(&fake);
@@ -338,6 +339,7 @@ fn the_plugin_page_shows_the_rack_time_and_warns_above_70_percent() {
         recovery: None,
         recall: None,
         surface: Vec::new(),
+        plugins: None,
     };
     let warning = "The rack uses more than 70 % of its time";
     let unmeasured = "CPU cost not measured: admission does not count this plug-in's time";
@@ -422,6 +424,7 @@ fn the_plugin_page_shows_the_stored_costs_and_warns_for_a_learned_one() {
         recovery: None,
         recall: None,
         surface: Vec::new(),
+        plugins: None,
     });
     let (_ui, painted) = open_page(&fake);
     for line in [
@@ -547,6 +550,7 @@ fn fallback_rack_and_host_faults_show_on_page_slot_and_banners() {
         recovery: None,
         recall: None,
         surface: Vec::new(),
+        plugins: None,
     };
     fake.send_host(report);
     let (mut ui, painted) = open_page(&fake);

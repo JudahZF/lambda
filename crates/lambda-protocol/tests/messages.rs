@@ -299,6 +299,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                 lambda_protocol::SurfaceState::Connected,
                 lambda_protocol::SurfaceState::PortLost("X-Touch Ext".into()),
             ],
+            plugins: Some("Plug-ins do not run: the helper programs are missing.".into()),
         }))
     };
     let load = DspLoad {
@@ -804,6 +805,7 @@ fn engine_messages() -> Vec<EngineMessage> {
             recovery: None,
             recall: None,
             surface: Vec::new(),
+            plugins: None,
         })),
         EngineMessage::Host(Box::new(HostReport {
             clock: ClockReport::Running,
@@ -954,6 +956,7 @@ fn engine_messages() -> Vec<EngineMessage> {
             recovery: None,
             recall: None,
             surface: Vec::new(),
+            plugins: None,
         })),
         EngineMessage::Host(Box::new(HostReport {
             clock: ClockReport::Running,
@@ -993,6 +996,7 @@ fn engine_messages() -> Vec<EngineMessage> {
             recovery: None,
             recall: None,
             surface: Vec::new(),
+            plugins: None,
         })),
         vm_report(VmState::Off),
         vm_report(VmState::Starting),
@@ -3577,6 +3581,7 @@ fn preamp_messages_round_trip_and_match_the_schema() {
         recovery: None,
         recall: None,
         surface: Vec::new(),
+        plugins: None,
     }));
     round_trip(&report);
     assert_matches_schema(

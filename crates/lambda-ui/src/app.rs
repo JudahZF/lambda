@@ -973,6 +973,12 @@ pub enum NoticeAction {
     /// Clear the show recovery of the host report for every client: the
     /// app sends `HostRequest::DismissRecovery`.
     DismissRecovery,
+    /// Open the Setup screen.
+    OpenSetup,
+    /// Arm "Measure again": the next click confirms it.
+    MeasureCosts,
+    /// Confirm "Measure again": the app sends `HostRequest::MeasureCosts`.
+    ConfirmMeasure,
 }
 
 impl NoticeAction {
@@ -982,6 +988,9 @@ impl NoticeAction {
             Self::RestartEngine => "Restart engine",
             Self::ReturnToMain => "Return to main",
             Self::DismissRecovery => "Dismiss",
+            Self::OpenSetup => "Setup",
+            Self::MeasureCosts => "Measure again",
+            Self::ConfirmMeasure => "Confirm measure",
         }
     }
 }
@@ -998,8 +1007,8 @@ pub struct HostNotice {
     pub title: &'static str,
     /// The message, in plain words.
     pub message: String,
-    /// The action at the right of the banner, if any.
-    pub action: Option<NoticeAction>,
+    /// The actions at the right of the banner.
+    pub actions: Vec<NoticeAction>,
 }
 
 /// A request from another client to pair with this machine. The operator
@@ -1221,7 +1230,18 @@ impl LambdaApp {
             }
             lambda_protocol::Access::View => {
                 for notice in engine_notices.iter_mut().chain(&mut host_notices) {
-                    notice.action = None;
+                    notice.actions.clear();
+                }
+            }
+        }
+        // "Measure again" waits for its second click: it shows its confirm.
+        if self.view.armed == Some(Armed::Host(screens::setup::host::Armed::MeasureCosts)) {
+            for kind in engine_notices
+                .iter_mut()
+                .flat_map(|notice| &mut notice.actions)
+            {
+                if *kind == NoticeAction::MeasureCosts {
+                    *kind = NoticeAction::ConfirmMeasure;
                 }
             }
         }
@@ -1308,7 +1328,7 @@ impl LambdaApp {
                     title: text.title,
                     // The list has room for every reason in full.
                     message: text.details.join("\n"),
-                    action: None,
+                    actions: Vec::new(),
                 }
             });
             let listed: Vec<&HostNotice> = refusal.iter().chain(all.iter().copied()).collect();
@@ -1461,8 +1481,28 @@ impl LambdaApp {
     /// Sends the engine's own notice action to the engine; gives the others
     /// to the program around the app.
     fn engine_action(&mut self, action: Option<HostAction>) -> Option<HostAction> {
+        let measure = Armed::Host(screens::setup::host::Armed::MeasureCosts);
         // A closed link drops these; the top bar shows the link state.
         let request = match action {
+            Some(HostAction::Notice(NoticeAction::OpenSetup)) => {
+                self.view.screen = Screen::Setup;
+                self.view.overlay = None;
+                return None;
+            }
+            Some(HostAction::Notice(NoticeAction::MeasureCosts)) => {
+                self.view.armed = Some(measure);
+                return None;
+            }
+            Some(HostAction::Notice(NoticeAction::ConfirmMeasure)) => {
+                self.view.armed = None;
+                let run = self.session.mirror().run();
+                let group = screens::setup::host::Group::Costs;
+                if let Ok(id) = (self.session).request(Request::Host(HostRequest::MeasureCosts)) {
+                    self.view.setup.host.sent = Some((group, id));
+                    self.view.setup.host.measuring = run;
+                }
+                return None;
+            }
             Some(HostAction::Notice(NoticeAction::ReturnToMain)) => Request::HandOver,
             Some(HostAction::Notice(NoticeAction::DismissRecovery)) => {
                 Request::Host(HostRequest::DismissRecovery)

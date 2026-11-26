@@ -162,6 +162,7 @@ fn allowed(role: Role<'_>, request: &Request) -> bool {
             | HostRequest::Devices
             | HostRequest::ScanPlugins
             | HostRequest::Restart
+            | HostRequest::MeasureCosts
             | HostRequest::Vm(_)
             | HostRequest::VmInstall { .. }
             | HostRequest::ClearCompensation(_)
@@ -597,6 +598,7 @@ mod tests {
             (Request::Show(ShowRequest::Save), false, false),
             (Request::Scene(SceneRequest::Next), false, false),
             (Request::Host(HostRequest::Restart), false, false),
+            (Request::Host(HostRequest::MeasureCosts), false, false),
             (
                 Request::Host(HostRequest::Clients(ClientsRequest::Revoke(PairedId(1)))),
                 false,

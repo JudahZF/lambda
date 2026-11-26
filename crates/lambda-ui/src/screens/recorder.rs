@@ -162,7 +162,7 @@ pub fn gap_notices(state: Option<&RecorderState>) -> Vec<app::HostNotice> {
                 level: app::NoticeLevel::Warn,
                 title: "Recorder",
                 message,
-                action: None,
+                actions: Vec::new(),
             }
         })
         .collect()

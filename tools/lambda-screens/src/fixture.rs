@@ -696,6 +696,7 @@ pub fn host_report(recovery: Option<ShowRecovery>) -> HostReport {
             lambda_protocol::SurfaceState::Connected,
             lambda_protocol::SurfaceState::NoAnswer,
         ],
+        plugins: None,
     }
 }
 
