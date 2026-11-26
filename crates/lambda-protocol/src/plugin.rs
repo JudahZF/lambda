@@ -151,8 +151,7 @@ pub enum EditorState {
     #[n(4)]
     Failed(#[n(0)] String),
     /// The window is open on the engine's screen, not in the stream: the
-    /// stream cannot picture this editor (macOS: an editor that draws with
-    /// OpenGL or Metal).
+    /// stream gets only one flat colour of this editor (macOS).
     #[n(5)]
     OnScreen,
 }

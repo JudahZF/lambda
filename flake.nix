@@ -12,7 +12,7 @@
     superposition = {
       # The plug-in helpers must speak the protocol of the sp-rack-lane revision in Cargo.toml:
       # update this input when that revision changes.
-      # The branch `hidden-editor` is one commit on `main`; take `main` again when it has it.
+      # The branch `hidden-editor` is two commits on `main`; take `main` again when it has it.
       url = "git+ssh://git@origin.cursor.com/judahzf/superposition.git?ref=hidden-editor";
       inputs.rust-overlay.follows = "rust-overlay";
     };

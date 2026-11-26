@@ -13,10 +13,10 @@ use lambda_model::{
     SourceSide, StripRef, Tap, Width,
 };
 use lambda_protocol::{
-    AutosaveEntry, ClockReport, FxReduction, GainSpan, HostReport, InputReport, LoudnessMeter,
-    LoudnessSupport, MeterFrame, PairedClient, PairedId, PreampOffer, PreampReport, RecorderState,
-    Recording, RecordingFile, SampleFormat, ShowRecovery, StripMeters, SurfaceSettings,
-    SurfaceUnit,
+    AutosaveEntry, ClockReport, FxMeter, FxMeters, FxReduction, GainSpan, HostReport, InputReport,
+    LoudnessMeter, LoudnessSupport, MeterFrame, PairedClient, PairedId, PreampOffer, PreampReport,
+    RecorderState, Recording, RecordingFile, SampleFormat, ShowRecovery, StripMeters,
+    SurfaceSettings, SurfaceUnit,
 };
 use lambda_ui::FakeLink;
 use uuid::Uuid;
@@ -747,9 +747,120 @@ fn recorder() -> RecorderState {
     }
 }
 
+/// A drum-like level at `time` (seconds) for effect `n`: a hit every half
+/// second, offset by the effect's index, that falls 32 dB in a quarter of a
+/// second over a floor at -44 dBFS; every third hit 4 dB louder. In dBFS.
+fn hit(time: f64, n: usize) -> f32 {
+    #[allow(clippy::cast_precision_loss, reason = "a small index")]
+    let at = time + n as f64 * 0.13;
+    let phase = at.rem_euclid(0.5);
+    #[allow(clippy::cast_possible_truncation, reason = "a level")]
+    let fall = (phase / 0.25 * 32.0) as f32;
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a hit count"
+    )]
+    let accent = if ((at / 0.5) as u64).is_multiple_of(3) {
+        4.0
+    } else {
+        0.0
+    };
+    (-6.0 + accent - fall).max(-44.0)
+}
+
+/// The detail meters of effect `fx` at input level `input`, through the
+/// kernel's own transfer law where it has one: its output, its detector, a
+/// gate's state, a limiter's detected peak and a band kind's gain changes.
+/// Returns them and the gain reduction.
+fn fx_meters(fx: &FxInstance, input: f32, rate: SampleRate) -> (FxMeters, f32) {
+    let values = (fx.kind.params().iter()).map(|desc| (desc.id, fx.params.value(desc)));
+    let transfer = lambda_dsp::Transfer::new(fx.kind, values, rate);
+    let output = (transfer.as_ref())
+        .and_then(|transfer| transfer.output_db(0, input))
+        .unwrap_or(input);
+    let reduction = (input - output).max(0.0);
+    let sides = usize::from(fx.width == Width::Stereo) + 1;
+    let meter = |key: &str, value: f32| {
+        (fx.kind.meters().iter())
+            .find(|meter| meter.key == key)
+            .map(|meter| FxMeter {
+                id: meter.id.0,
+                value,
+            })
+    };
+    let mut values: Vec<FxMeter> = [
+        meter("detector_db", input),
+        meter("open", if reduction < 3.0 { 1.0 } else { 0.0 }),
+        meter("detected_peak_db", input),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    for band in 1..=4_u8 {
+        let share = 1.0 - f32::from(band) * 0.2;
+        values.extend(meter(&format!("band{band}_change_db"), -reduction * share));
+    }
+    let meters = FxMeters {
+        fx: fx.id,
+        input: vec![input; sides],
+        output: vec![output; sides],
+        values,
+        plugin: None,
+    };
+    (meters, reduction)
+}
+
+/// The spectra into and out of each EQ-family insert at `time`: a drum's
+/// spectrum (a body near 200 Hz, a crack near 5 kHz, falling above) that
+/// follows the hit ([`hit`]), and out of the insert the same through the
+/// EQ's own response.
+fn eq_spectra(show: &Show, time: f64) -> Vec<lambda_protocol::Spectrum> {
+    use lambda_dsp::FxFamily;
+    use lambda_protocol::{FxSide, SPECTRUM_BANDS, Spectrum, SpectrumTap, spectrum_band_hz};
+    let mut spectra = Vec::new();
+    for (n, fx) in show.fx.iter().enumerate() {
+        if !matches!(fx.kind.family(), FxFamily::Eq | FxFamily::GraphicEq) {
+            continue;
+        }
+        let level = hit(time, n);
+        let values = (fx.kind.params().iter()).map(|desc| (desc.id, fx.params.value(desc)));
+        let response = lambda_dsp::Response::new(fx.kind, values, show.rate);
+        let into: Vec<f32> = (0..SPECTRUM_BANDS)
+            .map(|band| {
+                let hz = spectrum_band_hz(u8::try_from(band).unwrap_or(0));
+                let octaves = |centre: f32| (hz / centre).log2();
+                let body = 12.0 * (-octaves(200.0).powi(2)).exp();
+                let crack = 8.0 * (-(octaves(5_000.0) / 1.5).powi(2)).exp();
+                let tilt = -3.0 * octaves(1_000.0).max(-4.0);
+                level - 40.0 + body + crack + tilt
+            })
+            .collect();
+        let out: Vec<f32> = (into.iter().enumerate())
+            .map(|(band, db)| {
+                let hz = spectrum_band_hz(u8::try_from(band).unwrap_or(0));
+                db + response.as_ref().map_or(0.0, |response| response.db(hz))
+            })
+            .collect();
+        for (side, bands) in [(FxSide::Input, into), (FxSide::Output, out)] {
+            spectra.push(Spectrum {
+                tap: SpectrumTap::Fx(fx.id, side),
+                bands,
+                refused: None,
+            });
+        }
+    }
+    spectra
+}
+
 /// The meters at one instant: a level for each strip from its index, one
-/// channel near clip, the compressors at work, main's loudness.
-pub fn meters(show: &Show) -> MeterFrame {
+/// channel near clip, main's loudness; each effect at work on a drum-like
+/// signal ([`hit`]) at `time` seconds.
+pub fn meters(show: &Show, time: f64) -> MeterFrame {
+    let live: Vec<(FxMeters, f32)> = (show.fx.iter())
+        .enumerate()
+        .map(|(n, fx)| fx_meters(fx, hit(time, n), show.rate))
+        .collect();
     let level = |n: usize| -> f32 {
         const SHAPE: [f32; 9] = [-8.0, -14.0, -6.0, -22.0, -30.0, -11.0, -18.0, -40.0, -9.5];
         SHAPE[n % SHAPE.len()]
@@ -772,9 +883,10 @@ pub fn meters(show: &Show) -> MeterFrame {
                 })
                 .collect::<Vec<_>>()
         };
-        let reduction = (ch.inserts.iter().flatten())
-            .filter(|fx| (show.fx.iter()).any(|i| i.id == **fx && i.kind == FxKind::Compressor))
-            .map(|fx| FxReduction { fx: *fx, db: 4.5 })
+        let reduction = (show.fx.iter().zip(&live))
+            .filter(|(fx, _)| fx.kind.reports_gain_reduction())
+            .filter(|(fx, _)| ch.inserts.contains(&Some(fx.id)))
+            .map(|(fx, (_, db))| FxReduction { fx: fx.id, db: *db })
             .collect();
         let automix = (24..30)
             .contains(&n)
@@ -841,6 +953,7 @@ pub fn meters(show: &Show) -> MeterFrame {
                 })
                 .collect(),
         }),
-        ..MeterFrame::default()
+        fx: live.into_iter().map(|(meters, _)| meters).collect(),
+        spectra: eq_spectra(show, time),
     }
 }

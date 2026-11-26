@@ -11,7 +11,10 @@
 //!   down to -48 dB; with ping-pong, a left input's repeats alternate
 //!   sides. `T` on the first repeat drags the time across (not while Sync
 //!   sets it from the tempo); `F` on the second drags the feedback up and
-//!   down.
+//!   down. Live, a bar in each repeat shows the level that it carries now:
+//!   the input level of that repeat's time ago (from the view's history,
+//!   so up to [`history::SPAN`]) at the repeat's level, in dBFS, the
+//!   filters and the drive not counted.
 //! - **Chorus, flanger, phaser**: one period of the LFO at its shape and
 //!   depth, the left side solid and the right side dashed at its phase.
 //!   The doubler's LFO is a random drift: it draws none.
@@ -27,7 +30,8 @@
 use egui::{Align2, Id, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2, WidgetInfo, WidgetType};
 use lambda_model::{FxKind, ParamDesc};
 
-use super::{Controls, drag_set, keep_graph, modifiers, reset, value_of};
+use super::history::{self, Sample};
+use super::{Controls, drag_set, highest, keep_graph, modifiers, reset, value_of};
 use crate::app::Cx;
 use crate::scale::Scale;
 use crate::theme::graph::{Axis, Graph, HANDLE, HandleLook, paint_handle};
@@ -456,8 +460,24 @@ impl View<'_> {
         ((60_000.0 * beats / tempo).min(2_000.0), true)
     }
 
+    /// The input history of the view while the engine meters the insert.
+    fn input_history(&self, ui: &Ui, cx: &Cx<'_>) -> Vec<Sample> {
+        let Some(levels) = cx.mirror.fx_levels(self.controls.fx.id) else {
+            return Vec::new();
+        };
+        let sample = Sample {
+            time: cx.now,
+            input: highest(cx, &levels.input),
+            output: highest(cx, &levels.output),
+            reduction: 0.0,
+            open: None,
+        };
+        history::record(ui, self.controls.fx.id, sample)
+    }
+
     /// The delay's repeats as bars over time, in one lane or, with
-    /// ping-pong, two (left over right).
+    /// ping-pong, two (left over right). Live, a narrow bar in each repeat
+    /// is the level that it carries now (see the module).
     #[allow(
         clippy::too_many_lines,
         reason = "one display: its words, its lanes and its two handles"
@@ -544,6 +564,22 @@ impl View<'_> {
         } else {
             Token::Text
         };
+        let samples = self.input_history(ui, cx);
+        let now = cx.now;
+        // The level that the repeat `index` (at `db` under the first)
+        // carries now: the input of its time ago, when the history holds
+        // that time and the level is over the floor.
+        let carried = |index: usize, db: f32| {
+            #[allow(clippy::cast_precision_loss, reason = "a few repeats")]
+            let at = now - f64::from(time * (index + 1) as f32) / 1_000.0;
+            if samples.first().is_none_or(|first| first.time > at) {
+                return None;
+            }
+            (samples.iter())
+                .min_by(|a, b| (a.time - at).abs().total_cmp(&(b.time - at).abs()))
+                .map(|sample| sample.input + db)
+                .filter(|level| *level > REPEAT_FLOOR)
+        };
         let mut first = None;
         for (lane, (name, rect)) in lanes.iter().enumerate() {
             let graph = Graph {
@@ -573,6 +609,14 @@ impl View<'_> {
                 )
                 .intersect(*rect);
                 ui.painter().rect_filled(bar, 1.0, token.color());
+                if let Some(level) = carried(index, *db) {
+                    let top = graph.point(at, level).y.max(rect.top());
+                    let now = Rect::from_min_max(
+                        Pos2::new(bar.left() + 1.0, top),
+                        Pos2::new(bar.right() - 1.0, rect.bottom()),
+                    );
+                    ui.painter().rect_filled(now, 0.0, Token::Accent.color());
+                }
             }
             if lane == 0 {
                 first = Some(graph);
@@ -581,6 +625,15 @@ impl View<'_> {
         let Some(graph) = first else {
             return;
         };
+        if !samples.is_empty() {
+            Self::word(
+                ui,
+                &graph,
+                graph.rect.center_top() + Vec2::new(0.0, space::S4),
+                Align2::CENTER_TOP,
+                "Inner bars: the repeats now, in dBFS",
+            );
+        }
         keep_graph(ui, self.controls.fx.id, 0, graph);
         let id = self.controls.fx.id;
         // `T` on the first repeat; with Sync the tempo sets the time.

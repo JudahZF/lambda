@@ -97,9 +97,26 @@ struct Placed {
     popups: Vec<(Rect, egui::LayerId)>,
 }
 
+/// How long a plug-in page waits for the first picture of an open editor
+/// before it says why there is none and shows the parameters.
+pub(super) const PICTURE_WAIT: f64 = 5.0;
+
+/// What [`docked`] shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::screens) enum Docked {
+    /// The picture.
+    Picture,
+    /// A line that waits for the first picture.
+    Waiting,
+    /// Nothing: an editor's first picture did not come in
+    /// [`PICTURE_WAIT`], and the page says why.
+    Late,
+}
+
 /// The docked picture of `shown` (the editor of a plug-in, or the VM
-/// screen) and its input. Shows a line while the picture has not come.
-pub(in crate::screens) fn docked(ui: &mut Ui, cx: &mut Cx<'_>, shown: Shown) {
+/// screen) and its input. Shows a line while the picture has not come; an
+/// editor's page waits [`PICTURE_WAIT`] for it, the VM screen's waits on.
+pub(in crate::screens) fn docked(ui: &mut Ui, cx: &mut Cx<'_>, shown: Shown) -> Docked {
     cx.mirror.watch_picture(shown);
     let (waiting, held) = match shown {
         Shown::Editor(_) => (
@@ -114,9 +131,19 @@ pub(in crate::screens) fn docked(ui: &mut Ui, cx: &mut Cx<'_>, shown: Shown) {
     let picture = (cx.mirror.picture()).filter(|picture| picture.shown == shown);
     let Some((picture, editor)) = picture.and_then(|picture| Some((picture, picture.editor()?)))
     else {
+        let waited = waited(ui.ctx(), shown);
+        if waited >= PICTURE_WAIT && shown != Shown::VmScreen {
+            return Docked::Late;
+        }
         text(ui, waiting, Role::Body, Token::Dim);
-        return;
+        // The page says why when the wait ends, also when nothing else moves.
+        let left = (PICTURE_WAIT - waited).max(0.0);
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs_f64(left));
+        return Docked::Waiting;
     };
+    ui.ctx()
+        .data_mut(|data| data.remove::<(f64, u64)>(waiting_id(shown)));
     let ctx = ui.ctx().clone();
     let pixels_per_point = ctx.pixels_per_point();
     let natural = Vec2::new(
@@ -155,6 +182,25 @@ pub(in crate::screens) fn docked(ui: &mut Ui, cx: &mut Cx<'_>, shown: Shown) {
     if !picture.control {
         text(ui, held, Role::Body, Token::Dim);
     }
+    Docked::Picture
+}
+
+fn waiting_id(shown: Shown) -> Id {
+    Id::new(("plugin-editor-waiting", shown))
+}
+
+/// Seconds that the page of `shown` has waited for its first picture. The
+/// wait starts again when the page was not drawn in the pass before.
+fn waited(ctx: &egui::Context, shown: Shown) -> f64 {
+    let now = ctx.input(|input| input.time);
+    let pass = ctx.cumulative_pass_nr();
+    let id = waiting_id(shown);
+    let since = ctx
+        .data(|data| data.get_temp::<(f64, u64)>(id))
+        .filter(|(_, last)| last + 1 >= pass)
+        .map_or(now, |(since, _)| since);
+    ctx.data_mut(|data| data.insert_temp(id, (since, pass)));
+    now - since
 }
 
 /// Paints the windows of `picture`: the editor in `rect`, at `scale`

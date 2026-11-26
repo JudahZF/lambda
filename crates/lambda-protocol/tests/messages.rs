@@ -1413,7 +1413,8 @@ fn decoding_rejects_schema_breaks() {
 #[test]
 fn meter_views_round_trip_and_match_the_schema() {
     use lambda_protocol::{
-        FxMeter, FxMeters, MeterSupport, MeterTap, SPECTRUM_BANDS, Spectrum, SpectrumTap, TapLimit,
+        FxMeter, FxMeters, FxSide, MeterSupport, MeterTap, SPECTRUM_BANDS, Spectrum, SpectrumTap,
+        TapLimit,
     };
     let clients = vec![
         ClientMessage::Request(
@@ -1423,14 +1424,17 @@ fn meter_views_round_trip_and_match_the_schema() {
                 fx: vec![COMP],
                 cue: true,
                 outputs: true,
-                spectrum: Some(SpectrumTap::Strip(StripRef::Bus(MAIN), MeterTap::PostFader)),
+                spectra: vec![
+                    SpectrumTap::Strip(StripRef::Bus(MAIN), MeterTap::PostFader),
+                    SpectrumTap::Fx(COMP, FxSide::Output),
+                ],
                 ..Subscribe::default()
             }),
         ),
         ClientMessage::Request(
             RequestId(41),
             Request::Subscribe(Subscribe {
-                spectrum: Some(SpectrumTap::Cue),
+                spectra: vec![SpectrumTap::Cue],
                 ..Subscribe::default()
             }),
         ),
@@ -1453,22 +1457,29 @@ fn meter_views_round_trip_and_match_the_schema() {
                 }],
                 plugin: None,
             }],
-            spectrum: Some(Spectrum {
-                tap: SpectrumTap::Strip(StripRef::Channel(KICK), MeterTap::Input),
-                bands,
-                refused: None,
-            }),
+            spectra: vec![
+                Spectrum {
+                    tap: SpectrumTap::Strip(StripRef::Channel(KICK), MeterTap::Input),
+                    bands: bands.clone(),
+                    refused: None,
+                },
+                Spectrum {
+                    tap: SpectrumTap::Fx(COMP, FxSide::Input),
+                    bands,
+                    refused: None,
+                },
+            ],
             ..MeterFrame::default()
         }),
         EngineMessage::Meters(MeterFrame {
-            spectrum: Some(Spectrum {
+            spectra: vec![Spectrum {
                 tap: SpectrumTap::Cue,
                 bands: vec![],
                 refused: Some(TapLimit {
                     needed: 5,
                     available: 4,
                 }),
-            }),
+            }],
             ..MeterFrame::default()
         }),
         EngineMessage::Capabilities(Box::new(Capabilities {

@@ -275,7 +275,8 @@ subscribe = {
   ? 4 => [* fx-id],                           ; FX detail meters; absent: none
   ? 5 => bool,                                ; cue meter; absent: false
   ? 6 => bool,                                ; output meters; absent: false
-  ? 7 => spectrum-tap,                        ; spectrum of one tap; absent: none
+  ? 7 => [1*2 spectrum-tap],                  ; spectra of at most 2 taps (an effect's
+                                              ; before and after); absent: none
   ? 8 => fx-id,                               ; key listen: this instance's filtered key on
                                               ; the cue bus; absent: none
   ? 12 => bool,                               ; meters of every metered tap; absent: false
@@ -884,6 +885,12 @@ param-text = [id: plugin-param-id, value: f32, text: tstr]
 
 spectrum-tap = [0, strip-ref, meter-tap]      ; a strip; stereo: the mean of its sides
              / [1]                            ; Cue A, after the cue level
+             / [2, fx-id, fx-side]            ; a built-in FX insert, before or after it;
+                                              ; one that does not run, or a plug-in, reads
+                                              ; nothing
+
+fx-side = 0                                   ; input: into the insert
+        / 1                                   ; output: out of the insert
 
 ; A refused tap: every analyser slot is in use. As a reason does, it gives
 ; what clients ask for and what the engine has. The tap gets a slot when one
@@ -911,7 +918,7 @@ meter-frame = {
                                               ; key 14) after its level, left and right
   ? 2 => [* f32],                             ; peak of each I/O output channel
   ? 3 => [* fx-meters],                       ; subscribed FX that run
-  ? 4 => spectrum,                            ; the subscribed tap
+  ? 4 => [1*2 spectrum],                      ; the subscribed taps, in subscription order
   ? 5 => [* loudness-meter],                  ; every metered tap, in show order (subscribe 12)
   ? 6 => goniometer,                          ; the subscribed metered tap (subscribe 13)
 }

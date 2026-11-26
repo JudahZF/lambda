@@ -40,8 +40,8 @@ Other documents:
 External: `quanta-audio-io` (AUHAL on macOS, the JACK API on Linux),
 Tunnel (`tunnel-host`, `tunnel-device`, `tunnel-types`) and, on Linux,
 Superposition's plug-in crates (section 8.9). All are pinned git revisions
-on SSH remotes. Superposition is pinned at `f46311c` on its branch `hidden-editor`
-(one commit on its `main`); the
+on SSH remotes. Superposition is pinned at `0153c70` on its branch `hidden-editor`
+(two commits on its `main`); the
 flake's Superposition input, which builds the plug-in helpers, must be at
 the same revision.
 
@@ -1072,11 +1072,17 @@ are atomics in the plan; the control thread reads them about every 33 ms
 - **Output meters** (`Subscribe::outputs`): the lead measures each I/O
   output channel after it builds the output block. Off: one relaxed load
   per block.
-- **Analyser** (`Subscribe::spectrum`): at most `SPECTRUM_TAPS` (4)
-  different taps at a time, a strip at a meter tap or the cue bus. Slots go
-  to taps in client order; a tap past the limit gets `Spectrum::refused`
+- **Analyser** (`Subscribe::spectra`, `MeterFrame::spectra`): each client
+  asks for at most `CLIENT_SPECTRA` (2) taps, and the engine runs at most
+  `SPECTRUM_TAPS` (4) different taps at a time: a strip at a meter tap,
+  the cue bus, or the signal into or out of a built-in insert
+  (`SpectrumTap::Fx`, `FxSide`; an EQ view asks for both). A racked
+  plug-in's insert has no such tap and reads silence. Slots go to taps in
+  client order; a tap past the limit gets `Spectrum::refused`
   (`TapLimit`: needed, available) until a slot frees. Clients that ask for
-  the same tap share its slot.
+  the same tap share its slot. An insert tap is copied by the strip task
+  that runs the insert, before and after `process`; with no slot on it,
+  that is one relaxed load of the mask per insert side per block.
   - Real-time side. The control thread asks each plan for a source per
     slot. The lead latches the requests before each block, so a slot has
     one writer per block. The task that owns the source copies its block
@@ -3247,7 +3253,10 @@ before it is pointed at the new bank. A rack gets at most 5 replacements in
 60 s; after that it stays in its fallback until it is opened again, and no
 pass serves it: its lane answers each slot switch `Unavailable`. A
 failure of a one-plug-in segment counts against that plug-in in the
-quarantine (a crash if the process exited, else a hang).
+quarantine (a crash if the process exited, else a hang), except while the
+plug-in's window is open, opens or closes: an editor fault is not the
+plug-in's. The window closes with the worker, its state is `Failed` with
+the reason, and the next failure counts.
 
 **Latency changes.** VST3 reads a plug-in's latency at activation. When a
 plug-in asks for a restart with `kLatencyChanged`, the supervisor
@@ -3376,15 +3385,33 @@ pictures differs.
   `SUPERPOSITION_EDITOR_HIDDEN=1`). Each worker connects and serves the
   window-stream session of its own editor windows: it opens an editor in a
   window that it never orders onto the desktop and never focuses (the
-  worker is an accessory process: no Dock icon, no window list), pictures
-  it with `cacheDisplayInRect` at most 30 times a second, and injects the
-  input with `-[NSWindow sendEvent:]`. The relay says hello on a worker's
-  session only while a client watches a picture, and hangs up when none
-  does (the worker connects again within 1 s), so an idle worker pictures
-  nothing. A window ID is the macOS window number, unique across workers.
-  A view that draws with OpenGL or Metal gives `cacheDisplayInRect` no
-  pixels: an editor whose picture stays one flat colour for 2 s from its
-  first picture is one that the stream cannot picture. The relay then asks
+  worker is an accessory process: no Dock icon, no window list). The
+  window ignores the plug-in's own calls that order it in (DPF's pugl
+  makes its window visible and raises it) and tells the plug-in that it is
+  visible (pugl draws only then). The worker pictures it at most 30 times
+  a second from the window server, through ScreenCaptureKit: the
+  process's own shareable content (`getCurrentProcessShareableContent`,
+  macOS 14.4; its header: "windows, displays and applications that are
+  available to capture by current process without user consent via TCC",
+  so no Screen Recording permission is asked), a filter of the one window
+  (`initWithDesktopIndependentWindow`), and `SCScreenshotManager`. That
+  pictures views that draw with Core Graphics, OpenGL or Metal (VSTGUI,
+  DPF's OpenGL and JUCE were checked). When the window server gives no
+  picture, the worker copies the views with `cacheDisplayInRect`, which
+  has Core Graphics content only. Input goes to the views as `AppKit`
+  routes it, because `-[NSWindow sendEvent:]` drops the mouse events of a
+  window that is not ordered in: a press goes to the view under it, which
+  takes the drags and the release; moves and the wheel go to the view
+  under the pointer; keys to the first responder. A native control with a
+  tracking loop (`NSTextView`, `NSSlider`) gets a release in the event
+  queue with each press, so a click works there but a drag does not.
+  Plug-in views draw their own controls and follow drags. The relay says
+  hello on a worker's session only while a client watches a picture, and
+  hangs up when none does (the worker connects again within 1 s), so an
+  idle worker pictures nothing. A window ID is the macOS window number,
+  unique across workers. An editor whose picture stays one flat colour for
+  2 s from its first picture is one that the stream cannot picture. The
+  relay then asks
   the supervisor to show it on the engine's screen (`FocusNativeEditor`,
   the one request that shows a hidden window), its state is
   `EditorState::OnScreen`, and no more pictures of it come. A worker whose
@@ -4688,12 +4715,23 @@ a unit file and a README; it needs the glibc version that the README names.
   session as the Linux streamer, so one relay serves both systems. The
   window stays off the engine's desktop (Superposition's hidden-editor
   option, added for this), because an editor that the operator works in a
-  page must not cover the engine's screen or take its focus. Pictures come
-  from `cacheDisplayInRect`: it pictures views that draw with Core
-  Graphics (VSTGUI was checked), not OpenGL or Metal (ZamComp gave one
-  flat colour, and its toolkit put a window on the screen by itself). Such
-  an editor opens on the engine's screen, with `EditorState::OnScreen`;
-  a capture method for those views is not done.
+  page must not cover the engine's screen or take its focus. Pictures
+  came first from `cacheDisplayInRect`, which has Core Graphics content
+  only (ZamComp, OpenGL, gave one flat colour, and its toolkit put a
+  window on the screen by itself). They come now from the window server
+  through ScreenCaptureKit's current-process content, which needs no
+  permission and pictures OpenGL and Metal too (ZamComp and the JUCE
+  editor of FETish were checked); the window refuses the toolkit's calls
+  that order it in. The flat-picture rule (`EditorState::OnScreen`) stays
+  for an editor that the window server does not picture either.
+- An editor fault is not the plug-in's (26 November 2026, the first Mac
+  report). Its worker answers the supervisor's parameter reads on the
+  window's thread, not by stopping its audio, and refuses other work that
+  needs that thread while the window keeps it busy for more than 250 ms.
+  A worker that is replaced while the plug-in's window is open is not
+  counted toward its quarantine; the window closes with the worker, and
+  the plug-in's page says so. The other choice, counting it, quarantined
+  FETish after three replacements that its open editor caused.
 - Plug-ins (section 5.1): templates hold catalogue kinds only, not
   plug-ins. Plug-in states are by reference on the wire (13 November 2026,
   section 6): a state is at most 16 MiB, the snapshot stays one message of

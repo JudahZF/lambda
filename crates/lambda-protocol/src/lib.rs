@@ -80,7 +80,7 @@ pub use response::{
     Subscribed,
 };
 pub use stream::{
-    Delta, DspTime, FxMeter, FxMeters, FxReduction, GlideState, MeterFrame, PendingEnd, RampState,
-    RecallState, SPECTRUM_BANDS, Spectrum, SpectrumTap, StripMeters, TapLimit, Telemetry,
-    TunnelCounters, UndoRecord, spectrum_band_hz,
+    CLIENT_SPECTRA, Delta, DspTime, FxMeter, FxMeters, FxReduction, FxSide, GlideState, MeterFrame,
+    PendingEnd, RampState, RecallState, SPECTRUM_BANDS, Spectrum, SpectrumTap, StripMeters,
+    TapLimit, Telemetry, TunnelCounters, UndoRecord, spectrum_band_hz,
 };

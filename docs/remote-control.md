@@ -885,11 +885,12 @@ the static catalogue: the engine gives them.
   `Failed(Unsupported)` (no capability, the plug-in has no editor, or it
   does not run). The result is in `PluginLive::editor`: `None` (no editor,
   or the engine cannot show it), `Closed`, `Opening`, `Open`, `Failed`
-  with the reason, or `OnScreen` (key 5; macOS `Stream`: the stream cannot
-  picture this editor, which draws with OpenGL or Metal, so it is open on
-  the engine's screen and no picture comes; `OpenEditor` brings it to the
+  with the reason, or `OnScreen` (key 5; macOS `Stream`: the stream got
+  only one flat colour of this editor for 2 s, so it is open on the
+  engine's screen and no picture comes; `OpenEditor` brings it to the
   front there). The window closes when the plug-in's worker ends (a new
-  worker, a changed rack).
+  worker, a changed rack); a window that was open then is `Failed` with
+  the reason.
 - A value that the operator changes in the plug-in's window comes as a
   parameter set in a `Delta`, as from any client, and
   `PluginLive::touched` names the parameter of the newest such change (a

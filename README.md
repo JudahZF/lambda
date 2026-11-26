@@ -104,12 +104,12 @@ Dependencies outside this repository:
 - Superposition (Linux and macOS): `sp-rack-lane`, `sp-shared-memory`,
   `sp-shared-memory-os`, `sp-supervisor` and `sp-protocol`, and on Linux
   `sp-wine`, `sp-ivshmem` and `sp-vm-agent`, for plug-in racks and the
-  Windows plug-in VM, pinned to `f46311c` on its branch `hidden-editor` (one commit on its
+  Windows plug-in VM, pinned to `0153c70` on its branch `hidden-editor` (two commits on its
   `main`, for hidden editor windows on macOS). The package ships
   its `sp-plugin-worker`, `sp-plugin-scanner` and, on Linux, the Wine bridge
   (`nix/plugin-helpers.nix`).
 - Tunnel is pinned to `473102d` on its `main`, and Superposition to
-  `f46311c` on `hidden-editor`. The flake's Superposition input must be at the same
+  `0153c70` on `hidden-editor`. The flake's Superposition input must be at the same
   revision as the `sp-*` crates in `Cargo.toml`, because the package
   builds Superposition's plug-in helpers from it.
 
@@ -131,7 +131,7 @@ Some tests are `#[ignore]` because they need more than the build:
 | `lambda-host` `host_jack`, `e2e_remote_jack` | `jackd` from the dev shell. Each test starts a private server with the dummy driver. |
 | `lambda-host` `plugins_jack` (JACK tests) | The `plugins` dev shell: `jackd`, the plug-in helpers, the test plug-ins (built from source), the pinned Wine and Xvfb. The Wine prefix is kept in `LAMBDA_TEST_WINE_PREFIX` (default `$TMPDIR/lambda-test-wine`); the first run makes it, which takes a minute. |
 | `lambda-host` `plugins_editor` (Linux) | The `plugins` dev shell: the native plug-in helpers with the window streamer, the native test plug-ins, Xvfb, and `jackd` for the streamed-editor test. No Wine. The window opens on the private display, never on the desktop. |
-| `lambda-host` `plugins_editor_macos` (macOS) | The plug-in helpers built with Superposition's hidden editor (`LAMBDA_PLUGIN_HELPERS`); `again.vst3` of the VST3 SDK in `~/Library/Audio/Plug-Ins/VST3` for the VSTGUI test, `LAMBDA_TEST_VST3` (the `plugins` dev shell) for the OpenGL one. No audio device. The editor opens off the desktop; the OpenGL test puts ZamComp's window on the screen (its toolkit shows it), so run it only on a machine that nobody uses. |
+| `lambda-host` `plugins_editor_macos` (macOS) | The plug-in helpers built with Superposition's hidden editor and the window-server capture (`LAMBDA_PLUGIN_HELPERS`); `again.vst3` of the VST3 SDK in `~/Library/Audio/Plug-Ins/VST3` for the VSTGUI test, `LAMBDA_TEST_VST3` (the `plugins` dev shell) for the OpenGL one (ZamComp), `/Library/Audio/Plug-Ins/VST3/FETish.vst3` for the JUCE one. No audio device; the rack plays 64 frames at 96 kHz. Each editor opens off the desktop and stays there, and no permission is asked. |
 | `lambda-host` `plugins_check` | The `plugins` dev shell: the native plug-in helpers and the native test plug-ins; on Linux also Xvfb and the window streamer, for ZamComp's editor. No audio device, no Wine. The scan visits only a temporary folder with links to `LAMBDA_TEST_VST3` and one broken bundle. |
 | `lambda-host` `plugins_paced` (Linux, macOS) | The `plugins` dev shell: the native plug-in helpers and the native test plug-ins (built from source). No audio device, no JACK. The scan visits only `LAMBDA_TEST_VST3`. |
 | `lambda-host` `plugins_vm`, `plugins::vm::e2e` (Linux) | The Windows VM of `tools/vm-v0` in agent mode, with the Lambda test plug-in, and its directory in `LAMBDA_TEST_VM_DIR`; `plugins_vm` also needs `jackd`. A quiet machine: a loaded host makes the rack miss blocks. |
@@ -828,8 +828,10 @@ Verified by tests on Linux (x86_64):
   inside the UI: on Linux the host streams it from the private Xvfb display
   (Superposition's window streamer); on macOS each worker streams it from a
   window that stays off the engine's desktop (Superposition's hidden
-  editor), and an editor that draws with OpenGL or Metal, which the stream
-  cannot picture, opens on the engine's screen with a note on the page.
+  editor), pictured by the window server, also when it draws with OpenGL
+  or Metal (no Screen Recording permission is needed). An editor that it
+  gets only a blank picture of opens on the engine's screen with a note on
+  the page.
   The client that opens it works it
   with the pointer, the wheel and the keys, and "Editor | Parameters"
   switches the page. Under the editor, one large fader follows the
@@ -837,7 +839,13 @@ Verified by tests on Linux (x86_64):
   in the real host (`plugins_editor`): the whole window comes first, a
   drag on a knob comes back as a window edit in the show and as the
   touched parameter, then only the changed rectangles come (about 40 KB
-  for the whole 800 × 107 window, 5.4 to 7.4 KB for one knob).
+  for the whole 800 × 107 window, 5.4 to 7.4 KB for one knob). Tested on
+  macOS (`plugins_editor_macos`, 64 frames at 96 kHz) with AGain (VSTGUI),
+  ZamComp (OpenGL) and FETish (JUCE): each editor is pictured with no
+  window on the desktop, a drag in the picture touches a parameter, and
+  the rack plays 1500 blocks with the editor open and pictured with no
+  miss. ZamComp's own UI draws its 1× artwork at half size in its window
+  on a 2× screen.
 - VST3 racks in the real host on Linux, through Superposition's workers
   (`plugins_jack`, private dummy JACK at 48 kHz, 128 frames): a native rack
   (ZamComp), a Windows rack under Wine (Lambda Test FX, built with
@@ -1106,8 +1114,8 @@ Not done:
   VM screen). After the merge of `main`, `plugins_vm` has run only on a
   loaded machine: the rack ran in the VM, the VM screen and an upload
   worked, and the 10 s without a miss passed in 1 run of 5.
-- macOS: AES67 and Tunnel, Windows plug-ins, a streamed picture of an
-  editor that draws with OpenGL or Metal, AU plug-ins, and the helpers
+- macOS: AES67 and Tunnel, Windows plug-ins, a drag in a native `AppKit`
+  control of a streamed editor (a click works), AU plug-ins, and the helpers
   inside an app bundle. Plug-in CPU on macOS:
   the workers share cores with the DSP pool, and the DSP budget does not
   count their time (architecture 5.1, "Not covered by the cost").

@@ -839,6 +839,15 @@ impl Plan {
                 let last = self.layout.layers.last()?;
                 last.contains(&Job::Cue(CueId::A)).then_some(TapSource::Cue)
             }
+            SpectrumTap::Fx(id, side) => {
+                // A rack's plug-ins read none: their insert is the rack.
+                let index = (self.layout.fx.iter()).position(|fx| fx.id == id)?;
+                let racked = (self.layout.racks.iter()).any(|rack| rack.fx.contains(&index));
+                (!racked).then_some(TapSource::Fx(
+                    index,
+                    side == lambda_protocol::FxSide::Output,
+                ))
+            }
         }
     }
 
@@ -1347,7 +1356,7 @@ impl Plan {
         let mut state = cell.state.borrow_mut();
         let (taps, state) = (&mut *taps, &mut *state);
         self.channel_input(index, taps, state, analysing);
-        self.inserts(index, taps, state);
+        self.inserts(index, taps, state, analysing);
         self.finish(index, taps, state, analysing);
     }
 
@@ -1375,7 +1384,7 @@ impl Plan {
             let mut taps = cell.taps.borrow_mut();
             let mut strip = cell.state.borrow_mut();
             self.channel_input(index, &mut taps, &mut strip, analysing);
-            self.inserts(index, &mut taps, &mut strip);
+            self.inserts(index, &mut taps, &mut strip, analysing);
             for (side, pad) in taps.pre.iter_mut().zip(&mut pads.pad) {
                 pad.process(side);
             }
@@ -1467,7 +1476,7 @@ impl Plan {
         self.tap(index, MeterTap::Input, &taps.pre, analysing);
         state.input.trim(&mut taps.pre);
         taps.keep_pre_insert();
-        self.inserts(index, &mut taps, &mut state);
+        self.inserts(index, &mut taps, &mut state, analysing);
         self.finish(index, &mut taps, &mut state, analysing);
     }
 
@@ -1476,7 +1485,7 @@ impl Plan {
     /// An insert's detail meters cost one relaxed load while off. While on,
     /// they add the peaks before and after the insert and the kernel's
     /// meter values. A rack's plug-ins read the rack's input and output.
-    fn inserts(&self, index: usize, taps: &mut Taps, state: &mut StripState) {
+    fn inserts(&self, index: usize, taps: &mut Taps, state: &mut StripState, analysing: u32) {
         let plan = &self.layout.strips[index];
         let mut racks = plan.racks.clone().peekable();
         let mut rack_end = plan.inserts.start;
@@ -1524,6 +1533,10 @@ impl Plan {
             } else {
                 [0.0; MAX_BUS_CHANNELS]
             };
+            // An analyser slot that reads this insert gets its signal
+            // before and after it: one relaxed load while none does.
+            self.analyser
+                .copy(analysing, TapSource::Fx(fx, false), &taps.pre);
             let mut insert = self.fx[fx].borrow_mut();
             let plan_fx = &self.layout.fx[fx];
             let key = plan_fx.key.map(|key| self.feed_key(key, index, taps));
@@ -1547,6 +1560,8 @@ impl Plan {
             }
             drop(first);
             drop(key);
+            self.analyser
+                .copy(analysing, TapSource::Fx(fx, true), &taps.pre);
             let Some(cells) = cells else { continue };
             // On a surround bus each channel group has a kernel: the meters
             // take the largest gain reduction, the largest `Max` values and

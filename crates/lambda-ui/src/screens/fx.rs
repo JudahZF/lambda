@@ -40,6 +40,7 @@ pub mod display;
 pub mod dynamics;
 pub mod eq;
 pub mod graphic;
+pub mod history;
 pub mod multiband;
 pub mod small;
 
@@ -52,7 +53,7 @@ use lambda_model::{
     Edit, FxId, FxInstance, FxKind, InsertSlot, ParamDesc, ParamId, ParamKind, ParamRef, ParamSet,
     ParamValue, PresetFx, SampleRate,
 };
-use lambda_protocol::{MeterTap, PresetFilter, SpectrumTap};
+use lambda_protocol::{FxSide, PresetFilter, SpectrumTap};
 
 use crate::app::{Armed, Cx, Overlay};
 use crate::meters::{FLOOR_DB, Peak};
@@ -102,14 +103,14 @@ pub fn panel(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, running: bool) -> bo
         flow(ui, cx, &Controls::new(ui, fx, &values, false), &groups);
         return remove;
     }
-    let strip = cx.mirror.show().and_then(|show| show.fx_owner(fx.id));
-    let analyser = matches!(fx.kind.family(), FxFamily::Eq | FxFamily::GraphicEq);
-    cx.mirror.watch(Watch {
-        fx: fx.id,
-        spectrum: strip
-            .filter(|_| analyser)
-            .map(|strip| SpectrumTap::Strip(strip, MeterTap::PreFader)),
-    });
+    // An EQ's analyser reads the signal into the insert and out of it;
+    // off, it asks the engine for nothing.
+    let spectra = if analyser_on(ui, fx) {
+        [FxSide::Input, FxSide::Output].map(|side| Some(SpectrumTap::Fx(fx.id, side)))
+    } else {
+        [None, None]
+    };
+    cx.mirror.watch(Watch { fx: fx.id, spectra });
     match fx.kind.family() {
         FxFamily::Plugin => {
             meter_rows(ui, cx, fx);
@@ -215,6 +216,16 @@ fn header(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool) -> bool
             ui.add_space(space::S16);
             key = dynamics::key_source(ui, cx, fx, editable);
         }
+        if has_analyser(fx.kind) {
+            ui.add_space(space::S16);
+            let on = analyser_on(ui, fx);
+            let switch = toggle(ui, "Analyser", true, on, Token::Text, None).on_hover_text(
+                "The spectrum into this insert (dim) and out of it, behind the curve",
+            );
+            if switch.clicked() {
+                ui.data_mut(|data| data.insert_temp(analyser_id(fx.id), !on));
+            }
+        }
         // The band that the view's controls show: also a click on its
         // node or region of the graph.
         let parts = part_count(fx.kind);
@@ -244,6 +255,26 @@ fn header(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool) -> bool
     }
     ui.add_space(ROW_GAP);
     remove
+}
+
+/// True for a kind whose view has an analyser: the EQ and graphic EQ
+/// families.
+fn has_analyser(kind: FxKind) -> bool {
+    matches!(kind.family(), FxFamily::Eq | FxFamily::GraphicEq)
+}
+
+/// The egui memory key of whether the analyser of the view of `fx` is on.
+fn analyser_id(fx: FxId) -> Id {
+    Id::new(("fx-analyser", fx))
+}
+
+/// True while the view of `fx` shows its analyser: on until the operator
+/// turns it off.
+fn analyser_on(ui: &Ui, fx: &FxInstance) -> bool {
+    has_analyser(fx.kind)
+        && ui
+            .data(|data| data.get_temp::<bool>(analyser_id(fx.id)))
+            .unwrap_or(true)
 }
 
 /// The meter rows of a plug-in, `METERS` wide: its input and output
@@ -417,9 +448,25 @@ fn meter_column(ui: &mut Ui, cx: &mut Cx<'_>, controls: &Controls<'_>, rect: Rec
     );
     if fx.kind.reports_gain_reduction() {
         let db = reduction(cx, fx);
-        column("GR", "Gain reduction", format!("{db:.1}"), &|bar| {
-            reduction_bar(ui, bar, db);
-        });
+        // The reading holds the largest reduction of the last seconds, and
+        // a line on the bar marks it.
+        let held = history::held_reduction(&history::drawn(ui.ctx(), fx.id), cx.now).max(db);
+        column(
+            "GR",
+            "Gain reduction: the bar now, the line and the reading the largest of the last 2 s",
+            format!("{held:.1}"),
+            &|bar| {
+                reduction_bar(ui, bar, db);
+                if held > 0.05 {
+                    let y = bar.top() + bar.height() * (held / 24.0).clamp(0.0, 1.0);
+                    ui.painter().hline(
+                        (bar.left() - 2.0)..=(bar.right() + 2.0),
+                        y,
+                        egui::Stroke::new(2.0, Token::Text.color()),
+                    );
+                }
+            },
+        );
     }
     let output_peaks = if output.is_empty() {
         &silent[..]

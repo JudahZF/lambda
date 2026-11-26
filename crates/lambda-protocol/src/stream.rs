@@ -247,7 +247,29 @@ pub enum SpectrumTap {
     /// The cue bus, after the cue level.
     #[n(1)]
     Cue,
+    /// An insert of a built-in FX kind, just before or just after it (a
+    /// bypassed insert reads the same on both sides). A stereo or surround
+    /// signal is analysed as its mean (a surround one as its fold). An
+    /// instance that does not run, or a plug-in, reads nothing.
+    #[n(2)]
+    Fx(#[n(0)] FxId, #[n(1)] FxSide),
 }
+
+/// The side of an insert that a spectrum tap reads. CDDL `fx-side`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Encode, Decode)]
+#[cbor(index_only)]
+pub enum FxSide {
+    /// The signal into the insert.
+    #[n(0)]
+    Input,
+    /// The signal out of the insert.
+    #[n(1)]
+    Output,
+}
+
+/// The most spectrum taps of one client ([`crate::Subscribe::spectra`]):
+/// an effect view's before and after.
+pub const CLIENT_SPECTRA: usize = 2;
 
 /// The number of spectrum bands.
 pub const SPECTRUM_BANDS: usize = 61;
@@ -335,9 +357,10 @@ pub struct MeterFrame {
     /// Key 3: the detail meters of the subscribed FX instances that run.
     #[cbor(n(3), default, skip_if = "Vec::is_empty")]
     pub fx: Vec<FxMeters>,
-    /// Key 4: the spectrum of the subscribed tap.
-    #[n(4)]
-    pub spectrum: Option<Spectrum>,
+    /// Key 4: the spectrum of each subscribed tap, in the order of the
+    /// subscription.
+    #[cbor(n(4), default, skip_if = "Vec::is_empty")]
+    pub spectra: Vec<Spectrum>,
     /// Key 5: the meters of every metered tap of the show, in show order,
     /// if the client subscribes to them ([`crate::Subscribe::loudness`]).
     #[cbor(n(5), default, skip_if = "Vec::is_empty")]

@@ -624,12 +624,17 @@ pub fn page(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, data: &PluginFx, edit
 
 /// The page of a plug-in whose editor the engine streams: "Editor |
 /// Parameters", the editor buttons, then the docked editor and the
-/// touch-and-slide fader, or the parameters. A failed open, or an editor
-/// that the stream cannot picture (open on the engine's screen), shows why
-/// and the parameters.
+/// touch-and-slide fader, or the parameters. A failed open, an editor that
+/// the stream cannot picture (open on the engine's screen), or one whose
+/// first picture does not come in [`editor::PICTURE_WAIT`], shows why and
+/// the parameters. "Take over" shows only while a picture says that another
+/// client holds the editor.
 fn streamed(ui: &mut Ui, cx: &mut Cx<'_>, fx: FxId, data: &PluginFx, state: &EditorState) {
-    let control = (cx.mirror.picture())
-        .is_some_and(|picture| picture.shown == Shown::Editor(fx) && picture.control);
+    // Only a picture says who holds the editor: without one, there is
+    // nothing to take over.
+    let held_elsewhere = (cx.mirror.picture()).is_some_and(|picture| {
+        picture.shown == Shown::Editor(fx) && picture.editor().is_some() && !picture.control
+    });
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S8;
         let selected = usize::from(cx.view.plugins.parameters);
@@ -638,8 +643,8 @@ fn streamed(ui: &mut Ui, cx: &mut Cx<'_>, fx: FxId, data: &PluginFx, state: &Edi
         }
         ui.add_space(space::S8);
         let open = match state {
-            EditorState::Open if control => None,
-            EditorState::Open => Some(("Take over", true)),
+            EditorState::Open if held_elsewhere => Some(("Take over", true)),
+            EditorState::Open => None,
             EditorState::OnScreen => Some(("Show editor", true)),
             EditorState::Opening => Some(("Opening editor…", false)),
             _ => Some(("Open editor", true)),
@@ -669,7 +674,7 @@ fn streamed(ui: &mut Ui, cx: &mut Cx<'_>, fx: FxId, data: &PluginFx, state: &Edi
     let reason = match state {
         EditorState::Failed(reason) => Some(reason.as_str()),
         EditorState::OnScreen => Some(
-            "This editor draws in a way that the engine cannot send here (OpenGL or Metal). \
+            "The engine got only a blank picture of this editor, so it cannot send it here. \
              It is open on the engine's screen.",
         ),
         _ => None,
@@ -690,12 +695,30 @@ fn streamed(ui: &mut Ui, cx: &mut Cx<'_>, fx: FxId, data: &PluginFx, state: &Edi
         return;
     }
     match state {
-        EditorState::Open => {
-            editor::docked(ui, cx, Shown::Editor(fx));
-            ui.add_space(space::S8);
-            let params = parameter_list(ui, cx, fx).unwrap_or_default();
-            editor::touch_fader(ui, cx, fx, data, &params, true);
-        }
+        EditorState::Open => match editor::docked(ui, cx, Shown::Editor(fx)) {
+            // The fader works the editor's controls: it shows with the picture only.
+            editor::Docked::Picture => {
+                ui.add_space(space::S8);
+                let params = parameter_list(ui, cx, fx).unwrap_or_default();
+                editor::touch_fader(ui, cx, fx, data, &params, true);
+            }
+            editor::Docked::Waiting => {}
+            editor::Docked::Late => {
+                note(
+                    ui,
+                    &format!(
+                        "The engine sent no picture of the editor in {} s. Close the editor and \
+                         open it again; meanwhile, its parameters are here.",
+                        editor::PICTURE_WAIT
+                    ),
+                    Token::Warn,
+                );
+                ui.add_space(space::S8);
+                if let Some(params) = parameter_list(ui, cx, fx) {
+                    rows(ui, cx, fx, data, &params, true);
+                }
+            }
+        },
         EditorState::Opening => text(ui, "Opening the plug-in's window…", Role::Body, Token::Dim),
         _ => text(
             ui,

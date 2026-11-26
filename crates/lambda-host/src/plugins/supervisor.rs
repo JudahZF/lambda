@@ -357,8 +357,8 @@ struct Plugin {
     /// What the operator asked for the window: open (or to the front), or
     /// close. It starts when the worker's pipe is free.
     want: Option<bool>,
-    /// The window stream cannot picture the open window (macOS: OpenGL or
-    /// Metal): it shows on the engine's screen, until it closes.
+    /// The window stream gets only one flat colour of the open window
+    /// (macOS): it shows on the engine's screen, until it closes.
     on_screen: bool,
     /// When to ask next whether the open window is still open.
     editor_poll: Instant,
@@ -419,6 +419,30 @@ impl Plugin {
             self.unsent.extend(self.values.keys());
         }
         self.restore = false;
+    }
+
+    /// True while the window is open, or opens or closes.
+    fn editor_busy(&self) -> bool {
+        matches!(
+            self.editor,
+            Editor::Opening | Editor::Open | Editor::Closing
+        ) || self.want == Some(true)
+    }
+}
+
+/// Why a window that was open is closed after its worker was replaced.
+const WINDOW_LOST: &str =
+    "The plug-in's worker was replaced, and its window closed with it. Open it again.";
+
+/// A new worker runs `plugins` ([`Plugin::fresh`]). A window that was open
+/// closed with the old worker: the plug-in's page says so.
+fn refresh(plugins: &mut [Plugin]) {
+    for plugin in plugins {
+        let lost = plugin.editor_busy();
+        plugin.fresh();
+        if lost {
+            plugin.editor = Editor::Failed(WINDOW_LOST.to_owned());
+        }
     }
 }
 
@@ -1286,9 +1310,7 @@ impl Supervisor {
         rack.shared.exited.store(false, Ordering::Release);
         rack.shared.running.store(rack.applied, Ordering::Release);
         rack.shared.installed.fetch_add(1, Ordering::AcqRel);
-        for plugin in &mut rack.plugins {
-            plugin.fresh();
-        }
+        refresh(&mut rack.plugins);
         publish(&self.shared, &rack.plugins);
         #[cfg(unix)]
         {
@@ -1350,7 +1372,7 @@ impl Supervisor {
         rack.shared.running.store(rack.applied, Ordering::Release);
         rack.shared.installed.fetch_add(1, Ordering::AcqRel);
         rack.recovery.publish_replacement(replacement, generation);
-        rack.plugins[slots].iter_mut().for_each(Plugin::fresh);
+        refresh(&mut rack.plugins[slots]);
         publish(&self.shared, &rack.plugins);
         #[cfg(unix)]
         {
@@ -1389,7 +1411,7 @@ impl Supervisor {
         segment.request = None;
         segment.blameless = false;
         let slots = segment.slots.clone();
-        rack.plugins[slots].iter_mut().for_each(Plugin::fresh);
+        refresh(&mut rack.plugins[slots]);
         publish(&self.shared, &rack.plugins);
         #[cfg(unix)]
         {
@@ -1415,7 +1437,11 @@ impl Supervisor {
     }
 
     /// Counts a worker failure against the plug-in of a one-plug-in
-    /// segment: a crash if the process exited, else a hang.
+    /// segment: a crash if the process exited, else a hang. A failure while
+    /// the plug-in's window is open is not counted: the window's work shares
+    /// the worker with the audio, and an editor fault is not the plug-in's
+    /// (architecture section 8.9). The window closes with the worker, so
+    /// the next failure counts.
     fn record_failure(&mut self, rack: &Rack, segment: usize, exited: bool) {
         if rack.segments[segment].blameless {
             return;
@@ -1424,9 +1450,17 @@ impl Supervisor {
         let (Some(scanner), 1) = (self.scanner.as_mut(), slots.len()) else {
             return;
         };
-        let Some(entry) = &rack.plugins[slots.start].entry else {
+        let plugin = &rack.plugins[slots.start];
+        let Some(entry) = &plugin.entry else {
             return;
         };
+        if plugin.editor_busy() {
+            let name = entry.plugin.name.clone();
+            self.note(format!(
+                "{name}'s worker was replaced while its window was open: not counted against it"
+            ));
+            return;
+        }
         let kind = if exited {
             PluginFailureKind::WorkerCrash
         } else {
@@ -2687,5 +2721,52 @@ mod tests {
         assert_eq!(failed.unread(), [id]);
         assert!(failed.read(id), "a later read clears it");
         assert!(failed.unread().is_empty());
+    }
+
+    /// Spec (the first Mac report): a window that was open when its worker
+    /// was replaced closed with the worker. The page says why and offers to
+    /// open it again, instead of waiting for a picture that cannot come; a
+    /// closed window stays closed. While it was open, the replacement is not
+    /// counted against the plug-in ([`Supervisor::record_failure`]).
+    #[test]
+    fn a_replaced_worker_says_that_the_open_window_closed() {
+        let plugin = |editor, want| Plugin {
+            fx: FxId::generate(),
+            reference: lambda_model::PluginRef::default(),
+            state: Vec::new(),
+            values: BTreeMap::new(),
+            entry: None,
+            restart: RestartCursor::default(),
+            feedback: Feedback::default(),
+            stale: BTreeSet::new(),
+            read: BTreeMap::new(),
+            failed: FailedReads::default(),
+            complete: true,
+            editor,
+            want,
+            on_screen: false,
+            editor_poll: Instant::now(),
+            preview: 0,
+            unsent: BTreeSet::new(),
+            restore: false,
+            off: false,
+        };
+        let mut plugins = vec![
+            plugin(Editor::Open, None),
+            plugin(Editor::Closed, Some(true)),
+            plugin(Editor::Closed, None),
+        ];
+        assert!(plugins[0].editor_busy() && plugins[1].editor_busy());
+        assert!(!plugins[2].editor_busy());
+        refresh(&mut plugins);
+        let lost = Editor::Failed(WINDOW_LOST.to_owned());
+        assert_eq!(plugins[0].editor, lost);
+        assert_eq!(plugins[1].editor, lost);
+        assert_eq!(plugins[2].editor, Editor::Closed);
+        assert!(
+            plugins
+                .iter()
+                .all(|plugin| !plugin.editor_busy() && !plugin.complete)
+        );
     }
 }

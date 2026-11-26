@@ -350,7 +350,7 @@ fn meters_and_the_analyser_leave_the_render_bit_identical() {
                 },
                 cue: all,
                 outputs: all,
-                spectrum: Some(tap),
+                spectra: vec![tap],
                 loudness: all,
                 goniometer: all.then_some(metered[0]),
                 ..Subscribe::default()
@@ -369,7 +369,7 @@ fn meters_and_the_analyser_leave_the_render_bit_identical() {
         assert!(frame.fx.iter().any(|fx| !fx.values.is_empty()));
         assert!(frame.cue.iter().all(|peak| peak.is_finite()));
         assert_eq!(frame.outputs.len(), usize::from(OUTPUTS));
-        let spectrum = frame.spectrum.expect("a spectrum");
+        let spectrum = frame.spectra.first().expect("a spectrum");
         assert!(spectrum.bands.iter().any(|band| band.is_finite()));
         let taps: Vec<LoudnessTap> = frame.loudness.iter().map(|meter| meter.tap).collect();
         assert_eq!(taps, metered);

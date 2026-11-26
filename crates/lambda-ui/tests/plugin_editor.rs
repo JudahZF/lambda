@@ -293,8 +293,8 @@ fn a_failed_editor_shows_the_parameters_and_the_screen_mode_has_the_fader() {
     );
 }
 
-/// Spec (macOS): an editor that the stream cannot picture (OpenGL or
-/// Metal) is open on the engine's screen. The page says so in words, shows
+/// Spec (macOS): an editor that the stream cannot picture (only a blank
+/// picture came) is open on the engine's screen. The page says so in words, shows
 /// no picture, lists the parameters, and has "Show editor", which brings
 /// the window to the front there, and "Close editor".
 #[test]
@@ -312,6 +312,38 @@ fn an_editor_on_the_engines_screen_says_so_and_lists_the_parameters() {
             .contains(&PluginRequest::OpenEditor(id)),
         "to the front on the engine's screen"
     );
+}
+
+/// Spec (the first Mac report): an open editor whose picture does not come
+/// waits a set time, then says why and lists the parameters. While no
+/// picture shows, there is nothing to take over (this client opened it) and
+/// no touch-and-slide fader stands in for the editor.
+#[test]
+fn an_editor_without_a_picture_stops_waiting_and_lists_the_parameters() {
+    let (show, id) = plugin_show();
+    let fake = FakeLink::new(show);
+    fake.set_editors(Some(EditorMode::Stream));
+    let mut ui = Harness::new(&fake);
+    ui.frames(4);
+    ui.app.view_mut().select(StripRef::Channel(VOX));
+    ui.app.view_mut().insert = Some(1);
+    ui.open(Screen::Strip);
+    live(&fake, id, EditorState::Open, Some(1));
+    let painted = ui.frames(4);
+    assert!(shows(&painted, "Waiting for the editor's picture…"));
+    assert!(!shows(&painted, "Take over"), "this client opened it");
+    assert!(!contains(&painted, "Touch a control"), "no fader");
+    assert!(!shows(&painted, "-12.0 dB"), "no fader");
+
+    ui.time += 6.0;
+    let painted = ui.frames(2);
+    assert!(!shows(&painted, "Waiting for the editor's picture…"));
+    assert!(contains(
+        &painted,
+        "The engine sent no picture of the editor in 5 s."
+    ));
+    assert!(contains(&painted, "Threshold") && contains(&painted, "Mix"));
+    assert!(shows(&painted, "Close editor") && !shows(&painted, "Take over"));
 }
 
 /// The report of a host with a Windows plug-in VM that is ready.

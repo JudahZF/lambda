@@ -387,10 +387,10 @@ impl Driver {
             fx: inserts.to_vec(),
             cue: true,
             outputs: true,
-            spectrum: Some(SpectrumTap::Strip(
+            spectra: vec![SpectrumTap::Strip(
                 StripRef::Channel(channel),
                 MeterTap::PreFader,
-            )),
+            )],
             listen: inserts.last().copied(),
             loudness: true,
             goniometer: Some(metered(channel)),
@@ -443,10 +443,8 @@ impl Driver {
                     .fx
                     .iter()
                     .any(|fx| fx.fx == first && fx.input.iter().any(|db| db.is_finite()));
-                spectrum |= frame
-                    .spectrum
-                    .as_ref()
-                    .is_some_and(|spectrum| spectrum.bands.iter().any(|band| band.is_finite()));
+                spectrum |= (frame.spectra.iter())
+                    .any(|spectrum| spectrum.bands.iter().any(|band| band.is_finite()));
                 loud |= frame.loudness.iter().any(|meter| {
                     meter.tap == metered(channel) && meter.true_peak.iter().any(|db| db.is_finite())
                 });

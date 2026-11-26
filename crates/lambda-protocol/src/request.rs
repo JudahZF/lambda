@@ -74,9 +74,11 @@ pub struct Subscribe {
     /// Key 6: true for the output meters.
     #[cbor(n(6), default, skip_if = "std::ops::Not::not")]
     pub outputs: bool,
-    /// Key 7: the tap whose spectrum the client wants ([`crate::Spectrum`]).
-    #[n(7)]
-    pub spectrum: Option<SpectrumTap>,
+    /// Key 7: the taps whose spectra the client wants
+    /// ([`crate::Spectrum`]), at most [`crate::CLIENT_SPECTRA`]: an effect
+    /// view's before and after. The engine reads no more than that.
+    #[cbor(n(7), default, skip_if = "Vec::is_empty")]
+    pub spectra: Vec<SpectrumTap>,
     /// Key 8: key listen: the FX instance whose side-chain key, after its
     /// key filter, the client hears on the cue bus in place of the solos.
     /// For the view of that instance. The engine takes the listen of the

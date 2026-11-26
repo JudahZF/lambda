@@ -65,7 +65,7 @@ struct Metered {
     strips: Vec<StripRef>,
     cue_and_outputs: bool,
     fx: Option<FxId>,
-    spectrum: Option<SpectrumTap>,
+    spectra: Vec<SpectrumTap>,
     listen: Option<FxId>,
     loudness: bool,
     goniometer: Option<LoudnessTap>,
@@ -424,9 +424,10 @@ impl Session {
             fx: watch
                 .filter(|_| support.is_some_and(|support| support.fx))
                 .map(|watch| watch.fx),
-            spectrum: watch
+            spectra: watch
                 .filter(|_| support.is_some_and(|support| support.spectrum_taps > 0))
-                .and_then(|watch| watch.spectrum),
+                .map(|watch| watch.spectra.iter().flatten().copied().collect())
+                .unwrap_or_default(),
             listen: self
                 .listen
                 .filter(|_| support.is_some_and(|support| support.cue_and_outputs)),
@@ -452,7 +453,7 @@ impl Session {
             fx: metered.fx.into_iter().collect(),
             cue: metered.cue_and_outputs,
             outputs: metered.cue_and_outputs,
-            spectrum: metered.spectrum,
+            spectra: metered.spectra.clone(),
             listen: metered.listen,
             loudness: metered.loudness,
             goniometer: metered.goniometer,

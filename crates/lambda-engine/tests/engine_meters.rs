@@ -28,8 +28,9 @@ use lambda_model::{
     SourceSide, StripRef, Tap,
 };
 use lambda_protocol::{
-    EngineMessage, Failure, FxMeters, LoudnessAction, LoudnessMeter, LoudnessRequest, MeterFrame,
-    MeterTap, Request, Response, SPECTRUM_BANDS, SpectrumTap, Subscribe, TapLimit, Transaction,
+    EngineMessage, Failure, FxMeters, FxSide, LoudnessAction, LoudnessMeter, LoudnessRequest,
+    MeterFrame, MeterTap, Request, Response, SPECTRUM_BANDS, SpectrumTap, Subscribe, TapLimit,
+    Transaction,
 };
 
 const BLOCK: u16 = 64;
@@ -175,10 +176,11 @@ fn detail_meters_arrive_only_when_subscribed_and_agree_with_the_audio() {
     for frame in &plain {
         assert_eq!(frame.strips.len(), 1);
         assert!(frame.fx.is_empty() && frame.cue.is_empty() && frame.outputs.is_empty());
-        assert!(frame.spectrum.is_none());
+        assert!(frame.spectra.is_empty());
     }
 
     let tap = SpectrumTap::Strip(vox, MeterTap::Input);
+    let comp_out = SpectrumTap::Fx(fixture.comp, FxSide::Output);
     subscribe(
         &mut offline,
         client,
@@ -187,7 +189,7 @@ fn detail_meters_arrive_only_when_subscribed_and_agree_with_the_audio() {
             fx: vec![fixture.comp],
             cue: true,
             outputs: true,
-            spectrum: Some(tap),
+            spectra: vec![tap, comp_out],
             ..Subscribe::default()
         },
     );
@@ -234,7 +236,12 @@ fn detail_meters_arrive_only_when_subscribed_and_agree_with_the_audio() {
         near(*peak, tail_peak_db(&output, 1 + side, window), 0.02, "cue");
     }
 
-    let spectrum = frame.spectrum.expect("the spectrum");
+    let [spectrum, after_comp] = frame.spectra.as_slice() else {
+        panic!("two spectra: {:?}", frame.spectra);
+    };
+    // The tap out of the compressor reads the sine as it leaves it.
+    assert_eq!(after_comp.tap, comp_out);
+    near(after_comp.bands[34], after[0], 0.1, "1 kHz after");
     assert_eq!(spectrum.tap, tap);
     assert_eq!(spectrum.refused, None);
     assert_eq!(spectrum.bands.len(), SPECTRUM_BANDS);
@@ -256,7 +263,7 @@ fn detail_meters_arrive_only_when_subscribed_and_agree_with_the_audio() {
     );
     offline.render(&sine(57_600, 0.1));
     for frame in frames(offline.take_messages(), client) {
-        assert!(frame.fx.is_empty() && frame.spectrum.is_none());
+        assert!(frame.fx.is_empty() && frame.spectra.is_empty());
     }
 }
 
@@ -273,12 +280,11 @@ fn a_fifth_spectrum_tap_is_refused_until_a_slot_frees() {
         SpectrumTap::Cue,
     ];
     for (id, tap) in (1..).zip(taps) {
-        let spectrum = Some(tap);
         subscribe(
             &mut offline,
             ClientId(id),
             Subscribe {
-                spectrum,
+                spectra: vec![tap],
                 ..Subscribe::default()
             },
         );
@@ -288,7 +294,7 @@ fn a_fifth_spectrum_tap_is_refused_until_a_slot_frees() {
         &mut offline,
         ClientId(6),
         Subscribe {
-            spectrum: Some(taps[0]),
+            spectra: vec![taps[0]],
             ..Subscribe::default()
         },
     );
@@ -298,7 +304,7 @@ fn a_fifth_spectrum_tap_is_refused_until_a_slot_frees() {
         let frame = frames(messages.clone(), ClientId(id))
             .pop()
             .expect("a meter frame");
-        let spectrum = frame.spectrum.expect("a spectrum entry");
+        let spectrum = frame.spectra.into_iter().next().expect("a spectrum entry");
         assert_eq!(spectrum.tap, tap);
         if id == 5 {
             assert_eq!(
@@ -320,14 +326,14 @@ fn a_fifth_spectrum_tap_is_refused_until_a_slot_frees() {
     subscribe(&mut offline, ClientId(1), Subscribe::default());
     offline.render(&sine(0, 0.05));
     let frame = frames(offline.take_messages(), ClientId(5)).pop();
-    let refused = frame.and_then(|frame| frame.spectrum?.refused);
+    let refused = frame.and_then(|frame| frame.spectra.first()?.refused);
     assert!(refused.is_some(), "the shared tap keeps its slot");
     offline.client(ClientId(6), Request::Subscribe(Subscribe::default()));
     offline.render(&sine(0, 0.05));
     let frame = frames(offline.take_messages(), ClientId(5))
         .pop()
         .expect("a meter frame");
-    let spectrum = frame.spectrum.expect("a spectrum entry");
+    let spectrum = frame.spectra.into_iter().next().expect("a spectrum entry");
     assert_eq!(spectrum.refused, None);
     assert_eq!(spectrum.bands.len(), SPECTRUM_BANDS);
 }

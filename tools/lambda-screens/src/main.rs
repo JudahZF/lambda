@@ -88,7 +88,6 @@ struct Rig {
     ctx: egui::Context,
     app: LambdaApp,
     fake: FakeLink,
-    show: lambda_model::Show,
     ids: fixture::Ids,
     host: HostState,
     size: Vec2,
@@ -107,7 +106,7 @@ struct Rig {
 impl Rig {
     fn new(variant: &Variant) -> Self {
         let (show, ids) = fixture::show();
-        let fake = fixture::engine(show.clone());
+        let fake = fixture::engine(show);
         fixture::set_clients(&fake, ids.mon);
         let ctx = egui::Context::default();
         let app = LambdaApp::new(&ctx, Box::new(fake.clone()), None)
@@ -116,7 +115,6 @@ impl Rig {
             ctx,
             app,
             fake,
-            show,
             ids,
             host: HostState {
                 notices: vec![HostNotice {
@@ -150,7 +148,8 @@ impl Rig {
     /// Runs one frame with `events`, with the meters of this instant.
     fn frame(&mut self, events: Vec<Event>) {
         self.time += 1.0 / 30.0;
-        self.fake.send_meters(fixture::meters(&self.show));
+        self.fake
+            .send_meters(fixture::meters(&self.fake.show(), self.time));
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
             time: Some(self.time),
@@ -260,6 +259,11 @@ impl Rig {
     fn open(&mut self, screen: Screen) {
         self.app.view_mut().screen = screen;
         self.frames(4);
+        // An effect editor's live displays fill over their history: five
+        // seconds of meter frames, as an operator sees after a moment.
+        if screen == Screen::Strip && self.app.view_mut().insert.is_some() {
+            self.frames(150);
+        }
     }
 
     fn overlay(&mut self, screen: Screen, overlay: Overlay) {

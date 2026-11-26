@@ -24,7 +24,7 @@ use std::sync::Arc;
 use egui::{Align2, Id, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use lambda_dsp::{ParamGroup, Response};
 use lambda_model::{FxId, FxInstance, FxKind, ParamDesc, ParamId, ParamKind, SampleRate, Unit};
-use lambda_protocol::{MeterTap, SpectrumTap, spectrum_band_hz};
+use lambda_protocol::{FxSide, SpectrumTap, spectrum_band_hz};
 
 use super::{
     Controls, Group, ROW_GAP, STACK, beside_meters, curve_key, drag_by, drag_set_all, find, flow,
@@ -346,6 +346,30 @@ fn graph_part(
     if let Some(full) = &curves.full_range {
         graph.paint_curve(ui, curve(full).into_iter(), Token::Dim.hairline());
     }
+    let live = live_response(cx, fx, bands, values, rate);
+    ui.data_mut(|data| data.insert_temp(live_id(fx.id), live.clone()));
+    if let Some(live) = live {
+        let points: Vec<Pos2> = (live.iter().enumerate())
+            .map(|(index, db)| graph.at(point_place(index), GAIN.fraction(*db)))
+            .collect();
+        ui.painter()
+            .with_clip_rect(graph.rect)
+            .add(egui::Shape::dashed_line(
+                &points,
+                Stroke::new(1.5, Token::Warn.color()),
+                4.0,
+                3.0,
+            ));
+        paint_text(
+            ui,
+            graph.rect.left_top() + Vec2::new(space::S24 + space::S6, space::S4),
+            Align2::LEFT_TOP,
+            "Live: the dynamic bands now (dashed)",
+            Role::Label,
+            Token::Dim,
+            graph.rect.width() / 2.0,
+        );
+    }
     let main = if fx.bypass { Token::Dim } else { Token::Text };
     graph.paint_curve(
         ui,
@@ -372,20 +396,79 @@ fn graph_part(
     selected
 }
 
-/// The analyser behind a frequency graph: the spectrum of the strip that
-/// holds `fx`, after its inserts, when the engine sends it. A refused tap
-/// shows as a quiet word.
+/// The live whole response of a dynamic EQ: each band's gain plus the gain
+/// change that the engine meters for it now. `None` when no band changes
+/// (by 0.05 dB or more) or the kind has no such meters.
+fn live_response(
+    cx: &Cx<'_>,
+    fx: &FxInstance,
+    bands: &[Band],
+    values: &[(ParamId, f32)],
+    rate: SampleRate,
+) -> Option<Vec<f32>> {
+    let levels = cx.mirror.fx_levels(fx.id)?;
+    let mut live = values.to_vec();
+    let mut moved = false;
+    for band in bands {
+        let (Some(id), Some(gain)) = (band.change, band.gain) else {
+            continue;
+        };
+        let Some(change) = levels
+            .value(id, cx.now)
+            .filter(|change| change.abs() >= 0.05)
+        else {
+            continue;
+        };
+        if let Some((_, value)) = live.iter_mut().find(|(param, _)| *param == gain.id) {
+            *value += change;
+            moved = true;
+        }
+    }
+    if !moved {
+        return None;
+    }
+    let response = Response::new(fx.kind, live.iter().copied(), rate)?;
+    Some(
+        (0..POINTS)
+            .map(|index| response.db(point_hz(index)))
+            .collect(),
+    )
+}
+
+fn live_id(fx: FxId) -> Id {
+    Id::new(("fx-live-drawn", fx))
+}
+
+/// The live response that the view of `fx` drew last, in dB at each curve
+/// point; `None` while no dynamic band moves.
+pub fn drawn_live(ctx: &egui::Context, fx: FxId) -> Option<Vec<f32>> {
+    ctx.data(|data| data.get_temp(live_id(fx))).flatten()
+}
+
+/// The levels of the analyser that the view of `fx` drew last: into the
+/// insert and out of it, one per band, in dB (empty while the engine
+/// sends none).
+pub fn drawn_spectrum(ctx: &egui::Context, fx: FxId) -> (Vec<f32>, Vec<f32>) {
+    ctx.data(|data| data.get_temp(Id::new(("fx-spectrum-drawn", fx))))
+        .unwrap_or_default()
+}
+
+/// The analyser behind a frequency graph, while it is on: the spectrum
+/// into the insert as a dim area, the spectrum out of it as a line, and
+/// each band's held peak (1.5 s, then falling) as a tick, with a legend in
+/// words. Each reading falls at 20 dB a second. A refused tap shows as a
+/// quiet word.
 pub(super) fn analyser(ui: &Ui, cx: &Cx<'_>, fx: &FxInstance, graph: &Graph) {
-    let Some(strip) = cx.mirror.show().and_then(|show| show.fx_owner(fx.id)) else {
+    if !super::analyser_on(ui, fx) {
         return;
-    };
-    let Some(spectrum) = cx
-        .mirror
-        .spectrum(SpectrumTap::Strip(strip, MeterTap::PreFader))
-    else {
-        return;
-    };
-    if spectrum.refused.is_some() {
+    }
+    let tap = |side| cx.mirror.spectrum(SpectrumTap::Fx(fx.id, side));
+    let (before, after) = (tap(FxSide::Input), tap(FxSide::Output));
+    if [before, after]
+        .into_iter()
+        .flatten()
+        .any(|spectrum| spectrum.refused.is_some())
+    {
         paint_text(
             ui,
             graph.rect.right_top() + Vec2::new(-space::S6, space::S4),
@@ -397,13 +480,70 @@ pub(super) fn analyser(ui: &Ui, cx: &Cx<'_>, fx: &FxInstance, graph: &Graph) {
         );
         return;
     }
-    for (band, peak) in (0u8..).zip(&spectrum.bands) {
-        let centre = spectrum_band_hz(band);
-        let left = graph.x.fraction(centre / ANALYSER_HALF_BAND);
-        let right = graph.x.fraction(centre * ANALYSER_HALF_BAND);
-        let top = ANALYSER.fraction(peak.level(cx.now));
-        graph.paint_bar(ui, left, right, top, Token::SegmentOff);
+    let levels = |spectrum: Option<&crate::mirror::SpectrumLevels>| -> Vec<f32> {
+        spectrum.map_or_else(Vec::new, |spectrum| {
+            spectrum
+                .bands
+                .iter()
+                .map(|peak| peak.level(cx.now))
+                .collect()
+        })
+    };
+    let (into, out) = (levels(before), levels(after));
+    ui.data_mut(|data| {
+        data.insert_temp(
+            Id::new(("fx-spectrum-drawn", fx.id)),
+            (into.clone(), out.clone()),
+        );
+    });
+    if into.is_empty() && out.is_empty() {
+        return;
     }
+    let place = |band: usize| {
+        let centre = spectrum_band_hz(u8::try_from(band).unwrap_or(u8::MAX));
+        (
+            graph.x.fraction(centre / ANALYSER_HALF_BAND),
+            graph.x.fraction(centre * ANALYSER_HALF_BAND),
+            graph.x.fraction(centre),
+        )
+    };
+    let shade = Token::SegmentOff.color().gamma_multiply(0.6);
+    let painter = ui.painter().with_clip_rect(graph.rect);
+    for (band, db) in into.iter().enumerate() {
+        let (left, right, _) = place(band);
+        let top = ANALYSER.fraction(*db).clamp(0.0, 1.0);
+        painter.rect_filled(
+            egui::Rect::from_min_max(graph.at(left, top), graph.at(right, 0.0)),
+            0.0,
+            shade,
+        );
+    }
+    let line = out.iter().enumerate().map(|(band, db)| {
+        let (_, _, centre) = place(band);
+        (centre, ANALYSER.fraction(db.max(ANALYSER.min)).max(0.0))
+    });
+    graph.paint_curve(ui, line, Stroke::new(1.0, Token::Dim.color()));
+    if let Some(after) = after {
+        for (band, peak) in after.bands.iter().enumerate() {
+            let held = peak.held(cx.now);
+            if held <= ANALYSER.min {
+                continue;
+            }
+            let (left, right, _) = place(band);
+            let y = graph.at(0.0, ANALYSER.fraction(held)).y;
+            let (left, right) = (graph.at(left, 0.0).x, graph.at(right, 0.0).x);
+            painter.hline(left..=right, y, Stroke::new(1.0, Token::Faint.color()));
+        }
+    }
+    paint_text(
+        ui,
+        graph.rect.right_top() + Vec2::new(-space::S6, space::S4),
+        Align2::RIGHT_TOP,
+        "Spectrum: in shaded · out line · held peaks ticks",
+        Role::Label,
+        Token::Dim,
+        graph.rect.width() / 2.0,
+    );
 }
 
 /// The level of `points` (a cached curve) at `hz`, between points.

@@ -52,6 +52,7 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
         part: 1,
         detector: None,
         editable,
+        history: (&[], 0.0),
     });
     let width = ui.available_width();
     let meters = meter_width(ui, fx);

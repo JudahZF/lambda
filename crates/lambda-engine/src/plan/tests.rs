@@ -1375,6 +1375,51 @@ fn meter_slots_copy_stereo_and_read_silence_for_a_missing_tap() {
     assert_eq!(rx.dropped(3), 0);
 }
 
+/// An insert's spectrum taps (architecture section 5.2): a slot that reads
+/// a built-in insert gets the signal just before it and just after it. A
+/// graphic EQ at -6 dB of output on a steady level reads that level on its
+/// input side and half of it on its output side.
+#[test]
+fn an_insert_tap_reads_the_signal_before_and_after_the_insert() {
+    use lambda_protocol::{FxSide, SpectrumTap};
+
+    let mut show = new_show();
+    let strip = add_channel(&mut show, Width::Mono, 0);
+    let output = FxKind::GraphicEq
+        .params()
+        .iter()
+        .find(|desc| desc.key == "output_db");
+    let output = output.expect("the graphic EQ has an output").id.0;
+    let eq = add_fx(&mut show, strip, FxKind::GraphicEq, &[(output, -6.020_6)]);
+    let mut rig = Rig::new(compile(1, &show, plan_config(1, 0), 1, None), 1);
+    let source = |side| {
+        let tap = SpectrumTap::Fx(eq, side);
+        MeterSource::Tap(rig.plan.tap_source(tap).expect("the plan runs the insert"))
+    };
+    let (before, after) = (source(FxSide::Input), source(FxSide::Output));
+    rig.plan.request_meter(0, before, 1);
+    rig.plan.request_meter(1, after, 2);
+    let (mut tx, mut rx) = meter_rings();
+    let mut input = Planar::new(1, usize::from(FRAMES));
+    input.channel_mut(0).fill(0.5);
+    // The output gain settles from its ramp in the first blocks.
+    for _ in 0..64 {
+        assert!(rig.plan.latch_taps(true));
+        rig.block(&input);
+        rig.plan.push_taps(&mut [], &mut tx);
+    }
+    let mut last = |slot: usize| -> f32 {
+        let consumer = rx.ring(slot).expect("a meter slot");
+        let chunk = consumer.read_chunk(consumer.slots()).expect("whole blocks");
+        let (a, b) = chunk.as_slices();
+        let samples = [a, b].concat();
+        chunk.commit_all();
+        *samples.last().expect("a block")
+    };
+    assert!((last(0) - 0.5).abs() < 1e-4, "the level into the insert");
+    assert!((last(1) - 0.25).abs() < 1e-3, "the level out of it: half");
+}
+
 /// A plug-in on a surround bus is a placeholder (decision 8): no rack runs
 /// it and the plan reports it as not running; the same plug-in on a stereo
 /// bus has a rack. A native FX on the surround bus runs one kernel per

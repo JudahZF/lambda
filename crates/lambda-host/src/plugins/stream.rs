@@ -75,7 +75,8 @@ const READY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long a worker's editor may stay one flat colour from its first
 /// picture before the relay takes it as one that the stream cannot
-/// picture (macOS: an editor that draws with OpenGL or Metal).
+/// picture (macOS: the window server gave no picture of it, and the worker's
+/// own copy of the window holds no OpenGL or Metal content).
 const FLAT_LIMIT: Duration = Duration::from_secs(2);
 
 /// How long a write of input to the streamer may block.
@@ -761,8 +762,8 @@ impl Relay {
                     self.unpictured.insert(editor);
                     lock(&self.shared).unpictured.push(fx);
                     lock(&self.shared).notes.push(
-                        "the window stream cannot picture an editor (OpenGL or Metal): it shows \
-                         on the engine's screen"
+                        "the window stream got only one flat colour of an editor for 2 s: it \
+                         shows on the engine's screen"
                             .to_owned(),
                     );
                     continue;
@@ -1143,7 +1144,7 @@ mod tests {
     }
 
     /// Spec (macOS): a worker's editor whose picture stays one flat colour
-    /// for [`FLAT_LIMIT`] cannot be pictured (OpenGL or Metal): the relay
+    /// for [`FLAT_LIMIT`] cannot be pictured: the relay
     /// asks the supervisor to show it on the engine's screen, and answers
     /// no more pictures of it. Before that limit, its picture comes.
     #[test]

@@ -66,7 +66,13 @@ pub enum TapSource {
     Strip(usize, MeterTap),
     /// The cue bus, after the cue level.
     Cue,
+    /// An insert, by the plan's FX index, before it (`false`) or after it
+    /// (`true`).
+    Fx(usize, bool),
 }
+
+/// The bit of an insert's source code: the strip codes stay below it.
+const FX_CODE: u32 = 1 << 30;
 
 impl TapSource {
     /// The source as a non-zero cell value. 0 is "no source".
@@ -75,7 +81,11 @@ impl TapSource {
             Self::Cue => 1,
             Self::Strip(strip, tap) => {
                 let strip = u32::try_from(strip).unwrap_or(u32::MAX / 4);
-                2 + strip.saturating_mul(3) + tap as u32
+                (2 + strip.saturating_mul(3) + tap as u32).min(FX_CODE - 1)
+            }
+            Self::Fx(fx, after) => {
+                let fx = u32::try_from(fx).unwrap_or(u32::MAX / 4);
+                FX_CODE | (fx.saturating_mul(2) + u32::from(after)).min(FX_CODE - 1)
             }
         }
     }

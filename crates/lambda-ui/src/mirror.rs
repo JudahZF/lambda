@@ -280,7 +280,8 @@ pub struct Mirror {
     /// The picture that a page showed in the frame since the session last
     /// took it.
     picture_watch: Cell<Option<Shown>>,
-    spectrum: Option<SpectrumLevels>,
+    /// The spectra of the subscribed taps, in subscription order.
+    spectra: Vec<SpectrumLevels>,
     /// What an effect view asked to meter in the frame since the session
     /// last took it.
     watch: Cell<Option<Watch>>,
@@ -302,13 +303,13 @@ pub struct Mirror {
 }
 
 /// What an open effect view asks to meter: the detail meters of one FX
-/// instance, and the spectrum of a tap.
+/// instance, and the spectra of up to two taps (its before and after).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Watch {
     /// The FX instance.
     pub fx: FxId,
-    /// The tap to analyse, if the view shows an analyser.
-    pub spectrum: Option<SpectrumTap>,
+    /// The taps to analyse, while the view shows an analyser.
+    pub spectra: [Option<SpectrumTap>; lambda_protocol::CLIENT_SPECTRA],
 }
 
 /// The live state of a running plug-in instance that a view watches.
@@ -597,9 +598,7 @@ impl Mirror {
 
     /// The latest spectrum of `tap`.
     pub fn spectrum(&self, tap: SpectrumTap) -> Option<&SpectrumLevels> {
-        self.spectrum
-            .as_ref()
-            .filter(|spectrum| spectrum.tap == tap)
+        self.spectra.iter().find(|spectrum| spectrum.tap == tap)
     }
 
     /// The meters of the metered taps, in show order. Empty before the
@@ -1028,7 +1027,15 @@ impl Mirror {
                 }
             }
         }
-        if let Some(spectrum) = &frame.spectrum {
+        // A tap that the frame no longer has is gone; one that it has
+        // keeps its falling readings.
+        self.spectra.retain(|levels| {
+            frame
+                .spectra
+                .iter()
+                .any(|spectrum| spectrum.tap == levels.tap)
+        });
+        for spectrum in &frame.spectra {
             self.spectrum_frame(spectrum, now);
         }
         if !frame.loudness.is_empty() {
@@ -1038,13 +1045,17 @@ impl Mirror {
     }
 
     fn spectrum_frame(&mut self, spectrum: &Spectrum, now: f64) {
-        let levels = match &mut self.spectrum {
-            Some(levels) if levels.tap == spectrum.tap => levels,
-            slot => slot.insert(SpectrumLevels {
+        let at = (self.spectra.iter()).position(|levels| levels.tap == spectrum.tap);
+        let levels = if let Some(at) = at {
+            &mut self.spectra[at]
+        } else {
+            self.spectra.push(SpectrumLevels {
                 tap: spectrum.tap,
                 bands: Vec::new(),
                 refused: None,
-            }),
+            });
+            let last = self.spectra.len() - 1;
+            &mut self.spectra[last]
         };
         levels.refused = spectrum.refused;
         levels.bands.resize(spectrum.bands.len(), Peak::default());

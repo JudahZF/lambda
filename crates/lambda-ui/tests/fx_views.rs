@@ -12,7 +12,7 @@ use lambda_model::{
     Width,
 };
 use lambda_protocol::{
-    FxMeter, FxMeters, MeterFrame, MeterSupport, MeterTap, Spectrum, SpectrumTap, TapLimit,
+    FxMeter, FxMeters, FxSide, MeterFrame, MeterSupport, Spectrum, SpectrumTap, TapLimit,
 };
 use lambda_ui::screens::fx::{self, dynamics, eq};
 use lambda_ui::{FakeLink, LinkState, Screen};
@@ -188,11 +188,13 @@ fn curve_views_draw_every_kind_of_their_families() {
                             .collect(),
                         plugin: None,
                     }],
-                    spectrum: Some(Spectrum {
-                        tap: SpectrumTap::Strip(strip, MeterTap::PreFader),
-                        bands: vec![f32::NEG_INFINITY; 61],
-                        refused: None,
-                    }),
+                    spectra: [FxSide::Input, FxSide::Output]
+                        .map(|side| Spectrum {
+                            tap: SpectrumTap::Fx(FX, side),
+                            bands: vec![f32::NEG_INFINITY; 61],
+                            refused: None,
+                        })
+                        .into(),
                     ..MeterFrame::default()
                 });
                 ui.frames(2);
@@ -409,29 +411,37 @@ fn a_multiband_crossover_drags_its_frequency() {
 }
 
 /// An open view subscribes to its instance's detail meters, and an EQ to
-/// the spectrum of its strip after the inserts; also after the link comes
-/// back. Closing the view stops both. A refused tap shows as a word. An
-/// engine without the meters gets asked for neither.
+/// the spectra into its insert and out of it; also after the link comes
+/// back. Closing the view stops both, and so does the Analyser switch for
+/// the spectra. A refused tap shows as a word. An engine without the
+/// meters gets asked for neither.
 #[test]
 fn a_view_subscribes_to_its_meters_while_it_shows() {
     let (fake, mut ui) = open(FxKind::Eq4, Some(METERS));
-    let tap = SpectrumTap::Strip(StripRef::Channel(VOX), MeterTap::PreFader);
+    let taps = [FxSide::Input, FxSide::Output].map(|side| SpectrumTap::Fx(FX, side));
     let subscription = fake.subscription().expect("subscribed");
     assert_eq!(subscription.fx, [FX]);
-    assert_eq!(subscription.spectrum, Some(tap));
+    assert_eq!(subscription.spectra, taps);
 
     fake.send_meters(MeterFrame {
-        spectrum: Some(Spectrum {
-            tap,
+        spectra: vec![Spectrum {
+            tap: taps[0],
             bands: Vec::new(),
             refused: Some(TapLimit {
                 needed: 5,
                 available: 4,
             }),
-        }),
+        }],
         ..MeterFrame::default()
     });
     assert!(contains(&ui.frames(2), "Analyser busy"));
+
+    ui.click_text("Analyser");
+    ui.frames(2);
+    let subscription = fake.subscription().expect("subscribed");
+    assert!(subscription.spectra.is_empty(), "the analyser is off");
+    ui.click_text("Analyser");
+    ui.frames(2);
 
     fake.set_state(LinkState::Disconnected);
     ui.frames(2);
@@ -442,16 +452,16 @@ fn a_view_subscribes_to_its_meters_while_it_shows() {
 
     ui.open(Screen::Mixer);
     let subscription = fake.subscription().expect("subscribed");
-    assert!(subscription.fx.is_empty() && subscription.spectrum.is_none());
+    assert!(subscription.fx.is_empty() && subscription.spectra.is_empty());
 
     let (fake, _ui) = open(FxKind::Compressor, Some(METERS));
     let subscription = fake.subscription().expect("subscribed");
     assert_eq!(subscription.fx, [FX]);
-    assert_eq!(subscription.spectrum, None, "no analyser for dynamics");
+    assert!(subscription.spectra.is_empty(), "no analyser for dynamics");
 
     let (fake, ui) = open(FxKind::Eq4, None);
     let subscription = fake.subscription().expect("subscribed");
-    assert!(subscription.fx.is_empty() && subscription.spectrum.is_none());
+    assert!(subscription.fx.is_empty() && subscription.spectra.is_empty());
     assert!(fx::drawn_graph(&ui.ctx, FX, 0).is_some(), "the view works");
 }
 
@@ -874,4 +884,166 @@ fn each_display_names_its_values() {
             );
         }
     }
+}
+
+/// A dynamics view keeps a live history of the meter frames that it gets:
+/// a known frame (input -10 dBFS, output -14 dBFS, 4 dB of reduction, the
+/// detector at -10) gives that sample, the current point in words, and the
+/// held reduction on the GR meter.
+#[test]
+fn a_dynamics_view_draws_its_live_history_and_point() {
+    use lambda_protocol::{FxReduction, StripMeters};
+    let (fake, mut ui) = open(FxKind::Compressor, Some(METERS));
+    let frame = || MeterFrame {
+        strips: vec![StripMeters {
+            strip: StripRef::Channel(VOX),
+            input: vec![-10.0],
+            pre_fader: vec![-14.0],
+            post_fader: vec![-14.0],
+            reduction: vec![FxReduction { fx: FX, db: 4.0 }],
+            automix: None,
+            automix_open: false,
+        }],
+        fx: vec![FxMeters {
+            fx: FX,
+            input: vec![-10.0],
+            output: vec![-14.0],
+            values: vec![FxMeter {
+                id: 1,
+                value: -10.0,
+            }],
+            plugin: None,
+        }],
+        ..MeterFrame::default()
+    };
+    let mut painted = Vec::new();
+    for _ in 0..10 {
+        fake.send_meters(frame());
+        painted = ui.frames(1);
+    }
+    let history = fx::history::drawn(&ui.ctx, FX);
+    assert!(history.len() >= 5, "the history fills: {}", history.len());
+    let last = history.last().expect("a sample");
+    assert!((last.input + 10.0).abs() < 0.1, "input {}", last.input);
+    assert!((last.output + 14.0).abs() < 0.1, "output {}", last.output);
+    assert!(
+        (last.reduction - 4.0).abs() < 0.1,
+        "reduction {}",
+        last.reduction
+    );
+    let curve = dynamics::drawn_transfer(&ui.ctx, FX, 0).expect("the curve");
+    let point = format!("In -10.0 · Out {:.1} dB", curve.at(-10.0));
+    assert!(contains(&painted, &point), "the point in words: {point}");
+    assert!(contains(&painted, "4.0"), "the held reduction");
+}
+
+/// An EQ's analyser draws the spectra that it gets: a known frame into the
+/// insert and out of it reaches the picture band by band. A dynamic EQ
+/// draws its live curve from the band changes: band 1 down 6 dB gives a
+/// dip of 6 dB that the set curve does not have, and no change gives none.
+#[test]
+fn an_eq_view_draws_its_spectra_and_its_live_dynamic_curve() {
+    let (fake, mut ui) = open(FxKind::Eq4, Some(METERS));
+    let input: Vec<f32> = (0..61_u8)
+        .map(|band| -60.0 + f32::from(band) * 0.5)
+        .collect();
+    let output: Vec<f32> = input.iter().map(|db| db - 3.0).collect();
+    let spectra =
+        [(FxSide::Input, &input), (FxSide::Output, &output)].map(|(side, bands)| Spectrum {
+            tap: SpectrumTap::Fx(FX, side),
+            bands: bands.clone(),
+            refused: None,
+        });
+    fake.send_meters(MeterFrame {
+        spectra: spectra.into(),
+        ..MeterFrame::default()
+    });
+    let painted = ui.frames(2);
+    let (into, out) = eq::drawn_spectrum(&ui.ctx, FX);
+    assert_eq!(into.len(), 61);
+    // The readings fall at 20 dB/s from the frame, so allow two frames.
+    for (drawn, sent) in into.iter().zip(&input).chain(out.iter().zip(&output)) {
+        assert!((drawn - sent).abs() < 1.0, "{drawn} for {sent}");
+    }
+    assert!(contains(&painted, "Spectrum: in shaded"), "the legend");
+
+    let (fake, mut ui) = open(FxKind::DynamicEq, Some(METERS));
+    let send = |change: f32| {
+        fake.send_meters(MeterFrame {
+            fx: vec![FxMeters {
+                fx: FX,
+                input: vec![-10.0],
+                output: vec![-10.0],
+                values: vec![FxMeter {
+                    id: 1,
+                    value: change,
+                }],
+                plugin: None,
+            }],
+            ..MeterFrame::default()
+        });
+    };
+    send(0.0);
+    ui.frames(2);
+    assert_eq!(eq::drawn_live(&ui.ctx, FX), None, "no band moves");
+    send(-6.0);
+    let painted = ui.frames(2);
+    let live = eq::drawn_live(&ui.ctx, FX).expect("the live curve");
+    let set = eq::drawn_curves(&ui.ctx, FX).expect("the set curve");
+    let dip = (live.iter().zip(&set.whole))
+        .map(|(live, set)| live - set)
+        .fold(0.0, f32::min);
+    assert!((dip + 6.0).abs() < 0.5, "the dip {dip}");
+    assert!(
+        contains(&painted, "Live: the dynamic bands now"),
+        "the words"
+    );
+}
+
+/// A delay view lights each repeat with the level that it carries now: a
+/// steady input at -10 dBFS gives the first repeat (350 ms) an inner bar
+/// up to -10 on the display's level axis, once the history holds 350 ms.
+#[test]
+fn a_delay_view_lights_its_repeats_from_the_input() {
+    use lambda_ui::theme::Token;
+    let (fake, mut ui) = open(FxKind::Delay, Some(METERS));
+    let send = || {
+        fake.send_meters(MeterFrame {
+            fx: vec![FxMeters {
+                fx: FX,
+                input: vec![-10.0],
+                output: vec![-12.0],
+                values: Vec::new(),
+                plugin: None,
+            }],
+            ..MeterFrame::default()
+        });
+    };
+    // The accent rectangles in the display (the controls have their own).
+    let lit = |shapes: &[Shape], display: Rect| -> Vec<Rect> {
+        (shapes.iter())
+            .filter_map(|shape| match shape {
+                Shape::Rect(rect) if rect.fill == Token::Accent.color() => Some(rect.rect),
+                _ => None,
+            })
+            .filter(|rect| display.contains_rect(*rect))
+            .collect()
+    };
+    send();
+    let shapes = frame_shapes(&mut ui);
+    let graph = fx::drawn_graph(&ui.ctx, FX, 0).expect("the display");
+    assert!(lit(&shapes, graph.rect).is_empty(), "no history yet");
+    let mut shapes = Vec::new();
+    for _ in 0..40 {
+        send();
+        shapes = frame_shapes(&mut ui);
+    }
+    let graph = fx::drawn_graph(&ui.ctx, FX, 0).expect("the display");
+    let first = graph.point(350.0, -10.0);
+    let bars = lit(&shapes, graph.rect);
+    assert!(
+        bars.iter()
+            .any(|bar| (bar.center().x - first.x).abs() < 1.0 && (bar.top() - first.y).abs() < 1.0),
+        "the first repeat at {first:?} in {bars:?}"
+    );
 }

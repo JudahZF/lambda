@@ -32,10 +32,11 @@ use lambda_model::{
     StripRef,
 };
 
+use super::history::{self, Sample};
 use super::{
     Controls, STACK, beside_meters, curve_key, drag_by, drag_set, find, flow, flow_height, groups,
-    in_group, keep_graph, level_text, meter_column, meter_width, modifiers, rate, reset, value_of,
-    values,
+    highest, in_group, keep_graph, level_text, meter_column, meter_width, modifiers, rate,
+    reduction, reset, value_of, values,
 };
 use crate::app::Cx;
 use crate::screens::notice::object_name;
@@ -44,7 +45,7 @@ use crate::theme::graph::{Axis, Graph, HANDLE, HandleLook, paint_handle};
 use crate::theme::widgets::{
     galley, list_row, note, paint_state, paint_text, picker, popover, popover_title, toggle,
 };
-use crate::theme::{LINE, ROW, Role, Token, space};
+use crate::theme::{LINE, ROW, Role, Token, radius, space};
 
 /// The number of points of a cached curve, 1 dB apart.
 pub const POINTS: usize = 101;
@@ -162,6 +163,21 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
     }
     let controls = Controls::new(ui, fx, &values, editable);
     let groups = groups(fx.kind.params().iter(), None);
+    let levels = cx.mirror.fx_levels(fx.id);
+    let samples = history::record(
+        ui,
+        fx.id,
+        Sample {
+            time: cx.now,
+            input: highest(cx, levels.map_or(&[][..], |levels| levels.input.as_slice())),
+            output: highest(
+                cx,
+                levels.map_or(&[][..], |levels| levels.output.as_slice()),
+            ),
+            reduction: reduction(cx, fx),
+            open: meter("open").map(|open| open >= 0.5),
+        },
+    );
     let Some(curve) = cached(ui, (fx.id, 0), fx.kind, 0, &values, rate(cx)) else {
         beside_meters(ui, cx, &controls, &groups, &words);
         return;
@@ -174,6 +190,7 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
         part: 0,
         detector,
         editable,
+        history: (&samples, cx.now),
     };
     let width = ui.available_width();
     let meters = meter_width(ui, fx);
@@ -215,6 +232,23 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
             flow(ui, cx, &controls, &groups);
         });
     });
+}
+
+/// Words on a graph at `at`, over a box of the graph's base colour so a
+/// trace under them does not cross them.
+/// Returns the rectangle of the box.
+fn boxed(ui: &Ui, at: Pos2, align: Align2, words: &str, token: Token, width: f32) -> Rect {
+    let galley = galley(ui, words, Role::Label, token, width);
+    let rect = align
+        .anchor_size(at, galley.size())
+        .expand2(Vec2::new(space::S4, 1.0));
+    ui.painter().rect_filled(
+        rect,
+        radius::SMALL,
+        Token::Base.color().gamma_multiply(0.85),
+    );
+    paint_text(ui, at, align, words, Role::Label, token, width);
+    rect
 }
 
 /// The limiter's detected peak (`detected_peak_db`) with its name: `True
@@ -376,6 +410,9 @@ pub(super) struct TransferGraph<'a> {
     /// The detector level, in dBFS.
     pub(super) detector: Option<f32>,
     pub(super) editable: bool,
+    /// The live level history behind the curve ([`history`]) and now; an
+    /// empty one draws none.
+    pub(super) history: (&'a [Sample], f64),
 }
 
 impl TransferGraph<'_> {
@@ -392,6 +429,7 @@ impl TransferGraph<'_> {
         keep_graph(ui, fx.id, self.part, graph);
         graph.paint_frame(ui, &LEVEL_MARKS, &LEVEL_MARKS, None);
         let curve = self.curve;
+        self.paint_history(ui, &graph);
         self.knee(ui, &graph);
         ui.painter().with_clip_rect(rect).add(Shape::dashed_line(
             &[
@@ -458,11 +496,7 @@ impl TransferGraph<'_> {
             }
         }
         if let Some(db) = self.detector.filter(|db| *db >= LEVEL.min) {
-            let db = db.min(LEVEL.max);
-            let center = graph.point(db, curve.at(db));
-            let painter = ui.painter().with_clip_rect(rect);
-            painter.circle_filled(center, DOT, Token::Text.color());
-            painter.circle_stroke(center, DOT, Token::Base.hairline());
+            self.paint_point(ui, &graph, db.min(LEVEL.max));
         }
         let mut y = rect.top() + space::S6 + LINE / 2.0;
         for (dot, word) in words {
@@ -470,9 +504,133 @@ impl TransferGraph<'_> {
                 .size()
                 .x;
             let x = rect.right() - width - space::S16 - space::S6;
+            let back = Rect::from_min_max(
+                Pos2::new(x - space::S4, y - LINE / 2.0),
+                Pos2::new(rect.right() - space::S4, y + LINE / 2.0),
+            );
+            ui.painter().rect_filled(
+                back,
+                radius::SMALL,
+                Token::Base.color().gamma_multiply(0.85),
+            );
             paint_state(ui, x, y, *dot, word, Token::Text, rect.width() / 2.0);
-            y += LINE;
+            y += LINE + space::S2;
         }
+    }
+
+    /// The level history behind the curve, on the same level scale: the
+    /// input as a shaded area, the output as a line, the gain reduction as
+    /// a line down from the top, a gate's open time as a bar along the
+    /// foot; time runs right to left over [`history::SPAN`] seconds. A
+    /// legend says which is which.
+    fn paint_history(&self, ui: &Ui, graph: &Graph) {
+        let (samples, now) = self.history;
+        if samples.len() < 2 {
+            return;
+        }
+        let rect = graph.rect;
+        let painter = ui.painter().with_clip_rect(rect);
+        #[allow(clippy::cast_possible_truncation, reason = "a few seconds")]
+        let span = history::SPAN as f32;
+        let x = |time: f64| {
+            #[allow(clippy::cast_possible_truncation, reason = "a few seconds")]
+            let ago = (now - time) as f32;
+            rect.right() - rect.width() * ago / span
+        };
+        let y = |db: f32| graph.point(LEVEL.min, db.clamp(LEVEL.min, LEVEL.max)).y;
+        // The input as an area: each sample's level to the next sample.
+        let shade = Token::SegmentOff.color().gamma_multiply(0.7);
+        for pair in samples.windows(2) {
+            let (left, right) = (x(pair[0].time), x(pair[1].time) + 0.5);
+            if pair[0].input > LEVEL.min {
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        Pos2::new(left, y(pair[0].input)),
+                        Pos2::new(right, rect.bottom()),
+                    ),
+                    0.0,
+                    shade,
+                );
+            }
+            if pair[0].open == Some(true) {
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        Pos2::new(left, rect.bottom() - 4.0),
+                        Pos2::new(right, rect.bottom()),
+                    ),
+                    0.0,
+                    Token::Success.color().gamma_multiply(0.7),
+                );
+            }
+        }
+        let output: Vec<Pos2> = (samples.iter())
+            .map(|sample| Pos2::new(x(sample.time), y(sample.output)))
+            .collect();
+        painter.add(Shape::line(output, Stroke::new(1.0, Token::Dim.color())));
+        let per_db = rect.height() / (LEVEL.max - LEVEL.min);
+        let reduction: Vec<Pos2> = (samples.iter())
+            .map(|sample| Pos2::new(x(sample.time), rect.top() + sample.reduction * per_db))
+            .collect();
+        if samples.iter().any(|sample| sample.reduction > 0.05) {
+            painter.add(Shape::line(
+                reduction,
+                Stroke::new(1.5, Token::Warn.color()),
+            ));
+        }
+        let gate = if samples.iter().any(|sample| sample.open.is_some()) {
+            "GR from the top · foot bar: open"
+        } else {
+            "GR from the top"
+        };
+        // Two short lines, so that a small graph shows them whole.
+        let at = rect.left_bottom() + Vec2::new(space::S24, -space::S16 - space::S6);
+        let width = rect.width() - space::S24 - space::S4;
+        let line = boxed(ui, at, Align2::LEFT_BOTTOM, gate, Token::Dim, width);
+        let above = Pos2::new(at.x, line.top() - 2.0);
+        let words = "Last 5 s: in shaded · out line";
+        boxed(ui, above, Align2::LEFT_BOTTOM, words, Token::Dim, width);
+    }
+
+    /// The current point of the curve at input `db`: the curve up to it in
+    /// the accent, the dot, lines to both axes and its levels in words.
+    fn paint_point(&self, ui: &Ui, graph: &Graph, db: f32) {
+        let rect = graph.rect;
+        let output = self.curve.at(db);
+        let center = graph.point(db, output);
+        let painter = ui.painter().with_clip_rect(rect);
+        let lit = (0..POINTS)
+            .map(|index| (point_db(index), self.curve.output[index]))
+            .take_while(|(input, _)| *input <= db)
+            .map(|(input, out)| (LEVEL.fraction(input), LEVEL.fraction(out)));
+        graph.paint_curve(ui, lit, Stroke::new(2.5, Token::Accent.color()));
+        for line in [
+            [center, Pos2::new(center.x, rect.bottom())],
+            [center, Pos2::new(rect.left(), center.y)],
+        ] {
+            painter.add(Shape::dashed_line(
+                &line,
+                Token::Accent.hairline(),
+                3.0,
+                3.0,
+            ));
+        }
+        painter.circle_filled(center, DOT, Token::Text.color());
+        painter.circle_stroke(center, DOT, Token::Base.hairline());
+        let words = format!("In {db:.1} · Out {}", level_text(output));
+        // On the side with more room, as wide as that room.
+        let (align, offset, room) = if center.x > rect.center().x {
+            (Align2::RIGHT_BOTTOM, -space::S6, center.x - rect.left())
+        } else {
+            (Align2::LEFT_BOTTOM, space::S6, rect.right() - center.x)
+        };
+        boxed(
+            ui,
+            center + Vec2::new(offset, -space::S6),
+            align,
+            &words,
+            Token::Text,
+            room - space::S6 * 2.0,
+        );
     }
 
     /// The knee as a band around the threshold: the levels where the curve

@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 egui.workspace = true
+lambda-dsp.workspace = true
 lambda-model.workspace = true
 lambda-protocol.workspace = true
 lambda-ui.workspace = true

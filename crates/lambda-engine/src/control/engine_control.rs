@@ -130,7 +130,9 @@ struct Client {
     fx: Vec<FxId>,
     cue: bool,
     outputs: bool,
-    spectrum: Option<SpectrumTap>,
+    /// The taps whose spectra the client wants, at most
+    /// [`lambda_protocol::CLIENT_SPECTRA`].
+    spectra: Vec<SpectrumTap>,
     /// The instance whose key the client listens to.
     listen: Option<FxId>,
     /// The cue bus of the client: its cue meter, key listen, clear solo
@@ -188,7 +190,7 @@ impl Client {
             || !self.fx.is_empty()
             || self.cue
             || self.outputs
-            || self.spectrum.is_some()
+            || !self.spectra.is_empty()
             || self.loudness
             || self.goniometer.is_some()
     }
@@ -1076,7 +1078,9 @@ impl EngineControl {
         entry.fx = fx;
         entry.cue = subscribe.cue;
         entry.outputs = subscribe.outputs;
-        entry.spectrum = subscribe.spectrum;
+        entry.spectra = (subscribe.spectra.iter().copied())
+            .take(lambda_protocol::CLIENT_SPECTRA)
+            .collect();
         entry.listen = subscribe.listen;
         let moved = std::mem::replace(&mut entry.cue_bus, subscribe.cue_bus) != subscribe.cue_bus;
         entry.loudness = subscribe.loudness;
@@ -2574,7 +2578,7 @@ impl EngineControl {
         self.meter_fx = fx;
         self.meter_outputs = clients().any(|client| client.outputs);
         let mut wanted: Vec<SpectrumTap> = Vec::new();
-        for tap in clients().filter_map(|client| client.spectrum) {
+        for tap in clients().flat_map(|client| client.spectra.iter().copied()) {
             if !wanted.contains(&tap) {
                 wanted.push(tap);
             }
@@ -2659,20 +2663,16 @@ impl EngineControl {
             if !client.wants_meters() {
                 continue;
             }
-            let spectrum = client.spectrum.map(|tap| {
-                match spectra.iter().find(|(running, _)| *running == tap) {
-                    Some((_, bands)) => Spectrum {
+            let client_spectra: Vec<Spectrum> = (client.spectra.iter().copied())
+                .map(|tap| {
+                    let running = spectra.iter().find(|(running, _)| *running == tap);
+                    Spectrum {
                         tap,
-                        bands: bands.clone(),
-                        refused: None,
-                    },
-                    None => Spectrum {
-                        tap,
-                        bands: Vec::new(),
-                        refused: Some(refused),
-                    },
-                }
-            });
+                        bands: running.map(|(_, bands)| bands.clone()).unwrap_or_default(),
+                        refused: running.is_none().then_some(refused),
+                    }
+                })
+                .collect();
             let mut fx: Vec<FxMeters> = (fx.iter())
                 .filter(|meter| client.fx.binary_search(&meter.fx).is_ok())
                 .cloned()
@@ -2707,7 +2707,7 @@ impl EngineControl {
                     Vec::new()
                 },
                 fx,
-                spectrum,
+                spectra: client_spectra,
                 loudness: if client.loudness {
                     loudness.clone()
                 } else {

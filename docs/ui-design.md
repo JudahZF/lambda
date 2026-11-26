@@ -1325,15 +1325,24 @@ above (reserve, latency, Store state, the rows). The Editor tab:
   to fit (linear filtering), never up past that. Pop-ups (menus,
   drop-downs) draw over it at their place, at the same scale, and may reach
   past it. Under it, the touch-and-slide fader. While another client holds
-  the editor, a dim line says so and the picture takes no input.
+  the editor, a dim line says so, the picture takes no input, and "Take
+  over" shows; only a picture says who holds it, so without one there is
+  no "Take over".
+- *Open, no picture yet*: "Waiting for the editor's picture…", with no
+  fader. After 5 s without a picture, the warning token says "The engine
+  sent no picture of the editor in 5 s. Close the editor and open it
+  again; meanwhile, its parameters are here.", then the parameter rows.
 - *Opening*: "Opening the plug-in's window…"; *Closed*: one dim line;
-  *Failed*: the reason in the warning token, then the parameter rows.
+  *Failed*: the reason in the warning token, then the parameter rows. A
+  window that was open when the plug-in's worker was replaced is
+  *Failed*: "The plug-in's worker was replaced, and its window closed
+  with it. Open it again."
 - *On the engine's screen* (`EditorState::OnScreen`, macOS): the stream
-  cannot picture the editor (it draws with OpenGL or Metal), so it is open
-  on the engine's screen. The warning token says so ("This editor draws in
-  a way that the engine cannot send here (OpenGL or Metal). It is open on
-  the engine's screen."), then the parameter rows; the buttons are "Show
-  editor" (to the front there) and "Close editor".
+  got only a blank picture of the editor, so it is open on the engine's
+  screen. The warning token says so ("The engine got only a blank picture
+  of this editor, so it cannot send it here. It is open on the engine's
+  screen."), then the parameter rows; the buttons are "Show editor" (to
+  the front there) and "Close editor".
 - Input, while this client holds the editor: the pointer and the wheel go
   to the plug-in while the pointer is over the picture or a pop-up (or a
   drag that started there goes on, also outside); the wheel then does not
@@ -1471,8 +1480,12 @@ is 2 px in the text colour, dim when bypassed. A handle is a 7 px circle
 with its number or letter: a text ring, the accent fill when its band is
 selected, faint when its band is out (off, or its frequency choice is Off)
 or the view is read-only. The curves come from the kernels (`Response`,
-`Transfer`) and are computed only when a value changes; only the meters,
-the detector dot and the analyser move.
+`Transfer`) and are computed only when a value changes; only the live
+parts move: the meters, the detector dot and current point, the
+analyser, the dynamics history, a dynamic EQ's live curve and the
+delay's lit repeats. Each live part has its words or a legend, so it
+reads without motion and without colour alone, and it comes only from
+meters that the open view asks for: a closed view costs nothing.
 
 - **EQ.** Gain axis ±24 dB, lines every 6 dB. The graph takes the width
   less the meter column, and the height that the band's strip under it
@@ -1493,12 +1506,19 @@ the detector dot and the analyser move.
   frequency, gain, Q, enabled; a dynamic EQ's threshold, ratio, range,
   attack and release as a group of their own), then the controls of every
   band (drive, output); the other bands show on the graph only. The
-  dynamic EQ adds its full-range response as a dim line and each band's
-  gain change as a warn bar from its node.
-- **Analyser.** Behind the EQ and graphic EQ curves: the spectrum of the
-  FX's strip at the pre-fader tap (after the inserts), 61 bars from -90 dB
-  in the segment-off grey. A refused tap shows `Analyser busy` at the top
-  right, in the dim colour.
+  dynamic EQ adds its full-range response as a dim line, each band's
+  gain change as a warn bar from its node, and, while a band moves by
+  0.05 dB or more, the live response (each band's gain plus its change
+  now) as a dashed warn line, with `Live: the dynamic bands now
+  (dashed)`.
+- **Analyser.** Behind the EQ and graphic EQ curves, 61 bands from
+  -90 dB: the spectrum into the insert as a shaded area (the segment-off
+  grey), the spectrum out of it as a 1 px dim line, and each band's held
+  peak (1.5 s, then falling at 20 dB/s, as every reading) as a faint
+  tick; the legend `Spectrum: in shaded · out line · held peaks ticks`.
+  `Analyser` in the view's first row turns it off and on (on at first);
+  off, the view asks for no spectrum. A refused tap shows `Analyser busy`
+  at the top right, in the dim colour.
 - **Dynamics.** The transfer graph is square, -90 to +10 dBFS on both
   axes, lines every 20 dB and a dashed unity line: the largest square
   (150 to 520 px) that leaves the controls at its right room to show
@@ -1507,7 +1527,17 @@ the detector dot and the analyser move.
   that drags across, the knee a light accent band around it. States in
   the graph's corner: the detector level, a gate's `Open` or `Closed`, a
   limiter's `True peak` (or `Detected peak` in sample mode), the largest
-  level that its gain computer read. The limiter's `Detect` choice
+  level that its gain computer read, each on a base box. Live, behind
+  the curve (`screens/fx/history.rs`, kept in the UI from the meter
+  frames while the view is open): the last 5 s of the input level as a
+  shaded area, the output as a dim line, the gain reduction as a warn
+  line from the top on the same dB scale and, for a gate, an open bar at
+  the foot; the legend on two lines, `Last 5 s: in shaded · out line`
+  and `GR from the top` (a gate: `GR from the top · foot bar: open`).
+  The current point: the curve in accent up to the input level, dashed
+  lines to both axes and `In -10.0 · Out -14.0 dB` on the side with more
+  room. The `GR` meter holds its largest reduction of the last
+  2 s as a line on the bar and in its reading. The limiter's `Detect` choice
   (Sample, True peak) is with its other controls. Handles: `T` on the
   threshold drags across (the dual-threshold expander has `U` and `L`). A
   kind with one threshold has a depth handle between the threshold and
@@ -1553,7 +1583,11 @@ the detector dot and the analyser move.
     input's repeats alternating sides. With Sync the time is the division
     at the tempo (at most 2 s). `T` on the first repeat drags the time (not
     while Sync sets it), `F` on the second repeat drags the feedback up and
-    down.
+    down. Live, a narrow accent bar in each repeat is the level that it
+    carries now, in dBFS on the same axis: the input level of that
+    repeat's time ago (from the view's 5 s history) at the repeat's level,
+    the filters and the drive not counted; `Inner bars: the repeats now, in
+    dBFS`.
   - Chorus, flanger, phaser: one period of the LFO (its length in words on
     the time axis) at its shape and depth, -100 % to +100 %, the left side
     solid and the right side dashed at its phase (`L solid · R dashed`).
@@ -1567,6 +1601,10 @@ the detector dot and the analyser move.
   - The rotary speaker, the tone and saturation, the bass enhancer and the
     transient shaper have no parameter picture that would be true: they
     show the meters and the controls.
+  - The reverbs and the modulation effects have no live picture beyond
+    their meters: the engine does not send an LFO's phase or a tail's
+    level apart from the output, and a moving picture made in the UI
+    would show nothing true.
 - **Graphic EQ.** The band faders stay faders: that is what a graphic
   EQ is. The bank fills the popout width less the meter column with 18 to
   36 px per band, and scrolls across when 18 px do not fit; it is as tall
@@ -1589,7 +1627,8 @@ the detector dot and the analyser move.
 
 While a view shows, it asks the mirror for its meters in each frame
 (`Mirror::watch`): the detail meters of its FX, and for the EQ and graphic
-EQ views the spectrum; while Listen is on, key listen (`Mirror::listen`).
+EQ views, while the analyser is on, the spectra into the insert and out of
+it (`SpectrumTap::Fx`); while Listen is on, key listen (`Mirror::listen`).
 The session subscribes again when that changes, and
 after a frame with no view it subscribes without them. A subscription
 replaces the last one, so each one also holds the strips, the cue and
@@ -2542,9 +2581,9 @@ an I/O channel names them so.
 
 ## 7. Not done
 
-- A streamed picture of a macOS editor that draws with OpenGL or Metal:
-  it opens on the engine's screen. Floating editor windows inside the UI:
-  the editor is docked in the plug-in page.
+- A streamed picture of a macOS editor that the window server does not
+  picture either: it opens on the engine's screen. Floating editor windows
+  inside the UI: the editor is docked in the plug-in page.
 - Presets inside the show, and a preset browser screen of its own.
 - One shared token crate for Lambda and Superposition. Until then, a change
   to Superposition's tokens is copied here.
