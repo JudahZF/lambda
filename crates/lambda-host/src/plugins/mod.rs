@@ -33,11 +33,11 @@ mod catalog;
 pub mod check;
 mod lane;
 mod live;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod picture;
 mod runtime;
 mod state;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod stream;
 mod supervisor;
 #[cfg(target_os = "linux")]
@@ -66,7 +66,7 @@ use lambda_protocol::{Failure, VmRequest};
 use sp_shared_memory_os::{MonotonicClock, RackRecoverySignal, SharedMemoryRegion};
 
 pub use crate::plugin_settings::PluginSettings;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub use stream::{Answer, StreamHandle};
 pub use supervisor::{RESTART_LIMIT, RESTART_WINDOW, SupervisorConfig, helper_dir};
 
@@ -89,8 +89,9 @@ const VM_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct PluginHost {
     handle: Plugins,
     thread: Option<JoinHandle<()>>,
-    /// The streamer and its relay, which [`PluginHost::drop`] stops first.
-    #[cfg(target_os = "linux")]
+    /// The window stream's relay and its source, which
+    /// [`PluginHost::drop`] stops first.
+    #[cfg(unix)]
     stream: Option<stream::EditorStream>,
     /// The display of the plug-in windows, which outlives the workers.
     #[cfg(target_os = "linux")]
@@ -130,6 +131,8 @@ impl PluginHost {
         let helpers = config.helpers.clone();
         #[cfg(target_os = "linux")]
         let (display, stream) = editor_display(&config.helpers, &shared);
+        #[cfg(target_os = "macos")]
+        let (socket, stream) = editor_stream(&config.dir, &shared);
         let supervisor = Supervisor::new(
             config,
             Arc::clone(&shared),
@@ -138,6 +141,8 @@ impl PluginHost {
             display
                 .as_ref()
                 .map(sp_supervisor::PrivateDisplay::environment),
+            #[cfg(target_os = "macos")]
+            socket,
         );
         let thread = thread::Builder::new()
             .name("lambda-plugins".into())
@@ -155,11 +160,11 @@ impl PluginHost {
                 lanes: Arc::default(),
                 window_cap,
                 helpers,
-                #[cfg(target_os = "linux")]
+                #[cfg(unix)]
                 stream: stream.as_ref().map(stream::EditorStream::handle),
             },
             thread: Some(thread),
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             stream,
             #[cfg(target_os = "linux")]
             _display: display,
@@ -176,7 +181,7 @@ impl PluginHost {
 
 impl Drop for PluginHost {
     fn drop(&mut self) {
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         drop(self.stream.take());
         let _ = self.handle.commands.send(Command::Stop);
         if let Some(thread) = self.thread.take() {
@@ -231,8 +236,8 @@ pub struct Plugins {
     helpers: std::path::PathBuf,
     /// [`SupervisorConfig::window_cap`].
     window_cap: Option<Duration>,
-    /// The window stream's relay, when editors stream (Linux).
-    #[cfg(target_os = "linux")]
+    /// The window stream's relay, when editors stream.
+    #[cfg(unix)]
     stream: Option<StreamHandle>,
 }
 
@@ -431,8 +436,8 @@ impl Plugins {
         Some(lane.times.take())
     }
 
-    /// The window stream's relay, when the host streams editors (Linux).
-    #[cfg(target_os = "linux")]
+    /// The window stream's relay, when the host streams editors.
+    #[cfg(unix)]
     pub fn stream(&self) -> Option<&StreamHandle> {
         self.stream.as_ref()
     }
@@ -685,6 +690,33 @@ fn editor_display(
     (Some(display), stream)
 }
 
+/// macOS: the window stream's socket in the plug-in directory `dir` (in
+/// /tmp when that path is too long for a socket), and the relay that
+/// listens on it. The workers connect to it and stream
+/// their editor windows, which stay off the desktop. A failure is a note,
+/// and then editors open as windows on the engine's screen.
+#[cfg(target_os = "macos")]
+fn editor_stream(
+    dir: &std::path::Path,
+    shared: &Arc<Mutex<Shared>>,
+) -> (Option<std::path::PathBuf>, Option<stream::EditorStream>) {
+    let mut socket = dir.join("editors.sock");
+    // A socket path has at most 104 bytes on macOS: a long data directory
+    // gets the socket in /tmp.
+    if socket.as_os_str().len() >= 100 {
+        socket = format!("/tmp/lambda-editors-{}.sock", std::process::id()).into();
+    }
+    match stream::EditorStream::listen(&socket, Arc::clone(shared)) {
+        Ok(stream) => (Some(socket), Some(stream)),
+        Err(error) => {
+            lock(shared).notes.push(format!(
+                "{error}: plug-in editors open on the engine's screen"
+            ));
+            (None, None)
+        }
+    }
+}
+
 /// The CPU set of `cores`, or `None` if it has none that this system can
 /// name.
 #[cfg(target_os = "linux")]
@@ -762,7 +794,7 @@ mod tests {
             lanes: Arc::default(),
             window_cap: None,
             helpers: std::path::PathBuf::new(),
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             stream: None,
         };
         let waiting = [(

@@ -1693,6 +1693,7 @@ fn keyboard(ui: &Ui, cx: &mut Cx<'_>) {
         || ui.ctx().text_edit_focused()
         || screens::plugin::holds_keys(ui.ctx())
         || screens::preamp::holds_keys(ui.ctx())
+        || theme::rotary::holds_keys(ui.ctx())
     {
         return;
     }

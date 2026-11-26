@@ -150,6 +150,11 @@ pub enum EditorState {
     /// The last open failed, for this reason. The window is closed.
     #[n(4)]
     Failed(#[n(0)] String),
+    /// The window is open on the engine's screen, not in the stream: the
+    /// stream cannot picture this editor (macOS: an editor that draws with
+    /// OpenGL or Metal).
+    #[n(5)]
+    OnScreen,
 }
 
 /// The plug-in's own display text of one parameter value. CDDL
@@ -284,7 +289,8 @@ pub enum NoRuntime {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
 #[cbor(flat)]
 pub enum RuntimeKind {
-    /// On Linux: native and Wine worker processes.
+    /// On the engine's machine: the host's own worker processes (native,
+    /// and on Linux also Wine). The name is older than the macOS host.
     #[n(0)]
     Linux,
     /// In the Windows plug-in VM: one guest worker process.

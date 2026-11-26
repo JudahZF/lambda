@@ -33,7 +33,7 @@ pub struct ProtocolVersion {
 /// a mixed pair fails at the hello with a clear reason, not later with a
 /// decode error. At the first release it goes, and the major and minor
 /// rules apply.
-pub const PRERELEASE_BUILD: u16 = 3;
+pub const PRERELEASE_BUILD: u16 = 4;
 
 /// The protocol version of this build.
 pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion {

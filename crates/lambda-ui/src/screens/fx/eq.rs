@@ -8,29 +8,32 @@
 //! parameter (or its only dB parameter), the Q its `q` parameter, and
 //! in/out its `enabled` parameter.
 //!
-//! A handle drags: across is the frequency, up and down the gain (a band
-//! with no gain, such as a high-pass, moves across only). The wheel over a
-//! handle, or an Alt drag up and down, sets the Q. Shift drags finely;
-//! Ctrl or Cmd and a click resets the frequency and the gain. A click
-//! selects the band, and its controls show under the graph.
+//! The graph takes the room that the controls leave, with the meters
+//! beside it. A band's node drags: across is the frequency, up and down
+//! the gain (a band with no gain, such as a high-pass, moves across only).
+//! The wheel over a node, an Alt drag up and down, or two fingers on the
+//! graph set the Q. Shift drags finely; a double click resets the band
+//! (frequency, gain and Q), and Ctrl or Cmd and a click resets the
+//! frequency and the gain. A click selects the band: its controls (the
+//! band choice, shape, frequency, gain, Q, on, and a dynamic EQ's dynamics)
+//! are one strip under the graph, and the other bands show on the graph
+//! only.
 
 use std::sync::Arc;
 
 use egui::{Align2, Id, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use lambda_dsp::{ParamGroup, Response};
-use lambda_model::{
-    FxId, FxInstance, FxKind, ParamDesc, ParamId, ParamKind, ParamRef, ParamValue, SampleRate, Unit,
-};
+use lambda_model::{FxId, FxInstance, FxKind, ParamDesc, ParamId, ParamKind, SampleRate, Unit};
 use lambda_protocol::{MeterTap, SpectrumTap, spectrum_band_hz};
 
 use super::{
-    controls, controls_beside, curve_key, drag_by, drag_set, find, grouped, in_group, keep_graph,
-    meter_rows, modifiers, part_group, part_tabs, rate, select_part, selected_part, value_of,
-    values,
+    Controls, Group, ROW_GAP, STACK, beside_meters, curve_key, drag_by, drag_set_all, find, flow,
+    flow_height, groups, in_group, keep_graph, meter_column, meter_width, modifiers, part_group,
+    rate, reset, select_part, selected_part, value_of, values,
 };
 use crate::app::Cx;
 use crate::theme::graph::{Axis, FREQ_MARKS, Graph, HANDLE, HandleLook, paint_handle};
-use crate::theme::widgets::{paint_text, section};
+use crate::theme::widgets::paint_text;
 use crate::theme::{Role, Token, space};
 
 /// The number of points of a cached curve, evenly spaced on the frequency
@@ -48,6 +51,8 @@ const GAIN_MARKS: [(f32, &str); 7] = [
     (12.0, "+12"),
     (18.0, "+18"),
 ];
+/// The lowest graph: under it the controls would not show.
+const LEAST: f32 = 100.0;
 /// The level axis of the analyser, in dB: a full-scale sine reads 0.
 pub(super) const ANALYSER: Axis = Axis::linear(-90.0, 0.0);
 /// The half width of an analyser band, as a frequency ratio.
@@ -205,13 +210,15 @@ fn frequency_choices(desc: &ParamDesc) -> Option<&'static [&'static str]> {
         .then_some(labels)
 }
 
-/// The EQ view of a running instance.
+/// The EQ view of a running instance: the graph and the meters, then the
+/// selected band's strip.
 pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool) {
-    meter_rows(ui, cx, fx, None);
     let rate = rate(cx);
     let values = values(ui, fx);
+    let controls = Controls::new(ui, fx, &values, editable);
     let Some(curves) = cached(ui, fx.id, fx.kind, &values, rate) else {
-        grouped(ui, cx, fx, editable, |_| true);
+        let groups = groups(fx.kind.params().iter(), None);
+        beside_meters(ui, cx, &controls, &groups, &[]);
         return;
     };
     let count = curves.band_hz.len();
@@ -219,33 +226,83 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
         .map(|band| Band::of(fx.kind, band, count))
         .collect();
     let selected = selected_part(ui, fx.id, count);
+    let strip = band_strip(fx.kind, &bands, selected);
+    let width = ui.available_width();
+    let meters = meter_width(ui, fx);
     let look = (&curves, bands.as_slice(), values.as_slice(), rate);
-    // The graph and its band tabs take the left and the selected band's
-    // controls the right (`controls_beside`).
-    if controls_beside(ui) {
-        let left = (ui.available_width() * 0.4).max(280.0);
-        ui.horizontal_top(|ui| {
+    // A phone: the graph across, the band strip, then the meters.
+    if width < STACK {
+        let height = (width * 0.6).clamp(LEAST, 240.0);
+        let selected = graph_part(ui, cx, fx, look, selected, editable, height);
+        ui.add_space(ROW_GAP);
+        let strip = band_strip(fx.kind, &bands, selected);
+        flow(ui, cx, &controls, &strip);
+        ui.add_space(ROW_GAP);
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(meters, 150.0), Sense::hover());
+        meter_column(ui, cx, &controls, rect);
+        return;
+    }
+    let graph_width = width - meters - space::S16;
+    let room = ui.available_height() - flow_height(ui, &controls, &strip, width) - ROW_GAP;
+    // A tablet's card is short: the graph gives way to the band's strip.
+    let least = match crate::theme::Density::of(ui.ctx()) {
+        crate::theme::Density::Mouse => LEAST,
+        crate::theme::Density::Touch => 90.0,
+    };
+    let height = room.clamp(least, (graph_width * 0.45).clamp(least, 480.0));
+    let selected = ui
+        .horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
             let selected = ui
                 .vertical(|ui| {
-                    ui.set_width(left);
-                    graph_part(ui, cx, fx, look, selected, editable, TOUCH_GRAPH)
+                    ui.set_width(graph_width);
+                    graph_part(ui, cx, fx, look, selected, editable, height)
                 })
                 .inner;
             ui.add_space(space::S16);
-            ui.vertical(|ui| band_controls(ui, cx, fx, &bands, selected, editable));
-        });
-        return;
-    }
-    let height = (ui.available_width() * 0.32).clamp(160.0, 260.0);
-    let selected = graph_part(ui, cx, fx, look, selected, editable, height);
-    band_controls(ui, cx, fx, &bands, selected, editable);
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(meters, height), Sense::hover());
+            meter_column(ui, cx, &controls, rect);
+            selected
+        })
+        .inner;
+    ui.add_space(ROW_GAP);
+    let strip = band_strip(fx.kind, &bands, selected);
+    flow(ui, cx, &controls, &strip);
 }
 
-/// The graph's height when the band controls are beside it.
-const TOUCH_GRAPH: f32 = 150.0;
+/// The strip of controls under the graph: the selected band's controls,
+/// then those of every band; a kind with one band has all its controls.
+fn band_strip(kind: FxKind, bands: &[Band], selected: usize) -> Vec<Group> {
+    if bands.len() < 2 {
+        return groups(kind.params().iter(), None);
+    }
+    let group = bands[selected].group;
+    let mut strip = groups(in_group(kind, group), group);
+    // A dynamic EQ's band: its dynamics (from the threshold on) are a
+    // group of their own beside the band's filter.
+    let split = strip.iter().enumerate().find_map(|(index, group)| {
+        let at = group
+            .cells
+            .iter()
+            .position(|cell| cell.key.ends_with("threshold_db"))?;
+        (at > 0).then_some((index, at))
+    });
+    if let Some((index, at)) = split {
+        let dynamics = strip[index].cells.split_off(at);
+        strip.insert(
+            index + 1,
+            Group {
+                title: None,
+                cells: dynamics,
+            },
+        );
+    }
+    strip.extend(groups(in_group(kind, None), None));
+    strip
+}
 
-/// The graph, `height` high, with its curves, handles and band tabs.
-/// Returns the selected band.
+/// The graph, `height` high, with its curves and handles. Returns the
+/// selected band.
 #[allow(clippy::type_complexity, reason = "the cached curves and their inputs")]
 fn graph_part(
     ui: &mut Ui,
@@ -312,33 +369,7 @@ fn graph_part(
             select_part(ui, fx.id, index);
         }
     }
-    let groups: Vec<Option<ParamGroup>> = bands.iter().map(|band| band.group).collect();
-    part_tabs(ui, fx.id, &groups, selected);
     selected
-}
-
-/// The controls of the selected band, then those of every band; a kind
-/// with one band shows all its controls.
-fn band_controls(
-    ui: &mut Ui,
-    cx: &mut Cx<'_>,
-    fx: &FxInstance,
-    bands: &[Band],
-    selected: usize,
-    editable: bool,
-) {
-    if bands.len() < 2 {
-        ui.add_space(space::S8);
-        grouped(ui, cx, fx, editable, |_| true);
-        return;
-    }
-    ui.add_space(space::S12);
-    let members: Vec<&ParamDesc> = in_group(fx.kind, bands[selected].group).collect();
-    controls(ui, cx, fx, &members, editable);
-    if in_group(fx.kind, None).next().is_some() {
-        section(ui, "All bands");
-        grouped(ui, cx, fx, editable, |desc| desc.group.is_none());
-    }
 }
 
 /// The analyser behind a frequency graph: the spectrum of the strip that
@@ -476,24 +507,29 @@ impl BandHandle<'_> {
             return response.clicked();
         }
         let (command, fine, alt) = modifiers(ui);
-        if command && response.clicked() {
-            for desc in [band.freq, band.gain].into_iter().flatten() {
-                cx.set(
-                    ParamRef::Fx(fx.id, desc.id),
-                    ParamValue::Number(desc.default),
-                );
-            }
+        if response.double_clicked() {
+            let params: Vec<&ParamDesc> = [band.freq, band.gain, band.q]
+                .into_iter()
+                .flatten()
+                .collect();
+            reset(cx, fx.id, &params);
+        } else if command && response.clicked() {
+            let params: Vec<&ParamDesc> = [band.freq, band.gain].into_iter().flatten().collect();
+            reset(cx, fx.id, &params);
         } else if response.dragged() {
             let (across, up) = graph.travel(response.drag_delta() * fine);
             match (alt, band.q) {
                 (true, Some(q)) => drag_by(ui, cx, fx.id, values, q, up),
                 (true, None) => {}
                 (false, _) => {
-                    self.drag_frequency(ui, cx, hz, across);
+                    // The frequency and the gain go in one request.
+                    let mut moves = Vec::new();
+                    moves.extend(self.drag_frequency(ui, hz, across));
                     if let Some(gain) = band.gain {
                         let place = graph.y.fraction(value_of(values, gain)) + up;
-                        drag_set(ui, cx, fx.id, gain, graph.y.value(place));
+                        moves.push((gain, graph.y.value(place)));
                     }
+                    drag_set_all(ui, cx, fx.id, &moves);
                 }
             }
         }
@@ -506,17 +542,15 @@ impl BandHandle<'_> {
         response.clicked() || response.drag_started()
     }
 
-    /// Moves the band's frequency by `across` of the graph width. A choice
-    /// of frequencies takes the choice nearest to where the drag is.
-    fn drag_frequency(&self, ui: &Ui, cx: &mut Cx<'_>, hz: f32, across: f32) {
-        let Some(freq) = self.band.freq else {
-            return;
-        };
+    /// The band's frequency moved by `across` of the graph width, when it
+    /// moves. A choice of frequencies takes the choice nearest to where the
+    /// drag is.
+    fn drag_frequency(&self, ui: &Ui, hz: f32, across: f32) -> Option<(&'static ParamDesc, f32)> {
+        let freq = self.band.freq?;
         let (fx, graph, values) = (self.fx, self.graph, self.values);
         let Some(labels) = frequency_choices(freq) else {
             let place = graph.x.fraction(value_of(values, freq)) + across;
-            drag_set(ui, cx, fx.id, freq, graph.x.value(place));
-            return;
+            return Some((freq, graph.x.value(place)));
         };
         // The drag keeps its own place, as the choices are steps apart.
         let id = self.choice_id();
@@ -538,11 +572,9 @@ impl BandHandle<'_> {
                 Some((choice, (hz / target).ln().abs()))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1));
-        if let Some((choice, _)) = nearest
-            && (choice - value_of(values, freq)).abs() >= 0.5
-        {
-            drag_set(ui, cx, fx.id, freq, choice);
-        }
+        nearest
+            .filter(|(choice, _)| (choice - value_of(values, freq)).abs() >= 0.5)
+            .map(|(choice, _)| (freq, choice))
     }
 
     /// Where a drag of a choice of frequencies keeps its place.

@@ -40,7 +40,8 @@ Other documents:
 External: `quanta-audio-io` (AUHAL on macOS, the JACK API on Linux),
 Tunnel (`tunnel-host`, `tunnel-device`, `tunnel-types`) and, on Linux,
 Superposition's plug-in crates (section 8.9). All are pinned git revisions
-on SSH remotes. Superposition is pinned at `2e73582` on its `main`; the
+on SSH remotes. Superposition is pinned at `f46311c` on its branch `hidden-editor`
+(one commit on its `main`); the
 flake's Superposition input, which builds the plug-in helpers, must be at
 the same revision.
 
@@ -2038,7 +2039,8 @@ loop and its inputs. Both applications use it (section 9).
 | `lambda-calibrate` | at the helpers' level | Measures a cost table, then ends. |
 | `lambda-devices` | normal | Lists the audio devices for a `HostRequest::Devices` (section 8.2), then ends. |
 | `lambda-plugins` | normal | The plug-in supervisor (Linux and macOS, section 8.9): scans, starts and replaces worker processes, sends values and states. |
-| `lambda-editors`, `lambda-editors-read` | normal | Linux: the relay of the streamed editor (section 8.9): reads the window streamer's socket, keeps the windows' pixels, makes each client's pictures, sends input. |
+| `lambda-editors`, `lambda-editors-read` | normal | The relay of the streamed editor (section 8.9): reads the window streamer's socket (Linux) or each worker's session (macOS), keeps the windows' pixels, makes each client's pictures, sends input. |
+| `lambda-editors-accept` | normal | macOS: takes each worker's connection to the editor socket (section 8.9). |
 | `lambda-vm-screen`, `lambda-vm-screen-read` | normal | Linux, with a VM: the relay of the VM screen (section 8.9): reads QEMU's VNC socket while a client watches, keeps the screen's pixels, makes each client's pictures, sends input. |
 | `lambda-midi`, `lambda-osc` | normal | The MIDI and OSC workers: input, and feedback to MIDI outputs and OSC subscribers (section 8.5). Each is a hub client. |
 | `lambda-websocket` | normal | The server's single-thread Tokio runtime (section 8.7). |
@@ -3355,14 +3357,39 @@ rack gets a new worker as after a fault. A window dies with its worker: a
 new worker, a replacement or a new rack (an insert removed or added) reads
 closed. A bypass does not touch the window.
 
-On macOS the window is the worker's own window on the engine's screen, so
-the host shows editors there (`EditorMode::Screen`). On Linux the window
-opens on the private Xvfb display, and the host streams it to the clients
-(`EditorMode::Stream`).
+On Linux the window opens on the private Xvfb display, and the host
+streams it to the clients (`EditorMode::Stream`). On macOS the worker
+keeps the window off the desktop and streams it itself
+(`EditorMode::Stream`); without the stream (the socket does not listen),
+the window is the worker's own window on the engine's screen
+(`EditorMode::Screen`).
 
-**Streamed editors** (Linux, `plugins::stream` and `plugins::picture`).
+**Streamed editors** (Linux and macOS, `plugins::stream` and
+`plugins::picture`). One relay serves both systems; only the source of the
+pictures differs.
 
-- *Processes.* `PluginHost::start` starts `sp-window-streamer` (beside the
+- *macOS source.* `PluginHost::start` listens on `editors.sock` in the
+  plug-in directory (in `/tmp` when that path is longer than a socket
+  allows) and gives it to the workers through Superposition's supervisor,
+  with editor windows hidden (`set_editor_stream`, `set_editors_hidden`:
+  the environment variables `SUPERPOSITION_EDITOR_STREAM` and
+  `SUPERPOSITION_EDITOR_HIDDEN=1`). Each worker connects and serves the
+  window-stream session of its own editor windows: it opens an editor in a
+  window that it never orders onto the desktop and never focuses (the
+  worker is an accessory process: no Dock icon, no window list), pictures
+  it with `cacheDisplayInRect` at most 30 times a second, and injects the
+  input with `-[NSWindow sendEvent:]`. The relay says hello on a worker's
+  session only while a client watches a picture, and hangs up when none
+  does (the worker connects again within 1 s), so an idle worker pictures
+  nothing. A window ID is the macOS window number, unique across workers.
+  A view that draws with OpenGL or Metal gives `cacheDisplayInRect` no
+  pixels: an editor whose picture stays one flat colour for 2 s from its
+  first picture is one that the stream cannot picture. The relay then asks
+  the supervisor to show it on the engine's screen (`FocusNativeEditor`,
+  the one request that shows a hidden window), its state is
+  `EditorState::OnScreen`, and no more pictures of it come. A worker whose
+  socket did not listen shows editors on the screen, as before.
+- *Processes (Linux).* `PluginHost::start` starts `sp-window-streamer` (beside the
   worker in the helper directory) on the private display: `--listen` a
   socket in the temporary directory, `--max-fps 60`, the display's
   `XAUTHORITY`. It is ready when it prints `listening`; closing its stdin
@@ -3372,10 +3399,10 @@ opens on the private Xvfb display, and the host streams it to the clients
   says why, and audio is not affected. A streamer that goes later makes
   every picture request answer `Failed(Unsupported)` and a note; the
   capability stays until the next start (it is not restarted).
-- *Threads.* The relay thread (`lambda-editors`) owns the socket's write
+- *Threads.* The relay thread (`lambda-editors`) owns each session's write
   side, the windows' pixels (Superposition's `WindowStreamClient` decodes
   the zstd tiles) and each client's picture state; a reader thread
-  (`lambda-editors-read`) reads the socket. The control loop gives the
+  (`lambda-editors-read`) per session reads it. The control loop gives the
   relay the clients' `Picture`, `StopPicture` and `Input` requests and the
   `OpenEditor` requests (for the holder), and sends the answers that the
   relay made at each pass; it never waits for the relay. No real-time
@@ -4633,8 +4660,10 @@ a unit file and a README; it needs the glibc version that the README names.
   it), the automatic mic mixer.
 - Plug-in editor windows are in (10 November 2026): native windows on the
   engine's screen first, the streamed window in the UI later. The audit
-  plan had editors as later, not in v1. On macOS an editor is the worker's
-  own window on the engine's screen; a UI on another machine says so.
+  plan had editors as later, not in v1. On macOS an editor was the
+  worker's own window on the engine's screen until the macOS stream (26
+  November 2026, below); without the stream it still is, and a UI on
+  another machine says so.
   Edits in the window are show values (section 8.9, "Window edits"). Not
   done: the window's position, reopening a window after a new worker.
 - Streamed editors on Linux (10 November 2026, section 8.9, "Streamed
@@ -4654,6 +4683,17 @@ a unit file and a README; it needs the glibc version that the README names.
   worker there, not verified on a Mac), restarting a streamer that went,
   plug-in dialog windows without a slot, a picture of more than one
   editor at a time per client.
+- Streamed editors on macOS (26 November 2026, section 8.9, "Streamed
+  editors"). Each worker streams its own editor windows over the same
+  session as the Linux streamer, so one relay serves both systems. The
+  window stays off the engine's desktop (Superposition's hidden-editor
+  option, added for this), because an editor that the operator works in a
+  page must not cover the engine's screen or take its focus. Pictures come
+  from `cacheDisplayInRect`: it pictures views that draw with Core
+  Graphics (VSTGUI was checked), not OpenGL or Metal (ZamComp gave one
+  flat colour, and its toolkit put a window on the screen by itself). Such
+  an editor opens on the engine's screen, with `EditorState::OnScreen`;
+  a capture method for those views is not done.
 - Plug-ins (section 5.1): templates hold catalogue kinds only, not
   plug-ins. Plug-in states are by reference on the wire (13 November 2026,
   section 6): a state is at most 16 MiB, the snapshot stays one message of

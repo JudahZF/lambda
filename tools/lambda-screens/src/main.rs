@@ -13,7 +13,7 @@ mod raster;
 use std::path::{Path, PathBuf};
 
 use egui::{Event, Pos2, RawInput, Rect, Shape, Vec2};
-use lambda_model::{InsertSlot, ObjectRef, StripRef};
+use lambda_model::{FxKind, InsertSlot, ObjectRef, StripRef};
 use lambda_protocol::Access;
 use lambda_ui::screens::patch::PatchMode;
 use lambda_ui::screens::personal::SendGroup;
@@ -312,6 +312,37 @@ fn collect(shape: &Shape, clip: Rect, out: &mut Vec<(String, Rect)>) {
     }
 }
 
+/// Opens insert `index` of the strip named `name` on the strip page. False
+/// when the show has no such strip.
+fn open_insert(rig: &mut Rig, name: &str, index: u8) -> bool {
+    let show = rig.fake.show();
+    let Some(strip) = (show.strips()).find(|strip| strip.name() == name) else {
+        eprintln!("  no strip {name}");
+        return false;
+    };
+    let view = rig.app.view_mut();
+    view.select(strip.strip_ref());
+    view.insert = Some(index);
+    rig.open(Screen::Strip);
+    true
+}
+
+/// Puts a new `kind` in the Snare's fourth insert (empty in the show) and
+/// opens it on the strip page.
+fn added(rig: &mut Rig, kind: FxKind) -> bool {
+    let slot = InsertSlot {
+        strip: StripRef::Channel(rig.ids.snare),
+        index: 3,
+    };
+    let Ok(edit) = lambda_ui::edits::create_fx(&rig.fake.show(), slot, kind) else {
+        return false;
+    };
+    rig.fake.commit(lambda_model::Change::Edits(vec![edit]));
+    rig.app.view_mut().insert = Some(3);
+    rig.open(Screen::Strip);
+    true
+}
+
 /// A picture: its name and how to get there from a fresh rig. A picture
 /// that returns false is not written (it does not apply to the variant).
 type Shot = (&'static str, fn(&mut Rig) -> bool);
@@ -391,6 +422,48 @@ const SHOTS: &[Shot] = &[
         rig.open(Screen::Strip);
         true
     }),
+    ("strip-compressor-touched", |rig| {
+        // A finger on Threshold brings it to the touch-and-slide fader.
+        if !rig.touch() {
+            return false;
+        }
+        rig.app.view_mut().insert = Some(2);
+        rig.open(Screen::Strip);
+        let Some(name) = rig.find("Threshold") else {
+            return false;
+        };
+        rig.click(name + Vec2::new(0.0, 30.0));
+        rig.frames(2);
+        true
+    }),
+    ("strip-gate", |rig| {
+        rig.app.view_mut().insert = Some(0);
+        rig.open(Screen::Strip);
+        true
+    }),
+    ("strip-hplp", |rig| open_insert(rig, "Hi-hat", 0)),
+    ("strip-deesser", |rig| {
+        let lead = StripRef::Channel(rig.ids.lead);
+        rig.app.view_mut().select(lead);
+        rig.app.view_mut().insert = Some(3);
+        rig.open(Screen::Strip);
+        true
+    }),
+    ("strip-geq", |rig| open_insert(rig, "Main", 0)),
+    ("strip-limiter", |rig| open_insert(rig, "Main", 1)),
+    ("strip-reverb", |rig| open_insert(rig, "Hall", 0)),
+    ("strip-delay", |rig| open_insert(rig, "Delay", 0)),
+    ("strip-character", |rig| {
+        added(rig, FxKind::CharacterCompressor)
+    }),
+    ("strip-dynamic-eq", |rig| added(rig, FxKind::DynamicEq)),
+    ("strip-console-eq", |rig| added(rig, FxKind::ConsoleEq)),
+    ("strip-multiband", |rig| added(rig, FxKind::Multiband)),
+    ("strip-chorus", |rig| added(rig, FxKind::Chorus)),
+    ("strip-pitch", |rig| added(rig, FxKind::PitchShift)),
+    ("strip-gated-reverb", |rig| added(rig, FxKind::GatedReverb)),
+    ("strip-flanger", |rig| added(rig, FxKind::Flanger)),
+    ("strip-phaser", |rig| added(rig, FxKind::Phaser)),
     ("fx-picker", |rig| {
         let slot = InsertSlot {
             strip: StripRef::Channel(rig.ids.snare),
@@ -942,5 +1015,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// No effect editor of the screens show scrolls at 1280 x 800 with a
+    /// mouse, nor on a 1024 x 768 tablet: a wheel over the editor's title
+    /// moves nothing, as its graph takes the room that its controls leave.
+    #[test]
+    fn no_effect_editor_scrolls() {
+        let mut found = Vec::new();
+        let editors = (SHOTS.iter()).filter(|(name, _)| name.starts_with("strip-"));
+        for (name, shot) in editors {
+            for variant in &VARIANTS[1..3] {
+                let mut rig = Rig::new(variant);
+                if !shot(&mut rig) {
+                    continue;
+                }
+                // The editor's subtitle, such as "Insert 3 · Snare Top".
+                let title = |rig: &Rig| {
+                    (rig.texts.iter())
+                        .find(|(text, _)| text.starts_with("Insert ") && text.contains(" · "))
+                        .map(|(_, rect)| *rect)
+                };
+                let Some(before) = title(&rig) else {
+                    found.push(format!("{} {name}: no title", variant.name));
+                    continue;
+                };
+                rig.scroll(before.center(), Vec2::new(0.0, -2_000.0));
+                if title(&rig) != Some(before) {
+                    found.push(format!("{} {name} scrolls", variant.name));
+                }
+            }
+        }
+        assert!(found.is_empty(), "{}", found.join("\n"));
     }
 }

@@ -1,43 +1,114 @@
 //! The multiband view: the bands as regions of the frequency axis, split
 //! at the crossovers, each with its gain change from the detail meters as
-//! a bar from the top. A crossover line drags across. A click on a region
-//! (or its tab) selects the band; under the map, the band's transfer curve
-//! and controls as in the dynamics view.
+//! a bar from the top; beside it the selected band's transfer curve (as in
+//! the dynamics view) and the meters; under them the band's controls and
+//! those of every band in one strip. A crossover line drags across. A
+//! click on a region (or the band choice) selects the band.
 //!
 //! The crossovers are the whole kind's Hz parameters, in parameter order,
 //! as `Transfer::crossovers_hz` lists them: n crossovers split n + 1
 //! bands. Band n is parameter group n.
 
 use egui::{Align2, Id, Pos2, Rect, Sense, Ui, Vec2};
-use lambda_model::{FxInstance, ParamDesc, ParamKind, ParamRef, ParamValue, Unit};
+use lambda_model::{FxInstance, ParamDesc, ParamKind, Unit};
 
 use super::dynamics::{self, TransferGraph};
 use super::{
-    controls, drag_set, grouped, in_group, keep_graph, meter_rows, modifiers, part_group,
-    part_tabs, rate, select_part, selected_part, value_of, values,
+    Controls, ROW_GAP, STACK, drag_set, flow, flow_height, groups, in_group, keep_graph,
+    meter_column, meter_width, modifiers, part_group, rate, reset, select_part, selected_part,
+    value_of, values,
 };
 use crate::app::Cx;
 use crate::theme::graph::{Axis, FREQ_MARKS, Graph, HANDLE, HandleLook, paint_handle};
-use crate::theme::widgets::{paint_text, section};
+use crate::theme::widgets::paint_text;
 use crate::theme::{LINE, Role, Token, space};
 
-/// The height of the band map.
-const MAP: f32 = 120.0;
+/// The lowest and the highest band map, and the band's curve beside it.
+const MAP: (f32, f32) = (90.0, 300.0);
 /// The gain change axis of the map, in dB: 0 at the top.
 const CHANGE: Axis = Axis::linear(-24.0, 0.0);
-/// The side of the band's transfer graph.
-const GRAPH: f32 = 220.0;
+/// The smallest and the largest side of the band's transfer graph on a
+/// phone.
+const GRAPH: (f32, f32) = (140.0, 300.0);
 
 /// The multiband view of a running instance.
 pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool) {
-    meter_rows(ui, cx, fx, None);
     let values = values(ui, fx);
+    let controls = Controls::new(ui, fx, &values, editable);
     let crossovers: Vec<&ParamDesc> = in_group(fx.kind, None)
         .filter(|desc| desc.unit == Unit::Hz && desc.kind == ParamKind::Continuous)
         .collect();
     let count = crossovers.len() + 1;
-    let mut selected = selected_part(ui, fx.id, count);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), MAP), Sense::hover());
+    let selected = selected_part(ui, fx.id, count);
+    let group = part_group(fx.kind, selected, count);
+    let mut strip = groups(in_group(fx.kind, group), group);
+    strip.extend(groups(in_group(fx.kind, None), None));
+    let curve = dynamics::cached(ui, (fx.id, 1), fx.kind, selected, &values, rate(cx));
+    let graph = curve.as_ref().map(|curve| TransferGraph {
+        fx,
+        values: &values,
+        curve,
+        group,
+        part: 1,
+        detector: None,
+        editable,
+    });
+    let width = ui.available_width();
+    let meters = meter_width(ui, fx);
+    // A phone: the map across, the band's curve, the controls, the meters.
+    if width < STACK {
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, MAP.0), Sense::hover());
+        if let Some(band) = band_map(ui, cx, fx, &values, &crossovers, rect, (selected, editable)) {
+            select_part(ui, fx.id, band);
+        }
+        ui.add_space(ROW_GAP);
+        if let Some(graph) = &graph {
+            graph.show(ui, cx, (width * 0.7).clamp(GRAPH.0, GRAPH.1), &[]);
+            ui.add_space(ROW_GAP);
+        }
+        flow(ui, cx, &controls, &strip);
+        ui.add_space(ROW_GAP);
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(meters, 150.0), Sense::hover());
+        meter_column(ui, cx, &controls, rect);
+        return;
+    }
+    // The map, the band's curve and the meters side by side as high as the
+    // controls under them leave.
+    let room = ui.available_height() - flow_height(ui, &controls, &strip, width) - ROW_GAP;
+    let height = room.clamp(MAP.0, MAP.1);
+    let side = if graph.is_some() { height } else { 0.0 };
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let map = width - side - meters - space::S16 * 2.0;
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(map, height), Sense::hover());
+        if let Some(band) = band_map(ui, cx, fx, &values, &crossovers, rect, (selected, editable)) {
+            select_part(ui, fx.id, band);
+        }
+        if let Some(graph) = &graph {
+            ui.add_space(space::S16);
+            graph.show(ui, cx, side, &[]);
+        }
+        ui.add_space(space::S16);
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(meters, height), Sense::hover());
+        meter_column(ui, cx, &controls, rect);
+    });
+    ui.add_space(ROW_GAP);
+    flow(ui, cx, &controls, &strip);
+}
+
+/// The band map in `rect`: the regions of the bands, split at the
+/// crossovers, and the crossover handles. Returns the band that a click
+/// selects.
+fn band_map(
+    ui: &Ui,
+    cx: &mut Cx<'_>,
+    fx: &FxInstance,
+    values: &[(lambda_model::ParamId, f32)],
+    crossovers: &[&ParamDesc],
+    rect: Rect,
+    (selected, editable): (usize, bool),
+) -> Option<usize> {
+    let count = crossovers.len() + 1;
     let graph = Graph {
         rect,
         x: Axis::FREQ,
@@ -48,15 +119,16 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
     // The regions follow the crossovers in order; the kernel does not sort
     // them, so a region never starts left of the one before.
     let mut edges = vec![Axis::FREQ.min];
-    for crossover in &crossovers {
+    for crossover in crossovers {
         let last = edges.last().copied().unwrap_or(Axis::FREQ.min);
-        edges.push(value_of(&values, crossover).max(last));
+        edges.push(value_of(values, crossover).max(last));
     }
     edges.push(
         Axis::FREQ
             .max
             .max(edges.last().copied().unwrap_or(Axis::FREQ.max)),
     );
+    let mut picked = None;
     for band in 0..count {
         let region = Rect::from_min_max(
             Pos2::new(graph.point(edges[band], 0.0).x, rect.top()),
@@ -64,36 +136,13 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
         )
         .intersect(rect);
         if region_ui(ui, cx, fx, &graph, region, band, count, band == selected) {
-            selected = band;
-            select_part(ui, fx.id, band);
+            picked = Some(band);
         }
     }
     for (index, crossover) in crossovers.iter().enumerate() {
-        crossover_handle(ui, cx, fx, &graph, &values, index, crossover, editable);
+        crossover_handle(ui, cx, fx, &graph, values, index, crossover, editable);
     }
-    let groups: Vec<_> = (0..count)
-        .map(|band| part_group(fx.kind, band, count))
-        .collect();
-    part_tabs(ui, fx.id, &groups, selected);
-    ui.add_space(space::S12);
-    let group = groups[selected];
-    if let Some(curve) = dynamics::cached(ui, (fx.id, 1), fx.kind, selected, &values, rate(cx)) {
-        TransferGraph {
-            fx,
-            values: &values,
-            curve: &curve,
-            group,
-            part: 1,
-            detector: None,
-            editable,
-        }
-        .show(ui, cx, GRAPH.min(ui.available_width()));
-        ui.add_space(space::S8);
-    }
-    let members: Vec<&ParamDesc> = in_group(fx.kind, group).collect();
-    controls(ui, cx, fx, &members, editable);
-    section(ui, "All bands");
-    grouped(ui, cx, fx, editable, |desc| desc.group.is_none());
+    picked
 }
 
 /// One band's region of the map: its name, its gain change as a bar and
@@ -207,11 +256,8 @@ fn crossover_handle(
         return;
     }
     let (command, fine, _) = modifiers(ui);
-    if command && response.clicked() {
-        cx.set(
-            ParamRef::Fx(fx.id, crossover.id),
-            ParamValue::Number(crossover.default),
-        );
+    if response.double_clicked() || (command && response.clicked()) {
+        reset(cx, fx.id, &[crossover]);
     } else if response.dragged() {
         let (across, _) = graph.travel(response.drag_delta() * fine);
         drag_set(

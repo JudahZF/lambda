@@ -10,12 +10,14 @@ use minicbor::{Decode, Encode};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
 #[cbor(index_only)]
 pub enum EditorMode {
-    /// The editor is a window on the engine's own screen (macOS).
+    /// The editor is a window on the engine's own screen (macOS, when the
+    /// window stream did not start).
     #[n(0)]
     Screen,
     /// The engine sends the editor's picture to its clients, and takes their
     /// input for it ([`crate::PluginRequest::Picture`] and
-    /// [`crate::PluginRequest::Input`]; Linux).
+    /// [`crate::PluginRequest::Input`]; Linux, and macOS with the window
+    /// off the engine's desktop).
     #[n(1)]
     Stream,
 }

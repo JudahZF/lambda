@@ -269,6 +269,8 @@ impl Scale {
             Format::Db if self.min < 0.0 && value >= 0.05 => format!("+{value:.1} dB"),
             Format::Db => format!("{value:.1} dB"),
             Format::Hz if value >= 1000.0 => format!("{:.2} kHz", value / 1000.0),
+            // An LFO's rate is under 10 Hz: it needs its decimals.
+            Format::Hz if value < 10.0 => format!("{value:.2} Hz"),
             Format::Hz => format!("{value:.0} Hz"),
             Format::Ms | Format::Delay(DelayUnit::Ms, _) if value >= 1000.0 => {
                 format!("{:.2} s", value / 1000.0)

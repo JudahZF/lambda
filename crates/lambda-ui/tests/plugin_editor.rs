@@ -293,6 +293,27 @@ fn a_failed_editor_shows_the_parameters_and_the_screen_mode_has_the_fader() {
     );
 }
 
+/// Spec (macOS): an editor that the stream cannot picture (OpenGL or
+/// Metal) is open on the engine's screen. The page says so in words, shows
+/// no picture, lists the parameters, and has "Show editor", which brings
+/// the window to the front there, and "Close editor".
+#[test]
+fn an_editor_on_the_engines_screen_says_so_and_lists_the_parameters() {
+    let (fake, id, mut ui) = streamed();
+    live(&fake, id, EditorState::OnScreen, None);
+    let painted = ui.frames(2);
+    assert!(contains(&painted, "It is open on the engine's screen."));
+    assert!(contains(&painted, "Threshold"), "the parameters");
+    assert!(shows(&painted, "Close editor"));
+    assert!(ui.images.is_empty(), "no picture");
+    ui.click_text("Show editor");
+    assert!(
+        fake.plugin_requests()
+            .contains(&PluginRequest::OpenEditor(id)),
+        "to the front on the engine's screen"
+    );
+}
+
 /// The report of a host with a Windows plug-in VM that is ready.
 fn vm_report() -> HostReport {
     HostReport {

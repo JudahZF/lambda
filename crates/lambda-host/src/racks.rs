@@ -320,13 +320,13 @@ impl PluginSide {
         #[cfg(unix)]
         if let Some(supervisor) = &self.supervisor {
             let handle = supervisor.handle();
-            // On macOS a plug-in window is a window on the engine's screen.
-            // On Linux it opens on a private display, and the window stream
-            // shows it in the clients.
-            #[cfg(target_os = "linux")]
+            // The window stream shows a plug-in's editor in the clients: on
+            // Linux from a private display, on macOS from its worker, with
+            // the window off the desktop. Without the stream, Linux shows no
+            // editor, and macOS opens it as a window on the engine's screen.
             let editors = handle.stream().map(|_| EditorMode::Stream);
-            #[cfg(not(target_os = "linux"))]
-            let editors = cfg!(target_os = "macos").then_some(EditorMode::Screen);
+            #[cfg(target_os = "macos")]
+            let editors = editors.or(Some(EditorMode::Screen));
             return Some(RackConfig {
                 host: Box::new(handle),
                 rules,

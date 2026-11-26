@@ -256,11 +256,15 @@ fn faults(
                 .any(|shown| area.contains_rect(*shown) && shown.area() >= half);
         }
         // A slider shows when a shape as wide as half of it shows (its
-        // track), not a small shape of another panel in its area.
+        // track or its dial) over its middle, not a small shape of another
+        // panel in its area: a rotary control that the page's edge cuts
+        // below its middle takes no finger there.
         if control.0 == Role::Slider {
             let half = control.2.width() / 2.0;
-            return (ui.shown.iter())
-                .any(|shown| area.contains_rect(*shown) && shown.width() >= half);
+            let middle = control.2.center();
+            return (ui.shown.iter()).any(|shown| {
+                area.contains_rect(*shown) && shown.width() >= half && shown.contains(middle)
+            });
         }
         (painted.iter())
             .any(|line| line.shown && line.text == control.1 && area.contains(line.rect.center()))

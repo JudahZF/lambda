@@ -329,7 +329,9 @@ fn editor_rows(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, fx: &FxInstance) -> bo
     let state = cx.mirror.plugin(fx.id).map(|live| &live.editor);
     let (label, request) = match state {
         Some(EditorState::None) => return false,
-        Some(EditorState::Open) => ("Close editor", PluginRequest::CloseEditor(fx.id)),
+        Some(EditorState::Open | EditorState::OnScreen) => {
+            ("Close editor", PluginRequest::CloseEditor(fx.id))
+        }
         _ => ("Open editor", PluginRequest::OpenEditor(fx.id)),
     };
     if list_row(ui, label, "", false, cx.online).clicked() {

@@ -267,7 +267,9 @@ pub fn plugin_detail(plugin: &PluginRef) -> String {
 /// Where a rack runs, as an operator reads it.
 pub fn runtime_text(runtime: RuntimeKind) -> String {
     let reason = match runtime {
-        RuntimeKind::Linux => return "Runs on this machine (Linux).".to_owned(),
+        // The host's own workers, on Linux or macOS: the client cannot tell
+        // which, so the words name no system.
+        RuntimeKind::Linux => return "Runs on the engine's machine.".to_owned(),
         RuntimeKind::Vm => return "Runs in the Windows plug-in VM.".to_owned(),
         RuntimeKind::None(NoRuntime::NotInstalled) => "a plug-in of the rack is not installed",
         RuntimeKind::None(NoRuntime::DeadPort) => "its VM port is dead; restart the VM",
@@ -352,7 +354,7 @@ fn editor(ui: &mut Ui, cx: &mut Cx<'_>, fx: FxId) {
     let (label, ready) = match state {
         EditorState::None => return,
         EditorState::Opening => ("Opening editor…", false),
-        EditorState::Open => ("Show editor", true),
+        EditorState::Open | EditorState::OnScreen => ("Show editor", true),
         EditorState::Closed | EditorState::Failed(_) => ("Open editor", true),
     };
     ui.horizontal(|ui| {
@@ -363,7 +365,7 @@ fn editor(ui: &mut Ui, cx: &mut Cx<'_>, fx: FxId) {
         {
             (cx.view.plugins).ask(PluginRequest::OpenEditor(fx), &mut cx.commands);
         }
-        if *state == EditorState::Open
+        if matches!(state, EditorState::Open | EditorState::OnScreen)
             && button(ui, "Close editor", ButtonKind::Outline, cx.online).clicked()
         {
             (cx.view.plugins).ask(PluginRequest::CloseEditor(fx), &mut cx.commands);
@@ -622,8 +624,9 @@ pub fn page(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, data: &PluginFx, edit
 
 /// The page of a plug-in whose editor the engine streams: "Editor |
 /// Parameters", the editor buttons, then the docked editor and the
-/// touch-and-slide fader, or the parameters. A failed open shows the
-/// reason and the parameters.
+/// touch-and-slide fader, or the parameters. A failed open, or an editor
+/// that the stream cannot picture (open on the engine's screen), shows why
+/// and the parameters.
 fn streamed(ui: &mut Ui, cx: &mut Cx<'_>, fx: FxId, data: &PluginFx, state: &EditorState) {
     let control = (cx.mirror.picture())
         .is_some_and(|picture| picture.shown == Shown::Editor(fx) && picture.control);
@@ -637,6 +640,7 @@ fn streamed(ui: &mut Ui, cx: &mut Cx<'_>, fx: FxId, data: &PluginFx, state: &Edi
         let open = match state {
             EditorState::Open if control => None,
             EditorState::Open => Some(("Take over", true)),
+            EditorState::OnScreen => Some(("Show editor", true)),
             EditorState::Opening => Some(("Opening editor…", false)),
             _ => Some(("Open editor", true)),
         };
@@ -647,7 +651,7 @@ fn streamed(ui: &mut Ui, cx: &mut Cx<'_>, fx: FxId, data: &PluginFx, state: &Edi
         {
             (cx.view.plugins).ask(PluginRequest::OpenEditor(fx), &mut cx.commands);
         }
-        if *state == EditorState::Open
+        if matches!(state, EditorState::Open | EditorState::OnScreen)
             && button(ui, "Close editor", ButtonKind::Outline, cx.online)
                 .on_hover_text("Closes the window for every client")
                 .clicked()
@@ -660,7 +664,17 @@ fn streamed(ui: &mut Ui, cx: &mut Cx<'_>, fx: FxId, data: &PluginFx, state: &Edi
         note(ui, "The engine did not open the window.", Token::Warn);
     }
     state_refusal(ui, cx, fx);
-    if let EditorState::Failed(reason) = state {
+    // A failed open, or an editor that the stream cannot picture: why, and
+    // the parameters.
+    let reason = match state {
+        EditorState::Failed(reason) => Some(reason.as_str()),
+        EditorState::OnScreen => Some(
+            "This editor draws in a way that the engine cannot send here (OpenGL or Metal). \
+             It is open on the engine's screen.",
+        ),
+        _ => None,
+    };
+    if let Some(reason) = reason {
         note(ui, reason, Token::Warn);
         ui.add_space(space::S8);
         if let Some(params) = parameter_list(ui, cx, fx) {
@@ -925,4 +939,22 @@ fn read_only(ui: &mut Ui, name: &str, value: f32, reading: String) {
         Vec2::new(bar.width() * value.clamp(0.0, 1.0), bar.height()),
     );
     painter.rect_filled(fill, radius::SMALL, Token::Dim.color());
+}
+
+#[cfg(test)]
+mod tests {
+    use lambda_protocol::RuntimeKind;
+
+    use super::runtime_text;
+
+    /// Found on a Mac: the plug-in page said "Runs on this machine
+    /// (Linux).". The host's own workers run on Linux or macOS, and the
+    /// client cannot tell which, so the words name no system.
+    #[test]
+    fn the_runtime_of_the_hosts_own_workers_names_no_system() {
+        assert_eq!(
+            runtime_text(RuntimeKind::Linux),
+            "Runs on the engine's machine."
+        );
+    }
 }

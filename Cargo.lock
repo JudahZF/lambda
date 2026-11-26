@@ -4774,7 +4774,7 @@ dependencies = [
 [[package]]
 name = "sp-ivshmem"
 version = "0.1.0"
-source = "git+ssh://git@origin.cursor.com/judahzf/superposition.git?rev=2e7358284b08a5d7b439a03154023a2735489635#2e7358284b08a5d7b439a03154023a2735489635"
+source = "git+ssh://git@origin.cursor.com/judahzf/superposition.git?rev=f46311cec2176a047403a5017551e3554f170728#f46311cec2176a047403a5017551e3554f170728"
 dependencies = [
  "rustix 1.1.4",
 ]
@@ -4782,7 +4782,7 @@ dependencies = [
 [[package]]
 name = "sp-model"
 version = "0.1.0"
-source = "git+ssh://git@origin.cursor.com/judahzf/superposition.git?rev=2e7358284b08a5d7b439a03154023a2735489635#2e7358284b08a5d7b439a03154023a2735489635"
+source = "git+ssh://git@origin.cursor.com/judahzf/superposition.git?rev=f46311cec2176a047403a5017551e3554f170728#f46311cec2176a047403a5017551e3554f170728"
 dependencies = [
  "serde",
  "thiserror 2.0.18",
@@ -4791,12 +4791,12 @@ dependencies = [
 [[package]]
 name = "sp-protocol"
 version = "0.1.0"
-source = "git+ssh://git@origin.cursor.com/judahzf/superposition.git?rev=2e7358284b08a5d7b439a03154023a2735489635#2e7358284b08a5d7b439a03154023a2735489635"
+source = "git+ssh://git@origin.cursor.com/judahzf/superposition.git?rev=f46311cec2176a047403a5017551e3554f170728#f46311cec2176a047403a5017551e3554f170728"
 
 [[package]]
 name = "sp-rack-lane"
 version = "0.1.0"
-source = "git+ssh://git@origin.cursor.com/judahzf/superposition.git?rev=2e7358284b08a5d7b439a03154023a2735489635#2e7358284b08a5d7b439a03154023a2735489635"
+source = "git+ssh://git@origin.cursor.com/judahzf/superposition.git?rev=f46311cec2176a047403a5017551e3554f170728#f46311cec2176a047403a5017551e3554f170728"
 dependencies = [
  "sp-shared-memory",
  "sp-shared-memory-os",
@@ -4805,7 +4805,7 @@ dependencies = [
 [[package]]
 name = "sp-shared-memory"
 version = "0.1.0"
-source = "git+ssh://git@origin.cursor.com/judahzf/superposition.git?rev=2e7358284b08a5d7b439a03154023a2735489635#2e7358284b08a5d7b439a03154023a2735489635"
+source = "git+ssh://git@origin.cursor.com/judahzf/superposition.git?rev=f46311cec2176a047403a5017551e3554f170728#f46311cec2176a047403a5017551e3554f170728"
 dependencies = [
  "sp-protocol",
 ]
@@ -4813,7 +4813,7 @@ dependencies = [
 [[package]]
 name = "sp-shared-memory-os"
 version = "0.1.0"
-source = "git+ssh://git@origin.cursor.com/judahzf/superposition.git?rev=2e7358284b08a5d7b439a03154023a2735489635#2e7358284b08a5d7b439a03154023a2735489635"
+source = "git+ssh://git@origin.cursor.com/judahzf/superposition.git?rev=f46311cec2176a047403a5017551e3554f170728#f46311cec2176a047403a5017551e3554f170728"
 dependencies = [
  "cc",
  "libc",
@@ -4825,7 +4825,7 @@ dependencies = [
 [[package]]
 name = "sp-supervisor"
 version = "0.1.0"
-source = "git+ssh://git@origin.cursor.com/judahzf/superposition.git?rev=2e7358284b08a5d7b439a03154023a2735489635#2e7358284b08a5d7b439a03154023a2735489635"
+source = "git+ssh://git@origin.cursor.com/judahzf/superposition.git?rev=f46311cec2176a047403a5017551e3554f170728#f46311cec2176a047403a5017551e3554f170728"
 dependencies = [
  "rustix 1.1.4",
  "serde",
@@ -4841,7 +4841,7 @@ dependencies = [
 [[package]]
 name = "sp-vm-agent"
 version = "0.1.0"
-source = "git+ssh://git@origin.cursor.com/judahzf/superposition.git?rev=2e7358284b08a5d7b439a03154023a2735489635#2e7358284b08a5d7b439a03154023a2735489635"
+source = "git+ssh://git@origin.cursor.com/judahzf/superposition.git?rev=f46311cec2176a047403a5017551e3554f170728#f46311cec2176a047403a5017551e3554f170728"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -4853,7 +4853,7 @@ dependencies = [
 [[package]]
 name = "sp-window-stream"
 version = "0.1.0"
-source = "git+ssh://git@origin.cursor.com/judahzf/superposition.git?rev=2e7358284b08a5d7b439a03154023a2735489635#2e7358284b08a5d7b439a03154023a2735489635"
+source = "git+ssh://git@origin.cursor.com/judahzf/superposition.git?rev=f46311cec2176a047403a5017551e3554f170728#f46311cec2176a047403a5017551e3554f170728"
 dependencies = [
  "thiserror 2.0.18",
  "zstd",
@@ -4862,7 +4862,7 @@ dependencies = [
 [[package]]
 name = "sp-wine"
 version = "0.1.0"
-source = "git+ssh://git@origin.cursor.com/judahzf/superposition.git?rev=2e7358284b08a5d7b439a03154023a2735489635#2e7358284b08a5d7b439a03154023a2735489635"
+source = "git+ssh://git@origin.cursor.com/judahzf/superposition.git?rev=f46311cec2176a047403a5017551e3554f170728#f46311cec2176a047403a5017551e3554f170728"
 dependencies = [
  "thiserror 2.0.18",
 ]

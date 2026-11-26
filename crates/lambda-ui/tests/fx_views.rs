@@ -573,14 +573,14 @@ fn the_limiter_view_has_the_detect_choice_and_its_reading() {
 /// On a 1024 x 768 touch screen the strip page gives an open effect the
 /// room of the sends: the selected EQ band's Shape, Frequency, Gain and Q,
 /// and the compressor's Threshold, Ratio, Attack, Release and gain
-/// reduction, show without a scroll.
+/// reduction meter (`GR`), show without a scroll.
 #[test]
 fn a_touch_tablet_shows_an_effects_main_controls_without_a_scroll() {
     let cases: [(FxKind, &[&str]); 2] = [
         (FxKind::Eq4, &["Shape", "Frequency", "Gain", "Q"]),
         (
             FxKind::Compressor,
-            &["Threshold", "Ratio", "Attack", "Release", "Gain reduction"],
+            &["Threshold", "Ratio", "Attack", "Release", "GR"],
         ),
     ];
     for (kind, words) in cases {
@@ -605,12 +605,12 @@ fn a_touch_tablet_shows_an_effects_main_controls_without_a_scroll() {
     }
 }
 
-/// Finding U8 (round 7): on a 1280 x 800 mouse screen the selected EQ
-/// band's Frequency, Gain and Q sit beside the graph and its band tabs, not
-/// below them, so a page with banners above still shows them without a
-/// scroll.
+/// The display is the editor: on a 1280 x 800 mouse screen the EQ's graph
+/// is the largest thing of its view, the band choice is over it, and the
+/// selected band's strip (Shape, Frequency, Gain and Q) shows whole under
+/// it, in the window.
 #[test]
-fn a_short_mouse_window_puts_the_eq_band_beside_the_graph() {
+fn a_short_mouse_window_shows_the_eq_graph_and_its_band_strip() {
     let (show, strip) = show_with(FxInstance::new(FX, FxKind::Eq4, Width::Mono));
     let fake = FakeLink::new(show);
     let mut ui = Harness::new(&fake);
@@ -621,23 +621,30 @@ fn a_short_mouse_window_puts_the_eq_band_beside_the_graph() {
     view.insert = Some(0);
     ui.open(Screen::Strip);
     let painted = ui.frames(3);
-    let tabs = (painted.iter())
-        .find(|line| line.text == "Band 1" && line.shown)
-        .expect("the band tabs show");
-    for word in ["Frequency", "Gain", "Q"] {
-        let beside = (painted.iter()).any(|line| {
+    let graph = fx::drawn_graph(&ui.ctx, FX, 0).expect("the EQ graph").rect;
+    assert!(graph.width() > 500.0, "the graph is wide: {graph:?}");
+    let band = (painted.iter())
+        .find(|line| line.text == "Band" && line.shown)
+        .expect("the band choice shows");
+    assert!(
+        band.rect.bottom() < graph.top(),
+        "the band choice is over the graph"
+    );
+    for word in ["Shape", "Frequency", "Gain", "Q"] {
+        let under = (painted.iter()).any(|line| {
             line.text == word
                 && line.shown
-                && line.rect.top() < tabs.rect.bottom()
-                && line.rect.left() > tabs.rect.right()
+                && !line.cut
+                && line.rect.top() > graph.bottom()
+                && line.rect.bottom() < 800.0
         });
-        assert!(beside, "{word} is beside the band tabs");
+        assert!(under, "{word} is under the graph, in the window");
     }
 }
 
-/// Finding P1 (round 8): on a 1280 x 800 mouse screen a dynamics view
-/// follows the rule of the EQ: the compressor's Threshold, Ratio, Attack
-/// and Release sit beside the curve and its gain reduction, not below.
+/// On a 1280 x 800 mouse screen a dynamics view puts its controls beside
+/// the curve and its meters: the compressor's Threshold, Ratio, Attack and
+/// Release sit right of the gain reduction meter, in the window.
 #[test]
 fn a_short_mouse_window_puts_the_dynamics_controls_beside_the_curve() {
     let (show, strip) = show_with(FxInstance::new(FX, FxKind::Compressor, Width::Mono));
@@ -652,15 +659,219 @@ fn a_short_mouse_window_puts_the_dynamics_controls_beside_the_curve() {
     ui.open(Screen::Strip);
     let painted = ui.frames(3);
     let reduction = (painted.iter())
-        .find(|line| line.text == "Gain reduction" && line.shown)
-        .expect("the gain reduction shows");
+        .find(|line| line.text == "GR" && line.shown)
+        .expect("the gain reduction meter shows");
+    let graph = fx::drawn_graph(&ui.ctx, FX, 0).expect("the curve").rect;
     for word in ["Threshold", "Ratio", "Attack", "Release"] {
         let beside = (painted.iter()).any(|line| {
             line.text == word
                 && line.shown
-                && line.rect.top() < reduction.rect.top()
                 && line.rect.left() > reduction.rect.right()
+                && line.rect.top() < graph.bottom()
+                && line.rect.bottom() < 800.0
         });
         assert!(beside, "{word} is beside the curve");
+    }
+}
+
+/// A drag of an EQ band's node sends the band's frequency and gain
+/// together, one request a frame: the engine never has one without the
+/// other, and a drag does not flood the link.
+#[test]
+fn an_eq_node_drag_sends_frequency_and_gain_in_one_request_a_frame() {
+    let (fake, mut ui) = open(FxKind::Eq4, None);
+    let graph = fx::drawn_graph(&ui.ctx, FX, 0).expect("the EQ graph");
+    let curves = eq::drawn_curves(&ui.ctx, FX).expect("the curves");
+    let node = graph.point(curves.band_hz[1], 0.0);
+    let before = fake.history().len();
+    let steps = 6;
+    ui.drag(node, node + Vec2::new(60.0, -40.0), steps, false);
+    ui.frames(2);
+    let requests: Vec<Vec<ParamId>> = (fake.history().into_iter().skip(before))
+        .filter_map(|delta| match delta.change {
+            Change::Sets(sets) => Some(touched(&sets)),
+            _ => None,
+        })
+        .collect();
+    assert!(!requests.is_empty(), "the drag sends");
+    assert!(
+        requests.len() <= usize::from(steps),
+        "one request a frame: {} for {steps} frames",
+        requests.len()
+    );
+    for params in &requests {
+        assert_eq!(
+            params,
+            &[ParamId(34), ParamId(35)],
+            "frequency and gain together"
+        );
+    }
+}
+
+/// The ID of the parameter `key` of `kind`.
+fn param_id(kind: FxKind, key: &str) -> ParamId {
+    (kind.params().iter())
+        .find(|desc| desc.key == key)
+        .map_or_else(|| panic!("{kind:?} has {key}"), |desc| desc.id)
+}
+
+/// Drags the display handle of `kind` at `at` (a point of its graph) by
+/// `travel`, and checks that the drag sends parameter `key` alone, one
+/// request a frame. Returns its value before and after.
+fn display_drag(
+    kind: FxKind,
+    at: impl Fn(&lambda_ui::theme::graph::Graph) -> Pos2,
+    travel: Vec2,
+    key: &str,
+) -> (f32, f32) {
+    let (fake, mut ui) = open(kind, None);
+    let id = param_id(kind, key);
+    let before = engine_value(&fake, id.0);
+    let graph = fx::drawn_graph(&ui.ctx, FX, 0).expect("the display");
+    let start = at(&graph);
+    let history = fake.history().len();
+    let steps = 5;
+    ui.drag(start, start + travel, steps, false);
+    ui.frames(2);
+    let requests: Vec<Vec<ParamId>> = (fake.history().into_iter().skip(history))
+        .filter_map(|delta| match delta.change {
+            Change::Sets(sets) => Some(touched(&sets)),
+            _ => None,
+        })
+        .collect();
+    assert!(!requests.is_empty(), "{kind:?} {key}: the drag sends");
+    assert!(
+        requests.len() <= usize::from(steps),
+        "{kind:?} {key}: one request a frame, {} for {steps}",
+        requests.len()
+    );
+    assert!(
+        requests.iter().all(|params| params == &[id]),
+        "{kind:?} {key} alone: {requests:?}"
+    );
+    (before, engine_value(&fake, id.0))
+}
+
+/// A drag of the reverb's `P` to the right lengthens the pre-delay.
+#[test]
+fn a_reverb_predelay_drag_sets_the_predelay() {
+    let (before, after) = display_drag(
+        FxKind::Reverb,
+        |graph| graph.point(20.0, 0.0),
+        Vec2::new(30.0, 0.0),
+        "predelay_ms",
+    );
+    assert!(after > before, "{before} to {after}");
+}
+
+/// A drag of the reverb's `D` (at -60 dB) to the right lengthens the
+/// decay.
+#[test]
+fn a_reverb_decay_drag_sets_the_decay() {
+    let (before, after) = display_drag(
+        FxKind::Reverb,
+        |graph| graph.point(20.0 + 1_800.0, -60.0),
+        Vec2::new(40.0, 0.0),
+        "decay_ms",
+    );
+    assert!(after > before, "{before} to {after}");
+}
+
+/// A drag of the gated reverb's `P` sets its pre-delay.
+#[test]
+fn a_gated_reverb_predelay_drag_sets_the_predelay() {
+    let (before, after) = display_drag(
+        FxKind::GatedReverb,
+        |graph| graph.point(5.0, 0.0),
+        Vec2::new(20.0, 0.0),
+        "predelay_ms",
+    );
+    assert!(after > before, "{before} to {after}");
+}
+
+/// A drag of the gated reverb's `G` (where the gate closes) sets the gate
+/// time.
+#[test]
+fn a_gated_reverb_gate_drag_sets_the_gate_time() {
+    let (before, after) = display_drag(
+        FxKind::GatedReverb,
+        |graph| graph.point(255.0, 0.0),
+        Vec2::new(-30.0, 0.0),
+        "gate_ms",
+    );
+    assert!(after < before, "{before} to {after}");
+}
+
+/// A drag of the gated reverb's `R` (at -60 dB) sets the release.
+#[test]
+fn a_gated_reverb_release_drag_sets_the_release() {
+    let (before, after) = display_drag(
+        FxKind::GatedReverb,
+        |graph| graph.point(285.0, -60.0),
+        Vec2::new(30.0, 0.0),
+        "release_ms",
+    );
+    assert!(after > before, "{before} to {after}");
+}
+
+/// A drag of the delay's first repeat (`T`) to the right lengthens the
+/// time.
+#[test]
+fn a_delay_first_repeat_drag_sets_the_time() {
+    let (before, after) = display_drag(
+        FxKind::Delay,
+        |graph| graph.point(350.0, 0.0),
+        Vec2::new(30.0, 0.0),
+        "time_ms",
+    );
+    assert!(after > before, "{before} to {after}");
+}
+
+/// A drag of the delay's second repeat (`F`) up raises the feedback.
+#[test]
+fn a_delay_repeat_drag_sets_the_feedback() {
+    let (before, after) = display_drag(
+        FxKind::Delay,
+        |graph| graph.point(700.0, 20.0 * 0.3_f32.log10()),
+        Vec2::new(0.0, -30.0),
+        "feedback_percent",
+    );
+    assert!(after > before, "{before} to {after}");
+}
+
+/// Each display drawn from parameter values has an accessible
+/// description that names its values, as the controls read them.
+#[test]
+fn each_display_names_its_values() {
+    let cases: [(FxKind, &[&str]); 7] = [
+        (
+            FxKind::Reverb,
+            &["20.0 ms", "1.80 s", "-60 dB", "damping 50%"],
+        ),
+        (FxKind::GatedReverb, &["5.00 ms", "250 ms", "30.0 ms"]),
+        (FxKind::Delay, &["350 ms", "30%", "ping-pong off"]),
+        (FxKind::Chorus, &["0.80 Hz", "50%", "triangle", "90°"]),
+        (FxKind::Flanger, &["0.25 Hz", "70%", "90°"]),
+        (FxKind::Phaser, &["0.50 Hz", "70%", "sine"]),
+        (
+            FxKind::PitchShift,
+            &["+0.09 st", "-0.09 st", "60% left", "60% right"],
+        ),
+    ];
+    for (kind, words) in cases {
+        let (_fake, mut ui) = open(kind, None);
+        ui.ctx.enable_accesskit();
+        ui.frames(2);
+        let description = (ui.widgets.iter())
+            .filter(|(role, ..)| *role == egui::accesskit::Role::Image)
+            .map(|(_, label, _)| label.clone())
+            .next()
+            .unwrap_or_else(|| panic!("{kind:?}: a described display"));
+        for word in words {
+            assert!(
+                description.contains(word),
+                "{kind:?}: {word} in {description:?}"
+            );
+        }
     }
 }

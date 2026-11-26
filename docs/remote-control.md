@@ -873,18 +873,22 @@ the static catalogue: the engine gives them.
   value changes, so it lags the value by up to about 100 ms. With no text,
   show the normalized value.
 - `Capabilities::plugin_editors` says how the engine shows plug-in
-  editors: `Screen` (macOS: the plug-in's own window on the engine's
-  screen) or `Stream` (Linux: the engine sends the window's picture to the
-  clients and takes their input). Absent: no editors (a Linux engine
-  without Xvfb or the window streamer). With either mode,
+  editors: `Stream` (Linux, and macOS with the window off the engine's
+  desktop: the engine sends the window's picture to the clients and takes
+  their input) or `Screen` (a macOS engine whose window stream did not
+  start: the plug-in's own window on the engine's screen). Absent: no
+  editors (a Linux engine without Xvfb or the window streamer). With either mode,
   `Request::Plugin(PluginRequest::OpenEditor(fx))` opens the plug-in's own
   window, or brings it to the front when it is open, and
   `PluginRequest::CloseEditor(fx)` closes it for every client. Each answers
   `Done` when the engine sent the request to the plug-in, else
   `Failed(Unsupported)` (no capability, the plug-in has no editor, or it
   does not run). The result is in `PluginLive::editor`: `None` (no editor,
-  or the engine cannot show it), `Closed`, `Opening`, `Open`, or `Failed`
-  with the reason. The window closes when the plug-in's worker ends (a new
+  or the engine cannot show it), `Closed`, `Opening`, `Open`, `Failed`
+  with the reason, or `OnScreen` (key 5; macOS `Stream`: the stream cannot
+  picture this editor, which draws with OpenGL or Metal, so it is open on
+  the engine's screen and no picture comes; `OpenEditor` brings it to the
+  front there). The window closes when the plug-in's worker ends (a new
   worker, a changed rack).
 - A value that the operator changes in the plug-in's window comes as a
   parameter set in a `Delta`, as from any client, and

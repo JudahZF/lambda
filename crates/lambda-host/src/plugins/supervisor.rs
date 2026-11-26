@@ -122,7 +122,7 @@ use super::lane::LaneShared;
 use super::live::{self, Feedback};
 use super::runtime::{Pass, Table, VmView};
 use super::state;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use super::stream::Owner;
 #[cfg(target_os = "linux")]
 use super::vm::{VmConfig, VmHost};
@@ -274,8 +274,12 @@ pub(super) struct Shared {
     /// take.
     pub(super) states: Vec<(FxId, Vec<u8>)>,
     /// The worker and slot of each running instance, for the window stream.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     pub(super) owners: Vec<Owner>,
+    /// The instances whose open editor the window stream cannot picture:
+    /// the supervisor shows each on the engine's screen.
+    #[cfg(unix)]
+    pub(super) unpictured: Vec<FxId>,
 }
 
 impl Default for Shared {
@@ -290,8 +294,10 @@ impl Default for Shared {
             mark: 0,
             edits: BTreeMap::new(),
             states: Vec::new(),
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             owners: Vec::new(),
+            #[cfg(unix)]
+            unpictured: Vec::new(),
             vm: VmView::default(),
             recompile: false,
             pass: Pass::default(),
@@ -320,6 +326,10 @@ pub(super) fn lock(shared: &Mutex<Shared>) -> std::sync::MutexGuard<'_, Shared> 
 }
 
 /// One plug-in of a running rack.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each bool is one fact about the instance, apart from the others"
+)]
 struct Plugin {
     fx: FxId,
     reference: lambda_model::PluginRef,
@@ -347,6 +357,9 @@ struct Plugin {
     /// What the operator asked for the window: open (or to the front), or
     /// close. It starts when the worker's pipe is free.
     want: Option<bool>,
+    /// The window stream cannot picture the open window (macOS: OpenGL or
+    /// Metal): it shows on the engine's screen, until it closes.
+    on_screen: bool,
     /// When to ask next whether the open window is still open.
     editor_poll: Instant,
     /// The newest editor picture that the worker has, so a poll moves no
@@ -379,6 +392,7 @@ impl Plugin {
             return EditorState::None;
         }
         match (&self.editor, self.want) {
+            (Editor::Open, _) if self.on_screen => EditorState::OnScreen,
             (Editor::Open | Editor::Closing, _) => EditorState::Open,
             (Editor::Opening, _) | (_, Some(true)) => EditorState::Opening,
             (Editor::Closed, _) => EditorState::Closed,
@@ -487,19 +501,26 @@ pub(super) struct Supervisor {
     #[cfg(target_os = "linux")]
     vm_waiting: bool,
     /// True when a worker started or stopped, so the owners change.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     owners_changed: bool,
+    /// The workers keep their editor windows off the desktop and stream
+    /// them (macOS).
+    #[cfg(target_os = "macos")]
+    hidden_editors: bool,
 }
 
 impl Supervisor {
     /// Opens the catalogue and the quarantine, and on Linux finds Wine and
-    /// the Windows helpers and gives every child the private `display`.
-    /// Starts no process.
+    /// the Windows helpers and gives every child the private `display`. On
+    /// macOS it gives every worker the `editor_socket` of the window
+    /// stream, with its editor windows kept off the desktop. Starts no
+    /// process.
     pub(super) fn new(
         config: SupervisorConfig,
         shared: Arc<Mutex<Shared>>,
         generations: Arc<AtomicU64>,
         #[cfg(target_os = "linux")] display: Option<DisplayEnvironment>,
+        #[cfg(target_os = "macos")] editor_socket: Option<PathBuf>,
     ) -> Self {
         let mut notes = Vec::new();
         let scanner_path = config
@@ -537,10 +558,19 @@ impl Supervisor {
             }
         }
         #[cfg_attr(
-            not(target_os = "linux"),
-            expect(unused_mut, reason = "Linux sets the display")
+            not(any(target_os = "linux", target_os = "macos")),
+            expect(unused_mut, reason = "Linux sets the display, macOS the stream")
         )]
         let mut processes = ProcessSupervisor::new();
+        // The workers stream their editors to the host; the stream is the
+        // only view of them, so no editor window goes on the desktop.
+        #[cfg(target_os = "macos")]
+        let hidden_editors = editor_socket.is_some();
+        #[cfg(target_os = "macos")]
+        if let Some(socket) = editor_socket {
+            processes.set_editor_stream(Some(socket));
+            processes.set_editors_hidden(true);
+        }
         // Plug-in windows (native and Windows) and Windows scans use the
         // private display; no child gets the user's display.
         #[cfg(target_os = "linux")]
@@ -572,8 +602,10 @@ impl Supervisor {
             vm,
             #[cfg(target_os = "linux")]
             vm_waiting: false,
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             owners_changed: false,
+            #[cfg(target_os = "macos")]
+            hidden_editors,
         }
     }
 
@@ -717,7 +749,7 @@ impl Supervisor {
                     }
                     drop(shared);
                     self.stop_rack(rack);
-                    #[cfg(target_os = "linux")]
+                    #[cfg(unix)]
                     {
                         self.owners_changed = true;
                     }
@@ -808,6 +840,22 @@ impl Supervisor {
     fn service(&mut self) {
         let _ = self.processes.reap();
         let now = Instant::now();
+        // An editor that the stream cannot picture shows on the engine's
+        // screen, as without a stream.
+        #[cfg(unix)]
+        let unpictured = std::mem::take(&mut lock(&self.shared).unpictured);
+        #[cfg(unix)]
+        for fx in unpictured {
+            let shared = Arc::clone(&self.shared);
+            if let Some((rack, _, _)) = self.find(fx)
+                && let Some(plugin) = rack.plugins.iter_mut().find(|plugin| plugin.fx == fx)
+                && plugin.editor == Editor::Open
+            {
+                plugin.on_screen = true;
+                plugin.want = Some(true);
+                publish(&shared, &rack.plugins);
+            }
+        }
         #[cfg(target_os = "linux")]
         self.service_vm(now);
         let mut racks = std::mem::take(&mut self.racks);
@@ -819,7 +867,7 @@ impl Supervisor {
             read_metadata(&self.shared, rack, deadline);
         }
         self.racks = racks;
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         if std::mem::take(&mut self.owners_changed) {
             lock(&self.shared).owners = owners(&self.racks);
         }
@@ -1029,6 +1077,10 @@ impl Supervisor {
     /// each worker's pipe, then starts the next wanted one, or asks whether
     /// an open window is still open. One request per worker at a time.
     fn follow_editors(&mut self, rack: &mut Rack, now: Instant) {
+        #[cfg(target_os = "macos")]
+        let hidden = self.hidden_editors;
+        #[cfg(not(target_os = "macos"))]
+        let hidden = false;
         let mut notes = Vec::new();
         let mut states = Vec::new();
         let mut changed = false;
@@ -1091,8 +1143,13 @@ impl Supervisor {
                     notes.push(format!("plug-in value not sent: {error}"));
                 }
             }
-            let (request, moved) =
-                next_editor_request(session, plugins, segment.slots.start, now, &mut states);
+            let (request, moved) = next_editor_request(
+                session,
+                plugins,
+                (segment.slots.start, hidden),
+                now,
+                &mut states,
+            );
             segment.request = request;
             changed |= moved;
         }
@@ -1233,7 +1290,7 @@ impl Supervisor {
             plugin.fresh();
         }
         publish(&self.shared, &rack.plugins);
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         {
             self.owners_changed = true;
         }
@@ -1295,7 +1352,7 @@ impl Supervisor {
         rack.recovery.publish_replacement(replacement, generation);
         rack.plugins[slots].iter_mut().for_each(Plugin::fresh);
         publish(&self.shared, &rack.plugins);
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         {
             self.owners_changed = true;
         }
@@ -1334,7 +1391,7 @@ impl Supervisor {
         let slots = segment.slots.clone();
         rack.plugins[slots].iter_mut().for_each(Plugin::fresh);
         publish(&self.shared, &rack.plugins);
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         {
             self.owners_changed = true;
         }
@@ -1989,6 +2046,7 @@ fn rack_plugins(spec: &RackSpec) -> Vec<Plugin> {
                 complete: false,
                 editor: Editor::Closed,
                 want: None,
+                on_screen: false,
                 editor_poll: Instant::now(),
                 preview: 0,
                 unsent: BTreeSet::new(),
@@ -2187,17 +2245,20 @@ fn rechain(
 /// Starts the next editor request that a plug-in of one worker wants, or
 /// asks whether an open window is still open; a window that closed saves
 /// its state into `states`. Returns the request that started (its rack slot,
-/// from `start`) and whether a window changed.
+/// from `start`) and whether a window changed. With `hidden` editors (macOS,
+/// streamed), a focus would put the window on the engine's screen: an open
+/// editor gets one only when the stream cannot picture it.
 fn next_editor_request(
     session: &mut WorkerControlSession,
     plugins: &mut [Plugin],
-    start: usize,
+    (start, hidden): (usize, bool),
     now: Instant,
     states: &mut Vec<(FxId, Vec<u8>)>,
 ) -> (Option<(usize, ControlOperation)>, bool) {
     let mut changed = false;
     for (local, plugin) in plugins.iter_mut().enumerate() {
         let operation = match plugin.want.take() {
+            Some(true) if plugin.editor == Editor::Open && hidden && !plugin.on_screen => continue,
             Some(true) if plugin.editor == Editor::Open => ControlOperation::FocusNativeEditor,
             Some(true) if !plugin.complete => {
                 // Window edits need the parameters first.
@@ -2236,6 +2297,7 @@ fn next_editor_request(
             Ok(()) => {
                 if operation == ControlOperation::OpenNativeEditor {
                     plugin.editor = Editor::Opening;
+                    plugin.on_screen = false;
                 } else if operation == ControlOperation::CloseNativeEditor {
                     plugin.editor = Editor::Closing;
                 }
@@ -2252,7 +2314,7 @@ fn next_editor_request(
 
 /// The worker and slot of each instance of `racks` that runs on this host,
 /// for the window stream.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn owners(racks: &[Rack]) -> Vec<Owner> {
     let mut owners = Vec::new();
     // A VM worker's process ID is the guest's, and its windows are on the VM screen.

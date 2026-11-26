@@ -460,7 +460,7 @@ or the pairing request is open; with Ctrl, Cmd or Alt held, no key acts
 | Ctrl-click or Cmd-click | On a name tile, a column's free space or a routing row name: add the strip or group to the selection, or remove it (§3.4) |
 | Shift-click | The same places: select the range from the primary strip (§3.4) |
 | Esc | The first that applies of the Esc order (§3) |
-| Enter | On a focused fader or slider track (Tab): type a value. In a typed value: set it |
+| Enter | On a focused fader, slider track or rotary control (Tab): type a value. In a typed value: set it |
 
 Up and Down act on what the selected column's fader is bound to: the
 strip's fader, or in a mix the send that the fader shows (a missing send
@@ -478,7 +478,9 @@ selected (§3.4).
 
 While a preamp's gain or high-pass track has the focus (Tab), the arrow
 keys step that value by one device value instead, and no other key of the
-map acts (§5).
+map acts (§5). While a rotary control of an effect view has the focus,
+the arrow keys step it by a hundredth of its range (Shift: a thousandth),
+and the mixer's arrow keys do not act (§5.1).
 
 Space does nothing: a stray press must not change the show.
 
@@ -509,12 +511,13 @@ double-click or two quick taps on a fader's track do nothing, so a strip
 at Off cannot jump to unity. A send that does not exist yet does not
 reset.
 
-**Drags.** A fader or a slider moves relative to where it is: a press
-does not move it. A drag moves it at full speed while the finger (or the
-pointer) stays on the control, slower as it moves away to the side of a
-fader or above or below a slider: a tenth at 120 points away, as the
-touch-and-slide fader (§5). Shift gives a tenth too. A control with no
-travel (a very short window) does not move.
+**Drags.** A fader, a slider or a rotary control moves relative to where
+it is: a press does not move it. A drag moves it at full speed while the
+finger (or the pointer) stays on the control, slower as it moves away to
+the side of a fader or a rotary control or above or below a slider: a
+tenth at 120 points away, as the touch-and-slide fader (§5). Shift gives
+a tenth too. A rotary control drags up and down, 200 points for its whole
+range. A control with no travel (a very short window) does not move.
 
 **Many touches.** Each fader (a strip, a send in a mix, a DCA, a main
 bus, the cue level, the strip page's output) takes the touch that
@@ -1254,8 +1257,8 @@ popout title show the plug-in's name, not "Plug-in"; a long name ends in
 an ellipsis. A plug-in's page (`screens/plugin.rs`) has, in order:
 
 - the plug-in's name, then vendor, version and platform in the dim token;
-- when the engine shows editors on its screen (`EditorMode::Screen`,
-  macOS) and the plug-in has one, "Open editor" (the primary button of the
+- when the engine shows editors on its screen (`EditorMode::Screen`: a
+  macOS engine whose window stream did not start) and the plug-in has one, "Open editor" (the primary button of the
   page); while the window is open, "Show editor" (to the front) and "Close
   editor" beside it; a failed open's reason in the warning token; when the
   UI is not the engine's own (`EngineLink::is_local` is false), one dim
@@ -1305,7 +1308,9 @@ an ellipsis. A plug-in's page (`screens/plugin.rs`) has, in order:
   bypass. When the plug-in's own bypass is on, a warning note says so, with
   "Turn off".
 
-**Streamed editor** (`EditorMode::Stream`, Linux; `screens/plugin/editor.rs`).
+**Streamed editor** (`EditorMode::Stream`, Linux and macOS;
+`screens/plugin/editor.rs`). On macOS the plug-in's window stays off the
+engine's desktop while it streams.
 When the plug-in has an editor, the page head has the two-way tabs
 "Editor | Parameters" and the editor buttons: "Open editor" while the
 window is closed (also "Opening editor…", not active, while it opens),
@@ -1323,6 +1328,12 @@ above (reserve, latency, Store state, the rows). The Editor tab:
   the editor, a dim line says so and the picture takes no input.
 - *Opening*: "Opening the plug-in's window…"; *Closed*: one dim line;
   *Failed*: the reason in the warning token, then the parameter rows.
+- *On the engine's screen* (`EditorState::OnScreen`, macOS): the stream
+  cannot picture the editor (it draws with OpenGL or Metal), so it is open
+  on the engine's screen. The warning token says so ("This editor draws in
+  a way that the engine cannot send here (OpenGL or Metal). It is open on
+  the engine's screen."), then the parameter rows; the buttons are "Show
+  editor" (to the front there) and "Close editor".
 - Input, while this client holds the editor: the pointer and the wheel go
   to the plug-in while the pointer is over the picture or a pop-up (or a
   drag that started there goes on, also outside); the wheel then does not
@@ -1365,38 +1376,93 @@ too.
 
 | Family | Kinds | View |
 | --- | --- | --- |
-| EQ | EQ band, HP/LP filter, 4-band EQ, 8-band EQ, console EQ, dynamic EQ | Response with band handles, analyser |
+| EQ | EQ band, HP/LP filter, 4-band EQ, 8-band EQ, console EQ, dynamic EQ | Response with band nodes, analyser, the band's strip |
 | Graphic EQ | Graphic EQ | Fader bank under the response, analyser |
-| Dynamics | Compressor, gate, expander, dual-threshold expander, de-esser, character compressor, transient shaper, limiter | Transfer curve and meters; the transient shaper has meters only |
+| Dynamics | Compressor, gate, expander, dual-threshold expander, de-esser, character compressor, transient shaper, limiter | Transfer curve, meters, controls at its side; the transient shaper has meters and controls |
 | Multiband | Multiband compressor | Band map, the selected band's transfer curve |
-| Reverb and delay | Reverb, gated reverb, delay | Grouped controls |
-| Modulation and pitch | Chorus, flanger, phaser, pitch shifter, rotary speaker | Grouped controls |
-| Tone and colour | Tone + saturation, bass enhancer | Grouped controls |
+| Reverb and delay | Reverb, gated reverb, delay | The decay or the repeats over time, meters, controls |
+| Modulation and pitch | Chorus, flanger, phaser, pitch shifter, rotary speaker | The LFO's period, or the voices' intervals; the rotary speaker meters and controls |
+| Tone and colour | Tone + saturation, bass enhancer | Meters and controls |
 | Plug-in | Plug-in | The plug-in page (§5) |
 
-Every view starts with one row: Bypass, Disable (one `SetFxDisabled`
-transaction), Mix (for a kind with a
-`mix_percent` parameter, a one-row slider, so the mix is in the same place
-in every view), Library (the presets of the kind, §5.2) and Remove (two
-steps). Over that row, the view of a disabled built-in FX says
-`Disabled: it uses no DSP and adds no latency.` with Enable; a refusal
-shows on the banner. A plug-in's page and a placeholder have the same row; Library
-needs the link and a kind that the engine runs. Then the meter rows, 480 px at
-most: Input and Output (the peaks before and after the insert, one bar per
-channel) when the engine sends detail meters, and Gain reduction for a
-kind that reports it.
+The display is the editor. Each view gives its graph the room that its
+controls leave, so the graph is the largest thing of the view, and sets
+by a drag on the graph what the graph shows: an EQ band's frequency and
+gain, a threshold, a crossover. The controls are small and sit close to
+what they change. No view of an EQ, a dynamics kind or a small effect
+scrolls at 1280 × 800 with a mouse or on a 1024 × 768 tablet; on a phone
+(a popout under 520 px) a view stacks, the display first, and the page
+scrolls.
 
-What a graph does not drag is a labelled control under it: the whole
-kind's controls first, then each parameter group under its title (`Key
-filter`, `Voice A`, `Horn`), choices first. Under a title a name leaves
-out the group's name: `Band 2 frequency` reads `Frequency`. Controls act
-as the sliders do: drag (Shift, or the finger away from the track:
-finely), Ctrl-click or Cmd-click resets, a click or a tap on the reading
-types a value, with Reset beside the field (§3.3).
-A handle or a fader sends the same parameter set as its control. A drag in
+Every view starts with one row: Bypass, Disable (one `SetFxDisabled`
+transaction), Library (the presets of the kind, §5.2) and Remove (two
+steps); a kind that takes a side-chain key adds its Key source and
+Listen (below); a kind with bands (an EQ, a multiband) adds `Band` and a
+choice of the bands (`1` … `8`, or the console EQ's `High-pass`, `Low`,
+`Mid`, `High`), which a click on a band's node or region also sets. Over
+that row, the view of a disabled built-in FX says `Disabled: it uses no
+DSP and adds no latency.` with Enable; a refusal shows on the banner. A
+plug-in's page and a placeholder have the same row; Library needs the
+link and a kind that the engine runs. A plug-in's page has the meter rows
+(Input, Gain reduction, Output, 480 px at most) and its parameter page
+(§5).
+
+**Meters.** Beside the graph (or the controls, for a kind with no
+graph), a meter column: `In` and `Out` (the peaks before and after the
+insert, one bar per channel), and `GR` (the gain reduction, from the top)
+for a kind that reports it, each with its reading under it (`-12.0`,
+`-inf`, `4.5`) and its whole name on hover. A meter that the engine does
+not send stays dark. States read in words in the graph's top right
+corner: a gate's `Open` (success dot) or `Closed` (faint dot), the
+detector level (`Detector -30.0 dB`), a limiter's detected peak.
+
+**Controls.** What a graph does not set, and everything that it sets
+too, is a control in rows of function groups: the modes (choices), the
+levels (threshold, ratio, knee, range), the times (attack, hold, release,
+pre-delay, decay, delay), the output (make-up, mix, output, ceiling), the
+filters (high cut, low cut), then each part of the kind's catalogue under
+its title (`Key filter`, `Voice A`, `Horn`). A hairline stands between
+groups; rows wrap where the width ends, a group as a whole where it fits.
+A name leaves out its group's name (`Band 2 frequency` reads `Frequency`)
+and long names are short (`Key high-pass frequency` reads `HP freq`; the
+whole name is in the hover and the accessible name).
+
+- A continuous parameter is a **rotary control** (`theme::rotary`): the
+  name over it, a knob 34 px across (44 px in touch mode; 46 px in a view
+  with the room, below) with the value
+  as an accent arc (from the low end, or from 0 on a range across 0) and
+  a pointer, and the value under it in mono. It acts as a fader and a
+  slider do: a vertical drag moves it relative to where it is (Shift, or
+  the pointer far to the side: finely, as **Drags** says); a double click,
+  or Ctrl-click (Cmd-click), resets it; a click on the value types one,
+  with Reset over the knob while the field is open (§3.3); the wheel over
+  it moves it (Shift: finely); Tab gives it the focus, then the arrow keys
+  step it and Enter types a value. Its accessible name is the parameter's
+  whole name, its value the number and the reading. Its cell is as wide
+  as its name and its widest reading (the range's ends and the default),
+  so it keeps its width while it moves.
+- **Size.** With a mouse, a view with at least 900 × 480 px of room where
+  it starts (the popout of a 1600 × 1000 window, not of a 1280 × 800 one)
+  has the step larger rotary controls: a 46 px knob in a 76 px cell. The
+  room comes from the layout, not from the controls, so the size holds
+  from frame to frame. Touch mode has one size.
+- An on/off parameter is a switch (`On`, `Off`) under its name.
+- A choice is the segmented choice (§3), its name over it; a choice of
+  more than six (a delay's divisions, a character compressor's models) is
+  a picker field that opens its list.
+- In touch mode a rotary control is a touch target (44 px across, in a
+  56 px cell), and its value is a reading only: a finger that touches a
+  control brings it to the **touch-and-slide fader**, a tall fader at the
+  right of the meter column with the control's name at its top and its
+  reading at its foot (a tap types a value, with Reset). It moves as the
+  plug-in page's does (§5): relative, and finely with the finger far to
+  its side. Before a touch it says `Touch a control for fine control`.
+
+A handle or a fader sends the same parameter set as its control; a drag
+of an EQ node sends its frequency and gain in one request. A drag in
 progress, of a handle or a control, shows over the show's value and the
-curve follows it; else the view follows the show, so a change from another
-client shows. A placeholder shows the grouped controls read-only.
+curve follows it; else the view follows the show, so a change from
+another client shows. A placeholder shows its controls read-only.
 
 Graphs have the base fill, a hairline border and grid, and labels in mono
 10 px in the dim colour. The frequency axis is logarithmic, 20 Hz to
@@ -1408,40 +1474,50 @@ or the view is read-only. The curves come from the kernels (`Response`,
 `Transfer`) and are computed only when a value changes; only the meters,
 the detector dot and the analyser move.
 
-- **EQ.** Gain axis ±24 dB, lines every 6 dB, the graph as wide as the
-  popout and 160 to 260 px tall. Each band's own curve is faint under the
-  whole response; the selected band's is accent. A band's handle sits at
-  its frequency and gain (a band with no gain sits on its curve). Drag:
-  across is the frequency, up and down the gain; a high-pass moves across
-  only. A choice of frequencies (the console EQ) takes the choice nearest
-  the drag. The wheel over a handle, or an Alt drag up and down, sets the
-  Q; by touch, two fingers on the graph set the selected band's Q (apart
-  widens the band, a lower Q) and the band does not move meanwhile. Ctrl-click or Cmd-click on a handle resets its frequency and gain. A
-  click selects the band. Tabs name the bands (`Band 1`, or the console
-  EQ's `High-pass`, `Low`, `Mid`, `High`); under them the selected band's
-  controls, then `All bands` (drive, output). The dynamic EQ adds its
-  full-range response as a dim line and each band's gain change as a warn
-  bar from its handle.
+- **EQ.** Gain axis ±24 dB, lines every 6 dB. The graph takes the width
+  less the meter column, and the height that the band's strip under it
+  leaves (100 px at least, 90 px on a tablet; at most 45 % of its width).
+  The band choice is in the first row, so the strip is one row on a
+  tablet and the graph keeps about 124 px there.
+  Each band's own curve is faint under the whole response; the selected
+  band's is accent. A band's node sits at its frequency and gain (a band
+  with no gain sits on its curve). Drag: across is the frequency, up and
+  down the gain, in one request; a high-pass moves across only. A choice
+  of frequencies (the console EQ) takes the choice nearest the drag. The
+  wheel over a node, or an Alt drag up and down, sets the Q; by touch,
+  two fingers on the graph set the selected band's Q (apart widens the
+  band, a lower Q) and the band does not move meanwhile. A double click
+  on a node resets the band (frequency, gain and Q); Ctrl-click or
+  Cmd-click resets its frequency and gain. A click selects the band. One
+  strip under the graph has the selected band's controls (shape,
+  frequency, gain, Q, enabled; a dynamic EQ's threshold, ratio, range,
+  attack and release as a group of their own), then the controls of every
+  band (drive, output); the other bands show on the graph only. The
+  dynamic EQ adds its full-range response as a dim line and each band's
+  gain change as a warn bar from its node.
 - **Analyser.** Behind the EQ and graphic EQ curves: the spectrum of the
   FX's strip at the pre-fader tap (after the inserts), 61 bars from -90 dB
   in the segment-off grey. A refused tap shows `Analyser busy` at the top
   right, in the dim colour.
-- **Dynamics.** The transfer graph is 240 px square, -90 to +10 dBFS on
-  both axes, lines every 20 dB and a dashed unity line. Beside it (under it
-  when the popout is narrower than 544 px): the meter rows, Detector (the
-  detector level in dBFS), and for the gate `Gate` with `Open` (success
-  dot) or `Closed` (faint dot); for the limiter, `True peak` (or
-  `Detected peak` in sample mode), the largest level that its gain
-  computer read, in dBFS. The limiter's `Detect` choice (Sample, True
-  peak) is with its other controls. Handles: `T` on the threshold drags across
-  (the dual-threshold expander has `U` and `L`). A kind with one threshold
-  has a depth handle between the threshold and the end that the curve
-  moves: `R` for the ratio or range, `A` for the de-esser's amount; drag
-  down is deeper. The detector level is a dot on the curve; with a
-  side-chain key it reads the key.
+- **Dynamics.** The transfer graph is square, -90 to +10 dBFS on both
+  axes, lines every 20 dB and a dashed unity line: the largest square
+  (150 to 520 px) that leaves the controls at its right room to show
+  whole; the meter column stands between them. On a phone the controls
+  go under the graph. The threshold is a dashed line across the graph
+  that drags across, the knee a light accent band around it. States in
+  the graph's corner: the detector level, a gate's `Open` or `Closed`, a
+  limiter's `True peak` (or `Detected peak` in sample mode), the largest
+  level that its gain computer read. The limiter's `Detect` choice
+  (Sample, True peak) is with its other controls. Handles: `T` on the
+  threshold drags across (the dual-threshold expander has `U` and `L`). A
+  kind with one threshold has a depth handle between the threshold and
+  the end that the curve moves: `R` for the ratio or range, `A` for the
+  de-esser's amount; drag down is deeper. A double click on a handle or
+  the threshold line resets it. The detector level is a dot on the curve;
+  with a side-chain key it reads the key.
 - **Key** (a kind that takes a side-chain key: compressor, gate,
-  expander, dual-threshold expander, character compressor). A row under
-  the graph: `Key`, a 200 px picker with the source in words (`Self`, or
+  expander, dual-threshold expander, character compressor). In the
+  view's first row: `Key`, a 150 px picker with the source in words (`Self`, or
   `Kick · Pre-fader`) and `Listen`. The picker opens a card, `Key from`:
   `Self`, then every strip in show order (the own strip reads `This
   strip`); a strip leads to its taps (`Pre-insert`, `Pre-fader`,
@@ -1453,20 +1529,63 @@ the detector dot and the analyser move.
   goes off when the view closes. A key that the engine uses late shows
   `Key late by 1.5 ms: its tap has more latency than this insert` in the
   warn colour.
-- **Graphic EQ.** `Flat`, then `Confirm flat: all bands to 0 dB`, sets
-  the 31 bands in one request; Esc disarms. The bank fills the popout
-  width with 18 to 36 px per band and scrolls across when 18 px do not fit
-  (a popout under 558 px). Its gain axis is ±15 dB. A fader drags up and
-  down; Ctrl-click or Cmd-click resets it; its thumb is accent while
-  hovered or dragged. The band frequencies are under the bank on two
-  staggered lines (`20`, `25`, `31.5` … `1k`, `1.25k` … `20k`).
-- **Multiband.** A band map 120 px tall: the bands as regions of the
-  frequency axis, split at the crossovers, the selected one with an accent
-  wash. Each region has its name, and its gain change as a warn bar from
-  the top with the reading. A crossover is a line with a numbered handle
-  that drags across. A click on a region or a tab selects the band; under
-  the map, its 220 px transfer graph and its controls, then `All bands`
-  (crossovers, knee, output).
+- **Displays from the values** (`screens/fx/display.rs`), for the kinds
+  whose kernel has no curve, as large as the EQ graph and laid out as it
+  is (the display and the meters, the controls under them; at least 60 px
+  high where many controls leave little, as the pitch shifter's two
+  voices at 1280 × 800). Each draws the parameters as the kernel uses
+  them, says its values in words (axis labels; at a handle while it drags,
+  its name and value) and has an accessible description, one sentence
+  with the values. A handle drags its one parameter, one request a frame;
+  a double click, or Ctrl-click or Cmd-click, resets it. A time axis ends
+  at the first of 0.1, 0.2, 0.5, 1, 2, 5, 10, 20 or 40 s that holds what
+  the display shows, and keeps its end while a pointer is down.
+  - Reverb: the level over time, 0 to -60 dB and below: the pre-delay as
+    a light gap, then a straight fall (in dB) to -60 dB at the decay time
+    after it; the highs as a dashed line that falls in the decay times
+    1 − 0.9 × damping (half the effect in Classic mode), with `highs`. `P`
+    drags the pre-delay, `D` (at -60 dB) the decay.
+  - Gated reverb: the gap, the gate open at 0 dB, then the release to
+    -60 dB. `P`, `G` (where the gate closes) and `R` (the release) drag
+    across.
+  - Delay: the repeats as bars over time, each lower by the feedback, down
+    to -48 dB (16 at most); with ping-pong, two lanes, `L` over `R`, a left
+    input's repeats alternating sides. With Sync the time is the division
+    at the tempo (at most 2 s). `T` on the first repeat drags the time (not
+    while Sync sets it), `F` on the second repeat drags the feedback up and
+    down.
+  - Chorus, flanger, phaser: one period of the LFO (its length in words on
+    the time axis) at its shape and depth, -100 % to +100 %, the left side
+    solid and the right side dashed at its phase (`L solid · R dashed`).
+    The chorus models have their shape and phase built in (Chorus a
+    triangle, 90°; Ensemble a sine, 60°; Dimension a triangle, 180°); the
+    Doubler's random drift has no shape and says so. No handles: the
+    controls set them.
+  - Pitch shifter: each voice (`A`, `B`) at its interval (up, ±12
+    semitones, with the fine cents) and its pan (across, `L`, `C`, `R`),
+    with its interval in words, faint when its level is off.
+  - The rotary speaker, the tone and saturation, the bass enhancer and the
+    transient shaper have no parameter picture that would be true: they
+    show the meters and the controls.
+- **Graphic EQ.** The band faders stay faders: that is what a graphic
+  EQ is. The bank fills the popout width less the meter column with 18 to
+  36 px per band, and scrolls across when 18 px do not fit; it is as tall
+  as the row under it leaves (120 to 320 px). Its gain axis is ±15 dB. A
+  fader drags up and down; a double click, or Ctrl-click or Cmd-click,
+  resets it; its thumb is accent while hovered or dragged. The band
+  frequencies are under the bank on two staggered lines (`20`, `25`,
+  `31.5` … `1k`, `1.25k` … `20k`). Under them: `Flat`, then `Confirm
+  flat: all bands to 0 dB`, which sets the 31 bands in one request (Esc
+  disarms), and the output.
+- **Multiband.** A band map, the selected band's square transfer graph
+  and the meter column side by side, 90 to 300 px tall as the controls
+  under them leave room: the bands as regions of the frequency axis, split
+  at the crossovers, the selected one with an accent wash. Each region has
+  its name, and its gain change as a warn bar from the top with the
+  reading. A crossover is a line with a numbered handle that drags
+  across; a double click resets it. A click on a region or the band choice
+  selects the band; one strip under them has its controls, then those of
+  every band (crossovers, knee, output).
 
 While a view shows, it asks the mirror for its meters in each frame
 (`Mirror::watch`): the detail meters of its FX, and for the EQ and graphic
@@ -1475,7 +1594,7 @@ The session subscribes again when that changes, and
 after a frame with no view it subscribes without them. A subscription
 replaces the last one, so each one also holds the strips, the cue and
 output meters (§5a), telemetry and MIDI. It asks only for what `Capabilities::meters` offers; without it, the
-views have no Input, Output, Detector or analyser. A detail value that is
+views' meters stay dark and they have no detector or analyser. A detail value that is
 older than 0.5 s shows as none.
 
 ### 5.2 Library
@@ -2423,9 +2542,9 @@ an I/O channel names them so.
 
 ## 7. Not done
 
-- The streamed plug-in editor on macOS: a macOS engine shows the window on
-  its own screen only. Floating editor windows inside the UI: the editor
-  is docked in the plug-in page.
+- A streamed picture of a macOS editor that draws with OpenGL or Metal:
+  it opens on the engine's screen. Floating editor windows inside the UI:
+  the editor is docked in the plug-in page.
 - Presets inside the show, and a preset browser screen of its own.
 - One shared token crate for Lambda and Superposition. Until then, a change
   to Superposition's tokens is copied here.

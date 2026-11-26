@@ -1,43 +1,50 @@
 //! The dynamics view: the transfer curve (output level against detector
-//! level) with the unity line, handles for the threshold and the depth,
-//! the detector level as a moving dot, and the input, gain reduction and
-//! output meters beside it. The transient shaper has no static curve: it
-//! gets the meters and the controls.
+//! level) as large as the room allows, with the unity line, the threshold
+//! as a line across the graph, the knee as a band around it, handles for
+//! the threshold and the depth, and the detector level as a moving dot.
+//! The input, gain reduction and output meters stand beside it, and the
+//! controls at its side. States read in words in the graph's corner: a
+//! gate's `Open` or `Closed`, the detector level, a limiter's detected
+//! peak. The transient shaper has no static curve: it gets the meters and
+//! the controls.
 //!
 //! The threshold handles are the parameters whose keys end in
-//! `threshold_db`; a handle drags across. A kind with one threshold also
-//! has a depth handle on the curve between the threshold and the end that
-//! the curve moves: the ratio that pairs with the threshold
-//! (`ratio`, `band2_ratio`), else the `range_db` or `amount_db`
-//! parameter. It drags up and down: down is deeper. Ctrl or Cmd and a
-//! click resets a handle's parameter.
+//! `threshold_db`; a handle, or the threshold's line, drags across. A kind
+//! with one threshold also has a depth handle on the curve between the
+//! threshold and the end that the curve moves: the ratio that pairs with
+//! the threshold (`ratio`, `band2_ratio`), else the `range_db` or
+//! `amount_db` parameter. It drags up and down: down is deeper. A double
+//! click, or Ctrl or Cmd and a click, resets a handle's parameter.
 //!
-//! A kind that takes a side-chain key ([`FxKind::takes_key`]) has a Key
-//! row: the source in words (`Self`, or `Kick · Pre-fader`), a picker (a
-//! strip, then one of its taps) and Listen. Listen stays on while the view
-//! is open and goes off when the view closes; while it is on, the cue bus
-//! plays the key after the key filter. A key that the engine uses late
-//! shows by how much.
+//! A kind that takes a side-chain key ([`FxKind::takes_key`]) has its Key
+//! source in the view's first row: the source in words (`Self`, or `Kick ·
+//! Pre-fader`), a picker (a strip, then one of its taps) and Listen.
+//! Listen stays on while the view is open and goes off when the view
+//! closes; while it is on, the cue bus plays the key after the key filter.
+//! A key that the engine uses late shows by how much.
 
 use std::sync::Arc;
 
 use egui::{Align2, Id, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2};
 use lambda_dsp::{ParamGroup, Transfer};
 use lambda_model::{
-    DirectTap, Edit, FxId, FxInstance, FxKind, KeySource, ParamDesc, ParamId, ParamRef, ParamValue,
-    SampleRate, Show, StripRef,
+    DirectTap, Edit, FxId, FxInstance, FxKind, KeySource, ParamDesc, ParamId, SampleRate, Show,
+    StripRef,
 };
 
 use super::{
-    METERS, controls_beside, curve_key, drag_by, drag_set, find, grouped, in_group, keep_graph,
-    level_text, meter_row, meter_rows, modifiers, rate, state_row, value_of, values,
+    Controls, STACK, beside_meters, curve_key, drag_by, drag_set, find, flow, flow_height, groups,
+    in_group, keep_graph, level_text, meter_column, meter_width, modifiers, rate, reset, value_of,
+    values,
 };
 use crate::app::Cx;
 use crate::screens::notice::object_name;
 use crate::screens::patch::tap_name;
 use crate::theme::graph::{Axis, Graph, HANDLE, HandleLook, paint_handle};
-use crate::theme::widgets::{list_row, note, paint_text, picker, popover, popover_title, toggle};
-use crate::theme::{ROW, Role, Token, space};
+use crate::theme::widgets::{
+    galley, list_row, note, paint_state, paint_text, picker, popover, popover_title, toggle,
+};
+use crate::theme::{LINE, ROW, Role, Token, space};
 
 /// The number of points of a cached curve, 1 dB apart.
 pub const POINTS: usize = 101;
@@ -51,9 +58,9 @@ const LEVEL_MARKS: [(f32, &str); 5] = [
     (-20.0, "-20"),
     (0.0, "0"),
 ];
-/// The side of the graph and the width of the meters beside it.
-const GRAPH: f32 = 240.0;
-const SIDE: f32 = 280.0;
+/// The smallest and the largest side of the graph.
+const LEAST: f32 = 150.0;
+const MOST: f32 = 520.0;
 /// The radius of the detector dot.
 pub const DOT: f32 = 4.0;
 
@@ -129,10 +136,9 @@ pub(super) fn cached(
     Some(curve)
 }
 
-/// The side of the curve when the controls are beside it.
-const TOUCH_GRAPH: f32 = 170.0;
-
-/// The dynamics view of a running instance.
+/// The dynamics view of a running instance: the curve and its meters at
+/// the left, the controls at the right, the curve as large as the room
+/// that the controls leave. On a phone the controls go under the curve.
 pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool) {
     let values = values(ui, fx);
     let meter = |key: &str| {
@@ -140,29 +146,27 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
         cx.mirror.fx_levels(fx.id)?.value(id, cx.now)
     };
     let detector = meter("detector_db");
-    let open = meter("open");
-    let detected = detected_peak(fx, &values, meter("detected_peak_db"));
+    let mut words = Vec::new();
+    if let Some(open) = meter("open") {
+        words.push(if open >= 0.5 {
+            (Token::Success, "Open".to_owned())
+        } else {
+            (Token::Faint, "Closed".to_owned())
+        });
+    }
+    if let Some(db) = detector {
+        words.push((Token::Info, format!("Detector {}", level_text(db))));
+    }
+    if let Some((name, db)) = detected_peak(fx, &values, meter("detected_peak_db")) {
+        words.push((Token::Warn, format!("{name} {}", level_text(db))));
+    }
+    let controls = Controls::new(ui, fx, &values, editable);
+    let groups = groups(fx.kind.params().iter(), None);
     let Some(curve) = cached(ui, (fx.id, 0), fx.kind, 0, &values, rate(cx)) else {
-        meter_rows(ui, cx, fx, detector);
-        detected_row(ui, detected);
-        key_row(ui, cx, fx, editable);
-        grouped(ui, cx, fx, editable, |_| true);
+        beside_meters(ui, cx, &controls, &groups, &words);
         return;
     };
-    let side_by_side = ui.available_width() >= GRAPH + SIDE + space::S24;
-    let beside = |ui: &mut Ui, cx: &mut Cx<'_>| {
-        meter_rows(ui, cx, fx, detector);
-        if let Some(open) = open {
-            let (dot, word) = if open >= 0.5 {
-                (Token::Success, "Open")
-            } else {
-                (Token::Faint, "Closed")
-            };
-            state_row(ui, "Gate", dot, word, ui.available_width());
-        }
-        detected_row(ui, detected);
-    };
-    let curve = TransferGraph {
+    let graph = TransferGraph {
         fx,
         values: &values,
         curve: &curve,
@@ -171,43 +175,46 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
         detector,
         editable,
     };
-    // The curve and the meters take the left and the controls the right
-    // (`controls_beside`), so the gain reduction and the threshold,
-    // ratio, attack and release show without a scroll.
-    if controls_beside(ui) {
+    let width = ui.available_width();
+    let meters = meter_width(ui, fx);
+    if width < STACK {
+        let side = (width - meters - space::S12).clamp(LEAST, 320.0);
         ui.horizontal_top(|ui| {
-            ui.vertical(|ui| {
-                ui.set_width(TOUCH_GRAPH);
-                curve.show(ui, cx, TOUCH_GRAPH);
-                ui.add_space(space::S8);
-                beside(ui, cx);
-            });
-            ui.add_space(space::S16);
-            ui.vertical(|ui| {
-                grouped(ui, cx, fx, editable, |_| true);
-                ui.add_space(space::S8);
-                key_row(ui, cx, fx, editable);
-            });
+            ui.spacing_mut().item_spacing.x = 0.0;
+            graph.show(ui, cx, side, &words);
+            ui.add_space(space::S12);
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(meters, side), Sense::hover());
+            meter_column(ui, cx, &controls, rect);
         });
+        ui.add_space(space::S12);
+        flow(ui, cx, &controls, &groups);
         return;
     }
-    if side_by_side {
-        ui.horizontal_top(|ui| {
-            curve.show(ui, cx, GRAPH);
-            ui.add_space(space::S16);
-            ui.vertical(|ui| {
-                ui.set_width(SIDE);
-                beside(ui, cx);
+    // The largest curve that leaves the controls room to show whole.
+    let room = ui.available_height();
+    let controls_width = |side: f32| width - side - meters - space::S16 * 2.0;
+    let mut side = (width * 0.45).min(room).clamp(LEAST, MOST);
+    while side > LEAST && flow_height(ui, &controls, &groups, controls_width(side)) > room {
+        side -= 10.0;
+    }
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.vertical(|ui| {
+            ui.set_width(side + space::S16 + meters);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                graph.show(ui, cx, side, &words);
+                ui.add_space(space::S16);
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(meters, side), Sense::hover());
+                meter_column(ui, cx, &controls, rect);
             });
         });
-    } else {
-        curve.show(ui, cx, GRAPH.min(ui.available_width()));
-        ui.add_space(space::S8);
-        beside(ui, cx);
-    }
-    ui.add_space(space::S8);
-    key_row(ui, cx, fx, editable);
-    grouped(ui, cx, fx, editable, |_| true);
+        ui.add_space(space::S16);
+        ui.vertical(|ui| {
+            ui.set_width(controls_width(side));
+            flow(ui, cx, &controls, &groups);
+        });
+    });
 }
 
 /// The limiter's detected peak (`detected_peak_db`) with its name: `True
@@ -229,16 +236,8 @@ fn detected_peak(
     Some((name, db?))
 }
 
-/// The row of [`detected_peak`], if any.
-fn detected_row(ui: &mut Ui, detected: Option<(&'static str, f32)>) {
-    if let Some((name, db)) = detected {
-        let width = ui.available_width().min(METERS);
-        meter_row(ui, name, &level_text(db), width);
-    }
-}
-
 /// The width of the key picker.
-const KEY_PICKER: f32 = 200.0;
+const KEY_PICKER: f32 = 150.0;
 
 /// The step of an open key picker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -263,54 +262,58 @@ pub fn key_words(show: &Show, key: Option<KeySource>) -> String {
     )
 }
 
-/// The Key row of a kind that takes a side-chain key: the source, its
-/// picker and Listen, then the lag of a late key.
-fn key_row(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool) {
+/// The IDs of the key picker and of Listen of `fx`.
+fn key_ids(fx: &FxInstance) -> (Id, Id) {
+    (
+        Id::new(("fx-key-pick", fx.id)),
+        Id::new(("fx-key-listen", fx.id)),
+    )
+}
+
+/// The key source of a kind that takes a side-chain key, in a row: `Key`,
+/// the source in a picker and Listen. Listen holds while the view shows;
+/// a closed view turns it off. Returns where the picker's card opens.
+pub(super) fn key_source(
+    ui: &mut Ui,
+    cx: &mut Cx<'_>,
+    fx: &FxInstance,
+    editable: bool,
+) -> Option<Pos2> {
     let mirror = cx.mirror;
-    let Some(show) = mirror.show().filter(|_| fx.kind.takes_key()) else {
-        return;
-    };
-    let pick_id = Id::new(("fx-key-pick", fx.id));
-    let listen_id = Id::new(("fx-key-listen", fx.id));
-    // Listen holds while the view shows in every pass; a closed view
-    // turns it off.
+    let show = mirror.show()?;
+    let (pick_id, listen_id) = key_ids(fx);
     let pass = ui.ctx().cumulative_pass_nr();
     let mut listening = ui
         .data(|data| data.get_temp::<u64>(listen_id))
         .is_some_and(|last| last + 1 >= pass);
-    let mut anchor = Pos2::ZERO;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = space::S8;
-        let (label, _) = ui.allocate_exact_size(Vec2::new(32.0, ROW), Sense::hover());
-        paint_text(
-            ui,
-            label.left_center(),
-            Align2::LEFT_CENTER,
-            "Key",
-            Role::Body,
-            Token::Dim,
-            label.width(),
-        );
-        let field = picker(ui, &key_words(show, fx.key), Token::Text, KEY_PICKER)
-            .on_hover_text("The signal that the detector reads");
-        anchor = field.rect.left_bottom() + Vec2::new(0.0, space::S6);
-        if editable && field.clicked() {
-            let open = ui.data(|data| data.get_temp::<KeyPick>(pick_id)).is_some();
-            ui.data_mut(|data| {
-                if open {
-                    data.remove::<KeyPick>(pick_id);
-                } else {
-                    data.insert_temp(pick_id, KeyPick::Strips);
-                }
-            });
-        }
-        let listen = toggle(ui, "Listen", editable, listening, Token::Warn, None).on_hover_text(
-            "Hear the key after its key filter on the cue bus while this view is open",
-        );
-        if listen.clicked() {
-            listening = !listening;
-        }
-    });
+    let (label, _) = ui.allocate_exact_size(Vec2::new(28.0, ROW), Sense::hover());
+    paint_text(
+        ui,
+        label.left_center(),
+        Align2::LEFT_CENTER,
+        "Key",
+        Role::Body,
+        Token::Dim,
+        label.width(),
+    );
+    let field = picker(ui, &key_words(show, fx.key), Token::Text, KEY_PICKER)
+        .on_hover_text("The signal that the detector reads");
+    let anchor = field.rect.left_bottom() + Vec2::new(0.0, space::S6);
+    if editable && field.clicked() {
+        let open = ui.data(|data| data.get_temp::<KeyPick>(pick_id)).is_some();
+        ui.data_mut(|data| {
+            if open {
+                data.remove::<KeyPick>(pick_id);
+            } else {
+                data.insert_temp(pick_id, KeyPick::Strips);
+            }
+        });
+    }
+    let listen = toggle(ui, "Listen", editable, listening, Token::Warn, None)
+        .on_hover_text("Hear the key after its key filter on the cue bus while this view is open");
+    if listen.clicked() {
+        listening = !listening;
+    }
     ui.data_mut(|data| {
         if listening && editable {
             data.insert_temp(listen_id, pass);
@@ -321,6 +324,22 @@ fn key_row(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool) {
     if listening && editable {
         mirror.listen(fx.id);
     }
+    Some(anchor)
+}
+
+/// Under the first row: the lag of a late key, and the open key picker
+/// card at `anchor`.
+pub(super) fn key_after(
+    ui: &mut Ui,
+    cx: &mut Cx<'_>,
+    fx: &FxInstance,
+    editable: bool,
+    anchor: Pos2,
+) {
+    let mirror = cx.mirror;
+    let Some(show) = mirror.show() else {
+        return;
+    };
     let lag = (mirror.capabilities().into_iter())
         .flat_map(|capabilities| capabilities.key_lags.iter())
         .find(|lag| lag.fx == fx.id);
@@ -333,7 +352,7 @@ fn key_row(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool) {
             Token::Warn,
         );
     }
-    ui.add_space(space::S8);
+    let (pick_id, _) = key_ids(fx);
     let Some(step) = ui
         .data(|data| data.get_temp::<KeyPick>(pick_id))
         .filter(|_| editable)
@@ -360,8 +379,9 @@ pub(super) struct TransferGraph<'a> {
 }
 
 impl TransferGraph<'_> {
-    /// Draws the graph, `size` square, and acts on its handles.
-    pub(super) fn show(&self, ui: &mut Ui, cx: &mut Cx<'_>, size: f32) {
+    /// Draws the graph, `size` square, with `words` (states) in its top
+    /// left corner, and acts on its handles and threshold lines.
+    pub(super) fn show(&self, ui: &mut Ui, cx: &mut Cx<'_>, size: f32, words: &[(Token, String)]) {
         let fx = self.fx;
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
         let graph = Graph {
@@ -372,6 +392,7 @@ impl TransferGraph<'_> {
         keep_graph(ui, fx.id, self.part, graph);
         graph.paint_frame(ui, &LEVEL_MARKS, &LEVEL_MARKS, None);
         let curve = self.curve;
+        self.knee(ui, &graph);
         ui.painter().with_clip_rect(rect).add(Shape::dashed_line(
             &[
                 graph.point(LEVEL.min, LEVEL.min),
@@ -394,6 +415,9 @@ impl TransferGraph<'_> {
         let thresholds: Vec<&ParamDesc> = in_group(fx.kind, self.group)
             .filter(|desc| desc.key.ends_with("threshold_db"))
             .collect();
+        for threshold in &thresholds {
+            self.threshold_line(ui, cx, &graph, threshold);
+        }
         for threshold in &thresholds {
             let db = value_of(self.values, threshold);
             let label = match threshold.key.strip_suffix("threshold_db") {
@@ -421,7 +445,10 @@ impl TransferGraph<'_> {
             };
             let input = f32::midpoint(db, end);
             let center = graph.point(input, curve.at(input));
-            let label: String = depth.key[depth.key.rfind('_').map_or(0, |at| at + 1)..]
+            // The last word of the key before its unit: `amount_db` reads
+            // `A`, `band2_ratio` reads `R`.
+            let key = depth.key.strip_suffix("_db").unwrap_or(depth.key);
+            let label: String = key[key.rfind('_').map_or(0, |at| at + 1)..]
                 .chars()
                 .take(1)
                 .flat_map(char::to_uppercase)
@@ -436,6 +463,93 @@ impl TransferGraph<'_> {
             let painter = ui.painter().with_clip_rect(rect);
             painter.circle_filled(center, DOT, Token::Text.color());
             painter.circle_stroke(center, DOT, Token::Base.hairline());
+        }
+        let mut y = rect.top() + space::S6 + LINE / 2.0;
+        for (dot, word) in words {
+            let width = galley(ui, word, Role::Label, Token::Text, f32::INFINITY)
+                .size()
+                .x;
+            let x = rect.right() - width - space::S16 - space::S6;
+            paint_state(ui, x, y, *dot, word, Token::Text, rect.width() / 2.0);
+            y += LINE;
+        }
+    }
+
+    /// The knee as a band around the threshold: the levels where the curve
+    /// bends, `knee_db` wide.
+    fn knee(&self, ui: &Ui, graph: &Graph) {
+        let (Some(knee), Some(threshold)) = (
+            find(self.fx.kind, self.group, "knee_db"),
+            find(self.fx.kind, self.group, "threshold_db"),
+        ) else {
+            return;
+        };
+        let db = value_of(self.values, threshold);
+        let half = value_of(self.values, knee) / 2.0;
+        if half <= 0.0 {
+            return;
+        }
+        let band = Rect::from_x_y_ranges(
+            graph.point(db - half, 0.0).x..=graph.point(db + half, 0.0).x,
+            graph.rect.y_range(),
+        )
+        .intersect(graph.rect);
+        ui.painter()
+            .rect_filled(band, 0.0, Token::Accent.color().gamma_multiply(0.10));
+    }
+
+    /// The line of `threshold` across the graph, which drags across as its
+    /// handle does; a double click resets it.
+    fn threshold_line(&self, ui: &Ui, cx: &mut Cx<'_>, graph: &Graph, threshold: &ParamDesc) {
+        let db = value_of(self.values, threshold);
+        let x = graph.point(db, 0.0).x;
+        if !graph.rect.x_range().contains(x) {
+            return;
+        }
+        let sense = if self.editable {
+            Sense::click_and_drag()
+        } else {
+            Sense::hover()
+        };
+        let line = Rect::from_x_y_ranges((x - 5.0)..=(x + 5.0), graph.rect.y_range());
+        let response = ui
+            .interact(
+                line,
+                Id::new(("fx-threshold-line", self.fx.id, self.part, threshold.id)),
+                sense,
+            )
+            .on_hover_text(threshold.name);
+        let token = if response.hovered() || response.dragged() {
+            Token::Accent
+        } else {
+            Token::Dim
+        };
+        ui.painter()
+            .with_clip_rect(graph.rect)
+            .add(Shape::dashed_line(
+                &[
+                    Pos2::new(x, graph.rect.top()),
+                    Pos2::new(x, graph.rect.bottom()),
+                ],
+                Stroke::new(1.0, token.color()),
+                3.0,
+                3.0,
+            ));
+        if !self.editable {
+            return;
+        }
+        let (command, fine, _) = modifiers(ui);
+        if response.double_clicked() || (command && response.clicked()) {
+            reset(cx, self.fx.id, &[threshold]);
+        } else if response.dragged() {
+            let (across, _) = graph.travel(response.drag_delta() * fine);
+            drag_set(
+                ui,
+                cx,
+                self.fx.id,
+                threshold,
+                LEVEL.value(LEVEL.fraction(db) + across),
+            );
         }
     }
 
@@ -487,11 +601,8 @@ impl TransferGraph<'_> {
             return None;
         }
         let (command, fine, _) = modifiers(ui);
-        if command && response.clicked() {
-            cx.set(
-                ParamRef::Fx(self.fx.id, desc.id),
-                ParamValue::Number(desc.default),
-            );
+        if response.double_clicked() || (command && response.clicked()) {
+            reset(cx, self.fx.id, &[desc]);
             return None;
         }
         response

@@ -875,6 +875,9 @@ editor-state = [0]                            ; None: no editor, or the engine c
              / [2]                            ; Opening
              / [3]                            ; Open
              / [4, tstr]                      ; Failed: why; the window is closed
+             / [5]                            ; OnScreen: open on the engine's screen; the
+                                              ; stream cannot picture it (macOS: OpenGL or
+                                              ; Metal)
 
 ; The plug-in's display text of a value, without the unit.
 param-text = [id: plugin-param-id, value: f32, text: tstr]
@@ -1160,7 +1163,7 @@ rack-time = {
 
 ; Where the host runs a rack. A rack with no runtime plays its fallback; it
 ; is never an admission refusal.
-rack-runtime = [0]                            ; Linux: native and Wine workers
+rack-runtime = [0]                            ; Linux: the host's own workers (Linux or macOS)
              / [1]                            ; Vm: the Windows plug-in VM
              / [2, no-runtime]                ; None
 

@@ -76,7 +76,7 @@ fn every_screen_and_overlay_draws() {
         "Inserts",
         "Threshold",
         "Ratio",
-        "Gain reduction",
+        "GR",
         "Bypass",
     ] {
         assert!(contains(&editor, text), "the strip page lacks {text:?}");

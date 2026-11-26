@@ -1,15 +1,21 @@
-//! The streamed editor (Linux): the relay between Superposition's window
-//! streamer and Lambda's clients (architecture section 8.9, "Streamed
-//! editors").
+//! The streamed editor: the relay between Superposition's window stream
+//! and Lambda's clients (architecture section 8.9, "Streamed editors").
+//! One session implementation serves both sources of pictures:
 //!
-//! - **Processes.** The workers draw their editor windows on the private
-//!   Xvfb display. [`EditorStream::start`] starts `sp-window-streamer` on
-//!   that display, with its socket in the temporary directory, and connects
-//!   as its one controller. Without the streamer binary, or when it does
-//!   not start, there is no stream: the host shows no editors.
-//! - **Threads.** The relay thread (`lambda-editors`) owns the socket's
-//!   write side and every window's pixels; a reader thread decodes the
-//!   streamer's messages. Neither is a real-time thread, and the supervisor
+//! - **Linux.** The workers draw their editor windows on the private Xvfb
+//!   display. [`EditorStream::start`] starts `sp-window-streamer` on that
+//!   display, with its socket in the temporary directory, and connects as
+//!   its one controller. Without the streamer binary, or when it does not
+//!   start, there is no stream: the host shows no editors.
+//! - **macOS.** Each worker streams its own editor windows, which stay off
+//!   the desktop. [`EditorStream::listen`] listens on a socket in the data
+//!   directory, which the supervisor gives the workers; each worker that
+//!   connects serves one session. The relay says hello on a worker's
+//!   session only while a client watches, and hangs up when none does, so
+//!   an idle worker pictures nothing; the worker connects again.
+//! - **Threads.** The relay thread (`lambda-editors`) owns each session's
+//!   write side and every window's pixels; a reader thread per session
+//!   decodes its messages. Neither is a real-time thread, and the supervisor
 //!   and the control thread never wait for them: the control thread sends
 //!   [`Event`]s and takes the answers ([`StreamHandle::take`]).
 //! - **Windows.** A normal window belongs to the plug-in instance whose
@@ -28,12 +34,17 @@
 //!   ([`Event::Hold`]): only its input reaches the window. A client that
 //!   goes stops holding.
 
-use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Write;
+#[cfg(target_os = "linux")]
+use std::io::{BufRead, BufReader};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -44,6 +55,7 @@ use lambda_model::FxId;
 use lambda_protocol::{
     EditorButton, EditorInput, Failure, PictureWindow, PluginRequest, RequestId, Response,
 };
+#[cfg(target_os = "linux")]
 use sp_supervisor::PrivateDisplay;
 use sp_window_stream::{
     ClientMessage, InputEvent, MAX_TEXT_BYTES, PROTOCOL_VERSION, PointerButton, Role,
@@ -53,18 +65,27 @@ use sp_window_stream::{
 use super::picture::{Layer, Poll, Screen, Viewer, Watch};
 use super::supervisor::{Shared, lock};
 
+#[cfg(target_os = "linux")]
 /// The streamer's file name in the helper directory.
 pub(super) const STREAMER: &str = "sp-window-streamer";
 
+#[cfg(target_os = "linux")]
 /// How long the streamer may take to listen.
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a worker's editor may stay one flat colour from its first
+/// picture before the relay takes it as one that the stream cannot
+/// picture (macOS: an editor that draws with OpenGL or Metal).
+const FLAT_LIMIT: Duration = Duration::from_secs(2);
 
 /// How long a write of input to the streamer may block.
 const WRITE_TIMEOUT: Duration = Duration::from_millis(200);
 
+#[cfg(target_os = "linux")]
 /// How long the streamer may take to stop after its stdin closes.
 const STOP_TIMEOUT: Duration = Duration::from_secs(1);
 
+#[cfg(target_os = "linux")]
 /// The capture rate that the streamer may reach. Above the client rate,
 /// so a client's picture is at most one capture old.
 const MAX_FPS: &str = "60";
@@ -83,12 +104,24 @@ pub(super) struct Owner {
     pub(super) fx: FxId,
 }
 
+/// One session with a source of pictures: the streamer (Linux) or one
+/// worker (macOS). Window IDs are unique across sessions: the streamer has
+/// one, and a worker's window is its macOS window number.
+struct Link {
+    writer: UnixStream,
+    frames: WindowStreamClient,
+    /// True once the relay said hello on it.
+    greeted: bool,
+}
+
 /// Work for the relay thread.
 enum Event {
-    /// A message from the streamer.
-    Server(Box<ServerMessage>),
-    /// The streamer's socket closed or failed.
-    Lost(String),
+    /// A message on session `link`.
+    Server(u64, Box<ServerMessage>),
+    /// Session `link` closed or failed.
+    Lost(u64, String),
+    /// A worker connected: its session and the write side.
+    Joined(u64, UnixStream),
     /// A client's request: `Picture`, `StopPicture` or `Input`.
     Request(ClientId, RequestId, PluginRequest),
     /// A client opened the editor of `fx`: it holds it now.
@@ -139,19 +172,23 @@ impl StreamHandle {
     }
 }
 
-/// The streamer process and the relay thread. Dropping it stops both.
+/// The relay thread and its source: the streamer process, or the socket
+/// that the workers connect to. Dropping it stops both.
 pub(super) struct EditorStream {
     handle: StreamHandle,
     thread: Option<JoinHandle<()>>,
+    /// The workers' socket, while it listens.
+    listening: Option<(PathBuf, Arc<AtomicBool>)>,
 }
 
 impl EditorStream {
-    /// Starts `streamer` on `display` and the relay. The supervisor's
+    /// Linux: starts `streamer` on `display` and the relay. The supervisor's
     /// `shared` holds the window owners.
     ///
     /// # Errors
     ///
     /// The streamer did not start or the relay could not connect.
+    #[cfg(target_os = "linux")]
     pub(super) fn start(
         streamer: &Path,
         display: &PrivateDisplay,
@@ -167,60 +204,28 @@ impl EditorStream {
         let connected = UnixStream::connect(&socket)
             .and_then(|stream| Ok((stream.try_clone()?, stream)))
             .map_err(|error| format!("cannot connect to the window streamer: {error}"));
-        let (mut reader, mut writer) = match connected {
+        let (reader, mut writer) = match connected {
             Ok(pair) => pair,
             Err(error) => {
                 stop(&mut child, &socket);
                 return Err(error);
             }
         };
-        let hello = ClientMessage::Hello {
-            version: PROTOCOL_VERSION,
-            role: Role::Controller,
-            name: "lambda".to_owned(),
-        };
-        let sent = (hello.encode())
-            .map_err(|error| error.to_string())
-            .and_then(|bytes| writer.write_all(&bytes).map_err(|error| error.to_string()));
-        if let Err(error) = sent.and_then(|()| {
-            (writer.set_write_timeout(Some(WRITE_TIMEOUT))).map_err(|error| error.to_string())
-        }) {
+        if let Err(error) = hello(&mut writer) {
             stop(&mut child, &socket);
             return Err(format!(
                 "the window streamer did not take the hello: {error}"
             ));
         }
         let (events, receiver) = mpsc::channel();
-        let from_reader = events.clone();
-        thread::Builder::new()
-            .name("lambda-editors-read".into())
-            .spawn(move || {
-                let mut buffer = Vec::new();
-                loop {
-                    let event = match ServerMessage::read_from(&mut reader, &mut buffer) {
-                        Ok(message) => Event::Server(Box::new(message)),
-                        Err(error) => Event::Lost(error.to_string()),
-                    };
-                    let lost = matches!(event, Event::Lost(_));
-                    if from_reader.send(event).is_err() || lost {
-                        return;
-                    }
-                }
-            })
-            .map_err(|error| error.to_string())?;
-        let frames = WindowStreamClient::new().map_err(|error| error.to_string())?;
-        let answers = Arc::new(Mutex::new(Vec::new()));
-        let relay = Relay {
+        read(0, reader, events.clone())?;
+        let link = Link {
             writer,
-            frames,
-            screen: Screen::default(),
-            viewers: HashMap::new(),
-            holders: HashMap::new(),
-            last_input: None,
-            lost: None,
-            shared,
-            answers: Arc::clone(&answers),
+            frames: WindowStreamClient::new().map_err(|error| error.to_string())?,
+            greeted: true,
         };
+        let relay = Relay::new(BTreeMap::from([(0, link)]), false, shared);
+        let handle = relay.stream_handle(events);
         let thread = thread::Builder::new()
             .name("lambda-editors".into())
             .spawn(move || {
@@ -229,8 +234,61 @@ impl EditorStream {
             })
             .map_err(|error| error.to_string())?;
         Ok(Self {
-            handle: StreamHandle { events, answers },
+            handle,
             thread: Some(thread),
+            listening: None,
+        })
+    }
+
+    /// Listens for workers at `socket` and starts the relay: each worker
+    /// that connects serves the session of its own editor windows. The
+    /// supervisor's `shared` holds the window owners.
+    ///
+    /// # Errors
+    ///
+    /// The socket did not bind or a thread did not start.
+    #[cfg_attr(
+        all(target_os = "linux", not(test)),
+        expect(dead_code, reason = "macOS listens for workers; Linux tests it")
+    )]
+    pub(super) fn listen(socket: &Path, shared: Arc<Mutex<Shared>>) -> Result<Self, String> {
+        // A socket file of an earlier run binds no more.
+        let _ = std::fs::remove_file(socket);
+        let listener = UnixListener::bind(socket)
+            .map_err(|error| format!("cannot listen at {}: {error}", socket.display()))?;
+        let (events, receiver) = mpsc::channel();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let joined = events.clone();
+        let stopping = Arc::clone(&stopped);
+        thread::Builder::new()
+            .name("lambda-editors-accept".into())
+            .spawn(move || {
+                for (link, stream) in (1..).zip(listener.incoming()) {
+                    if stopping.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let Ok(stream) = stream else { continue };
+                    let Ok(reader) = stream.try_clone() else {
+                        continue;
+                    };
+                    if read(link, reader, joined.clone()).is_err()
+                        || joined.send(Event::Joined(link, stream)).is_err()
+                    {
+                        return;
+                    }
+                }
+            })
+            .map_err(|error| error.to_string())?;
+        let relay = Relay::new(BTreeMap::new(), true, shared);
+        let handle = relay.stream_handle(events);
+        let thread = thread::Builder::new()
+            .name("lambda-editors".into())
+            .spawn(move || relay.run(&receiver))
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            handle,
+            thread: Some(thread),
+            listening: Some((socket.to_owned(), stopped)),
         })
     }
 
@@ -245,9 +303,51 @@ impl Drop for EditorStream {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+        if let Some((socket, stopped)) = self.listening.take() {
+            // A connection wakes the accept thread, which then ends.
+            stopped.store(true, Ordering::Release);
+            let _ = UnixStream::connect(&socket);
+            let _ = std::fs::remove_file(socket);
+        }
     }
 }
 
+/// Says hello on a session as its one controller.
+fn hello(writer: &mut UnixStream) -> Result<(), String> {
+    let hello = ClientMessage::Hello {
+        version: PROTOCOL_VERSION,
+        role: Role::Controller,
+        name: "lambda".to_owned(),
+    };
+    (hello.encode())
+        .map_err(|error| error.to_string())
+        .and_then(|bytes| writer.write_all(&bytes).map_err(|error| error.to_string()))?;
+    (writer.set_write_timeout(Some(WRITE_TIMEOUT))).map_err(|error| error.to_string())
+}
+
+/// Starts the thread that decodes the messages of session `link` into
+/// `events`, until it closes.
+fn read(link: u64, mut reader: UnixStream, events: Sender<Event>) -> Result<(), String> {
+    thread::Builder::new()
+        .name("lambda-editors-read".into())
+        .spawn(move || {
+            let mut buffer = Vec::new();
+            loop {
+                let event = match ServerMessage::read_from(&mut reader, &mut buffer) {
+                    Ok(message) => Event::Server(link, Box::new(message)),
+                    Err(error) => Event::Lost(link, error.to_string()),
+                };
+                let lost = matches!(event, Event::Lost(..));
+                if events.send(event).is_err() || lost {
+                    return;
+                }
+            }
+        })
+        .map(drop)
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(target_os = "linux")]
 /// Starts the streamer on `display`, listening at `socket`, and waits until
 /// it listens.
 fn spawn(streamer: &Path, display: &PrivateDisplay, socket: &Path) -> Result<Child, String> {
@@ -285,6 +385,7 @@ fn spawn(streamer: &Path, display: &PrivateDisplay, socket: &Path) -> Result<Chi
     Err("the window streamer did not start".to_owned())
 }
 
+#[cfg(target_os = "linux")]
 /// Stops the streamer: closing its stdin ends it; a kill after
 /// [`STOP_TIMEOUT`] covers a hung one.
 fn stop(child: &mut Child, socket: &Path) {
@@ -302,8 +403,11 @@ fn stop(child: &mut Child, socket: &Path) {
 
 /// The relay thread's state.
 struct Relay {
-    writer: UnixStream,
-    frames: WindowStreamClient,
+    links: BTreeMap<u64, Link>,
+    /// The sessions are the workers' (macOS): greeted only while a client
+    /// watches, and one that goes is one worker gone. Else the one session
+    /// is the streamer's, always greeted, and its loss ends every editor.
+    workers: bool,
     screen: Screen,
     viewers: HashMap<ClientId, Watch>,
     holders: HashMap<FxId, ClientId>,
@@ -312,11 +416,44 @@ struct Relay {
     last_input: Option<FxId>,
     /// Why the streamer went, once it went.
     lost: Option<String>,
+    /// Workers: each window that is one flat colour so far, and when its
+    /// first picture came.
+    flat: HashMap<u32, Instant>,
+    /// Workers: the windows whose picture is drawn.
+    drawn: HashSet<u32>,
+    /// Workers: the windows that the stream cannot picture; their editors
+    /// show on the engine's screen.
+    unpictured: HashSet<u32>,
     shared: Arc<Mutex<Shared>>,
     answers: Arc<Mutex<Vec<Answer>>>,
 }
 
 impl Relay {
+    fn new(links: BTreeMap<u64, Link>, workers: bool, shared: Arc<Mutex<Shared>>) -> Self {
+        Self {
+            links,
+            workers,
+            screen: Screen::default(),
+            viewers: HashMap::new(),
+            holders: HashMap::new(),
+            last_input: None,
+            lost: None,
+            flat: HashMap::new(),
+            drawn: HashSet::new(),
+            unpictured: HashSet::new(),
+            shared,
+            answers: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// The control thread's handle, which sends `events`.
+    fn stream_handle(&self, events: Sender<Event>) -> StreamHandle {
+        StreamHandle {
+            events,
+            answers: Arc::clone(&self.answers),
+        }
+    }
+
     fn run(mut self, events: &Receiver<Event>) {
         let mut wait = None;
         loop {
@@ -348,23 +485,41 @@ impl Relay {
 
     fn handle(&mut self, event: Event) {
         match event {
-            Event::Server(message) => {
+            Event::Server(link, message) => {
+                let Some(session) = self.links.get_mut(&link) else {
+                    return;
+                };
                 match &*message {
-                    ServerMessage::WindowClosed(id) => self.screen.closed(id.0),
+                    ServerMessage::WindowClosed(id) => {
+                        self.screen.closed(id.0);
+                        self.flat.remove(&id.0);
+                        self.drawn.remove(&id.0);
+                        self.unpictured.remove(&id.0);
+                    }
                     ServerMessage::Error { message, .. } => {
                         lock(&self.shared)
                             .notes
-                            .push(format!("window streamer: {message}"));
+                            .push(format!("window stream: {message}"));
                     }
                     _ => {}
                 }
                 // A frame that does not apply leaves the old pixels; the
                 // next full frame of the window fixes it.
-                let _ = self.frames.apply(&message);
+                let _ = session.frames.apply(&message);
                 if let ServerMessage::Frame(frame) = &*message
-                    && let Some(window) = self.frames.window_mut(frame.window)
+                    && let Some(window) = session.frames.window_mut(frame.window)
                 {
                     let dirty = window.take_dirty();
+                    let id = frame.window.0;
+                    if self.workers && !self.drawn.contains(&id) {
+                        let rgba = window.rgba();
+                        if rgba.chunks_exact(4).all(|pixel| pixel == &rgba[..4]) {
+                            self.flat.entry(id).or_insert_with(Instant::now);
+                        } else {
+                            self.flat.remove(&id);
+                            self.drawn.insert(id);
+                        }
+                    }
                     self.screen.changed(
                         frame.window.0,
                         frame.width,
@@ -375,7 +530,9 @@ impl Relay {
                     );
                 }
             }
-            Event::Lost(error) => {
+            // A worker went, or the relay hung up on it: its windows go.
+            Event::Lost(link, _) if self.workers => self.hang_up(link),
+            Event::Lost(_, error) => {
                 lock(&self.shared).notes.push(format!(
                     "the window streamer went: {error}; editors do not show"
                 ));
@@ -387,6 +544,26 @@ impl Relay {
                     }
                 }
             }
+            Event::Joined(link, writer) => {
+                let frames = match WindowStreamClient::new() {
+                    Ok(frames) => frames,
+                    Err(error) => {
+                        lock(&self.shared)
+                            .notes
+                            .push(format!("window stream: {error}"));
+                        return;
+                    }
+                };
+                self.links.insert(
+                    link,
+                    Link {
+                        writer,
+                        frames,
+                        greeted: false,
+                    },
+                );
+                self.greet();
+            }
             Event::Request(client, id, request) => self.request(client, id, request),
             Event::Hold(client, fx) => {
                 self.holders.insert(fx, client);
@@ -394,8 +571,46 @@ impl Relay {
             Event::Detached(client) => {
                 self.viewers.remove(&client);
                 self.holders.retain(|_, holder| *holder != client);
+                self.greet();
             }
             Event::Quit => {}
+        }
+    }
+
+    /// With the workers' sessions: says hello on each one while a client
+    /// watches, and hangs up on each greeted one when none does.
+    fn greet(&mut self) {
+        if !self.workers {
+            return;
+        }
+        let watching = !self.viewers.is_empty();
+        let mut gone = Vec::new();
+        for (link, session) in &mut self.links {
+            if watching && !session.greeted {
+                session.greeted = true;
+                if hello(&mut session.writer).is_err() {
+                    gone.push(*link);
+                }
+            } else if !watching && session.greeted {
+                gone.push(*link);
+            }
+        }
+        for link in gone {
+            self.hang_up(link);
+        }
+    }
+
+    /// Ends session `link`: its windows go. A worker connects again.
+    fn hang_up(&mut self, link: u64) {
+        if let Some(session) = self.links.remove(&link) {
+            let _ = session.writer.shutdown(std::net::Shutdown::Both);
+            for window in session.frames.windows() {
+                let id = window.info().id.0;
+                self.screen.closed(id);
+                self.flat.remove(&id);
+                self.drawn.remove(&id);
+                self.unpictured.remove(&id);
+            }
         }
     }
 
@@ -413,6 +628,7 @@ impl Relay {
                 if let Some(earlier) = watch.ask(id, full) {
                     self.answer(client, earlier, Response::Done);
                 }
+                self.greet();
             }
             PluginRequest::StopPicture => {
                 if let Some(earlier) =
@@ -421,6 +637,7 @@ impl Relay {
                     self.answer(client, earlier, Response::Done);
                 }
                 self.answer(client, id, Response::Done);
+                self.greet();
             }
             PluginRequest::Input(fx, input) => {
                 let response = if self.holders.get(&fx) == Some(&client) {
@@ -440,13 +657,14 @@ impl Relay {
     /// positions, so a position over a pop-up reaches the pop-up.
     fn input(&mut self, fx: FxId, input: EditorInput) {
         let owners = lock(&self.shared).owners.clone();
-        let Some(window) = (self.frames.windows())
-            .find(|window| {
-                window.info().kind == WindowKind::Normal
-                    && owner(window.info(), &owners) == Some(fx)
-            })
-            .map(|window| window.info().id)
-        else {
+        let Some((link, window)) = (self.links.iter()).find_map(|(link, session)| {
+            (session.frames.windows())
+                .find(|window| {
+                    window.info().kind == WindowKind::Normal
+                        && owner(window.info(), &owners) == Some(fx)
+                })
+                .map(|window| (*link, window.info().id))
+        }) else {
             return;
         };
         self.last_input = Some(fx);
@@ -494,10 +712,15 @@ impl Relay {
                 InputEvent::Text { window, text }
             }
         };
+        let Some(session) = self.links.get_mut(&link) else {
+            return;
+        };
         let sent = ClientMessage::Input(event)
             .encode()
             .map_err(|error| error.to_string())
-            .and_then(|bytes| (self.writer.write_all(&bytes)).map_err(|error| error.to_string()));
+            .and_then(|bytes| {
+                (session.writer.write_all(&bytes)).map_err(|error| error.to_string())
+            });
         if let Err(error) = sent {
             lock(&self.shared)
                 .notes
@@ -518,12 +741,39 @@ impl Relay {
             let (Some(_), Some(fx)) = (watch.asked(), watch.viewer.fx) else {
                 continue;
             };
-            let windows = windows(&self.frames, &owners, fx, self.last_input);
+            // The session that has the editor window of `fx`.
+            let Some((frames, windows)) = (self.links.values()).find_map(|session| {
+                let windows = windows(&session.frames, &owners, fx, self.last_input);
+                (!windows.is_empty()).then_some((&session.frames, windows))
+            }) else {
+                continue;
+            };
+            // A worker's editor that stays one flat colour cannot be
+            // pictured: it shows on the engine's screen, and no picture
+            // comes.
+            let editor = windows[0].id;
+            if self.unpictured.contains(&editor) {
+                continue;
+            }
+            if let Some(since) = self.flat.get(&editor) {
+                let wait = FLAT_LIMIT.saturating_sub(now.saturating_duration_since(*since));
+                if wait.is_zero() {
+                    self.unpictured.insert(editor);
+                    lock(&self.shared).unpictured.push(fx);
+                    lock(&self.shared).notes.push(
+                        "the window stream cannot picture an editor (OpenGL or Metal): it shows \
+                         on the engine's screen"
+                            .to_owned(),
+                    );
+                    continue;
+                }
+                next = Some(next.map_or(wait, |next| next.min(wait)));
+            }
             // A window shows once its first pixels came.
             let layers: Vec<Layer<'_>> = (windows.iter())
                 .filter(|window| self.screen.has(window.id))
                 .filter_map(|window| {
-                    let frames = self.frames.window(WindowId(window.id))?;
+                    let frames = frames.window(WindowId(window.id))?;
                     Some(Layer {
                         window: *window,
                         rgba: frames.rgba(),
@@ -620,6 +870,7 @@ fn windows(
     list
 }
 
+#[cfg(target_os = "linux")]
 /// The streamer beside the worker in the helper directory, if it is there.
 pub(super) fn streamer(helpers: &Path) -> Option<PathBuf> {
     Some(helpers.join(STREAMER)).filter(|path| path.is_file())
@@ -648,18 +899,15 @@ mod tests {
             slot: 0,
             fx: FX,
         }];
-        let relay = Relay {
+        let link = Link {
             writer,
             frames: WindowStreamClient::new().expect("a decoder"),
-            screen: Screen::default(),
-            viewers: HashMap::new(),
-            holders: HashMap::new(),
-            last_input: None,
-            lost: None,
-            shared,
-            answers: Arc::new(Mutex::new(Vec::new())),
+            greeted: true,
         };
-        (relay, streamer)
+        (
+            Relay::new(BTreeMap::from([(0, link)]), false, shared),
+            streamer,
+        )
     }
 
     /// The streamer opens the editor window of [`FX`] (64 × 32, grey) and
@@ -678,7 +926,10 @@ mod tests {
             pid: Some(40),
             transient_for: None,
         };
-        relay.handle(Event::Server(Box::new(ServerMessage::WindowOpened(info))));
+        relay.handle(Event::Server(
+            0,
+            Box::new(ServerMessage::WindowOpened(info)),
+        ));
         let rect = Rect {
             x: 0,
             y: 0,
@@ -697,7 +948,7 @@ mod tests {
             complete: true,
             tiles: vec![tile],
         };
-        relay.handle(Event::Server(Box::new(ServerMessage::Frame(frame))));
+        relay.handle(Event::Server(0, Box::new(ServerMessage::Frame(frame))));
     }
 
     fn input(relay: &mut Relay, client: ClientId, id: u32) {
@@ -889,5 +1140,164 @@ mod tests {
             None,
             "no slot"
         );
+    }
+
+    /// Spec (macOS): a worker's editor whose picture stays one flat colour
+    /// for [`FLAT_LIMIT`] cannot be pictured (OpenGL or Metal): the relay
+    /// asks the supervisor to show it on the engine's screen, and answers
+    /// no more pictures of it. Before that limit, its picture comes.
+    #[test]
+    fn a_flat_worker_editor_goes_to_the_engines_screen() {
+        let (relay, _worker) = relay();
+        let (links, shared) = (relay.links, relay.shared);
+        let mut relay = Relay::new(links, true, Arc::clone(&shared));
+        let ask = |relay: &mut Relay, id| {
+            relay.handle(Event::Request(
+                A,
+                RequestId(id),
+                PluginRequest::Picture {
+                    fx: FX,
+                    full: false,
+                },
+            ));
+        };
+        relay.handle(Event::Hold(A, FX));
+        ask(&mut relay, 1);
+        open_editor(&mut relay);
+        relay.serve(Instant::now());
+        assert!(
+            matches!(
+                answers(&relay).as_slice(),
+                [(A, RequestId(1), Response::Picture(_))]
+            ),
+            "a flat picture comes before the limit"
+        );
+        assert!(lock(&shared).unpictured.is_empty());
+        ask(&mut relay, 2);
+        relay.serve(Instant::now() + FLAT_LIMIT);
+        assert!(answers(&relay).is_empty(), "no picture after the limit");
+        assert_eq!(lock(&shared).unpictured, [FX], "to the engine's screen");
+        relay.serve(Instant::now() + FLAT_LIMIT * 2);
+        assert_eq!(lock(&shared).unpictured, [FX], "once");
+    }
+
+    /// Spec (macOS): each worker connects to the host's socket and serves
+    /// the session of its own editor windows. The relay says hello only
+    /// while a client watches; then the worker's picture reaches the client
+    /// as the editor's picture, and the holder's input goes back to that
+    /// worker. When no client watches, the relay hangs up. Here a fake
+    /// worker serves Superposition's session code, with no window.
+    #[test]
+    #[allow(clippy::too_many_lines, reason = "one scenario, step by step")]
+    fn a_workers_picture_reaches_the_client_and_input_goes_back() {
+        use sp_window_stream::{SourceAction, WindowSource};
+
+        let dir = std::env::temp_dir().join(format!("lambda-editors-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).expect("a directory");
+        let socket = dir.join("editors.sock");
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        lock(&shared).owners = vec![Owner {
+            pid: 40,
+            rack: 0,
+            slot: 0,
+            fx: FX,
+        }];
+        let stream = EditorStream::listen(&socket, shared).expect("the socket listens");
+        let handle = stream.handle();
+        let mut worker = UnixStream::connect(&socket).expect("the worker connects");
+        worker
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("a timeout");
+        let mut source = WindowSource::new().expect("a source");
+        let mut buffer = Vec::new();
+        let serve = |worker: &mut UnixStream, out: &mut Vec<ServerMessage>| {
+            for message in out.drain(..) {
+                message.write_to(worker).expect("the worker writes");
+            }
+        };
+        let answer = |id: u32| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some((_, _, response)) =
+                    (handle.take().into_iter()).find(|(_, asked, _)| *asked == RequestId(id))
+                {
+                    return response;
+                }
+                assert!(Instant::now() < deadline, "no answer to request {id}");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        // A client opens the editor and watches: the relay greets.
+        handle.hold(A, FX);
+        handle.request(
+            A,
+            RequestId(1),
+            PluginRequest::Picture { fx: FX, full: true },
+        );
+        let hello = ClientMessage::read_from(&mut worker, &mut buffer).expect("a hello");
+        let mut out = Vec::new();
+        assert!(matches!(
+            source.receive(hello, &mut out),
+            SourceAction::None
+        ));
+        let window = WindowId(77);
+        let info = WindowInfo {
+            id: window,
+            kind: WindowKind::Normal,
+            title: "Editor".into(),
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 1,
+            rack: Some(0),
+            slot: Some(0),
+            pid: Some(40),
+            transient_for: None,
+        };
+        source.set_windows(vec![info], &mut out);
+        source
+            .update_frame(window, 2, 1, vec![10, 20, 30, 0, 40, 50, 60, 0], &mut out)
+            .expect("a frame");
+        serve(&mut worker, &mut out);
+        let Response::Picture(picture) = answer(1) else {
+            panic!("not a picture");
+        };
+        assert_eq!(
+            (picture.windows[0].width, picture.windows[0].height),
+            (2, 1)
+        );
+        assert!(picture.control, "the client that opened it holds it");
+
+        // The holder's click goes back to the worker's window.
+        let click = EditorInput::Button {
+            x: 1,
+            y: 0,
+            button: EditorButton::Left,
+            pressed: true,
+        };
+        handle.request(A, RequestId(2), PluginRequest::Input(FX, click));
+        assert_eq!(answer(2), Response::Done);
+        let input = ClientMessage::read_from(&mut worker, &mut buffer).expect("the input");
+        let SourceAction::Input(event) = source.receive(input, &mut out) else {
+            panic!("not an input");
+        };
+        assert_eq!(
+            event,
+            InputEvent::PointerButton {
+                window,
+                x: 1,
+                y: 0,
+                button: PointerButton::Left,
+                pressed: true,
+            }
+        );
+
+        // Nobody watches: the relay hangs up, so the worker pictures nothing.
+        handle.request(A, RequestId(3), PluginRequest::StopPicture);
+        assert_eq!(answer(3), Response::Done);
+        assert!(ClientMessage::read_from(&mut worker, &mut buffer).is_err());
+        drop(stream);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
