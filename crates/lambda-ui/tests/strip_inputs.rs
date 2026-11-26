@@ -122,3 +122,35 @@ fn a_delay_reads_in_each_unit_and_takes_a_typed_value_in_metres() {
     // 29.12 ms at 349.48 m/s (30 °C).
     in_row(&painted, "Alignment", "10.2 m");
 }
+
+/// Finding U7 (round 7): an exclusive choice has the choice look, never a
+/// switch's (a switch is the one thing that lights white). The bus page's
+/// input connections, pre-fader point and format, and a channel's source
+/// A or B, are no switches.
+#[test]
+fn exclusive_choices_of_the_strip_page_are_no_switches() {
+    use egui::accesskit::Role;
+    let fake = FakeLink::new(demo_show());
+    let mut ui = Harness::new(&fake);
+    ui.ctx.enable_accesskit();
+    let switches = |ui: &Harness| -> Vec<String> {
+        (ui.widgets.iter())
+            .filter(|(role, ..)| *role == Role::CheckBox)
+            .map(|(_, label, _)| label.clone())
+            .collect()
+    };
+    let painted = open_input(&mut ui, StripRef::Bus(MAIN));
+    for label in ["After inserts", "Before inserts", "Stereo"] {
+        assert!(shows(&painted, label), "the bus page lacks {label:?}");
+        assert!(
+            !switches(&ui).contains(&label.to_owned()),
+            "{label} is a switch"
+        );
+    }
+    let painted = open_input(&mut ui, StripRef::Channel(KICK));
+    let source = (painted.iter())
+        .find(|line| line.text.starts_with("A · "))
+        .map(|line| line.text.clone())
+        .expect("the source choice");
+    assert!(!switches(&ui).contains(&source), "{source} is a switch");
+}

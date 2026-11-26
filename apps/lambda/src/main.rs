@@ -8,13 +8,15 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use lambda::connector::DesktopConnector;
+use lambda::files::DesktopFiles;
 use lambda::network::TunnelNetwork;
 use lambda_host::server::{PairingCode, PairingPrompt, Server, ServerConfig};
 use lambda_host::{ClockStatus, InputStatus};
 use lambda_host::{Host, HostConfig, Paths, Settings};
 use lambda_ui::{
     Connector, HostAction, HostNotice, HostState, LambdaApp, NoticeAction, NoticeLevel,
-    PairingAction, PairingRequest, Screen,
+    PairingAction, PairingRequest, Screen, TouchMode,
+    screens::personal::{groups_from_text, groups_text},
 };
 
 fn main() -> ExitCode {
@@ -150,6 +152,15 @@ fn run(options: cli::Options) -> Result<(), Box<dyn std::error::Error>> {
                 }
             })?;
     }
+    // The UI's touch mode of this client, kept beside the host's settings.
+    let touch_file = host.paths().root().join("ui-touch-mode");
+    let touch = std::fs::read_to_string(&touch_file)
+        .ok()
+        .and_then(|word| TouchMode::from_word(word.trim()))
+        .unwrap_or_default();
+    // The personal mix's groups of this client, kept the same way.
+    let groups_file = host.paths().root().join("ui-send-groups");
+    let groups = std::fs::read_to_string(&groups_file).unwrap_or_default();
     let native = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Lambda")
@@ -161,8 +172,11 @@ fn run(options: cli::Options) -> Result<(), Box<dyn std::error::Error>> {
         "Lambda",
         native,
         Box::new(move |creation| {
-            let mut ui =
-                LambdaApp::new(&creation.egui_ctx, link, None).with_connector(Box::new(connector));
+            let mut ui = LambdaApp::new(&creation.egui_ctx, link, None)
+                .with_connector(Box::new(connector))
+                .with_files(Box::new(DesktopFiles::new(creation.egui_ctx.clone())));
+            ui.view_mut().touch = touch;
+            ui.view_mut().personal.groups = groups_from_text(&groups);
             if let Some(address) = options.remote {
                 let view = ui.view_mut();
                 view.screen = Screen::Connect;
@@ -177,6 +191,8 @@ fn run(options: cli::Options) -> Result<(), Box<dyn std::error::Error>> {
                 error: None,
                 network_attached: false,
                 network: network_rx,
+                touch: (touch_file, touch),
+                groups: (groups_file, groups),
             }))
         }),
     )
@@ -187,6 +203,8 @@ struct Pairing {
     name: String,
     code: PairingCode,
     expires: Instant,
+    /// What the client that enters the code may change, as the server has it.
+    access: lambda_protocol::Access,
 }
 
 impl From<PairingPrompt> for Pairing {
@@ -195,6 +213,7 @@ impl From<PairingPrompt> for Pairing {
             name: prompt.client_name,
             code: prompt.code,
             expires: Instant::now() + prompt.valid_for,
+            access: prompt.access,
         }
     }
 }
@@ -207,6 +226,10 @@ struct DesktopApp {
     error: Option<String>,
     network_attached: bool,
     network: mpsc::Receiver<lambda_host::tunnel::TunnelControl>,
+    /// The file of the UI's touch mode, and the mode that it holds.
+    touch: (std::path::PathBuf, TouchMode),
+    /// The file of the personal mix's groups, and the text that it holds.
+    groups: (std::path::PathBuf, String),
 }
 
 impl eframe::App for DesktopApp {
@@ -233,6 +256,24 @@ impl eframe::App for DesktopApp {
             .ui
             .as_mut()
             .and_then(|app| app.frame_with_host(ui, &state));
+        if let Some(mode) = (self.ui.as_ref())
+            .map(LambdaApp::touch_mode)
+            .filter(|mode| *mode != self.touch.1)
+        {
+            self.touch.1 = mode;
+            if let Err(error) = std::fs::write(&self.touch.0, mode.word()) {
+                self.error = Some(format!("The touch mode was not saved: {error}"));
+            }
+        }
+        if let Some(groups) = (self.ui.as_ref())
+            .map(|app| groups_text(app.send_groups()))
+            .filter(|groups| *groups != self.groups.1)
+        {
+            if let Err(error) = std::fs::write(&self.groups.0, &groups) {
+                self.error = Some(format!("The groups were not saved: {error}"));
+            }
+            self.groups.1 = groups;
+        }
         match action {
             Some(HostAction::Pairing(PairingAction::Reset)) => {
                 if let Err(error) = self.server.reset_pairing() {
@@ -241,9 +282,24 @@ impl eframe::App for DesktopApp {
                 self.pairing = None;
             }
             Some(HostAction::Pairing(PairingAction::Dismiss)) => self.pairing = None,
+            Some(HostAction::Pairing(PairingAction::Access(access))) => {
+                // The prompt shows what the server took, not the click.
+                match self.server.set_pairing_access(access) {
+                    Ok(Some(access)) => {
+                        if let Some(pairing) = &mut self.pairing {
+                            pairing.access = access;
+                        }
+                    }
+                    Ok(None) => self.pairing = None,
+                    Err(error) => self.error = Some(error.to_string()),
+                }
+            }
             Some(HostAction::Notice(NoticeAction::RestartEngine)) => self.host.restart(),
             // The app sends the return to its engine itself.
-            Some(HostAction::Notice(NoticeAction::ReturnToMain)) | None => {}
+            Some(HostAction::Notice(
+                NoticeAction::ReturnToMain | NoticeAction::DismissRecovery,
+            ))
+            | None => {}
         }
         // Both links and pairing prompts are polled, also while the pointer is idle.
         ui.ctx().request_repaint_after(Duration::from_millis(16));
@@ -262,6 +318,7 @@ impl DesktopApp {
                 name: pairing.name.clone(),
                 code: pairing.code.to_string(),
                 expires_in: pairing.expires.saturating_duration_since(Instant::now()),
+                access: pairing.access.clone(),
             }),
             ..HostState::default()
         };

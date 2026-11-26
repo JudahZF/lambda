@@ -5,8 +5,8 @@ use lambda_model::cbor;
 use lambda_model::{
     Bus, BusId, BusParam, BusPreset, BusProfile, Channel, ChannelId, ChannelParam, ClockSource,
     Edit, GroupSet, ModelError, ObjectRef, ParamGroup, ParamRef, ParamSet, ParamValue,
-    PreFaderPoint, Ramp, RecallScope, SampleRate, Scene, SceneId, ScopeRule, Show, ShowId,
-    StereoMode, StripSet, Width,
+    PreFaderPoint, Ramp, RecallScope, SampleRate, SceneId, ScopeRule, Show, ShowId, StereoMode,
+    StripSet, Width,
 };
 
 struct Strips {
@@ -177,11 +177,14 @@ fn new_parameters_store_and_recall_in_a_scene() {
             .with(ParamGroup::Input)
             .with(ParamGroup::Sends),
     }]);
-    let scene = Scene::capture(&show, SceneId::generate(), 1, "A", Ramp::ZERO, scope);
+    let scene = show
+        .capture_scene(SceneId::generate(), 1, "A", Ramp::ZERO, scope)
+        .unwrap();
     let stored = show.clone();
+    let body = show.scene_content(&scene).unwrap();
     for target in input.into_iter().chain([follow]) {
         assert!(
-            scene.values.iter().any(|setting| setting.target == target),
+            body.values.iter().any(|setting| setting.target == target),
             "{target:?} is stored"
         );
     }
@@ -193,7 +196,7 @@ fn new_parameters_store_and_recall_in_a_scene() {
         ..Bus::new(stereo_bus, BusPreset::Aux, Width::Stereo, BusProfile::In32)
     };
     later.apply(&[Edit::PutScene(scene.clone())]).unwrap();
-    let plan = later.plan_recall(&scene);
+    let plan = later.plan_recall(&scene, &body);
     later.apply_sets(&plan.start).unwrap();
     later.apply_sets(&plan.end).unwrap();
     assert_eq!(later.channels[1], stored.channels[1]);

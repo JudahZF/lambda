@@ -19,7 +19,7 @@ Usage:
       [--plugin-cores LIST] [--plugin-workers N] [--qualify PLATFORM:BLOCK:FLOOR_US ...]
       [--plugin-costs REPORT | --plugin-costs-force REPORT]
       [--web DIR] [--fake-preamps N] [--phonon-draft on|off]
-  lambda-engine pair [--data-dir D]
+  lambda-engine pair [--view | --mix BUS ...] [--data-dir D]
   lambda-engine pair-peer --code DDDDDD [--data-dir D]
   lambda-engine hand-over [--data-dir D]
   lambda-engine protect [--peer-endpoint UUID] [--master IPv4:PORT] [--data-dir D]
@@ -33,7 +33,10 @@ Usage:
 serve runs until Ctrl-C or SIGTERM. In an interactive terminal it prints each new
 pairing code. Under systemd it reports readiness and sends watchdog keep-alives.
 pair prints a pairing code of the serve that runs with this data directory. Run it as
-the engine's user or root. Saved tokens still work. The budget defaults to 70%.
+the engine's user or root. Saved tokens still work. The code pairs a client with full
+control; with --view, one that only views; with --mix, one that sets only the sends into
+and the fader and mute of these buses (by name; repeat --mix for each bus). A code
+that a remote client asks for pairs a client that only views. The budget defaults to 70%.
 --port, --name, --midi-input, --midi-output, --tunnel-interface, the --aes67 options,
 the role options, --workers and --budget are saved in the data directory settings.
 Repeat --midi-input for each input and --midi-output for each output that gets
@@ -97,7 +100,7 @@ pub(crate) enum Command {
     Help,
     /// Boxed: the serve options are much larger than the other commands.
     Serve(Box<Serve>),
-    Pair(DataDir),
+    Pair(DataDir, lambda_host::server::local::PairFor),
     PairPeer(DataDir, String),
     HandOver(DataDir),
     Protect(Protect),
@@ -176,7 +179,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
     match command.to_str() {
         Some("serve") => parse_serve(args).map(|serve| Command::Serve(Box::new(serve))),
         Some("calibrate") => parse_data_dir(args, "calibrate").map(Command::Calibrate),
-        Some("pair") => parse_data_dir(args, "pair").map(Command::Pair),
+        Some("pair") => parse_pair(args),
         Some("hand-over") => parse_data_dir(args, "hand-over").map(Command::HandOver),
         Some("pair-peer") => {
             let (mut data, mut code) = (None, None);
@@ -328,6 +331,40 @@ fn parse_plugins(mut args: VecDeque<OsString>) -> Result<PluginsCheck, String> {
 }
 
 /// The options of a command that takes only `--data-dir`.
+/// `pair`: the data directory and the client that the code pairs.
+fn parse_pair(mut args: VecDeque<OsString>) -> Result<Command, String> {
+    use lambda_host::server::local::PairFor;
+    let (mut data, mut view, mut buses) = (None, false, Vec::new());
+    while let Some(flag) = args.pop_front() {
+        match flag.to_str() {
+            Some("--view") if !view => view = true,
+            Some("--view") => return Err("--view is given twice".into()),
+            Some("--mix") => {
+                let name = value(&mut args, &flag)?
+                    .into_string()
+                    .map_err(|_| "--mix must be a bus name")?;
+                buses.push(name);
+            }
+            Some("--data-dir") => unique(
+                &mut data,
+                PathBuf::from(value(&mut args, &flag)?),
+                "--data-dir",
+            )?,
+            _ => return Err(format!("unknown pair option {}", flag.to_string_lossy())),
+        }
+    }
+    let client = match (view, buses.is_empty()) {
+        (false, true) => PairFor::Full,
+        (true, true) => PairFor::View,
+        (false, false) => PairFor::Mix(buses),
+        (true, false) => return Err("give --view or --mix, not both".into()),
+    };
+    Ok(Command::Pair(
+        data.map_or(DataDir::Default, DataDir::At),
+        client,
+    ))
+}
+
 fn parse_data_dir(mut args: VecDeque<OsString>, command: &str) -> Result<DataDir, String> {
     let mut data = None;
     while let Some(flag) = args.pop_front() {
@@ -493,6 +530,7 @@ fn unique<T>(slot: &mut Option<T>, value: T, flag: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lambda_host::server::local::PairFor;
 
     fn arguments(args: &[&str]) -> Result<Command, String> {
         parse(args.iter().map(OsString::from))
@@ -564,7 +602,14 @@ mod tests {
         );
         assert_eq!(
             arguments(&["pair"]).unwrap(),
-            Command::Pair(DataDir::Default)
+            Command::Pair(DataDir::Default, PairFor::Full)
+        );
+        assert_eq!(
+            arguments(&["pair", "--mix", "Drums", "--mix", "Bass IEM"]).unwrap(),
+            Command::Pair(
+                DataDir::Default,
+                PairFor::Mix(vec!["Drums".into(), "Bass IEM".into()])
+            )
         );
         assert_eq!(
             arguments(&[
@@ -606,6 +651,7 @@ mod tests {
             vec!["devices", "extra"],
             vec!["calibrate", "--port", "5190"],
             vec!["pair", "--port", "5190"],
+            vec!["pair", "--view", "--mix", "Drums"],
             vec!["render", "--show", "s", "--input", "i"],
             vec![
                 "render",

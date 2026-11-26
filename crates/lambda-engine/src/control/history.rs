@@ -71,6 +71,7 @@ mod tests {
                 history.push(Delta {
                     revision: Revision(revision),
                     change: Change::Sets(vec![]),
+                    recall: None,
                 });
             }
             assert!(history.since(Revision(0)).is_none());

@@ -204,7 +204,9 @@ that source is not silent.
 ## Dim on talkback
 
 While talkback is on and its dim option is set (the default), the cue bus
-is dimmed by its dim level, exactly as the Dim switch does (`base.md`,
+of the client that talks (Cue A or Cue B; Cue A for the host's own MIDI
+and OSC) is dimmed by its dim level, exactly as the Dim switch does (`base.md`,
+
 "Engine signal widths", monitor step 4): the dim stage's target is the dim
 level when the Dim switch is on **or** dim on talkback acts, else 0 dB,
 with the 10 ms gain ramp. The engine folds the two into the target of the

@@ -1,5 +1,6 @@
-//! Connect: the engine that this UI talks to, engines on the network,
-//! saved engines, an address and a pairing code.
+//! Connect: the engine that this UI talks to and this client's access in
+//! it, the surface lock, engines on the network, saved engines, an address
+//! and a pairing code.
 //!
 //! A new link replaces the session. It opens in the background; the screen
 //! shows its state and, if it fails, the reason in plain words. It shows
@@ -55,50 +56,73 @@ pub fn show(
         .show(ui, |ui| {
             ui.horizontal_top(|ui| {
                 ui.add_space(space::S16);
-                ui.spacing_mut().item_spacing.x = space::S24;
-                ui.vertical(|ui| {
-                    ui.set_width(COLUMN);
-                    current(ui, cx, link, failure, has_local, &mut target);
-                });
-                ui.vertical(|ui| {
-                    ui.set_width(COLUMN);
-                    address(ui, cx, &mut target);
-                });
-                ui.vertical(|ui| {
-                    ui.set_width(COLUMN);
-                    section(ui, "On the network");
-                    if found.is_empty() {
-                        text(ui, "No engines found yet.", Role::Body, Token::Dim);
-                    }
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    for engine in &found {
-                        let picked = cx.view.connect.address == engine.address;
-                        if list_row(ui, &engine.name, &engine.address, picked, true).clicked() {
-                            cx.view.connect.address.clone_from(&engine.address);
+                // Three columns side by side; on a phone one under the
+                // other, so "Connect to an engine" is in view, not off to
+                // the right.
+                let narrow = ui.available_width() < 3.0 * COLUMN + 2.0 * space::S24;
+                let width = COLUMN.min(ui.available_width() - space::S16);
+                let (layout, gap) = if narrow {
+                    (
+                        egui::Layout::top_down(egui::Align::Min),
+                        egui::vec2(0.0, space::S16),
+                    )
+                } else {
+                    (
+                        egui::Layout::left_to_right(egui::Align::Min),
+                        egui::vec2(space::S24, 0.0),
+                    )
+                };
+                let normal = ui.spacing().item_spacing;
+                ui.with_layout(layout, |ui| {
+                    ui.spacing_mut().item_spacing = gap;
+                    ui.vertical(|ui| {
+                        ui.set_width(width);
+                        ui.spacing_mut().item_spacing = normal;
+                        current(ui, cx, link, failure, has_local, &mut target);
+                        crate::screens::access::lock_section(ui, &mut cx.view.surface);
+                    });
+                    ui.vertical(|ui| {
+                        ui.set_width(width);
+                        ui.spacing_mut().item_spacing = normal;
+                        address(ui, cx, &mut target);
+                    });
+                    ui.vertical(|ui| {
+                        ui.set_width(width);
+                        ui.spacing_mut().item_spacing = normal;
+                        section(ui, "On the network");
+                        if found.is_empty() {
+                            text(ui, "No engines found yet.", Role::Body, Token::Dim);
                         }
-                    }
-                    ui.spacing_mut().item_spacing.y = space::S4;
-                    section(ui, "Saved engines");
-                    if saved.is_empty() {
-                        text(ui, "No engines paired yet.", Role::Body, Token::Dim);
-                    }
-                    for engine in &saved {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = space::S4;
-                            ui.vertical(|ui| {
-                                ui.set_width(COLUMN - 136.0);
-                                text(ui, &engine.name, Role::Title, Token::Text);
-                                text(ui, &engine.address, Role::Body, Token::Dim);
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for engine in &found {
+                            let picked = cx.view.connect.address == engine.address;
+                            if list_row(ui, &engine.name, &engine.address, picked, true).clicked() {
+                                cx.view.connect.address.clone_from(&engine.address);
+                            }
+                        }
+                        ui.spacing_mut().item_spacing.y = space::S4;
+                        section(ui, "Saved engines");
+                        if saved.is_empty() {
+                            text(ui, "No engines paired yet.", Role::Body, Token::Dim);
+                        }
+                        for engine in &saved {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = space::S4;
+                                ui.vertical(|ui| {
+                                    ui.set_width(width - 136.0);
+                                    text(ui, &engine.name, Role::Title, Token::Text);
+                                    text(ui, &engine.address, Role::Body, Token::Dim);
+                                });
+                                if action(ui, "Connect", true, false).clicked() {
+                                    target = Some(Target::Remote(engine.address.clone(), None));
+                                }
+                                if action(ui, "Forget", true, false).clicked() {
+                                    forget = Some(engine.address.clone());
+                                }
                             });
-                            if action(ui, "Connect", true, false).clicked() {
-                                target = Some(Target::Remote(engine.address.clone(), None));
-                            }
-                            if action(ui, "Forget", true, false).clicked() {
-                                forget = Some(engine.address.clone());
-                            }
-                        });
-                        ui.add_space(space::S8);
-                    }
+                            ui.add_space(space::S8);
+                        }
+                    });
                 });
             });
         });
@@ -138,6 +162,8 @@ fn current(
         LinkState::Disconnected => ("Not connected", Token::Warn),
     };
     text(ui, state, Role::Body, token);
+    let access = crate::screens::access::words(cx.mirror.access(), cx.mirror.show());
+    text(ui, format!("Access: {access}"), Role::Body, Token::Dim);
     if let Some(failure) = failure {
         ui.add_space(space::S4);
         note(ui, failure.text(), Token::Fault);
@@ -177,7 +203,7 @@ fn address(ui: &mut Ui, cx: &mut Cx<'_>, target: &mut Option<Target>) {
         ("A pairing code is six digits.", Token::Warn)
     } else {
         (
-            "The first time, connect without a code. The engine then shows a six-digit code: in its window, or in the terminal that runs lambda-engine serve. Enter the code here and connect again.",
+            "The first time, connect without a code. The engine then shows a six-digit code: in its window, or in the terminal that runs lambda-engine serve. Enter the code here and connect again. That code lets this client only view; the engine's operator can give it more, or make a code for a mix in Setup, Remote clients.",
             Token::Dim,
         )
     };

@@ -6,7 +6,7 @@ mod example;
 use lambda_model::cbor;
 use lambda_model::{
     Edit, IoChannel, LevelChange, ModelError, ObjectRef, Preamp, PreampId, PreampTarget,
-    PreampValue, PreampValues, Ramp, RecallScope, Scene, SceneId, Show, Starter, load_show,
+    PreampValue, PreampValues, Ramp, RecallScope, SceneId, Show, Starter, load_show,
 };
 use minicbor::data::Type;
 use uuid::Uuid;
@@ -90,19 +90,16 @@ fn preamps_are_added_set_and_removed_one_per_target() {
         Err(ModelError::PreampRange(STAGE_1))
     );
 
-    let scene = Scene::capture(
-        &show,
-        CHORUS,
-        5,
-        "Chorus",
-        Ramp::ZERO,
-        RecallScope::everything(),
-    );
-    assert_eq!(scene.preamps.len(), 1);
-    show.apply(&[Edit::PutScene(scene)]).unwrap();
+    let scene = show
+        .capture_scene(CHORUS, 5, "Chorus", Ramp::ZERO, RecallScope::everything())
+        .unwrap();
+    assert_eq!(scene.counts.preamps, 1);
+    show.apply(&[Edit::PutScene(scene.clone())]).unwrap();
     show.apply(&[Edit::RemovePreamp(STAGE_1)]).unwrap();
     assert!(show.preamps.is_empty());
-    assert!(show.scene(CHORUS).unwrap().preamps.is_empty());
+    // The body keeps the value; a recall skips a preamp that went.
+    let body = show.scene_content(&scene).unwrap();
+    assert_eq!(show.plan_preamp_recall(&scene, &body), []);
     assert_eq!(
         show.apply(&[set(PreampValue::Pad(true))]),
         Err(ModelError::NotFound(ObjectRef::Preamp(STAGE_1)))
@@ -160,14 +157,9 @@ fn a_recall_moves_gain_and_pad_only_without_the_safe_and_never_phantom() {
         set(PreampValue::Phantom(true)),
     ])
     .unwrap();
-    let scene = Scene::capture(
-        &show,
-        CHORUS,
-        1,
-        "Chorus",
-        Ramp::ZERO,
-        RecallScope::everything(),
-    );
+    let scene = show
+        .capture_scene(CHORUS, 1, "Chorus", Ramp::ZERO, RecallScope::everything())
+        .unwrap();
     show.apply(&[
         Edit::PutScene(scene.clone()),
         set(PreampValue::Gain(50.0)),
@@ -177,11 +169,12 @@ fn a_recall_moves_gain_and_pad_only_without_the_safe_and_never_phantom() {
     ])
     .unwrap();
 
-    assert_eq!(show.plan_preamp_recall(&scene), []);
+    let body = show.scene_content(&scene).unwrap();
+    assert_eq!(show.plan_preamp_recall(&scene, &body), []);
 
     show.apply(&[Edit::SetSafes(RecallScope::default())])
         .unwrap();
-    let recall = show.plan_preamp_recall(&scene);
+    let recall = show.plan_preamp_recall(&scene, &body);
     assert_eq!(
         recall,
         [set(PreampValue::Gain(30.0)), set(PreampValue::Pad(false))]
@@ -333,14 +326,9 @@ fn a_move_keeps_the_preamp_and_is_refused_onto_a_used_target() {
         Edit::AddPreamp(preamp(SPARE, driver_input("DT-2", 0))),
     ])
     .unwrap();
-    let scene = Scene::capture(
-        &show,
-        CHORUS,
-        5,
-        "Chorus",
-        Ramp::ZERO,
-        RecallScope::everything(),
-    );
+    let scene = show
+        .capture_scene(CHORUS, 5, "Chorus", Ramp::ZERO, RecallScope::everything())
+        .unwrap();
     show.apply(&[Edit::PutScene(scene)]).unwrap();
     let before = show.preamp(STAGE_1).unwrap().clone();
 
@@ -360,7 +348,10 @@ fn a_move_keeps_the_preamp_and_is_refused_onto_a_used_target() {
     let after = show.preamp(STAGE_1).unwrap();
     assert_eq!(after.target, driver_input("DT-2", 3));
     assert_eq!((after.values, &after.link), (before.values, &before.link));
-    let setting = show.scene(CHORUS).unwrap().preamps[0];
+    let setting = show
+        .scene_content(show.scene(CHORUS).unwrap())
+        .unwrap()
+        .preamps[0];
     assert_eq!(
         (setting.preamp, setting.gain_db, setting.pad),
         (STAGE_1, 42.0, false)

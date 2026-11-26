@@ -11,7 +11,12 @@
 //!   differs from the value that Lambda knows is a window edit
 //!   ([`Feedback::window_edits`]). Lambda knows the show's value, else the
 //!   value that the live metadata read gave. A value that Lambda does not
-//!   know yet is not an edit, so a worker start does not fill the show.
+//!   know yet is not an edit.
+//! - **Adoption.** When every parameter of a started instance was read,
+//!   the values of its writable, visible parameters that the show does not
+//!   hold go to the engine as window edits ([`Feedback::adopt`]). So the
+//!   show knows the real value of each parameter that a scene can store,
+//!   and a recall, a ramp or an undo never starts from a guess.
 //! - **Echo.** The engine commits a window edit and sends it back
 //!   (`RackHost::set_value`). [`Feedback::echo`] says to drop that write.
 //! - **Metadata.** [`param`] maps the worker's `ParameterMetadata`.
@@ -92,6 +97,26 @@ impl Feedback {
         edits
     }
 
+    /// The values of an instance whose parameters were all read (`read`),
+    /// for its writable, visible parameters that `values` (the show's) does
+    /// not hold. Each goes into `values` and into the echo filter, as a
+    /// window edit does: the engine commits it and does not send it back.
+    pub(super) fn adopt(
+        &mut self,
+        read: &BTreeMap<PluginParamId, (PluginParam, f32)>,
+        values: &mut BTreeMap<PluginParamId, f32>,
+    ) -> Vec<(PluginParamId, f32)> {
+        let mut adopted = Vec::new();
+        for (id, (param, value)) in read {
+            if !param.read_only && !param.hidden && !values.contains_key(id) {
+                values.insert(*id, *value);
+                self.echo.insert(*id, value.to_bits());
+                adopted.push((*id, *value));
+            }
+        }
+        adopted
+    }
+
     /// True if a write of `value` to `param` is the engine's echo of a
     /// window edit, which the plug-in has already. Any write ends the echo
     /// of that parameter.
@@ -161,8 +186,8 @@ mod tests {
     }
 
     /// Spec: a value that Lambda does not know yet, or that equals the
-    /// known one, is not an edit, so a worker start does not fill the show.
-    /// Read-only and hidden parameters never become show values.
+    /// known one, is not an edit. Read-only and hidden parameters never
+    /// become show values.
     #[test]
     fn only_a_change_of_a_known_visible_value_is_an_edit() {
         let mut feedback = Feedback::default();
@@ -178,6 +203,37 @@ mod tests {
         let edits = feedback.window_edits(&changed, visible, &mut values, known);
         assert_eq!(edits, [(PluginParamId(2), 0.6)]);
         assert_eq!(values.len(), 1);
+    }
+
+    /// Spec: a started instance gives the show the real value of each
+    /// writable, visible parameter that the show does not hold, so a
+    /// scene, a ramp or an undo never starts from a guess. A value that the
+    /// show holds stays, and the engine's write back is dropped.
+    #[test]
+    fn a_started_instance_gives_the_show_its_unknown_values() {
+        let param = |id: u32, read_only: bool, hidden: bool| PluginParam {
+            id: PluginParamId(id),
+            name: String::new(),
+            unit: String::new(),
+            default: 0.0,
+            steps: 0,
+            read_only,
+            hidden,
+            list: false,
+            bypass: false,
+        };
+        let read = BTreeMap::from([
+            (PluginParamId(1), (param(1, false, false), 0.25)),
+            (PluginParamId(2), (param(2, false, false), 0.75)),
+            (PluginParamId(3), (param(3, true, false), 0.5)),
+            (PluginParamId(4), (param(4, false, true), 0.5)),
+        ]);
+        let mut feedback = Feedback::default();
+        let mut values = BTreeMap::from([(PluginParamId(1), 0.5_f32)]);
+        let adopted = feedback.adopt(&read, &mut values);
+        assert_eq!(adopted, [(PluginParamId(2), 0.75)]);
+        assert_eq!(values[&PluginParamId(1)].to_bits(), 0.5_f32.to_bits());
+        assert!(feedback.echo(PluginParamId(2), 0.75), "no write back");
     }
 
     /// Spec: a new instance (epoch) reports every value again.

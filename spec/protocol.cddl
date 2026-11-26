@@ -4,7 +4,11 @@
 ; variants. A receiver drops a top-level message that decodes as
 ; CborError::UnknownValue. A new value of any nested enum, including
 ; fx-kind, needs a new major version. These rules apply from the first
-; release; until then version 1.0 changes in place.
+; release; until then version 1.0 changes in place, and the pre-release
+; build (version key 2, PRERELEASE_BUILD) rises with each change that a peer
+; of the build before cannot read. Peers of two builds refuse each other at
+; the hello (unsupported-version), in both directions. The build goes at the
+; first release.
 ;
 ; Encoding: deterministic CBOR (RFC 8949 section 4.2.1), as Tunnel uses.
 ; - Records are maps with small unsigned integer keys in ascending order.
@@ -19,7 +23,7 @@
 ; reference encoding. Each rule names its Rust type in a comment where the
 ; names differ. The tests validate encoded examples against this file.
 
-lambda = client-message / engine-message / show / preset   ; a preset document is an export
+lambda = client-message / engine-message / show / preset / preset-file
 
 ; Two forms of a show and a preset differ only in plugin-state:
 ; - The document form (a show file, a downloaded or uploaded show, a preset
@@ -34,6 +38,7 @@ lambda = client-message / engine-message / show / preset   ; a preset document i
 
 client-message = [0, client-hello]             ; ClientMessage::Hello
                / [1, request-id, request]      ; ClientMessage::Request
+               / [2]                           ; ClientMessage::Ping: the transport answers Pong
 
 engine-message = [0, engine-hello]             ; EngineMessage::Hello
                / [1, refusal]
@@ -46,10 +51,19 @@ engine-message = [0, engine-hello]             ; EngineMessage::Hello
                / [8, midi-pattern]             ; EngineMessage::Midi; learn subscribers only,
                                                ; each pattern at most once per 250 ms;
                                                ; repeats in that time are dropped
+               / [9]                           ; EngineMessage::Pong: the answer to Ping
+               / [10, access]                  ; EngineMessage::Access: what this client may
+                                               ; change; the server sends it first, before
+                                               ; the hello; none on the in-process link
+               / [11, recorder-state]          ; EngineMessage::Recorder: to every client with
+                                               ; an accepted hello, after its host report, on
+                                               ; a change, and 5 times a second while a
+                                               ; recording or the player runs
 
 ; ---------------------------------------------------------------- hello
 
-version      = [major: u16, minor: u16]       ; ProtocolVersion; same major talks
+version      = [major: u16, minor: u16, ? build: u16]  ; ProtocolVersion; the same major and
+                                              ; build talk; no build: 0
 engine-id    = uuid
 run-id       = uuid                          ; new at each engine start
 client-token = bstr .size 32
@@ -65,7 +79,42 @@ engine-hello = {
   2 => run-id,
 }
 
-refusal-reason = &( unsupported-version: 0, unauthorized: 1 )
+refusal-reason = &( unsupported-version: 0, unauthorized: 1 )  ; unsupported-version: another
+                                              ; major or build; update both to the same version
+
+; What a paired client may change. The server checks every request of a
+; remote client. mix: reads, and the level, pan and on of each send into
+; these buses, a new send into them, and their fader and mute; no
+; processing, no solo. view: reads only. A refused request gets failed
+; view-only or mix-only.
+access = [0]                                  ; Full
+       / [1, [+ bus-id]]                      ; Mix: at most MAX_MIX_BUSES = 64 buses
+       / [2]                                  ; View
+
+paired-id = u64                               ; the first 8 bytes of the token digest
+
+paired-client = {
+  0 => paired-id,
+  1 => tstr,                                  ; name at pairing; empty: paired before access
+  2 => access,
+  3 => u16,                                   ; sessions open now
+  ? 4 => uint,                                ; seconds since its last session opened or
+                                              ; closed; absent: not seen since recorded
+}
+
+pairing-offer = {
+  0 => tstr,                                  ; six ASCII digits
+  1 => u32,                                   ; seconds left
+  2 => access,                                ; the access of the new client
+}
+
+; The server answers these. List: clients. Pair: pairing-code, or
+; host-refused while pairing is locked. SetAccess and Revoke: clients, or
+; host-refused for an unknown client; the client's open sessions close.
+clients-request = [0]                         ; List
+                / [1, access]                 ; Pair: a code for a new client
+                / [2, paired-id, access]      ; SetAccess
+                / [3, paired-id]              ; Revoke
 
 refusal = {
   0 => version,                               ; the engine's version
@@ -132,6 +181,9 @@ capabilities = {
                                               ; clamps a larger value; absent: 10 (the Qubit role)
   ? 16 => [* group-latency],                  ; each output alignment group, default first;
                                               ; absent: no groups, every output plays at key 3
+  ? 17 => true,                               ; it runs automix groups (spec/dsp/automix.md);
+                                              ; absent: it keeps them and passes every member
+                                              ; at unity, as a placeholder
   ? 20 => loudness-support,                   ; meters of the metered taps; absent: none (the
                                               ; Qubit role); the show keeps its taps
   ? 41 => [* bus-format],                     ; bus formats that it runs; absent: mono and
@@ -191,10 +243,25 @@ request = [0, subscribe]
         / [7, peer-request]                   ; between the two engines of a protected group
         / [8, host-request]                   ; Host: the host answers it, also while following
         / [9, preset-request]                 ; Preset: never changes the show; also while following
-        / [10]                                ; ClearSolo: every solo off in one delta; Committed
+        / [10]                                ; ClearSolo: every solo of the sender's cue bus
+                                              ; (subscribe key 14) off in one delta; Committed
         / [14, loudness-request]              ; Loudness: start, stop or reset a metered tap;
                                               ; Done, or Failed(unsupported) for a tap that the
                                               ; show does not meter; not in the show
+        / [15, transaction, [* param-set]]    ; Changes: edits, then sets on the show after
+                                              ; them; admitted and committed together (one
+                                              ; combined delta) or refused together; Accepted
+        / [16, bool, [* [input-patch, width]]] ; Soundcheck: start the virtual soundcheck (true)
+                                              ; with the B patch of each channel that it
+                                              ; switches and the number of inputs that the
+                                              ; channel takes, as the panel showed them;
+                                              ; or return to live (false); the engine makes
+                                              ; one combined change; Committed (no change
+                                              ; when the mode already is so)
+        / [17, source-side]                   ; AllSources: the engine puts each channel with
+                                              ; a patch on that side that does not stay live
+                                              ; on it (Show::all_to); Committed, or
+                                              ; Failed(soundcheck) in a virtual soundcheck
 
 state-mode = [0]                              ; Off
            / [1]                              ; Snapshot
@@ -213,6 +280,8 @@ subscribe = {
                                               ; the cue bus; absent: none
   ? 12 => bool,                               ; meters of every metered tap; absent: false
   ? 13 => loudness-tap,                       ; goniometer of one metered tap; absent: none
+  ? 14 => cue-id,                             ; this client's cue bus: its cue meter, key
+                                              ; listen, clear solo and talkback dim; absent: A
 }
 
 loudness-action = &( start: 0, stop: 1, reset: 2 )
@@ -248,6 +317,10 @@ show-request = [0]                            ; List
              / [7, show-id]                   ; Delete a stored show; the running show stays
              / [8, show-id, tstr]             ; Rename a stored show, and the running show
                                               ; when it has this ID
+             / [80]                           ; Autosaves: answer Autosaves, newest first
+             / [81, state-hash]               ; LoadAutosave: the generation with this file
+                                              ; hash, as Load does; failed autosave-gone
+                                              ; when none has it
 
 ; The content of a new show. Each has the Standard channel template.
 starter = &( empty: 0, main-only: 1, front-of-house: 2, monitors: 3 )
@@ -320,6 +393,8 @@ peer-status = {
 ; The engine's host answers these, not the engine. Change is all or none:
 ; answer host-settings with one host-effect per change, or host-refused.
 host-request = [0]                            ; Read: answer HostSettings, no effects
+             / [10, scene-send]               ; SendNow: a scene's message once, to try
+                                              ; it; Done or HostRefused with why not
              / [1, [* host-change]]           ; Change
              / [2]                            ; Devices: list again; Done after the list
              / [3]                            ; ScanPlugins: Done when the scan ended;
@@ -343,6 +418,96 @@ host-request = [0]                            ; Read: answer HostSettings, no ef
              / [75, tstr]                     ; StartDriver: a stopped preamp driver again;
                                               ; Done, or host-refused; failed unsupported
                                               ; on a host that runs no drivers
+             / [80]                           ; DismissRecovery: clears key 80 of the host
+                                              ; report for every client; Done
+             / [9, clients-request]           ; Clients: the paired clients; failed
+                                              ; unsupported on a host without a server
+             / [8, recorder-request]          ; Recorder: Done, or host-refused with the
+                                              ; reason; every client gets the new
+                                              ; recorder-state; failed unsupported on a
+                                              ; host without a recorder
+
+; The host's recorder records the engine outputs from 128 (its tracks,
+; "Rec 1" up) to WAV files in its recordings folder; the player plays one
+; of them into the engine inputs from 128 ("Play 1" up). Record starts
+; tracks 1 to the count (1..64) in int24 or float32; it is refused while a
+; recording runs, without a clock, or with less than RECORDER_RESERVE_BYTES
+; = 1073741824 free. A session restart ends the take; at the same rate the
+; recording goes on in <base>-<n>.wav, and gaps names it. The player plays
+; WAV and FLAC files; one at another rate than the engine plays resampled;
+; Load is refused for more tracks than the player has. Player frames are at
+; the engine rate; recording-file frames at the file's rate.
+recorder-request = [0, u16, sample-format]    ; Record: tracks, format
+                 / [1]                        ; Stop
+                 / [2, ? tstr]                ; Load: a file of the folder, paused at its
+                                              ; start; absent: unload
+                 / [3]                        ; Play
+                 / [4]                        ; Pause
+                 / [5, u64]                   ; Locate: a frame, at the engine rate
+                 / [6, bool]                  ; Loop: from the start at the end
+                 / [7]                        ; Refresh: read the folder and the free space
+                 / [8, tstr, u64]             ; Download: name, byte offset; answer
+                                              ; recording-chunk; refused while it records
+                 / [9, tstr, chunk]           ; Upload: a plain .wav or .flac name that no
+                                              ; file, take or other client's upload has, the
+                                              ; next part from
+                                              ; offset 0 (0 starts again); Done each; joins
+                                              ; the folder after the last part if the player
+                                              ; reads it; failed chunk-order out of order
+                 / [10, tstr]                 ; Delete; refused in the player or recording
+                 / [11, tstr, tstr]           ; Rename: from, to; refusals as Delete, Upload
+
+sample-format = &( int16: 0, int24: 1, int32: 2, float: 3 )   ; float: 32-bit float
+
+recorder-state = {
+  0 => u16,                                   ; recorder tracks: outputs from 128
+  1 => u16,                                   ; player tracks: inputs from 128
+  ? 2 => recording,                           ; absent: none runs
+  ? 3 => player,                              ; absent: no file in the player
+  4 => [* recording-file],                    ; the WAV and FLAC files of the folder, by name
+  ? 5 => u64,                                 ; free bytes on its disk; absent: not known
+  ? 6 => tstr,                                ; the last failure or refusal, in words
+  ? 7 => [+ recording-gap],                   ; session restarts since Record; absent: none
+}
+
+recording-gap = {
+  0 => tstr,                                  ; the take file that stopped
+  ? 1 => tstr,                                ; the take file it goes on in; absent: it did not
+  2 => u64,                                   ; the time not recorded, in ms, about
+}
+
+file-kind = &( wav: 0, flac: 1 )
+
+recording = {
+  ? 0 => tstr,                                ; the file name; absent until it is open
+  1 => u16,                                   ; tracks
+  2 => sample-format,
+  3 => u64,                                   ; frames recorded, at the engine rate
+  4 => u64,                                   ; frames lost: the disk did not keep up
+  5 => [* f32],                               ; the peak of each track since the last state
+}
+
+player = {
+  0 => tstr,                                  ; the file name
+  1 => u16,                                   ; tracks
+  2 => u64,                                   ; length in frames
+  3 => u64,                                   ; position in frames
+  4 => bool,                                  ; playing
+  5 => bool,                                  ; looping
+  6 => u64,                                   ; blocks of silence: the disk did not keep up
+  7 => [* f32],                               ; the peak of each track since the last state
+}
+
+recording-file = {
+  0 => tstr,                                  ; name
+  1 => u16,                                   ; tracks
+  2 => u32,                                   ; rate in Hz
+  3 => sample-format,
+  4 => u64,                                   ; length in frames, at its rate
+  5 => u64,                                   ; size in bytes
+  6 => u64,                                   ; frames that its recording lost
+  7 => file-kind,
+}
 
 ; Answer done once the host sent it to the VM; the host report shows the
 ; result. reset: a new C: drive; its plug-ins and licences are lost, so a
@@ -374,6 +539,8 @@ host-change = [0, 1..1024]                    ; Block: frames to ask a local dev
             / [12, 1..64]                     ; PluginWorkers: worker processes per show
             / [13, [* preamp-target]]         ; PreampOwner: the targets this engine owns,
                                               ; each once; the complete list
+            / [14, ? surface-settings]        ; Surface: the Mackie Control units; absent:
+                                              ; none; no port of the MIDI map
             / [23, tstr, bool]                ; DriverOn: a preamp driver package on or off;
                                               ; on holds for the package as it is now
             / [24, tstr, tstr, tstr]          ; DriverSetting: package, key, text; a running
@@ -395,6 +562,14 @@ preset-request = [0, preset-filter, u32]      ; List: filter, offset in the sort
                / [2, preset]                  ; Save: new, or in place of the same ID
                / [3, preset-id, tstr]         ; Rename
                / [4, preset-id]               ; Delete
+               / [5, preset-id / null, u64]   ; Export: one user preset or (null) every
+                                              ; one, as a preset-file; offset 0 builds it
+                                              ; again; answer preset-chunk
+               / [6, chunk]                   ; Import: a preset-file, at most 32 MiB;
+                                              ; after the last chunk every preset is
+                                              ; stored, or none; bad-document for a file
+                                              ; that is not one, of a newer format, or with
+                                              ; a preset that is not valid
 
 preset-filter = [0]                           ; All
               / [1]                           ; Fx: every FX preset
@@ -406,11 +581,45 @@ scene-request = [0, scene-id, u16, tstr, ramp, recall-scope]   ; Store
               / [2, scene-id]                                  ; Recall
               / [3, scene-id, recall-scope]                    ; Scope
               / [4, recall-scope]                              ; Safes
-              / [5]                                            ; Go: recall the next scene
+              / [5, ? scene-id]                                ; Go: recall the next scene; with an ID, only if it is the next scene
               / [6]                                            ; Next: next scene one up
               / [7]                                            ; Previous: next scene one down
-              / [8, ? scene-id]                                ; SetNext; absent: clear it
+              / [8, ? scene-id]                                ; SetNext; absent: clear it;
+                                                               ; with a cue list: its first
+                                                               ; cue of the scene after the
+                                                               ; last cue (not-in-list)
               / [9]                                            ; Undo: take back the last recall
+              / [10, scene-id, scene-set]                      ; CopyScope: from, to; skips
+                                                               ; locked scenes and itself
+              / [11, scene-capture]                            ; Capture: part of the mix
+                                                               ; into scenes; on the storage
+                                                               ; thread; Stale when a scene
+                                                               ; changed meanwhile
+              / [12, ? cue-list-id]                            ; ActivateList; absent: none,
+                                                               ; numbers lead
+              / [13, list-cue-id]                              ; SetNextCue (not-in-list)
+              / [14, cue-list-id, list-cue-id, scene-id]       ; GoCue: Go, only if this is
+                                                               ; the active list, this its
+                                                               ; next cue and this the cue's
+                                                               ; scene (not-next); a
+                                                               ; Go with a scene ID while a
+                                                               ; list is active: not-next
+
+; Which scenes a scene tool acts on.
+scene-set = [0]                                                ; All
+          / [1, u16, u16]                                      ; Numbers: first, last
+          / [2, [* scene-id]]                                  ; Only
+
+; A capture of part of the mix into scenes (architecture 6, "Capture").
+; Each body keeps every value that the part does not name. A list of
+; scenes refuses a locked one (SceneLocked); a range or All skips them.
+scene-capture = {
+  0 => recall-scope,                          ; the part: strips and groups, or FX rules
+  1 => scene-set,
+  ? 2 => scene-id,                            ; relative: each level of the part moves by
+                                              ; its change since this scene, in dB;
+                                              ; nothing else changes. Absent: absolute
+}
 
 ; ---------------------------------------------------------------- responses
 
@@ -435,6 +644,11 @@ response = [0]                                ; Done
          / [18, preset]                       ; Preset: one preset, its export
          / [19, picture]                      ; Picture: a plug-in window's new pixels
          / [20, chunk]                        ; StateChunk: part of a plug-in state
+         / [80, [* autosave-entry]]           ; Autosaves: newest first
+         / [21, [* paired-client]]            ; Clients: the paired clients
+         / [22, pairing-offer]                ; PairingCode: a new pairing code
+         / [23, chunk]                        ; RecordingChunk: part of a recording file
+         / [24, chunk]                        ; PresetChunk: part of a preset file
 
 accepted = {
   0 => revision,
@@ -476,11 +690,21 @@ rejected = {
 subscribed = {
   0 => revision,
   ? 1 => show,                                ; snapshot on run mismatch or history gap
+  ? 2 => state-ref,                           ; the engine's recall-state now, its times
+                                              ; from this answer; absent: none
 }
 
 show-entry = {
   0 => show-id,
   1 => tstr,
+}
+
+; An autosave generation of the running show (architecture section 8.6).
+autosave-entry = {
+  0 => 1..255,                                ; generation; 1: the newest
+  1 => tstr,                                  ; the show name in it
+  2 => uint,                                  ; written, seconds since the Unix epoch
+  3 => state-hash,                            ; hash of its file: its identity for a load
 }
 
 preset-entry = {
@@ -516,26 +740,80 @@ plugin-param = {
 ; the request could not be sent to the Tunnel master. bad-document: also a
 ; preset save that is not valid. read-only: a factory preset.
 ; nothing-to-recall: Go with no next scene, or Undo with no recall to take
-; back. no-vm: the host has no Windows plug-in VM. vm-control: no QMP answer,
+; back. not-next: Go named a scene that is not the next scene. no-vm: the host has no Windows plug-in VM. vm-control: no QMP answer,
 ; and the VM's request file could not be written. too-large: the answer is
 ; over MAX_MESSAGE_BYTES; the server sends this in its place.
 ; state-not-found: the engine does not have a state that the request, an edit
 ; or an uploaded show names by hash and size. unsupported: also state bytes
 ; in a client's edit or preset save (states go up with PutState).
-; upload-busy: the partial uploads of all clients would pass 160 MiB by their
+; upload-busy: the partial uploads of all clients would pass 288 MiB by their
 ; declared totals; nothing started. upload-expired: no chunk for 30 s; start
-; again at offset 0.
+; again at offset 0. view-only: this client may only view. mix-only: this
+; client may change only the mixes of its buses. autosave-gone: no autosave
+; generation has the hash that LoadAutosave names; list them again.
+; show-changed: the running show changed (a load, a new show, a takeover)
+; while a Save as, a load or a scene capture for the show before ran.
+; not-in-list: the active cue list does not hold the scene or cue that the
+; request names, or no list is active.
 failure = &( show-not-found: 0, storage: 1, chunk-order: 2, bad-document: 3, unsupported: 4,
              not-in-control: 5, not-protected: 6, not-switched: 7, no-master: 8,
              preset-not-found: 9, read-only: 10, nothing-to-recall: 11, no-vm: 12,
-             vm-control: 13, too-large: 14, state-not-found: 15, upload-busy: 44,
-             upload-expired: 45 )
+             vm-control: 13, too-large: 14, state-not-found: 15, not-next: 16, upload-busy: 44,
+             upload-expired: 45, view-only: 17, mix-only: 18, autosave-gone: 19,
+             not-in-list: 20, show-changed: 21, soundcheck: 22, patch-changed: 23 )
 
 ; ---------------------------------------------------------------- pushed
 
 delta = {
   0 => revision,                              ; after the change
   1 => change,
+  ? 2 => state-ref,                           ; the recall-state after a change that starts
+                                              ; or ends a recall, or a whole show; absent:
+                                              ; it stays as it was
+}
+
+; What an engine keeps of its recalls outside the show, so an engine that
+; follows can finish a running recall and undo the last one when it takes
+; over: the bytes of a state in the engine's store, which a delta or a
+; subscription's answer names (key 2) and a client fetches by hash. Each
+; time counts from when the engine made the message that names it.
+recall-state = {
+  ? 0 => [+ pending-end],                     ; the ends of the ramps that run; absent: none
+  ? 1 => [+ glide-state],                     ; strips that glide or hold; absent: none
+  ? 2 => undo-record,                         ; absent: nothing to undo
+  ? 3 => [+ ramp-state],                      ; values that ramp now, with a whole show
+                                              ; only; absent: none
+}
+
+ramp-state = {
+  0 => param-ref,
+  1 => f32,                                   ; the value it starts from
+  2 => f32,                                   ; the target
+  3 => uint,                                  ; ms since it started
+  4 => uint,                                  ; its length in ms
+}
+
+pending-end = {
+  ? 0 => scene-id,                            ; absent: the undo of a recall
+  1 => uint,                                  ; ms until the end
+  2 => [* param-set],
+}
+
+glide-state = {
+  0 => strip-ref,
+  ? 1 => f32,                                 ; acting fader dB it glides from; absent: none
+  ? 2 => bool,                                ; the mute that holds; absent: none
+  3 => uint,                                  ; ms since it started
+  4 => uint,                                  ; its length in ms
+}
+
+undo-record = {
+  0 => [* setting],                           ; the values before the recall
+  1 => [* preamp-setting],
+  2 => [* name-setting],
+  3 => [* member-setting],
+  4 => scene-pointers,                        ; the pointers before the recall
+  5 => ramp,
 }
 
 fx-reduction = [fx: fx-id, db: f32]
@@ -546,6 +824,11 @@ strip-meters = {
   2 => [* f32],                               ; pre-fader peaks
   3 => [* f32],                               ; post-fader peaks
   4 => [* fx-reduction],
+  ? 5 => f32,                                 ; automix gain reduction, positive dB, the
+                                              ; largest since the last frame; only for a member
+                                              ; of an automix group that the engine runs
+  ? 6 => true,                                ; the member was open since the last frame (its
+                                              ; NOM gate, or a gain of -10 dB or more)
 }
 
 ; spec/dsp/base.md "Engine meters" gives every meter point. Peaks are
@@ -575,6 +858,9 @@ plugin-live = {
                                               ; window; absent: none yet
   ? 4 => state-refusal,                       ; why the engine did not keep the last state
                                               ; that the plug-in saved; absent: none
+  ? 5 => [+ plugin-param-id],                 ; parameters that the engine could not read
+                                              ; after its retries; scenes do not store
+                                              ; them; absent: none
 }
 
 state-refusal = [0, model-error]              ; Invalid: a model rule, for example the size
@@ -590,7 +876,7 @@ editor-state = [0]                            ; None: no editor, or the engine c
 param-text = [id: plugin-param-id, value: f32, text: tstr]
 
 spectrum-tap = [0, strip-ref, meter-tap]      ; a strip; stereo: the mean of its sides
-             / [1]                            ; the cue bus, after the cue level
+             / [1]                            ; Cue A, after the cue level
 
 ; A refused tap: every analyser slot is in use. As a reason does, it gives
 ; what clients ask for and what the engine has. The tap gets a slot when one
@@ -614,7 +900,8 @@ spectrum = {
 
 meter-frame = {
   0 => [* strip-meters],
-  ? 1 => [2*2 f32],                           ; cue bus peaks, left and right
+  ? 1 => [2*2 f32],                           ; peaks of the client's cue bus (subscribe
+                                              ; key 14) after its level, left and right
   ? 2 => [* f32],                             ; peak of each I/O output channel
   ? 3 => [* fx-meters],                       ; subscribed FX that run
   ? 4 => spectrum,                            ; the subscribed tap
@@ -690,10 +977,38 @@ host-report = {
   ? 8 => tstr,                                ; why connected extra devices are silent
   ? 9 => vm-report,                           ; absent on a host without a VM
   ? 10 => [+ preamp-report],                  ; preamp targets the backends know; absent: none
+  ? 11 => [+ surface-state],                  ; each unit of the Mackie Control surface, left
+                                              ; to right; absent: none set
   ? 30 => compensation-report,                ; absent: no offset and nothing late
   ? 51 => [+ renderer-report],                ; the show's renderers, in show order; absent:
                                               ; none, or the host sends no positions
   ? 61 => [+ driver-report],                  ; installed preamp driver packages; absent: none
+  ? 80 => show-recovery,                      ; the stored running show did not load at the
+                                              ; start; until dismissed; absent: none
+  ? 81 => recall-fault,                       ; the last ramped recall did not apply all its
+                                              ; end values; until the next recall, its undo
+                                              ; or a show load; absent: none
+}
+
+; A ramped recall whose end values partly did not apply: the show changed
+; during the ramp. Every other value applied; the pointers name the scene.
+recall-fault = {
+  ? 0 => scene-id,                            ; absent: the undo of a recall
+  1 => [* param-set],                         ; the values that did not change
+  ? 2 => [+ tstr],                            ; the scene's MIDI and OSC messages that
+                                              ; the host could not send, in words;
+                                              ; absent: none
+}
+
+; The files that did not load are moved aside, never deleted.
+show-recovery = {
+  0 => tstr,                                  ; why the running show did not load
+  1 => [* tstr],                              ; where each such file is now, the running
+                                              ; show first; empty: it could not be moved
+  ? 2 => 1..255,                              ; the autosave generation that runs; absent: the
+                                              ; last running show (repaired), or a new show
+  ? 3 => [+ scene-id],                        ; scenes whose stored values were lost: their
+                                              ; bodies were missing or damaged; absent: none
 }
 
 ; What the host sent to an object renderer since the renderer's socket
@@ -872,7 +1187,18 @@ redundancy-report = {
                                               ; empty: ready; absent: it does not follow
   ? 5 => u32,                                 ; in control: changes of the engine that was in
                                               ; control that this one lost when it took over
+  ? 6 => [+ protection-limit],                ; audio of the engine in control that a takeover
+                                              ; changes; a warning beside readiness, never a
+                                              ; not-ready reason; a follower repeats the
+                                              ; leader's; absent: none
 }
+
+protection-limit = [0, first: u16, last: u16, feeds: tstr, others: u16]
+                                              ; Playback: the show reads player tracks first to
+                                              ; last (from 1, the first use; others: how many
+                                              ; more) while the player holds a file
+                 / [1, ? tstr]                ; Recording: a take runs, into this file (absent
+                                              ; until it is open); it stops at a takeover
 
 protect-side = &( main: 0, backup: 1 )        ; Tunnel protect-role
 
@@ -885,13 +1211,21 @@ not-ready = [0, tstr]                         ; Link: no link to the engine in c
           / [1]                               ; Syncing: waits for a snapshot, or its audio
                                               ; side has not installed the last change yet
           / [2, tstr]                         ; Diverged: a change did not apply, why
-          / [3]                               ; Inventory: FX kinds or plug-ins differ
+          / [3]                               ; Inventory: the FX kinds that run differ
           / [4, control: u32, own: u32]       ; Latency: declared latencies differ, samples
           / [5]                               ; Inputs: no clock, engine down or show not admitted
           / [6, u32]                          ; States: plug-in states still to fetch by hash
           / [16, alignment-group-id / nil, control: u32, own: u32]
                                               ; GroupLatency: an alignment group's latencies
                                               ; differ; nil: the default group; 0: no such group
+          / [80, tstr]                        ; PluginMissing: a plug-in of the show, by name,
+                                              ; is not in this engine's catalogue
+          / [81, tstr]                        ; PluginFallback: both engines have it, and it
+                                              ; passes dry audio here (its rack starts,
+                                              ; recovers, or plays its fallback)
+          / [82, tstr, control: tstr, own: tstr]  ; PluginVersion: name, the two versions
+          / [83, tstr]                        ; PluginOnlyHere: only this engine has it; the
+                                              ; engine in control passes dry audio
 
 clock-report = [0]                            ; Running
              / [1, tstr]                      ; Waiting: why the clock did not open
@@ -919,7 +1253,31 @@ host-settings = {
   ? 14 => [+ preamp-target],                  ; preamp targets this engine owns; absent: none
   ? 24 => [+ driver-setting],                 ; preamp driver packages that are on or have
                                               ; setting values; absent: none
+  ? 15 => surface-settings,                   ; the Mackie Control surface; absent: none
 }
+
+; A Mackie Control (MCU) surface: its units from left to right, one main
+; unit and at most 3 extenders, one bank across them. HUI is not supported.
+surface-settings = {
+  0 => [+ surface-unit],
+  ? 1 => rec-button,                          ; absent: off
+}
+
+; One unit on its MIDI port pair, by exact port names.
+surface-unit = {
+  0 => tstr,                                  ; input
+  1 => tstr,                                  ; output
+  ? 2 => bool,                                ; extender (Mackie Control XT); absent: main
+}
+
+; off: Rec does nothing. source: Rec switches a channel with a B patch
+; between source A and B.
+rec-button = &( off: 0, source: 1 )
+
+surface-state = [0]                           ; Connected: the ports are open, it answers
+              / [1]                           ; NoAnswer: open, but it sends nothing or
+                                              ; stopped answering the device query
+              / [2, tstr]                     ; PortLost: this port is missing or not unique
 
 ; A driver runs only while it is on and its package has the hash that the
 ; host took when the operator turned it on.
@@ -1047,6 +1405,10 @@ soft-key-id = uuid
 preamp-id   = uuid
 alignment-group-id = uuid
 renderer-id = uuid
+automix-group-id = uuid
+gang-id       = uuid
+cue-list-id   = uuid
+list-cue-id   = uuid
 preset-id   = uuid                            ; factory: 6c616d62-6461-8000-8000-00000000xxxx
 
 strip-ref  = [0, channel-id] / [1, bus-id]
@@ -1054,6 +1416,7 @@ object-ref = [0, channel-id] / [1, bus-id] / [2, fx-id] / [3, scene-id]
            / [4, template-id] / [5, stream-id] / [6, layer-id] / [7, dca-id]
            / [8, mute-group-id] / [9, soft-key-id] / [30, preamp-id]
            / [20, alignment-group-id] / [51, renderer-id]
+           / [10, automix-group-id] / [11, gang-id] / [12, cue-list-id]
 group-ref  = [0, dca-id] / [1, mute-group-id]    ; GroupRef: Dca, Mute
 
 ; ---------------------------------------------------------------- values
@@ -1069,7 +1432,8 @@ param-id      = u16                           ; catalogue parameter ID
 bus-profile   = 32 / 64 / 128 / 256           ; mono input connections
 layer-size    = 8 / 12 / 16                   ; columns that a surface shows
 colour        = 0..16777215                   ; 0xRRGGBB
-io-channel    = u16                           ; 0-based backend channel
+io-channel    = u16                           ; 0-based backend channel; from 128
+                                              ; the host's player and recorder tracks
 ramp          = 0..600000                     ; ms
 source-side   = &( a: 0, b: 1 )
 tap           = &( pre-fader: 0, post-fader: 1 )
@@ -1083,8 +1447,12 @@ ip-addr       = [0, ip4] / [1, bstr .size 16] ; IPv4 or IPv6 address, network or
 
 ; ---------------------------------------------------------------- show
 
+; Format 2. A format 1 document held each scene's body inline (scene
+; keys 5 and 8 to 10, as setting, preamp-setting, name-setting and
+; member-setting lists) and no key 27; it loads, and its bodies go to the
+; scene data.
 show = {
-  0 => 1,                                     ; format version
+  0 => 2,                                     ; format version
   1 => show-id,
   2 => tstr,                                  ; name
   3 => rate,
@@ -1092,7 +1460,7 @@ show = {
   5 => [* channel],                           ; operator order
   6 => [* bus],                               ; operator order
   7 => [* fx],
-  8 => cue-bus,
+  8 => cue-bus,                               ; Cue A
   9 => patch,
   10 => [* template],
   11 => [* scene],
@@ -1107,7 +1475,15 @@ show = {
   ? 20 => [* soft-key],                       ; operator order, at most 24; absent: none
   ? 21 => generator,                          ; absent: the default generator
   ? 22 => talkback,                           ; absent: the default talkback
+  ? 23 => [* automix-group],                  ; operator order, at most 4; absent: none
   ? 24 => loudness,                           ; absent: no metered tap, no marks
+  ? 25 => cue-bus,                            ; Cue B; absent: the default cue bus
+  ? 26 => [* gang],                           ; operator order, at most 16; absent: none
+  ? 27 => scene-data,                         ; document form only; absent in the wire
+                                              ; form (snapshots, deltas)
+  ? 28 => soundcheck,                         ; absent: no channel stays live, mode off
+  ? 29 => [* cue-list],                       ; operator order, at most 16; absent: none
+  ? 30 => [* osc-target],                     ; at most 16; absent: none
   ? 43 => [* preamp],                         ; at most one per target; absent: none
   ? 64 => [* renderer],                       ; object renderers, at most 16; absent: none
 }
@@ -1220,7 +1596,8 @@ talkback = {
 ; A DCA group and a mute group control the fader and the mute of their
 ; members; they have no audio path (spec/dsp/base.md, "DCA groups and mute
 ; groups"). Members are strips, each at most once; a strip may be in several
-; groups. Membership is structure: edits change it, scenes never do.
+; groups. Membership is structure: edits change it, and a recall of a scene
+; whose scope holds membership changes it by those edits (scene key 10).
 dca = {
   0 => dca-id,
   1 => tstr,                                  ; name
@@ -1235,6 +1612,53 @@ mute-group = {
   1 => tstr,                                  ; name
   2 => [* strip-ref],                         ; members
   3 => bool,                                  ; on: mutes every member
+}
+
+; An automatic microphone mixer (spec/dsp/automix.md) in gain sharing (each
+; member's gain is its share of the group's summed level) or NOM (a gate per
+; member and an attenuation by the open count), after the inserts; by
+; default after the pre-fader tap, so monitor sends and PFL are outside it.
+; A channel is in at most one group. Membership, mode and monitors are
+; structure (edits 149 to 152 and 159); on, threshold, step, weight, bypass
+; and chair are parameters (param-ref 14 and 15): scenes hold the group's
+; values in groups, a member's in inserts of its channel.
+automix-mode = &( gain-sharing: 0, nom: 1 )
+
+automix-group = {
+  0 => automix-group-id,
+  1 => tstr,                                  ; name
+  2 => bool,                                  ; on; off: every member passes at unity
+  3 => [* automix-member],                    ; operator order, at most 64
+  ? 4 => automix-mode,                        ; absent: gain-sharing
+  ? 5 => bool,                                ; automix the monitor sends too: the pre-fader
+                                              ; taps have the gain; absent: false
+  6 => f32,                                   ; NOM threshold, dB below the loudest, -20..0
+  7 => f32,                                   ; NOM step, dB per doubling of open mics, 0..6
+}
+
+; A gang links chosen controls of its member channels (architecture
+; section 6, "Gangs"). A channel is in at most one gang. The engine fans a
+; set of a linked control of a member out to the other members in the same
+; commit; a recall and a set that fanned out do not fan out. Gangs are
+; structure (edits 155 and 156); scenes never store them.
+link     = &( fader: 0, mute: 1, pan: 2, sends: 3, processing: 4, input: 5 )
+link-set = 0..63                              ; bit n is the link with code n;
+                                              ; input (trim, delay, polarity) came later
+gang = {
+  0 => gang-id,
+  1 => tstr,                                  ; name
+  2 => colour,
+  3 => [* channel-id],                        ; members, each once
+  4 => link-set,
+  ? 5 => bool,                                ; suspended: links nothing; absent: false
+}
+
+automix-member = {
+  0 => channel-id,
+  ? 1 => f32,                                 ; weight, dB, -12..12; absent: 0
+  ? 2 => bool,                                ; bypass: unity, not in the sum; absent: false
+  ? 3 => bool,                                ; chair (NOM): while open, closes the others;
+                                              ; absent: false
 }
 
 clock-source = [0, tstr]                      ; Local: device name
@@ -1280,7 +1704,7 @@ channel = {
   10 => f32,                                  ; fader, dB, -inf..10
   11 => f32,                                  ; pan or balance, -100..100
   12 => [* send],
-  13 => solo,
+  13 => solo,                                 ; on Cue A
   ? 14 => stereo-mode,                        ; stereo channel only; absent: left-right
                                               ; (encoders leave it out)
   ? 15 => f32,                                ; stereo width, %, 0..100, stereo channel only;
@@ -1288,6 +1712,9 @@ channel = {
   ? 16 => position,                           ; for sends to a surround bus and the renderer
                                               ; object; absent: the default (encoders leave
                                               ; it out)
+  ? 17 => solo,                               ; on Cue B; absent: off
+  ? 18 => bool,                               ; solo-safe: solo in place never mutes it;
+                                              ; absent: false
   ? 37 => channel-object,                     ; absent: none
 }
 
@@ -1308,7 +1735,7 @@ bus = {
   8 => f32,                                   ; fader, dB, -inf..10
   9 => f32,                                   ; pan or balance, -100..100
   10 => [* send],
-  11 => solo,
+  11 => solo,                                 ; on Cue A
   ? 12 => pre-fader-point,                    ; absent: after-inserts (encoders leave it out)
   ? 13 => bool,                               ; follow pan, not a mono bus; absent: true
                                               ; (encoders leave out true)
@@ -1317,6 +1744,7 @@ bus = {
                                               ; surround bus), right (stereo only); absent:
                                               ; both false
   ? 16 => f32,                                ; delay, ms, 0..680; absent: 0
+  ? 17 => solo,                               ; on Cue B; absent: off
 }
 
 ; Where a bus takes its pre-fader sources on the sending strip.
@@ -1399,9 +1827,12 @@ state-hash = bstr .size 32                    ; SHA-256 of the bytes
 cue-source = [0]                              ; Silent
            / [1, bus-id]
 
+cue-id = &( a: 0, b: 1 )
+
 ; Order (spec/dsp/base.md): the PFL trim acts on each PFL source as it
-; enters the bus; then mono, the level and dim act on the bus. Encoders
-; leave keys 2 to 6 out at their defaults.
+; enters the bus; then the external input joins, and mono, the level, dim
+; and the output delay act on the bus. Encoders leave keys 2 to 12 out at
+; their defaults.
 cue-bus = {
   0 => cue-source,                            ; when no strip is soloed
   1 => f32,                                   ; level, dB, -inf..10
@@ -1410,6 +1841,16 @@ cue-bus = {
   ? 4 => f32,                                 ; dim level, dB, -40..0; absent: -20
   ? 5 => bool,                                ; mono: both sides the mean; absent: false
   ? 6 => f32,                                 ; PFL trim, dB, -24..0; absent: 0
+  ? 7 => f32,                                 ; output delay, ms, 0..680; absent: 0
+  ? 8 => io-channel,                          ; external input: first of two inputs;
+                                              ; absent: none
+  ? 9 => f32,                                 ; external input level, dB, -inf..10; absent: 0
+  ? 10 => bool,                               ; external input on; absent: false
+  ? 11 => bool,                               ; solo in place armed: a channel solo mutes
+                                              ; every other channel that is not solo-safe;
+                                              ; the engine clears it at a load; absent: false
+  ? 12 => bool,                               ; input priority: a channel solo holds the bus
+                                              ; solos; absent: false
 }
 
 ; exclusive: the engine turns every other solo off in the same delta as a
@@ -1425,8 +1866,10 @@ input-patch = {
 direct-tap    = &( pre-insert: 0, pre-fader: 1, post-fader: 2 )
 
 output-source = [0, bus-id]                   ; a bus
-              / [1]                           ; the cue bus
+              / [1, ? cue-id]                 ; a cue bus; absent: Cue A (encoders leave A out)
               / [2, channel-id, direct-tap]   ; Direct: a channel, never panned
+              / [3, io-channel]               ; Tie: one input, mono, bit-exact, outside
+                                              ; compensation (the minimum latency)
 
 output-patch = {
   0 => output-source,
@@ -1523,6 +1966,9 @@ soft-key-action = [0, midi-action]            ; Control: one trigger of the acti
                 / [2, layer-item]             ; Mix: mix mode on the strip or group (surface)
                 / [3, dca-id]                 ; Spill: the DCA's members on the surface
                 / [4, source-side]            ; AllSources: every channel to source A or B
+                / [5]                         ; Lock: the surface lock of the UI (surface)
+                / [6]                         ; Soundcheck: opens the virtual soundcheck panel
+                                              ; while off (a UI), returns to live while on
 
 template = {
   0 => template-id,
@@ -1542,6 +1988,15 @@ preset = {
   1 => tstr .size (1..64),                    ; name, not blank
   ? 2 => bool,                                ; factory: read-only; absent: false (user)
   3 => preset-body,
+}
+
+; A preset file: the export of one user preset or of every one, and an
+; import. Each preset holds its plug-in states' bytes (the document form).
+; A newer format does not load. An import also takes one bare preset
+; document (a file of the engine's preset store).
+preset-file = {
+  0 => 1,                                     ; the format, PRESET_FILE_FORMAT
+  1 => [* preset],
 }
 
 preset-body = [0, preset-fx]                  ; Fx: one FX, for any insert position
@@ -1602,11 +2057,20 @@ send-param    = &( level: 0, pan: 1, tap: 2, on: 3,
                    spread: 8,                 ; the send's position: to a surround bus only
                    lfe: 9 )                   ; to a format with LFE only
 ; Cue bus monitor values; scenes do not store them.
-cue-param     = &( dim: 0, dim-level: 1, mono: 2, pfl-trim: 3 )
+cue-param     = &( dim: 0, dim-level: 1, mono: 2, pfl-trim: 3,
+                   delay: 4,                  ; output delay, ms, 0..680
+                   external-level: 5,         ; dB, -inf..10
+                   external-on: 6, solo-in-place: 7, input-priority: 8 )
 ; Generator and talkback values; scenes do not store them.
 generator-param = &( on: 0, kind: 1,          ; kind: a Number, the generator-kind code
                      frequency: 2, level: 3 )
 talkback-param  = &( on: 0, level: 1 )
+; An automix group's values: on, a switch; threshold, dB, -20..0; step,
+; dB, 0..6.
+automix-group-param = &( on: 0, threshold: 1, nom-step: 2 )
+; An automix member's values: weight, dB, -12..12; bypass and chair,
+; switches.
+automix-member-param = &( weight: 0, bypass: 1, chair: 2 )
 
 param-ref = [0, channel-id, channel-param]
           / [1, bus-id, bus-param]
@@ -1622,6 +2086,11 @@ param-ref = [0, channel-id, channel-param]
           / [11, cue-param]                      ; Cue: dim-level -40..0 dB, pfl-trim -24..0 dB
           / [12, generator-param]                ; Generator
           / [13, talkback-param]                 ; Talkback
+          / [14, automix-group-id, automix-group-param] ; AutomixGroup
+          / [15, channel-id, automix-member-param] ; AutomixMember: a member channel only
+          / [16, strip-ref]                      ; SoloB: the solo on Cue B
+          / [17]                                 ; CueLevelB
+          / [18, cue-param]                      ; CueB: a monitor value of Cue B
 
 param-value = [0, f32]                        ; Number
             / [1, bool]                       ; Switch
@@ -1637,13 +2106,17 @@ param-set = {
 
 ; ---------------------------------------------------------------- scenes
 
-; groups: the DCA faders and mutes and the mute group switches. preamps:
-; the gain and pad of every preamp (scene key 8). Both belong to no strip:
+; groups: the DCA faders and mutes, the mute group switches and the automix
+; group values; inserts also holds a channel's automix weight, bypass and chair. preamps:
+; the gain and pad of every preamp (body key 2). Both belong to no strip:
 ; only a scope rule with strip-set All holds them. A new show's safes hold
 ; preamps. Phantom power and the high-pass filter are in no scene.
+; names: a strip's name and colour (body key 3); membership: its DCA and
+; mute groups (body key 4). Both are groups of each strip, off in every
+; scene from before them (a group-set was 0..127 then) and in a new scene.
 param-group  = &( input: 0, inserts: 1, fader-mute: 2, sends: 3, pan: 4, groups: 5,
-                  preamps: 6 )
-group-set    = 0..127                         ; bit n is the group with code n
+                  preamps: 6, names: 7, membership: 8 )
+group-set    = 0..511                         ; bit n is the group with code n
 ; An FX rule ([2, fx-id]) decides for its instance before the strip rules:
 ; groups 2 (inserts only) holds the instance's bypass, parameters and
 ; plug-in values; groups 0 holds none of them. Other groups are invalid.
@@ -1656,16 +2129,96 @@ scope-rule   = [strips: strip-set, groups: group-set]
 recall-scope = [* scope-rule]                 ; union of the rules, after the FX rules
 setting      = [target: param-ref, value: param-value]
 
+; Scenes by reference (architecture 6). A scene is a head; its body is
+; bytes by hash and size, as a plug-in state. Snapshots and deltas hold
+; heads only. The engine keeps the bodies; a client reads one by hash in
+; chunks (GetState, the request of every state by reference). A show holds
+; at most 1000 scenes.
 scene = {
   0 => scene-id,
   1 => u16,                                   ; number, unique in the show
   2 => tstr,                                  ; name
   3 => ramp,
   4 => recall-scope,
-  5 => [* setting],                           ; each target occurs at most once
   ? 6 => tstr,                                ; notes; absent: none
   ? 7 => bool,                                ; locked; absent: false
-  ? 8 => [* preamp-setting],                  ; each preamp at most once; absent: none
+  11 => state-ref,                            ; the body: a scene-body
+  12 => scene-counts,                         ; what the body holds, for lists
+  ? 13 => scene-stored,                       ; absent (a scene from before it): the
+                                              ; scope stands in
+  ? 14 => [* soft-key-action],                ; scene actions, each sets a state:
+                                              ; Control with SetTo of a value that is no
+                                              ; number (a scene stores levels), ClearSolo,
+                                              ; AllSources; at most one for each target
+                                              ; (a parameter, every solo, every source);
+                                              ; absent: none. A toggle or a number loads as no
+                                              ; action, and of two for one target the
+                                              ; last stays
+  ? 15 => [* scene-send],                     ; MIDI and OSC after recall, from the host
+                                              ; of the engine in control; with key 14 at
+                                              ; most 8; absent: none
+}
+
+scene-send = [0, tstr, midi-channel, midi-send]   ; Midi: output port by name
+           / [1, tstr, tstr, [* osc-arg]]         ; Osc: target by name, address
+                                                  ; ("/..."), at most 8 arguments
+midi-send = [0, u7]                               ; ProgramChange
+          / [1, u7, u7]                           ; ControlChange: controller, value
+          / [2, u7, u7]                           ; NoteOn: note, velocity
+osc-arg = [0, int32] / [1, f32] / [2, tstr]       ; Int, Float (finite), Text
+int32 = -2147483648..2147483647
+
+; A place that scenes send OSC to. Names are unique; at most 16.
+osc-target = {
+  0 => tstr,                                  ; name
+  1 => ip-addr,                               ; an address: the host does no name lookup
+  2 => 1..65535,                              ; UDP port
+}
+
+; Which groups of which strips the body holds values for: the union of
+; the scopes of its captures. A rule for every strip covers the strips of
+; the show at the capture; key 1 lists the strips added after it, which
+; hold none of those groups. An FX rule with no group: none of its values.
+scene-stored = {
+  0 => recall-scope,
+  ? 1 => [* strip-ref],                       ; added; absent: none
+}
+
+scene-counts = [values: uint, preamps: uint, names: uint, members: uint]
+
+; The body of a scene. Its values name their parameters through a target
+; table, a separate item by reference that scenes of the same scope and
+; structure share. A body may name objects that the show no longer has: a
+; recall skips such a value. A body or a table is at most 16777216 bytes.
+scene-body = {
+  0 => state-ref,                             ; the target table: a scene-targets
+  1 => [* param-value],                       ; one value for each target, in order
+  ? 2 => [* preamp-setting],                  ; each preamp at most once; absent: none
+  ? 3 => [* name-setting],                    ; strip order, each strip at most once;
+                                              ; absent: none
+  ? 4 => [* member-setting],                  ; strip order, each strip at most once;
+                                              ; absent: none
+}
+
+; Each target at most once, each with a param-group, in capture order.
+scene-targets = [* param-ref]
+
+; The bodies and target tables that the scenes name, each once, in the
+; order of their references; at most 134217728 bytes together.
+scene-data = [* bstr]
+
+name-setting = {
+  0 => strip-ref,
+  1 => tstr,                                  ; name
+  2 => colour,
+}
+
+; Every DCA and mute group that holds the strip. A recall takes the strip
+; out of each other group of the show; a group that is gone is skipped.
+member-setting = {
+  0 => strip-ref,
+  1 => [* dca-id],                            ; show order
+  2 => [* mute-group-id],                     ; show order
 }
 
 preamp-setting = {
@@ -1680,6 +2233,25 @@ scene-pointers = {
   ? 0 => scene-id,                            ; last: the scene recalled last
   ? 1 => scene-id,                            ; next: the scene that Go recalls
   ? 2 => bool,                                ; undo: the engine can take back the last recall; absent: false
+  ? 3 => cue-list-id,                         ; list: the active cue list; absent: numbers
+  ? 4 => list-cue-id,                         ; cue: the next cue of the list; next is its scene
+  ? 5 => list-cue-id,                         ; last-cue: the cue recalled last
+}
+
+; A named, ordered list of cues (architecture 6, "Cue lists"). A scene can
+; be in several lists and more than once in one. At most 16 lists, 1000
+; cues each; a cue ID once in the show.
+cue-list = {
+  0 => cue-list-id,
+  1 => tstr,                                  ; name
+  2 => [* list-cue],                          ; in show order
+}
+
+list-cue = {
+  0 => list-cue-id,
+  1 => scene-id,
+  ? 2 => tstr,                                ; number as written, such as "12.5"; absent: none
+  ? 3 => tstr,                                ; name; absent: the scene's name shows
 }
 
 ; ---------------------------------------------------------------- control
@@ -1689,8 +2261,11 @@ u7           = 0..127
 midi-message = [0, u7]                        ; ControlChange: controller
              / [1, u7]                        ; Note: note number
              / [2, u7]                        ; ProgramChange: program
+             / [3]                            ; PitchBend: 14-bit data, 0 to 16383
 midi-pattern = [channel: midi-channel, message: midi-message]
-; Trigger: a note on, a control change at 64 or above, any program change.
+; Trigger: a note on, a control change at 64 or above, any program change,
+; a pitch bend at 8192 or above. SetParam scales the data of its message
+; (0 to 127, or 0 to 16383 for a pitch bend) from min to max.
 midi-action  = [0, param-ref, f32, f32]       ; SetParam: target, min, max; a whole-number
                                               ; target gets the nearest whole number
              / [1, strip-ref]                 ; ToggleMute: on each trigger
@@ -1736,12 +2311,13 @@ edit = [0, channel, u32]                      ; AddChannel: channel, at
      / [16, channel-id, source-side]          ; UnpatchInput
      / [17, output-patch]                     ; PatchOutput; no group keeps the replaced entry's
      / [18, io-channel]                       ; UnpatchOutput
-     / [19, cue-source]                       ; SetCueSource
+     / [19, cue-source, ? cue-id]             ; SetCueSource; absent: Cue A
      / [20, rate]                             ; SetRate
      / [21, clock-source]                     ; SetClock
      / [22, template]                         ; PutTemplate
      / [23, template-id]                      ; RemoveTemplate
-     / [24, scene]                            ; PutScene
+     / [24, scene]                            ; PutScene: a client names only a body that
+                                              ; the engine has, with its counts
      / [25, scene-id]                         ; RemoveScene
      / [26, recall-scope]                     ; SetSafes
      / [27, midi-map]                         ; SetMidiMap
@@ -1768,7 +2344,7 @@ edit = [0, channel, u32]                      ; AddChannel: channel, at
      / [52, group-ref, strip-ref, bool]       ; SetMember: true adds, false removes; no plan
      / [53, group-ref, tstr]                  ; RenameGroup
      / [54, dca-id, colour]                   ; SetDcaColour
-     / [55, solo-mode]                        ; SetSoloMode
+     / [55, solo-mode, ? cue-id]              ; SetSoloMode; absent: Cue A
      / [56, fx-id, ? key-source]              ; SetKey: sets the key; without it, clears it;
                                               ; new plan
      / [58, soft-key, u32]                    ; PutSoftKey: key, at; a key with the same
@@ -1783,13 +2359,16 @@ edit = [0, channel, u32]                      ; AddChannel: channel, at
      / [69, fx-id, [* scene-id]]              ; UpdateFxInScenes: copies the FX's current
                                               ; values into the scenes; [] is every scene
                                               ; that is not locked; a named locked scene
-                                              ; refuses the edit; no plan
+                                              ; refuses the edit; no plan. The engine
+                                              ; commits it as the PutScene edits of its
+                                              ; result (new bodies)
      / [72, loudness-tap, bool]               ; SetLoudnessTap: true adds at the end, false
                                               ; removes; no plan
      / [73, loudness-marks]                   ; SetLoudnessMarks; no plan
      / [90, preamp]                           ; AddPreamp: a target no preamp names; no plan
      / [91, preamp-id, preamp-value]          ; SetPreamp; no plan
-     / [92, preamp-id]                        ; RemovePreamp: also its scene values; no plan
+     / [92, preamp-id]                        ; RemovePreamp: bodies keep its values, a
+                                              ; recall skips them; no plan
      / [80, alignment-group]                  ; AddAlignmentGroup: at the end; new plan
      / [81, alignment-group-id, tstr]         ; RenameAlignmentGroup; no plan
      / [82, alignment-group-id]               ; RemoveAlignmentGroup: its outputs return to
@@ -1811,10 +2390,46 @@ edit = [0, channel, u32]                      ; AddChannel: channel, at
                                               ; preamp feeds, each once; no plan
      / [148, preamp-id, preamp-target]        ; MovePreamp: another target; ID, values,
                                               ; link and scene values stay; no plan
+     / [149, automix-group]                   ; AddAutomixGroup: at the end; a plan
+     / [150, automix-group-id]                ; RemoveAutomixGroup: its values go from scenes,
+                                              ; MIDI and soft keys; a plan
+     / [151, automix-group-id, tstr]          ; RenameAutomixGroup: no plan
+     / [152, automix-group-id, channel-id, bool] ; SetAutomixMember: add (moves it from another
+                                              ; group, with its values) or remove; a plan
+     / [153, cue-id, ? io-channel]            ; SetCueExternal: without it, none; a plan
+     / [154, channel-id, bool]                ; SetSoloSafe: no plan
+     / [155, gang]                            ; PutGang: add at the end, or replace by ID;
+                                              ; no plan
+     / [156, gang-id]                         ; RemoveGang: the members stay; no plan
+     / [157, channel-id, bool]                ; SetStaysLive: a virtual soundcheck leaves the
+                                              ; channel on its source; no plan
+     / [158, ? [* kept-source]]               ; SetSoundcheck: on with the sources from before,
+                                              ; or off without; no plan
+     / [159, automix-group-id, automix-mode, bool] ; SetAutomixSetup: mode and
+                                              ; monitors; a plan, the members fade
+     / [160, cue-list]                        ; PutCueList: add at the end, or replace by
+                                              ; ID; the pointers keep only its cues; no plan
+     / [161, cue-list-id]                     ; RemoveCueList: an active list ends; no plan
+     / [162, [* osc-target]]                  ; SetOscTargets: no plan
+
+; The virtual soundcheck. While key 1 is there the mode is on: recalls
+; leave channel sources, and a scene stores the kept source.
+soundcheck = {
+  ? 0 => [* channel-id],                      ; channels that stay live
+  ? 1 => [* kept-source],                     ; while on: each channel's source before it
+}
+
+kept-source = {
+  0 => channel-id,
+  1 => source-side,
+}
 
 change = [0, [* edit]]                        ; Edits
        / [1, [* param-set]]                   ; Sets
        / [2, show]                            ; Show
+       / [3, [* edit], [* param-set]]         ; Combined: edits, then sets on the show after
+                                              ; them, as one revision (Changes, a recall);
+                                              ; structural; applies whole or not at all
 
 ; ---------------------------------------------------------------- errors
 
@@ -1892,3 +2507,30 @@ model-error = [0, object-ref]                         ; DuplicateId
             / [145, io-channel]                       ; LinkTaken: two preamps link to it
             / [146, preamp-id]                        ; PreampDriver: the driver name or the
                                                       ; device ID is not valid
+            / [147, u32]                              ; TooManyAutomixGroups: more than 4
+            / [148, automix-group-id]                 ; AutomixMembers: more than 64
+            / [149, channel-id]                       ; AutomixChannel: in two groups, or twice
+            / [150, scene-id, strip-ref]              ; DuplicateStripSetting: a scene stores
+                                                      ; a strip's name or groups twice
+            / [151, u32]                              ; TooManyGangs: more than 16
+            / [152, channel-id]                       ; GangMember: in two gangs, or twice
+            / [153, u32]                              ; TooManyScenes: more than 1000
+            / [154, u64]                              ; SceneDataSize: the scene data of the
+                                                      ; show passes 134217728 bytes, or one
+                                                      ; body or table 16777216
+            / [155, scene-id]                         ; SceneData: the body or its table is
+                                                      ; missing, does not decode, or does
+                                                      ; not match the scene's counts
+            / [156, cue-id]                           ; SoloInPlaceHeld: solo in place is
+                                                      ; armed on this cue bus; one at a time
+            / [157, u32]                              ; TooManyCueLists: more than 16
+            / [158, cue-list-id]                      ; CueList: more than 1000 cues, or a
+                                                      ; cue ID that another cue has
+            / [159]                                   ; CuePointers: a cue pointer names a
+                                                      ; cue of no active list
+            / [160, scene-id]                         ; SceneAction: more than 8 actions, or
+                                                      ; one that a scene cannot run, or two
+                                                      ; for one target, or a send that does
+                                                      ; not fit
+            / [161]                                   ; OscTargets: more than 16, or a name
+                                                      ; that is empty or repeats

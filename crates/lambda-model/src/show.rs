@@ -6,27 +6,37 @@ use minicbor::encode::{self, Encoder, Write};
 use minicbor::{Decode, Encode};
 
 use crate::aes67::{Aes67, PtpDomain};
+use crate::automix::AutomixGroup;
 use crate::control::{MidiMap, OscSettings};
+use crate::cue::CueBus;
+use crate::cues::CueList;
 use crate::error::ModelError;
 use crate::fx::FxInstance;
-use crate::groups::{Dca, MuteGroup, SoloMode};
+use crate::gang::Gang;
+use crate::groups::{Dca, MuteGroup};
 use crate::id::{BusId, ChannelId, FxId, ObjectRef, SceneId, ShowId, StripRef};
 use crate::layer::Layers;
 use crate::loudness::Loudness;
 use crate::patch::Patch;
 use crate::preamp::Preamp;
 use crate::renderer::Renderer;
-use crate::scene::{RecallScope, Scene, ScenePointers};
+use crate::scene::{RecallScope, Scene, SceneData, ScenePointers};
+use crate::scene_actions::OscTarget;
 use crate::signals::{Generator, Talkback};
 use crate::softkey::SoftKey;
+use crate::soundcheck::Soundcheck;
 use crate::strip::{Bus, Channel, Strip};
 use crate::template::ChannelTemplate;
 
-/// The show format version that this build reads and writes.
-pub const FORMAT_VERSION: u16 = 1;
+/// The show format version that this build writes.
+///
+/// Version 2 holds scenes by reference: a head in `scenes` and the body in
+/// `scene_data`. Version 1 held each scene's values inline; it still loads.
+pub const FORMAT_VERSION: u16 = 2;
 
-/// The format version field of a show. It always holds
-/// [`FORMAT_VERSION`]; [`crate::load_show`] migrates older versions.
+/// The format version field of a show. It encodes [`FORMAT_VERSION`] and
+/// decodes every version that this build reads; [`crate::load_show`]
+/// migrates older versions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Format;
 
@@ -43,10 +53,10 @@ impl<C> Encode<C> for Format {
 impl<'b, C> Decode<'b, C> for Format {
     fn decode(d: &mut Decoder<'b>, _: &mut C) -> Result<Self, decode::Error> {
         let position = d.position();
-        if d.u16()? == FORMAT_VERSION {
+        if (1..=FORMAT_VERSION).contains(&d.u16()?) {
             Ok(Self)
         } else {
-            Err(decode::Error::message("show format version is not current").at(position))
+            Err(decode::Error::message("show format version is not supported").at(position))
         }
     }
 }
@@ -72,67 +82,6 @@ pub enum ClockSource {
         #[n(0)]
         domain: PtpDomain,
     },
-}
-
-/// What the cue bus carries when no strip is soloed. CDDL `cue-source`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Encode, Decode)]
-#[cbor(flat)]
-pub enum CueSource {
-    /// Silence.
-    #[default]
-    #[n(0)]
-    Silent,
-    /// A bus, for example main.
-    #[n(1)]
-    Bus(#[n(0)] BusId),
-}
-
-/// The stereo cue bus and its monitor controls. Every show has exactly
-/// one. Soloed strips feed it at their PFL or AFL tap (the solo state is on
-/// each strip). The patch sends it to outputs. Keys 2 to 6 are absent in
-/// the document at their defaults. CDDL `cue-bus`.
-///
-/// The PFL trim acts on each PFL source as it enters the bus; then mono,
-/// the level and dim act on the bus, in that order (`spec/dsp/base.md`).
-#[derive(Clone, Copy, Debug, PartialEq, Encode, Decode)]
-#[cbor(map)]
-pub struct CueBus {
-    /// Key 0: the source when no strip is soloed.
-    #[n(0)]
-    pub idle: CueSource,
-    /// Key 1: the level in dB (see [`crate::range::CUE_DB`]).
-    #[cbor(n(1), with = "crate::cbor::float")]
-    pub level_db: f32,
-    /// Key 2: how a new solo acts on the other solos. Not in scenes.
-    #[cbor(n(2), skip_if = "crate::cbor::is_default")]
-    pub solo_mode: SoloMode,
-    /// Key 3: true while the cue bus is dimmed by [`CueBus::dim_db`].
-    #[cbor(n(3), skip_if = "crate::cbor::is_default")]
-    pub dim: bool,
-    /// Key 4: the dim level in dB (see [`crate::range::DIM_DB`]).
-    #[cbor(n(4), with = "crate::cbor::dim_db", has_nil)]
-    pub dim_db: f32,
-    /// Key 5: true if both sides carry the mean of the two sides.
-    #[cbor(n(5), skip_if = "crate::cbor::is_default")]
-    pub mono: bool,
-    /// Key 6: the gain in dB of each PFL source against the AFL sources
-    /// (see [`crate::range::PFL_TRIM_DB`]).
-    #[cbor(n(6), with = "crate::cbor::float", skip_if = "crate::cbor::is_default")]
-    pub pfl_trim_db: f32,
-}
-
-impl Default for CueBus {
-    fn default() -> Self {
-        Self {
-            idle: CueSource::Silent,
-            level_db: 0.0,
-            solo_mode: SoloMode::Additive,
-            dim: false,
-            dim_db: crate::range::DIM_DEFAULT_DB,
-            mono: false,
-            pfl_trim_db: 0.0,
-        }
-    }
 }
 
 /// A show: the complete, versioned state of a mix. CDDL `show`.
@@ -166,7 +115,7 @@ pub struct Show {
     /// Key 7: the FX instances. Each sits in exactly one insert position.
     #[n(7)]
     pub fx: Vec<FxInstance>,
-    /// Key 8: the cue bus.
+    /// Key 8: Cue A, the cue bus of every show before Cue B.
     #[n(8)]
     pub cue: CueBus,
     /// Key 9: the patch.
@@ -218,10 +167,45 @@ pub struct Show {
     /// Key 22: talkback. Absent in the document at its default.
     #[cbor(n(22), default, skip_if = "crate::cbor::is_default")]
     pub talkback: Talkback,
+    /// Key 23: the automix groups, in operator order. At most
+    /// [`crate::MAX_AUTOMIX_GROUPS`]. Absent in the document while empty,
+    /// so older shows load unchanged.
+    #[cbor(n(23), default, skip_if = "Vec::is_empty")]
+    pub automix: Vec<AutomixGroup>,
     /// Key 24: the metered taps and the loudness marks. Absent in the
     /// document while empty, so older shows load unchanged.
     #[cbor(n(24), default, skip_if = "Loudness::is_default")]
     pub loudness: Loudness,
+    /// Key 25: Cue B. Absent in the document at its default, so older
+    /// shows load unchanged.
+    #[cbor(n(25), default, skip_if = "crate::cbor::is_default")]
+    pub cue_b: CueBus,
+    /// Key 26: the gangs, in operator order. At most
+    /// [`crate::MAX_GANGS`]. Absent in the document while empty, so older
+    /// shows load unchanged.
+    #[cbor(n(26), default, skip_if = "Vec::is_empty")]
+    pub gangs: Vec<Gang>,
+    /// Key 27: the bodies and target tables of the scenes, in the document
+    /// form only (architecture section 6, "Scenes by reference"). Absent
+    /// in the wire form: snapshots, deltas and the running show of an
+    /// engine.
+    #[cbor(n(27), default, skip_if = "SceneData::is_empty")]
+    pub scene_data: SceneData,
+    /// Key 28: the virtual soundcheck: the channels that stay live, and
+    /// while the mode is on, the sources from before it. Absent at the
+    /// default, so older shows load unchanged.
+    #[cbor(n(28), default, skip_if = "Soundcheck::is_default")]
+    pub soundcheck: Soundcheck,
+    /// Key 29: the cue lists, in operator order. At most
+    /// [`crate::MAX_CUE_LISTS`]. Absent while empty, so older shows load
+    /// unchanged.
+    #[cbor(n(29), default, skip_if = "Vec::is_empty")]
+    pub cue_lists: Vec<CueList>,
+    /// Key 30: the OSC targets that scenes send to, by name. At most
+    /// [`crate::MAX_OSC_TARGETS`]. Absent while empty, so older shows load
+    /// unchanged.
+    #[cbor(n(30), default, skip_if = "Vec::is_empty")]
+    pub osc_targets: Vec<OscTarget>,
     /// Key 43: the remote preamps, at most one per target. Absent in the
     /// document while empty.
     #[cbor(n(43), default, skip_if = "Vec::is_empty")]
@@ -259,7 +243,14 @@ impl Show {
             soft_keys: Vec::new(),
             generator: Generator::default(),
             talkback: Talkback::default(),
+            automix: Vec::new(),
             loudness: Loudness::default(),
+            cue_b: CueBus::default(),
+            gangs: Vec::new(),
+            scene_data: SceneData::default(),
+            soundcheck: Soundcheck::default(),
+            cue_lists: Vec::new(),
+            osc_targets: Vec::new(),
             preamps: Vec::new(),
             renderers: Vec::new(),
         }

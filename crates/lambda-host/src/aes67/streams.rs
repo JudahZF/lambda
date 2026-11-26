@@ -192,14 +192,15 @@ fn check_receive(
 }
 
 /// Why `send` cannot run, or `None`: the patched outputs that it carries
-/// are in two alignment groups, which play at different latencies, so no
-/// one packet time stamp fits them.
+/// are in two alignment groups (the tie lines count as one), which play at
+/// different latencies, so no one packet time stamp fits them.
 fn check_send(send: &Aes67Send, show: &Show) -> Option<String> {
     let first = u32::from(send.output.0);
     let end = first + u32::from(send.channels.get());
     let width = |source: OutputSource| match source {
         OutputSource::Bus(id) => show.bus(id).map_or(1, |bus| format_channels(bus.format)),
-        OutputSource::Cue => 2,
+        OutputSource::Cue(_) => 2,
+        OutputSource::Tie(_) => 1,
         OutputSource::Direct { channel, .. } => {
             (show.channel(channel)).map_or(1, |channel| channel_count(channel.width))
         }
@@ -209,12 +210,14 @@ fn check_send(send: &Aes67Send, show: &Show) -> Option<String> {
             let start = u32::from(output.output.0);
             start < end && first < start + u32::from(width(output.source))
         })
-        .map(|output| output.group);
+        // A tie line plays at the minimum latency, outside every group.
+        .map(|output| (!matches!(output.source, OutputSource::Tie(_))).then_some(output.group));
     let one = groups.next()?;
     let other = groups.find(|group| *group != one)?;
-    let name = |group: Option<AlignmentGroupId>| match group {
-        None => "the default group".to_owned(),
-        Some(id) => show.patch.group(id).map_or_else(
+    let name = |group: Option<Option<AlignmentGroupId>>| match group {
+        None => "the tie lines".to_owned(),
+        Some(None) => "the default group".to_owned(),
+        Some(Some(id)) => show.patch.group(id).map_or_else(
             |_| format!("group {id}"),
             |group| format!("{:?}", group.name),
         ),
@@ -459,7 +462,7 @@ mod tests {
         ));
         show.patch.outputs = vec![
             lambda_model::OutputPatch::new(OutputSource::Bus(main), IoChannel(0)),
-            lambda_model::OutputPatch::new(OutputSource::Cue, IoChannel(2)),
+            lambda_model::OutputPatch::new(OutputSource::Cue(lambda_model::CueId::A), IoChannel(2)),
         ];
         let runs = |show: &Show| matches!(plan(show, &network(&[]))[0].1, Want::Send(_));
         assert!(runs(&show));

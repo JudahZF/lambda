@@ -15,9 +15,12 @@ use crate::plan::BlockFrames;
 /// the limiter kind (27) is new; an older table has no cost for it.
 /// Version 4 (10 November 2026): the generator and talkback ops are new.
 /// Version 5 (14 November 2026): the limiter has a true-peak mode, which
-/// costs more than the sample mode that a version 4 table measured. A
-/// table of an older version does not decode, so the host measures again.
-const FORMAT_VERSION: u16 = 5;
+/// costs more than the sample mode that a version 4 table measured.
+/// Version 6 (25 November 2026): the automix op is new. Version 7 (26
+/// November 2026): the automix op has the NOM mode, which costs more than
+/// the gain sharing that a version 6 table measured. A table of an older
+/// version does not decode, so the host measures again.
+const FORMAT_VERSION: u16 = 7;
 
 /// A stored calibration could not be read.
 #[derive(Debug, thiserror::Error)]
@@ -121,6 +124,11 @@ impl CostModel {
         // per frame, and from two gain stages.
         ops.insert(Op::Generator, FIXED_NS + frames * 40);
         ops.insert(Op::Talkback, FIXED_NS + frames * 20);
+        // Not measured on the reference machine: a guess from a square
+        // root, a division, a noise floor, a gate and three ramps per frame.
+        for (width, ns) in [(Width::Mono, 60), (Width::Stereo, 65)] {
+            ops.insert(Op::Automix(width), FIXED_NS + frames * ns);
+        }
         Self {
             basis: BudgetBasis::Estimate,
             rate,
@@ -351,6 +359,7 @@ impl StoredOp {
             Op::StereoImage => (5, Width::Stereo, 0),
             Op::Generator => (6, Width::Mono, 0),
             Op::Talkback => (7, Width::Mono, 0),
+            Op::Automix(width) => (8, width, 0),
         };
         Some(Self {
             tag,
@@ -382,6 +391,7 @@ impl StoredOp {
             (5, 0) if width == Width::Stereo => Ok(Op::StereoImage),
             (6, 0) if width == Width::Mono => Ok(Op::Generator),
             (7, 0) if width == Width::Mono => Ok(Op::Talkback),
+            (8, 0) => Ok(Op::Automix(width)),
             _ => Err(CalibrationError::Format("invalid op code".into())),
         }
     }

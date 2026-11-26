@@ -1,8 +1,9 @@
 //! The keyboard and typed values: F1 presses soft key 1, but not while a
 //! text field has focus; Up and Down nudge what the selected column's
 //! fader sets (the send in a mix); M mutes; Left and Right move the
-//! selection; a typed level sets the fader; Esc cancels the field before
-//! it ends a mix; a double-click on the fader track still does nothing.
+//! selection, and the fader and mute keys act only where the strip shows;
+//! a tap on the level types one; Esc cancels the field before it ends a
+//! mix; a double-click on the fader track does nothing.
 
 #![allow(clippy::float_cmp, reason = "the nudged levels are exact in f32")]
 
@@ -13,7 +14,7 @@ use lambda_model::{
     ChannelParam, MidiAction, ParamRef, SoftKey, SoftKeyAction, SoftKeyId, StripRef,
 };
 use lambda_ui::{FakeLink, Screen};
-use support::harness::{Harness, Painted};
+use support::harness::{Harness, Painted, contains};
 use support::{KEYS, KICK, MON, VOX, demo_show};
 use uuid::Uuid;
 
@@ -55,7 +56,7 @@ fn kick_reading(painted: &[Painted], text: &str) -> Pos2 {
 fn kick_track(painted: &[Painted]) -> Pos2 {
     let mark = painted
         .iter()
-        .filter(|line| line.text == "60")
+        .filter(|line| line.text == "-60")
         .map(|line| line.rect)
         .min_by(|a, b| a.left().total_cmp(&b.left()))
         .expect("the mixer draws fader marks");
@@ -138,20 +139,33 @@ fn m_toggles_the_mute_and_left_and_right_move_the_selection() {
     assert_eq!(ui.app.view_mut().selected, Some(StripRef::Channel(VOX)));
 }
 
-/// A double-click on a fader's level opens a field: Enter on "-6" sets
-/// -6 dB, on "off" the bottom of the fader.
+/// A click or a tap on a fader's level opens a field: Enter on "−6" (the
+/// minus sign) sets -6 dB, on "off" the bottom of the fader; on text that
+/// does not read the field stays open and says so.
 #[test]
 fn a_typed_level_sets_the_fader() {
     let fake = fake();
     let mut ui = Harness::new(&fake);
     let painted = ui.open(Screen::Mixer);
-    ui.double_click(kick_reading(&painted, "0.0"));
-    ui.type_text("-6");
+    ui.click(kick_reading(&painted, "0.0"));
+    ui.frames(1);
+    assert!(ui.ctx.text_edit_focused(), "one tap opens the field");
+    // Text that does not read keeps the field, which says so.
+    ui.type_text("loud");
+    ui.key(Key::Enter);
+    let painted = ui.frames(1);
+    assert!(ui.ctx.text_edit_focused(), "the field stays open");
+    assert!(contains(&painted, "Cannot read this"));
+    assert_eq!(kick(&fake).fader_db, 0.0);
+    ui.key(Key::Escape);
+    let painted = ui.frames(1);
+    ui.click(kick_reading(&painted, "0.0"));
+    ui.frames(1);
+    ui.type_text("−6");
     let painted = ui.key(Key::Enter);
-    assert_eq!(kick(&fake).fader_db, -6.0);
-    // Half a second, so the next two clicks are a double-click of their own.
-    ui.frames(30);
-    ui.double_click(kick_reading(&painted, "-6.0"));
+    assert_eq!(kick(&fake).fader_db, -6.0, "the minus sign reads");
+    ui.click(kick_reading(&painted, "-6.0"));
+    ui.frames(1);
     ui.type_text("off");
     ui.key(Key::Enter);
     assert_eq!(kick(&fake).fader_db, f32::NEG_INFINITY);
@@ -178,10 +192,10 @@ fn esc_cancels_the_typed_level_and_keeps_the_mix() {
     assert_eq!(ui.app.view_mut().mix, None);
 }
 
-/// A double-click on the fader track sets the fader to 0 dB. The typed
-/// level opens only on the reading, so no field opens here.
+/// A double-click (two quick taps) on the fader track does nothing: a
+/// strip at Off must not jump to unity. No field opens either.
 #[test]
-fn a_double_click_on_the_fader_track_sets_0_db() {
+fn a_double_click_on_the_fader_track_does_not_reset_it() {
     let fake = fake();
     let mut ui = Harness::new(&fake);
     let painted = ui.open(Screen::Mixer);
@@ -189,6 +203,23 @@ fn a_double_click_on_the_fader_track_sets_0_db() {
     ui.key(Key::ArrowDown);
     assert_eq!(kick(&fake).fader_db, -0.5);
     ui.double_click(kick_track(&painted));
-    assert_eq!(kick(&fake).fader_db, 0.0);
+    assert_eq!(kick(&fake).fader_db, -0.5);
     assert!(!ui.ctx.text_edit_focused());
+}
+
+/// Up and M act on the selected strip where it shows (the mixer), and do
+/// nothing on a screen where it does not (Setup).
+#[test]
+fn the_fader_and_mute_keys_act_only_where_the_strip_shows() {
+    let fake = fake();
+    let mut ui = Harness::new(&fake);
+    ui.open(Screen::Setup);
+    ui.app.view_mut().select(StripRef::Channel(KICK));
+    ui.key(Key::ArrowUp);
+    ui.key(Key::M);
+    assert_eq!(kick(&fake).fader_db, 0.0);
+    assert!(!kick(&fake).mute);
+    ui.open(Screen::Mixer);
+    ui.key(Key::ArrowUp);
+    assert_eq!(kick(&fake).fader_db, 0.5);
 }

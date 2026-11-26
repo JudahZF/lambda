@@ -26,14 +26,9 @@ fn show() -> Show {
         (CHORUS, 5, "Chorus", -30.0),
     ] {
         show.channels[0].fader_db = db;
-        let scene = Scene::capture(
-            &show,
-            id,
-            number,
-            name,
-            Ramp::ZERO,
-            RecallScope::everything(),
-        );
+        let scene = show
+            .capture_scene(id, number, name, Ramp::ZERO, RecallScope::everything())
+            .unwrap();
         show.scenes.push(scene);
     }
     show.channels[0].fader_db = 0.0;
@@ -71,6 +66,7 @@ fn go_names_the_next_scene_and_the_list_marks_last_and_next() {
             last: Some(VERSE),
             next: Some(CHORUS),
             undo: true,
+            ..ScenePointers::default()
         })]
     );
     assert!(shows(&painted, "Go: 5 Chorus"));
@@ -133,13 +129,14 @@ fn a_locked_scene_has_no_update_remove_or_scope_change() {
             &format!("Confirm {}", label.to_lowercase())
         ));
     }
-    let painted = ui.frames(1);
+    let painted = ui.click_text("Scope");
     let pan = find(&painted, "Pan");
     let row = find(&painted, "Every strip");
     ui.click(egui::Pos2::new(pan.left() + 32.0, row.center().y));
     ui.frames(2);
     assert_eq!(fake.history().len(), before, "nothing is sent");
 
+    ui.click_text("Scene");
     ui.click_text("Locked");
     assert!(!fake.show().scene(VERSE).unwrap().locked);
     assert!(shows(&ui.frames(1), "Cut"));
@@ -193,6 +190,7 @@ fn an_fx_rule_is_shown_by_name_and_can_be_removed() {
     safe.validate().unwrap();
     let fake = FakeLink::new(safe);
     let mut ui = scenes(&fake);
+    ui.click_text("Scope");
     let painted = ui.click_text("Recall safes");
     in_row(&painted, "Kick · Insert 2 · Compressor", "Safe");
 
@@ -211,4 +209,147 @@ fn an_fx_rule_is_shown_by_name_and_can_be_removed() {
     assert!(!shows(&painted, "Kick · Insert 2 · Compressor"));
     assert_eq!(fake.show().safes.fx_rule(COMP), None);
     assert_eq!(fake.show().safes.0[0].strips, StripSet::All);
+}
+
+/// Council finding: Go sends the scene that it names, and waits for the
+/// engine's answer, so a second press on a slow link cannot recall the
+/// scene after it.
+#[test]
+#[allow(clippy::float_cmp, reason = "a recall sets the exact stored value")]
+fn go_waits_for_the_answer_to_the_first_press() {
+    let fake = FakeLink::new(show());
+    let mut ui = scenes(&fake);
+    ui.frames(1);
+    fake.hold(true);
+    let painted = ui.click_text("Go: 2 Verse");
+    assert!(shows(&painted, "Go: 2 Verse · waiting"));
+    ui.click_text("Go: 2 Verse · waiting");
+    fake.hold(false);
+    let painted = ui.frames(2);
+    assert_eq!(kick_db(&fake), -20.0, "one recall, of Verse");
+    assert_eq!(fake.show().pointers.last, Some(VERSE));
+    assert!(shows(&painted, "Go: 5 Chorus"));
+}
+
+/// Scenes by reference: the mirror holds the scene heads only. The detail
+/// shows the stored values from the head's counts, and Duplicate names
+/// the same body, so no client needs a body for a list or a copy.
+#[test]
+fn the_list_reads_heads_only_and_a_duplicate_names_the_same_body() {
+    let fake = FakeLink::new(show());
+    let mut ui = scenes(&fake);
+    ui.click_text("  2  Verse");
+    let mirrored = ui.app.session().mirror().show().unwrap().clone();
+    assert!(mirrored.scene_data.is_empty(), "heads only");
+    let verse = mirrored.scene(VERSE).unwrap();
+    let painted = ui.frames(1);
+    assert!(shows(
+        &painted,
+        &format!("{} stored values", verse.counts.values)
+    ));
+
+    ui.click_text("Duplicate");
+    ui.frames(2);
+    let edits = last_edits(&fake);
+    let [Edit::PutScene(copy)] = edits.as_slice() else {
+        panic!("one new head: {edits:?}");
+    };
+    assert_eq!((copy.body, copy.counts), (verse.body, verse.counts));
+    let engine = fake.show();
+    assert_eq!(engine.scene_content(copy), engine.scene_content(verse));
+}
+
+/// Finding U5: Update across scenes says what it did only once the engine
+/// answers. While the answer waits, the button says `Updating…` and the
+/// banner says nothing of a result.
+#[test]
+fn a_scene_tool_reports_the_engine_answer_not_the_click() {
+    let fake = FakeLink::new(show());
+    let mut ui = scenes(&fake);
+    ui.click_text("Tools");
+    ui.click_text("Update 3 scenes");
+    fake.hold(true);
+    let painted = ui.click_text("Confirm: update 3 scenes");
+    assert!(shows(&painted, "Updating…"));
+    assert!(!support::harness::contains(&painted, "Updated 3 scenes."));
+    fake.hold(false);
+    let painted = ui.frames(3);
+    assert!(support::harness::contains(&painted, "Updated 3 scenes."));
+    assert!(shows(&painted, "Update 3 scenes"));
+}
+
+/// The Scene tab heads its actions and its MIDI and OSC messages as one
+/// part: "Actions and messages".
+#[test]
+fn the_scene_tab_heads_actions_and_messages() {
+    let mut show = demo_show();
+    if let Ok(scene) = show.capture_scene(
+        lambda_model::SceneId::generate(),
+        1,
+        "Walk-in",
+        lambda_model::Ramp::ZERO,
+        lambda_model::RecallScope::everything(),
+    ) {
+        show.scenes.push(scene);
+    }
+    let fake = FakeLink::new(show);
+    let mut ui = Harness::new(&fake);
+    ui.frames(4);
+    let painted = ui.open(Screen::Scenes);
+    assert!(shows(&painted, "Actions and messages"));
+}
+
+/// The action picker offers only what a scene can run: the states of an
+/// object (a switch, a source, a solo), never a number such as an FX
+/// choice of Kick's compressor.
+#[test]
+fn the_action_picker_offers_states_only() {
+    use lambda_ui::screens::softkeys::Owner;
+    let mut show = demo_show();
+    if let Ok(scene) = show.capture_scene(
+        SceneId::generate(),
+        1,
+        "Walk-in",
+        Ramp::ZERO,
+        RecallScope::everything(),
+    ) {
+        show.scenes.push(scene);
+    }
+    let fake = FakeLink::new(show);
+    let mut ui = Harness::new(&fake);
+    ui.size = egui::Vec2::new(1600.0, 3000.0);
+    ui.frames(4);
+    ui.app.view_mut().scenes.action_picker =
+        Some(Some(Owner::Strip(lambda_model::StripRef::Channel(KICK))));
+    let mut painted = ui.open(Screen::Scenes);
+    let states = find(&painted, "States of Kick");
+    let list = egui::Pos2::new(states.left() + 40.0, states.bottom() + 40.0);
+    // Every row of the list, as it scrolls.
+    let mut rows: Vec<String> = Vec::new();
+    for _ in 0..30 {
+        rows.extend((painted.iter()).map(|line| line.text.clone()));
+        painted = ui.scroll(list, egui::Vec2::new(0.0, -40.0));
+    }
+    assert!(rows.iter().any(|row| row == "Mute Kick"), "{rows:?}");
+    // The compressor's detector is a number: no row sets it.
+    for choice in ["Peak", "RMS", "Slow opto", "Punch"] {
+        assert!(
+            !rows.iter().any(|row| row.contains(choice)),
+            "a number state is offered: {choice}"
+        );
+    }
+}
+
+/// Finding U11 (round 7): when every other scene of the range has the
+/// selected scene's scope, Copy scope says so, not only "to 0 scenes".
+#[test]
+fn copy_scope_says_why_it_copies_to_none() {
+    let fake = FakeLink::new(show());
+    let mut ui = scenes(&fake);
+    let painted = ui.click_text("Tools");
+    assert!(
+        support::harness::contains(&painted, "has the scope of")
+            && support::harness::contains(&painted, "already"),
+        "Copy scope says why it copies to no scene"
+    );
 }

@@ -52,6 +52,7 @@ fn live(fake: &FakeLink, fx: FxId, editor: EditorState, texts: Vec<ParamText>) {
                 texts,
                 params: false,
                 touched: None,
+                unread: Vec::new(),
                 refused: None,
             }),
         }],
@@ -243,6 +244,9 @@ fn the_plugin_page_shows_the_rack_latency() {
         compensation: None,
         renderers: Vec::new(),
         drivers: Vec::new(),
+        recovery: None,
+        recall: None,
+        surface: Vec::new(),
     };
     fake.send_host(report(24));
     let (mut ui, painted) = open_page(&fake);
@@ -276,6 +280,7 @@ fn the_plugin_page_shows_a_refused_state() {
                 texts: vec![],
                 params: false,
                 touched: None,
+                unread: Vec::new(),
                 refused: Some(StateRefusal::Invalid(ModelError::PluginStateSize {
                     fx: id,
                     bytes: 20_000_000,
@@ -330,6 +335,9 @@ fn the_plugin_page_shows_the_rack_time_and_warns_above_70_percent() {
         compensation: None,
         renderers: Vec::new(),
         drivers: Vec::new(),
+        recovery: None,
+        recall: None,
+        surface: Vec::new(),
     };
     let warning = "The rack uses more than 70 % of its time";
     let unmeasured = "CPU cost not measured: admission does not count this plug-in's time";
@@ -411,6 +419,9 @@ fn the_plugin_page_shows_the_stored_costs_and_warns_for_a_learned_one() {
         compensation: None,
         renderers: Vec::new(),
         drivers: Vec::new(),
+        recovery: None,
+        recall: None,
+        surface: Vec::new(),
     });
     let (_ui, painted) = open_page(&fake);
     for line in [
@@ -533,9 +544,12 @@ fn fallback_rack_and_host_faults_show_on_page_slot_and_banners() {
             bad_offers: Vec::new(),
             settings: Vec::new(),
         }],
+        recovery: None,
+        recall: None,
+        surface: Vec::new(),
     };
     fake.send_host(report);
-    let (_ui, painted) = open_page(&fake);
+    let (mut ui, painted) = open_page(&fake);
     assert!(shows(&painted, "Fallback"));
     assert!(contains(&painted, "slot switch did not finish"));
     assert!(contains(
@@ -543,6 +557,9 @@ fn fallback_rack_and_host_faults_show_on_page_slot_and_banners() {
         "2 misses · 1 faults · 1 fallbacks · 1 replacements"
     ));
     assert!(contains(&painted, "VM screen in Setup"));
+    // The Strip screen keeps one notice row ("N more" lists the others);
+    // another screen shows every banner.
+    let painted = ui.open(Screen::Meters);
     assert!(contains(&painted, "The Windows VM failed"));
     assert!(contains(&painted, "Example Preamps stopped"));
 }

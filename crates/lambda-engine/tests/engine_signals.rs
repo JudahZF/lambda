@@ -11,7 +11,7 @@ use lambda_engine::cost::Op;
 use lambda_engine::offline::{Offline, OfflineConfig};
 use lambda_engine::plan::{BlockFrames, IoChannels, Layout, PlanConfig, Planar};
 use lambda_model::{
-    Bus, BusId, BusParam, BusPreset, BusProfile, BusSend, Channel, ChannelId, ClockSource,
+    Bus, BusId, BusParam, BusPreset, BusProfile, BusSend, Channel, ChannelId, ClockSource, CueId,
     CueSource, Edit, FxId, FxInstance, GeneratorParam, InputPatch, IoChannel, OutputPatch,
     OutputSource, ParamRef, ParamSet, ParamValue, Show, ShowId, Signal, SourceSide, TalkbackParam,
     Tap,
@@ -294,7 +294,7 @@ fn talkback_dims_the_cue_bus_when_the_option_is_set() {
     add_channel(&mut show, 0, main);
     show.cue.idle = CueSource::Bus(main);
     show.patch.outputs.push(OutputPatch {
-        source: OutputSource::Cue,
+        source: OutputSource::Cue(CueId::A),
         output: IoChannel(1),
         group: None,
     });

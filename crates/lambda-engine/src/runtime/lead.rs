@@ -9,6 +9,7 @@ use std::sync::atomic::fence;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use lambda_model::VIRTUAL_BASE;
 use rtrb::{Consumer, Producer};
 
 use super::gain::{GainAt, GainState, INPUT_GAINS_PER_BLOCK, InputGain};
@@ -29,6 +30,30 @@ pub(super) struct Rings {
     /// One per meter slot.
     pub(super) meters: MeterTx,
 }
+
+/// The host's virtual devices: plan inputs and outputs from
+/// [`VIRTUAL_BASE`], beside the clock's channels (a player and a
+/// recorder). They have no I/O rings: the lead copies them into and out of
+/// the plan, only as many as are in use. It calls each method once per
+/// block, so every method is real-time: no allocation, no lock, no wait.
+pub trait VirtualIo: Send {
+    /// Starts a block of `frames` frames. Returns how many virtual inputs,
+    /// from the first, go into the plan in this block.
+    fn begin(&mut self, frames: usize) -> usize;
+    /// Virtual input `channel` (0 is plan input [`VIRTUAL_BASE`]) of this
+    /// block.
+    fn input(&self, channel: usize) -> Option<&[f32]>;
+    /// How many virtual outputs, from the first, come out of the plan in
+    /// this block.
+    fn outputs(&self) -> usize;
+    /// Virtual output `channel`, to fill with the plan's output.
+    fn output(&mut self, channel: usize) -> Option<&mut [f32]>;
+    /// Ends the block: the outputs hold the plan's block.
+    fn end(&mut self);
+}
+
+/// The first virtual channel, as an index.
+const BASE: usize = VIRTUAL_BASE as usize;
 
 /// What one [`Lead::step`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +93,10 @@ pub struct Lead {
     /// The next input gain record of each engine input whose frame is in
     /// a later block. Records of other inputs pass it.
     pending: Vec<Option<InputGain>>,
+    /// The host's virtual devices, if any.
+    virtual_io: Option<Box<dyn VirtualIo>>,
+    /// The virtual inputs that the last block wrote into the plan.
+    virtual_inputs: usize,
 }
 
 impl Lead {
@@ -90,7 +119,16 @@ impl Lead {
             gains: vec![GainState::UNITY; rings.input.len()],
             pending: vec![None; rings.input.len()],
             rings,
+            virtual_io: None,
+            virtual_inputs: 0,
         }
+    }
+
+    /// Adds the host's virtual devices: from then on the plan's channels
+    /// from [`VIRTUAL_BASE`] come from and go to them. Call it before the
+    /// lead runs. Control thread.
+    pub fn set_virtual(&mut self, virtual_io: Box<dyn VirtualIo>) {
+        self.virtual_io = Some(virtual_io);
     }
 
     /// Runs blocks until [`RuntimeLink::stop`](super::RuntimeLink::stop).
@@ -311,20 +349,50 @@ impl Lead {
             state.run(channel, frames);
             state.next_block();
         }
+        if let Some(virtual_io) = &mut self.virtual_io {
+            let count = virtual_io.begin(frames);
+            let virtual_inputs = input.channels().saturating_sub(BASE);
+            for index in 0..count.min(virtual_inputs) {
+                if let Some(samples) = virtual_io.input(index) {
+                    let channel = input.channel_mut(BASE + index);
+                    for (to, from) in channel.iter_mut().zip(samples) {
+                        *to = *from;
+                    }
+                }
+            }
+            // An input that is no longer in use is silent in the plan.
+            for index in count..self.virtual_inputs.min(virtual_inputs) {
+                input.channel_mut(BASE + index).fill(0.0);
+            }
+            self.virtual_inputs = count;
+        }
         drop(input);
         self.taken += 1;
         self.shared.taken.store(self.taken, Release);
     }
 
-    /// Copies the plan's output block into the output rings.
+    /// Copies the plan's output block into the output rings and the
+    /// virtual outputs that are in use. The virtual outputs get every
+    /// block, also one that the full output rings drop.
     fn publish_output(&mut self) {
         let shared = &*self.shared;
+        let output = self.current.output();
+        if let Some(virtual_io) = &mut self.virtual_io {
+            let count = virtual_io.outputs();
+            for index in 0..count.min(output.channels().saturating_sub(BASE)) {
+                if let Some(samples) = virtual_io.output(index) {
+                    for (to, from) in samples.iter_mut().zip(output.channel(BASE + index)) {
+                        *to = *from;
+                    }
+                }
+            }
+            virtual_io.end();
+        }
         // Like the input side: fewer than `RING_BLOCKS` waiting blocks means
         // room in every ring.
         if self.published - shared.played.load(Acquire) >= RING_BLOCKS as u64 {
             return;
         }
-        let output = self.current.output();
         for (ring, channel) in self.rings.output.iter_mut().zip(output.iter()) {
             let pushed = ring.push_entire_slice(channel);
             debug_assert!(pushed.is_ok(), "the block counters guarantee room");

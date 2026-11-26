@@ -42,7 +42,7 @@ use lambda_engine::runtime::{IoBlock, IoSide, Lead, Step};
 use lambda_engine::{EngineConfig, EngineControl, start};
 use lambda_model::{
     Bus, BusId, BusParam, BusPreset, BusProfile, BusSend, Channel, ChannelId, ChannelParam,
-    ChannelTemplate, ClockSource, CueParam, Dca, DcaId, DirectTap, Edit, FxId, FxInstance,
+    ChannelTemplate, ClockSource, CueId, CueParam, Dca, DcaId, DirectTap, Edit, FxId, FxInstance,
     GeneratorParam, GroupRef, InputPatch, InsertSlot, IoChannel, KeySource, LoudnessTap, MuteGroup,
     MuteGroupId, ObjectRef, OutputPatch, OutputSource, ParamRef, ParamSet, ParamValue, ParamValues,
     PreFaderPoint, Ramp, SendParam, Show, ShowId, Signal, Solo, SourceSide, StereoMode, StripRef,
@@ -286,7 +286,7 @@ impl Fixture {
         });
         show.buses.extend([main, aux, stage]);
         show.patch.outputs.push(OutputPatch {
-            source: OutputSource::Cue,
+            source: OutputSource::Cue(CueId::A),
             output: IoChannel(3),
             group: None,
         });

@@ -1,7 +1,7 @@
 //! The routing overview, the third view of the Patch screen: one grid of
 //! the strips that can send (channels, then buses) against the buses, the
 //! editor of the send that the operator picked, and the outputs of the
-//! buses, the cue bus and the direct outputs, read-only.
+//! buses, the cue bus, the direct outputs and the tie lines, read-only.
 //!
 //! A cell shows a send: `Pre` or `Post`, and its level, or `Off` while the
 //! send is off. A bus's own cell, and a cell whose send would make a loop,
@@ -21,7 +21,7 @@ use std::ops::Range;
 
 use egui::{Align2, Id, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use lambda_model::{
-    Bus, BusId, BusPreset, BusSend, DcaId, Edit, GroupRef, OutputPatch, OutputSource, ParamRef,
+    Bus, BusId, BusPreset, BusSend, DcaId, Edit, Mutes, OutputPatch, OutputSource, ParamRef,
     ParamValue, SendParam, Show, SourceSide, StripRef, Tap, format_channels,
 };
 
@@ -32,7 +32,7 @@ use crate::scale::{Scale, fader_label};
 use crate::screens::strip::find_send;
 use crate::theme::widgets::{
     ChipTone, action, card, chip, hatched_rect, inline_slider, note, paint_state, paint_text,
-    section, text, toggle, two_step,
+    section, segmented, text, toggle, two_step,
 };
 use crate::theme::{HAIRLINE, LINE, ROW, Role, Token, radius, space};
 
@@ -46,8 +46,15 @@ const HEAD: f32 = 168.0;
 const TOP: f32 = 40.0;
 /// The width of the send editor beside the grid.
 const EDITOR: f32 = 248.0;
-/// The height of the outputs under the grid.
+/// The height of the outputs under the grid with a mouse: the section
+/// line, the action and three rows of outputs.
 const OUTPUTS: f32 = 112.0;
+
+/// The height of the outputs under the grid: in touch mode the action and
+/// the rows are taller, so they keep three rows of outputs.
+fn outputs_height(ui: &Ui) -> f32 {
+    OUTPUTS + (crate::theme::Density::of(ui.ctx()).row() - ROW) * 3.0
+}
 
 /// The state of the routing view.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -93,13 +100,9 @@ pub fn route_cell(show: &Show, from: StripRef, to: BusId) -> RouteCell {
 pub enum Sound {
     /// No input is patched to the channel's active source.
     NoInput(SourceSide),
-    /// The strip is muted: by its own mute, by groups, or both.
-    Muted {
-        /// Its own Mute is on.
-        own: bool,
-        /// The groups that mute it ([`Show::muted_by`]).
-        groups: Vec<GroupRef>,
-    },
+    /// The strip is muted: by its own mute, by groups, by solo in place,
+    /// or several ([`Show::mutes`], the engine's own answer).
+    Muted(Mutes),
     /// The fader is at off: its own (`None`), or a DCA's. No pre-fader send
     /// goes on.
     FaderOff(Option<DcaId>),
@@ -123,11 +126,14 @@ pub enum Sound {
     },
 }
 
-/// What `strip`'s sound meets on its way to an output (see [`Sound`]).
-/// In path order: the input of a channel, the mute, the fader, the sends,
+/// What `strip`'s sound meets on its way to an output through the mix
+/// (see [`Sound`]): the operator's question. In path order: the input of a
+/// channel, a bus's own output, the mute, the fader, the sends,
 /// then the buses that the live sends reach, nearest first. A bus that is
 /// muted or at off stops its path; the first such bus is the reason when
-/// no path reaches an output. `None` when the show has no such strip.
+/// no path reaches an output. `None` when the show has no such strip. A
+/// channel's direct outputs are not the mix: [`taps`] lists the ones that
+/// play.
 pub fn sound(show: &Show, strip: StripRef) -> Option<Sound> {
     let sends = show.strip(strip).ok()?.sends();
     if let StripRef::Channel(id) = strip {
@@ -141,33 +147,22 @@ pub fn sound(show: &Show, strip: StripRef) -> Option<Sound> {
             return Some(Sound::NoInput(channel.source));
         }
     }
-    let own = match strip {
-        StripRef::Channel(id) => show.channel(id).is_ok_and(|channel| channel.mute),
-        StripRef::Bus(id) => show.bus(id).is_ok_and(|bus| bus.mute),
-    };
-    let groups = show.muted_by(strip);
-    if own || !groups.is_empty() {
-        return Some(Sound::Muted { own, groups });
-    }
+    let mutes = show.mutes(strip);
     let fader_on = show
         .acting_fader_db(strip)
         .is_some_and(|db| db > f32::NEG_INFINITY);
     let live = |send: &BusSend, fader_on: bool| {
         send.on && send.level_db > f32::NEG_INFINITY && (send.tap == Tap::PreFader || fader_on)
     };
-    let own_output = show.patch.outputs.iter().find(|patch| match patch.source {
-        OutputSource::Bus(id) => StripRef::Bus(id) == strip && fader_on,
-        OutputSource::Direct { channel, tap } => {
-            StripRef::Channel(channel) == strip
-                && (fader_on || tap != lambda_model::DirectTap::PostFader)
-        }
-        OutputSource::Cue => false,
-    });
-    if let Some(output) = own_output {
+    if let Some(output) = own_output(show, strip, fader_on && !mutes.any()) {
         return Some(Sound::Reaches {
             output: *output,
             through: None,
         });
+    }
+    // The mute stops every send, pre-fader ones too.
+    if mutes.any() {
+        return Some(Sound::Muted(mutes));
     }
     if !fader_on && !sends.iter().any(|send| live(send, false)) {
         let own_off = match strip {
@@ -231,6 +226,45 @@ pub fn sound(show: &Show, strip: StripRef) -> Option<Sound> {
     Some(stopped.unwrap_or(Sound::NoOutput))
 }
 
+/// The output that a bus `strip` feeds by its own patch: it reads the
+/// post-fader tap, so it plays only while the bus `passes` (not muted,
+/// fader not at off).
+fn own_output(show: &Show, strip: StripRef, passes: bool) -> Option<&OutputPatch> {
+    (show.patch.outputs.iter()).find(|patch| {
+        passes && matches!(patch.source, OutputSource::Bus(id) if StripRef::Bus(id) == strip)
+    })
+}
+
+/// The direct outputs of a channel `strip` that carry its signal, as the
+/// DSP runs them, also when the mix does not: a pre-insert or pre-fader
+/// direct output reads before the mute and the fader; a post-fader one
+/// only while the strip is not muted and its fader is not at off. The
+/// recorder's tracks are outputs too, so a recorded tap is one.
+pub fn taps(show: &Show, strip: StripRef) -> Vec<OutputPatch> {
+    let passes = !show.mutes(strip).any()
+        && show
+            .acting_fader_db(strip)
+            .is_some_and(|db| db > f32::NEG_INFINITY);
+    (show.patch.outputs.iter())
+        .filter(|patch| match patch.source {
+            OutputSource::Direct { channel, tap } => {
+                StripRef::Channel(channel) == strip
+                    && (tap != lambda_model::DirectTap::PostFader || passes)
+            }
+            _ => false,
+        })
+        .copied()
+        .collect()
+}
+
+/// What mutes a strip, apart from its own mute, in words: each group by
+/// name, then `solo in place on Cue A`.
+pub fn mute_causes(show: &Show, mutes: &Mutes) -> Vec<String> {
+    let groups = (mutes.groups.iter()).filter_map(|group| show.group_name(*group).ok());
+    let sip = (mutes.solo_in_place).map(|cue| format!("solo in place on {}", cue.name()));
+    groups.map(str::to_owned).chain(sip).collect()
+}
+
 impl Sound {
     /// True when the sound reaches an output.
     pub const fn reaches(&self) -> bool {
@@ -251,12 +285,9 @@ impl Sound {
                 };
                 format!("No input is patched to source {side}")
             }
-            Self::Muted { own, groups } => {
-                let names: Vec<&str> = groups
-                    .iter()
-                    .filter_map(|group| show.group_name(*group).ok())
-                    .collect();
-                match (own, names.is_empty()) {
+            Self::Muted(mutes) => {
+                let names = mute_causes(show, mutes);
+                match (mutes.own, names.is_empty()) {
                     (true, true) => "Muted".to_owned(),
                     (true, false) => format!("Muted, and by {}", names.join(", ")),
                     (false, _) => format!("Muted by {}", names.join(", ")),
@@ -274,12 +305,13 @@ impl Sound {
             Self::NoOutput => "No bus on its path is patched to an output".to_owned(),
             Self::Reaches { output, through } => {
                 let width = source_format(show, output.source);
-                let out = io_label("Out", output.output, format_channels(width));
+                let out = io_label(
+                    crate::screens::patch::Port::Out,
+                    output.output,
+                    format_channels(width),
+                );
                 match (through, output.source) {
                     (Some(id), _) => format!("Reaches {out} through {}", bus(*id)),
-                    (None, OutputSource::Direct { .. }) => {
-                        format!("Reaches {out} through its direct output")
-                    }
                     (None, _) => format!("Reaches {out}"),
                 }
             }
@@ -327,29 +359,49 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         full.min + Vec2::new(space::S16, space::S8),
         full.max - Vec2::new(space::S16, space::S8),
     );
-    let line = Rect::from_min_size(inner.min, Vec2::new(inner.width(), ROW));
+    let line = Rect::from_min_size(
+        inner.min,
+        Vec2::new(inner.width(), silence_height(cx, show)),
+    );
     silence_line(ui, cx, show, line);
     let body = Rect::from_min_max(
         Pos2::new(inner.left(), line.bottom() + space::S8),
-        Pos2::new(inner.right(), inner.bottom() - OUTPUTS - space::S8),
-    );
-    let grid_rect = Rect::from_min_max(
-        body.min,
         Pos2::new(
-            (body.right() - EDITOR - space::S16).max(body.left()),
-            body.bottom(),
+            inner.right(),
+            inner.bottom() - outputs_height(ui) - space::S8,
         ),
     );
+    // Below a grid of its names and three bus columns beside the editor (a
+    // phone, a narrow tablet), the editor goes under the grid.
+    let stacked = body.width() - EDITOR - space::S16 < HEAD + CELL_W * 3.0;
+    let grid_rect = if stacked {
+        Rect::from_min_max(
+            body.min,
+            Pos2::new(body.right(), body.center().y - space::S8),
+        )
+    } else {
+        Rect::from_min_max(
+            body.min,
+            Pos2::new(body.right() - EDITOR - space::S16, body.bottom()),
+        )
+    };
     let mut grid_ui = ui.new_child(UiBuilder::new().id_salt("routing-grid").max_rect(grid_rect));
     if show.buses.is_empty() {
         note(&mut grid_ui, "The show has no bus to send to.", Token::Dim);
     } else {
         grid(&mut grid_ui, cx, show);
     }
-    let editor_rect = Rect::from_min_max(
-        Pos2::new(grid_rect.right() + space::S16, body.top()),
-        body.max,
-    );
+    let editor_rect = if stacked {
+        Rect::from_min_max(
+            Pos2::new(body.left(), grid_rect.bottom() + space::S16),
+            body.max,
+        )
+    } else {
+        Rect::from_min_max(
+            Pos2::new(grid_rect.right() + space::S16, body.top()),
+            body.max,
+        )
+    };
     let mut editor_ui = ui.new_child(
         UiBuilder::new()
             .id_salt("routing-editor")
@@ -375,10 +427,10 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
 fn silence_line(ui: &Ui, cx: &Cx<'_>, show: &Show, rect: Rect) {
     let found = cx.view.selected.and_then(|strip| {
         let name = show.strip(strip).ok()?.name();
-        Some((name, sound(show, strip)?))
+        Some((name, sound(show, strip)?, taps(show, strip)))
     });
     let (dot, words, token) = match &found {
-        Some((name, sound)) => {
+        Some((name, sound, _)) => {
             let dot = if sound.reaches() {
                 Token::Success
             } else {
@@ -392,24 +444,44 @@ fn silence_line(ui: &Ui, cx: &Cx<'_>, show: &Show, rect: Rect) {
             Token::Dim,
         ),
     };
+    let first = Rect::from_min_size(rect.min, Vec2::new(rect.width(), ROW));
     let title = paint_text(
         ui,
-        rect.left_center(),
+        first.left_center(),
         Align2::LEFT_CENTER,
         "Why is it silent?",
         Role::Strong,
         Token::Text,
-        rect.width(),
+        first.width(),
     );
     let state = paint_state(
         ui,
         title.right() + space::S12,
-        rect.center().y,
+        first.center().y,
         dot,
         &words,
         token,
-        rect.right() - title.right() - space::S12,
+        first.right() - title.right() - space::S12,
     );
+    // The second line, under the answer: the direct outputs and recorder
+    // tracks that still carry the strip's signal. Never without the first.
+    if let Some((_, _, taps)) = found.as_ref().filter(|(_, _, taps)| !taps.is_empty()) {
+        let outs: Vec<String> = (taps.iter())
+            .map(|patch| {
+                let width = format_channels(source_format(show, patch.source));
+                io_label(crate::screens::patch::Port::Out, patch.output, width)
+            })
+            .collect();
+        paint_text(
+            ui,
+            Pos2::new(state.left(), first.bottom() + ROW / 2.0),
+            Align2::LEFT_CENTER,
+            format!("Its direct output still feeds {}", outs.join(", ")),
+            Role::Body,
+            Token::Dim,
+            rect.right() - state.left(),
+        );
+    }
     ui.interact(
         title.union(state),
         Id::new("routing-silence"),
@@ -419,6 +491,16 @@ fn silence_line(ui: &Ui, cx: &Cx<'_>, show: &Show, rect: Rect) {
         "This reads the show only: it cannot hear the signal level, and it does not know \
          whether the engine admitted the show.",
     );
+}
+
+/// The height of "Why is it silent?": two lines while the selected strip
+/// has direct outputs that carry its signal.
+fn silence_height(cx: &Cx<'_>, show: &Show) -> f32 {
+    let tapped = cx
+        .view
+        .selected
+        .is_some_and(|strip| !taps(show, strip).is_empty());
+    if tapped { ROW * 2.0 } else { ROW }
 }
 
 /// The visible part of `count` cells of `size` from `start` to `end`, in
@@ -864,7 +946,17 @@ fn editor(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         }
         let pre = send.tap == Tap::PreFader;
         let tap = if pre { Tap::PostFader } else { Tap::PreFader };
-        if toggle(ui, "Pre fader", cx.online, pre, Token::Info, None).clicked() {
+        // The tap as a choice of two: Pre | Post.
+        if segmented(
+            ui,
+            ["Pre", "Post"],
+            usize::from(!pre),
+            cx.online,
+            Token::Accent,
+            None,
+        )
+        .is_some()
+        {
             cx.set(target(SendParam::Tap), ParamValue::Tap(tap));
         }
     });
@@ -900,21 +992,12 @@ fn editor(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     }
 }
 
-/// The outputs of each bus, the cue bus and each direct output in use, as
-/// chips, read-only, and the way to change them: the Patch matrix.
+/// The outputs of each bus, the cue bus, each direct output and each tie
+/// line in use, as chips, read-only, and the way to change them: the Patch
+/// matrix.
 fn outputs(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     section(ui, "Outputs");
-    let mut sources: Vec<OutputSource> = show
-        .buses
-        .iter()
-        .map(|bus| OutputSource::Bus(bus.id))
-        .chain([OutputSource::Cue])
-        .collect();
-    for patch in &show.patch.outputs {
-        if matches!(patch.source, OutputSource::Direct { .. }) && !sources.contains(&patch.source) {
-            sources.push(patch.source);
-        }
-    }
+    let sources = super::patch::matrix::output_sources(show);
     if action(ui, "Change in the Patch matrix", true, false)
         .on_hover_text("The outputs change on the Patch matrix")
         .clicked()
@@ -922,9 +1005,12 @@ fn outputs(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         cx.view.patch.mode = PatchMode::Matrix;
     }
     ui.add_space(space::S4);
+    // More outputs than fit scroll, with the bar in view; a name and its
+    // outputs stay together on one line.
     egui::ScrollArea::vertical()
         .id_salt("routing-outputs-scroll")
         .auto_shrink([false, true])
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(space::S6, space::S4);
@@ -932,15 +1018,35 @@ fn outputs(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
                     let width = format_channels(source_format(show, source));
                     let outs: Vec<String> = (show.patch.outputs.iter())
                         .filter(|patch| patch.source == source)
-                        .map(|patch| io_label("Out", patch.output, width))
+                        .map(|patch| {
+                            io_label(crate::screens::patch::Port::Out, patch.output, width)
+                        })
                         .collect();
                     let (words, tone) = if outs.is_empty() {
                         ("No output".to_owned(), ChipTone::Warn)
                     } else {
                         (outs.join(", "), ChipTone::Neutral)
                     };
-                    text(ui, source_name(show, source), Role::Body, Token::Text);
-                    chip(ui, &words, tone, false);
+                    // A pair that does not fit in the rest of the line
+                    // starts the next one, whole.
+                    let name = source_name(show, source);
+                    let pair = crate::theme::widgets::galley(
+                        ui,
+                        name.as_str(),
+                        Role::Body,
+                        Token::Text,
+                        f32::INFINITY,
+                    )
+                    .size()
+                    .x + space::S6
+                        + crate::theme::widgets::chip_width(ui, &words);
+                    if pair > ui.available_size_before_wrap().x {
+                        ui.end_row();
+                    }
+                    ui.horizontal(|ui| {
+                        text(ui, &name, Role::Body, Token::Text);
+                        chip(ui, &words, tone, false);
+                    });
                     ui.add_space(space::S8);
                 }
             });
@@ -950,7 +1056,7 @@ fn outputs(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
 #[cfg(test)]
 mod tests {
     use lambda_model::{
-        Channel, ChannelId, ClockSource, InputPatch, IoChannel, SampleRate, ShowId,
+        Channel, ChannelId, ClockSource, GroupRef, InputPatch, IoChannel, SampleRate, ShowId,
     };
 
     use super::*;
@@ -1023,10 +1129,11 @@ mod tests {
         show.patch.inputs = inputs;
         assert_eq!(
             reason(&show),
-            Sound::Muted {
+            Sound::Muted(Mutes {
                 own: true,
-                groups: vec![GroupRef::Dca(dca)]
-            }
+                groups: vec![GroupRef::Dca(dca)],
+                solo_in_place: None,
+            })
         );
         assert_eq!(reason(&show).text(&show), "Muted, and by DCA 1");
         show.channels[0].mute = false;
@@ -1061,6 +1168,51 @@ mod tests {
         show.channels[0].fader_db = f32::NEG_INFINITY;
         show.channels[0].sends[0].tap = Tap::PreFader;
         assert!(reason(&show).reaches(), "{:?}", show.channel(kick));
+    }
+
+    /// Finding V5: a muted channel read "Reaches Rec 3 through its direct
+    /// output" when it fed the recorder before the mute: the tap hid the
+    /// answer about the mix. The answer is the mix path ("Muted"); the
+    /// direct outputs that still play are [`taps`]: a pre-insert or
+    /// pre-fader one while muted, a post-fader one not.
+    #[test]
+    fn the_mix_answer_comes_first_and_the_taps_after() {
+        let (mut show, strip, _, _) = routed();
+        let StripRef::Channel(kick) = strip else {
+            unreachable!("a channel")
+        };
+        show.channels[0].mute = true;
+        let direct = |tap| OutputPatch {
+            source: OutputSource::Direct { channel: kick, tap },
+            output: IoChannel(4),
+            group: None,
+        };
+        show.patch.outputs = vec![direct(lambda_model::DirectTap::PostFader)];
+        assert!(matches!(sound(&show, strip), Some(Sound::Muted(_))));
+        assert!(taps(&show, strip).is_empty());
+        for tap in [
+            lambda_model::DirectTap::PreInsert,
+            lambda_model::DirectTap::PreFader,
+        ] {
+            show.patch.outputs = vec![direct(tap)];
+            assert!(matches!(sound(&show, strip), Some(Sound::Muted(_))));
+            assert_eq!(taps(&show, strip), vec![direct(tap)]);
+        }
+    }
+
+    /// Solo in place mutes a channel through the model's one answer
+    /// ([`Show::mutes`]), so the reason names it and its cue bus, as the
+    /// engine mutes it.
+    #[test]
+    fn a_channel_that_solo_in_place_mutes_says_so() {
+        let (mut show, strip, _, _) = routed();
+        let mut other = Channel::new(ChannelId::generate(), "Vox", Width::Mono);
+        other.solo_b = lambda_model::Solo::Pfl;
+        show.channels.push(other);
+        show.cue_b.solo_in_place = true;
+        let reason = sound(&show, strip).expect("the strip exists");
+        assert_eq!(reason.text(&show), "Muted by solo in place on Cue B");
+        assert!(show.acting_mute(strip), "the engine mutes it too");
     }
 
     /// A cell is the bus's own, a loop, empty, or the send with its level

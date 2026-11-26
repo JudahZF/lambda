@@ -8,7 +8,7 @@ mod support;
 use egui::{Event, Pos2, Vec2};
 use lambda_model::{
     Change, Edit, FxId, FxInstance, FxKind, GroupSet, InsertSlot, ParamGroup, ParamRef, ParamValue,
-    PluginParamId, Ramp, RecallScope, Scene, SceneId, ScopeRule, Show, StripRef, StripSet, Width,
+    PluginParamId, Ramp, RecallScope, SceneId, ScopeRule, Show, StripRef, StripSet, Width,
 };
 use lambda_protocol::{EditorMode, EditorState, FxMeters, MeterFrame, PluginLive, PluginRequest};
 use lambda_ui::edits::{paste_settings, settings_fit};
@@ -124,6 +124,7 @@ fn live(fake: &FakeLink, fx: FxId, editor: EditorState) {
                 texts: vec![],
                 params: false,
                 touched: None,
+                unread: Vec::new(),
                 refused: None,
             }),
         }],
@@ -214,7 +215,7 @@ fn each_tile_shows_its_state() {
 fn the_menu_lists_what_applies() {
     let fake = FakeLink::new(demo_show());
     let (mut ui, _) = strip_page(&fake, StripRef::Channel(KICK));
-    let menu = menu_of(&mut ui, "Compressor");
+    let menu = menu_of(&mut ui, "Comp");
     let order = [
         "Bypass",
         "Disable",
@@ -284,7 +285,7 @@ fn a_plugin_menu_offers_its_editor() {
 fn disable_sends_the_edit_and_a_refused_enable_shows_why() {
     let fake = FakeLink::new(demo_show());
     let (mut ui, _) = strip_page(&fake, StripRef::Channel(KICK));
-    menu_click(&mut ui, "Compressor", "Disable");
+    menu_click(&mut ui, "Comp", "Disable");
     assert_eq!(
         last_edits(&fake),
         [Edit::SetFxDisabled {
@@ -318,7 +319,7 @@ fn latency_compensation_is_an_entry_for_an_fx_with_latency() {
     .unwrap();
     let fake = FakeLink::new(show);
     let (mut ui, _) = strip_page(&fake, StripRef::Channel(KICK));
-    assert!(!menu_of(&mut ui, "Compressor").shows("Latency compensation"));
+    assert!(!menu_of(&mut ui, "Comp").shows("Latency compensation"));
     ui.key(egui::Key::Escape);
     let menu = menu_of(&mut ui, "Limiter");
     assert!(menu.shows("Latency compensation") && menu.shows("✓"));
@@ -358,14 +359,14 @@ fn recall_safe_adds_and_removes_only_the_fx_rule() {
     show.safes = RecallScope(others.clone());
     let fake = FakeLink::new(show);
     let (mut ui, _) = strip_page(&fake, StripRef::Channel(KICK));
-    menu_click(&mut ui, "Compressor", "Recall safe");
+    menu_click(&mut ui, "Comp", "Recall safe");
     let mut safe = others.clone();
     safe.push(ScopeRule {
         strips: StripSet::Fx(COMP),
         groups: GroupSet::INSERTS,
     });
     assert_eq!(fake.show().safes, RecallScope(safe));
-    let menu = menu_of(&mut ui, "Compressor");
+    let menu = menu_of(&mut ui, "Comp");
     assert!(menu.shows("✓"), "the check mark");
     ui.click(menu.find("Recall safe"));
     ui.frames(2);
@@ -375,37 +376,53 @@ fn recall_safe_adds_and_removes_only_the_fx_rule() {
 /// Spec: Update in scenes copies the FX's values into every scene that is
 /// not locked (an empty list) or into the picked scenes; a locked scene
 /// cannot be picked. The popover says how many scenes change, and the
-/// banner says what was done.
+/// banner says what was done. The engine commits the new scene heads.
 #[test]
 fn update_in_scenes_sends_the_picked_scenes_and_reports_the_counts() {
+    const INTRO: SceneId = SceneId(Uuid::from_u128(0x51));
     const VERSE: SceneId = SceneId(Uuid::from_u128(0x52));
+    let updated = |fake: &FakeLink| -> Vec<SceneId> {
+        (last_edits(fake).into_iter())
+            .map(|edit| match edit {
+                Edit::PutScene(scene) => scene.id,
+                other => panic!("not a new scene head: {other:?}"),
+            })
+            .collect()
+    };
     let mut show = demo_show();
     for (id, number, name) in [(0x51, 1, "Intro"), (0x52, 2, "Verse"), (0x53, 5, "Chorus")] {
         let id = SceneId(Uuid::from_u128(id));
         let scope = RecallScope::everything();
-        show.scenes
-            .push(Scene::capture(&show, id, number, name, Ramp::ZERO, scope));
+        let scene = show
+            .capture_scene(id, number, name, Ramp::ZERO, scope)
+            .unwrap();
+        show.scenes.push(scene);
     }
     show.scenes[2].locked = true;
     let fake = FakeLink::new(show);
+    // An update stores what differs: the bypass, as it is now.
+    let bypass = |fake: &FakeLink, on| {
+        fake.commit(lambda_model::Change::Sets(vec![lambda_model::ParamSet {
+            target: lambda_model::ParamRef::FxBypass(COMP),
+            value: lambda_model::ParamValue::Switch(on),
+            ramp: None,
+        }]));
+    };
+    bypass(&fake, true);
     let (mut ui, _) = strip_page(&fake, StripRef::Channel(KICK));
     let painted = menu_click(&mut ui, "Compressor", "Update in scenes…");
     assert!(shows(&painted, "Updates 2 scenes, 1 locked scene skipped."));
     ui.click(find(&painted, "Apply").center());
     let painted = ui.frames(2);
-    assert_eq!(
-        last_edits(&fake),
-        [Edit::UpdateFxInScenes {
-            fx: COMP,
-            scenes: vec![]
-        }]
-    );
+    assert_eq!(updated(&fake), [INTRO, VERSE]);
     assert!(contains(
         &painted,
         "Updated 2 scenes, 1 locked scene skipped."
     ));
 
-    let painted = menu_click(&mut ui, "Compressor", "Update in scenes…");
+    // A new bypass, so the second update changes what Verse stores.
+    bypass(&fake, false);
+    let painted = menu_click(&mut ui, "Comp", "Update in scenes…");
     ui.click(find(&painted, "2 Verse").center());
     let painted = ui.frames(2);
     ui.click(find(&painted, "5 Chorus").center());
@@ -416,13 +433,7 @@ fn update_in_scenes_sends_the_picked_scenes_and_reports_the_counts() {
     );
     ui.click(find(&painted, "Apply").center());
     ui.frames(2);
-    assert_eq!(
-        last_edits(&fake),
-        [Edit::UpdateFxInScenes {
-            fx: COMP,
-            scenes: vec![VERSE]
-        }]
-    );
+    assert_eq!(updated(&fake), [VERSE]);
 }
 
 /// Spec: Copy on one strip, a step to another strip, then Paste FX: on an
@@ -432,7 +443,7 @@ fn update_in_scenes_sends_the_picked_scenes_and_reports_the_counts() {
 fn copy_on_one_strip_pastes_on_another() {
     let fake = FakeLink::new(demo_show());
     let (mut ui, _) = strip_page(&fake, StripRef::Channel(KICK));
-    menu_click(&mut ui, "Compressor", "Copy");
+    menu_click(&mut ui, "Comp", "Copy");
     let next = |ui: &mut Harness| {
         let painted = ui.frames(1);
         let next = painted
@@ -486,7 +497,7 @@ fn paste_settings_needs_the_same_kind() {
         .push(FxInstance::new(SECOND, FxKind::Compressor, Width::Mono));
     let fake = FakeLink::new(show);
     let (mut ui, _) = strip_page(&fake, StripRef::Channel(KICK));
-    menu_click(&mut ui, "Compressor", "Copy");
+    menu_click(&mut ui, "Comp", "Copy");
 
     ui.app.view_mut().select(StripRef::Bus(VERB));
     ui.frames(2);
@@ -504,7 +515,7 @@ fn paste_settings_needs_the_same_kind() {
     ui.app.view_mut().select(StripRef::Channel(VOX));
     ui.frames(2);
     let before = transactions(&fake);
-    menu_click(&mut ui, "Compressor", "Paste settings");
+    menu_click(&mut ui, "Comp", "Paste settings");
     let pasted = fake.show();
     let value = pasted.fx(SECOND).unwrap().params.value(&threshold);
     assert!((value - -30.0).abs() < 1e-6, "the copied value: {value}");
@@ -562,7 +573,7 @@ fn a_drag_onto_an_fx_swaps_and_a_short_one_is_a_tap() {
         .push(FxInstance::new(GATE, FxKind::Gate, Width::Mono));
     let fake = FakeLink::new(show);
     let (mut ui, painted) = strip_page(&fake, StripRef::Channel(KICK));
-    let comp = find(&painted, "Compressor").center();
+    let comp = find(&painted, "Comp").center();
     let gate = find(&painted, "Gate").center();
 
     let before = transactions(&fake);
@@ -593,7 +604,7 @@ fn a_drag_onto_an_fx_swaps_and_a_short_one_is_a_tap() {
 fn an_alt_drag_copies() {
     let fake = FakeLink::new(demo_show());
     let (mut ui, painted) = strip_page(&fake, StripRef::Channel(KICK));
-    let from = find(&painted, "Compressor").center();
+    let from = find(&painted, "Comp").center();
     let to = find(&painted, "Insert 4").center();
     ui.modifiers = egui::Modifiers::ALT;
     ui.drag(from, to, 8, false);
@@ -618,7 +629,7 @@ fn a_mixer_slot_drags_to_another_strip() {
     let fake = FakeLink::new(demo_show());
     let mut ui = Harness::new(&fake);
     let painted = ui.frames(4);
-    let from = find(&painted, "Compressor").center();
+    let from = find(&painted, "Comp").center();
     let mut adds: Vec<Pos2> = painted
         .iter()
         .filter(|line| line.text == "+ FX" && line.rect.top() < 840.0)

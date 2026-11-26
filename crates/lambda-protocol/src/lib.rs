@@ -10,6 +10,7 @@
 //! [`lambda_model::cbor::decode`]. `spec/protocol.cddl` is the schema. No
 //! transport.
 
+mod access;
 mod aes67;
 mod capabilities;
 mod editor;
@@ -20,10 +21,12 @@ mod message;
 mod plugin;
 mod preamp;
 mod preset;
+mod recorder;
 mod request;
 mod response;
 mod stream;
 
+pub use access::{Access, ClientsRequest, MAX_MIX_BUSES, PairedClient, PairedId, PairingOffer};
 pub use aes67::{
     Aes67Report, Aes67Telemetry, ClockIdentity, FoundStream, PtpState, RefClock, StreamCounters,
     StreamEncoding, StreamReport, StreamState,
@@ -36,13 +39,14 @@ pub use editor::{
     EditorButton, EditorInput, EditorMode, MAX_PICTURE_BYTES, Picture, PictureRect, PictureWindow,
 };
 pub use hello::{
-    ClientHello, ClientToken, EngineHello, EngineId, PROTOCOL_VERSION, ProtocolVersion, Refusal,
-    RefusalReason, RunId,
+    ClientHello, ClientToken, EngineHello, EngineId, PRERELEASE_BUILD, PROTOCOL_VERSION,
+    ProtocolVersion, Refusal, RefusalReason, RunId,
 };
 pub use host::{
-    ClockReport, ExtraDevice, HostFault, HostReport, HostSettings, InputReport, NotReady,
-    PluginLimits, ProtectSide, RackFloor, RedundancyReport, RedundancyState, RendererReport,
-    StoredCost, VmReport, VmState,
+    ClockReport, ExtraDevice, HostFault, HostReport, HostSettings, InputReport, MAX_EXTENDERS,
+    NotReady, PluginLimits, ProtectSide, ProtectionLimit, RackFloor, RecButton, RecallFault,
+    RedundancyReport, RedundancyState, RendererReport, ShowRecovery, StoredCost, SurfaceSettings,
+    SurfaceState, SurfaceUnit, VmReport, VmState,
 };
 pub use lambda_model::MeterTap;
 pub use loudness::{
@@ -58,16 +62,25 @@ pub use preamp::{
     HighPassRange, InputOffset, MAX_GAIN_SPANS, MAX_GAIN_VALUES, ManifestSetting, OfferFault,
     PackageHash, PreampOffer, PreampReport,
 };
-pub use preset::{MAX_PRESET_PAGE, PresetEntry, PresetFilter, PresetPage, PresetRequest};
+pub use preset::{
+    MAX_PRESET_FILE_BYTES, MAX_PRESET_PAGE, PresetEntry, PresetFilter, PresetPage, PresetRequest,
+};
+pub use recorder::{
+    FileKind, Player, RECORDER_RESERVE_BYTES, RecorderRequest, RecorderState, Recording,
+    RecordingFile, RecordingGap, SampleFormat,
+};
 pub use request::{
-    Chunk, HostChange, HostEffect, HostRequest, MAX_CHUNK, MAX_INSTALLER_BYTES, MAX_SHOW_BYTES,
-    PeerRequest, PeerStatus, RackPlatform, Request, RequestId, SceneRequest, ScreenRequest,
-    ShowRequest, StateMode, Subscribe, Transaction, VmRequest,
+    Chunk, GoGuard, HostChange, HostEffect, HostRequest, MAX_CHUNK, MAX_INSTALLER_BYTES,
+    MAX_SHOW_BYTES, PeerRequest, PeerStatus, RackPlatform, Request, RequestId, SceneCapture,
+    SceneRequest, ScreenRequest, ShowRequest, StateMode, Subscribe, Transaction, VmRequest,
+    go_scene, guarded_go,
 };
 pub use response::{
-    Accepted, Failure, Limit, Reason, Rejected, Response, Revision, ShowEntry, Subscribed,
+    Accepted, AutosaveEntry, Failure, Limit, Reason, Rejected, Response, Revision, ShowEntry,
+    Subscribed,
 };
 pub use stream::{
-    Delta, DspTime, FxMeter, FxMeters, FxReduction, MeterFrame, SPECTRUM_BANDS, Spectrum,
-    SpectrumTap, StripMeters, TapLimit, Telemetry, TunnelCounters, spectrum_band_hz,
+    Delta, DspTime, FxMeter, FxMeters, FxReduction, GlideState, MeterFrame, PendingEnd, RampState,
+    RecallState, SPECTRUM_BANDS, Spectrum, SpectrumTap, StripMeters, TapLimit, Telemetry,
+    TunnelCounters, UndoRecord, spectrum_band_hz,
 };

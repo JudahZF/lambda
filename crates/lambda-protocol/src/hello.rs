@@ -7,11 +7,12 @@ use minicbor::encode::{self, Encoder, Write};
 use minicbor::{Decode, Encode};
 use uuid::Uuid;
 
-/// A protocol version. Peers with the same major version can talk.
-/// A minor version adds only optional map keys and new top-level message
-/// variants. A receiver drops a top-level message that decodes as
-/// `CborError::UnknownValue`. A new value of any nested enum, including
-/// `fx-kind`, needs a new major version. CDDL `version`: `[major, minor]`.
+/// A protocol version. Peers with the same major version and the same
+/// pre-release build can talk. A minor version adds only optional map keys
+/// and new top-level message variants. A receiver drops a top-level
+/// message that decodes as `CborError::UnknownValue`. A new value of any
+/// nested enum, including `fx-kind`, needs a new major version. CDDL
+/// `version`: `[major, minor, ? build]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Encode, Decode)]
 pub struct ProtocolVersion {
     /// Major version.
@@ -20,16 +21,32 @@ pub struct ProtocolVersion {
     /// Minor version.
     #[n(1)]
     pub minor: u16,
+    /// The pre-release build ([`PRERELEASE_BUILD`]). A peer from before
+    /// builds had numbers sends none: 0.
+    #[cbor(n(2), default)]
+    pub build: u16,
 }
 
+/// The pre-release build of the protocol. Before the first release,
+/// version 1.0 changes in place: every change that a peer of the build
+/// before cannot read (a message, the show model) raises this number, so
+/// a mixed pair fails at the hello with a clear reason, not later with a
+/// decode error. At the first release it goes, and the major and minor
+/// rules apply.
+pub const PRERELEASE_BUILD: u16 = 3;
+
 /// The protocol version of this build.
-pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion { major: 1, minor: 0 };
+pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion {
+    major: 1,
+    minor: 0,
+    build: PRERELEASE_BUILD,
+};
 
 impl ProtocolVersion {
     /// True if a peer at version `other` can talk to this one: the major
-    /// versions are equal.
+    /// versions and the pre-release builds are equal.
     pub const fn is_compatible(self, other: Self) -> bool {
-        self.major == other.major
+        self.major == other.major && self.build == other.build
     }
 }
 
@@ -164,7 +181,8 @@ pub struct EngineHello {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
 #[cbor(index_only)]
 pub enum RefusalReason {
-    /// The client's major version differs from the engine's.
+    /// The client's major version or pre-release build differs from the
+    /// engine's: update both to the same version.
     #[n(0)]
     UnsupportedVersion,
     /// The token is missing or unknown.

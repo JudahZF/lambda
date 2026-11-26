@@ -9,8 +9,8 @@
 
 use egui::{Align2, Id, Pos2, Rect, Sense, Ui, Vec2};
 use lambda_model::{
-    GroupRef, LayerItem, MAX_SOFT_KEYS, MidiAction, ObjectRef, ParamRef, ParamValue, SceneStep,
-    Show, SoftKey, SoftKeyAction, SoftKeyId, Solo, SourceSide, StripRef, U7,
+    CueId, GroupRef, LayerItem, MAX_SOFT_KEYS, MidiAction, ObjectRef, ParamRef, ParamValue,
+    SceneStep, Show, SoftKey, SoftKeyAction, SoftKeyId, Solo, SourceSide, StripRef,
 };
 use lambda_protocol::{Request, SceneRequest};
 
@@ -22,8 +22,8 @@ use crate::screens::notice::{capitalized, model_error_text, object_name, param_n
 use crate::screens::setup::action_text;
 use crate::screens::strip::{STRIP_WIDTH, paint_rail, rail_colour};
 use crate::theme::widgets::{
-    action, list_row, note, paint_state, paint_text, popover_title, text, text_field, toggle,
-    toggle_at, two_step,
+    action, choice, list_row, note, paint_state, paint_text, popover_title, text, text_field,
+    toggle, toggle_at, two_step,
 };
 use crate::theme::{HAIRLINE, LINE, Role, Token, radius, space};
 
@@ -40,6 +40,39 @@ pub struct SoftKeysView {
     /// The object whose parameters the form lists, for a toggle or a
     /// fixed value.
     pub owner: Option<Owner>,
+    /// True while the operator shows a folded soft key bar ([`folded`]).
+    pub open: bool,
+}
+
+/// Under this window height a touch screen folds the soft key bar to a
+/// "Soft keys" switch in the top bar, so the faders keep their travel
+/// (`docs/ui-design.md` §3.2).
+pub const FOLD_HEIGHT: f32 = 900.0;
+
+/// True when the soft key bar folds: touch mode and a window under
+/// [`FOLD_HEIGHT`].
+pub fn folded(ctx: &egui::Context) -> bool {
+    crate::theme::Density::of(ctx) == crate::theme::Density::Touch
+        && ctx.content_rect().height() < FOLD_HEIGHT
+}
+
+/// The switch of a folded soft key bar: lit while the bar shows. Nothing
+/// when the bar does not fold or the show has no soft key.
+pub fn fold_switch(ui: &mut Ui, cx: &mut Cx<'_>) {
+    let keys = cx
+        .mirror
+        .show()
+        .is_some_and(|show| !show.soft_keys.is_empty());
+    if !keys || !folded(ui.ctx()) {
+        return;
+    }
+    let open = cx.view.soft_keys.open;
+    if toggle(ui, "Soft keys", true, open, Token::Accent, None)
+        .on_hover_text("Show or hide the soft keys")
+        .clicked()
+    {
+        cx.view.soft_keys.open = !open;
+    }
 }
 
 /// An object that has parameters for a soft key.
@@ -49,8 +82,8 @@ pub enum Owner {
     Strip(StripRef),
     /// A DCA or a mute group.
     Group(GroupRef),
-    /// The cue bus.
-    Cue,
+    /// A cue bus.
+    Cue(CueId),
 }
 
 /// The name of soft key `index` on the keyboard: `F1` to `F12`, then
@@ -100,7 +133,7 @@ const fn step_word(step: SceneStep) -> &'static str {
 
 /// A short name made from an action: `Band`, `Kick mute`, `Go`,
 /// `Recall 12`, `Mix Mon`, `Spill Drums`, `All to B`.
-fn action_name(show: &Show, action: &SoftKeyAction) -> String {
+pub(crate) fn action_name(show: &Show, action: &SoftKeyAction) -> String {
     match *action {
         SoftKeyAction::Control(MidiAction::Toggle(ParamRef::MuteGroup(id))) => {
             name(show, ObjectRef::MuteGroup(id))
@@ -122,6 +155,8 @@ fn action_name(show: &Show, action: &SoftKeyAction) -> String {
         SoftKeyAction::Spill(dca) => format!("Spill {}", name(show, ObjectRef::Dca(dca))),
         SoftKeyAction::AllSources(SourceSide::A) => "All to A".to_owned(),
         SoftKeyAction::AllSources(SourceSide::B) => "All to B".to_owned(),
+        SoftKeyAction::Lock => "Lock".to_owned(),
+        SoftKeyAction::Soundcheck => "Soundcheck".to_owned(),
     }
 }
 
@@ -162,39 +197,52 @@ fn switch_look(on: bool, token: Token, enabled: bool) -> Look {
 /// The next scene in words, `12 Interval`, or `No next scene`.
 fn next_scene(show: &Show) -> Option<String> {
     let next = show.pointers.next.and_then(|id| show.scene(id).ok())?;
-    Some(format!("{} {}", next.number, next.name))
+    Some(super::scenes::cue_label(show, show.pointers.cue, next))
+}
+
+/// The look of a Go, Next, Previous or Undo key.
+fn step_look(cx: &Cx<'_>, show: &Show, step: SceneStep) -> Look {
+    let online = cx.online;
+    let words = |words: String| Some((None, words));
+    let next = next_scene(show);
+    match step {
+        // As the Go button of the Scenes screen: Go waits while a scene
+        // request waits, as the next scene may change.
+        SceneStep::Go => {
+            let waiting = cx.mirror.scene_waits();
+            Look {
+                enabled: online && next.is_some() && !waiting,
+                state: words(match next {
+                    Some(next) if waiting => format!("{next} · waiting"),
+                    Some(next) => next,
+                    None => "No next scene".to_owned(),
+                }),
+                lit: None,
+            }
+        }
+        SceneStep::Next | SceneStep::Previous => Look {
+            state: words(next.map_or_else(
+                || "No next scene".to_owned(),
+                |next| format!("Next: {next}"),
+            )),
+            lit: None,
+            enabled: online,
+        },
+        SceneStep::Undo => {
+            let undo = show.pointers.undo;
+            Look {
+                state: words(if undo { "Can undo" } else { "Nothing to undo" }.to_owned()),
+                lit: None,
+                enabled: online && undo,
+            }
+        }
+    }
 }
 
 fn look(cx: &Cx<'_>, show: &Show, key: &SoftKey) -> Look {
     let online = cx.online;
-    let words = |words: String| Some((None, words));
     match key.action {
-        SoftKeyAction::Control(MidiAction::Scene(step)) => {
-            let next = next_scene(show);
-            match step {
-                SceneStep::Go => Look {
-                    enabled: online && next.is_some(),
-                    state: words(next.unwrap_or_else(|| "No next scene".to_owned())),
-                    lit: None,
-                },
-                SceneStep::Next | SceneStep::Previous => Look {
-                    state: words(next.map_or_else(
-                        || "No next scene".to_owned(),
-                        |next| format!("Next: {next}"),
-                    )),
-                    lit: None,
-                    enabled: online,
-                },
-                SceneStep::Undo => {
-                    let undo = show.pointers.undo;
-                    Look {
-                        state: words(if undo { "Can undo" } else { "Nothing to undo" }.to_owned()),
-                        lit: None,
-                        enabled: online && undo,
-                    }
-                }
-            }
-        }
+        SoftKeyAction::Control(MidiAction::Scene(step)) => step_look(cx, show, step),
         SoftKeyAction::Control(MidiAction::RecallScene(id)) => {
             let last = show.pointers.last == Some(id);
             let scene = show.scene(id).map(|scene| scene.name.clone());
@@ -237,7 +285,7 @@ fn look(cx: &Cx<'_>, show: &Show, key: &SoftKey) -> Look {
         SoftKeyAction::ClearSolo => {
             let soloed = show
                 .strips()
-                .filter(|strip| mixer::solo_of(show, strip.strip_ref()) != Solo::Off)
+                .filter(|strip| show.solo(cx.view.cue, strip.strip_ref()) != Solo::Off)
                 .count();
             Look {
                 state: Some(if soloed > 0 {
@@ -260,10 +308,16 @@ fn look(cx: &Cx<'_>, show: &Show, key: &SoftKey) -> Look {
             let on = cx.view.spill.is_some_and(|spill| spill.dca == dca);
             switch_look(on, Token::Accent, true)
         }
-        SoftKeyAction::AllSources(side) => {
-            let on = !show.channels.is_empty() && show.channels.iter().all(|ch| ch.source == side);
-            switch_look(on, Token::Info, online)
-        }
+        // While the virtual soundcheck is on, only a channel's own switch
+        // and Return to live change a source ([`Show::all_to`]).
+        SoftKeyAction::AllSources(side) => switch_look(
+            show.all_on(side),
+            Token::Info,
+            online && !show.soundcheck.is_on(),
+        ),
+        // While locked, the lock takes every press; the key needs no engine.
+        SoftKeyAction::Lock => switch_look(cx.view.surface.is_locked(), Token::Warn, true),
+        SoftKeyAction::Soundcheck => switch_look(show.soundcheck.is_on(), Token::Warn, online),
     }
 }
 
@@ -278,10 +332,16 @@ pub fn press(cx: &mut Cx<'_>, show: &Show, key: &SoftKey) {
     };
     match key.action {
         SoftKeyAction::Control(MidiAction::RecallScene(id)) => scene(cx, SceneRequest::Recall(id)),
+        // The key shows the next scene or cue, so Go names it.
+        SoftKeyAction::Control(MidiAction::Scene(SceneStep::Go)) => {
+            if let Some(go) = lambda_protocol::guarded_go(show) {
+                scene(cx, go);
+            }
+        }
         SoftKeyAction::Control(MidiAction::Scene(step)) => scene(
             cx,
             match step {
-                SceneStep::Go => SceneRequest::Go,
+                SceneStep::Go => return,
                 SceneStep::Next => SceneRequest::Next,
                 SceneStep::Previous => SceneRequest::Previous,
                 SceneStep::Undo => SceneRequest::Undo,
@@ -291,7 +351,7 @@ pub fn press(cx: &mut Cx<'_>, show: &Show, key: &SoftKey) {
         SoftKeyAction::Control(control) => {
             let value = control.target().and_then(|target| {
                 let (current, spec) = show.param(&target).ok()?;
-                let value = control.value(true, U7::new(U7::MAX)?, current, &spec)?;
+                let value = control.value(true, 1.0, current, &spec)?;
                 Some((target, value))
             });
             if let Some((target, value)) = value {
@@ -305,11 +365,20 @@ pub fn press(cx: &mut Cx<'_>, show: &Show, key: &SoftKey) {
             (None, None) => {}
         },
         SoftKeyAction::Spill(dca) => cx.view.toggle_spill(dca),
+        SoftKeyAction::Lock => cx.view.surface.lock(),
+        // Start waits for the panel; Return to live needs no question.
+        SoftKeyAction::Soundcheck if show.soundcheck.is_on() => cx
+            .commands
+            .push(Command::Request(Request::Soundcheck(false, Vec::new()))),
+        SoftKeyAction::Soundcheck => {
+            cx.view.screen = crate::app::Screen::Patch;
+            cx.view.overlay = None;
+            cx.view.patch.soundcheck = true;
+        }
+        // The engine resolves it when it commits.
         SoftKeyAction::AllSources(side) => {
-            let sets = crate::edits::all_sources(show, side);
-            if !sets.is_empty() {
-                cx.commands.push(Command::Request(Request::Set(sets)));
-            }
+            cx.commands
+                .push(Command::Request(Request::AllSources(side)));
         }
     }
 }
@@ -346,21 +415,25 @@ pub fn bar(ui: &mut Ui, cx: &mut Cx<'_>) {
         Pos2::new(full.left() + space::S12, full.top() + space::S6),
         Pos2::new(full.right() - space::S12, full.bottom() - space::S6),
     );
-    let (rail, strips, main) = mixer::split(row, show);
-    let entry = toggle_at(
-        ui,
-        rail,
-        Id::new("soft-keys-edit"),
-        "Soft keys…",
-        true,
-        false,
-        Token::Text,
-    )
-    .on_hover_text("Add, change, move or remove soft keys");
-    if entry.clicked() {
-        open_editor(cx, rail.left_top() - Vec2::new(0.0, 520.0));
+    let layout = mixer::layout(row, show, cx.view.page, crate::theme::Density::of(ui.ctx()));
+    let rail = layout.rail;
+    // A phone has no layer rail, so no room for "Soft keys…" here.
+    if rail.width() > 0.0 {
+        let entry = toggle_at(
+            ui,
+            rail,
+            Id::new("soft-keys-edit"),
+            "Soft keys…",
+            true,
+            false,
+            Token::Text,
+        )
+        .on_hover_text("Add, change, move or remove soft keys");
+        if entry.clicked() {
+            open_editor(cx, rail.left_top() - Vec2::new(0.0, 520.0));
+        }
     }
-    let keys = Rect::from_min_max(strips.min, main.max);
+    let keys = layout.body;
     let count = show.soft_keys.len();
     #[allow(clippy::cast_precision_loss, reason = "at most 24 keys")]
     let width = ((keys.width() - space::S6 * (count as f32 - 1.0)) / count as f32).min(STRIP_WIDTH);
@@ -490,10 +563,11 @@ enum Kind {
     Mix,
     Spill,
     Sources,
+    Lock,
 }
 
 impl Kind {
-    const ALL: [(Self, &'static str); 8] = [
+    const ALL: [(Self, &'static str); 9] = [
         (Self::Toggle, "Toggle"),
         (Self::SetTo, "Set to"),
         (Self::Step, "Scene step"),
@@ -501,7 +575,8 @@ impl Kind {
         (Self::ClearSolo, "Clear solo"),
         (Self::Mix, "Mix"),
         (Self::Spill, "Spill"),
-        (Self::Sources, "Sources"),
+        (Self::Sources, "Soundcheck"),
+        (Self::Lock, "Lock"),
     ];
 
     const fn of(action: &SoftKeyAction) -> Self {
@@ -513,7 +588,8 @@ impl Kind {
             SoftKeyAction::ClearSolo => Self::ClearSolo,
             SoftKeyAction::Mix(_) => Self::Mix,
             SoftKeyAction::Spill(_) => Self::Spill,
-            SoftKeyAction::AllSources(_) => Self::Sources,
+            SoftKeyAction::AllSources(_) | SoftKeyAction::Soundcheck => Self::Sources,
+            SoftKeyAction::Lock => Self::Lock,
         }
     }
 
@@ -531,13 +607,14 @@ impl Kind {
             Self::ClearSolo => SoftKeyAction::ClearSolo,
             Self::Mix => SoftKeyAction::Mix(mix_items(show).first()?.0),
             Self::Spill => SoftKeyAction::Spill(show.dcas.first()?.id),
-            Self::Sources => SoftKeyAction::AllSources(SourceSide::B),
+            Self::Sources => SoftKeyAction::Soundcheck,
+            Self::Lock => SoftKeyAction::Lock,
         })
     }
 }
 
 /// The objects with parameters for a toggle or a fixed value, with their
-/// names: the mute groups, the DCAs, the strips, then the cue bus.
+/// names: the mute groups, the DCAs, the strips, then the two cue buses.
 fn owners(show: &Show) -> Vec<(Owner, String)> {
     let groups = show
         .mute_groups
@@ -550,7 +627,7 @@ fn owners(show: &Show) -> Vec<(Owner, String)> {
         .map(|strip| (Owner::Strip(strip.strip_ref()), strip.name().to_owned()));
     groups
         .chain(strips)
-        .chain(std::iter::once((Owner::Cue, "Cue".to_owned())))
+        .chain(CueId::ALL.map(|cue| (Owner::Cue(cue), cue.name().to_owned())))
         .collect()
 }
 
@@ -560,14 +637,14 @@ fn owner_params(show: &Show, owner: Owner) -> Vec<ParamRef> {
         Owner::Strip(strip) => show.strip_params(strip),
         Owner::Group(GroupRef::Dca(id)) => vec![ParamRef::DcaMute(id), ParamRef::DcaFader(id)],
         Owner::Group(GroupRef::Mute(id)) => vec![ParamRef::MuteGroup(id)],
-        Owner::Cue => {
+        Owner::Cue(cue) => {
             use lambda_model::CueParam;
             vec![
-                ParamRef::Cue(CueParam::Dim),
-                ParamRef::Cue(CueParam::Mono),
-                ParamRef::CueLevel,
-                ParamRef::Cue(CueParam::DimLevel),
-                ParamRef::Cue(CueParam::PflTrim),
+                ParamRef::cue_param(cue, CueParam::Dim),
+                ParamRef::cue_param(cue, CueParam::Mono),
+                ParamRef::cue_level(cue),
+                ParamRef::cue_param(cue, CueParam::DimLevel),
+                ParamRef::cue_param(cue, CueParam::PflTrim),
             ]
         }
     }
@@ -603,7 +680,8 @@ fn owner_of(show: &Show, action: &SoftKeyAction) -> Option<Owner> {
     Some(match control.target()? {
         ParamRef::MuteGroup(id) => Owner::Group(GroupRef::Mute(id)),
         ParamRef::DcaMute(id) | ParamRef::DcaFader(id) => Owner::Group(GroupRef::Dca(id)),
-        ParamRef::Cue(_) | ParamRef::CueLevel => Owner::Cue,
+        ParamRef::Cue(_) | ParamRef::CueLevel => Owner::Cue(CueId::A),
+        ParamRef::CueB(_) | ParamRef::CueLevelB => Owner::Cue(CueId::B),
         target => Owner::Strip(show.owner(&target)?),
     })
 }
@@ -720,27 +798,19 @@ fn form(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, draft: &mut SoftKey) -> bool 
     ui.add_space(space::S6);
     text(ui, "Action", Role::Label, Token::Dim);
     let kind = Kind::of(&draft.action);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::splat(space::S4);
-        for (choice, label) in Kind::ALL {
-            let first = choice.first(show);
-            if toggle(
-                ui,
-                label,
-                first.is_some(),
-                kind == choice,
-                Token::Text,
-                None,
-            )
-            .clicked()
-                && kind != choice
-                && let Some(action) = first
-            {
-                cx.view.soft_keys.owner = owner_of(show, &action);
-                draft.action = action;
-            }
-        }
-    });
+    // The kinds that the show has something for, and the key's own.
+    let offered: Vec<(Kind, &str, Option<SoftKeyAction>)> = (Kind::ALL.into_iter())
+        .map(|(choice, label)| (choice, label, choice.first(show)))
+        .filter(|(choice, _, first)| first.is_some() || *choice == kind)
+        .collect();
+    let labels: Vec<&str> = offered.iter().map(|(_, label, _)| *label).collect();
+    let picked = offered.iter().position(|(choice, ..)| *choice == kind);
+    if let Some(index) = choice(ui, &labels, picked, true)
+        && let Some((_, _, Some(action))) = offered.get(index).copied()
+    {
+        cx.view.soft_keys.owner = owner_of(show, &action);
+        draft.action = action;
+    }
     ui.add_space(space::S6);
     target_picker(ui, cx, show, draft, kind);
     ui.add_space(space::S8);
@@ -817,51 +887,9 @@ fn count_u32(count: usize) -> u32 {
 /// or a fixed value, the object then its parameter (and value); a scene
 /// step; a scene; a strip or group to mix; a DCA to spill; a source.
 fn target_picker(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, draft: &mut SoftKey, kind: Kind) {
-    let rows = |ui: &mut Ui, salt: &str, add: &mut dyn FnMut(&mut Ui)| {
-        egui::ScrollArea::vertical()
-            .id_salt(("soft-key-target", salt))
-            .max_height(LINE * 6.0)
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                add(ui);
-            });
-    };
     match kind {
-        Kind::Toggle | Kind::SetTo => {
-            let current = owner_of(show, &draft.action);
-            let picked = cx.view.soft_keys.owner.or(current);
-            rows(ui, "owners", &mut |ui| {
-                for (owner, label) in owners(show) {
-                    if list_row(ui, &label, "", picked == Some(owner), true).clicked() {
-                        cx.view.soft_keys.owner = Some(owner);
-                        if let Some(first) = targets(show, owner, kind).first() {
-                            draft.action = SoftKeyAction::Control(*first);
-                        }
-                    }
-                }
-            });
-            let Some(owner) = picked else { return };
-            ui.add_space(space::S6);
-            rows(ui, "params", &mut |ui| {
-                let targets = targets(show, owner, kind);
-                if targets.is_empty() {
-                    let what = if kind == Kind::Toggle {
-                        "No switch here."
-                    } else {
-                        "No fixed value here."
-                    };
-                    text(ui, what, Role::Body, Token::Dim);
-                }
-                for control in targets {
-                    let label = capitalized(action_text(show, &control));
-                    let on = draft.action == SoftKeyAction::Control(control);
-                    if list_row(ui, &label, "", on, true).clicked() {
-                        draft.action = SoftKeyAction::Control(control);
-                    }
-                }
-            });
-        }
-        Kind::Step => rows(ui, "steps", &mut |ui| {
+        Kind::Toggle | Kind::SetTo => control_picker(ui, cx, show, draft, kind),
+        Kind::Step => target_rows(ui, "steps", &mut |ui| {
             for step in SceneStep::ALL {
                 let action = SoftKeyAction::Control(MidiAction::Scene(step));
                 if list_row(ui, step_word(step), "", draft.action == action, true).clicked() {
@@ -869,7 +897,7 @@ fn target_picker(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, draft: &mut SoftKey,
                 }
             }
         }),
-        Kind::Recall => rows(ui, "scenes", &mut |ui| {
+        Kind::Recall => target_rows(ui, "scenes", &mut |ui| {
             for scene in &show.scenes {
                 let action = SoftKeyAction::Control(MidiAction::RecallScene(scene.id));
                 let label = format!("{:>3}  {}", scene.number, scene.name);
@@ -878,7 +906,7 @@ fn target_picker(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, draft: &mut SoftKey,
                 }
             }
         }),
-        Kind::Mix => rows(ui, "mixes", &mut |ui| {
+        Kind::Mix => target_rows(ui, "mixes", &mut |ui| {
             for (item, label) in mix_items(show) {
                 let action = SoftKeyAction::Mix(item);
                 if list_row(ui, &label, "", draft.action == action, true).clicked() {
@@ -886,7 +914,7 @@ fn target_picker(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, draft: &mut SoftKey,
                 }
             }
         }),
-        Kind::Spill => rows(ui, "dcas", &mut |ui| {
+        Kind::Spill => target_rows(ui, "dcas", &mut |ui| {
             for dca in &show.dcas {
                 let action = SoftKeyAction::Spill(dca.id);
                 if list_row(ui, &dca.name, "", draft.action == action, true).clicked() {
@@ -894,22 +922,212 @@ fn target_picker(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, draft: &mut SoftKey,
                 }
             }
         }),
+        // A key of an older show keeps All to A or B until it is changed.
         Kind::Sources => {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = space::S4;
-                for (label, side) in [("All to A", SourceSide::A), ("All to B", SourceSide::B)] {
-                    let action = SoftKeyAction::AllSources(side);
-                    if toggle(ui, label, true, draft.action == action, Token::Text, None).clicked()
-                    {
-                        draft.action = action;
-                    }
+            note(
+                ui,
+                "Opens the virtual soundcheck panel; while it is on, returns to live.",
+                Token::Dim,
+            );
+            if let SoftKeyAction::AllSources(side) = draft.action {
+                let side = if side == SourceSide::A { "A" } else { "B" };
+                note(
+                    ui,
+                    &format!("This key puts channels on source {side}, as before."),
+                    Token::Dim,
+                );
+                if toggle(ui, "Use virtual soundcheck", true, false, Token::Text, None).clicked() {
+                    draft.action = SoftKeyAction::Soundcheck;
                 }
-            });
+            }
         }
         Kind::ClearSolo => note(
             ui,
             "Clears every solo, as Clear solo on the cue column.",
             Token::Dim,
         ),
+        Kind::Lock => note(
+            ui,
+            "Locks this screen, with the PIN set in Setup, if any. Each UI locks on its own; a hardware surface ignores the key.",
+            Token::Dim,
+        ),
+    }
+}
+
+/// A scroll list of at most six rows for one step of the target picker:
+/// six touch-size rows in touch mode.
+fn target_rows(ui: &mut Ui, salt: &str, add: &mut dyn FnMut(&mut Ui)) {
+    let row = crate::theme::Density::of(ui.ctx()).row().max(LINE);
+    egui::ScrollArea::vertical()
+        .id_salt(("soft-key-target", salt))
+        .min_scrolled_height(row * 6.0)
+        .max_height(row * 6.0)
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            add(ui);
+        });
+}
+
+/// The target of a toggle or a fixed value: the object, then its switch or
+/// its parameter and value.
+fn control_picker(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, draft: &mut SoftKey, kind: Kind) {
+    let picked = cx
+        .view
+        .soft_keys
+        .owner
+        .or_else(|| owner_of(show, &draft.action));
+    let current = match draft.action {
+        SoftKeyAction::Control(control) => Some(control),
+        _ => None,
+    };
+    let label = |control: &MidiAction| capitalized(action_text(show, control));
+    let toggle = kind == Kind::Toggle;
+    match control_rows(ui, show, (picked, toggle, current), &label, &|_| true) {
+        Some(ControlPick::Owner(owner, first)) => {
+            cx.view.soft_keys.owner = Some(owner);
+            if let Some(first) = first {
+                draft.action = SoftKeyAction::Control(first);
+            }
+        }
+        Some(ControlPick::Control(control)) => draft.action = SoftKeyAction::Control(control),
+        None => {}
+    }
+}
+
+/// What a click in [`control_rows`] picked.
+pub(crate) enum ControlPick {
+    /// An object, and its first switch or fixed value, if any.
+    Owner(Owner, Option<MidiAction>),
+    /// A switch or a fixed value.
+    Control(MidiAction),
+}
+
+/// The rows of a toggle (`toggle`) or a fixed value: the objects that have
+/// one that `allowed` takes, then for
+/// the `picked` object its switches or its parameters and values, each
+/// named by `label`, those that `allowed` takes; `current` is lit. The
+/// soft key editor and the actions of a scene share it.
+pub(crate) fn control_rows(
+    ui: &mut Ui,
+    show: &Show,
+    (picked, toggle, current): (Option<Owner>, bool, Option<MidiAction>),
+    label: &dyn Fn(&MidiAction) -> String,
+    allowed: &dyn Fn(&MidiAction) -> bool,
+) -> Option<ControlPick> {
+    let kind = if toggle { Kind::Toggle } else { Kind::SetTo };
+    let mut pick = None;
+    // An object with nothing that `allowed` takes is not offered.
+    let first = |owner: Owner| (targets(show, owner, kind).into_iter()).find(|c| allowed(c));
+    let all: Vec<(Owner, String)> = (owners(show).into_iter())
+        .filter(|(owner, _)| first(*owner).is_some())
+        .collect();
+    target_rows(ui, "owners", &mut |ui| {
+        // A heading over each kind of object.
+        let mut heading = "";
+        for (owner, name) in &all {
+            let kind_name = match owner {
+                Owner::Group(GroupRef::Dca(_)) => "DCAs",
+                Owner::Group(GroupRef::Mute(_)) => "Mute groups",
+                Owner::Strip(StripRef::Channel(_)) => "Channels",
+                Owner::Strip(StripRef::Bus(_)) => "Buses",
+                Owner::Cue(_) => "Cue buses",
+            };
+            if kind_name != heading {
+                heading = kind_name;
+                text(ui, kind_name, Role::Label, Token::Dim);
+            }
+            if list_row(ui, name, "", picked == Some(*owner), true).clicked() {
+                pick = Some(ControlPick::Owner(*owner, first(*owner)));
+            }
+        }
+    });
+    let owner = picked?;
+    ui.add_space(space::S6);
+    // Which object the states below are of.
+    if let Some((_, name)) = all.iter().find(|(o, _)| *o == owner) {
+        text(ui, format!("States of {name}"), Role::Label, Token::Dim);
+    }
+    target_rows(ui, "params", &mut |ui| {
+        let targets: Vec<MidiAction> = (targets(show, owner, kind).into_iter())
+            .filter(|control| allowed(control))
+            .collect();
+        if targets.is_empty() {
+            let what = if toggle {
+                "No switch here."
+            } else {
+                "No fixed value here."
+            };
+            text(ui, what, Role::Body, Token::Dim);
+        }
+        for control in targets {
+            if list_row(ui, &label(&control), "", current == Some(control), true).clicked() {
+                pick = Some(ControlPick::Control(control));
+            }
+        }
+    });
+    pick
+}
+
+#[cfg(test)]
+mod tests {
+    use lambda_model::{ClockSource, SampleRate, ShowId};
+
+    use super::*;
+
+    /// Finding U10 (round 7): Cue B is an owner of soft key and scene
+    /// action targets, with the same controls as Cue A, and a Cue B target
+    /// names Cue B as its owner.
+    #[test]
+    fn cue_b_is_an_owner_with_the_controls_of_cue_a() {
+        let show = Show::new(
+            ShowId::generate(),
+            "T",
+            SampleRate::Hz48000,
+            ClockSource::Tunnel,
+        );
+        let owners: Vec<Owner> = owners(&show).into_iter().map(|(owner, _)| owner).collect();
+        assert!(owners.contains(&Owner::Cue(CueId::B)));
+        let toggles = targets(&show, Owner::Cue(CueId::B), Kind::Toggle);
+        assert_eq!(
+            toggles.len(),
+            targets(&show, Owner::Cue(CueId::A), Kind::Toggle).len()
+        );
+        let first = SoftKeyAction::Control(toggles[0]);
+        assert_eq!(owner_of(&show, &first), Some(Owner::Cue(CueId::B)));
+    }
+
+    /// Finding D6 (pass 8): the picker lists no object that has no target
+    /// that `allowed` takes, such as a cue bus for a scene action that
+    /// refuses every cue switch.
+    #[test]
+    fn an_object_with_nothing_allowed_is_not_offered() {
+        let show = Show::new(
+            ShowId::generate(),
+            "T",
+            SampleRate::Hz48000,
+            ClockSource::Tunnel,
+        );
+        let not_cue = |control: &MidiAction| {
+            !matches!(
+                owner_of(&show, &SoftKeyAction::Control(*control)),
+                Some(Owner::Cue(_))
+            )
+        };
+        let painted = |allowed: &dyn Fn(&MidiAction) -> bool| {
+            let ctx = egui::Context::default();
+            crate::theme::Density::Mouse.install(&ctx);
+            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                control_rows(ui, &show, (None, true, None), &|_| String::new(), allowed);
+            });
+            (output.shapes.into_iter())
+                .filter_map(|clipped| match clipped.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(painted(&|_| true).iter().any(|text| text == "Cue A"));
+        let rows = painted(&not_cue);
+        assert!(!rows.iter().any(|text| text.starts_with("Cue")), "{rows:?}");
     }
 }

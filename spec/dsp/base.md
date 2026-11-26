@@ -184,7 +184,9 @@ inaudible. There is no exponential time constant or hidden attack/release.
 
 `y[n] = x[n]` when normal, and `y[n] = -x[n]` when inverted. Left and right
 are independent. Polarity changes are immediate; they can click on nonzero
-audio. They are deliberately not represented as a gain ramp or delay.
+audio. They are deliberately not represented as a gain ramp or delay. The
+engine's strips crossfade a polarity change ([Engine
+switches](#engine-switches)); this operation and `Base` do not.
 
 ### Alignment delay
 
@@ -438,7 +440,8 @@ switch, for every post-fader send to it: on (the default), the send reads
 the panned tap; off, it reads the post-fader tap before pan and the rule of
 a pre-fader tap applies (only the send's own pan or balance). A mono bus
 keeps follow pan on; it reads the tap before pan anyway. A change of the
-send tap or of follow pan takes effect on the next frame.
+send tap or of follow pan dips the send ([Engine
+switches](#engine-switches)).
 
 A send reads its tap. A tap before the mute (pre-insert or pre-fader) then passes the
 sending strip's mute gain: the same 5 ms ramp value `M[n]` that the strip's
@@ -474,8 +477,8 @@ the tap that it reads. The pre-fader and post-fader taps have the strip's
 latency; the pre-insert tap has the strip's input latency (0 for a channel,
 the arrival latency of its own sources for a bus). So a pre-insert source
 gets a longer delay. A source keeps the delay of both taps; a change of
-its send tap between taps of different latency changes the delay with the
-5 ms tap crossfade of [Alignment delay](#alignment-delay).
+its send tap starts the delay of the new tap empty, inside the dip of
+[Engine switches](#engine-switches).
 
 The mute does not change three readers of the pre-fader tap: PFL on the
 cue bus, the strip's pre-fader meter, and a channel direct output (at its
@@ -488,8 +491,14 @@ A bus output plays the bus's output signal: the post-fader tap before pan
 for a mono bus (its pan has no effect on its output), the panned tap for a
 stereo bus. The output compensation delay follows.
 
-The cue bus is stereo. While any strip is soloed, it is the sum of the
-soloed strips, in strip order, with `sum_into` at unity gain:
+A show has two cue buses, Cue A and Cue B, so that two operators (front
+of house and monitors) each solo on their own bus. Each has its own
+output patch, monitor values, idle source, external input and solo state
+per strip; everything below holds for each one alone. An engine computes a
+cue bus only while an output plays it.
+
+A cue bus is stereo. While any strip is soloed on it, it is the sum of
+the soloed strips, in strip order, with `sum_into` at unity gain:
 
 | Solo | Signal |
 | --- | --- |
@@ -500,12 +509,14 @@ soloed strips, in strip order, with `sum_into` at unity gain:
 With no solo, the cue bus is a copy of its idle source (a bus output
 signal, mono to both sides) or silence. Each cue source passes through its
 own cue compensation delay first. A solo never changes a bus or a bus
-output.
+output. A solo that starts, ends or changes between PFL and AFL, and the
+change between the idle source and the solos, fade ([Engine
+switches](#engine-switches)).
 
 The monitor section acts in this order:
 
-1. **PFL trim**, on each PFL source after its cue compensation delay and
-   before `sum_into`: a stereo-linked `GainStage` (−24 to 0 dB, default
+1. **PFL trim**, on each PFL source before its solo gate and its cue
+   compensation delay: a stereo-linked `GainStage` (−24 to 0 dB, default
    0 dB, the 10 ms gain ramp), `y = F(x*G[n])`. One ramp serves every PFL
    source: it advances once per frame, also while no strip is soloed. AFL
    sources and the idle source do not pass it. While it is settled at
@@ -519,18 +530,120 @@ The monitor section acts in this order:
 4. **Dim**: a stereo-linked `GainStage` at the dim level (−40 to 0 dB,
    default −20 dB) while dim acts and 0 dB while not, with the 10 ms gain
    ramp. Dim acts while the Dim switch is on, or while talkback is on with
-   its dim option set ([generator.md](generator.md), "Dim on talkback").
-   A change of the dim level while dim acts ramps to the new level. While
-   it is settled at unity, the step does nothing.
+   its dim option set and the client that talks uses this cue bus
+   ([generator.md](generator.md), "Dim on talkback"). A change of the dim
+   level while dim acts ramps to the new level. While it is settled at
+   unity, the step does nothing.
+5. **Output delay**: each side passes an `AlignmentDelay` of 0 to 680 ms
+   (the bus delay of [Alignment delay](#alignment-delay): whole samples,
+   the 5 ms tap crossfade on a change), after the cue meter. It is the
+   operator's offset that aligns headphones or a wedge with the PA at the
+   mix position, not compensation. At 0 it passes the samples unchanged.
+
+Between the key listen stage of [Engine switches](#engine-switches) and
+mono, the **external input** (two backend inputs, not show channels: a
+second console's cue, a comms feed or a reference player) joins the bus,
+with no compensation delay:
+
+`bus += F(x * round_f32(G[n] * M[n]))`, where `G` is its level (a
+stereo-linked `GainStage`, −inf to +10 dB, the 10 ms gain ramp) and `M`
+its on gate (the 5 ms mute ramp). Off and settled at zero, it adds
+nothing. An input that the backend does not have plays nothing.
 
 So a show with every monitor value at its default gives the cue bus of
 the rules above, bit for bit.
 
 The solo mode is the engine's rule, not a DSP stage. In additive mode
 solos add up. In exclusive mode, when a parameter set turns a solo on,
-the engine also turns every other solo off in the same commit, for every
-sender (a client, MIDI, OSC). A clear request turns every solo off in one
-commit.
+the engine also turns every other solo of that cue bus off in the same
+commit, for every sender (a client, MIDI, OSC). A clear request turns
+every solo of the sender's cue bus off in one commit.
+
+### Solo in place and input priority
+
+Both are engine rules on the control side; neither is a DSP stage, and
+neither is in scenes.
+
+- **Solo in place** (SIP) is a switch of a cue bus that the operator
+  arms. While it is armed and a channel is soloed on that bus, every
+  other channel that is not solo-safe is muted: the mute folds into the
+  channel's acting mute as a mute group does, so it uses the 5 ms mute
+  ramp and the channel's own mute value does not change. When the last
+  channel solo ends, or SIP is disarmed, the acting mutes return to the
+  show's values. A bus solo stays a cue solo, and SIP never mutes a bus.
+  A channel can be solo-safe; buses (FX returns among them) are never
+  muted. The engine clears the switch in a show that it loads or starts
+  with, and turns off the solos of a client that goes while SIP is
+  armed on their cue bus.
+
+  One cue bus at a time holds SIP: the main mix has one audience, so one
+  operator decides what it hears. While one cue bus has SIP armed, a set
+  that arms it on the other is refused (`SoloInPlaceHeld`, naming the
+  cue bus that holds it); disarm it there first. Only the solos of the
+  holder count: a channel soloed on the other cue bus is muted like any
+  other channel, and the other cue bus's solos stay cue solos. So two
+  operators can never mute the whole mix between them.
+- **Input priority** is a switch of a cue bus: while it is on and a
+  channel is soloed on that bus, every bus solo of that bus is held: the
+  bus's cue source plays as if its solo were off (it fades out as a solo
+  that ends). When the last channel solo ends, the held bus solos fade
+  back in. The solo states in the show do not change.
+
+
+## Engine switches
+
+*Added 25 November 2026.* No parameter change of an engine strip, send or
+the cue bus steps the audio. Gains, positions, the stereo mode, delays and
+the insert bypass have their own ramps or crossfades above. Each switch
+below fades with the 5 ms length `Nfade` of the alignment tap crossfade
+(240 frames at 48 kHz, 480 at 96 kHz). A "block start" is the first frame
+of an engine block; an engine without blocks uses the next frame.
+
+- **Source side** (A or B) of a channel: the input crossfades from the old
+  side to the new side with the arithmetic and the queue rule of the
+  alignment tap crossfade ([Alignment delay](#alignment-delay)): `u` is the
+  old side's input sample and `v` the new side's. A side with no input
+  patch reads silence, so a change to or from it fades out or in. Settled,
+  the input passes unchanged.
+- **Polarity** of a strip side: the same crossfade from `u` (the sample
+  with the old sign) to `v = -u` (the new sign), so the sample passes
+  through zero. Settled, it is the sign reversal of [Polarity](#polarity).
+- **Send tap and follow pan**: the send dips. A route gate (the 5 ms mute
+  ramp, stereo-linked) acts after the compensation delay together with the
+  on/off gate, `y = F(x * round_f32(M_on * M_route))`. A change of the tap,
+  or of follow pan for a post-fader send, closes the route gate. At the
+  first block start with the gate at zero, the send takes the new tap and
+  follow pan, its compensation delay is cleared and set to the new tap's
+  delay `D`, and the gate stays at zero for `D` frames, then opens. So the
+  send falls over 5 ms, waits for its delay to fill, and rises over 5 ms.
+  A follow pan change does not touch a pre-fader send.
+- **Solo**: each strip's cue source has a solo gate (the 5 ms mute ramp,
+  stereo-linked) after the PFL trim and before its cue compensation delay.
+  At a block start: a solo that starts clears the delay and opens the gate
+  from zero; a solo that ends, or a change between PFL and AFL, closes the
+  gate on the old tap. A change between PFL and AFL takes the new tap at
+  the first block start with the gate at zero, and opens it. A solo that
+  ends is summed until its delay holds only silence.
+- **Idle source**: a gate (the 5 ms mute ramp) after its cue compensation
+  delay closes while any strip is soloed and opens when none is, so the
+  idle source and the solos crossfade. A change of the idle source (to
+  another bus, to silence or from it) closes the gate on the old source
+  before the change takes effect; the new source's delay starts empty, and
+  the gate opens from zero once the delay is full. So the change dips
+  over 5 ms out and 5 ms in, with no step.
+- **Key listen** (the filtered key of one instance in place of the solos
+  and the idle source, on the cue bus of the client that asks): each cue
+  bus has its own listen. The sum of its solos and its idle source passes
+  a gate that closes while a listen is asked for on that bus; the key
+  passes a gate that opens while the listen that runs is the one asked
+  for. A listen that ends or moves to another instance closes its gate
+  first; the next one runs after that gate is at zero. Both cue buses may
+  listen to the same instance: each plays the same key.
+- **External input** of a cue bus: its on gate (the 5 ms mute ramp)
+  above.
+- **Solo in place**: the mutes fade with the 5 ms mute ramp of
+  [Mute](#mute).
+
 
 ## Bus formats
 

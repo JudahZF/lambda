@@ -269,8 +269,8 @@ fn removing_an_object_removes_the_keys_that_name_it() {
 fn documents_leave_out_an_empty_soft_key_list() {
     let plain = example_show();
     assert!(plain.soft_keys.is_empty());
-    // map(17): keys 0 to 16.
-    assert_eq!(cbor::encode(&plain)[0], 0xb1);
+    // map(18): keys 0 to 16 and the scene data.
+    assert_eq!(cbor::encode(&plain)[0], 0xb2);
     assert_eq!(load_show(&cbor::encode(&plain)), Ok(plain));
 
     let mut show = example_show();
@@ -288,7 +288,7 @@ fn documents_leave_out_an_empty_soft_key_list() {
     ];
     show.validate().unwrap();
     let bytes = cbor::encode(&show);
-    // map(18): keys 0 to 16, and 20.
-    assert_eq!(bytes[0], 0xb2);
+    // map(19): keys 0 to 16, key 20 and the scene data.
+    assert_eq!(bytes[0], 0xb3);
     assert_eq!(load_show(&bytes), Ok(show));
 }

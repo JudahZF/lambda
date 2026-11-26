@@ -13,13 +13,13 @@
 //! ([`Mirror::watch_picture`]), it keeps one picture request in flight
 //! ([`Shown::picture`]), and stops them ([`Shown::stop`]) after a frame
 //! that shows none. Screens read
-//! [`Session::mirror`] and send requests with [`Session::request`] and
-//! [`Session::transact`].
+//! [`Session::mirror`] and send requests with [`Session::request`],
+//! [`Session::transact`] and [`Session::change`].
 
-use lambda_model::{Edit, FxId, LoudnessTap, MidiPattern, Strip, StripRef};
+use lambda_model::{CueId, Edit, FxId, LoudnessTap, MidiPattern, ParamSet, Strip, StripRef};
 use lambda_protocol::{
-    ClientHello, ClientMessage, ClientToken, EditorMode, EngineMessage, PROTOCOL_VERSION, Request,
-    RequestId, Response, SpectrumTap, StateMode, Subscribe, Transaction,
+    ClientHello, ClientMessage, ClientToken, EditorMode, EngineMessage, PROTOCOL_VERSION,
+    RefusalReason, Request, RequestId, Response, SpectrumTap, StateMode, Subscribe, Transaction,
 };
 
 use crate::connect::ConnectError;
@@ -35,6 +35,9 @@ pub struct Session {
     mirror: Mirror,
     next_id: u32,
     greeted: bool,
+    /// The link's open count when this session last looked
+    /// ([`EngineLink::opens`]).
+    opens: u32,
     /// The meters of the last subscription.
     metered: Option<Metered>,
     /// What an effect view asked to meter in the last frame.
@@ -66,6 +69,7 @@ struct Metered {
     listen: Option<FxId>,
     loudness: bool,
     goniometer: Option<LoudnessTap>,
+    cue_bus: CueId,
 }
 
 impl Session {
@@ -78,6 +82,7 @@ impl Session {
             mirror: Mirror::default(),
             next_id: 1,
             greeted: false,
+            opens: 0,
             metered: None,
             watch: None,
             goniometer: None,
@@ -98,8 +103,17 @@ impl Session {
         self.link.state()
     }
 
-    /// Why the link failed, if it did.
+    /// Why the link failed, if it did. A hello refused for the version,
+    /// by the engine or by this client, is a failure of the link too: the
+    /// Connect screen shows it.
     pub fn link_failure(&self) -> Option<ConnectError> {
+        let version = matches!(
+            self.mirror.notice(),
+            Some(Notice::Refused(RefusalReason::UnsupportedVersion))
+        );
+        if version {
+            return Some(ConnectError::Version);
+        }
         self.link.failure()
     }
 
@@ -130,12 +144,24 @@ impl Session {
     }
 
     /// Talks to the engine. Call once per frame with the UI time in
-    /// seconds.
-    pub fn pump(&mut self, now: f64) {
+    /// seconds. Returns true when the link dropped in this call.
+    pub fn pump(&mut self, now: f64) -> bool {
+        let mut dropped = false;
         self.watch = self.mirror.take_watch();
         self.listen = self.mirror.take_listen();
         self.goniometer = self.mirror.take_goniometer_watch();
         let connected = self.link.state() == LinkState::Connected;
+        // A link that opened again since the last call is a new link,
+        // also when this call never saw it closed.
+        let opens = self.link.opens();
+        if opens != self.opens {
+            self.opens = opens;
+            if self.greeted {
+                self.greeted = false;
+                self.mirror.disconnected();
+                dropped = true;
+            }
+        }
         if connected && !self.greeted {
             let hello = ClientHello {
                 version: PROTOCOL_VERSION,
@@ -147,6 +173,7 @@ impl Session {
         } else if !connected && self.greeted {
             self.greeted = false;
             self.mirror.disconnected();
+            dropped = true;
         }
         while let Some(message) = self.link.poll() {
             if let EngineMessage::Midi(pattern) = message {
@@ -165,6 +192,7 @@ impl Session {
         }
         self.ask_picture();
         self.send_install();
+        dropped
     }
 
     /// Starts to send `installer` to the host's VM, in place of one that
@@ -310,6 +338,22 @@ impl Session {
         Ok(id)
     }
 
+    /// Sends a request; `done` becomes the notice when the engine answers
+    /// that it committed it, or that it was done.
+    ///
+    /// # Errors
+    ///
+    /// [`LinkClosed`] when the link is not connected.
+    pub fn request_noted(
+        &mut self,
+        request: Request,
+        done: Notice,
+    ) -> Result<RequestId, LinkClosed> {
+        let id = self.request(request)?;
+        self.mirror.note_when_done(id, done);
+        Ok(id)
+    }
+
     /// Sends a transaction based on the mirror's revision.
     ///
     /// # Errors
@@ -320,6 +364,43 @@ impl Session {
             base: self.mirror.revision(),
             edits,
         }))
+    }
+
+    /// Sends edits and parameter sets as one request that the engine
+    /// commits or refuses as a whole: a transaction, parameter sets, or
+    /// both as `Request::Changes`. `done` becomes the notice when the
+    /// engine commits it. With neither edits nor sets, `done` shows at
+    /// once and nothing goes.
+    ///
+    /// # Errors
+    ///
+    /// [`LinkClosed`] when the link is not connected.
+    pub fn change(
+        &mut self,
+        edits: Vec<Edit>,
+        sets: Vec<ParamSet>,
+        done: Option<Notice>,
+    ) -> Result<(), LinkClosed> {
+        let transaction = Transaction {
+            base: self.mirror.revision(),
+            edits,
+        };
+        let request = match (transaction.edits.is_empty(), sets.is_empty()) {
+            (true, true) => {
+                if let Some(done) = done {
+                    self.mirror.note(done);
+                }
+                return Ok(());
+            }
+            (false, true) => Request::Transaction(transaction),
+            (true, false) => Request::Set(sets),
+            (false, false) => Request::Changes { transaction, sets },
+        };
+        let id = self.request(request)?;
+        if let Some(done) = done {
+            self.mirror.note_when_done(id, done);
+        }
+        Ok(())
     }
 
     /// The meters to subscribe to: every strip of the show, sorted, the
@@ -351,6 +432,7 @@ impl Session {
                 .filter(|_| support.is_some_and(|support| support.cue_and_outputs)),
             loudness: self.loudness_support(),
             goniometer: self.goniometer.filter(|_| self.loudness_support()),
+            cue_bus: self.mirror.cue_bus(),
         }
     }
 
@@ -374,7 +456,9 @@ impl Session {
             listen: metered.listen,
             loudness: metered.loudness,
             goniometer: metered.goniometer,
+            cue_bus: metered.cue_bus,
         };
+
         if self.request(Request::Subscribe(subscribe)).is_ok() {
             self.metered = Some(metered);
         }

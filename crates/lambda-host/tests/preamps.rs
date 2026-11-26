@@ -190,6 +190,10 @@ fn start(root: &DataRoot, device: &FakePreamps) -> (Host, Server, TestClient<Rem
         Err(RemoteError::PairingRequired)
     ));
     let code = server.recv_pairing_timeout(support::TIMEOUT).unwrap().code;
+    // The operator gives the code full access in the prompt.
+    server
+        .set_pairing_access(lambda_protocol::Access::Full)
+        .unwrap();
     let link = RemoteLink::connect(address, Some(code), "Operator", &store).unwrap();
     let (client, _) = TestClient::hello(link);
     (host, server, client)

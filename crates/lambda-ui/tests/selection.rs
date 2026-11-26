@@ -26,7 +26,7 @@ fn tile(painted: &[Painted], name: &str) -> Pos2 {
 fn faders(painted: &[Painted]) -> Vec<Pos2> {
     let mut points: Vec<Pos2> = painted
         .iter()
-        .filter(|line| line.text == "60")
+        .filter(|line| line.text == "-60")
         .map(|line| Pos2::new(line.rect.right() + 12.0, line.rect.center().y - 20.0))
         .collect();
     points.sort_by(|a, b| a.x.total_cmp(&b.x));
@@ -139,11 +139,11 @@ fn m_mutes_every_selected_strip_in_one_request() {
     assert!(fake.show().channels.iter().all(|channel| channel.mute));
 }
 
-/// In a bus's mix, the first move of one selected strip's send fader adds
-/// the missing sends of every selected strip in one transaction, and they
-/// end at the same level.
+/// In a bus's mix, "+ Send" on one selected strip adds the missing sends
+/// of every selected strip in one transaction, and they end at the same
+/// level, Off.
 #[test]
-fn a_ganged_send_move_adds_the_missing_sends_in_one_transaction() {
+fn plus_send_adds_the_missing_sends_of_the_selection_in_one_transaction() {
     let fake = FakeLink::new(demo_show());
     let mut ui = Harness::new(&fake);
     ui.frames(4);
@@ -152,7 +152,16 @@ fn a_ganged_send_move_adds_the_missing_sends_in_one_transaction() {
     ui.app.view_mut().select(StripRef::Channel(VOX));
     ui.app.view_mut().toggle_selected(LayerItem::Channel(KEYS));
     let vox = faders(&painted)[1];
-    ui.drag(vox, vox - Vec2::new(0.0, 200.0), 12, false);
+    let plus = (painted.iter())
+        .filter(|line| line.text == "+ Send")
+        .min_by(|a, b| {
+            (a.rect.center().x - vox.x)
+                .abs()
+                .total_cmp(&(b.rect.center().x - vox.x).abs())
+        })
+        .map(|line| line.rect.center())
+        .expect("Vox shows + Send");
+    ui.click(plus);
     ui.frames(3);
     let adds: Vec<Vec<StripRef>> = fake
         .history()
@@ -184,12 +193,9 @@ fn a_ganged_send_move_adds_the_missing_sends_in_one_transaction() {
             .map(|send| send.level_db)
             .expect("the send exists")
     };
-    assert!(level(1) > f32::NEG_INFINITY);
     assert!(
-        (level(1) - level(2)).abs() < 1e-3,
-        "{} {}",
-        level(1),
-        level(2)
+        level(1) == f32::NEG_INFINITY && level(2) == f32::NEG_INFINITY,
+        "both start at Off"
     );
 }
 
@@ -215,4 +221,110 @@ fn esc_clears_the_extra_selection_before_it_ends_the_mix() {
     ui.frame(vec![escape]);
     assert_eq!(ui.app.view_mut().mix, None);
     assert_eq!(ui.app.view_mut().selected, Some(StripRef::Channel(KICK)));
+}
+
+/// "+ Send" on a strip of a selection adds the missing sends only: a
+/// selected strip whose send to the mix exists keeps its level, and no
+/// parameter set goes with the add.
+#[test]
+fn plus_send_never_changes_a_send_that_exists() {
+    let mut show = demo_show();
+    show.channels[0].sends[1].level_db = -10.0;
+    let fake = FakeLink::new(show);
+    let mut ui = Harness::new(&fake);
+    ui.frames(4);
+    ui.app.view_mut().toggle_mix(StripRef::Bus(MON));
+    ui.app.view_mut().select(StripRef::Channel(VOX));
+    ui.app.view_mut().toggle_selected(LayerItem::Channel(KICK));
+    let painted = ui.frames(2);
+    let vox = faders(&painted)[1];
+    let plus = (painted.iter())
+        .filter(|line| line.text == "+ Send")
+        .min_by(|a, b| {
+            (a.rect.center().x - vox.x)
+                .abs()
+                .total_cmp(&(b.rect.center().x - vox.x).abs())
+        })
+        .map(|line| line.rect.center())
+        .expect("Vox shows + Send");
+    let before = fake.history().len();
+    ui.click(plus);
+    ui.frames(3);
+    let changes: Vec<Change> = (fake.history().into_iter().skip(before))
+        .map(|delta| delta.change)
+        .collect();
+    assert!(
+        matches!(&changes[..], [Change::Edits(edits)] if matches!(
+            &edits[..],
+            [Edit::AddSend { from: StripRef::Channel(from), .. }] if *from == VOX
+        )),
+        "one AddSend for Vox and nothing else: {changes:?}"
+    );
+    let kick = fake.show().channels[0].sends[1].level_db;
+    assert!((kick + 10.0).abs() < 1e-3, "Kick stays at -10 dB: {kick}");
+}
+
+/// The `AddSend` pairs of every transaction after the first `from` deltas.
+fn adds_since(fake: &FakeLink, from: usize) -> Vec<Vec<(StripRef, lambda_model::BusId)>> {
+    (fake.history().into_iter().skip(from))
+        .filter_map(|delta| match delta.change {
+            Change::Edits(edits) => Some(
+                (edits.iter())
+                    .filter_map(|edit| match edit {
+                        Edit::AddSend { from, send } => Some((*from, send.bus)),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .collect()
+}
+
+/// In a channel's mix the columns are buses: "+ Send" adds that channel's
+/// sends to the selected buses, never a send of another selected channel.
+#[test]
+fn plus_send_in_a_channels_mix_acts_on_the_buses_that_show() {
+    use support::VERB;
+    for (selection, want) in [
+        // Two channels selected: Kick's mix adds Kick to Verb only.
+        (
+            vec![LayerItem::Channel(KICK), LayerItem::Channel(VOX)],
+            vec![(StripRef::Channel(KICK), VERB)],
+        ),
+        // Two buses selected: Kick's sends to both.
+        (
+            vec![LayerItem::Bus(VERB), LayerItem::Bus(MON)],
+            vec![
+                (StripRef::Channel(KICK), MON),
+                (StripRef::Channel(KICK), VERB),
+            ],
+        ),
+    ] {
+        let mut show = demo_show();
+        show.channels[0].sends.retain(|send| send.bus != MON);
+        let fake = FakeLink::new(show);
+        let mut ui = Harness::new(&fake);
+        ui.frames(4);
+        let view = ui.app.view_mut();
+        view.select(selection[0].strip().expect("a strip"));
+        view.toggle_selected(selection[1]);
+        view.toggle_mix(StripRef::Channel(KICK));
+        // Layer B holds the buses.
+        view.layer = 1;
+        let painted = ui.frames(2);
+        let plus = (painted.iter())
+            .filter(|line| line.text == "+ Send")
+            .map(|line| line.rect.center())
+            .next_back()
+            .expect("a bus column shows + Send");
+        let before = fake.history().len();
+        ui.click(plus);
+        ui.frames(3);
+        let mut adds = adds_since(&fake, before);
+        for pairs in &mut adds {
+            pairs.sort_by_key(|(_, bus)| *bus != MON);
+        }
+        assert_eq!(adds, [want]);
+    }
 }

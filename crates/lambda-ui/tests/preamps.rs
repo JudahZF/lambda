@@ -1,7 +1,9 @@
 //! The remote preamp part of the strip page and the mixer's gain readout,
 //! in each state: owner, not owner, offline, no preamp and a split input;
 //! the held press that phantom power needs, which a drag away cancels;
-//! and the "48 V differs" and "Not confirmed" states.
+//! the "48 V differs" and "Not confirmed" states; the gain drag's rate;
+//! and the mixer's preamp popover with the two linked preamps of a stereo
+//! channel.
 
 #![allow(clippy::float_cmp, reason = "the gains are exact device steps")]
 
@@ -9,7 +11,7 @@ mod support;
 
 use lambda_model::{
     ChannelId, Edit, InputPatch, IoChannel, Preamp, PreampId, PreampTarget, PreampValue,
-    PreampValues, Show, SourceSide, StripRef,
+    PreampValues, Show, SourceSide, StripRef, Width,
 };
 use lambda_protocol::{
     ClockReport, CompensationReport, GainSpan, HighPassRange, HostReport, InputOffset, InputReport,
@@ -119,6 +121,9 @@ fn report(state: Option<PreampValues>) -> HostReport {
         compensation: None,
         renderers: Vec::new(),
         drivers: Vec::new(),
+        recovery: None,
+        recall: None,
+        surface: Vec::new(),
     }
 }
 
@@ -381,4 +386,115 @@ fn a_compensated_input_shows_gain_offset_and_trim_and_clears() {
 
     let painted = open(&mut ui, KICK);
     assert!(!shows(&painted, "Compensation"), "input 1 has no offset");
+}
+
+/// The gains that the client set on `preamp`, in order.
+fn gains(fake: &FakeLink, preamp: PreampId) -> Vec<f32> {
+    (fake.history().iter())
+        .filter_map(|delta| match &delta.change {
+            lambda_model::Change::Edits(edits) => Some(edits.clone()),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|edit| match edit {
+            Edit::SetPreamp {
+                preamp: id,
+                value: PreampValue::Gain(db),
+            } if id == preamp => Some(db),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Review finding: gain was only − and +. A drag on the gain track moves
+/// the gain on the device's grid. It sends at most one value per 100 ms
+/// while it moves (not one per frame) and the last value on release.
+#[test]
+fn a_drag_on_the_gain_track_sends_grid_values_at_a_limited_rate() {
+    let fake = FakeLink::new(show());
+    fake.send_host(report(Some(VALUES)));
+    let mut ui = Harness::new(&fake);
+    let painted = open(&mut ui, KICK);
+    let minus = in_row(&painted, "Gain", "−");
+    let plus = in_row(&painted, "Gain", "+");
+    let from = minus + (plus - minus) / 2.0;
+    // 30 frames of 1/60 s: half a second of moves.
+    ui.drag(from, from + egui::Vec2::new(60.0, 0.0), 30, false);
+    ui.frames(2);
+    let sent = gains(&fake, STAGE_1);
+    assert!(
+        (2..=7).contains(&sent.len()),
+        "a few sends, not one per frame: {sent:?}"
+    );
+    let grid = offer().gain_steps();
+    assert!(sent.iter().all(|db| grid.contains(db)), "{sent:?}");
+    let last = fake.show().preamp(STAGE_1).unwrap().values.gain_db;
+    assert_eq!(sent.last(), Some(&last), "the release sends the last value");
+    assert!(last > VALUES.gain_db);
+}
+
+/// Review findings: the mixer could not change gain, and a stereo channel
+/// showed only its first preamp. A click on the mixer's gain reading of a
+/// stereo channel opens a popover with both preamps, linked: + moves both
+/// by one step in one transaction. Unlinked, + moves one.
+#[test]
+fn the_mixer_gain_opens_both_linked_preamps_of_a_stereo_channel() {
+    const LEFT: PreampId = PreampId(Uuid::from_u128(0xa3));
+    const RIGHT: PreampId = PreampId(Uuid::from_u128(0xa4));
+    let gain = |gain_db| PreampValues { gain_db, ..VALUES };
+    let mut show = show();
+    if let Some(keys) = show.channels.iter_mut().find(|channel| channel.id == KEYS) {
+        keys.width = Width::Stereo;
+    }
+    show.patch.inputs.push(InputPatch {
+        channel: KEYS,
+        side: SourceSide::A,
+        input: IoChannel(2),
+    });
+    for (id, input, db) in [(LEFT, 2, 30.6), (RIGHT, 3, 32.6)] {
+        show.preamps.push(Preamp {
+            id,
+            target: target(input),
+            values: gain(db),
+            link: Vec::new(),
+        });
+    }
+    show.validate().unwrap();
+    let fake = FakeLink::new(show);
+    let mut host = report(Some(VALUES));
+    for (input, db) in [(2, 30.6), (3, 32.6)] {
+        host.preamps.push(PreampReport {
+            target: target(input),
+            name: format!("Stage {}", input + 1),
+            inputs: vec![IoChannel(input)],
+            offer: offer(),
+            state: Some(gain(db)),
+            owner: true,
+            unconfirmed: Vec::new(),
+            phantom_differs: None,
+        });
+    }
+    fake.send_host(host);
+    let mut ui = Harness::new(&fake);
+    ui.frames(4);
+    let painted = ui.open(Screen::Mixer);
+    ui.click(find(&painted, "30.6").center());
+    let painted = ui.frames(2);
+    for words in ["Preamp L", "Preamp R", "Stage 3", "Stage 4", "Linked"] {
+        assert!(shows(&painted, words), "the popover lacks {words:?}");
+    }
+    let before = fake.history().len();
+    ui.click(in_row(&painted, "Gain", "+"));
+    ui.frames(2);
+    assert_eq!(fake.history().len(), before + 1, "one transaction");
+    let values = |id| fake.show().preamp(id).unwrap().values.gain_db;
+    assert_eq!((values(LEFT), values(RIGHT)), (31.6, 33.6));
+
+    let painted = ui.frames(1);
+    ui.click(find(&painted, "Linked").center());
+    let painted = ui.frames(2);
+    assert!(shows(&painted, "Link"));
+    ui.click(in_row(&painted, "Gain", "+"));
+    ui.frames(2);
+    assert_eq!((values(LEFT), values(RIGHT)), (32.6, 33.6));
 }

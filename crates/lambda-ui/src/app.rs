@@ -5,17 +5,18 @@
 //! work by pushing [`Command`]s into its [`Cx`]. The app sends them after
 //! the frame. So no screen holds the session while it draws.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use egui::{Align2, Color32, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use lambda_model::{
-    BusId, ChannelId, DcaId, DirectTap, Edit, FxId, FxKind, GroupRef, InsertSlot, IoChannel,
+    BusId, ChannelId, CueId, DcaId, DirectTap, Edit, FxId, FxKind, GroupRef, InsertSlot, IoChannel,
     LayerItem, MidiPattern, ModelError, OutputSource, ParamRef, ParamSet, ParamValue, PresetFx,
-    PresetId, SceneId, SendParam, Show, ShowId, SoftKeyId, SourceSide, StreamId, StripRef,
-    TemplateId,
+    PresetId, SceneId, Show, ShowId, SoftKeyId, SourceSide, StreamId, StripRef, TemplateId,
 };
 use lambda_protocol::{
-    ClientToken, EngineKind, PluginRequest, PresetRequest, Request, RequestId, ShowRequest,
+    ClientToken, EngineKind, HostRequest, PluginRequest, PresetRequest, Request, RequestId,
+    ShowRequest,
 };
 
 use crate::connect::Connector;
@@ -24,7 +25,7 @@ use crate::edits::{
     paste_insert, paste_sends, paste_strip, reset_insert, reset_strip,
 };
 use crate::install::Installer;
-use crate::link::{EngineLink, LinkState};
+use crate::link::{EngineLink, FileLink, LinkState};
 use crate::mirror::{Mirror, Notice};
 use crate::network::NetworkLink;
 use crate::screens;
@@ -36,12 +37,12 @@ use crate::screens::plugin::PluginView;
 use crate::screens::scenes::ScenesView;
 use crate::screens::setup::SetupView;
 use crate::screens::softkeys::SoftKeysView;
-use crate::screens::strip::{adding_send, rail_colour};
+use crate::screens::strip::rail_colour;
 use crate::session::Session;
-use crate::theme::widgets::{cancel_typing, galley, paint_text, pill, tabs, text, toggle};
-use crate::theme::{
-    self, BANNER, CONTROL, DOT, HAIRLINE, NAME_BAR, Role, TOP_BAR, Token, radius, space,
+use crate::theme::widgets::{
+    cancel_typing, focus_outline, galley, list_row, paint_text, pill, tabs, text, toggle,
 };
+use crate::theme::{self, BANNER, CONTROL, DOT, HAIRLINE, Role, TOP_BAR, Token, radius, space};
 
 /// A screen of the app. The head shows one tab per screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +58,8 @@ pub enum Screen {
     Patch,
     /// Scenes, recall scopes and recall safes.
     Scenes,
+    /// The host's recorder and player.
+    Recorder,
     /// Engine status, clock source and PTP, MIDI map and OSC.
     Setup,
     /// Tunnel routes into and out of the engine. Only with a
@@ -68,12 +71,13 @@ pub enum Screen {
 
 impl Screen {
     /// Every screen, in tab order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Mixer,
         Self::Strip,
         Self::Meters,
         Self::Patch,
         Self::Scenes,
+        Self::Recorder,
         Self::Setup,
         Self::Network,
         Self::Connect,
@@ -87,6 +91,7 @@ impl Screen {
             Self::Meters => "Meters",
             Self::Patch => "Patch",
             Self::Scenes => "Scenes",
+            Self::Recorder => "Recorder",
             Self::Setup => "Setup",
             Self::Network => "Network",
             Self::Connect => "Connect",
@@ -122,6 +127,9 @@ pub enum Overlay {
     /// A new channel direct output: the tap, then the channel. The channel
     /// opens the [`Overlay::OutputPicker`] of that direct output.
     AddDirect(DirectTap),
+    /// A new tie line: the input, which opens the [`Overlay::OutputPicker`]
+    /// of that tie line.
+    AddTie,
     /// The alignment group of the output patch entry that starts at this
     /// output channel.
     OutputGroup(IoChannel),
@@ -173,6 +181,14 @@ pub enum Overlay {
     SlotMenu(InsertSlot),
     /// The scenes that an FX's values go into.
     UpdateInScenes(screens::inserts::ScenePick),
+    /// The preamps of a channel, from the mixer's gain reading.
+    Preamp(ChannelId),
+    /// The automixer, at this group (`None`: the first).
+    Automix(Option<lambda_model::AutomixGroupId>),
+    /// A gang's name, links, suspension, members and removal.
+    Gang(lambda_model::GangId),
+    /// The personal mix's groups of sources, on this client.
+    SendGroups,
 }
 
 /// A change that cannot be undone, after the first click on its action and
@@ -183,6 +199,23 @@ pub enum Armed {
     RemoveScene(SceneId),
     /// Store the current mix into a scene, in place of its values.
     UpdateScene(SceneId),
+    /// Recall a scene, when the Scenes screen asks to confirm a recall.
+    RecallScene(SceneId),
+    /// Store the current values of part of the mix into several scenes
+    /// (Update across scenes).
+    UpdateScenes,
+    /// Copy a scene's scope to several scenes.
+    CopyScope,
+    /// Remove a cue list.
+    RemoveCueList(lambda_model::CueListId),
+    /// Remove a cue from its list.
+    RemoveCue(lambda_model::ListCueId),
+    /// Remove the action at this index of a scene.
+    RemoveAction(SceneId, usize),
+    /// Remove the MIDI or OSC send at this index of a scene.
+    RemoveSceneSend(SceneId, usize),
+    /// Remove the OSC target at this index.
+    RemoveOscTarget(usize),
     /// Remove an FX instance and its settings.
     RemoveFx(FxId),
     /// Paste an FX in place of the FX in this position and its settings.
@@ -191,6 +224,10 @@ pub enum Armed {
     RemoveSend(StripRef, BusId),
     /// Load a stored show in place of the running show.
     LoadShow(ShowId),
+    /// Load an autosave generation in place of the running show.
+    LoadAutosave(lambda_model::StateHash),
+    /// Import a show file whose ID or name is in the library already.
+    ImportShow,
     /// Make a new show in place of the running show.
     NewShow,
     /// Remove a stored show from the library.
@@ -212,10 +249,15 @@ pub enum Armed {
     OverwritePreset(PresetId),
     /// Remove a user preset from the engine's library.
     DeletePreset(PresetId),
+    /// Import a preset file whose presets replace or have the names of
+    /// presets in the library.
+    ImportPresets,
     /// Recall a strip preset onto a strip, in place of its inserts.
     RecallStrip(StripRef),
     /// Remove a DCA or mute group; its members stay.
     RemoveGroup(GroupRef),
+    /// Remove a gang; its members stay as they are.
+    RemoveGang(lambda_model::GangId),
     /// Remove a soft key.
     RemoveSoftKey(SoftKeyId),
     /// Remove an output alignment group; its outputs return to the default
@@ -228,6 +270,8 @@ pub enum Armed {
     /// Reset the Windows plug-in VM: its plug-ins and licences on C: are
     /// lost.
     ResetVm,
+    /// Start or stop a recording.
+    Recorder(screens::recorder::Armed),
 }
 
 /// UI state that is not engine state.
@@ -291,10 +335,6 @@ pub struct View {
     /// The active group mix: a DCA or mute group whose membership the
     /// strip columns show and set. At most one of `mix` and `group_mix`.
     pub group_mix: Option<GroupRef>,
-    /// The send that a fader move adds in mix mode, until the show holds it.
-    pub send_draft: Option<SendDraft>,
-    /// The sends that the same move adds for the other selected strips.
-    pub gang_drafts: Vec<SendDraft>,
     /// The armed verb of the top bar: the next click on a target acts.
     pub verb: Option<Verb>,
     /// What Copy copied, for Paste.
@@ -304,6 +344,30 @@ pub struct View {
     pub spill: Option<Spill>,
     /// The state of the soft key editor.
     pub soft_keys: SoftKeysView,
+    /// The operator's touch mode (Setup).
+    pub touch: theme::TouchMode,
+    /// The personal mix's groups, which stay on this client.
+    pub personal: screens::personal::PersonalView,
+    /// The warnings that the operator put away on the Mixer and the Strip
+    /// screens ([`screens::notice::key`]), until their words change.
+    pub hidden_notices: Vec<String>,
+    /// True once this client had a touch, or is a touch device: the
+    /// automatic touch mode is then on.
+    pub touched: bool,
+    /// The page of the mixer's columns when they do not all fit
+    /// ([`screens::mixer::layout`]).
+    pub page: usize,
+    /// The selection whose page the mixer showed last
+    /// ([`screens::mixer::follow_selection`]).
+    pub followed: Option<StripRef>,
+    /// The surface lock ([`screens::access`]).
+    pub surface: screens::access::SurfaceLock,
+    /// The recording that moves to or from the operator's files.
+    pub recorder: screens::recorder::Transfers,
+    /// The cue bus of this client: its PFL and AFL buttons, clear solo,
+    /// cue meter, key listen and talkback dim act on it. It starts on Cue
+    /// A and lasts for the session; the subscription tells the engine.
+    pub cue: CueId,
 }
 
 /// A DCA spill: the mixer shows the DCA's members, page by page, in place
@@ -410,20 +474,22 @@ pub fn act(cx: &mut Cx<'_>, show: &Show, target: Target) {
     let done = match verb {
         Verb::Copy => {
             cx.view.verb = None;
-            copy(cx.view, show, target)
+            copy(cx.view, show, target).map(|line| (Changes::default(), line))
         }
-        Verb::Paste => paste(cx, show, target),
-        Verb::Reset => reset(cx, show, target),
+        Verb::Paste => paste(cx.view, show, target),
+        Verb::Reset => reset(cx.view, show, target),
     };
-    let (line, refused) = match done {
-        Ok(line) => (line, false),
-        Err(line) => (line, true),
-    };
-    cx.commands.push(Command::Note(Notice::Note {
+    let note = |line, refused| Notice::Note {
         title: verb.label(),
         line,
         refused,
-    }));
+    };
+    // A paste or a reset says what it did once the engine committed it; a
+    // refusal shows the engine's reason.
+    cx.commands.push(match done {
+        Ok((changes, line)) => Command::Changes(changes, Some(note(line, false))),
+        Err(line) => Command::Note(note(line, true)),
+    });
 }
 
 /// The name of an insert position: `Vox insert 2`.
@@ -486,20 +552,16 @@ pub(crate) fn copy(view: &mut View, show: &Show, target: Target) -> Result<Strin
     Ok(line)
 }
 
-/// Sends `changes`: the transaction, then the parameter sets.
+/// Sends `changes` as one request: the engine commits the edits and the
+/// parameter sets together, or neither.
 pub(crate) fn send_changes(cx: &mut Cx<'_>, changes: Changes) {
-    if !changes.edits.is_empty() {
-        cx.transact(changes.edits);
-    }
-    if !changes.sets.is_empty() {
-        cx.commands
-            .push(Command::Request(Request::Set(changes.sets)));
-    }
+    cx.commands.push(Command::Changes(changes, None));
 }
 
-/// Pastes the clipboard onto `target`. Returns the line to show.
-fn paste(cx: &mut Cx<'_>, show: &Show, target: Target) -> Result<String, String> {
-    let Some(clipboard) = cx.view.clipboard.clone() else {
+/// The changes that paste the clipboard onto `target`, and the line to
+/// show when the engine commits them.
+fn paste(view: &View, show: &Show, target: Target) -> Result<(Changes, String), String> {
+    let Some(clipboard) = view.clipboard.as_ref() else {
         return Err("The clipboard is empty. Copy something first".to_owned());
     };
     let name = |strip: StripRef| object_name(Some(show), &[], strip.into());
@@ -512,7 +574,7 @@ fn paste(cx: &mut Cx<'_>, show: &Show, target: Target) -> Result<String, String>
         (Copied::Strip(copy), Target::Strip(strip)) => {
             // Onto every selected strip when the tile is one of them, in
             // one transaction: all or nothing.
-            let strips = gang_strips(cx.view, strip);
+            let strips = gang_strips(view, strip);
             let mut changes = Changes::default();
             for strip in &strips {
                 let one =
@@ -554,8 +616,7 @@ fn paste(cx: &mut Cx<'_>, show: &Show, target: Target) -> Result<String, String>
         }
         _ => return Err(format!("{label} does not paste there")),
     };
-    send_changes(cx, changes.map_err(|e| model_error_text(&e, Some(show)))?);
-    Ok(line)
+    Ok((changes.map_err(|e| model_error_text(&e, Some(show)))?, line))
 }
 
 /// The strips that a verb on the name tile of `strip` acts on: every
@@ -575,8 +636,9 @@ fn strips_name(show: &Show, strips: &[StripRef]) -> String {
     }
 }
 
-/// Resets `target` to its defaults. Returns the line to show.
-fn reset(cx: &mut Cx<'_>, show: &Show, target: Target) -> Result<String, String> {
+/// The changes that reset `target` to its defaults, and the line to show
+/// when the engine commits them.
+fn reset(view: &View, show: &Show, target: Target) -> Result<(Changes, String), String> {
     let error = |error: ModelError| model_error_text(&error, Some(show));
     let (sets, line) = match target {
         Target::Insert(slot) => {
@@ -594,7 +656,7 @@ fn reset(cx: &mut Cx<'_>, show: &Show, target: Target) -> Result<String, String>
             (reset_insert(show, fx).map_err(error)?, line)
         }
         Target::Strip(strip) => {
-            let strips = gang_strips(cx.view, strip);
+            let strips = gang_strips(view, strip);
             let mut sets = Vec::new();
             for strip in &strips {
                 sets.extend(reset_strip(show, *strip).map_err(error)?);
@@ -606,34 +668,20 @@ fn reset(cx: &mut Cx<'_>, show: &Show, target: Target) -> Result<String, String>
         }
         Target::Sends(_) => return Err("Reset does not act on sends".to_owned()),
     };
-    send_changes(
-        cx,
-        Changes {
-            edits: Vec::new(),
-            sets,
-        },
-    );
-    Ok(line)
-}
-
-/// A send that a fader move adds in mix mode. It lives from the first move
-/// until the show holds the send, and keeps the level of the latest move, so
-/// the level that the operator dragged to is not lost while the engine
-/// admits the send. While it lives, no other move adds the same send.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SendDraft {
-    /// The sending strip.
-    pub from: StripRef,
-    /// The bus.
-    pub to: BusId,
-    /// The level of the latest move, dB.
-    pub level_db: f32,
+    let changes = Changes {
+        edits: Vec::new(),
+        sets,
+    };
+    Ok((changes, line))
 }
 
 impl Default for View {
     fn default() -> Self {
         Self {
+            recorder: screens::recorder::Transfers::default(),
+            cue: CueId::A,
             screen: Screen::Mixer,
+
             selected: None,
             extra: Vec::new(),
             insert: None,
@@ -656,17 +704,39 @@ impl Default for View {
             layer_edit: false,
             mix: None,
             group_mix: None,
-            send_draft: None,
-            gang_drafts: Vec::new(),
             verb: None,
             clipboard: None,
             spill: None,
             soft_keys: SoftKeysView::default(),
+            touch: theme::TouchMode::Auto,
+            personal: screens::personal::PersonalView::default(),
+            hidden_notices: Vec::new(),
+            touched: false,
+            page: 0,
+            followed: None,
+            surface: screens::access::SurfaceLock::default(),
         }
     }
 }
 
 impl View {
+    /// Ends every pending prompt, selection and armed two-step: each holds
+    /// what it showed of one engine run (the matrix Replace prompt and touch
+    /// selection, the soundcheck panel and its shortcut prompts). For a new
+    /// link, a new run of the engine and a new access.
+    pub fn forget_prompts(&mut self) {
+        self.armed = None;
+        let matrix = &mut self.patch.matrix;
+        matrix.confirm = None;
+        matrix.pick = None;
+        matrix.stale = None;
+        matrix.press = None;
+        self.patch.shortcut = None;
+        self.patch.shortcut_stale = None;
+        self.patch.soundcheck = false;
+        self.patch.start_armed = None;
+    }
+
     /// Selects one strip: it is the primary, and no other strip stays
     /// selected. A new primary forgets the rename of the old one and keeps
     /// the selected insert position, so a step to the next strip opens the
@@ -816,8 +886,15 @@ impl View {
 pub enum Command {
     /// A request as it is.
     Request(Request),
+    /// A request whose note shows when the engine answers that it is done
+    /// (a refusal shows its own reason).
+    Noted(Request, Notice),
     /// A transaction, based on the mirror's revision when it goes.
     Transact(Vec<Edit>),
+    /// Edits and parameter sets that the engine commits or refuses as a
+    /// whole ([`Session::change`]). The note, if any, shows when the engine
+    /// commits them.
+    Changes(Changes, Option<Notice>),
     /// A show request. Its answer goes to the show library of the Setup
     /// screen.
     Show(ShowRequest),
@@ -851,6 +928,9 @@ pub struct Cx<'a> {
     /// True if this process hosts the engine ([`EngineLink::is_local`]), so
     /// the engine's screen is this screen.
     pub local: bool,
+    /// The operator's files, for show export and import. `None`: the app
+    /// has no file access.
+    pub files: Option<&'a mut dyn FileLink>,
 }
 
 impl Cx<'_> {
@@ -877,6 +957,8 @@ pub enum NoticeLevel {
     Fault,
     /// Something waits or is missing, such as the audio device or MIDI.
     Warn,
+    /// A note of the UI, such as what a paste did.
+    Info,
 }
 
 /// What the operator can do about a [`HostNotice`], from its banner.
@@ -888,6 +970,9 @@ pub enum NoticeAction {
     /// Return control to the main engine of a protected group: the app
     /// sends `Request::HandOver` to the backup engine in control.
     ReturnToMain,
+    /// Clear the show recovery of the host report for every client: the
+    /// app sends `HostRequest::DismissRecovery`.
+    DismissRecovery,
 }
 
 impl NoticeAction {
@@ -896,6 +981,7 @@ impl NoticeAction {
         match self {
             Self::RestartEngine => "Restart engine",
             Self::ReturnToMain => "Return to main",
+            Self::DismissRecovery => "Dismiss",
         }
     }
 }
@@ -926,11 +1012,15 @@ pub struct PairingRequest {
     pub code: String,
     /// The time until the request expires.
     pub expires_in: Duration,
+    /// What the client that enters the code may change.
+    pub access: lambda_protocol::Access,
 }
 
 /// What the operator did with a [`PairingRequest`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PairingAction {
+    /// Give the code this access, with no new code.
+    Access(lambda_protocol::Access),
     /// Close the request.
     Dismiss,
     /// Cancel the code and clear the wrong-code lock, then close the
@@ -939,7 +1029,7 @@ pub enum PairingAction {
 }
 
 /// What the operator asked of the program around the app in one frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostAction {
     /// An answer to the pairing request.
     Pairing(PairingAction),
@@ -961,8 +1051,12 @@ pub struct HostState {
 pub struct LambdaApp {
     session: Session,
     view: View,
+    /// The engine run and the access that the prompts were made for
+    /// ([`View::forget_prompts`]).
+    engine: (Option<lambda_protocol::RunId>, lambda_protocol::Access),
     network: Option<Box<dyn NetworkLink>>,
     connector: Option<Box<dyn Connector>>,
+    files: Option<Box<dyn FileLink>>,
 }
 
 impl LambdaApp {
@@ -973,9 +1067,18 @@ impl LambdaApp {
         Self {
             session: Session::new(link, token),
             view: View::default(),
+            engine: (None, lambda_protocol::Access::default()),
             network: None,
             connector: None,
+            files: None,
         }
+    }
+
+    /// Adds show export and import, through the operator's files.
+    #[must_use]
+    pub fn with_files(mut self, files: Box<dyn FileLink>) -> Self {
+        self.files = Some(files);
+        self
     }
 
     /// Adds the Network screen, on the engine's Tunnel control.
@@ -996,17 +1099,15 @@ impl LambdaApp {
     /// the strip selection, any overlay and MIDI learn go.
     pub fn replace_link(&mut self, link: Box<dyn EngineLink>, token: Option<ClientToken>) {
         self.session = Session::new(link, token);
+        self.view.forget_prompts();
         self.view.selected = None;
         self.view.extra.clear();
         self.view.insert = None;
         self.view.overlay = None;
         self.view.rename = None;
         self.view.title_edit = None;
-        self.view.armed = None;
         self.view.mix = None;
         self.view.group_mix = None;
-        self.view.send_draft = None;
-        self.view.gang_drafts.clear();
         self.view.verb = None;
         self.view.clipboard = None;
         self.view.end_spill();
@@ -1025,6 +1126,7 @@ impl LambdaApp {
     /// what the desktop app gives.
     pub fn has_screen(&self, screen: Screen) -> bool {
         match screen {
+            _ if !screens::access::shows(self.session.mirror().access(), screen) => false,
             Screen::Network => self.network.is_some(),
             Screen::Connect => self.connector.is_some(),
             _ => true,
@@ -1055,6 +1157,19 @@ impl LambdaApp {
         &mut self.view
     }
 
+    /// The operator's touch mode, for the program around the app to keep
+    /// for this client; it sets it back through [`Self::view_mut`].
+    pub fn touch_mode(&self) -> theme::TouchMode {
+        self.view.touch
+    }
+
+    /// The personal mix's groups, for the program around the app to keep
+    /// for this client (with [`screens::personal::groups_text`]); it sets
+    /// them back through [`Self::view_mut`].
+    pub fn send_groups(&self) -> &[screens::personal::SendGroup] {
+        &self.view.personal.groups
+    }
+
     /// Runs one frame with no host state. See [`Self::frame_with_host`].
     pub fn frame(&mut self, ui: &mut Ui) {
         self.frame_with_host(ui, &HostState::default());
@@ -1067,8 +1182,18 @@ impl LambdaApp {
     #[allow(clippy::too_many_lines, reason = "one frame, in order")]
     pub fn frame_with_host(&mut self, ui: &mut Ui, host: &HostState) -> Option<HostAction> {
         let now = ui.input(|input| input.time);
-        self.session.pump(now);
+        // A dropped link ends the prompts, also when it opens again to the
+        // same engine run.
+        let dropped = self.session.pump(now);
+        let mirror = self.session.mirror();
+        let engine = (mirror.run(), mirror.access().clone());
+        if dropped || engine != self.engine {
+            self.view.forget_prompts();
+            self.engine = engine;
+        }
         self.take_answers();
+        screens::access::follow(&mut self.view, self.session.mirror());
+        let locked = self.view.surface.is_locked();
         if !self.has_screen(self.view.screen) {
             self.view.screen = Screen::Mixer;
         }
@@ -1076,10 +1201,30 @@ impl LambdaApp {
             .into_iter()
             .filter(|screen| self.has_screen(*screen))
             .collect();
+        // The sizes of this frame: a touch turns the automatic mode on.
+        self.view.touched |= ui.input(egui::InputState::has_touch_screen);
+        self.view.touch.density(self.view.touched).install(ui.ctx());
         let link = self.session.link_state();
         let failure = self.session.link_failure();
         let midi = self.session.take_midi();
-        let engine_notices = self.report_notices(link, now);
+        let mut engine_notices = self.report_notices(link, now);
+        // The operator's notices (the engine's and the host program's) are
+        // not a musician's: a mix client gets none; a view client gets them
+        // read-only, with no action that takes it to a screen or a request
+        // that it has no right to.
+        let mut host_notices = host.notices.clone();
+        match self.session.mirror().access() {
+            lambda_protocol::Access::Full => {}
+            lambda_protocol::Access::Mix(_) => {
+                engine_notices.clear();
+                host_notices.clear();
+            }
+            lambda_protocol::Access::View => {
+                for notice in engine_notices.iter_mut().chain(&mut host_notices) {
+                    notice.action = None;
+                }
+            }
+        }
         // While the pairing modal shows, Esc is for it alone. Else it
         // cancels a typed value, closes the overlay, cancels a rename in
         // place, disarms a change, disarms the verb, ends the spill, keeps
@@ -1087,12 +1232,15 @@ impl LambdaApp {
         // dismisses the notice: the first that applies.
         // While a plug-in's editor has the keys, Esc only takes them back.
         if host.pairing.is_none()
+            && !locked
             && !screens::plugin::holds_keys(ui.ctx())
             && ui.input(|input| input.key_pressed(egui::Key::Escape))
             && !cancel_typing(ui.ctx())
             && self.view.overlay.take().is_none()
             && self.view.title_edit.take().is_none()
             && self.view.armed.take().is_none()
+            && self.view.patch.start_armed.take().is_none()
+            && self.view.setup.remote.revoke.take().is_none()
             && self.view.verb.take().is_none()
             && !self.view.end_spill()
             && !self.view.clear_extra()
@@ -1101,76 +1249,201 @@ impl LambdaApp {
         {
             self.session.dismiss_notice();
         }
-        let pointer_down = ui.input(|input| input.pointer.any_down());
+        let may_change =
+            screens::access::may_change(self.session.mirror().access(), &self.view.surface);
         let mut dismiss = false;
+        // The session subscribes with this client's cue bus.
+        self.session.mirror().set_cue_bus(self.view.cue);
         let mut cx = Cx {
             mirror: self.session.mirror(),
+
             view: &mut self.view,
             commands: Vec::new(),
             now,
-            online: link == LinkState::Connected && self.session.mirror().is_live(),
+            online: link == LinkState::Connected && self.session.mirror().is_live() && may_change,
             midi,
             local: self.session.is_local(),
+            files: match self.files.as_deref_mut() {
+                Some(files) => Some(files),
+                None => None,
+            },
         };
-        settle_mix(&mut cx, pointer_down);
-        if host.pairing.is_none() {
+        settle_view(&mut cx);
+        if host.pairing.is_none() && !locked {
             keyboard(ui, &mut cx);
         }
         bars(ui, &mut cx, link, &screens);
+        // On a phone a banner has two lines, so its message is not cut. A
+        // banner is as high as its actions, touch size too.
+        let banner = if ui.available_width() < screens::mixer::PHONE {
+            BANNER + theme::LINE
+        } else if theme::Density::of(ui.ctx()) == theme::Density::Touch {
+            BANNER.max(theme::TOUCH + space::S6)
+        } else {
+            BANNER
+        };
         let fault_panel = |id: egui::Id| {
             egui::Panel::top(id)
-                .exact_size(BANNER)
+                .exact_size(banner)
                 .resizable(false)
                 .show_separator_line(false)
                 .frame(egui::Frame::new().fill(Token::Base.color()))
         };
+        let mut host_action = None;
+        let access = screens::access::banner(cx.mirror.access());
+        let all: Vec<&HostNotice> =
+            (engine_notices.iter().chain(&access).chain(&host_notices)).collect();
+        // On the Mixer and the Strip screens the faders keep their room: one
+        // row, the closed link, a refusal or the most severe notice that the
+        // operator did not put away, with "N more" for the rest.
+        let compact = matches!(cx.view.screen, Screen::Mixer | Screen::Strip);
+        let mut rows = 0;
         if link == LinkState::Disconnected {
             let connect = screens.contains(&Screen::Connect);
+            // A refusal that the link row covers goes into its list.
+            let refusal = (cx.mirror.notice()).map(|notice| {
+                let text = screens::notice::NoticeText::of(notice, cx.mirror.show());
+                HostNotice {
+                    level: screens::notice::level(notice),
+                    title: text.title,
+                    // The list has room for every reason in full.
+                    message: text.details.join("\n"),
+                    action: None,
+                }
+            });
+            let listed: Vec<&HostNotice> = refusal.iter().chain(all.iter().copied()).collect();
+            let others = if compact { &listed[..] } else { &[][..] };
             fault_panel(egui::Id::new("link-fault")).show_inside(ui, |ui| {
-                if screens::notice::link_line(ui, failure, connect) {
+                let (clicked, other) = screens::notice::link_line(ui, failure, connect, others);
+                if clicked {
                     cx.view.screen = Screen::Connect;
                     cx.view.overlay = None;
                 }
-            });
-        }
-        if cx.mirror.notice().is_some() {
-            fault_panel(egui::Id::new("fault"))
-                .show_inside(ui, |ui| dismiss = screens::notice::fault_line(ui, &mut cx));
-        }
-        let mut host_action = None;
-        for (index, notice) in engine_notices.iter().chain(&host.notices).enumerate() {
-            fault_panel(egui::Id::new(("host-fault", index))).show_inside(ui, |ui| {
-                if let Some(action) = screens::notice::host_line(ui, notice) {
-                    host_action = Some(HostAction::Notice(action));
+                if let Some(other) = other {
+                    host_action = Some(HostAction::Notice(other));
                 }
             });
+            rows += 1;
         }
-        let mut new_link = None;
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(Token::Base.color()))
-            .show_inside(ui, |ui| match cx.view.screen {
-                Screen::Mixer => screens::mixer::show(ui, &mut cx),
-                Screen::Strip => screens::editor::show(ui, &mut cx),
-                Screen::Meters => screens::meters::show(ui, &mut cx),
-                Screen::Patch => screens::patch::show(ui, &mut cx),
-                Screen::Scenes => screens::scenes::show(ui, &mut cx),
-                Screen::Setup => screens::setup::show(ui, &mut cx),
-                Screen::Network => {
-                    if let Some(network) = self.network.as_deref_mut() {
-                        screens::network::show(ui, &mut cx, network);
+        if cx.mirror.notice().is_some() && !(compact && rows > 0) {
+            let others = if compact { &all[..] } else { &[][..] };
+            fault_panel(egui::Id::new("fault")).show_inside(ui, |ui| {
+                let (dismissed, other) = screens::notice::fault_line(ui, &mut cx, others);
+                dismiss = dismissed;
+                if let Some(other) = other {
+                    host_action = Some(HostAction::Notice(other));
+                }
+            });
+            rows += 1;
+        }
+        if compact && rows == 0 {
+            let hidden = |notice: &&HostNotice| {
+                cx.view
+                    .hidden_notices
+                    .contains(&screens::notice::key(notice))
+            };
+            let first = (all.iter().copied())
+                .filter(|notice| !hidden(notice))
+                .min_by_key(|notice| notice.level != NoticeLevel::Fault);
+            if let Some(notice) = first {
+                fault_panel(egui::Id::new("host-fault")).show_inside(ui, |ui| {
+                    let others: Vec<&HostNotice> = (all.iter().copied())
+                        .filter(|other| *other != notice)
+                        .collect();
+                    // "View only" stays: every control is off, and it says why.
+                    let hideable = access.as_ref() != Some(notice);
+                    match screens::notice::compact_line(ui, notice, &others, hideable) {
+                        Some(screens::notice::Compact::Act(action)) => {
+                            host_action = Some(HostAction::Notice(action));
+                        }
+                        Some(screens::notice::Compact::Hide(key)) => {
+                            cx.view.hidden_notices.push(key);
+                        }
+                        Some(screens::notice::Compact::Show(_)) | None => {}
                     }
-                }
-                Screen::Connect => {
-                    if let Some(connector) = self.connector.as_deref_mut() {
-                        new_link = screens::connect::show(ui, &mut cx, connector, link, failure);
+                });
+            } else if !all.is_empty() {
+                // Every notice is put away: a small "N hidden" keeps them in
+                // reach.
+                let height = match theme::Density::of(ui.ctx()) {
+                    theme::Density::Mouse => theme::LINE + space::S4,
+                    theme::Density::Touch => theme::TOUCH,
+                } + space::S6;
+                egui::Panel::top(egui::Id::new("hidden-notices"))
+                    .exact_size(height)
+                    .resizable(false)
+                    .show_separator_line(false)
+                    .frame(egui::Frame::new().fill(Token::Base.color()))
+                    .show_inside(ui, |ui| match screens::notice::hidden_line(ui, &all) {
+                        Some(screens::notice::Compact::Act(action)) => {
+                            host_action = Some(HostAction::Notice(action));
+                        }
+                        Some(screens::notice::Compact::Show(key)) => {
+                            cx.view.hidden_notices.retain(|hidden| *hidden != key);
+                        }
+                        Some(screens::notice::Compact::Hide(_)) | None => {}
+                    });
+            }
+        } else if !compact {
+            for (index, notice) in all.iter().enumerate() {
+                fault_panel(egui::Id::new(("host-fault", index))).show_inside(ui, |ui| {
+                    if let Some(action) = screens::notice::host_line(ui, notice) {
+                        host_action = Some(HostAction::Notice(action));
+                    }
+                });
+            }
+        }
+        // A put-away notice comes back when its words change.
+        let keys: Vec<String> = all
+            .iter()
+            .map(|notice| screens::notice::key(notice))
+            .collect();
+        cx.view.hidden_notices.retain(|key| keys.contains(key));
+        let mut new_link = None;
+        let central = egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(Token::Base.color()))
+            .show_inside(ui, |ui| {
+                // A screen paints inside the central panel only: never over
+                // the top bar, the name bar or the soft keys.
+                ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                match cx.view.screen {
+                    Screen::Mixer => match (cx.mirror.access(), cx.mirror.show()) {
+                        (lambda_protocol::Access::Mix(buses), Some(show)) => {
+                            screens::personal::show(ui, &mut cx, show, buses);
+                        }
+                        _ => screens::mixer::show(ui, &mut cx),
+                    },
+                    Screen::Strip => screens::editor::show(ui, &mut cx),
+                    Screen::Meters => screens::meters::show(ui, &mut cx),
+                    Screen::Patch => screens::patch::show(ui, &mut cx),
+                    Screen::Scenes => screens::scenes::show(ui, &mut cx),
+                    Screen::Recorder => screens::recorder::show(ui, &mut cx),
+                    Screen::Setup => screens::setup::show(ui, &mut cx),
+                    Screen::Network => {
+                        if let Some(network) = self.network.as_deref_mut() {
+                            screens::network::show(ui, &mut cx, network);
+                        }
+                    }
+                    Screen::Connect => {
+                        if let Some(connector) = self.connector.as_deref_mut() {
+                            new_link =
+                                screens::connect::show(ui, &mut cx, connector, link, failure);
+                        }
                     }
                 }
             });
         screens::overlay::show(ui.ctx(), &mut cx);
+        screens::access::view_hint(ui.ctx(), central.response.rect, cx.mirror.access());
+        screens::access::show_lock(ui.ctx(), &mut cx.view.surface);
         let pairing = host
             .pairing
             .as_ref()
-            .and_then(|request| screens::overlay::pairing(ui.ctx(), request))
+            .filter(|_| !locked)
+            .and_then(|request| {
+                // The buses are this machine's only while it shows its own engine.
+                let show = cx.mirror.show().filter(|_| cx.local);
+                screens::overlay::pairing(ui.ctx(), request, show)
+            })
             .map(HostAction::Pairing);
         let commands = std::mem::take(&mut cx.commands);
         if dismiss {
@@ -1188,12 +1461,16 @@ impl LambdaApp {
     /// Sends the engine's own notice action to the engine; gives the others
     /// to the program around the app.
     fn engine_action(&mut self, action: Option<HostAction>) -> Option<HostAction> {
-        if action == Some(HostAction::Notice(NoticeAction::ReturnToMain)) {
-            // A closed link drops it; the top bar shows the link state.
-            let _ = self.session.request(Request::HandOver);
-            return None;
-        }
-        action
+        // A closed link drops these; the top bar shows the link state.
+        let request = match action {
+            Some(HostAction::Notice(NoticeAction::ReturnToMain)) => Request::HandOver,
+            Some(HostAction::Notice(NoticeAction::DismissRecovery)) => {
+                Request::Host(HostRequest::DismissRecovery)
+            }
+            _ => return action,
+        };
+        let _ = self.session.request(request);
+        None
     }
 }
 
@@ -1202,12 +1479,16 @@ impl LambdaApp {
     fn report_notices(&self, link: LinkState, now: f64) -> Vec<HostNotice> {
         let mirror = self.session.mirror();
         match (link, mirror.host()) {
-            (LinkState::Connected, Some((report, at))) => screens::notice::report_notices(
-                report,
-                now - at,
-                mirror.show(),
-                self.session.is_local(),
-            ),
+            (LinkState::Connected, Some((report, at))) => {
+                let mut notices = screens::notice::report_notices(
+                    report,
+                    now - at,
+                    mirror.show(),
+                    self.session.is_local(),
+                );
+                notices.extend(screens::recorder::gap_notices(mirror.recorder()));
+                notices
+            }
             _ => Vec::new(),
         }
     }
@@ -1216,10 +1497,16 @@ impl LambdaApp {
     /// answers to their requests, once they came or were lost with the
     /// link.
     fn take_answers(&mut self) {
+        // A recording's transfer goes on, on any screen.
+        (self.view.recorder).follow(&mut self.session, self.files.as_deref_mut());
         if let Some(id) = self.view.setup.library.waiting() {
             let answer = self.session.take_answer(id);
             if answer.is_some() || !self.session.mirror().pending().contains_key(&id) {
-                self.view.setup.library.answered(answer.as_ref());
+                // The next chunk of an export or import goes at once, on
+                // any screen.
+                if let Some(next) = self.view.setup.library.answered(answer.as_ref()) {
+                    self.send(vec![Command::Show(next)]);
+                }
             }
         }
         let waiting: Vec<RequestId> = self.view.plugins.waiting().collect();
@@ -1233,8 +1520,14 @@ impl LambdaApp {
         for id in waiting {
             let answer = self.session.take_answer(id);
             if answer.is_some() || !self.session.mirror().pending().contains_key(&id) {
-                self.view.library.answered(id, answer.as_ref());
+                // The next chunk of a preset export or import goes at once.
+                if let Some(next) = self.view.library.answered(id, answer.as_ref()) {
+                    self.send(vec![Command::Preset(next)]);
+                }
             }
+        }
+        if let Some(first) = self.view.library.follow_files(self.files.as_deref_mut()) {
+            self.send(vec![Command::Preset(first)]);
         }
     }
 
@@ -1252,7 +1545,12 @@ impl LambdaApp {
                     continue;
                 }
                 Command::Request(request) => self.session.request(request),
+                Command::Noted(request, done) => self.session.request_noted(request, done),
                 Command::Transact(edits) => self.session.transact(edits),
+                Command::Changes(changes, done) => {
+                    let _ = self.session.change(changes.edits, changes.sets, done);
+                    continue;
+                }
                 Command::Show(request) => {
                     let asked = request.clone();
                     self.session
@@ -1296,10 +1594,8 @@ impl eframe::App for LambdaApp {
 /// Keeps mix mode and the selection true to the show. The selection loses
 /// the strips and groups that are gone. Ends a mix whose strip is gone, unless
 /// a transaction in flight adds it (an FX return that its form put in mix
-/// mode). Finishes a [`SendDraft`]: once the show holds the send, sets the
-/// level of the latest move. A draft whose send the engine did not admit
-/// goes when the pointer is up, so one drag adds a send once at most.
-fn settle_mix(cx: &mut Cx<'_>, pointer_down: bool) {
+/// mode).
+fn settle_view(cx: &mut Cx<'_>) {
     let Some(show) = cx.mirror.show() else {
         return;
     };
@@ -1330,38 +1626,6 @@ fn settle_mix(cx: &mut Cx<'_>, pointer_down: bool) {
     {
         cx.view.end_spill();
     }
-    let mut sets = Vec::new();
-    let mut keep = |draft: &SendDraft| {
-        let send = show.strip(draft.from).ok().and_then(|strip| {
-            strip
-                .sends()
-                .iter()
-                .find(|send| send.bus == draft.to)
-                .copied()
-        });
-        match send {
-            Some(send) => {
-                if send.level_db.total_cmp(&draft.level_db).is_ne() {
-                    sets.push(ParamSet {
-                        target: ParamRef::Send {
-                            from: draft.from,
-                            to: draft.to,
-                            param: SendParam::Level,
-                        },
-                        value: ParamValue::Number(draft.level_db),
-                        ramp: None,
-                    });
-                }
-                false
-            }
-            None => pointer_down || adding_send(cx.mirror, draft.from, draft.to),
-        }
-    };
-    cx.view.send_draft = cx.view.send_draft.filter(&mut keep);
-    cx.view.gang_drafts.retain(keep);
-    if !sets.is_empty() {
-        cx.commands.push(Command::Request(Request::Set(sets)));
-    }
 }
 
 /// The keys that press soft keys 1 to 12; with Shift, 13 to 24.
@@ -1388,6 +1652,7 @@ fn keyboard(ui: &Ui, cx: &mut Cx<'_>) {
     if cx.view.overlay.is_some()
         || ui.ctx().text_edit_focused()
         || screens::plugin::holds_keys(ui.ctx())
+        || screens::preamp::holds_keys(ui.ctx())
     {
         return;
     }
@@ -1427,7 +1692,12 @@ fn keyboard(ui: &Ui, cx: &mut Cx<'_>) {
             Key::ArrowRight => screens::mixer::select_next(show, cx.view, true),
             _ => {}
         }
-        let Some(strip) = cx.view.selected else {
+        // The fader and mute keys act only where the strip shows.
+        let Some(strip) = cx.view.selected.filter(|strip| match cx.view.screen {
+            Screen::Strip => true,
+            Screen::Mixer => screens::mixer::shows(ui.ctx(), *strip),
+            _ => false,
+        }) else {
             continue;
         };
         let step = if shift { 0.1 } else { 0.5 };
@@ -1441,7 +1711,9 @@ fn keyboard(ui: &Ui, cx: &mut Cx<'_>) {
 }
 
 /// The top bar, the name bar and the soft key bar over it, around every
-/// screen. The soft key bar shows while the show has a soft key.
+/// screen. The soft key bar shows while the show has a soft key. The top
+/// bar has rows for its states when they do not fit the first row
+/// ([`Fold`], [`Bar`]).
 fn bars(ui: &mut Ui, cx: &mut Cx<'_>, link: LinkState, screens: &[Screen]) {
     let panel = |panel: egui::Panel, size| {
         panel
@@ -1450,24 +1722,662 @@ fn bars(ui: &mut Ui, cx: &mut Cx<'_>, link: LinkState, screens: &[Screen]) {
             .show_separator_line(false)
             .frame(egui::Frame::new().fill(Token::Base.color()))
     };
-    panel(egui::Panel::top("head"), TOP_BAR).show_inside(ui, |ui| top_bar(ui, cx, link, screens));
-    panel(egui::Panel::bottom("names"), NAME_BAR)
+    let bar = Bar::of(ui, cx, link, screens);
+    let row = theme::Density::of(ui.ctx()).control() + space::S8;
+    #[allow(clippy::cast_precision_loss, reason = "a few rows")]
+    let height = TOP_BAR + row * bar.rows.len() as f32;
+    let head = panel(egui::Panel::top("head"), height)
+        .show_inside(ui, |ui| top_bar(ui, cx, link, screens, &bar));
+    let bottom = head.response.rect.bottom();
+    ui.data_mut(|data| data.insert_temp(theme::widgets::top_bar_key(), bottom));
+    // A mix client has its personal mix only: no name bar, no soft keys.
+    if matches!(cx.mirror.access(), lambda_protocol::Access::Mix(_)) {
+        return;
+    }
+    let density = theme::Density::of(ui.ctx());
+    panel(egui::Panel::bottom("names"), density.name_bar())
         .show_inside(ui, |ui| screens::names::show(ui, cx));
-    if cx
-        .mirror
-        .show()
-        .is_some_and(|show| !show.soft_keys.is_empty())
+    let folded = screens::softkeys::folded(ui.ctx()) && !cx.view.soft_keys.open;
+    if !folded
+        && cx
+            .mirror
+            .show()
+            .is_some_and(|show| !show.soft_keys.is_empty())
     {
         panel(egui::Panel::bottom("soft-keys"), screens::softkeys::BAR)
             .show_inside(ui, |ui| screens::softkeys::bar(ui, cx));
     }
 }
 
-/// The top bar: the wordmark, the show and the screen tabs at the left;
-/// the engine readouts and the engine pill at the right. The readouts go
-/// in order of need, health first; the ones that do not fit are left out
-/// whole.
-fn top_bar(ui: &mut Ui, cx: &mut Cx<'_>, link: LinkState, screens: &[Screen]) {
+/// How the top bar fits its items into the width, in this order of steps:
+/// each step also does what the steps before it do. The must-show items
+/// never fold: the engine status (the pill, DSP, misses and underruns)
+/// keeps its room first; the take's mark stays in the first row; the
+/// states (a selection of many, a mix, a group mix or a spill with its
+/// exit, the safety states with their action) move to rows of their own
+/// before the tabs fold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Fold {
+    /// Everything shows.
+    Nothing,
+    /// The show's channel and bus counts.
+    Counts,
+    /// The clipboard's words and "Soft keys…".
+    Words,
+    /// The scene reading ([`scene_reading`]).
+    Scenes,
+    /// The word "Lambda"; λ stays.
+    Wordmark,
+    /// The states go to rows of their own, and the take's mark is its
+    /// time alone.
+    StatesBelow,
+    /// The tabs and the show's name: a menu named after the screen
+    /// (`Mixer…`) lists the screens.
+    Tabs,
+    /// Copy, Paste and Reset go into the menu, and the engine pill is
+    /// short.
+    Verbs,
+}
+
+/// The engine readouts that keep their room first: DSP and the miss
+/// counters.
+const RESERVED: [&str; 3] = ["DSP", "misses", "underruns"];
+
+/// The gap between two parts of the top bar.
+const GAP: f32 = space::S12;
+
+/// One item of the top bar's states, left to right.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    /// The count of a selection of many, Clear, and "Link as gang…".
+    Selection,
+    /// The active mix and End mix.
+    Mix,
+    /// The active group mix and End mix.
+    GroupMix,
+    /// The spill and End spill.
+    Spill,
+    /// The safety states with their actions.
+    Safety(screens::signals::SafetyLook),
+    /// The armed verb's words.
+    Verb,
+}
+
+/// The top bar of this frame: the widths of its parts, measured with the
+/// text layout before anything draws, the fold that fits them, and the
+/// rows of states under the first row. It is a function of the show, the
+/// view and the width alone, so the same state gives the same bar on the
+/// next frame.
+struct Bar {
+    fold: Fold,
+    /// The width of each part of the first row that shows at `fold`, in
+    /// order. A part of width 0 does not show.
+    lambda: f32,
+    wordmark: f32,
+    show: f32,
+    counts: f32,
+    scenes: f32,
+    tabs: f32,
+    menu: f32,
+    /// The take's mark in full words, and its time alone.
+    mark: [f32; 2],
+    states: f32,
+    verbs: f32,
+    words: f32,
+    /// The states of the first row while the fold keeps them there.
+    inline: Vec<(State, f32)>,
+    /// The rows of states under the first row, with each item's width.
+    rows: Vec<Vec<(State, f32)>>,
+}
+
+impl Bar {
+    /// Measures the bar for the width of `ui` and chooses its fold.
+    fn of(ui: &Ui, cx: &Cx<'_>, link: LinkState, screens: &[Screen]) -> Self {
+        let operator = !matches!(cx.mirror.access(), lambda_protocol::Access::Mix(_));
+        let width = ui.available_width() - space::S12 * 2.0;
+        let text =
+            |words: &str, role: Role| galley(ui, words, role, Token::Text, f32::INFINITY).size().x;
+        let show = cx.mirror.show();
+        let labels: Vec<&str> = screens.iter().map(|screen| screen.label()).collect();
+        let menu = format!("{}…", cx.view.screen.label());
+        let states = state_items(cx);
+        let safety = screens::signals::safety_widths(ui, cx.mirror).filter(|_| operator);
+        let state_widths: Vec<(State, f32)> = (states.iter())
+            .map(|state| (*state, state_width(ui, cx, *state)))
+            .collect();
+        let verb = (cx.view.verb.is_some() && operator).then(|| state_width(ui, cx, State::Verb));
+        let mut inline = state_widths.clone();
+        if let Some(widths) = safety {
+            inline.push((State::Safety(widths[0].0), widths[0].1));
+        }
+        inline.extend(verb.map(|width| (State::Verb, width)));
+        let mark = |short: bool| {
+            if operator {
+                screens::recorder::mark_width(ui, cx, short)
+            } else {
+                0.0
+            }
+        };
+        let mut bar = Self {
+            fold: Fold::Nothing,
+            lambda: text("λ", Role::Wordmark),
+            wordmark: text("Lambda", Role::Wordmark),
+            show: show.map_or(0.0, |show| text(&show.name, Role::Body)),
+            counts: show.map_or(0.0, |show| text(&counts(show), Role::Body)),
+            scenes: if operator {
+                scene_reading_width(ui, cx)
+            } else {
+                0.0
+            },
+            tabs: theme::widgets::tabs_width(ui, &labels),
+            menu: theme::widgets::toggle_width(ui, &menu),
+            mark: [mark(false), mark(true)],
+            states: inline.iter().map(|(_, width)| width + space::S6).sum(),
+            verbs: if operator { verbs_width(ui, cx) } else { 0.0 },
+            words: if operator { words_width(ui, cx) } else { 0.0 },
+            inline,
+            rows: Vec::new(),
+        };
+        let engine = |fold: Fold| status_width(ui, cx.mirror, link, fold == Fold::Verbs);
+        bar.fold = [
+            Fold::Nothing,
+            Fold::Counts,
+            Fold::Words,
+            Fold::Scenes,
+            Fold::Wordmark,
+            Fold::StatesBelow,
+            Fold::Tabs,
+        ]
+        .into_iter()
+        .find(|fold| bar.used(*fold) <= width - engine(*fold) - space::S24)
+        .unwrap_or(Fold::Verbs);
+        if bar.fold >= Fold::StatesBelow {
+            bar.rows = pack(width, &state_widths, safety, verb);
+        }
+        bar
+    }
+
+    /// The width that the first row's left part takes at `fold`: each part
+    /// that shows and the gap after it.
+    fn used(&self, fold: Fold) -> f32 {
+        let shows = |shows: bool, width: f32| if shows { width } else { 0.0 };
+        let parts = [
+            self.lambda,
+            self.mark[usize::from(fold >= Fold::StatesBelow)],
+            if fold < Fold::Tabs {
+                self.tabs
+            } else {
+                self.menu
+            },
+            shows(fold < Fold::Wordmark, self.wordmark),
+            shows(fold < Fold::Tabs, self.show),
+            shows(fold < Fold::Counts, self.counts),
+            shows(fold < Fold::Scenes, self.scenes),
+            shows(fold < Fold::StatesBelow, self.states),
+            shows(fold < Fold::Verbs, self.verbs),
+            shows(fold < Fold::Words, self.words),
+        ];
+        (parts.iter())
+            .filter(|width| **width > 0.0)
+            .map(|width| width + GAP)
+            .sum()
+    }
+}
+
+/// The states in rows of `width`, in order: each item in the row before
+/// while it fits, else in a new row. The safety states take the first of
+/// full words, short words and "N warnings" that fits a row; the armed
+/// verb's words come last.
+fn pack(
+    width: f32,
+    states: &[(State, f32)],
+    safety: Option<[(screens::signals::SafetyLook, f32); 3]>,
+    verb: Option<f32>,
+) -> Vec<Vec<(State, f32)>> {
+    let mut rows: Vec<Vec<(State, f32)>> = Vec::new();
+    let used = |row: &[(State, f32)]| row.iter().map(|(_, w)| w + space::S6).sum::<f32>();
+    // An item wider than a row has the row: a mix state cuts its name.
+    let put = |rows: &mut Vec<Vec<(State, f32)>>, (state, w): (State, f32)| {
+        let item = (state, w.min(width));
+        match rows.last_mut() {
+            Some(row) if used(row) + item.1 <= width => row.push(item),
+            _ => rows.push(vec![item]),
+        }
+    };
+    for state in states {
+        put(&mut rows, *state);
+    }
+    if let Some(looks) = safety {
+        let room = rows.last().map_or(width, |row| width - used(row));
+        let look = (looks.iter())
+            .find(|(_, w)| *w <= room)
+            .or_else(|| looks.iter().find(|(_, w)| *w <= width))
+            .unwrap_or(&looks[2]);
+        put(&mut rows, (State::Safety(look.0), look.1));
+    }
+    if let Some(verb) = verb {
+        put(&mut rows, (State::Verb, verb));
+    }
+    rows
+}
+
+/// The states that show: a selection of many, a mix, a group mix, a spill.
+/// A mix client has none: its mix names itself.
+fn state_items(cx: &Cx<'_>) -> Vec<State> {
+    if matches!(cx.mirror.access(), lambda_protocol::Access::Mix(_)) {
+        return Vec::new();
+    }
+    let view = &cx.view;
+    let show = cx.mirror.show();
+    let mut items = Vec::new();
+    if view.selection().len() > 1 {
+        items.push(State::Selection);
+    }
+    if view
+        .mix
+        .is_some_and(|mix| show.is_some_and(|show| show.strip(mix).is_ok()))
+    {
+        items.push(State::Mix);
+    }
+    if (view.group_mix).is_some_and(|group| show.is_some_and(|show| show.group_name(group).is_ok()))
+    {
+        items.push(State::GroupMix);
+    }
+    if (view.spill).is_some_and(|spill| show.is_some_and(|show| show.dca(spill.dca).is_ok())) {
+        items.push(State::Spill);
+    }
+    items
+}
+
+/// The label, hint, colour and exit of a mix state, as [`mix_state`]
+/// shows it.
+fn state_words(cx: &Cx<'_>, state: State) -> Option<(String, String, Color32, &'static str)> {
+    let show = cx.mirror.show()?;
+    match state {
+        State::Selection => {
+            let selection = cx.view.selection();
+            let groups = (selection.iter())
+                .filter(|item| item.group().is_some())
+                .count();
+            let strips = selection.len() - groups;
+            let count = |count: usize, one: &str, many: &str| match count {
+                1 => format!("1 {one}"),
+                count => format!("{count} {many}"),
+            };
+            let label = match (strips, groups) {
+                (_, 0) => count(strips, "strip", "strips"),
+                (0, _) => count(groups, "group", "groups"),
+                _ => format!(
+                    "{} · {}",
+                    count(strips, "strip", "strips"),
+                    count(groups, "group", "groups")
+                ),
+            };
+            let hint = "A fader, Mute, solo or send change on one selected strip goes to all \
+                        of them. Esc or Clear keeps only the primary strip.";
+            Some((label, hint.to_owned(), Token::Accent.color(), "Clear"))
+        }
+        State::Mix => {
+            let mix = cx.view.mix?;
+            let strip = show.strip(mix).ok()?;
+            let name = strip.name();
+            let hint = match mix {
+                StripRef::Bus(_) => {
+                    format!("The faders set the sends to {name}. Esc ends the mix.")
+                }
+                StripRef::Channel(_) => {
+                    format!("The bus faders set the sends of {name}. Esc ends the mix.")
+                }
+            };
+            Some((
+                format!("Mix · {name}"),
+                hint,
+                rail_colour(strip.colour()),
+                "End mix",
+            ))
+        }
+        State::GroupMix => {
+            let group = cx.view.group_mix?;
+            let name = show.group_name(group).ok()?;
+            let hint = format!(
+                "A click on a strip's Member switch adds it to {name} or removes it. Esc ends the mix."
+            );
+            let colour = crate::screens::mixer::group_colour(show, group);
+            Some((format!("Mix · {name}"), hint, colour, "End mix"))
+        }
+        State::Spill => {
+            let spill = cx.view.spill?;
+            let name = show.dca(spill.dca).ok()?.name.as_str();
+            let hint = format!(
+                "The columns show the members of {name}. Page Up and Page Down step its pages. \
+                 Esc ends the spill."
+            );
+            let colour = screens::mixer::group_colour(show, GroupRef::Dca(spill.dca));
+            Some((format!("Spill · {name}"), hint, colour, "End spill"))
+        }
+        State::Safety(_) | State::Verb => None,
+    }
+}
+
+/// The width of `state` as [`draw_state`] lays it out.
+fn state_width(ui: &Ui, cx: &Cx<'_>, state: State) -> f32 {
+    match state {
+        State::Safety(look) => screens::signals::safety_widths(ui, cx.mirror)
+            .and_then(|widths| widths.iter().find(|(l, _)| *l == look).map(|(_, w)| *w))
+            .unwrap_or(0.0),
+        State::Verb => verb_words_galley(ui, cx).map_or(0.0, |words| words.size().x),
+        _ => state_words(cx, state).map_or(0.0, |(label, _, _, end)| {
+            let label = galley(ui, &label, Role::Strong, Token::Text, f32::INFINITY);
+            let boxed = MIX_PAD * 2.0 + DOT + space::S6 + label.size().x;
+            let link =
+                if state == State::Selection && screens::gang::selected_channels(cx).len() >= 2 {
+                    space::S6 + theme::widgets::action_width(ui, screens::gang::LINK)
+                } else {
+                    0.0
+                };
+            boxed + space::S6 + theme::widgets::toggle_width(ui, end) + link
+        }),
+    }
+}
+
+/// Draws `state` from the left of `ui`.
+fn draw_state(ui: &mut Ui, cx: &mut Cx<'_>, state: State) {
+    match state {
+        State::Safety(look) => screens::signals::safety_row(ui, cx, look),
+        State::Verb => verb_words(ui, cx),
+        _ => {
+            let Some((label, hint, colour, end)) = state_words(cx, state) else {
+                return;
+            };
+            if mix_state(ui, &label, &hint, colour, end) {
+                match state {
+                    State::Selection => {
+                        cx.view.clear_extra();
+                    }
+                    State::Mix => cx.view.mix = None,
+                    State::GroupMix => cx.view.group_mix = None,
+                    _ => {
+                        cx.view.end_spill();
+                    }
+                }
+            }
+            if state == State::Selection {
+                screens::gang::link_selection(ui, cx);
+            }
+        }
+    }
+}
+
+/// The show's counts: `· 40 channels · 11 buses`.
+fn counts(show: &lambda_model::Show) -> String {
+    let count = |count: usize, one: &str, many: &str| {
+        format!("{count} {}", if count == 1 { one } else { many })
+    };
+    format!(
+        "· {} · {}",
+        count(show.channels.len(), "channel", "channels"),
+        count(show.buses.len(), "bus", "buses")
+    )
+}
+
+/// The width of Copy, Paste and Reset, and of the soft key bar's switch
+/// when it folds, as [`verbs`] and [`screens::softkeys::fold_switch`] lay
+/// them out.
+fn verbs_width(ui: &Ui, cx: &Cx<'_>) -> f32 {
+    let verbs = (Verb::ALL.iter())
+        .map(|verb| theme::widgets::toggle_width(ui, verb.label()) + space::S4)
+        .sum::<f32>()
+        - space::S4;
+    let keys = cx
+        .mirror
+        .show()
+        .is_some_and(|show| !show.soft_keys.is_empty());
+    if keys && screens::softkeys::folded(ui.ctx()) {
+        verbs + space::S4 + theme::widgets::toggle_width(ui, "Soft keys")
+    } else {
+        verbs
+    }
+}
+
+/// The width of the clipboard's words and "Soft keys…" (with no soft key
+/// yet), as [`left_group`] lays them out.
+fn words_width(ui: &Ui, cx: &Cx<'_>) -> f32 {
+    let words = (verb_words_galley(ui, cx).filter(|_| cx.view.verb.is_none()))
+        .map_or(0.0, |words| words.size().x);
+    let entry = cx
+        .mirror
+        .show()
+        .is_some_and(|show| show.soft_keys.is_empty());
+    match (words > 0.0, entry) {
+        (_, false) => words,
+        (false, true) => theme::widgets::toggle_width(ui, "Soft keys…"),
+        (true, true) => words + GAP + theme::widgets::toggle_width(ui, "Soft keys…"),
+    }
+}
+
+/// The width of the engine pill and the reserved readouts. A `short` pill
+/// leaves out the engine kind.
+fn status_width(ui: &Ui, mirror: &Mirror, link: LinkState, short: bool) -> f32 {
+    let (_, engine) = engine_state(mirror, link, short);
+    let pill = galley(ui, &engine, Role::Body, Token::Text, 240.0).size().x
+        + space::S10 * 2.0
+        + DOT
+        + space::S6;
+    readouts(mirror)
+        .iter()
+        .filter(|(label, ..)| RESERVED.contains(label))
+        .map(|(label, value, _)| readout_width(ui, label, value) + space::S12)
+        .sum::<f32>()
+        + pill
+}
+
+/// The top bar's first row at the left, from the left: λ, the wordmark,
+/// the show and its counts, the tabs or the screen menu, the take's mark,
+/// the states, Copy, Paste and Reset, the clipboard's words, the scene
+/// reading.
+/// Each part has the room that [`Bar`] measured for it, so a part never
+/// pushes another out of the bar.
+fn left_group(ui: &mut Ui, cx: &mut Cx<'_>, screens: &[Screen], bar: &Bar) {
+    let row = ui.max_rect();
+    let mut x = row.left();
+    let fold = bar.fold;
+    let mut place = |ui: &mut Ui, width: f32| -> Option<Ui> {
+        if width <= 0.0 {
+            return None;
+        }
+        let rect = Rect::from_min_max(Pos2::new(x, row.top()), Pos2::new(x + width, row.bottom()));
+        x += width + GAP;
+        let mut part = ui.new_child(
+            UiBuilder::new()
+                .max_rect(rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        part.set_clip_rect(rect.intersect(ui.clip_rect()));
+        part.spacing_mut().item_spacing.x = space::S6;
+        Some(part)
+    };
+    if let Some(mut part) = place(ui, bar.lambda) {
+        text(&mut part, "λ", Role::Wordmark, Token::Accent);
+    }
+    // A take that runs: its dot and time, always in the first row.
+    if fold < Fold::Wordmark
+        && let Some(mut part) = place(ui, bar.wordmark)
+    {
+        text(&mut part, "Lambda", Role::Wordmark, Token::Text);
+    }
+    if let Some(show) = cx.mirror.show() {
+        if fold < Fold::Tabs
+            && let Some(mut part) = place(ui, bar.show)
+        {
+            text(&mut part, &show.name, Role::Body, Token::Text);
+        }
+        if fold < Fold::Counts
+            && let Some(mut part) = place(ui, bar.counts)
+        {
+            text(&mut part, counts(show), Role::Body, Token::Dim);
+        }
+    }
+    if fold < Fold::Tabs {
+        if let Some(mut part) = place(ui, bar.tabs) {
+            let labels: Vec<&str> = screens.iter().map(|screen| screen.label()).collect();
+            let selected = (screens.iter())
+                .position(|screen| *screen == cx.view.screen)
+                .unwrap_or(0);
+            if let Some(screen) = tabs(&mut part, &labels, selected).and_then(|i| screens.get(i)) {
+                cx.view.screen = *screen;
+                cx.view.overlay = None;
+            }
+        }
+    } else if let Some(mut part) = place(ui, bar.menu) {
+        screen_menu(&mut part, cx, screens, fold == Fold::Verbs);
+    }
+    // A take that runs: its dot and time, always in the first row.
+    let mark = bar.mark[usize::from(fold >= Fold::StatesBelow)];
+    if let Some(mut part) = place(ui, mark) {
+        screens::recorder::mark(&mut part, cx, fold >= Fold::StatesBelow);
+    }
+    if fold < Fold::StatesBelow
+        && let Some(mut part) = place(ui, bar.states)
+    {
+        for (state, _) in &bar.inline {
+            draw_state(&mut part, cx, *state);
+        }
+    }
+    if fold < Fold::Verbs
+        && let Some(mut part) = place(ui, bar.verbs)
+    {
+        verbs(&mut part, cx);
+        screens::softkeys::fold_switch(&mut part, cx);
+    }
+    if fold < Fold::Words
+        && let Some(mut part) = place(ui, bar.words)
+    {
+        // An armed verb's words are a state; here the clipboard's.
+        if cx.view.verb.is_none() && verb_words_galley(&part, cx).is_some() {
+            verb_words(&mut part, cx);
+            part.add_space(GAP - space::S6);
+        }
+        if cx
+            .mirror
+            .show()
+            .is_some_and(|show| show.soft_keys.is_empty())
+        {
+            screens::softkeys::entry(&mut part, cx);
+        }
+    }
+    if fold < Fold::Scenes
+        && let Some(mut part) = place(ui, bar.scenes)
+    {
+        scene_reading(&mut part, cx);
+    }
+}
+
+/// The width of the scene reading ([`scene_reading`]); 0 when the show has
+/// no scene.
+fn scene_reading_width(ui: &Ui, cx: &Cx<'_>) -> f32 {
+    scene_galleys(ui, cx).map_or(0.0, |(_, galleys, gap)| {
+        galleys.iter().map(|galley| galley.size().x).sum::<f32>() + gap.size().x + space::S6 * 2.0
+    })
+}
+
+/// The words of the scene reading, laid out: `Last …` and `Next …`, and
+/// the gap between them.
+#[allow(clippy::type_complexity, reason = "two parts and their gap")]
+fn scene_galleys(
+    ui: &Ui,
+    cx: &Cx<'_>,
+) -> Option<([String; 2], [Arc<egui::Galley>; 2], Arc<egui::Galley>)> {
+    const NAME: f32 = 120.0;
+    let show = cx.mirror.show().filter(|show| !show.scenes.is_empty())?;
+    let part = |word: &str, scene: Option<lambda_model::SceneId>| {
+        let scene = scene.and_then(|id| show.scene(id).ok());
+        scene.map_or_else(
+            || format!("{word} –"),
+            |scene| format!("{word} {} {}", scene.number, scene.name),
+        )
+    };
+    let parts = [
+        part("Last", show.pointers.last),
+        part("Next", show.pointers.next),
+    ];
+    let galleys = (parts.clone()).map(|text| galley(ui, text, Role::Body, Token::Text, NAME));
+    let gap = galley(ui, " · ", Role::Body, Token::Dim, f32::INFINITY);
+    Some((parts, galleys, gap))
+}
+
+/// Where the show is in its scene list: `Last 11 Intro · Next 12 Interval`
+/// (`Last –` before a recall, `Next –` with no next scene), each name cut
+/// with an ellipsis. A click opens the Scenes screen. A show with no scene
+/// has none.
+fn scene_reading(ui: &mut Ui, cx: &mut Cx<'_>) {
+    let Some((parts, galleys, gap)) = scene_galleys(ui, cx) else {
+        return;
+    };
+    let pad = space::S6;
+    let height = theme::Density::of(ui.ctx()).row();
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(scene_reading_width(ui, cx), height),
+        Sense::click(),
+    );
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, radius::SMALL, Token::HoverFill.color());
+    }
+    let mut left = rect.left() + pad;
+    let [first, second] = galleys;
+    for (galley, token) in [
+        (first, Token::Text),
+        (gap, Token::Dim),
+        (second, Token::Text),
+    ] {
+        let size = galley.size();
+        let top = rect.center().y - size.y / 2.0;
+        ui.painter()
+            .galley(Pos2::new(left, top), galley, token.color());
+        left += size.x;
+    }
+    focus_outline(ui, &response, rect);
+    let words = parts.join(" · ");
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &words));
+    if response
+        .on_hover_text(format!("{words}. Open Scenes"))
+        .clicked()
+    {
+        cx.view.screen = Screen::Scenes;
+        cx.view.overlay = None;
+    }
+}
+
+/// The menu in place of the tabs: the screen's name, which opens the list
+/// of screens; with `verbs`, Copy, Paste and Reset under it.
+fn screen_menu(ui: &mut Ui, cx: &mut Cx<'_>, screens: &[Screen], verbs_in: bool) {
+    let label = format!("{}…", cx.view.screen.label());
+    let response = toggle(ui, &label, true, false, Token::Text, None).on_hover_text("Screens");
+    egui::Popup::menu(&response).show(|ui| {
+        ui.set_min_width(160.0);
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for screen in screens {
+            let current = *screen == cx.view.screen;
+            if list_row(ui, screen.label(), "", current, true).clicked() {
+                cx.view.screen = *screen;
+                cx.view.overlay = None;
+            }
+        }
+        if verbs_in {
+            ui.add_space(space::S8);
+            ui.horizontal(|ui| verbs(ui, cx));
+            ui.add_space(space::S4);
+            ui.horizontal(|ui| screens::softkeys::fold_switch(ui, cx));
+        }
+    });
+}
+
+/// The top bar: the first row's left part ([`left_group`]); at the right
+/// the engine pill, then the engine readouts in order of need, health
+/// first. DSP and the miss counters keep their room; the other readouts
+/// that do not fit are left out whole. Under the first row, the rows of
+/// states that [`Bar`] packed.
+fn top_bar(ui: &mut Ui, cx: &mut Cx<'_>, link: LinkState, screens: &[Screen], bar: &Bar) {
     let rect = ui.max_rect();
     ui.painter().hline(
         rect.x_range(),
@@ -1475,55 +2385,26 @@ fn top_bar(ui: &mut Ui, cx: &mut Cx<'_>, link: LinkState, screens: &[Screen]) {
         Token::Hairline.hairline(),
     );
     let inner = rect.shrink2(Vec2::new(space::S12, 0.0));
+    let first = Rect::from_min_size(inner.min, Vec2::new(inner.width(), TOP_BAR));
+    let short = bar.fold == Fold::Verbs;
+    let status = status_width(ui, cx.mirror, link, short);
+    let left_rect = Rect::from_min_max(
+        first.min,
+        Pos2::new(
+            (first.right() - status - space::S24).max(first.left()),
+            first.bottom(),
+        ),
+    );
     let mut left = ui.new_child(
         UiBuilder::new()
-            .max_rect(inner)
+            .max_rect(left_rect)
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    left.spacing_mut().item_spacing.x = space::S6;
-    text(&mut left, "λ", Role::Wordmark, Token::Accent);
-    text(&mut left, "Lambda", Role::Wordmark, Token::Text);
-    left.add_space(space::S12);
-    if let Some(show) = cx.mirror.show() {
-        text(&mut left, &show.name, Role::Body, Token::Text);
-        let count = |count: usize, one: &str, many: &str| {
-            format!("{count} {}", if count == 1 { one } else { many })
-        };
-        let counts = format!(
-            "· {} · {}",
-            count(show.channels.len(), "channel", "channels"),
-            count(show.buses.len(), "bus", "buses")
-        );
-        text(&mut left, counts, Role::Body, Token::Dim);
-        left.add_space(space::S12);
-    }
-    let labels: Vec<&str> = screens.iter().map(|screen| screen.label()).collect();
-    let selected = screens
-        .iter()
-        .position(|screen| *screen == cx.view.screen)
-        .unwrap_or(0);
-    if let Some(index) = tabs(&mut left, &labels, selected)
-        && let Some(screen) = screens.get(index)
-    {
-        cx.view.screen = *screen;
-        cx.view.overlay = None;
-    }
-    left.add_space(space::S12);
-    verbs(&mut left, cx);
-    if cx
-        .mirror
-        .show()
-        .is_some_and(|show| show.soft_keys.is_empty())
-    {
-        left.add_space(space::S12);
-        screens::softkeys::entry(&mut left, cx);
-    }
-    mix_states(&mut left, cx);
-    screens::signals::states(&mut left, cx);
-    let right_rect = Rect::from_min_max(
-        Pos2::new(left.min_rect().right() + space::S24, inner.top()),
-        inner.max,
-    );
+    left.set_clip_rect(left_rect.intersect(ui.clip_rect()));
+    left_group(&mut left, cx, screens, bar);
+    // The readouts take what the left part leaves.
+    let used = (left_rect.left() + bar.used(bar.fold)).min(left_rect.right());
+    let right_rect = Rect::from_min_max(Pos2::new(used + space::S24, first.top()), first.max);
     let mut right = ui.new_child(
         UiBuilder::new()
             .max_rect(right_rect)
@@ -1531,116 +2412,73 @@ fn top_bar(ui: &mut Ui, cx: &mut Cx<'_>, link: LinkState, screens: &[Screen]) {
     );
     right.set_clip_rect(right_rect.intersect(ui.clip_rect()));
     right.spacing_mut().item_spacing.x = space::S12;
-    let (dot, engine) = engine_state(cx.mirror, link);
-    pill(&mut right, dot, &engine);
-    let mut room = right.available_width();
-    let cells: Vec<_> = readouts(cx.mirror)
-        .into_iter()
-        .take_while(|(label, value, _)| {
-            let width = readout_width(&right, label, value) + space::S12;
-            let fits = width <= room;
-            room -= width;
-            fits
-        })
-        .collect();
-    for (label, value, token) in cells.iter().rev() {
-        readout(&mut right, label, value, *token);
+    let (dot, engine) = engine_state(cx.mirror, link, short);
+    let hint = engine_state(cx.mirror, link, false).1;
+    pill(&mut right, dot, &engine).on_hover_text(hint);
+    let all = readouts(cx.mirror);
+    let width = |label: &str, value: &str| readout_width(&right, label, value) + space::S12;
+    // The reserved readouts have their room; the others follow in order
+    // while they fit, and the first that does not fit ends them.
+    let mut room = right.available_width()
+        - all
+            .iter()
+            .filter(|(label, ..)| RESERVED.contains(label))
+            .map(|(label, value, _)| width(label, value))
+            .sum::<f32>();
+    let mut extras = true;
+    let mut cells = Vec::new();
+    for (label, value, token) in &all {
+        if RESERVED.contains(label) {
+            cells.push((label, value, *token));
+        } else if extras && width(label, value) <= room {
+            room -= width(label, value);
+            cells.push((label, value, *token));
+        } else {
+            extras = false;
+        }
+    }
+    for (label, value, token) in cells.into_iter().rev() {
+        readout(&mut right, label, value, token);
+    }
+    let height = theme::Density::of(ui.ctx()).control() + space::S8;
+    for (index, items) in (0u8..).zip(&bar.rows) {
+        let top = first.bottom() + f32::from(index) * height;
+        let row_rect = Rect::from_min_size(
+            Pos2::new(inner.left(), top),
+            Vec2::new(inner.width(), height),
+        );
+        let mut row = ui.new_child(
+            UiBuilder::new()
+                .max_rect(row_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        row.set_clip_rect(row_rect.intersect(ui.clip_rect()));
+        row.spacing_mut().item_spacing.x = space::S6;
+        for (state, _) in items {
+            draw_state(&mut row, cx, *state);
+        }
     }
     ui.allocate_rect(rect, Sense::hover());
 }
 
-/// The count of a selection of many, then the active mix or group mix and
-/// the spill in the top bar, if any (see [`mix_state`]).
-fn mix_states(left: &mut Ui, cx: &mut Cx<'_>) {
-    let selection = cx.view.selection();
-    if selection.len() > 1 {
-        let groups = selection
-            .iter()
-            .filter(|item| item.group().is_some())
-            .count();
-        let strips = selection.len() - groups;
-        let count = |count: usize, one: &str, many: &str| match count {
-            1 => format!("1 {one}"),
-            count => format!("{count} {many}"),
-        };
-        let label = match (strips, groups) {
-            (_, 0) => count(strips, "strip", "strips"),
-            (0, _) => count(groups, "group", "groups"),
-            _ => format!(
-                "{} · {}",
-                count(strips, "strip", "strips"),
-                count(groups, "group", "groups")
-            ),
-        };
-        left.add_space(space::S12);
-        let hint = "A fader, Mute, solo or send change on one selected strip goes to all \
-                    of them. Esc or Clear keeps only the primary strip.";
-        if mix_state(left, &label, hint, Token::Accent.color(), "Clear") {
-            cx.view.clear_extra();
-        }
-    }
-    let mix = cx
-        .view
-        .mix
-        .and_then(|mix| Some((mix, cx.mirror.show()?.strip(mix).ok()?)));
-    if let Some((mix, strip)) = mix {
-        left.add_space(space::S12);
-        let colour = rail_colour(strip.colour());
-        let name = strip.name();
-        let hint = match mix {
-            StripRef::Bus(_) => format!("The faders set the sends to {name}. Esc ends the mix."),
-            StripRef::Channel(_) => {
-                format!("The bus faders set the sends of {name}. Esc ends the mix.")
-            }
-        };
-        if mix_state(left, &format!("Mix · {name}"), &hint, colour, "End mix") {
-            cx.view.mix = None;
-        }
-    }
-    let group = cx.view.group_mix.and_then(|group| {
-        let show = cx.mirror.show()?;
-        Some((
-            show.group_name(group).ok()?,
-            crate::screens::mixer::group_colour(show, group),
-        ))
-    });
-    if let Some((name, colour)) = group {
-        left.add_space(space::S12);
-        let hint = format!(
-            "A click on a strip's Member switch adds it to {name} or removes it. Esc ends the mix."
-        );
-        if mix_state(left, &format!("Mix · {name}"), &hint, colour, "End mix") {
-            cx.view.group_mix = None;
-        }
-    }
-    let spill = cx.view.spill.and_then(|spill| {
-        let show = cx.mirror.show()?;
-        let name = show.dca(spill.dca).ok()?.name.as_str();
-        Some((
-            name,
-            screens::mixer::group_colour(show, GroupRef::Dca(spill.dca)),
-        ))
-    });
-    if let Some((name, colour)) = spill {
-        left.add_space(space::S12);
-        let hint = format!(
-            "The columns show the members of {name}. Page Up and Page Down step its pages. \
-             Esc ends the spill."
-        );
-        if mix_state(left, &format!("Spill · {name}"), &hint, colour, "End spill") {
-            cx.view.end_spill();
-        }
-    }
-}
+/// The inner padding of a [`mix_state`] box.
+const MIX_PAD: f32 = space::S10;
 
 /// The active mix or the spill in the top bar: a box in the colour of its
 /// strip or group with `label`, then `end`. The mixer's faders or columns
 /// then mean something else, so it must not be missed. Returns true when
 /// the operator ends it.
 fn mix_state(ui: &mut Ui, label: &str, hint: &str, colour: Color32, end: &str) -> bool {
-    let pad = space::S10;
-    let text_galley = galley(ui, label, Role::Strong, Token::Text, 220.0);
-    let size = Vec2::new(pad * 2.0 + DOT + space::S6 + text_galley.size().x, CONTROL);
+    let pad = MIX_PAD;
+    // The exit keeps its whole width; the name takes the rest, cut with an
+    // ellipsis when it must be.
+    let room = ui.available_width()
+        - theme::widgets::toggle_width(ui, end)
+        - space::S6
+        - (pad * 2.0 + DOT + space::S6);
+    let text_galley = galley(ui, label, Role::Strong, Token::Text, f32::INFINITY);
+    let text_width = text_galley.size().x.min(room.max(0.0));
+    let size = Vec2::new(pad * 2.0 + DOT + space::S6 + text_width, CONTROL);
     let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, radius::CONTROL, Token::Surface.color());
@@ -1663,7 +2501,7 @@ fn mix_state(ui: &mut Ui, label: &str, hint: &str, colour: Color32, end: &str) -
         label,
         Role::Strong,
         Token::Text,
-        f32::INFINITY,
+        text_width,
     );
     response
         .on_hover_text(hint)
@@ -1673,9 +2511,8 @@ fn mix_state(ui: &mut Ui, label: &str, hint: &str, colour: Color32, end: &str) -
         .clicked()
 }
 
-/// Copy, Paste and Reset, then the armed verb and the clipboard in words.
-/// A click arms a verb; a second click, or Esc, disarms it. Paste needs a
-/// clipboard.
+/// Copy, Paste and Reset. A click arms a verb; a second click, or Esc,
+/// disarms it. Paste needs a clipboard.
 fn verbs(ui: &mut Ui, cx: &mut Cx<'_>) {
     ui.spacing_mut().item_spacing.x = space::S4;
     for verb in Verb::ALL {
@@ -1693,6 +2530,11 @@ fn verbs(ui: &mut Ui, cx: &mut Cx<'_>) {
             cx.view.verb = if on { None } else { Some(verb) };
         }
     }
+}
+
+/// The armed verb or the clipboard in words, laid out; `None` with
+/// neither.
+fn verb_words_galley(ui: &Ui, cx: &Cx<'_>) -> Option<Arc<egui::Galley>> {
     let clipboard = cx.view.clipboard.as_ref();
     let targets = match clipboard.map(|clip| &clip.copied) {
         Some(Copied::Insert(_)) => "insert positions",
@@ -1714,25 +2556,42 @@ fn verbs(ui: &mut Ui, cx: &mut Cx<'_>) {
             Token::Text,
         ),
         (_, Some(clip)) => (format!("Clipboard: {}", clip.label), Token::Dim),
-        (_, None) => return,
+        (_, None) => return None,
     };
-    ui.add_space(space::S4);
-    let words = galley(ui, &words, Role::Body, token, 300.0);
+    Some(galley(ui, &words, Role::Body, token, 300.0))
+}
+
+/// The armed verb or the clipboard in words ([`verb_words_galley`]).
+fn verb_words(ui: &mut Ui, cx: &Cx<'_>) {
+    let Some(words) = verb_words_galley(ui, cx) else {
+        return;
+    };
+    let token = if cx.view.verb.is_some() {
+        Token::Text
+    } else {
+        Token::Dim
+    };
     let (rect, response) = ui.allocate_exact_size(words.size(), Sense::hover());
     let full = words.job.text.clone();
     ui.painter().galley(rect.min, words, token.color());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &full));
 }
 
-/// The engine pill: a dot and the engine's kind and state.
-fn engine_state(mirror: &Mirror, link: LinkState) -> (Token, String) {
+/// The engine pill: a dot and the engine's kind and state; `short` leaves
+/// out the kind.
+fn engine_state(mirror: &Mirror, link: LinkState, short: bool) -> (Token, String) {
     match link {
         LinkState::Connected if mirror.hello().is_some() => {
             let kind = match mirror.capabilities().map(|caps| caps.kind) {
                 Some(EngineKind::Qubit) => "Qubit",
                 _ => "PC",
             };
-            (Token::Success, format!("{kind} · Online"))
+            let words = if short {
+                "Online".to_owned()
+            } else {
+                format!("{kind} · Online")
+            };
+            (Token::Success, words)
         }
         LinkState::Connected | LinkState::Connecting => (Token::Warn, "Connecting".to_owned()),
         LinkState::Disconnected => (Token::Fault, "Offline".to_owned()),

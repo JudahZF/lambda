@@ -433,6 +433,10 @@ fn a_remote_client_reads_and_changes_the_host_settings() {
             let prompt = server
                 .recv_pairing_timeout(support::TIMEOUT)
                 .expect("the server shows a pairing code");
+            // The operator gives the code full access in the prompt.
+            server
+                .set_pairing_access(lambda_protocol::Access::Full)
+                .unwrap();
             let link = RemoteLink::connect(address, Some(prompt.code), "Settings", &store).unwrap();
             let (mut client, run) = TestClient::hello(link);
 

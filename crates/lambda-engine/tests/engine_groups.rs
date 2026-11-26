@@ -11,7 +11,7 @@ use lambda_engine::offline::{Offline, OfflineConfig};
 use lambda_engine::plan::{BlockFrames, IoChannels, Planar};
 use lambda_model::{
     Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ChannelParam, ClockSource,
-    CueParam, Dca, DcaId, Edit, GroupRef, InputPatch, IoChannel, MuteGroup, MuteGroupId,
+    CueId, CueParam, Dca, DcaId, Edit, GroupRef, InputPatch, IoChannel, MuteGroup, MuteGroupId,
     OutputPatch, OutputSource, ParamRef, ParamSet, ParamValue, Show, ShowId, Solo, SoloMode,
     SourceSide, StripRef, Tap,
 };
@@ -59,7 +59,7 @@ fn add_bus(show: &mut Show, width: Width, output: u16) -> BusId {
 /// Patches the cue bus to `output` and the next output.
 fn patch_cue(show: &mut Show, output: u16) {
     show.patch.outputs.push(OutputPatch {
-        source: OutputSource::Cue,
+        source: OutputSource::Cue(CueId::A),
         output: IoChannel(output),
         group: None,
     });
@@ -343,13 +343,25 @@ fn solo_rules_and_clear_solo_commit_once() {
         [Solo::Pfl, Solo::Pfl, Solo::Off],
         "additive"
     );
-    transact(&mut engine, vec![Edit::SetSoloMode(SoloMode::Exclusive)]);
+    transact(
+        &mut engine,
+        vec![Edit::SetSoloMode(
+            SoloMode::Exclusive,
+            lambda_model::CueId::A,
+        )],
+    );
     let revision = engine.control().revision();
     engine.request(Request::Set(vec![solo(ids[2], Solo::Afl)]));
     assert_eq!(solos(&engine), [Solo::Off, Solo::Off, Solo::Afl]);
     assert_eq!(engine.control().revision().0, revision.0 + 1, "one commit");
 
-    transact(&mut engine, vec![Edit::SetSoloMode(SoloMode::Additive)]);
+    transact(
+        &mut engine,
+        vec![Edit::SetSoloMode(
+            SoloMode::Additive,
+            lambda_model::CueId::A,
+        )],
+    );
     engine.request(Request::Set(vec![solo(ids[0], Solo::Pfl)]));
     let revision = engine.control().revision();
     let response = engine.request(Request::ClearSolo);

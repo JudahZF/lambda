@@ -13,6 +13,7 @@
 //! | `settings` | Host settings, CBOR |
 //! | `preamps` | The preamp targets that this engine owns, CBOR |
 //! | `drivers` | The preamp drivers that are on, with their package hashes and setting values, CBOR |
+//! | `surface` | The Mackie Control surface: its units and what Rec does, CBOR |
 //! | `preamp-drivers/` | The preamp driver packages, one folder each |
 //! | `preamp-driver-state/` | Each preamp driver's own files, one folder each |
 //! | `preamp-driver-run/` | Each preamp driver's run copy of its package, made and hashed at each start |
@@ -374,6 +375,9 @@ pub struct Settings {
     /// The preamp drivers that are on or have setting values, by name.
     /// The `drivers` file keeps them, beside the settings file.
     pub drivers: Vec<lambda_protocol::DriverSettings>,
+    /// The Mackie Control surface, if any: its units and Rec. The
+    /// `surface` file keeps it, beside the settings file.
+    pub surface: Option<lambda_protocol::SurfaceSettings>,
 }
 
 /// The version of the `preamps` file: `[1, [* preamp-target]]`.
@@ -407,6 +411,32 @@ fn load_drivers(paths: &Paths) -> Result<Vec<lambda_protocol::DriverSettings>, P
         },
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(source) => Err(PathsError::Io { path, source }),
+    }
+}
+
+/// The version of the `surface` file: `[2, ? surface-settings]`. Version
+/// 1 held one port pair, `[1, ? surface-unit]`: a main unit, Rec off.
+const SURFACE_VERSION: u16 = 2;
+
+/// Reads the `surface` file: none when it does not exist.
+fn load_surface(paths: &Paths) -> Result<Option<lambda_protocol::SurfaceSettings>, PathsError> {
+    use lambda_protocol::{SurfaceSettings, SurfaceUnit};
+    let path = paths.root().join("surface");
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(PathsError::Io { path, source }),
+    };
+    match cbor::decode::<(u16, Option<SurfaceSettings>)>(&bytes) {
+        Ok((SURFACE_VERSION, surface)) => Ok(surface),
+        Ok(_) => Err(PathsError::Settings(CborError::UnknownValue)),
+        Err(error) => match cbor::decode::<(u16, Option<SurfaceUnit>)>(&bytes) {
+            Ok((1, unit)) => Ok(unit.map(|unit| SurfaceSettings {
+                units: vec![unit],
+                rec: lambda_protocol::RecButton::Off,
+            })),
+            _ => Err(PathsError::Settings(error)),
+        },
     }
 }
 
@@ -482,6 +512,7 @@ impl Settings {
                 Ok(Self {
                     preamp_owner: load_preamp_owner(paths)?,
                     drivers: load_drivers(paths)?,
+                    surface: load_surface(paths)?,
                     engine,
                     name,
                     port,
@@ -522,6 +553,7 @@ impl Settings {
                     devices: Vec::new(),
                     preamp_owner: load_preamp_owner(paths)?,
                     drivers: load_drivers(paths)?,
+                    surface: load_surface(paths)?,
                 };
                 settings.save(paths)?;
                 Ok(settings)
@@ -583,7 +615,9 @@ impl Settings {
         let owner = (PREAMPS_VERSION, &self.preamp_owner);
         write_atomic(&paths.root().join("preamps"), &cbor::encode(&owner))?;
         let drivers = (DRIVERS_VERSION, &self.drivers);
-        write_atomic(&paths.root().join("drivers"), &cbor::encode(&drivers))
+        write_atomic(&paths.root().join("drivers"), &cbor::encode(&drivers))?;
+        let surface = (SURFACE_VERSION, &self.surface);
+        write_atomic(&paths.root().join("surface"), &cbor::encode(&surface))
     }
 }
 

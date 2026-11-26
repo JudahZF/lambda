@@ -6,6 +6,7 @@ use minicbor::{Decode, Encode};
 use crate::capabilities::Capabilities;
 use crate::hello::{ClientHello, EngineHello, Refusal};
 use crate::host::HostReport;
+use crate::recorder::RecorderState;
 use crate::request::{Request, RequestId};
 use crate::response::Response;
 use crate::stream::{Delta, MeterFrame, Telemetry};
@@ -26,6 +27,11 @@ pub enum ClientMessage {
     /// A request. The engine answers each with one response.
     #[n(1)]
     Request(#[n(0)] RequestId, #[n(1)] Request),
+    /// Asks for a [`EngineMessage::Pong`]. A client that cannot send
+    /// WebSocket pings (a browser) checks its link so. The transport
+    /// answers it, also while the engine is down.
+    #[n(2)]
+    Ping,
 }
 
 /// A message from an engine to a client. CDDL `engine-message`.
@@ -61,4 +67,16 @@ pub enum EngineMessage {
     /// Sent only to clients that subscribe to it.
     #[n(8)]
     Midi(#[n(0)] MidiPattern),
+    /// The answer to [`ClientMessage::Ping`].
+    #[n(9)]
+    Pong,
+    /// What this client may change. The server sends it first, before
+    /// the hello, to each paired client. The in-process link gets none:
+    /// it has full access.
+    #[n(10)]
+    Access(#[n(0)] crate::Access),
+    /// The state of the host's recorder and player. Sent to every client
+    /// with an accepted hello, by a host that has them.
+    #[n(11)]
+    Recorder(#[n(0)] Box<RecorderState>),
 }

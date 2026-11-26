@@ -18,12 +18,14 @@ use crate::app::{Command, Cx};
 use crate::mirror::Mirror;
 use crate::screens::mixer::strip_label;
 use crate::theme::widgets::{action, card, dot, paint_text, section, text};
-use crate::theme::{LINE, Role, Token, radius, space};
+use crate::theme::{Density, LINE, Role, Token, radius, space};
 
 /// The bottom of the loudness scales, in LUFS and dBTP.
 const FLOOR: f32 = -60.0;
 /// The side of the goniometer.
 const GONIOMETER: f32 = 168.0;
+/// The height of a loudness bar.
+const BAR: f32 = 10.0;
 /// The width of the name and the readings of a tap row.
 const READINGS: f32 = 360.0;
 /// The loudness targets that the target action steps through, in LUFS.
@@ -94,7 +96,15 @@ pub fn part(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, tap: MeterTap) {
         .filter(|tap| taps.contains(tap))
         .unwrap_or(taps[0]);
     cx.mirror.watch_goniometer(selected);
-    ui.horizontal_top(|ui| {
+    // Where the rows and the goniometer do not fit side by side, the
+    // goniometer goes under the rows.
+    let beside = ui.available_width() >= ROW_WIDTH + space::S16 + GONIOMETER;
+    let layout = if beside {
+        egui::Layout::left_to_right(egui::Align::Min)
+    } else {
+        egui::Layout::top_down(egui::Align::Min)
+    };
+    ui.with_layout(layout, |ui| {
         ui.vertical(|ui| {
             for &tap in taps {
                 let meter = cx.mirror.loudness().iter().find(|meter| meter.tap == tap);
@@ -126,7 +136,9 @@ pub fn part(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, tap: MeterTap) {
 /// The marks of the show, and "Meter" for the selected strip.
 fn marks_row(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, tap: MeterTap) {
     let marks = show.loudness.marks;
-    ui.horizontal(|ui| {
+    // The actions wrap on a phone, so "Meter …" is not cut.
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.y = space::S4;
         let target = marks.target_lufs.map_or("Target: none".to_owned(), |lufs| {
             format!("Target: {lufs} LUFS")
         });
@@ -188,8 +200,19 @@ fn tap_row(
     meter: Option<&LoudnessMeter>,
     selected: bool,
 ) {
-    let width = READINGS + 3.0 * 120.0;
-    let height = LINE * 4.0 + space::S8 * 2.0;
+    // Narrower than a whole row (a phone), the readings, the bars and the
+    // actions stack.
+    let narrow = ui.available_width() < ROW_WIDTH;
+    let (width, height) = if narrow {
+        (
+            ui.available_width(),
+            NARROW_HEIGHT + Density::of(ui.ctx()).row(),
+        )
+    } else {
+        // The name, two lines of numbers, the bars' names, the bars and
+        // their scales.
+        (ROW_WIDTH, LINE * 5.0 + BAR + space::S8 * 2.0 + space::S4)
+    };
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
     card(ui, rect, selected);
     if response.clicked() {
@@ -204,10 +227,31 @@ fn tap_row(
         &words,
         Role::Strong,
         Token::Text,
-        READINGS,
+        if narrow {
+            inner.width() - STATE
+        } else {
+            READINGS
+        },
     );
-    tap_actions(ui, cx, tap, inner, meter.is_none_or(|meter| meter.running));
+    let running = meter.is_none_or(|meter| meter.running);
+    if narrow {
+        state(ui, Pos2::new(inner.right() - STATE, inner.top()), running);
+        let row = Density::of(ui.ctx()).row();
+        let mut actions = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt(("loudness-actions", tap))
+                .max_rect(Rect::from_min_max(
+                    Pos2::new(inner.left(), inner.bottom() - row),
+                    inner.max,
+                ))
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        tap_buttons(&mut actions, cx, tap, running, false);
+    } else {
+        tap_actions(ui, cx, tap, inner, running);
+    }
     match meter {
+        Some(meter) if narrow => narrow_readings(ui, show, meter, inner, cx.online),
         Some(meter) => tap_readings(ui, show, meter, inner, cx.online),
         None => {
             paint_text(
@@ -238,44 +282,153 @@ fn tap_actions(ui: &mut Ui, cx: &mut Cx<'_>, tap: LoudnessTap, inner: Rect, runn
             ))
             .layout(egui::Layout::right_to_left(egui::Align::Center)),
     );
+    tap_buttons(&mut actions, cx, tap, running, true);
+    let left = actions.min_rect().left() - space::S8 - STATE;
+    state(ui, Pos2::new(left, inner.top()), running);
+}
+
+/// Start or Stop, Reset and Remove, in reading order; `backwards` for a
+/// right-to-left row.
+fn tap_buttons(ui: &mut Ui, cx: &mut Cx<'_>, tap: LoudnessTap, running: bool, backwards: bool) {
     let request = |action| Command::Request(Request::Loudness(LoudnessRequest { tap, action }));
-    if action(&mut actions, "Remove", cx.online, false).clicked() {
-        cx.transact(vec![Edit::SetLoudnessTap { tap, on: false }]);
-    }
-    if action(&mut actions, "Reset", cx.online, false)
-        .on_hover_text("Clears the integrated loudness, the range and the held true peak")
-        .clicked()
-    {
-        cx.commands.push(request(LoudnessAction::Reset));
-    }
     let (label, next) = if running {
         ("Stop", LoudnessAction::Stop)
     } else {
         ("Start", LoudnessAction::Start)
     };
-    if action(&mut actions, label, cx.online, false)
-        .on_hover_text("Stop holds the integrated loudness and the range")
-        .clicked()
-    {
-        cx.commands.push(request(next));
+    let mut order = [0, 1, 2];
+    if backwards {
+        order.reverse();
     }
-    let state = if running { "Running" } else { "Stopped" };
-    let token = if running {
-        Token::Success
+    for button in order {
+        match button {
+            0 => {
+                if action(ui, label, cx.online, false)
+                    .on_hover_text("Stop holds the integrated loudness and the range")
+                    .clicked()
+                {
+                    cx.commands.push(request(next));
+                }
+            }
+            1 => {
+                if action(ui, "Reset", cx.online, false)
+                    .on_hover_text(
+                        "Clears the integrated loudness, the range and the held true peak",
+                    )
+                    .clicked()
+                {
+                    cx.commands.push(request(LoudnessAction::Reset));
+                }
+            }
+            _ => {
+                if action(ui, "Remove", cx.online, false).clicked() {
+                    cx.transact(vec![Edit::SetLoudnessTap { tap, on: false }]);
+                }
+            }
+        }
+    }
+}
+
+/// Running or Stopped with its dot, on the line that starts at `at`.
+fn state(ui: &Ui, at: Pos2, running: bool) {
+    let (word, token) = if running {
+        ("Running", Token::Success)
     } else {
-        Token::Faint
+        ("Stopped", Token::Faint)
     };
-    let state_left = actions.min_rect().left() - space::S8 - 64.0;
-    dot(ui, Pos2::new(state_left, inner.top() + LINE / 2.0), token);
+    let y = at.y + LINE / 2.0;
+    dot(ui, Pos2::new(at.x, y), token);
     paint_text(
         ui,
-        Pos2::new(state_left + space::S8, inner.top() + LINE / 2.0),
+        Pos2::new(at.x + space::S8, y),
         Align2::LEFT_CENTER,
-        state,
+        word,
         Role::Label,
         Token::Dim,
-        64.0,
+        STATE,
     );
+}
+
+/// The width of a tap row's state.
+const STATE: f32 = 64.0;
+/// The width of a whole tap row.
+const ROW_WIDTH: f32 = READINGS + 3.0 * 120.0;
+/// The height of a narrow tap row over its actions: the name, four lines
+/// of numbers, and three bars, each with its name and scale.
+const NARROW_HEIGHT: f32 =
+    LINE * 5.0 + space::S4 + 3.0 * (LINE + space::S2 + BAR + LINE + space::S6) + space::S8 * 3.0;
+
+/// The numbers and bars of a narrow tap row: four lines of numbers, then
+/// each bar under the one before.
+fn narrow_readings(ui: &Ui, show: &Show, meter: &LoudnessMeter, inner: Rect, online: bool) {
+    let mut lines = vec![
+        format!(
+            "M {}  S {}  I {} LUFS",
+            number(meter.momentary),
+            number(meter.short_term),
+            number(meter.integrated),
+        ),
+        format!("LRA {} LU", number(meter.range)),
+        format!(
+            "TP {} dBTP   max {}",
+            (meter.true_peak.iter().map(|db| number(*db)))
+                .collect::<Vec<_>>()
+                .join(" / "),
+            number(largest(&meter.true_peak_max)),
+        ),
+    ];
+    if let Some(value) = meter.correlation {
+        lines.push(format!("Corr {value:+.2}"));
+    }
+    if meter.dropped > 0
+        && let Some(range) = lines.get_mut(1)
+    {
+        let _ = write!(range, "   {} frames lost", meter.dropped);
+    }
+    let mut y = inner.top() + LINE + space::S4;
+    for line in &lines {
+        paint_text(
+            ui,
+            Pos2::new(inner.left(), y + LINE / 2.0),
+            Align2::LEFT_CENTER,
+            line,
+            Role::Mono,
+            Token::Text,
+            inner.width(),
+        );
+        y += LINE;
+    }
+    y = inner.top() + LINE * 5.0 + space::S4 + space::S8;
+    let level = ["-60", "-30", "0"];
+    let marks = show.loudness.marks;
+    let mut next_bar = |name: &str, labels: [&'static str; 3]| {
+        let rect = Rect::from_min_size(
+            Pos2::new(inner.left(), y + LINE + space::S2),
+            Vec2::new(inner.width(), BAR),
+        );
+        let scale = [
+            (0.0, labels[0], Align2::LEFT_TOP),
+            (0.5, labels[1], Align2::CENTER_TOP),
+            (1.0, labels[2], Align2::RIGHT_TOP),
+        ];
+        bar_words(ui, rect, y + LINE / 2.0, name, scale);
+        y = rect.bottom() + LINE + space::S6;
+        rect
+    };
+    let short = next_bar("Short term, LUFS", level);
+    level_bar(ui, short, meter.short_term, marks.target_lufs, online);
+    let peak = next_bar("True peak, dBTP", level);
+    level_bar(
+        ui,
+        peak,
+        largest(&meter.true_peak),
+        marks.true_peak_db,
+        online,
+    );
+    if let Some(value) = meter.correlation {
+        let rect = next_bar("Correlation", ["-1", "0", "+1"]);
+        correlation_bar(ui, rect, value, online);
+    }
 }
 
 /// The numbers and bars of a tap row, on its second to fourth lines.
@@ -320,8 +473,8 @@ fn tap_readings(ui: &Ui, show: &Show, meter: &LoudnessMeter, inner: Rect, online
         inner.width(),
     );
     let bars = Rect::from_min_size(
-        Pos2::new(inner.left(), line(3.0) - 3.0),
-        Vec2::new(inner.width(), 6.0),
+        Pos2::new(inner.left(), line(3.0) + LINE / 2.0 + space::S2),
+        Vec2::new(inner.width(), BAR),
     );
     let third = (bars.width() - 2.0 * space::S12) / 3.0;
     let bar = |index: f32| {
@@ -331,6 +484,26 @@ fn tap_readings(ui: &Ui, show: &Show, meter: &LoudnessMeter, inner: Rect, online
         )
     };
     let marks = show.loudness.marks;
+    // Each bar: its name over it, its scale under it.
+    let ends = |labels: [&'static str; 3]| {
+        [
+            (0.0, labels[0], Align2::LEFT_TOP),
+            (0.5, labels[1], Align2::CENTER_TOP),
+            (1.0, labels[2], Align2::RIGHT_TOP),
+        ]
+    };
+    let level_scale = ends(["-60", "-30", "0"]);
+    let correlation_scale = ends(["-1", "0", "+1"]);
+    let named = [
+        ("Short term, LUFS", level_scale),
+        ("True peak, dBTP", level_scale),
+        ("Correlation", correlation_scale),
+    ];
+    for (index, (name, scale)) in (0u8..).zip(named) {
+        if index < 2 || meter.correlation.is_some() {
+            bar_words(ui, bar(f32::from(index)), line(3.0), name, scale);
+        }
+    }
     level_bar(ui, bar(0.0), meter.short_term, marks.target_lufs, online);
     level_bar(
         ui,
@@ -344,11 +517,37 @@ fn tap_readings(ui: &Ui, show: &Show, meter: &LoudnessMeter, inner: Rect, online
     }
 }
 
+/// The words of a loudness bar in `rect`: its name on the line at `y` over
+/// it, its scale under it.
+fn bar_words(ui: &Ui, rect: Rect, y: f32, name: &str, scale: [(f32, &str, Align2); 3]) {
+    paint_text(
+        ui,
+        Pos2::new(rect.left(), y),
+        Align2::LEFT_CENTER,
+        name,
+        Role::Label,
+        Token::Dim,
+        rect.width(),
+    );
+    for (at, label, align) in scale {
+        paint_text(
+            ui,
+            Pos2::new(rect.left() + rect.width() * at, rect.bottom() + space::S2),
+            align,
+            label,
+            Role::MonoSmall,
+            Token::Dim,
+            f32::INFINITY,
+        );
+    }
+}
+
 /// A bar from [`FLOOR`] to 0 that fills to `value`, with `mark` as an
 /// accent line. Over the mark the fill is in the warn colour.
 pub fn level_bar(ui: &Ui, rect: Rect, value: f32, mark: Option<f32>, online: bool) {
     let painter = ui.painter();
-    painter.rect_filled(rect, radius::CONTROL, Token::SegmentOff.color());
+    // A flat bar with square ends, so it reads as a level, not a slider.
+    painter.rect_filled(rect, 0.0, Token::SegmentOff.color());
     let at = |db: f32| rect.left() + rect.width() * ((db - FLOOR) / -FLOOR).clamp(0.0, 1.0);
     if value.is_finite() && value > FLOOR {
         let over = mark.is_some_and(|mark| value > mark);
@@ -358,14 +557,15 @@ pub fn level_bar(ui: &Ui, rect: Rect, value: f32, mark: Option<f32>, online: boo
             (true, false) => Token::Text,
         };
         let fill = Rect::from_min_max(rect.min, Pos2::new(at(value), rect.bottom()));
-        painter.rect_filled(fill, radius::CONTROL, token.color());
+        painter.rect_filled(fill, 0.0, token.color());
     }
+    // The target: a tick that stands out over and under the bar.
     if let Some(mark) = mark {
         let x = at(mark);
         painter.vline(
             x,
-            (rect.top() - 2.0)..=(rect.bottom() + 2.0),
-            Stroke::new(1.5, Token::Accent.color()),
+            (rect.top() - 4.0)..=(rect.bottom() + 4.0),
+            Stroke::new(2.0, Token::Accent.color()),
         );
     }
 }
@@ -375,7 +575,7 @@ pub fn level_bar(ui: &Ui, rect: Rect, value: f32, mark: Option<f32>, online: boo
 /// negative one.
 pub fn correlation_bar(ui: &Ui, rect: Rect, value: f32, online: bool) {
     let painter = ui.painter();
-    painter.rect_filled(rect, radius::CONTROL, Token::SegmentOff.color());
+    painter.rect_filled(rect, 0.0, Token::SegmentOff.color());
     let centre = rect.center().x;
     let x = centre + rect.width() / 2.0 * value.clamp(-1.0, 1.0);
     let token = match (online, value < 0.0) {
@@ -438,7 +638,7 @@ pub fn goniometer(ui: &Ui, rect: Rect, pairs: &[u8], online: bool) {
         let x = (right - left) * std::f32::consts::FRAC_1_SQRT_2;
         let y = (left + right) * std::f32::consts::FRAC_1_SQRT_2;
         let point = centre + Vec2::new(x, -y) * half;
-        painter.circle_filled(point, 1.2, colour);
+        painter.circle_filled(point, 1.6, colour);
     }
 }
 

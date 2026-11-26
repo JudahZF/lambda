@@ -1,8 +1,8 @@
 //! Client requests.
 
 use lambda_model::{
-    ClockSource, Edit, FxId, LoudnessTap, ParamSet, Ramp, RecallScope, SceneId, ShowId, Starter,
-    StripRef,
+    ClockSource, CueId, CueListId, Edit, FxId, ListCueId, LoudnessTap, ParamSet, Ramp, RecallScope,
+    SceneId, SceneSet, ShowId, Starter, StripRef,
 };
 use minicbor::decode::{Decoder, Error as DecodeError};
 use minicbor::{Decode, Encode};
@@ -93,6 +93,11 @@ pub struct Subscribe {
     /// none.
     #[n(13)]
     pub goniometer: Option<LoudnessTap>,
+    /// Key 14: the cue bus of this client: its cue meter (key 5), its key
+    /// listen (key 8), its clear solo and its talkback dim act on it. The
+    /// client's solo buttons set the solos of this bus. Absent: Cue A.
+    #[cbor(n(14), default, skip_if = "CueId::is_a")]
+    pub cue_bus: CueId,
 }
 
 /// Structural edits that commit together or not at all. CDDL
@@ -101,8 +106,8 @@ pub struct Subscribe {
 #[cbor(map)]
 pub struct Transaction {
     /// Key 0: the revision of the show that the client edited. The engine
-    /// records the revision of the last structural commit (`Change::Edits`
-    /// or `Change::Show`). It rejects this transaction as stale only if
+    /// records the revision of the last structural commit (`Change::Edits`,
+    /// `Change::Combined` or `Change::Show`). It rejects this transaction as stale only if
     /// that revision is after `base`; parameter commits do not make it stale.
     #[n(0)]
     pub base: Revision,
@@ -115,10 +120,11 @@ pub struct Transaction {
 pub const MAX_CHUNK: usize = 65_536;
 
 /// The largest show document that the engine stores, loads, sends or takes
-/// in a chunked upload: 128 MiB. A show document holds its plug-in states'
-/// bytes: at most [`lambda_model::MAX_SHOW_STATE_BYTES`] (120 MiB), and the
-/// rest of the show fits one message (1 MiB).
-pub const MAX_SHOW_BYTES: u64 = 128 * 1024 * 1024;
+/// in a chunked upload: 256 MiB. A show document holds its plug-in states'
+/// bytes, at most [`lambda_model::MAX_SHOW_STATE_BYTES`] (120 MiB), and its
+/// scene data, at most [`lambda_model::MAX_SHOW_SCENE_BYTES`] (128 MiB);
+/// the rest of the show fits one message (1 MiB).
+pub const MAX_SHOW_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Part of a show document, a plug-in state, or an installer for the VM,
 /// in transfer. CDDL `chunk`.
@@ -213,6 +219,17 @@ pub enum ShowRequest {
         #[n(1)]
         name: String,
     },
+    /// Lists the autosave generations of the running show that the engine
+    /// keeps, newest first. Answer: `Autosaves`.
+    #[n(80)]
+    Autosaves,
+    /// Makes the autosave with this content hash
+    /// ([`crate::AutosaveEntry::hash`]) the running show, as `Load` does.
+    /// Generations move as the engine writes new ones, so the hash, not the
+    /// number, names the one that the operator picked.
+    /// `Failed(AutosaveGone)` when no generation has it any more.
+    #[n(81)]
+    LoadAutosave(#[n(0)] lambda_model::StateHash),
 }
 
 /// A request about scenes. The engine turns it into edits or parameter
@@ -259,10 +276,17 @@ pub enum SceneRequest {
     /// Sets the show's recall safes.
     #[n(4)]
     Safes(#[n(0)] RecallScope),
-    /// Recalls the next scene (`ScenePointers::next`) as `Recall` does.
-    /// `Failed(NothingToRecall)` with no next scene; nothing changes then.
+    /// Recalls the next scene (`ScenePointers::next`) as `Recall` does;
+    /// with a cue list active, its next cue. A sender that shows the next
+    /// scene names it (with a list active it sends `GoCue`, and a named
+    /// scene answers `NotNext`): when the next scene is
+    /// another one (another client, a cue or an earlier Go moved it), the
+    /// engine answers `Failed(NotNext)`. `None` recalls the next scene,
+    /// whichever it is (a MIDI or OSC cue, a soft key). With no next scene
+    /// the answer is `Failed(NothingToRecall)`. Nothing changes on a
+    /// failure.
     #[n(5)]
-    Go,
+    Go(#[n(0)] Option<SceneId>),
     /// Moves the next scene one scene up in number order, with no recall.
     /// From none it goes to the first scene; past the last, to none.
     #[n(6)]
@@ -283,6 +307,123 @@ pub enum SceneRequest {
     /// recall to take back (`ScenePointers::undo` is false).
     #[n(9)]
     Undo,
+    /// Copies the scope of a scene to the scenes of a set. Locked scenes
+    /// and the scene itself are skipped; no body changes.
+    #[n(10)]
+    CopyScope {
+        /// The scene whose scope is copied.
+        #[n(0)]
+        from: SceneId,
+        /// The scenes that get it.
+        #[n(1)]
+        to: SceneSet,
+    },
+    /// Stores the current values of part of the mix into scenes, keeping
+    /// every other stored value (`lambda_model::Capture`): Capture of a
+    /// group or a strip row, Update across scenes, Update FX in scenes.
+    /// The engine rewrites the bodies on its storage thread and commits the
+    /// new heads as one change; the answer comes then. `Stale` when a scene
+    /// changed meanwhile; nothing changed then.
+    #[n(11)]
+    Capture(#[n(0)] SceneCapture),
+    /// Makes a cue list the active list, with its first cue next, or ends
+    /// the active list (`None`): Go, Next and Previous follow scene
+    /// numbers again.
+    #[n(12)]
+    ActivateList(#[n(0)] Option<CueListId>),
+    /// Makes a cue of the active list the next cue. `Failed(NotInList)`
+    /// with no active list or a cue that it does not hold.
+    #[n(13)]
+    SetNextCue(#[n(0)] ListCueId),
+    /// Recalls the next cue of the active list as `Go` does, only if
+    /// `list` is the active list, `cue` its next cue and `scene` that
+    /// cue's scene: a client that shows the next cue names what it shows,
+    /// as `Go` names the next scene with no list. Else `Failed(NotNext)`,
+    /// and nothing changes. A scene that a list holds twice cannot pass for
+    /// the other cue, and a cue that now names another scene does not
+    /// pass.
+    #[n(14)]
+    GoCue {
+        /// The active list.
+        #[n(0)]
+        list: CueListId,
+        /// Its next cue.
+        #[n(1)]
+        cue: ListCueId,
+        /// The scene of that cue.
+        #[n(2)]
+        scene: SceneId,
+    },
+}
+
+/// What a guarded Go names: the next scene with no active list, or the
+/// active list and its next cue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GoGuard {
+    /// No guard: whatever is next (MIDI, OSC, a surface without a
+    /// display).
+    None,
+    /// `Go` with a scene ID.
+    Scene(SceneId),
+    /// `GoCue`: the list, its cue and the cue's scene.
+    Cue(CueListId, ListCueId, SceneId),
+}
+
+/// The scene that a Go with `guard` recalls in `show`
+/// (`Show::next_scene`): `NothingToRecall` with no next scene, `NotNext`
+/// when the guard names another scene or cue, or a cue whose scene is now
+/// another one, or names a scene while a list is active, or a cue while
+/// none is.
+///
+/// # Errors
+///
+/// The failure, when the Go recalls nothing.
+pub fn go_scene(show: &lambda_model::Show, guard: GoGuard) -> Result<SceneId, crate::Failure> {
+    let pointers = show.pointers;
+    let next = show.next_scene().ok_or(crate::Failure::NothingToRecall)?;
+    let holds = match guard {
+        GoGuard::None => true,
+        GoGuard::Scene(scene) => pointers.list.is_none() && scene == next,
+        GoGuard::Cue(list, cue, scene) => {
+            pointers.list == Some(list) && pointers.cue == Some(cue) && scene == next
+        }
+    };
+    if holds {
+        Ok(next)
+    } else {
+        Err(crate::Failure::NotNext)
+    }
+}
+
+/// What Go will do, as a client that shows it sends it: the next cue of
+/// the active list (`GoCue`), or with no active list the next scene
+/// (`Go` with its ID). `None` when there is nothing to recall.
+pub fn guarded_go(show: &lambda_model::Show) -> Option<SceneRequest> {
+    let pointers = show.pointers;
+    let scene = show.next_scene()?;
+    Some(match (pointers.list, pointers.cue) {
+        (Some(list), Some(cue)) => SceneRequest::GoCue { list, cue, scene },
+        _ => SceneRequest::Go(Some(scene)),
+    })
+}
+
+/// What a [`SceneRequest::Capture`] stores, and where. CDDL
+/// `scene-capture`.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct SceneCapture {
+    /// Key 0: the part of the mix: strips and groups, or one FX rule.
+    #[n(0)]
+    pub part: RecallScope,
+    /// Key 1: the scenes. A list refuses a locked scene (`SceneLocked`);
+    /// a range or every scene skips them.
+    #[n(1)]
+    pub scenes: SceneSet,
+    /// Key 2: relative to this scene: each level moves by its change
+    /// since this scene's value, and nothing else changes. Absent:
+    /// absolute.
+    #[cbor(n(2), default, skip_if = "Option::is_none")]
+    pub reference: Option<SceneId>,
 }
 
 /// A client request. CDDL `request`.
@@ -327,22 +468,63 @@ pub enum Request {
     /// show: an engine that follows in a protected group answers it.
     #[n(9)]
     Preset(#[n(0)] PresetRequest),
-    /// Turns every solo off, in one delta. Answer: `Committed`, with the
-    /// current revision and no delta when no strip is soloed.
+    /// Turns every solo of the sender's cue bus ([`Subscribe::cue_bus`];
+    /// Cue A for the host) off, in one delta. Answer: `Committed`, with
+    /// the current revision and no delta when no strip is soloed on it.
     #[n(10)]
     ClearSolo,
     /// Starts, stops or resets the meters of a metered tap.
     #[n(14)]
     Loudness(#[n(0)] LoudnessRequest),
+    /// Structural edits, then parameter sets, as one change: a paste, a
+    /// preset or a template recall. The sets act on the show after the
+    /// edits. The engine checks and admits the two together, then commits
+    /// both as one revision and one delta (`Change::Combined`) or neither.
+    /// Answer as for a transaction: `Accepted` with that revision.
+    #[n(15)]
+    Changes {
+        /// The edits and their base revision.
+        #[n(0)]
+        transaction: Transaction,
+        /// The parameter sets.
+        #[n(1)]
+        sets: Vec<ParamSet>,
+    },
+    /// Starts the virtual soundcheck (true) or returns to live (false).
+    /// The engine makes the change from the running show
+    /// (`Show::soundcheck_start`, `Show::soundcheck_return`): one
+    /// `Change::Combined` that keeps or restores each channel's source and
+    /// switches the sources. Start names the B patch of each channel that
+    /// its preview switches, with the number of inputs the channel takes
+    /// (`Show::soundcheck_preview`), in channel order; the engine refuses
+    /// with `Failed(PatchChanged)` when its own list differs.
+    /// Return names none. Answer: `Committed` with its revision (the
+    /// current one, with no change, when the mode already is so), or the
+    /// refusal of the change.
+    #[n(16)]
+    Soundcheck(#[n(0)] bool, #[n(1)] Vec<lambda_model::StartSource>),
+    /// Puts the channels on source A or B: the engine resolves it when it
+    /// commits, with `Show::all_to` (each channel with a patch on that side
+    /// that does not stay live). Answer: `Committed`, with no change when
+    /// every such channel is on the side already; `Failed(Soundcheck)`
+    /// while the virtual soundcheck is on.
+    #[n(17)]
+    AllSources(#[n(0)] lambda_model::SourceSide),
 }
 
 /// A request that the engine's host answers. CDDL `host-request`.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
 #[cbor(flat)]
 pub enum HostRequest {
     /// Reads the settings. Answer: `HostSettings` with no effects.
     #[n(0)]
     Read,
+    /// Sends one MIDI or OSC message of a scene now, to try it ("Send
+    /// now" of the scene editor). Answer: `Done`, or `HostRefused` with
+    /// why it did not go (no such port or target, a port that is not
+    /// open).
+    #[n(10)]
+    SendNow(#[n(0)] lambda_model::SceneSend),
     /// Changes the settings, all or none. The host checks each value,
     /// saves the settings and applies them. Answer: `HostSettings` with one
     /// effect per change, in order, or `HostRefused` with the reason.
@@ -398,6 +580,12 @@ pub enum HostRequest {
         #[n(1)]
         chunk: Chunk,
     },
+    /// A request to the host's recorder or player. Answer: `Done`, or
+    /// `HostRefused` with the reason; every client gets the new
+    /// [`crate::RecorderState`]. `Failed(Unsupported)` on a host without
+    /// a recorder.
+    #[n(8)]
+    Recorder(#[n(0)] crate::RecorderRequest),
     /// Sets the gain compensation offset of an engine input back to 0
     /// over 10 ms: the preamp's gain now is the new reference. Answer:
     /// `Done`, also when the input had no offset.
@@ -417,6 +605,16 @@ pub enum HostRequest {
     /// no drivers.
     #[n(75)]
     StartDriver(#[n(0)] String),
+    /// Clears the show recovery of the host report
+    /// ([`crate::HostReport::recovery`]) for every client: an operator
+    /// read it. Answer: `Done`.
+    #[n(80)]
+    DismissRecovery,
+    /// A request about the paired clients: the list, a pairing code for a
+    /// new client, or a change of a client's access. The engine's server
+    /// answers it; a host without a server answers `Failed(Unsupported)`.
+    #[n(9)]
+    Clients(#[n(0)] crate::ClientsRequest),
 }
 
 /// The largest file that [`HostRequest::VmInstall`] takes (2 GiB).
@@ -539,6 +737,11 @@ pub enum HostChange {
     /// it is in control.
     #[n(13)]
     PreampOwner(#[n(0)] Vec<lambda_model::PreampTarget>),
+    /// The Mackie Control surface, or none: its units and what Rec does.
+    /// One main unit, at most `MAX_EXTENDERS` extenders, each port once,
+    /// and no port of the MIDI map.
+    #[n(14)]
+    Surface(#[n(0)] Option<crate::SurfaceSettings>),
     /// Turns a preamp driver package on or off, by name. On holds for the
     /// package as it is now: the host takes its hash, and a changed package
     /// is off again.

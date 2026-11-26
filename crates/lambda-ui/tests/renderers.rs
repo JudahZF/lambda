@@ -59,6 +59,9 @@ fn report(renderers: Vec<RendererReport>) -> HostReport {
         compensation: None,
         renderers,
         drivers: Vec::new(),
+        recovery: None,
+        recall: None,
+        surface: Vec::new(),
     }
 }
 
@@ -84,6 +87,8 @@ fn setup_lists_the_renderers_and_their_counters() {
         &painted,
         "Sent 1200 · 3 errors · Connection refused (os error 111)"
     ));
+    // The library column is tall: bring the action above the bottom bar.
+    ui.scroll(egui::Pos2::new(500.0, 400.0), egui::Vec2::new(0.0, -200.0));
     ui.click_text("+ Add renderer");
     let painted = ui.scroll(egui::Pos2::new(500.0, 400.0), egui::Vec2::new(0.0, -200.0));
     for label in ["Name", "Address", "UDP port", "Protocol", "Add renderer"] {

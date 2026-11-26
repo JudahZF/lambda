@@ -43,6 +43,8 @@ fn strip(strip: StripRef, input: f32, post: f32) -> StripMeters {
         pre_fader: vec![post],
         post_fader: vec![post],
         reduction: Vec::new(),
+        automix: None,
+        automix_open: false,
     }
 }
 
@@ -117,11 +119,12 @@ fn meters_screen_draws_every_strip() {
     for label in ["01", "02", "03", "M1", "B1", "B2"] {
         assert!(shows(&painted, label), "{label}");
     }
-    // The name bar's cue tile says "Cue" too.
-    assert!(!shows(&painted, "Outputs") && count(&painted, "Cue") == 1);
+    // The name bar's cue tile names this screen's cue bus.
+    assert!(!shows(&painted, "Outputs") && count(&painted, "Cue") == 0);
+    assert_eq!(count(&painted, "Cue A"), 1, "the tile");
     let (_fake, mut ui) = start(show.clone(), Some(METERS));
     let painted = ui.open(Screen::Meters);
-    assert_eq!(count(&painted, "Cue"), 3, "the section, its cell, the tile");
+    assert_eq!(count(&painted, "Cue"), 2, "the section and its cell");
 
     let mut large = demo_show();
     large.channels = (0..128)

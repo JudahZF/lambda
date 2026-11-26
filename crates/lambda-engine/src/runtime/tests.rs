@@ -37,6 +37,12 @@ const BLOCK: BlockFrames = match BlockFrames::new(64) {
     Some(block) => block,
     None => panic!("64 frames is a valid block"),
 };
+
+/// A ring for every channel of the plan.
+const EVERY: IoChannels = IoChannels {
+    inputs: u16::MAX,
+    outputs: u16::MAX,
+};
 const FRAMES: usize = BLOCK.frames();
 
 /// One planar block of the two I/O channels.
@@ -241,7 +247,7 @@ fn output_block_n_plays_one_block_after_input_block_n() {
     let fixture = Fixture::new();
     let plan = fixture.plan(1, 1, None);
     let latency = Fixture::latency(&plan);
-    let (_link, mut io, mut lead) = start(plan, pool(1), ()).expect("runtime starts");
+    let (_link, mut io, mut lead) = start(plan, EVERY, pool(1), ()).expect("runtime starts");
 
     let blocks = IMPULSE_BLOCK + 2 + latency / FRAMES + 1;
     let played: Vec<Block> = (0..blocks)
@@ -271,7 +277,7 @@ fn underrun_plays_silence_counts_once_and_keeps_latency() {
     let fixture = Fixture::new();
     let plan = fixture.plan(1, 1, None);
     let latency = Fixture::latency(&plan);
-    let (link, mut io, mut lead) = start(plan, pool(1), ()).expect("runtime starts");
+    let (link, mut io, mut lead) = start(plan, EVERY, pool(1), ()).expect("runtime starts");
 
     for _ in 0..IMPULSE_BLOCK {
         cycle(&mut io, &SILENT);
@@ -309,7 +315,8 @@ fn underrun_plays_silence_counts_once_and_keeps_latency() {
 #[test]
 fn process_reports_whether_the_block_was_rendered() {
     let fixture = Fixture::new();
-    let (link, mut io, mut lead) = start(fixture.plan(1, 1, None), pool(1), ()).expect("starts");
+    let (link, mut io, mut lead) =
+        start(fixture.plan(1, 1, None), EVERY, pool(1), ()).expect("starts");
     let rendered = |io: &mut IoSide| {
         let mut output = SILENT;
         let [left, right] = &mut output;
@@ -338,7 +345,7 @@ fn returned_plans_are_dropped_on_the_control_side() {
     let first = fixture.plan(1, 1, None);
     let mut plans: Vec<Weak<Plan>> = vec![Arc::downgrade(&first)];
     let mut last = Arc::clone(&first);
-    let (mut link, mut io, mut lead) = start(first, pool(1), ()).expect("runtime starts");
+    let (mut link, mut io, mut lead) = start(first, EVERY, pool(1), ()).expect("runtime starts");
 
     let send = |link: &mut RuntimeLink, last: &mut Arc<Plan>, id: u64| {
         let plan = fixture.plan(id, 1, Some(last));
@@ -393,7 +400,7 @@ fn a_plan_that_changes_a_strip_waits_for_its_fade_and_keeps_the_order() {
     let first = fixture.plan(1, 1, None);
     let limited = fixture.plan_of(&fixture.limited, 2, 1, Some(&first));
     let plain = fixture.plan(3, 1, Some(&limited));
-    let (mut link, mut io, mut lead) = start(first, pool(1), ()).expect("runtime starts");
+    let (mut link, mut io, mut lead) = start(first, EVERY, pool(1), ()).expect("runtime starts");
     cycle(&mut io, &SILENT);
     assert_eq!(assert_no_alloc(|| lead.step()), Step::Ran);
     assert!(link.send_plan(limited).is_ok() && link.send_plan(plain).is_ok());
@@ -425,7 +432,8 @@ fn real_time_threads_do_not_allocate_under_plan_swaps_and_parameters() {
     let first = fixture.plan(1, usize::from(POOL), None);
     let mut plans: Vec<Weak<Plan>> = vec![Arc::downgrade(&first)];
     let mut last = Arc::clone(&first);
-    let (mut link, mut io, lead) = start(first, pool(POOL), NoAlloc).expect("runtime starts");
+    let (mut link, mut io, lead) =
+        start(first, EVERY, pool(POOL), NoAlloc).expect("runtime starts");
 
     let lead = thread::spawn(move || {
         let mut lead = lead;
@@ -527,7 +535,7 @@ fn real_time_threads_do_not_allocate_under_plan_swaps_and_parameters() {
 fn the_lead_takes_a_bounded_count_of_input_gains_per_block_and_drops_insane_ones() {
     let fixture = Fixture::new();
     let plan = fixture.plan(1, 1, None);
-    let (mut link, mut io, mut lead) = start(plan, pool(1), ()).expect("runtime starts");
+    let (mut link, mut io, mut lead) = start(plan, EVERY, pool(1), ()).expect("runtime starts");
     cycle(&mut io, &SILENT);
     assert_eq!(assert_no_alloc(|| lead.step()), Step::Ran);
     let insane = [f32::NAN, f32::INFINITY, 1.0e9, -1.0];
@@ -578,6 +586,7 @@ fn parked_clockless_lead_installs_plans_and_returns_them() {
     let mut previous = fixture.plan(1, 1, None);
     let (mut link, io, lead) = start(
         Arc::clone(&previous),
+        EVERY,
         PoolConfig {
             workers: NonZeroU16::MIN,
             realtime: None,

@@ -66,10 +66,10 @@ use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use lambda_engine::control::{ClientId, Origin, Outgoing};
+use lambda_engine::control::{ClientId, Origin, Outgoing, QueuedSend};
 use lambda_engine::cost::{self, BudgetPercent, CostModel, Policy, WorkerChoice};
 use lambda_engine::exec::{self, PoolConfig, Priority, RealTime};
-use lambda_engine::plan::{BlockFrames, IoChannels, PlanConfig};
+use lambda_engine::plan::{BlockFrames, PlanConfig};
 use lambda_engine::runtime::Lead;
 use lambda_engine::store::{ShowStore, StoreError};
 use lambda_engine::{DEFAULT_HISTORY, EngineConfig, EngineControl, StartError};
@@ -80,10 +80,10 @@ use lambda_model::{
 use lambda_protocol::{
     Aes67Report, BudgetBasis, ClientMessage, ClockReport, EngineMessage, Failure, HostChange,
     HostEffect, HostFault, HostReport, HostRequest, HostSettings, InputReport, PROTOCOL_VERSION,
-    PluginRequest, PtpState, Refusal, RefusalReason, Request, RequestId, Response, RunId,
-    StreamReport, StreamState,
+    PluginRequest, PtpState, RecorderState, Refusal, RefusalReason, Request, RequestId, Response,
+    RunId, ShowRecovery, StreamReport, StreamState,
 };
-use quanta_audio_io::{DeviceInfo, MAX_CHANNELS, Workgroup};
+use quanta_audio_io::{DeviceInfo, Workgroup};
 
 use crate::audio::{self, Clock, ClockCounters, ClockError, ClockInfo, DeviceClock, Hooks};
 use crate::clients::{ClientHandle, Hub, Inbound, Inbox};
@@ -92,6 +92,7 @@ use crate::osc::{OscError, OscServer};
 use crate::paths::{self, DataDir, Paths, PathsError, Settings};
 use crate::preamp::{BackendKey, Drivers, FakePreamps, Preamps};
 use crate::racks::{Editors, PluginSide};
+use crate::recorder::{ENGINE_IO, Recorder};
 use crate::redundancy::{Health, Redundancy};
 use crate::renderers::Renderers;
 use crate::tunnel::clock::TunnelClock;
@@ -121,8 +122,8 @@ pub const FAULT_LIMIT: usize = 3;
 /// The time window of [`FAULT_LIMIT`].
 pub const FAULT_WINDOW: Duration = Duration::from_mins(1);
 
-/// The engine format while no clock runs: the show's rate, this block and
-/// [`MAX_CHANNELS`] in each direction.
+/// The block of a session without a clock and without an earlier live
+/// block.
 const CLOCKLESS_BLOCK: BlockFrames = match BlockFrames::new(audio::DEFAULT_FRAMES) {
     Some(block) => block,
     None => panic!("the requested block size is valid"),
@@ -257,6 +258,9 @@ pub struct HostStatus {
     pub unadmitted: Option<Vec<lambda_protocol::Reason>>,
     /// The MIDI ports: the first failure of an input or an output.
     pub midi: InputStatus<MidiError>,
+    /// Each unit of the Mackie Control surface, left to right. Empty: the
+    /// settings name none.
+    pub surface: Vec<lambda_protocol::SurfaceState>,
     /// The OSC input.
     pub osc: InputStatus<OscError>,
     /// The AES67 state, while the show clock is AES67.
@@ -276,6 +280,12 @@ pub struct HostStatus {
     pub compensation: Option<lambda_protocol::CompensationReport>,
     /// What the host sent to each object renderer of the show.
     pub renderers: Vec<lambda_protocol::RendererReport>,
+    /// The stored running show did not load at the start, until a client
+    /// dismisses it.
+    pub recovery: Option<ShowRecovery>,
+    /// The last ramped recall did not apply all of its end values
+    /// ([`lambda_engine::control::EngineControl::recall_fault`]).
+    pub recall: Option<lambda_protocol::RecallFault>,
 }
 
 impl HostStatus {
@@ -297,6 +307,7 @@ impl HostStatus {
             fault,
             unadmitted: self.unadmitted.clone().unwrap_or_default(),
             midi: self.midi.report(),
+            surface: self.surface.clone(),
             osc: self.osc.report(),
             aes67: self.aes67.clone(),
             racks: self.racks.clone(),
@@ -310,6 +321,8 @@ impl HostStatus {
             compensation: self.compensation.clone(),
             renderers: self.renderers.clone(),
             drivers: self.drivers.clone(),
+            recovery: self.recovery.clone(),
+            recall: self.recall.clone(),
         }
     }
 }
@@ -382,13 +395,15 @@ impl Host {
     /// thread, starts the MIDI inputs and OSC, and starts the clock.
     ///
     /// A clock that does not open is not an error: the engine runs without
-    /// audio and the host tries again every [`CHECK_INTERVAL`].
+    /// audio and the host tries again every [`CHECK_INTERVAL`]. Nor is a
+    /// running show that does not load: the host runs the newest autosave
+    /// generation that loads, or a new show, and reports it
+    /// ([`HostStatus::recovery`], [`ShowStore::recover_running`]).
     ///
     /// # Errors
     ///
-    /// The data directory, the settings or the running show cannot be
-    /// read, calibration or the engine did not start, or a thread did not
-    /// start.
+    /// The data directory or the settings cannot be read, calibration or
+    /// the engine did not start, or a thread did not start.
     #[allow(clippy::too_many_lines, reason = "one part per host thread and state")]
     pub fn start(config: HostConfig) -> Result<Self, HostError> {
         let HostConfig {
@@ -405,7 +420,22 @@ impl Host {
         let settings = Settings::load(&paths)?;
         let plugins = PluginSide::start(plugins, vst3_folders, rack_window_cap, &paths)?;
         let store = ShowStore::open(paths.shows())?;
-        let show = store.load_running()?.unwrap_or_else(new_show);
+        let (show, recovery) = store.recover_running();
+        let show = show.unwrap_or_else(new_show);
+        if recovery.is_some() {
+            // The show that runs is the running show from now on, so the
+            // next start loads it and does not recover again. A failure
+            // here leaves it to the first autosave.
+            let _ = store.write_autosave(&show, false, &mut std::collections::HashSet::new());
+        }
+        let recovery = recovery.map(|recovery| ShowRecovery {
+            reason: recovery.error.to_string(),
+            moved: (recovery.moved.iter())
+                .map(|path| path.display().to_string())
+                .collect(),
+            generation: recovery.generation,
+            lost_scenes: recovery.lost_scenes,
+        });
         let tunnel = Arc::new(Mutex::new(None));
         let send = Arc::new(AtomicBool::new(false));
         let redundancy = Redundancy::new(
@@ -432,6 +462,7 @@ impl Host {
             aes67: None,
             plugins,
             devices: Vec::new(),
+            recorder: Recorder::start(paths.root())?,
         };
         #[cfg(unix)]
         let plugins = context.plugins.handle();
@@ -444,6 +475,7 @@ impl Host {
         inputs.follow(session.control.show().osc);
         let mut status = inputs.report(&session.status);
         status.redundancy = redundancy.report();
+        status.recovery.clone_from(&recovery);
         let report = status.report();
         let status = Arc::new(Mutex::new(status));
         let stop = Arc::new(AtomicBool::new(false));
@@ -458,6 +490,7 @@ impl Host {
                 midi: HashSet::new(),
                 report,
                 retry: None,
+                recorder: None,
                 pending: Vec::new(),
                 out: Vec::new(),
                 editors,
@@ -472,6 +505,7 @@ impl Host {
             learn,
             learned: HashMap::new(),
             redundancy,
+            recovery,
             devices: DeviceList::default(),
             scans: Vec::new(),
             phonon_draft: phonon_draft.then(Weak::new),
@@ -608,6 +642,8 @@ struct Context {
     plugins: PluginSide,
     /// The local devices at the last listing.
     devices: Vec<DeviceInfo>,
+    /// The recorder and the player, across sessions.
+    recorder: Recorder,
 }
 
 /// Lists the MIDI inputs that exist, for a settings read.
@@ -688,6 +724,7 @@ impl Context {
             budget: settings.budget_percent.map(BudgetPercent::get),
             midi_outputs: settings.midi_outputs.clone(),
             midi_outputs_available: MIDI_OUTPUTS().ok(),
+            surface: settings.surface.clone(),
             plugins: self
                 .plugins
                 .settings()
@@ -921,7 +958,7 @@ impl Session {
                 let plan = PlanConfig {
                     rate: info.rate,
                     block: info.block,
-                    io: info.io,
+                    io: ENGINE_IO,
                 };
                 let status = ClockStatus::Running(info.clone());
                 (plan, Some(clock), status)
@@ -969,6 +1006,11 @@ impl Session {
             avoid: context.plugins.cores(),
         };
         let mut engine = lambda_engine::start(config, show, hooks)?;
+        if clock.is_some() {
+            engine.lead.set_virtual(context.recorder.attach(plan));
+        } else {
+            context.recorder.detach(plan);
+        }
         engine.control.set_renderers(&crate::renderers::PROTOCOLS);
         let helpers = engine.lead.priorities().to_vec();
         let (lead, lead_priority) =
@@ -999,6 +1041,7 @@ impl Session {
             fault: None,
             unadmitted: engine.control.unadmitted().map(<[_]>::to_vec),
             midi: InputStatus::Off,
+            surface: Vec::new(),
             osc: InputStatus::Off,
             aes67: None,
             redundancy: None,
@@ -1008,6 +1051,8 @@ impl Session {
             drivers: Vec::new(),
             compensation: None,
             renderers: Vec::new(),
+            recovery: None,
+            recall: None,
         };
         let mut session = Self {
             control: engine.control,
@@ -1051,6 +1096,7 @@ impl Session {
         self.follow_aes67(context);
         self.status.latency = self.control.latency();
         self.status.unadmitted = self.control.unadmitted().map(<[_]>::to_vec);
+        self.status.recall = self.control.publish_recall_fault();
         self.status.racks = self.control.racks();
         (context.plugins).follow_racks(
             &context.paths,
@@ -1162,6 +1208,8 @@ struct Clients {
     report: HostReport,
     /// The DSP retry deadline. Reports carry the time left when sent.
     retry: Option<Instant>,
+    /// The last recorder state, for a client's greeting.
+    recorder: Option<RecorderState>,
     /// Requests received while the engine is down, in arrival order.
     pending: Vec<Inbound>,
     out: Vec<Outgoing>,
@@ -1183,6 +1231,7 @@ impl Clients {
     /// loop. The role answers `HandOver` and the requests of the other
     /// engine. A request that changes the show gets
     /// `Failure::NotInControl` while the role is not in control.
+    #[allow(clippy::too_many_lines, reason = "one arm per client event")]
     fn handle(
         &mut self,
         control: &mut EngineControl,
@@ -1206,6 +1255,7 @@ impl Clients {
                     }
                 }
             }
+            Inbound::Message(id, ClientMessage::Ping) => self.inbox.send(id, EngineMessage::Pong),
             Inbound::Message(id, ClientMessage::Request(request, body)) => {
                 if !self.greeted.contains(&id) {
                     let refusal = Refusal {
@@ -1270,18 +1320,30 @@ impl Clients {
                     },
                     _ => None,
                 };
-                let response =
-                    control.handle(Origin::Client(id), body, Instant::now(), &mut self.out);
+                // A show request that reads or writes a whole show answers
+                // in a later tick, from the storage thread's result.
+                let response = control.handle_request(
+                    Origin::Client(id),
+                    request,
+                    body,
+                    Instant::now(),
+                    &mut self.out,
+                );
                 // The action is bound to the target that the preamp has when
                 // the operator's edit commits.
                 if let Some((preamp, on)) = phantom
-                    && matches!(response, Response::Committed(_) | Response::Accepted(_))
+                    && matches!(
+                        response,
+                        Some(Response::Committed(_) | Response::Accepted(_))
+                    )
                     && let Ok(found) = control.show().preamp(preamp)
                 {
                     self.phantom.push((preamp, found.target.clone(), on));
                 }
-                self.inbox
-                    .send(id, EngineMessage::Response(request, Box::new(response)));
+                if let Some(response) = response {
+                    self.inbox
+                        .send(id, EngineMessage::Response(request, Box::new(response)));
+                }
                 self.inbox.deliver(self.out.drain(..));
             }
             Inbound::Detached(id) => {
@@ -1318,6 +1380,24 @@ impl Clients {
             id,
             EngineMessage::Host(Box::new(self.report_at(Instant::now()))),
         );
+        self.send_recorder(id);
+    }
+
+    /// Sends the last recorder state to client `id`.
+    fn send_recorder(&mut self, id: ClientId) {
+        if let Some(state) = &self.recorder {
+            self.inbox
+                .send(id, EngineMessage::Recorder(Box::new(state.clone())));
+        }
+    }
+
+    /// Sends a new recorder state to every client with an accepted hello.
+    fn publish_recorder(&mut self, state: RecorderState) {
+        for &id in &self.greeted {
+            self.inbox
+                .send(id, EngineMessage::Recorder(Box::new(state.clone())));
+        }
+        self.recorder = Some(state);
     }
 
     /// Accepts hellos and reports status now; queues requests for the next
@@ -1343,6 +1423,7 @@ impl Clients {
                             id,
                             EngineMessage::Host(Box::new(self.report_at(Instant::now()))),
                         );
+                        self.send_recorder(id);
                     } else {
                         self.greeted.remove(&id);
                         self.pending.retain(
@@ -1361,6 +1442,9 @@ impl Clients {
                     if self.greeted.contains(&id) =>
                 {
                     asked.push((id, request, host));
+                }
+                Inbound::Message(id, ClientMessage::Ping) => {
+                    self.inbox.send(id, EngineMessage::Pong);
                 }
                 message @ Inbound::Message(id, _) => {
                     if self.greeted.contains(&id) {
@@ -1424,9 +1508,33 @@ struct Inputs {
     /// The object sender. It lives as long as the host; `None` if it did
     /// not start.
     renderers: Option<Renderers>,
+    /// The sender of the MIDI and OSC messages of recalled scenes.
+    scenes: crate::scene_sends::SceneSender,
 }
 
 impl Inputs {
+    /// Sends the MIDI and OSC messages of the scenes that a request or a
+    /// tick recalled, once, while this engine is `in_control`; gives the
+    /// engine the words of each that did not go, for its recall fault. A
+    /// queue that a hand-over or a takeover left (the role changed in this
+    /// pass) is dropped: the fault counts its messages.
+    fn send_scenes(&mut self, control: &mut EngineControl, in_control: bool) {
+        for (scene, number, sends) in control.take_scene_sends() {
+            let unsent = if in_control {
+                let failed = (self.scenes).send_all(&sends, self.midi.as_ref());
+                (failed.into_iter())
+                    .map(|why| format!("scene {number}: {why}"))
+                    .collect()
+            } else {
+                let why = "this engine gave up control";
+                vec![QueuedSend::not_sent(sends.len(), number, why)]
+            };
+            if !unsent.is_empty() {
+                control.note_unsent(scene, unsent);
+            }
+        }
+    }
+
     /// Opens the MIDI ports that the settings name; each input message
     /// also goes to `learn`. OSC starts with [`Inputs::follow`].
     fn start(hub: Hub, settings: &Settings, learn: mpsc::SyncSender<MidiEvent>) -> Self {
@@ -1440,24 +1548,30 @@ impl Inputs {
             osc_status: InputStatus::Off,
             osc_settings: None,
             renderers: None,
+            scenes: crate::scene_sends::SceneSender::default(),
         };
         inputs.renderers = Renderers::start(&inputs.hub).ok();
-        inputs.open_midi(&settings.midi_inputs, &settings.midi_outputs);
+        inputs.open_midi(settings);
         inputs
     }
 
-    /// Opens the MIDI ports `inputs` and `outputs` in place of the open ones.
-    fn open_midi(&mut self, inputs: &[String], outputs: &[String]) {
+    /// Opens the MIDI ports and the Mackie Control surface of `settings` in
+    /// place of the open ones.
+    fn open_midi(&mut self, settings: &Settings) {
+        let (inputs, outputs) = (&settings.midi_inputs, &settings.midi_outputs);
         // An input port opens once: the old ports close first.
         if let Some(midi) = self.midi.take() {
             let _ = midi.stop();
         }
-        (self.midi, self.midi_status) = if inputs.is_empty() && outputs.is_empty() {
+        let surface = settings.surface.as_ref();
+        let none = inputs.is_empty() && outputs.is_empty() && surface.is_none();
+        (self.midi, self.midi_status) = if none {
             (None, InputStatus::Off)
         } else {
-            match MidiPorts::start(inputs, outputs, &self.hub, Some(self.learn.clone())) {
+            let learn = Some(self.learn.clone());
+            match MidiPorts::start(inputs, outputs, surface, &self.hub, learn) {
                 Ok(mut midi) => {
-                    let status = reconnected(midi.reconnect());
+                    let status = reconnected(&mut midi);
                     (Some(midi), status)
                 }
                 Err(error) => (None, InputStatus::Failed(Arc::new(error))),
@@ -1473,7 +1587,7 @@ impl Inputs {
         if let Some(midi) = &mut self.midi
             && Instant::now() >= self.midi_reconnect
         {
-            self.midi_status = reconnected(midi.reconnect());
+            self.midi_status = reconnected(midi);
             self.midi_reconnect = Instant::now() + RECONNECT_INTERVAL;
         }
         if self.osc_settings != Some(settings) {
@@ -1506,6 +1620,7 @@ impl Inputs {
     fn report(&self, status: &HostStatus) -> HostStatus {
         HostStatus {
             midi: self.midi_status.clone(),
+            surface: self.midi.as_ref().map_or_else(Vec::new, MidiPorts::surface),
             osc: self.osc_status.clone(),
             renderers: (self.renderers.as_ref()).map_or_else(Vec::new, Renderers::report),
             ..status.clone()
@@ -1531,6 +1646,9 @@ struct ControlLoop {
     /// Recently sent patterns, shared by the current listeners.
     learned: HashMap<MidiPattern, Instant>,
     redundancy: Redundancy,
+    /// The running show did not load at the start: for the host report,
+    /// until a client dismisses it.
+    recovery: Option<ShowRecovery>,
     /// The device listing that runs, and the requests that wait for it.
     devices: DeviceList,
     /// The plug-in scans that clients wait for: the client, the request
@@ -1590,6 +1708,9 @@ impl ControlLoop {
                         next_check = Instant::now();
                     }
                     let now = Instant::now();
+                    // After the role's pass: a hand-over in this pass drops
+                    // what the recalls before it queued.
+                    (self.inputs).send_scenes(&mut session.control, self.redundancy.in_control());
                     if now >= next_tick {
                         session.control.tick(now, &mut self.clients.out);
                         self.context.plugins.follow(
@@ -1624,6 +1745,17 @@ impl ControlLoop {
                 self.host_request(&mut state, (from, request), host);
             }
             self.finish_host_work(&mut state);
+            if let Some(recorder) = self.context.recorder.poll(Instant::now(), show_of(&state)) {
+                self.clients.publish_recorder(recorder);
+            }
+            // The next poll publishes a change of what the pair cannot protect.
+            (self.redundancy).set_limits(crate::redundancy::protection_limits(
+                show_of(&state),
+                self.clients.recorder.as_ref(),
+            ));
+            for (to, answer) in self.context.recorder.take_answers() {
+                self.clients.answer(to, answer);
+            }
             let changed = self.follow_preamps(&mut state, Instant::now());
             if changed {
                 self.publish(&state, Instant::now());
@@ -1753,6 +1885,13 @@ impl ControlLoop {
                 self.manual.store(true, Ordering::Release);
                 Response::Done
             }
+            HostRequest::DismissRecovery => {
+                if self.recovery.take().is_some() {
+                    self.publish(state, Instant::now());
+                }
+                Response::Done
+            }
+            HostRequest::Clients(request) => self.clients.inbox.clients_request(request),
             HostRequest::Vm(request) => self.context.plugins.vm_request(request),
             HostRequest::VmInstall { name, chunk } => {
                 self.context.plugins.vm_install(&name, &chunk)
@@ -1764,9 +1903,25 @@ impl ControlLoop {
                     None => return,
                 }
             }
+            HostRequest::Recorder(request) => match self.context.recorder.request(to, request) {
+                Some(answer) => answer,
+                // The recorder's file worker answers it.
+                None => return,
+            },
             HostRequest::ClearCompensation(input) => {
                 self.preamps.clear(input);
                 Response::Done
+            }
+            // As a recall's messages: only the engine in control sends.
+            HostRequest::SendNow(_) if !self.redundancy.in_control() => {
+                Response::Failed(Failure::NotInControl)
+            }
+            HostRequest::SendNow(send) => {
+                let send = lambda_engine::control::QueuedSend::new(send, show_of(state));
+                match self.inputs.scenes.send(&send, self.inputs.midi.as_ref()) {
+                    Ok(()) => Response::Done,
+                    Err(why) => Response::HostRefused(why),
+                }
             }
             HostRequest::StartDriver(name) => {
                 match (self.drivers).start_again(
@@ -1854,8 +2009,10 @@ impl ControlLoop {
         if let Some(workers) = new.workers {
             self.context.pool = workers;
         }
-        if (&old.midi_inputs, &old.midi_outputs) != (&new.midi_inputs, &new.midi_outputs) {
-            self.inputs.open_midi(&new.midi_inputs, &new.midi_outputs);
+        if (&old.midi_inputs, &old.midi_outputs, &old.surface)
+            != (&new.midi_inputs, &new.midi_outputs, &new.surface)
+        {
+            self.inputs.open_midi(new);
         }
         if effects.contains(&HostEffect::NewSession) {
             self.manual.store(true, Ordering::Release);
@@ -2070,6 +2227,7 @@ impl ControlLoop {
         };
         *status = self.inputs.report(current);
         status.redundancy = self.redundancy.report();
+        status.recovery.clone_from(&self.recovery);
         status.vm = self.context.plugins.vm_report();
         status.preamps = self.preamps.report().to_vec();
         status.drivers = self.drivers.report().to_vec();
@@ -2116,6 +2274,7 @@ impl ControlLoop {
                 self.inputs.follow(session.control.show().osc);
                 let mut status = self.inputs.report(&session.status);
                 status.redundancy = self.redundancy.report();
+                status.recovery.clone_from(&self.recovery);
                 status.vm = self.context.plugins.vm_report();
                 status.preamps = self.preamps.report().to_vec();
                 status.drivers = self.drivers.report().to_vec();
@@ -2152,27 +2311,17 @@ fn show_of(state: &State) -> &Show {
 }
 
 /// The engine format without a clock: the show's rate with the AES67
-/// format for an AES67 show, else with the last live block size and I/O
-/// channels, or [`CLOCKLESS_BLOCK`] and [`MAX_CHANNELS`] each way.
+/// block for an AES67 show, else with the last live block size, or
+/// [`CLOCKLESS_BLOCK`]; the I/O channels are always [`ENGINE_IO`].
 fn clockless_plan(show: &Show, last_live: Option<PlanConfig>) -> PlanConfig {
-    if let ClockSource::Aes67 { .. } = show.clock {
-        let (block, io) = audio::aes67_format(show.rate);
-        return PlanConfig {
-            rate: show.rate,
-            block,
-            io,
-        };
-    }
+    let block = match show.clock {
+        ClockSource::Aes67 { .. } => audio::aes67_format(show.rate).0,
+        _ => last_live.map_or(CLOCKLESS_BLOCK, |plan| plan.block),
+    };
     PlanConfig {
         rate: show.rate,
-        ..last_live.unwrap_or(PlanConfig {
-            rate: show.rate,
-            block: CLOCKLESS_BLOCK,
-            io: IoChannels {
-                inputs: MAX_CHANNELS,
-                outputs: MAX_CHANNELS,
-            },
-        })
+        block,
+        io: ENGINE_IO,
     }
 }
 
@@ -2184,10 +2333,12 @@ fn takes_clock_rate(show: &Show) -> bool {
 
 /// The MIDI status after a reconnect of the inputs and the outputs: the
 /// first failure.
-fn reconnected(
-    (inputs, outputs): (Result<(), MidiError>, Result<(), MidiError>),
-) -> InputStatus<MidiError> {
+/// Reconnects `midi` and gives the state of its MIDI map ports: off when
+/// the settings name only a surface.
+fn reconnected(midi: &mut MidiPorts) -> InputStatus<MidiError> {
+    let (inputs, outputs) = midi.reconnect();
     match inputs.and(outputs) {
+        Ok(()) if !midi.maps() => InputStatus::Off,
         Ok(()) => InputStatus::Running,
         Err(error) => InputStatus::Failed(Arc::new(error)),
     }
@@ -2357,6 +2508,7 @@ mod tests {
             )
             .unwrap(),
             devices: Vec::new(),
+            recorder: Recorder::start(root).unwrap(),
         }
     }
 
@@ -2685,6 +2837,7 @@ mod tests {
                 midi: HashSet::new(),
                 report,
                 retry: None,
+                recorder: None,
                 pending: Vec::new(),
                 out: Vec::new(),
                 editors: Editors::default(),
@@ -2707,6 +2860,7 @@ mod tests {
                 Arc::new(AtomicBool::new(false)),
                 Instant::now(),
             ),
+            recovery: None,
             devices: DeviceList::default(),
             scans: Vec::new(),
             preamps: Preamps::default(),
@@ -2984,6 +3138,9 @@ mod tests {
             compensation: None,
             renderers: Vec::new(),
             drivers: Vec::new(),
+            recovery: None,
+            recall: None,
+            surface: Vec::new(),
         };
         let mut clients = Clients {
             inbox,
@@ -2991,6 +3148,7 @@ mod tests {
             midi: HashSet::new(),
             report: report.clone(),
             retry: None,
+            recorder: None,
             pending: Vec::new(),
             out: Vec::new(),
             editors: Editors::default(),
@@ -3019,7 +3177,7 @@ mod tests {
             .send(ClientMessage::Hello(lambda_protocol::ClientHello {
                 version: lambda_protocol::ProtocolVersion {
                     major: 99,
-                    minor: 0,
+                    ..lambda_protocol::PROTOCOL_VERSION
                 },
                 token: None,
             }))
@@ -3077,6 +3235,9 @@ mod tests {
             compensation: None,
             renderers: Vec::new(),
             drivers: Vec::new(),
+            recovery: None,
+            recall: None,
+            surface: Vec::new(),
         };
         let mut clients = Clients {
             inbox,
@@ -3084,6 +3245,7 @@ mod tests {
             midi: HashSet::new(),
             report: report.clone(),
             retry: Some(start + Duration::from_secs(2)),
+            recorder: None,
             pending: Vec::new(),
             out: Vec::new(),
             editors: Editors::default(),
@@ -3206,7 +3368,7 @@ mod tests {
             .send(ClientMessage::Hello(lambda_protocol::ClientHello {
                 version: lambda_protocol::ProtocolVersion {
                     major: 99,
-                    minor: 0,
+                    ..lambda_protocol::PROTOCOL_VERSION
                 },
                 token: None,
             }))
@@ -3275,6 +3437,9 @@ mod tests {
             Err(RemoteError::PairingRequired)
         ));
         let code = server.recv_pairing_timeout(wait).unwrap().code;
+        // MIDI learn binds: the operator gives the code full access.
+        let full = lambda_protocol::Access::Full;
+        server.set_pairing_access(full.clone()).unwrap();
         let link = RemoteLink::connect(
             address,
             Some(code),
@@ -3283,6 +3448,11 @@ mod tests {
         )
         .unwrap();
         link.send(client_hello()).unwrap();
+        // The server says the access first.
+        assert_eq!(
+            link.recv_timeout(wait).unwrap(),
+            Some(EngineMessage::Access(full))
+        );
         assert!(matches!(
             link.recv_timeout(wait).unwrap(),
             Some(EngineMessage::Hello(_))
@@ -3295,17 +3465,18 @@ mod tests {
             link.recv_timeout(wait).unwrap(),
             Some(EngineMessage::Host(Box::new(report)))
         );
+        // The recorder's state comes after the report, and again when its
+        // first folder listing comes.
+        let next = || {
+            std::iter::from_fn(|| link.recv_timeout(wait).unwrap())
+                .find(|message| !matches!(message, EngineMessage::Recorder(_)))
+        };
         link.send(subscribe_midi(true)).unwrap();
-        assert!(
-            matches!(link.recv_timeout(wait).unwrap(), Some(EngineMessage::Response(_, response))
-            if matches!(*response, lambda_protocol::Response::Subscribed(_)))
-        );
+        assert!(matches!(next(), Some(EngineMessage::Response(_, response))
+            if matches!(*response, lambda_protocol::Response::Subscribed(_))));
         let event = midi_event(7, 64);
         learn.send(event).unwrap();
-        assert_eq!(
-            link.recv_timeout(wait).unwrap(),
-            Some(EngineMessage::Midi(event.pattern()))
-        );
+        assert_eq!(next(), Some(EngineMessage::Midi(event.pattern())));
         drop(link);
         server.stop().unwrap();
         stop.store(true, Ordering::Release);
@@ -3315,6 +3486,7 @@ mod tests {
 
     #[test]
     fn clockless_admission_is_free_even_when_a_table_is_stored() {
+        use lambda_engine::plan::IoChannels;
         let root = std::env::temp_dir().join(format!("lambda-clockless-{}", uuid::Uuid::now_v7()));
         let context = context(&root);
         let plan = PlanConfig {
@@ -3637,6 +3809,7 @@ mod tests {
     /// checks it, all or none, saved, and read back. A change that the
     /// running engine uses starts a new session, with a new hello.
     #[test]
+    #[allow(clippy::too_many_lines, reason = "one case per kind of change")]
     fn host_settings_changes_are_checked_saved_and_start_a_session() {
         without_jack(
             "host::tests::host_settings_changes_are_checked_saved_and_start_a_session",
@@ -3680,6 +3853,18 @@ mod tests {
                     vec![HostChange::Budget(0)],
                     vec![HostChange::MidiOutputs(vec!["Lamps\n".into()])],
                     vec![HostChange::Devices(vec!["not-listed".into()])],
+                    // A surface port may not be a MIDI map port too.
+                    vec![
+                        HostChange::MidiInputs(vec!["Test input".into()]),
+                        HostChange::Surface(Some(lambda_protocol::SurfaceSettings {
+                            units: vec![lambda_protocol::SurfaceUnit {
+                                input: "Test input".into(),
+                                output: "Test output".into(),
+                                extender: false,
+                            }],
+                            rec: lambda_protocol::RecButton::Off,
+                        })),
+                    ],
                 ] {
                     assert!(
                         matches!(
@@ -4106,5 +4291,126 @@ mod tests {
                 fs::remove_dir_all(root).unwrap();
             },
         );
+    }
+
+    /// Scene 12 of the session's show, with `messages` OSC messages to a
+    /// local socket that does not block, and scene 13, whose one message
+    /// goes to a MIDI output that is not open, installed as a
+    /// follower installs a snapshot.
+    fn scene_with_sends(
+        session: &mut Session,
+        messages: usize,
+    ) -> ([lambda_model::SceneId; 2], std::net::UdpSocket) {
+        use lambda_model::{OscTarget, RecallScope, SceneId, SceneSend};
+
+        let target = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        target.set_nonblocking(true).unwrap();
+        let mut show = session.control.show().clone();
+        show.osc_targets.push(OscTarget {
+            name: "Video".into(),
+            address: std::net::Ipv4Addr::LOCALHOST.into(),
+            port: std::num::NonZeroU16::new(target.local_addr().unwrap().port()).unwrap(),
+        });
+        let id = SceneId::generate();
+        let mut scene = (show.capture_scene(
+            id,
+            12,
+            "Walk-in",
+            lambda_model::Ramp::ZERO,
+            RecallScope::everything(),
+        ))
+        .unwrap();
+        scene.sends = vec![
+            SceneSend::Osc {
+                target: "Video".into(),
+                address: "/cue/12/go".into(),
+                args: Vec::new(),
+            };
+            messages
+        ];
+        let mut gone = scene.clone();
+        gone.id = SceneId::generate();
+        gone.number = 13;
+        gone.sends = vec![SceneSend::Midi {
+            port: "Lights".into(),
+            channel: lambda_model::MidiChannel::new(0).unwrap(),
+            message: lambda_model::MidiSend::ProgramChange(lambda_model::U7::new(13).unwrap()),
+        }];
+        let ids = [id, gone.id];
+        show.scenes.extend([scene, gone]);
+        let loaded = (session.control).follow(
+            lambda_model::Change::Show(Box::new(show)),
+            None,
+            Instant::now(),
+            &mut Vec::new(),
+        );
+        assert!(matches!(loaded, Response::Committed(_)), "{loaded:?}");
+        (ids, target)
+    }
+
+    /// Recalls scene `id` from the host.
+    fn recall(session: &mut Session, id: lambda_model::SceneId) {
+        let recall = Request::Scene(lambda_protocol::SceneRequest::Recall(id));
+        let recalled =
+            (session.control).handle(Origin::Local, recall, Instant::now(), &mut Vec::new());
+        assert!(matches!(recalled, Response::Committed(_)), "{recalled:?}");
+    }
+
+    /// Review finding X1: the engine that gave up control could still send
+    /// a scene's messages. A queue that a hand-over left is not sent; the
+    /// recall fault counts what it dropped.
+    #[test]
+    fn a_scene_send_queued_before_a_hand_over_is_not_sent_after_it() {
+        let root = std::env::temp_dir().join(format!("lambda-sends-{}", uuid::Uuid::now_v7()));
+        let (mut control, mut session, _hub, _learn) = test_loop(&root);
+        let ([id, _], target) = scene_with_sends(&mut session, 2);
+        recall(&mut session, id);
+
+        control.inputs.send_scenes(&mut session.control, false);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(target.recv_from(&mut [0; 64]).is_err(), "nothing was sent");
+        let fault = session.control.recall_fault().unwrap();
+        assert_eq!(
+            fault.unsent,
+            ["2 messages of scene 12 were not sent: this engine gave up control"]
+        );
+        drop(session);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Review findings H1 and C1: a full queue dropped the oldest
+    /// recall's messages with no word, and a later scene's failed send
+    /// replaced the notice. 65 recalls in one host pass, the last of a
+    /// scene whose MIDI output is not open: one notice names both, and the
+    /// rest go once.
+    #[test]
+    fn a_full_scene_send_queue_names_what_it_dropped() {
+        let root = std::env::temp_dir().join(format!("lambda-sends-{}", uuid::Uuid::now_v7()));
+        let (mut control, mut session, _hub, _learn) = test_loop(&root);
+        let ([id, gone], target) = scene_with_sends(&mut session, 1);
+        for _ in 0..64 {
+            recall(&mut session, id);
+        }
+        recall(&mut session, gone);
+
+        control.inputs.send_scenes(&mut session.control, true);
+        control.inputs.send_scenes(&mut session.control, true);
+        std::thread::sleep(Duration::from_millis(50));
+        let mut sent = 0;
+        while target.recv_from(&mut [0; 64]).is_ok() {
+            sent += 1;
+        }
+        assert_eq!(sent, 63, "every queued recall once");
+        let fault = session.control.recall_fault().unwrap();
+        let [dropped, failed] = fault.unsent.as_slice() else {
+            panic!("one notice of both: {:?}", fault.unsent);
+        };
+        assert_eq!(
+            dropped,
+            "1 message of scene 12 was not sent: too many recalls waited"
+        );
+        assert!(failed.starts_with("scene 13: MIDI to Lights:"), "{failed}");
+        drop(session);
+        let _ = fs::remove_dir_all(root);
     }
 }

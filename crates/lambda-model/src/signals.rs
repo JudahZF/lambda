@@ -12,6 +12,7 @@
 use lambda_dsp::generator::{DEFAULT_FREQ_HZ, DEFAULT_LEVEL_DB, GeneratorKind};
 use minicbor::{Decode, Encode};
 
+use crate::cue::CueId;
 use crate::error::ModelError;
 use crate::id::BusId;
 use crate::param::{ParamRef, ParamValue, ValueSpec, range};
@@ -84,7 +85,8 @@ pub struct Talkback {
     /// Key 3: the destination buses, each at most once.
     #[n(3)]
     pub buses: Vec<BusId>,
-    /// Key 4: true if the cue bus is dimmed while talkback is on.
+    /// Key 4: true if the cue bus of the client that talks is dimmed while
+    /// talkback is on.
     #[n(4)]
     pub dim_cue: bool,
 }
@@ -211,10 +213,12 @@ impl Show {
         }
     }
 
-    /// True while dim acts on the cue bus: the Dim switch is on, or
-    /// talkback is on with its dim option set.
-    pub fn acting_dim(&self) -> bool {
-        self.cue.dim || (self.talkback.on && self.talkback.dim_cue)
+    /// True while dim acts on `cue`: its Dim switch is on, or talkback is
+    /// on with its dim option set and `talker` is `cue`. `talker` is the
+    /// cue bus of the client that holds talkback on (Cue A for none): the
+    /// engine knows it, the show does not.
+    pub fn acting_dim(&self, cue: CueId, talker: CueId) -> bool {
+        self.cue_bus(cue).dim || (self.talkback.on && self.talkback.dim_cue && talker == cue)
     }
 
     /// Makes `bus` a destination of `signal`, or not. A bus that already is

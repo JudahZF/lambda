@@ -48,8 +48,9 @@ pub use app::{
 };
 pub use connect::{ConnectError, Connector, FoundEngine, PairingCode, SavedEngine};
 pub use fake::FakeLink;
-pub use link::{EngineLink, LinkClosed, LinkState};
+pub use link::{EngineLink, FileAnswer, FileKind, FileLink, LinkClosed, LinkState, TransferAnswer};
 pub use mirror::{Mirror, Notice, Pending, Rejection};
 pub use network::{NetworkLink, NetworkState};
 pub use scope::ScopeGrid;
 pub use session::Session;
+pub use theme::{Density, TouchMode};

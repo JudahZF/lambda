@@ -592,6 +592,7 @@ impl RackHost for Plugins {
             params: view.params.is_some(),
             touched: view.touched,
             refused: None,
+            unread: view.unread.clone(),
         };
         Some((live, shared.mark))
     }

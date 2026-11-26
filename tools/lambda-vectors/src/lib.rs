@@ -1,5 +1,6 @@
 //! Deterministic DSP reference vectors and their versioned CBOR files.
 
+mod automix;
 mod base;
 mod data;
 mod fx;
@@ -55,8 +56,8 @@ pub enum Error {
     Difference(PathBuf),
 }
 
-/// Renders every kind, the base operations and the signal generator
-/// without writing to disk.
+/// Renders every kind, the base operations, the signal generator, the bus
+/// formats and the automixer without writing to disk.
 ///
 /// # Errors
 /// Returns an error if a built-in case or its encoding is invalid.
@@ -67,6 +68,7 @@ pub fn render() -> Result<Vec<RenderedFile>, Error> {
     }
     bundles.push(generator::render()?);
     bundles.push(surround::render()?);
+    bundles.push(automix::render()?);
     let mut files = Vec::with_capacity(bundles.len() + 1);
     for (name, mut bundle) in bundles {
         files.push(encode(&name, &mut bundle)?);
@@ -386,7 +388,7 @@ mod tests {
         let first = render().expect("first render");
         let second = render().expect("second render");
         assert_eq!(first, second);
-        assert_eq!(first.len(), lambda_dsp::FxKind::KERNELS.len() + 5);
+        assert_eq!(first.len(), lambda_dsp::FxKind::KERNELS.len() + 6);
         let size: usize = first.iter().map(|file| file.bytes.len()).sum();
         // About 300 kB per kind keeps the set reviewable.
         assert!(size <= 10_000_000, "reference set is {size} bytes");
@@ -422,10 +424,14 @@ mod tests {
             assert_eq!(bundle.version, 1);
             // The generator has no input: its cases have width 0.
             // The bus format file: mono gain cases and N-channel folds.
+            // The automix file: the sides of every member of a group.
             let widths: &[u8] = if bundle.kind == generator::KIND {
                 &[0]
             } else if bundle.kind == surround::KIND {
                 &[1, 3, 6, 8, 10, 12]
+            } else if bundle.kind == automix::KIND {
+                // One to three members: the planes of every member.
+                &[1, 2, 3]
             } else {
                 &[1, 2]
             };

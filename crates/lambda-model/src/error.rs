@@ -3,10 +3,11 @@
 
 use minicbor::{Decode, Encode};
 
+use crate::cue::CueId;
 use crate::edit::InsertSlot;
 use crate::id::{
-    BusId, ChannelId, FxId, GroupRef, LayerId, ObjectRef, PreampId, RendererId, SceneId, SoftKeyId,
-    StreamId, StripRef, TemplateId,
+    AutomixGroupId, BusId, ChannelId, CueListId, FxId, GroupRef, LayerId, ObjectRef, PreampId,
+    RendererId, SceneId, SoftKeyId, StreamId, StripRef, TemplateId,
 };
 use crate::param::ParamRef;
 use crate::patch::IoChannel;
@@ -501,4 +502,81 @@ pub enum ModelError {
     #[error("the driver target of {0:?} is not valid")]
     #[n(146)]
     PreampDriver(#[n(0)] PreampId),
+    /// More than [`crate::MAX_AUTOMIX_GROUPS`] automix groups.
+    #[error("the show has {0} automix groups, too many")]
+    #[n(147)]
+    TooManyAutomixGroups(#[n(0)] u32),
+    /// An automix group has more than [`crate::MAX_AUTOMIX_MEMBERS`]
+    /// members.
+    #[error("{0:?} has too many members")]
+    #[n(148)]
+    AutomixMembers(#[n(0)] AutomixGroupId),
+    /// A channel is a member of two automix groups, or twice of one.
+    #[error("{0:?} is in more than one automix group")]
+    #[n(149)]
+    AutomixChannel(#[n(0)] ChannelId),
+    /// A scene stores the name, or the groups, of one strip more than once.
+    #[error("{scene:?} stores the name or the groups of {strip:?} more than once")]
+    #[n(150)]
+    DuplicateStripSetting {
+        /// The scene.
+        #[n(0)]
+        scene: SceneId,
+        /// The repeated strip.
+        #[n(1)]
+        strip: StripRef,
+    },
+    /// More than [`crate::MAX_GANGS`] gangs: the count.
+    #[error("the show has {0} gangs, too many")]
+    #[n(151)]
+    TooManyGangs(#[n(0)] u32),
+    /// A channel is a member of two gangs, or twice of one.
+    #[error("{0:?} is in more than one gang")]
+    #[n(152)]
+    GangMember(#[n(0)] ChannelId),
+    /// More than [`crate::MAX_SCENES`] scenes: the count.
+    #[error("the show has {0} scenes, too many")]
+    #[n(153)]
+    TooManyScenes(#[n(0)] u32),
+    /// The scene data of the show (every body and target table, each
+    /// once) passes [`crate::MAX_SHOW_SCENE_BYTES`], or one body or table
+    /// passes [`crate::MAX_SCENE_DATA_BYTES`]: the bytes.
+    #[error("the scene data has {0} bytes, too many")]
+    #[n(154)]
+    SceneDataSize(#[n(0)] u64),
+    /// The body of a scene, or its target table, is missing, does not
+    /// decode, or does not match the counts of the scene.
+    #[error("the stored values of {0:?} are missing or not valid")]
+    #[n(155)]
+    SceneData(#[n(0)] SceneId),
+    /// Solo in place is armed on this cue bus: one cue bus at a time holds
+    /// it, so the other cannot arm it.
+    #[error("solo in place is armed on {0:?}")]
+    #[n(156)]
+    SoloInPlaceHeld(#[n(0)] CueId),
+    /// More than [`crate::MAX_CUE_LISTS`] cue lists: the count.
+    #[error("the show has {0} cue lists, too many")]
+    #[n(157)]
+    TooManyCueLists(#[n(0)] u32),
+    /// A cue list has more than [`crate::MAX_CUES`] cues, or a cue ID that
+    /// another cue of the show has.
+    #[error("{0:?} has too many cues or a cue ID twice")]
+    #[n(158)]
+    CueList(#[n(0)] CueListId),
+    /// The scene pointers name a cue that the active cue list does not
+    /// hold, or a cue with no active list.
+    #[error("the scene pointers name a cue of no active list")]
+    #[n(159)]
+    CuePointers,
+    /// A scene has more than [`crate::MAX_SCENE_ACTIONS`] actions, or one
+    /// that a scene cannot run (a scene recall or step, a surface key,
+    /// soundcheck) or whose target does not fit.
+    #[error("{0:?} has an action that a scene cannot run")]
+    #[n(160)]
+    SceneAction(#[n(0)] SceneId),
+    /// The OSC targets: more than [`crate::MAX_OSC_TARGETS`], or a name
+    /// that is empty, too long, or that another target has.
+    #[error("the OSC targets are too many or their names repeat")]
+    #[n(161)]
+    OscTargets,
 }

@@ -39,14 +39,7 @@ fn run(command: cli::Command) -> Result<()> {
     match command {
         cli::Command::Help => println!("{}", cli::HELP),
         cli::Command::Serve(options) => serve(*options)?,
-        cli::Command::Pair(data) => {
-            let opened = lambda_host::server::local::open_pairing(&data.resolve()?)?;
-            println!(
-                "Pairing code {} (valid for {} seconds). Enter it on the remote UI when it asks for a code.",
-                opened.code,
-                opened.valid_for.as_secs()
-            );
-        }
+        cli::Command::Pair(data, client) => pair(&data, &client)?,
         cli::Command::PairPeer(data, code) => {
             let paths = Paths::open(&data)?;
             let settings = Settings::load(&paths)?;
@@ -325,6 +318,40 @@ fn save_settings(options: &cli::Serve) -> Result<PluginSettings> {
     save_plugin_settings(options)
 }
 
+/// Prints a pairing code of the engine that serves `data`, for `client`.
+fn pair(data: &DataDir, client: &lambda_host::server::local::PairFor) -> Result<()> {
+    use lambda_host::server::local::PairFor;
+    let opened = lambda_host::server::local::open_pairing(&data.resolve()?, client)?;
+    let access = match client {
+        PairFor::Full => "full control".to_owned(),
+        PairFor::View => "view only".to_owned(),
+        PairFor::Mix(buses) => format!("the mix of {}", buses.join(", ")),
+    };
+    println!(
+        "Pairing code {} (valid for {} seconds) for a client with {access}. Enter it on the remote UI when it asks for a code.",
+        opened.code,
+        opened.valid_for.as_secs()
+    );
+    Ok(())
+}
+
+/// Prints a pairing request, its access, and how to give another access.
+fn print_prompt(prompt: &lambda_host::server::PairingPrompt) {
+    let access = match prompt.access {
+        lambda_protocol::Access::Full => "full control",
+        lambda_protocol::Access::Mix(_) => "a mix",
+        lambda_protocol::Access::View => "view only",
+    };
+    println!(
+        "Pairing request from {}: code {} (valid for {} seconds), for {access}. \
+         For more, run lambda-engine pair (full control) or pair --mix BUS \
+         in another shell and give the client the new code it prints.",
+        prompt.client_name,
+        prompt.code,
+        prompt.valid_for.as_secs()
+    );
+}
+
 /// Prints how to pair, the plug-in table and the inputs that did not start.
 fn print_start(host: &Host, plugins: &PluginSettings) {
     if !std::io::stdout().is_terminal() {
@@ -332,6 +359,20 @@ fn print_start(host: &Host, plugins: &PluginSettings) {
     }
     print_plugins(plugins);
     let status = host.status();
+    if let Some(recovery) = &status.recovery {
+        let runs = match recovery.generation {
+            Some(generation) => format!("autosave generation {generation} runs in its place"),
+            None => "no autosave loaded, so a new show runs".to_owned(),
+        };
+        let kept = match recovery.moved.as_slice() {
+            [] => " The file could not be moved aside.".to_owned(),
+            moved => format!(" Kept: {}.", moved.join(", ")),
+        };
+        eprintln!(
+            "The last running show did not load ({}); {runs}.{kept}",
+            recovery.reason
+        );
+    }
     if let ClockStatus::Waiting { error, .. } = status.clock {
         eprintln!("Audio is waiting: {error}. Control remains available.");
     }
@@ -409,12 +450,7 @@ fn serve(options: cli::Serve) -> Result<()> {
         {
             shown_code = Some(prompt.code);
             if terminal {
-                println!(
-                    "Pairing request from {}: code {} (valid for {} seconds).",
-                    prompt.client_name,
-                    prompt.code,
-                    prompt.valid_for.as_secs()
-                );
+                print_prompt(&prompt);
             }
         }
         let status = host.status();

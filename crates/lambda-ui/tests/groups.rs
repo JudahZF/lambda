@@ -9,7 +9,7 @@ use lambda_model::{
     Solo, StripRef,
 };
 use lambda_ui::{FakeLink, Screen};
-use support::harness::{Harness, contains, find, last_edits};
+use support::harness::{Harness, Painted, contains, find, last_edits};
 use support::{KICK, demo_show};
 use uuid::Uuid;
 
@@ -23,6 +23,8 @@ fn add_dca_puts_a_dca_column_on_the_mixer() {
     let fake = FakeLink::new(demo_show());
     let mut ui = Harness::new(&fake);
     ui.open(Screen::Mixer);
+    // "+ Add…" in the rail holds "+ DCA".
+    ui.click_text("+ Add…");
     ui.click_text("+ DCA");
     ui.frames(2);
     let edits = last_edits(&fake);
@@ -87,8 +89,12 @@ fn a_strip_muted_by_a_group_says_so_and_keeps_its_own_mute() {
     let fake = FakeLink::new(show);
     let mut ui = Harness::new(&fake);
     let painted = ui.open(Screen::Mixer);
-    let states = painted.iter().filter(|p| p.text == "Muted · Band").count();
-    assert_eq!(states, 2, "on the column and the tile");
+    // The column's Mute button says it; the name tile names the group
+    // (in full where the tile has room).
+    let names = |p: &&Painted| p.text == "Band" || p.text == "Muted · Band";
+    let column = (painted.iter()).any(|p| names(&p) && p.rect.top() < 850.0);
+    let tile = (painted.iter()).any(|p| names(&p) && p.rect.top() > 850.0);
+    assert!(column && tile, "on the column and the tile");
     assert!(
         !fake.show().channels[0].mute,
         "the strip's own mute stays off"

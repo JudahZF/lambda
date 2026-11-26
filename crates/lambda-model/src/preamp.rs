@@ -38,7 +38,7 @@ use crate::error::ModelError;
 use crate::id::{ObjectRef, PreampId};
 use crate::param::ParamGroup;
 use crate::patch::IoChannel;
-use crate::scene::{GroupSet, RecallScope, Scene, ScopeRule, StripSet};
+use crate::scene::{GroupSet, RecallScope, Scene, SceneContent, ScopeRule, StripSet};
 use crate::show::Show;
 
 /// The value ranges that the model accepts. A device offers less.
@@ -327,12 +327,12 @@ impl Show {
     /// that differs from the show's, when the scene's scope holds preamps
     /// and the recall safes do not. A preamp that no longer exists is
     /// skipped. Phantom power and the high-pass filter never change.
-    pub fn plan_preamp_recall(&self, scene: &Scene) -> Vec<Edit> {
+    pub fn plan_preamp_recall(&self, scene: &Scene, content: &SceneContent) -> Vec<Edit> {
         if !scene.scope.holds_preamps() || self.safes.holds_preamps() {
             return Vec::new();
         }
         let mut edits = Vec::new();
-        for setting in &scene.preamps {
+        for setting in &content.preamps {
             let Ok(preamp) = self.preamp(setting.preamp) else {
                 continue;
             };
@@ -395,7 +395,7 @@ impl Show {
         Ok(())
     }
 
-    /// Removes a preamp and its values in every scene.
+    /// Removes a preamp. Scene bodies keep its values; a recall skips them.
     pub(crate) fn remove_preamp(&mut self, id: PreampId) -> Result<(), ModelError> {
         let index = self
             .preamps
@@ -403,16 +403,13 @@ impl Show {
             .position(|preamp| preamp.id == id)
             .ok_or(ModelError::NotFound(ObjectRef::Preamp(id)))?;
         self.preamps.remove(index);
-        for scene in &mut self.scenes {
-            scene.preamps.retain(|setting| setting.preamp != id);
-        }
         Ok(())
     }
 
     /// Each preamp names its own valid target and has values in range;
     /// only a driver preamp has a link, each engine input in one link at
-    /// most; each scene names each preamp at most once, and only preamps
-    /// that exist.
+    /// most. Scene bodies are checked as they come
+    /// ([`crate::SceneReader::checked`]).
     pub(crate) fn check_preamps(&self) -> Result<(), ModelError> {
         for (index, preamp) in self.preamps.iter().enumerate() {
             if self.preamps[..index]
@@ -444,26 +441,6 @@ impl Show {
                 .is_none_or(|hz| range::HIGH_PASS_HZ.contains(&hz));
             if !range::GAIN_DB.contains(&values.gain_db) || !high_pass {
                 return Err(ModelError::PreampRange(preamp.id));
-            }
-        }
-        for scene in &self.scenes {
-            for (index, setting) in scene.preamps.iter().enumerate() {
-                let from = ObjectRef::Scene(scene.id);
-                let preamp = self
-                    .preamp(setting.preamp)
-                    .map_err(|_| ModelError::Dangling {
-                        from,
-                        to: ObjectRef::Preamp(setting.preamp),
-                    })?;
-                if scene.preamps[..index]
-                    .iter()
-                    .any(|other| other.preamp == setting.preamp)
-                {
-                    return Err(ModelError::DuplicateId(ObjectRef::Preamp(preamp.id)));
-                }
-                if !range::GAIN_DB.contains(&setting.gain_db) {
-                    return Err(ModelError::PreampRange(preamp.id));
-                }
             }
         }
         Ok(())

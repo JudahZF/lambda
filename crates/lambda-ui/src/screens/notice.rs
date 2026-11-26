@@ -2,14 +2,14 @@
 
 use egui::{Align2, Pos2, Sense, Ui};
 use lambda_model::{
-    BusId, BusParam, ChannelParam, CueParam, Edit, FxId, GeneratorParam, InsertSlot, IoChannel,
-    MAX_DCAS, MAX_LAYER_COLUMNS, MAX_LAYERS, MAX_LOUDNESS_TAPS, MAX_MUTE_GROUPS, MAX_SOFT_KEYS,
-    ModelError, ObjectRef, ParamRef, STRIP_INSERTS, SceneId, SendParam, Show, Signal, SourceSide,
-    StreamId, StripRef, TalkbackParam, TemplateId,
+    BusId, BusParam, ChannelParam, Edit, FxId, GeneratorParam, InsertSlot, IoChannel, MAX_DCAS,
+    MAX_LAYER_COLUMNS, MAX_LAYERS, MAX_LOUDNESS_TAPS, MAX_MUTE_GROUPS, MAX_SOFT_KEYS, ModelError,
+    ObjectRef, ParamRef, STRIP_INSERTS, SceneId, SendParam, Show, Signal, SourceSide, StreamId,
+    StripRef, TalkbackParam, TemplateId,
 };
 use lambda_protocol::{
     ClockReport, Failure, HostFault, HostReport, InputReport, Limit, NotReady, ProtectSide,
-    PtpState, Reason, RedundancyReport, RedundancyState, RefusalReason,
+    PtpState, Reason, RecallFault, RedundancyReport, RedundancyState, RefusalReason, ShowRecovery,
 };
 use uuid::Uuid;
 
@@ -17,8 +17,8 @@ use crate::app::{Cx, HostNotice, NoticeAction, NoticeLevel, Overlay};
 use crate::connect::ConnectError;
 use crate::mirror::{Notice, Rejection};
 use crate::screens::mixer;
-use crate::theme::widgets::{action, dim_action, galley, paint_text};
-use crate::theme::{HAIRLINE, Role, Token, radius, space};
+use crate::theme::widgets::{action, dim_action, paint_text};
+use crate::theme::{HAIRLINE, LINE, Role, Token, radius, space};
 
 /// A short form of an object ID, for an object with no name here: its
 /// last eight hex digits.
@@ -114,6 +114,20 @@ pub fn object_name(show: Option<&Show>, edits: &[Edit], object: ObjectRef) -> St
             || format!("renderer {}", short_id(id.0)),
             |renderer| renderer.name.clone(),
         ),
+        ObjectRef::AutomixGroup(id) => show
+            .and_then(|show| show.automix_group(id).ok())
+            .map_or_else(
+                || format!("automix group {}", short_id(id.0)),
+                |group| group.name.clone(),
+            ),
+        ObjectRef::Gang(id) => show.and_then(|show| show.gang(id).ok()).map_or_else(
+            || format!("gang {}", short_id(id.0)),
+            |gang| format!("gang {}", gang.name),
+        ),
+        ObjectRef::CueList(id) => show.and_then(|show| show.cue_list(id).ok()).map_or_else(
+            || format!("cue list {}", short_id(id.0)),
+            |list| format!("cue list {}", list.name),
+        ),
     }
 }
 
@@ -138,6 +152,7 @@ fn fx_place(show: Option<&Show>, edits: &[Edit], id: FxId) -> Option<(String, In
 
 /// The operator name of a parameter: `Vox fader`, `Threshold of
 /// Compressor on Vox insert 1`.
+#[allow(clippy::too_many_lines, reason = "one short arm per parameter kind")]
 pub fn param_name(show: Option<&Show>, target: ParamRef) -> String {
     let name = |object: ObjectRef| object_name(show, &[], object);
     match target {
@@ -206,20 +221,18 @@ pub fn param_name(show: Option<&Show>, target: ParamRef) -> String {
         }
         ParamRef::FxBypass(id) => format!("bypass of {}", name(ObjectRef::Fx(id))),
         ParamRef::Solo(strip) => format!("{} solo", name(strip.into())),
+        ParamRef::SoloB(strip) => format!("{} solo on Cue B", name(strip.into())),
         ParamRef::CueLevel => "the cue level".to_owned(),
+        ParamRef::CueLevelB => "the Cue B level".to_owned(),
         ParamRef::Plugin(id, param) => {
             format!("parameter {} of {}", param.0, name(ObjectRef::Fx(id)))
         }
         ParamRef::DcaFader(id) => format!("{} fader", name(ObjectRef::Dca(id))),
         ParamRef::DcaMute(id) => format!("{} mute", name(ObjectRef::Dca(id))),
         ParamRef::MuteGroup(id) => format!("{} switch", name(ObjectRef::MuteGroup(id))),
-        ParamRef::Cue(param) => match param {
-            CueParam::Dim => "the cue dim",
-            CueParam::DimLevel => "the cue dim level",
-            CueParam::Mono => "the cue mono",
-            CueParam::PflTrim => "the PFL trim",
-        }
-        .to_owned(),
+        ParamRef::Cue(param) => format!("the cue {}", param.words()),
+        ParamRef::CueB(param) => format!("the Cue B {}", param.words()),
+
         ParamRef::Generator(param) => match param {
             GeneratorParam::On => "the generator switch",
             GeneratorParam::Kind => "the generator kind",
@@ -232,6 +245,22 @@ pub fn param_name(show: Option<&Show>, target: ParamRef) -> String {
             TalkbackParam::Level => "the talkback level",
         }
         .to_owned(),
+        ParamRef::AutomixGroup(id, param) => {
+            let what = match param {
+                lambda_model::AutomixGroupParam::On => "switch",
+                lambda_model::AutomixGroupParam::Threshold => "NOM threshold",
+                lambda_model::AutomixGroupParam::NomStep => "NOM step",
+            };
+            format!("{} {what}", name(ObjectRef::AutomixGroup(id)))
+        }
+        ParamRef::AutomixMember(id, param) => {
+            let what = match param {
+                lambda_model::AutomixMemberParam::Weight => "automix weight",
+                lambda_model::AutomixMemberParam::Bypass => "automix bypass",
+                lambda_model::AutomixMemberParam::Chair => "automix chair",
+            };
+            format!("{} {what}", name(ObjectRef::Channel(id)))
+        }
     }
 }
 
@@ -432,6 +461,10 @@ pub fn model_error_text(error: &ModelError, show: Option<&Show>) -> String {
             "{} is locked. Unlock it to update it, change its scope or remove it",
             scene(*id)
         ),
+        ModelError::OscTargets => format!(
+            "the OSC targets are more than {} or their names are empty or repeat",
+            lambda_model::MAX_OSC_TARGETS
+        ),
         ModelError::TooManyDcas(count) => {
             format!("the show has {count} DCA groups, at most {MAX_DCAS}")
         }
@@ -501,6 +534,68 @@ pub fn model_error_text(error: &ModelError, show: Option<&Show>) -> String {
             "The driver or device of {} is not valid",
             name(ObjectRef::Preamp(*id))
         ),
+        ModelError::TooManyAutomixGroups(count) => format!(
+            "the show has {count} automix groups, at most {}",
+            lambda_model::MAX_AUTOMIX_GROUPS
+        ),
+        ModelError::AutomixMembers(id) => format!(
+            "{} has more than {} members",
+            name(ObjectRef::AutomixGroup(*id)),
+            lambda_model::MAX_AUTOMIX_MEMBERS
+        ),
+        ModelError::AutomixChannel(id) => format!(
+            "{} is in more than one automix group",
+            name(ObjectRef::Channel(*id))
+        ),
+        ModelError::DuplicateStripSetting {
+            scene: at,
+            strip: on,
+        } => format!(
+            "{} stores the name or the groups of {} twice",
+            scene(*at),
+            strip(*on)
+        ),
+        ModelError::TooManyScenes(count) => format!(
+            "This show holds {count} scenes, and a show holds at most {}. Remove a scene first",
+            lambda_model::MAX_SCENES
+        ),
+        ModelError::SceneDataSize(bytes) => format!(
+            "This show holds the most stored scene values that a show can hold ({} MiB, at most {} MiB). Remove scenes, or store scenes with a smaller scope",
+            bytes.div_ceil(1024 * 1024),
+            lambda_model::MAX_SHOW_SCENE_BYTES / (1024 * 1024)
+        ),
+        ModelError::TooManyCueLists(count) => format!(
+            "the show has {count} cue lists, at most {}",
+            lambda_model::MAX_CUE_LISTS
+        ),
+        ModelError::CueList(id) => format!(
+            "{} has more than {} cues, or a cue twice",
+            name(ObjectRef::CueList(*id)),
+            lambda_model::MAX_CUES
+        ),
+        ModelError::CuePointers => {
+            "The next cue is not in the active cue list. Choose the next cue again".to_owned()
+        }
+        ModelError::SceneAction(id) => format!(
+            "{} has an action that a scene cannot run: a scene step, a surface key or soundcheck, or one whose target is gone (at most {} actions)",
+            scene(*id),
+            lambda_model::MAX_SCENE_ACTIONS
+        ),
+        ModelError::SceneData(id) => format!(
+            "The stored values of {} are missing or damaged. Update the scene to store them again",
+            scene(*id)
+        ),
+        ModelError::SoloInPlaceHeld(cue) => format!(
+            "Solo in place is armed on {}. One cue bus at a time holds it: disarm it there first",
+            cue.name()
+        ),
+        ModelError::TooManyGangs(count) => format!(
+            "the show has {count} gangs, at most {}",
+            lambda_model::MAX_GANGS
+        ),
+        ModelError::GangMember(id) => {
+            format!("{} is in more than one gang", name(ObjectRef::Channel(*id)))
+        }
         ModelError::PhantomNotAlone(id) => format!(
             "Phantom power of {} changes only on its own held press",
             name(ObjectRef::Preamp(*id))
@@ -625,6 +720,12 @@ impl NoticeText {
                 "Failed",
                 match failure {
                     Failure::ShowNotFound => "No stored show has this ID.",
+                    Failure::ShowChanged => {
+                        "The show changed while this was saved or loaded. Nothing changed; try again."
+                    }
+                    Failure::AutosaveGone => {
+                        "That autosave is gone: the engine wrote newer ones since the list. Pick one again."
+                    }
                     Failure::Storage => "The engine could not store or read the show.",
                     Failure::ChunkOrder => "The transfer is out of order.",
                     Failure::BadDocument => "The document is not a show this engine reads.",
@@ -638,6 +739,16 @@ impl NoticeText {
                     Failure::PresetNotFound => "No preset has this ID.",
                     Failure::ReadOnly => "A factory preset cannot change.",
                     Failure::NothingToRecall => "There is no next scene, or no recall to undo.",
+                    Failure::PatchChanged => "The patch changed. Look at the list again.",
+                    Failure::Soundcheck => {
+                        "The virtual soundcheck is on: Return to live first. No source changed."
+                    }
+                    Failure::NotInList => {
+                        "The active cue list does not hold that scene or cue. Nothing changed."
+                    }
+                    Failure::NotNext => {
+                        "The next scene changed before Go arrived. Nothing was recalled; check Go and press it again."
+                    }
                     Failure::NoVm => "This engine has no Windows plug-in VM.",
                     Failure::VmControl => "The engine could not reach the Windows plug-in VM.",
                     Failure::TooLarge => "The answer is larger than one message.",
@@ -649,6 +760,12 @@ impl NoticeText {
                     }
                     Failure::UploadExpired => {
                         "The upload stopped for too long and was dropped. Send it again."
+                    }
+                    Failure::ViewOnly => {
+                        "This client may only view. A client with full control can change its access in Setup, Remote clients."
+                    }
+                    Failure::MixOnly => {
+                        "This client may change only the sends into its mix and the mix's fader and mute."
                     }
                 }
                 .to_owned(),
@@ -665,9 +782,7 @@ impl NoticeText {
             Notice::Refused(reason) => (
                 "Refused",
                 match reason {
-                    RefusalReason::UnsupportedVersion => {
-                        "The engine speaks another protocol version."
-                    }
+                    RefusalReason::UnsupportedVersion => ConnectError::Version.text(),
                     RefusalReason::Unauthorized => "This client is not paired with the engine.",
                 }
                 .to_owned(),
@@ -801,6 +916,12 @@ pub fn report_notices(
             });
         }
     }
+    if let Some(recovery) = &report.recovery {
+        notices.push(recovery_notice(recovery, show));
+    }
+    if let Some(fault) = &report.recall {
+        notices.push(recall_notice(fault, show));
+    }
     if !report.unadmitted.is_empty() {
         notices.push(HostNotice {
             level: NoticeLevel::Fault,
@@ -827,6 +948,110 @@ pub fn report_notices(
         notices.push(notice);
     }
     notices
+}
+
+/// The notice of a running show that did not load at the host's start:
+/// why, which show runs now, and where the file is. It stays until an
+/// operator dismisses it, for every client.
+fn recovery_notice(recovery: &ShowRecovery, show: Option<&Show>) -> HostNotice {
+    let name = show.map_or_else(String::new, |show| format!(" \"{}\"", show.name));
+    let repaired = !recovery.lost_scenes.is_empty();
+    let runs = match (recovery.generation, repaired) {
+        (Some(generation), false) => format!("Autosave {generation}{name} runs in its place"),
+        (Some(generation), true) => format!("Autosave {generation}{name} runs, repaired"),
+        (None, true) => format!("The last running show{name} runs, repaired"),
+        (None, false) => format!("No autosave loaded: a new show{name} runs"),
+    };
+    let lost = if repaired {
+        let names: Vec<String> = (recovery.lost_scenes.iter())
+            .map(|id| {
+                (show.and_then(|show| show.scene(*id).ok())).map_or_else(
+                    || "a scene".to_owned(),
+                    |scene| format!("{} {}", scene.number, scene.name),
+                )
+            })
+            .collect();
+        let (scenes, its, recall) = if names.len() == 1 {
+            ("Scene", "its", "it recalls")
+        } else {
+            ("Scenes", "their", "they recall")
+        };
+        let names = name_list(&names, LINE_NAMES);
+        format!(" {scenes} {names} lost {its} stored values: {recall} nothing until updated.")
+    } else {
+        String::new()
+    };
+    let kept = match recovery.moved.as_slice() {
+        [] => "The engine could not move the file aside.".to_owned(),
+        [file] => format!("The file is kept at {file}."),
+        [file, rest @ ..] => format!(
+            "The file is kept at {file}, with {} older autosave{} that did not load.",
+            rest.len(),
+            if rest.len() == 1 { "" } else { "s" }
+        ),
+    };
+    HostNotice {
+        level: NoticeLevel::Fault,
+        title: "Show",
+        // The outcome first (what runs now, what lost values), then why
+        // and where the file is: a narrow banner shows the outcome.
+        message: format!(
+            "{runs}.{lost} The last running show did not load ({}). {kept}",
+            recovery.reason
+        ),
+        action: Some(NoticeAction::DismissRecovery),
+    }
+}
+
+/// The notice of a ramped recall whose end values did not all apply: the
+/// scene and the first values that did not change, by name. It lasts until
+/// the next recall.
+fn recall_notice(fault: &RecallFault, show: Option<&Show>) -> HostNotice {
+    let scene = match fault.scene {
+        Some(id) => show.and_then(|show| show.scene(id).ok()).map_or_else(
+            || "The last scene".to_owned(),
+            |scene| format!("Scene {} {}", scene.number, scene.name),
+        ),
+        None => "The undo of the last recall".to_owned(),
+    };
+    let names: Vec<String> = (fault.sets.iter().take(3))
+        .map(|set| param_name(show, set.target))
+        .collect();
+    let more = match fault.sets.len().saturating_sub(names.len()) {
+        0 => String::new(),
+        n => format!(" (+{n} more)"),
+    };
+    // Source switches that the virtual soundcheck held.
+    let held = show.is_some_and(|show| {
+        fault
+            .sets
+            .iter()
+            .all(|set| show.soundcheck_holds(&set.target))
+    });
+    let why = if held {
+        "the virtual soundcheck keeps every source as you set it"
+    } else {
+        "the show changed during its ramp"
+    };
+    let unsent = match fault.unsent.as_slice() {
+        [] => String::new(),
+        [only] => format!(" Not sent: {only}."),
+        [first, rest @ ..] => format!(" Not sent: {first} (+{} more).", rest.len()),
+    };
+    let message = if fault.sets.is_empty() {
+        format!("{scene} applied.{unsent}")
+    } else {
+        format!(
+            "{scene} did not change {}{more}: {why}. The rest of the scene applied.{unsent}",
+            names.join(", ")
+        )
+    };
+    HostNotice {
+        level: NoticeLevel::Warn,
+        title: "Scene",
+        message,
+        action: None,
+    }
 }
 
 /// Notices for plug-in racks in fallback, Windows VM faults, stopped or
@@ -961,7 +1186,8 @@ fn vm_notice(vm: &lambda_protocol::VmReport) -> Option<HostNotice> {
 /// The notice of an engine in a protected group: one that follows, a
 /// backup in control (with the return to the main once the main is
 /// ready), and a main whose backup is not ready. A main in control with a
-/// ready backup has none.
+/// ready backup has none. What the pair cannot protect shows in the top
+/// bar, so the notice does not repeat it.
 fn redundancy_notice(report: &RedundancyReport) -> Option<HostNotice> {
     let reasons = |reasons: &[NotReady]| {
         let reasons: Vec<String> = reasons.iter().map(not_ready_text).collect();
@@ -1015,7 +1241,7 @@ fn not_ready_text(reason: &NotReady) -> String {
         NotReady::Link(reason) => format!("no link to the other engine ({reason})"),
         NotReady::Syncing => "it waits for the show of the engine in control".to_owned(),
         NotReady::Diverged(reason) => format!("a change did not apply ({reason})"),
-        NotReady::Inventory => "the engines run different FX or plug-ins".to_owned(),
+        NotReady::Inventory => "the engines run different FX kinds".to_owned(),
         NotReady::Latency { control, own } => {
             format!("its latency is {own} samples, the other engine's {control}")
         }
@@ -1026,6 +1252,19 @@ fn not_ready_text(reason: &NotReady) -> String {
             control,
             own,
         } => format!("an alignment group's latency is {own} samples, the other engine's {control}"),
+        NotReady::PluginMissing(name) => format!("it does not have the plug-in {name}"),
+        NotReady::PluginFallback(name) => {
+            format!(
+                "its plug-in {name} plays dry (it starts or recovers, quarantine, failed worker \
+                 or no runtime)"
+            )
+        }
+        NotReady::PluginVersion { name, control, own } => {
+            format!("it runs {name} {own}, the engine in control {control}")
+        }
+        NotReady::PluginOnlyHere(name) => {
+            format!("only it has the plug-in {name}; the engine in control plays it dry")
+        }
     }
 }
 
@@ -1075,7 +1314,25 @@ fn line(
     );
     actions.spacing_mut().item_spacing.x = space::S8;
     add_actions(&mut actions);
+    // A banner two lines high wraps its message to two lines; a message
+    // that does not fit gets Details, which shows it whole.
+    let rows: usize = if rect.height() >= 2.0 * LINE + space::S8 {
+        2
+    } else {
+        1
+    };
+    let title_width = galley_width(ui, title, Role::Strong);
+    #[allow(clippy::cast_precision_loss, reason = "one or two rows")]
+    let room = (actions.min_rect().left() - rect.left() - title_width - space::S24) * rows as f32;
+    if galley_width(ui, message, Role::Body) > room {
+        let details = action(&mut actions, "Details", true, false);
+        egui::Popup::menu(&details).show(|ui| {
+            ui.set_max_width(360.0);
+            ui.label(egui::RichText::new(message).font(Role::Body.font()));
+        });
+    }
     let actions_left = actions.min_rect().left();
+    // The title ends before the actions, cut when it must be.
     let title_rect = paint_text(
         ui,
         Pos2::new(rect.left(), rect.center().y),
@@ -1083,16 +1340,18 @@ fn line(
         title,
         Role::Strong,
         title_token,
-        f32::INFINITY,
+        (actions_left - rect.left() - space::S12).max(0.0),
     );
     let left = title_rect.right() + space::S12;
-    let galley = galley(
-        ui,
-        message,
-        Role::Body,
-        Token::Text,
+    // A banner two lines high wraps its message to two lines.
+    let mut job = egui::text::LayoutJob::simple(
+        message.to_owned(),
+        Role::Body.font(),
+        Token::Text.color(),
         (actions_left - left - space::S12).max(0.0),
     );
+    job.wrap.max_rows = rows;
+    let galley = ui.painter().layout_job(job);
     let elided = galley.elided;
     let message_rect =
         Align2::LEFT_CENTER.anchor_size(Pos2::new(left, rect.center().y), galley.size());
@@ -1104,24 +1363,33 @@ fn line(
     }
 }
 
+/// The width of `text` on one line in `role`.
+fn galley_width(ui: &Ui, text: &str, role: Role) -> f32 {
+    crate::theme::widgets::galley(ui, text, role, Token::Text, f32::INFINITY)
+        .size()
+        .x
+}
+
 /// The notice banner: the title in the fault colour (a note of the UI in
 /// the info colour, or the warn colour when it refused), the first reason,
 /// and at the right Dismiss and, when the line does not show everything,
 /// an action that opens [`Overlay::Reasons`]. Returns true when the
 /// operator dismisses the notice.
-pub fn fault_line(ui: &mut Ui, cx: &mut Cx<'_>) -> bool {
+pub fn fault_line(
+    ui: &mut Ui,
+    cx: &mut Cx<'_>,
+    others: &[&HostNotice],
+) -> (bool, Option<NoticeAction>) {
     let Some(notice) = cx.mirror.notice() else {
-        return false;
+        return (false, None);
     };
     let text = NoticeText::of(notice, cx.mirror.show());
-    let token = match notice {
-        Notice::Note { refused: false, .. } => Token::Info,
-        Notice::Note { refused: true, .. } => Token::Warn,
-        _ => Token::Fault,
-    };
+    let token = token(level(notice));
     let mut dismissed = false;
     let mut open = None;
+    let mut other = None;
     line(ui, text.title, token, &text.line, |actions| {
+        other = more(actions, others);
         dismissed = action(actions, "Dismiss  Esc", true, false).clicked();
         if text.has_more() {
             let label = match text.details.len() - 1 {
@@ -1138,31 +1406,184 @@ pub fn fault_line(ui: &mut Ui, cx: &mut Cx<'_>) -> bool {
     if let Some(pos) = open {
         cx.view.overlay = Some((Overlay::Reasons, pos));
     }
-    dismissed
+    (dismissed, other)
+}
+
+/// The level of a notice of the mirror: a note of the UI is info (a
+/// warning when it refused), anything else a fault.
+pub fn level(notice: &Notice) -> NoticeLevel {
+    match notice {
+        Notice::Note { refused: false, .. } => NoticeLevel::Info,
+        Notice::Note { refused: true, .. } => NoticeLevel::Warn,
+        _ => NoticeLevel::Fault,
+    }
+}
+
+/// The colour of a notice title at `level`.
+fn token(level: NoticeLevel) -> Token {
+    match level {
+        NoticeLevel::Fault => Token::Fault,
+        NoticeLevel::Warn => Token::Warn,
+        NoticeLevel::Info => Token::Info,
+    }
 }
 
 /// A banner for a notice of the program around the app, with its
 /// action at the right. Returns the action when the operator clicks it.
 pub fn host_line(ui: &mut Ui, notice: &HostNotice) -> Option<NoticeAction> {
-    let token = match notice.level {
-        NoticeLevel::Fault => Token::Fault,
-        NoticeLevel::Warn => Token::Warn,
-    };
     let mut clicked = None;
-    line(ui, notice.title, token, &notice.message, |actions| {
-        if let Some(kind) = notice.action
-            && action(actions, kind.label(), true, false).clicked()
-        {
-            clicked = Some(kind);
-        }
-    });
+    line(
+        ui,
+        notice.title,
+        token(notice.level),
+        &notice.message,
+        |actions| {
+            if let Some(kind) = notice.action
+                && action(actions, kind.label(), true, false).clicked()
+            {
+                clicked = Some(kind);
+            }
+        },
+    );
     clicked
+}
+
+/// What an operator did on a [`compact_line`].
+pub enum Compact {
+    /// The action of a notice.
+    Act(NoticeAction),
+    /// Put the notice with this [`key`] away.
+    Hide(String),
+    /// Show the put-away notice with this [`key`] again.
+    Show(String),
+}
+
+/// A notice's identity for putting it away: its title and its words, so it
+/// comes back when they change.
+pub fn key(notice: &HostNotice) -> String {
+    format!("{}\n{}", notice.title, notice.message)
+}
+
+/// One notice row for the Mixer and the Strip screens: `notice` with its
+/// action, "Hide" for a `hideable` warning, and "N more" while `others`
+/// has any, which opens the list of every notice with its action.
+pub fn compact_line(
+    ui: &mut Ui,
+    notice: &HostNotice,
+    others: &[&HostNotice],
+    hideable: bool,
+) -> Option<Compact> {
+    let mut done = None;
+    line(
+        ui,
+        notice.title,
+        token(notice.level),
+        &notice.message,
+        |actions| {
+            if let Some(kind) = more(actions, others) {
+                done = Some(Compact::Act(kind));
+            }
+            if hideable
+                && notice.level == NoticeLevel::Warn
+                && action(actions, "Hide", true, false)
+                    .on_hover_text("Put this warning away until its words change")
+                    .clicked()
+            {
+                done = Some(Compact::Hide(key(notice)));
+            }
+            if let Some(kind) = notice.action
+                && action(actions, kind.label(), true, false).clicked()
+            {
+                done = Some(Compact::Act(kind));
+            }
+        },
+    );
+    done
+}
+
+/// The row of the Mixer and the Strip screens when the operator put every
+/// notice away: "N hidden" at the right, which opens their list, each with
+/// its action and Show. Returns what the operator clicks.
+pub fn hidden_line(ui: &mut Ui, hidden: &[&HostNotice]) -> Option<Compact> {
+    let rect = ui.max_rect().shrink2(egui::vec2(space::S24, 0.0));
+    let mut actions = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    list(
+        &mut actions,
+        &format!("{} hidden", hidden.len()),
+        hidden,
+        true,
+    )
+}
+
+/// "N more" while `others` has any, which opens the list of every other
+/// notice with its action. Returns the action that the operator clicks.
+pub fn more(actions: &mut Ui, others: &[&HostNotice]) -> Option<NoticeAction> {
+    if others.is_empty() {
+        return None;
+    }
+    match list(actions, &format!("{} more", others.len()), others, false) {
+        Some(Compact::Act(kind)) => Some(kind),
+        _ => None,
+    }
+}
+
+/// An action `label` that opens the list of `others`, each with its
+/// action, and with `show` each with Show. Returns what the operator
+/// clicks.
+fn list(actions: &mut Ui, label: &str, others: &[&HostNotice], show: bool) -> Option<Compact> {
+    let mut done = None;
+    let more = action(actions, label, true, false);
+    // No wider than the window, on a phone too.
+    let room = actions.ctx().content_rect().width() - space::S24 * 2.0;
+    egui::Popup::menu(&more).show(|ui| {
+        ui.set_max_width(room.min(420.0));
+        egui::Grid::new("notice-list")
+            .num_columns(2)
+            .spacing(egui::vec2(space::S12, space::S6))
+            .show(ui, |ui| {
+                for (index, other) in others.iter().enumerate() {
+                    ui.vertical(|ui| {
+                        ui.set_max_width((room - 100.0).clamp(120.0, 320.0));
+                        crate::theme::widgets::text(
+                            ui,
+                            other.title,
+                            Role::Strong,
+                            token(other.level),
+                        );
+                        ui.label(egui::RichText::new(&other.message).font(Role::Body.font()));
+                    });
+                    ui.push_id(index, |ui| {
+                        ui.horizontal(|ui| {
+                            if let Some(kind) = other.action
+                                && action(ui, kind.label(), true, false).clicked()
+                            {
+                                done = Some(Compact::Act(kind));
+                            }
+                            if show && action(ui, "Show", true, false).clicked() {
+                                done = Some(Compact::Show(key(other)));
+                            }
+                        });
+                    });
+                    ui.end_row();
+                }
+            });
+    });
+    done
 }
 
 /// The banner of a closed engine link: why it closed, and that the
 /// controls are off. With `connect`, a Connect action at the right. Returns
 /// true when the operator clicks it.
-pub fn link_line(ui: &mut Ui, failure: Option<ConnectError>, connect: bool) -> bool {
+pub fn link_line(
+    ui: &mut Ui,
+    failure: Option<ConnectError>,
+    connect: bool,
+    others: &[&HostNotice],
+) -> (bool, Option<NoticeAction>) {
     let message = match failure {
         Some(failure) => format!("{} Controls are off.", failure.text()),
         None => {
@@ -1170,10 +1591,12 @@ pub fn link_line(ui: &mut Ui, failure: Option<ConnectError>, connect: bool) -> b
         }
     };
     let mut clicked = false;
+    let mut other = None;
     line(ui, "Link lost", Token::Fault, &message, |actions| {
+        other = more(actions, others);
         clicked = connect && action(actions, "Connect", true, false).clicked();
     });
-    clicked
+    (clicked, other)
 }
 
 #[cfg(test)]
@@ -1192,6 +1615,20 @@ mod tests {
     /// its name, an FX by its kind and position, an AES67 stream by its
     /// session name, and an object that the show does not hold by its kind
     /// and a short ID, never a Debug ID.
+    /// A note of the UI keeps its level wherever it shows, also in the
+    /// list under a closed link: info, or a warning when it refused.
+    #[test]
+    fn a_note_keeps_its_level() {
+        use crate::app::NoticeLevel;
+        let note = |refused| Notice::Note {
+            title: "Paste",
+            line: String::new(),
+            refused,
+        };
+        assert_eq!(super::level(&note(false)), NoticeLevel::Info);
+        assert_eq!(super::level(&note(true)), NoticeLevel::Warn);
+    }
+
     #[test]
     fn model_errors_name_objects_not_ids() {
         let mut show = Show::new(

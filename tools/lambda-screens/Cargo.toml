@@ -1,0 +1,19 @@
+[package]
+name = "lambda-screens"
+description = "Renders the Lambda operator UI to PNG files, without a window, for design review."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+egui.workspace = true
+lambda-model.workspace = true
+lambda-protocol.workspace = true
+lambda-ui.workspace = true
+uuid.workspace = true
+png = "0.18"
+
+[lints]
+workspace = true

@@ -30,8 +30,9 @@ use lambda_engine::offline::{Offline, OfflineConfig};
 use lambda_engine::plan::{BlockFrames, IoChannels, Planar};
 use lambda_model::{
     Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ChannelTemplate, ClockSource,
-    CueSource, FxId, FxInstance, InputPatch, IoChannel, LoudnessTap, OutputPatch, OutputSource,
-    ParamValues, Show, ShowId, Solo, SourceSide, StripRef, Tap, TemplateFx, TemplateId,
+    CueId, CueSource, FxId, FxInstance, InputPatch, IoChannel, LoudnessTap, OutputPatch,
+    OutputSource, ParamValues, Show, ShowId, Solo, SourceSide, StripRef, Tap, TemplateFx,
+    TemplateId,
 };
 use lambda_protocol::{EngineMessage, MeterTap, Request, SpectrumTap, Subscribe};
 
@@ -128,7 +129,7 @@ fn add_buses(show: &mut Show) -> Routing {
     matrix.fader_db = -6.0;
     let mut outputs = vec![OutputSource::Bus(routing.main)];
     outputs.extend(routing.auxes.iter().map(|&aux| OutputSource::Bus(aux)));
-    outputs.extend([OutputSource::Bus(matrix.id), OutputSource::Cue]);
+    outputs.extend([OutputSource::Bus(matrix.id), OutputSource::Cue(CueId::A)]);
     let mut output = 0;
     for source in outputs {
         show.patch.outputs.push(OutputPatch {

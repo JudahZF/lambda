@@ -144,9 +144,13 @@ fn a_backup_host_follows_its_main_over_the_network() {
             // The operator flow on each machine: `lambda-engine pair` on
             // one engine, then `lambda-engine pair-peer --code` on the
             // other.
-            let code = local::open_pairing(main_paths.root()).unwrap().code;
+            let code = local::open_pairing(main_paths.root(), &local::PairFor::Full)
+                .unwrap()
+                .code;
             pair_peer(&backup_paths, &backup_settings, code).unwrap();
-            let code = local::open_pairing(backup_paths.root()).unwrap().code;
+            let code = local::open_pairing(backup_paths.root(), &local::PairFor::Full)
+                .unwrap()
+                .code;
             pair_peer(&main_paths, &main_settings, code).unwrap();
 
             let (mut operator, _) = TestClient::hello(main.attach());

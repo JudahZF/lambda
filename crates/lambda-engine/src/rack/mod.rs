@@ -403,9 +403,12 @@ pub trait RackHost: Send + 'static {
 /// What running plug-ins did on their own ([`RackHost::take_news`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PluginNews {
-    /// Values that a plug-in changed, in its window: the latest of each
-    /// parameter. The engine commits them as parameter sets. The host does
-    /// not send them back to the plug-in ([`RackHost::set_value`]).
+    /// Values that a plug-in changed, in its window, and, when a started
+    /// plug-in was read, the values of its writable, visible parameters
+    /// that the show does not hold: the latest of each parameter. The
+    /// engine commits them as parameter sets, so the show knows each value
+    /// that a scene stores. The host does not send them back to the
+    /// plug-in ([`RackHost::set_value`]).
     pub values: Vec<(FxId, PluginParamId, f32)>,
     /// The state of a plug-in when its window closed, for an instance
     /// whose show holds a state. The engine commits it when it changed.

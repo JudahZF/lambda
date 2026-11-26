@@ -189,7 +189,15 @@ fn arg(target: &ParamRef) -> Option<Arg> {
         | ParamRef::MuteGroup(_)
         | ParamRef::Cue(CueParam::Dim | CueParam::Mono) => Some(Arg::Switch),
         ParamRef::Solo(_) => Some(Arg::Solo),
-        ParamRef::Send { .. } | ParamRef::Plugin(..) => None,
+        // OSC addresses Cue A and its monitor values of before Cue B.
+        ParamRef::Send { .. }
+        | ParamRef::Plugin(..)
+        | ParamRef::AutomixGroup(..)
+        | ParamRef::AutomixMember(..)
+        | ParamRef::Cue(_)
+        | ParamRef::SoloB(_)
+        | ParamRef::CueLevelB
+        | ParamRef::CueB(_) => None,
         ParamRef::Generator(_) | ParamRef::Talkback(_) => SIGNAL_KEYS
             .iter()
             .find(|(_, other, _)| other == target)
@@ -274,7 +282,7 @@ pub fn subscription(message: &OscMessage) -> Option<Subscription> {
 
 /// The triggers, by key after `/lambda/`: the scene steps and clear solo.
 const TRIGGERS: [(&str, Request); 5] = [
-    ("scene/go", Request::Scene(SceneRequest::Go)),
+    ("scene/go", Request::Scene(SceneRequest::Go(None))),
     ("scene/next", Request::Scene(SceneRequest::Next)),
     ("scene/previous", Request::Scene(SceneRequest::Previous)),
     ("scene/undo", Request::Scene(SceneRequest::Undo)),
@@ -523,7 +531,15 @@ pub fn feedback(show: &Show, target: ParamRef) -> Option<OscMessage> {
         ParamRef::DcaFader(_) | ParamRef::DcaMute(_) | ParamRef::MuteGroup(_) => {
             group_address(show, target)?
         }
-        ParamRef::Plugin(..) => return None,
+        ParamRef::Plugin(..)
+        | ParamRef::AutomixGroup(..)
+        | ParamRef::AutomixMember(..)
+        | ParamRef::SoloB(_)
+        | ParamRef::CueLevelB
+        | ParamRef::CueB(_) => {
+            return None;
+        }
+
         ParamRef::Generator(_) | ParamRef::Talkback(_) => {
             let (key, ..) = SIGNAL_KEYS.iter().find(|(_, other, _)| *other == target)?;
             format!("/lambda/{key}")
@@ -1330,8 +1346,14 @@ mod tests {
             targets.push((target, Some((numbered.to_owned(), id))));
         }
         // The CBOR codes 0 to 63 list every variant of the model's enums.
+        // OSC has the cue values of before Cue B (`docs/osc.md`).
         let cue = (0..24_u8)
             .filter_map(|code| lambda_model::cbor::decode(&[code]).ok())
+            .filter(|param: &CueParam| {
+                CUE_KEYS
+                    .iter()
+                    .any(|(_, key)| *key == ParamRef::Cue(*param))
+            })
             .map(ParamRef::Cue);
         let codes = || (0..64_u8).map(|code| lambda_model::cbor::encode(&code));
         let generator = codes()
@@ -1533,7 +1555,7 @@ mod tests {
     fn triggers_send_their_requests() {
         let show = show();
         for (addr, expected) in [
-            ("/lambda/scene/go", Request::Scene(SceneRequest::Go)),
+            ("/lambda/scene/go", Request::Scene(SceneRequest::Go(None))),
             ("/lambda/scene/next", Request::Scene(SceneRequest::Next)),
             (
                 "/lambda/scene/previous",
@@ -1586,17 +1608,14 @@ mod tests {
     fn scene_pointers_go_on_subscribe_and_on_change() {
         let mut show = show();
         for number in [0, 7] {
-            show.scenes.push(Scene {
-                id: SceneId::generate(),
+            show.scenes.push(Scene::new(
+                SceneId::generate(),
                 number,
-                name: String::new(),
-                ramp: Ramp::ZERO,
-                scope: RecallScope::everything(),
-                values: Vec::new(),
-                notes: String::new(),
-                locked: false,
-                preamps: Vec::new(),
-            });
+                String::new(),
+                Ramp::ZERO,
+                RecallScope::everything(),
+                Default::default(),
+            ));
         }
         show.pointers.next = Some(show.scenes[1].id);
         let pointer =

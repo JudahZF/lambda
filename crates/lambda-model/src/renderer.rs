@@ -178,7 +178,8 @@ impl Show {
         Ok(())
     }
 
-    /// Removes the references (scene values, MIDI bindings, soft keys) to
+    /// Removes the references (MIDI bindings, soft keys; scene bodies keep
+    /// theirs, and a recall skips them) to
     /// the position parameters of each channel that no longer has them,
     /// and to the distance of each channel with no object. An edit that
     /// takes a channel's last surround send or its object calls it.
@@ -199,9 +200,6 @@ impl Show {
             ParamRef::Channel(id, param) => POSITION_PARAMS.contains(&param) && lost.contains(&id),
             _ => false,
         };
-        for scene in &mut self.scenes {
-            scene.values.retain(|setting| !gone(&setting.target));
-        }
         (self.midi.0).retain(|binding| !binding.action.target().is_some_and(|t| gone(&t)));
         self.soft_keys.retain(|key| match key.action {
             SoftKeyAction::Control(action) => !action.target().is_some_and(|t| gone(&t)),

@@ -5,7 +5,8 @@ mod example;
 
 use lambda_model::cbor;
 use lambda_model::{
-    Edit, ModelError, ObjectRef, Ramp, RecallScope, Scene, SceneId, ScenePointers, Show, load_show,
+    Edit, ModelError, ObjectRef, ParamGroup, Ramp, RecallScope, Scene, SceneId, ScenePointers,
+    Show, load_show,
 };
 use uuid::Uuid;
 
@@ -16,14 +17,9 @@ const CHORUS: SceneId = SceneId(Uuid::from_u128(0x42));
 
 fn with_chorus() -> Show {
     let mut show = example_show();
-    let chorus = Scene::capture(
-        &show,
-        CHORUS,
-        5,
-        "Chorus",
-        Ramp::ZERO,
-        RecallScope::everything(),
-    );
+    let chorus = show
+        .capture_scene(CHORUS, 5, "Chorus", Ramp::ZERO, RecallScope::everything())
+        .unwrap();
     show.apply(&[Edit::PutScene(chorus)]).unwrap();
     show
 }
@@ -35,32 +31,51 @@ fn with_chorus() -> Show {
 fn notes_lock_and_pointers_round_trip_and_are_left_out_at_their_defaults() {
     let mut show = with_chorus();
     let scene = show.scene(CHORUS).unwrap().clone();
-    // map(6): keys 0 to 5 only.
-    assert_eq!(cbor::encode(&scene)[0], 0xa6);
-    // map(17): keys 0 to 16 only.
-    assert_eq!(cbor::encode(&show)[0], 0xb1);
+    // map(8): keys 0 to 4, the body, the counts and what it stores.
+    assert_eq!(cbor::encode(&scene)[0], 0xa8);
+    // map(18): keys 0 to 16 and the scene data only.
+    assert_eq!(cbor::encode(&show)[0], 0xb2);
 
     let noted = Scene {
         notes: "Band in, lights to blue.".into(),
         locked: true,
         ..scene
     };
-    assert_eq!(cbor::encode(&noted)[0], 0xa8);
+    assert_eq!(cbor::encode(&noted)[0], 0xaa);
     show.apply(&[
         Edit::PutScene(noted),
         Edit::SetScenePointers(ScenePointers {
             last: Some(VERSE),
             next: Some(CHORUS),
             undo: true,
+            ..ScenePointers::default()
         }),
     ])
     .unwrap();
     let bytes = cbor::encode(&show);
-    assert_eq!(bytes[0], 0xb2);
+    assert_eq!(bytes[0], 0xb3);
     assert_eq!(load_show(&bytes), Ok(show));
 }
 
-/// A locked scene keeps its scope and its values, and stays in the show.
+/// A scope written before the Names and Membership groups (7 bits: every
+/// group then was 127) decodes as the scope of a new scene, without them,
+/// and encodes to the same bytes. A bit past Membership is refused.
+#[test]
+fn an_old_scope_decodes_unchanged_without_names_or_membership() {
+    // [[[0], 127]]: one rule, every strip, the 7 old groups.
+    let old = [0x81, 0x82, 0x81, 0x00, 0x18, 0x7f];
+    let scope: RecallScope = cbor::decode(&old).unwrap();
+    assert_eq!(scope, RecallScope::everything());
+    assert_eq!(cbor::encode(&scope), old);
+    for group in [ParamGroup::Names, ParamGroup::Membership] {
+        assert!(!scope.0[0].groups.contains(group));
+    }
+    // 512: bit 9.
+    let past = [0x81, 0x82, 0x81, 0x00, 0x19, 0x02, 0x00];
+    assert!(cbor::decode::<RecallScope>(&past).is_err());
+}
+
+/// A locked scene keeps its scope and its body, and stays in the show.
 /// Its name, number, ramp, notes and lock change, and each refusal leaves
 /// the show unchanged.
 #[test]
@@ -71,13 +86,15 @@ fn a_locked_scene_refuses_value_scope_and_removal_changes_only() {
         ..show.scene(VERSE).unwrap().clone()
     };
     show.apply(&[Edit::PutScene(locked.clone())]).unwrap();
-    let before = show.clone();
 
-    let mut values = locked.values.clone();
-    assert!(values.pop().is_some());
+    let mut body = show.scene_content(&locked).unwrap();
+    assert!(body.values.pop().is_some());
+    let (body, counts) = body.write(&mut show.scene_data).unwrap();
+    let before = show.clone();
     let refused = [
         Edit::PutScene(Scene {
-            values,
+            body,
+            counts,
             ..locked.clone()
         }),
         Edit::PutScene(Scene {
@@ -124,6 +141,7 @@ fn removing_a_scene_clears_the_pointers_to_it() {
         last: Some(VERSE),
         next: Some(CHORUS),
         undo: false,
+        ..ScenePointers::default()
     })])
     .unwrap();
     show.apply(&[Edit::RemoveScene(CHORUS)]).unwrap();
@@ -139,6 +157,7 @@ fn removing_a_scene_clears_the_pointers_to_it() {
             last: None,
             next: Some(missing),
             undo: false,
+            ..ScenePointers::default()
         })]),
         Err(ModelError::NotFound(ObjectRef::Scene(missing)))
     );
@@ -154,7 +173,9 @@ fn scene_after_and_before_follow_numbers_with_gaps_and_ends() {
     show.scenes.clear();
     // List order 30, 10, 20: numbers decide.
     for (id, number) in ids.iter().zip([30, 10, 20]) {
-        let scene = Scene::capture(&show, *id, number, "", Ramp::ZERO, RecallScope::default());
+        let scene = show
+            .capture_scene(*id, number, "", Ramp::ZERO, RecallScope::default())
+            .unwrap();
         show.scenes.push(scene);
     }
     let (thirty, ten, twenty) = (ids[0], ids[1], ids[2]);

@@ -24,8 +24,9 @@ use lambda_model::{
 use lambda_protocol::{MeterTap, SpectrumTap, spectrum_band_hz};
 
 use super::{
-    controls, curve_key, drag_by, drag_set, find, grouped, in_group, keep_graph, meter_rows,
-    modifiers, part_group, part_tabs, rate, select_part, selected_part, value_of, values,
+    controls, controls_beside, curve_key, drag_by, drag_set, find, grouped, in_group, keep_graph,
+    meter_rows, modifiers, part_group, part_tabs, rate, select_part, selected_part, value_of,
+    values,
 };
 use crate::app::Cx;
 use crate::theme::graph::{Axis, FREQ_MARKS, Graph, HANDLE, HandleLook, paint_handle};
@@ -217,9 +218,46 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
     let bands: Vec<Band> = (0..count)
         .map(|band| Band::of(fx.kind, band, count))
         .collect();
-    let mut selected = selected_part(ui, fx.id, count);
+    let selected = selected_part(ui, fx.id, count);
+    let look = (&curves, bands.as_slice(), values.as_slice(), rate);
+    // The graph and its band tabs take the left and the selected band's
+    // controls the right (`controls_beside`).
+    if controls_beside(ui) {
+        let left = (ui.available_width() * 0.4).max(280.0);
+        ui.horizontal_top(|ui| {
+            let selected = ui
+                .vertical(|ui| {
+                    ui.set_width(left);
+                    graph_part(ui, cx, fx, look, selected, editable, TOUCH_GRAPH)
+                })
+                .inner;
+            ui.add_space(space::S16);
+            ui.vertical(|ui| band_controls(ui, cx, fx, &bands, selected, editable));
+        });
+        return;
+    }
+    let height = (ui.available_width() * 0.32).clamp(160.0, 260.0);
+    let selected = graph_part(ui, cx, fx, look, selected, editable, height);
+    band_controls(ui, cx, fx, &bands, selected, editable);
+}
+
+/// The graph's height when the band controls are beside it.
+const TOUCH_GRAPH: f32 = 150.0;
+
+/// The graph, `height` high, with its curves, handles and band tabs.
+/// Returns the selected band.
+#[allow(clippy::type_complexity, reason = "the cached curves and their inputs")]
+fn graph_part(
+    ui: &mut Ui,
+    cx: &mut Cx<'_>,
+    fx: &FxInstance,
+    (curves, bands, values, rate): (&Arc<Curves>, &[Band], &[(ParamId, f32)], SampleRate),
+    mut selected: usize,
+    editable: bool,
+    height: f32,
+) -> usize {
+    let count = bands.len();
     let width = ui.available_width();
-    let height = (width * 0.32).clamp(160.0, 260.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let graph = Graph {
         rect,
@@ -261,8 +299,8 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
         let handle = BandHandle {
             fx,
             graph: &graph,
-            curves: &curves,
-            values: &values,
+            curves,
+            values,
             index,
             band,
             selected: index == selected && count > 1,
@@ -276,7 +314,20 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
     }
     let groups: Vec<Option<ParamGroup>> = bands.iter().map(|band| band.group).collect();
     part_tabs(ui, fx.id, &groups, selected);
-    if count < 2 {
+    selected
+}
+
+/// The controls of the selected band, then those of every band; a kind
+/// with one band shows all its controls.
+fn band_controls(
+    ui: &mut Ui,
+    cx: &mut Cx<'_>,
+    fx: &FxInstance,
+    bands: &[Band],
+    selected: usize,
+    editable: bool,
+) {
+    if bands.len() < 2 {
         ui.add_space(space::S8);
         grouped(ui, cx, fx, editable, |_| true);
         return;
@@ -408,6 +459,20 @@ impl BandHandle<'_> {
         let label = (self.index + 1).to_string();
         paint_handle(ui, center, &label, look, response.hovered());
         if !self.editable {
+            return response.clicked();
+        }
+        // Two fingers on the graph set the selected band's Q, and the band
+        // does not move meanwhile: fingers apart widen it (a lower Q).
+        let pinch = ui
+            .input(egui::InputState::multi_touch)
+            .filter(|touch| touch.num_touches >= 2 && graph.rect.contains(touch.start_pos));
+        if let Some(pinch) = pinch {
+            if let Some(q) = band
+                .q
+                .filter(|_| self.selected && (pinch.zoom_delta - 1.0).abs() > f32::EPSILON)
+            {
+                drag_by(ui, cx, fx.id, values, q, -pinch.zoom_delta.ln() / 2.0);
+            }
             return response.clicked();
         }
         let (command, fine, alt) = modifiers(ui);

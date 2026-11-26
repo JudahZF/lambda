@@ -1,19 +1,39 @@
 //! Autosave: writes the running show on a storage thread, 1 s after the
-//! first unsaved commit. Continuous controls cannot postpone a save.
+//! first unsaved commit. Continuous controls cannot postpone a save. The
+//! first write of a run, and then one write per [`GENERATION_INTERVAL`],
+//! is also a new autosave generation.
+//!
+//! The file holds the scene heads; each scene body and target table goes
+//! to `scenes/` once, by hash ([`ShowStore::write_autosave`]), so a save
+//! of a show with hundreds of scenes writes only what changed. After its
+//! first write of a run the thread removes the items that no file names.
+//!
+//! The same thread runs the store [`Job`]s of the control thread (a save to
+//! the library, a show load, an upload's check, the autosave list), so a
+//! large show never stalls the control loop: the control thread hands a
+//! job over, and takes its result in a later tick ([`Autosave::finished`]).
+//! Jobs run in order, before a waiting autosave.
 
+use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicBool, AtomicU64};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use lambda_model::{Show, cbor};
+use lambda_model::{Capture, ModelError, Scene, SceneData, Show, ShowId, StateHash};
+use lambda_protocol::AutosaveEntry;
 
-use super::ShowStore;
+use super::library::load_document;
+use super::{ShowStore, StoreError};
 
 /// The maximum debounce time from the first unsaved commit to the autosave.
 pub const AUTOSAVE_DELAY: Duration = Duration::from_secs(1);
+
+/// The least time between two autosave generations: the generations keep
+/// the show of the last half hour of edits, and of earlier runs.
+pub const GENERATION_INTERVAL: Duration = Duration::from_mins(10);
 
 /// The one show document that waits for the storage thread. A newer one
 /// replaces it, so a slow disk holds at most one document besides the one
@@ -21,8 +41,75 @@ pub const AUTOSAVE_DELAY: Duration = Duration::from_secs(1);
 #[derive(Debug, Default)]
 struct Slot {
     document: Option<Show>,
+    /// The jobs that wait, in order, with their tickets.
+    jobs: VecDeque<(Ticket, Job)>,
     /// No more documents come: the thread writes what waits, then ends.
     closed: bool,
+}
+
+/// The number that names a [`Job`] and its result.
+pub type Ticket = u64;
+
+/// Store work that the control thread gives to the storage thread.
+#[derive(Debug)]
+pub enum Job {
+    /// Stores the show document in the library ([`ShowStore::save`]).
+    Save(Box<Show>),
+    /// Reads a stored show ([`ShowStore::load`]).
+    Load(ShowId),
+    /// Reads the autosave with this file hash ([`ShowStore::load_autosave`]).
+    LoadAutosave(StateHash),
+    /// Decodes, migrates and validates an uploaded show document.
+    Decode(Vec<u8>),
+    /// Lists the autosaves ([`ShowStore::autosaves`]).
+    Autosaves,
+    /// Removes a stored show ([`ShowStore::delete`]): the copy of a Save
+    /// as whose show stopped running before it could commit.
+    Delete(ShowId),
+    /// Writes the new bodies of a capture into scenes
+    /// ([`lambda_model::Capture::run`]): the scenes, and their bodies and
+    /// tables. It needs no store.
+    Capture(Box<(Capture, Vec<Scene>, SceneData)>),
+}
+
+/// What a [`Job`] gave.
+#[derive(Debug)]
+pub enum JobResult {
+    /// A save ended.
+    Saved(Result<(), StoreError>),
+    /// A load or a decode ended: the show in its document form.
+    Read(Result<Box<Show>, StoreError>),
+    /// The autosave list.
+    Autosaves(Result<Vec<AutosaveEntry>, StoreError>),
+    /// A capture ended: the new heads, and every body and table, old and
+    /// new.
+    Captured(Result<Box<(Vec<Scene>, SceneData)>, ModelError>),
+}
+
+impl Job {
+    /// Runs the job on `store`: on the storage thread, or on the caller's
+    /// thread where no storage thread runs.
+    pub fn run(self, store: &ShowStore) -> JobResult {
+        match self {
+            Self::Save(show) => JobResult::Saved(store.save(&show)),
+            Self::Load(id) => JobResult::Read(store.load(id).map(Box::new)),
+            Self::LoadAutosave(hash) => JobResult::Read(store.load_autosave(&hash).map(Box::new)),
+            Self::Decode(document) => JobResult::Read(load_document(&document).map(Box::new)),
+            Self::Autosaves => JobResult::Autosaves(store.autosaves()),
+            Self::Delete(id) => JobResult::Saved(store.delete(id)),
+            Self::Capture(job) => {
+                let (capture, scenes, mut data) = *job;
+                let heads = capture.run(&scenes, &mut data);
+                JobResult::Captured(heads.map(|heads| Box::new((heads, data))))
+            }
+        }
+    }
+}
+
+/// What the storage thread takes next.
+enum Work {
+    Job(Ticket, Job),
+    Autosave(Box<Show>),
 }
 
 /// The slot and the signal that it changed.
@@ -56,6 +143,10 @@ pub struct Autosave {
     failures: Arc<AtomicU64>,
     /// A failed write requests a new snapshot of the latest show.
     retry: Arc<AtomicBool>,
+    /// The ticket of the next job.
+    next_ticket: Ticket,
+    /// The results of the jobs, in the order they ended.
+    results: mpsc::Receiver<(Ticket, JobResult)>,
 }
 
 impl Autosave {
@@ -68,6 +159,7 @@ impl Autosave {
         let pending = Arc::new(Pending::default());
         let failures = Arc::new(AtomicU64::new(0));
         let retry = Arc::new(AtomicBool::new(false));
+        let (done, results) = mpsc::channel();
         let (worker_pending, worker_failures, worker_retry) = (
             Arc::clone(&pending),
             Arc::clone(&failures),
@@ -76,12 +168,20 @@ impl Autosave {
         let thread = thread::Builder::new()
             .name("lambda-storage".into())
             .spawn(move || {
+                let mut generation: Option<Instant> = None;
+                // The scene bodies and tables on disk, and whether this run
+                // removed the files that nothing names yet.
+                let mut written = HashSet::new();
+                let mut collected = false;
                 loop {
-                    let document = {
+                    let work = {
                         let mut slot = worker_pending.lock();
                         loop {
+                            if let Some((ticket, job)) = slot.jobs.pop_front() {
+                                break Work::Job(ticket, job);
+                            }
                             if let Some(document) = slot.document.take() {
-                                break document;
+                                break Work::Autosave(Box::new(document));
                             }
                             if slot.closed {
                                 return;
@@ -90,7 +190,28 @@ impl Autosave {
                                 .unwrap_or_else(PoisonError::into_inner);
                         }
                     };
-                    if store.write_running(&cbor::encode(&document)).is_err() {
+                    let document = match work {
+                        Work::Job(ticket, job) => {
+                            // A control side that stopped takes no results.
+                            let _ = done.send((ticket, job.run(&store)));
+                            continue;
+                        }
+                        Work::Autosave(document) => *document,
+                    };
+                    let new_generation =
+                        generation.is_none_or(|at| at.elapsed() >= GENERATION_INTERVAL);
+                    if store
+                        .write_autosave(&document, new_generation, &mut written)
+                        .is_ok()
+                    {
+                        if new_generation {
+                            generation = Some(Instant::now());
+                        }
+                        // A failure here only keeps unused files.
+                        if !collected {
+                            collected = store.collect_scene_files().is_ok();
+                        }
+                    } else {
                         worker_failures.fetch_add(1, Relaxed);
                         worker_retry.store(true, Relaxed);
                     }
@@ -102,7 +223,33 @@ impl Autosave {
             due: None,
             failures,
             retry,
+            next_ticket: 0,
+            results,
         })
+    }
+
+    /// Gives `job` to the storage thread and returns its ticket, or gives
+    /// the job back when the thread takes no more work.
+    ///
+    /// # Errors
+    ///
+    /// The job, when storage stopped.
+    pub fn queue(&mut self, job: Job) -> Result<Ticket, Job> {
+        let mut slot = self.pending.lock();
+        if slot.closed || self.thread.is_none() {
+            return Err(job);
+        }
+        self.next_ticket += 1;
+        slot.jobs.push_back((self.next_ticket, job));
+        drop(slot);
+        self.pending.changed.notify_one();
+        Ok(self.next_ticket)
+    }
+
+    /// The results of the jobs that ended since the last call. Does not
+    /// wait.
+    pub fn finished(&self) -> Vec<(Ticket, JobResult)> {
+        self.results.try_iter().collect()
     }
 
     /// Records a commit at `now`. The save is due [`AUTOSAVE_DELAY`]
@@ -195,6 +342,8 @@ mod tests {
             due: None,
             failures: Arc::new(AtomicU64::new(0)),
             retry: Arc::new(AtomicBool::new(false)),
+            next_ticket: 0,
+            results: mpsc::channel().1,
         }
     }
 

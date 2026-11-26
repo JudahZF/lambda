@@ -58,4 +58,13 @@ pub enum SoftKeyAction {
     /// Puts every channel on source A or on source B.
     #[n(4)]
     AllSources(#[n(0)] SourceSide),
+    /// Locks the surface of the UI that shows the key, with the PIN set
+    /// there, if any. Surface state only; a hardware surface ignores it.
+    #[n(5)]
+    Lock,
+    /// The virtual soundcheck: while it is off, a press on a UI opens its
+    /// panel, where the operator starts it; while it is on, a press
+    /// returns to live. A hardware surface only returns to live.
+    #[n(6)]
+    Soundcheck,
 }

@@ -10,8 +10,8 @@
 //!
 //! Commit rules:
 //!
-//! - A transaction is stale if a structural commit (`Change::Edits` or
-//!   `Change::Show`) came after its base revision. Parameter commits do not
+//! - A transaction is stale if a structural commit (`Change::Edits`,
+//!   `Change::Combined` or `Change::Show`) came after its base revision. Parameter commits do not
 //!   make it stale.
 //! - Every commit, structural or parameter, increments the revision by one
 //!   and becomes one [`Delta`](lambda_protocol::Delta) in the bounded
@@ -26,6 +26,10 @@
 //!   that goes to a plan is the acting value of its strip: its own value
 //!   with the values of its groups folded in. A group value, or a member
 //!   edit, becomes new fader and mute targets of the strips it touches.
+//! - Gangs: the sets of a `Set` or `Changes` request take the sets that
+//!   they fan out to gang members (`Show::gang_sets`), in the same commit.
+//!   No other set fans out: a recall, its undo, a followed change and the
+//!   engine's own sets commit as they are.
 //! - Solo: in exclusive mode, a set that turns a solo on also turns every
 //!   other solo off, in the same commit. `ClearSolo` turns every solo off
 //!   in one commit.
@@ -49,12 +53,15 @@
 //!   sends the next intermediate target. A later set of the same target
 //!   cancels the ramp and any delayed recall switch (last writer wins).
 //!   The show and deltas hold final continuous targets; intermediate DSP
-//!   records do not add revisions. A recall changes mute-on at the start;
-//!   mute-off and all other switches change at the end.
-//! - A recall (`Recall` or `Go`, from any origin) commits its sets, then
-//!   one `SetScenePointers` edit, and keeps the undo record. Undo, Next,
-//!   Previous and `SetNext` commit that edit too; when the pointers stay
-//!   the same they commit nothing and answer `Done`.
+//!   records do not add revisions. A recall changes a switch that closes
+//!   a path at the start and one that opens a path at the end, except for
+//!   a fade (`lambda_model::scene`, "Recall timing"); other switches
+//!   change at the end.
+//! - A recall (`Recall` or `Go`, from any origin) commits its edits, its
+//!   `SetScenePointers` edit and the sets of its start as one change, then
+//!   keeps the undo record. Undo takes the same path. Next, Previous and
+//!   `SetNext` commit the pointer edit alone; when the pointers stay the
+//!   same they commit nothing and answer `Done`.
 //! - Meters: about every [`METER_INTERVAL`], read the meters of the
 //!   installed plan ([`RuntimeLink::installed`](crate::runtime::RuntimeLink::installed))
 //!   once for the union of subscribed strips, and send each client its
@@ -84,7 +91,7 @@ use std::time::Duration;
 use lambda_model::SampleRate;
 use lambda_protocol::EngineMessage;
 
-pub use engine_control::EngineControl;
+pub use engine_control::{EngineControl, QueuedSend};
 
 /// How often the host should call [`EngineControl::tick`].
 pub const TICK: Duration = Duration::from_millis(10);

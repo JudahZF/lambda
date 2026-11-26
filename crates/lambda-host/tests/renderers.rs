@@ -77,6 +77,7 @@ impl Engine {
                             let state = Subscribed {
                                 revision,
                                 snapshot: Some(Box::new(show.clone())),
+                                recall: None,
                             };
                             let response = Box::new(Response::Subscribed(state));
                             inbox.send(client, EngineMessage::Response(id, response));
@@ -109,6 +110,7 @@ impl Engine {
                         let delta = Delta {
                             revision,
                             change: change.clone(),
+                            recall: None,
                         };
                         inbox.send(*subscriber, EngineMessage::Delta(delta));
                     }

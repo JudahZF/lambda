@@ -13,13 +13,14 @@ use std::num::NonZeroU8;
 use lambda_model::cbor::{self, CborError};
 use lambda_model::{
     Aes67, Bus, BusId, BusParam, BusPreset, BusProfile, BusSend, Change, Channel, ChannelId,
-    ChannelParam, ClockSource, CueSource, Edit, FxId, FxInstance, FxKind, GroupSet, InsertSlot,
-    IoChannel, Layer, LayerId, LayerItem, LayerSize, Layers, LoadError, MAX_LATENCY_RESERVE,
-    MAX_LAYER_COLUMNS, MAX_LAYERS, MAX_PLUGIN_STATE_BYTES, MAX_TEXT_BYTES, MidiAction, ModelError,
-    ObjectRef, OutputPatch, OutputSource, PacketTime, ParamGroup, ParamId, ParamKind, ParamRef,
-    ParamSet, ParamValue, PluginParamId, PluginRef, Ramp, RecallScope, ReceiveDelay,
-    STANDARD_TEMPLATE, SampleRate, SceneId, ScopeRule, SendParam, Setting, Show, ShowId, Solo,
-    SourceSide, Starter, StreamId, StripRef, StripSet, Tap, TemplateFx, Width, load_show,
+    ChannelParam, ClockSource, CueId, CueSource, Edit, FxId, FxInstance, FxKind, GroupSet,
+    InsertSlot, IoChannel, Layer, LayerId, LayerItem, LayerSize, Layers, LoadError,
+    MAX_LATENCY_RESERVE, MAX_LAYER_COLUMNS, MAX_LAYERS, MAX_PLUGIN_STATE_BYTES, MAX_TEXT_BYTES,
+    MidiAction, ModelError, ObjectRef, OutputPatch, OutputSource, PacketTime, ParamGroup, ParamId,
+    ParamKind, ParamRef, ParamSet, ParamValue, PluginParamId, PluginRef, Ramp, RecallScope,
+    ReceiveDelay, STANDARD_TEMPLATE, SampleRate, SceneId, ScopeRule, SendParam, Setting, Show,
+    ShowId, Solo, SourceSide, Starter, StreamId, StripRef, StripSet, Tap, TemplateFx, Width,
+    load_show,
 };
 use uuid::Uuid;
 
@@ -40,10 +41,10 @@ fn example_show_is_valid_and_round_trips_byte_exact() {
 #[test]
 fn load_rejects_unknown_format_and_rate() {
     let mut bytes = cbor::encode(&example_show());
-    // The document starts with map(17), key 0, then the format version 1.
-    assert_eq!(bytes[..3], [0xb1, 0x00, 0x01]);
-    bytes[2] = 0x02;
-    assert_eq!(load_show(&bytes), Err(LoadError::Format(2)));
+    // The document starts with map(18), key 0, then the format version 2.
+    assert_eq!(bytes[..3], [0xb2, 0x00, 0x02]);
+    bytes[2] = 0x03;
+    assert_eq!(load_show(&bytes), Err(LoadError::Format(3)));
 
     let mut show = cbor::encode(&example_show());
     // Key 3, then the rate 96 000 as uint32 (0x1a 0x00017700). 44 100 is
@@ -89,13 +90,13 @@ fn shows_omit_default_aes67_and_layer_sections() {
     let mut show = example_show();
     show.layers = Layers::default();
     let bytes = cbor::encode(&show);
-    // map(16): keys 0 to 15.
-    assert_eq!(bytes[0], 0xb0);
+    // map(17): keys 0 to 15 and the scene data.
+    assert_eq!(bytes[0], 0xb1);
     assert_eq!(load_show(&bytes), Ok(show.clone()));
     show.aes67 = Aes67::default();
     let bytes = cbor::encode(&show);
-    // map(15): keys 0 to 14 only.
-    assert_eq!(bytes[0], 0xaf);
+    // map(16): keys 0 to 14 and the scene data only.
+    assert_eq!(bytes[0], 0xb0);
     assert_eq!(load_show(&bytes), Ok(show));
 }
 
@@ -353,7 +354,7 @@ fn validation_names_each_fault() {
             "two sources on one output",
             Box::new(|s| {
                 s.patch.outputs.push(OutputPatch {
-                    source: OutputSource::Cue,
+                    source: OutputSource::Cue(CueId::A),
                     output: IoChannel(1),
                     group: None,
                 });
@@ -464,9 +465,11 @@ fn validation_names_each_fault() {
         (
             "scene stores a parameter twice",
             Box::new(|s| {
-                s.scenes[0].values.push(Setting {
-                    target: ParamRef::Channel(VOX, ChannelParam::Mute),
-                    value: ParamValue::Switch(true),
+                change_body(s, 0, |body| {
+                    body.values.push(Setting {
+                        target: ParamRef::Channel(VOX, ChannelParam::Mute),
+                        value: ParamValue::Switch(true),
+                    });
                 });
             }),
             ModelError::DuplicateSetting {
@@ -477,9 +480,11 @@ fn validation_names_each_fault() {
         (
             "scene stores a solo",
             Box::new(|s| {
-                s.scenes[0].values.push(Setting {
-                    target: ParamRef::Solo(StripRef::Channel(KICK)),
-                    value: ParamValue::Solo(Solo::Off),
+                change_body(s, 0, |body| {
+                    body.values.push(Setting {
+                        target: ParamRef::Solo(StripRef::Channel(KICK)),
+                        value: ParamValue::Solo(Solo::Off),
+                    });
                 });
             }),
             ModelError::NotSceneParam {
@@ -609,7 +614,8 @@ fn validation_names_each_fault() {
     for (name, mutate, expected) in cases {
         let mut show = example_show();
         mutate(&mut show);
-        assert_eq!(show.validate(), Err(expected), "{name}");
+        let checked = show.check_scene_data().and_then(|()| show.validate());
+        assert_eq!(checked, Err(expected), "{name}");
     }
 }
 
@@ -678,20 +684,7 @@ fn bus_fan_in_counts_stereo_sources_twice() {
 fn failed_edits_leave_the_show_unchanged() {
     let original = example_show();
     let new_fx = FxInstance::new(FxId(Uuid::from_u128(0x36)), FxKind::Gate, Width::Mono);
-    let mut duplicate = original.scenes[0].clone();
-    let mute = ParamRef::Channel(VOX, ChannelParam::Mute);
-    duplicate.values.push(Setting {
-        target: mute,
-        value: ParamValue::Switch(true),
-    });
     let cases = [
-        (
-            Edit::PutScene(duplicate),
-            ModelError::DuplicateSetting {
-                scene: VERSE,
-                target: mute,
-            },
-        ),
         (
             Edit::CreateFx {
                 fx: new_fx.clone(),
@@ -863,7 +856,7 @@ fn applying_changes_is_deterministic() {
         engine.patch.outputs,
         [
             OutputPatch {
-                source: OutputSource::Cue,
+                source: OutputSource::Cue(CueId::A),
                 output: IoChannel(4),
                 group: None,
             },
@@ -926,23 +919,41 @@ fn plugin_values_and_edits_follow_the_model_rules() {
         Err(ModelError::PluginData(HPF))
     );
 
-    let scene = &show.scenes[0];
+    let scene = show.scenes[0].clone();
+    let body = show.scene_content(&scene).unwrap();
+    let plugin_value = ParamRef::Plugin(PLUGIN, PluginParamId(7));
     assert!(
-        scene
-            .values
+        body.values
             .iter()
-            .any(|setting| setting.target == ParamRef::Plugin(PLUGIN, PluginParamId(7)))
+            .any(|setting| setting.target == plugin_value)
     );
     show.apply(&[Edit::RemoveFx(PLUGIN)]).unwrap();
-    assert!(scene_targets(&show).all(|target| !matches!(target, ParamRef::Plugin(..))));
+    // The body keeps the value; a recall skips it, as its object went.
+    assert_eq!(show.scenes[0].body, scene.body);
+    assert!(recalled_targets(&show).all(|target| !matches!(target, ParamRef::Plugin(..))));
     let instance = FxInstance::plugin(FxId::generate(), Width::Mono, PluginRef::default());
     assert!(!instance.plugin.as_ref().unwrap().plugin.is_valid());
 }
 
-fn scene_targets(show: &Show) -> impl Iterator<Item = ParamRef> + '_ {
-    show.scenes
-        .iter()
-        .flat_map(|scene| scene.values.iter().map(|setting| setting.target))
+/// The targets that a recall of the first scene sets, with no recall
+/// safes.
+fn recalled_targets(show: &Show) -> impl Iterator<Item = ParamRef> {
+    let mut show = show.clone();
+    show.safes = RecallScope::default();
+    let mut scene = show.scenes[0].clone();
+    scene.scope = RecallScope::whole();
+    let mut body = show.scene_content(&scene).unwrap();
+    // Every stored value differs from the show's, so a recall plans each
+    // one that it can set.
+    for setting in &mut body.values {
+        setting.value = match setting.value {
+            ParamValue::Number(value) => ParamValue::Number(value + 0.25),
+            ParamValue::Switch(on) => ParamValue::Switch(!on),
+            other => other,
+        };
+    }
+    let plan = show.plan_recall(&scene, &body);
+    (plan.start.into_iter().chain(plan.end)).map(|set| set.target)
 }
 
 #[test]
@@ -963,10 +974,9 @@ fn removal_purges_references() {
             .iter()
             .all(|p| !matches!(p.source, OutputSource::Direct { channel: KICK, .. }))
     );
-    let scene = &show.scenes[0];
-    assert!(scene.values.iter().all(|setting| {
+    assert!(recalled_targets(&show).all(|target| {
         !matches!(
-            show.owner(&setting.target),
+            show.owner(&target),
             Some(StripRef::Channel(KICK) | StripRef::Bus(VERB)) | None
         )
     }));
@@ -1043,9 +1053,10 @@ fn capture_respects_scope_and_never_stores_solo() {
 }
 
 #[test]
-fn recall_plan_respects_scope_safes_and_mute_timing() {
+fn recall_plan_respects_scope_safes_and_fade_timing() {
     let mut show = example_show();
     let scene = show.scenes[0].clone();
+    let body = show.scene_content(&scene).unwrap();
     let kick_fader = ParamRef::Channel(KICK, ChannelParam::Fader);
     let vox = |param| ParamRef::Channel(VOX, param);
     let vox_verb_on = ParamRef::Send {
@@ -1080,18 +1091,23 @@ fn recall_plan_respects_scope_safes_and_mute_timing() {
     show.apply_sets(&[switch(ParamRef::Channel(KICK, ChannelParam::Mute), true)])
         .unwrap();
 
-    let plan = show.plan_recall(&scene);
+    let plan = show.plan_recall(&scene, &body);
     let ramp = Ramp::from_ms(1500);
     assert_eq!(plan.ramp, ramp.unwrap());
-    // Continuous values ramp from the start. Every discrete value except a
-    // mute that turns on (here: source, unmute, send on) changes at the end.
+    // Continuous values ramp from the start. Vox's fader ramps up, so its
+    // unmute opens at the start: a fade-in, not silence and then a jump.
+    // A path that opens with no level ramp (the send) and the other
+    // discrete values (the source) change at the end.
     assert_eq!(
         plan.start,
-        [ParamSet {
-            target: vox(ChannelParam::Fader),
-            value: ParamValue::Number(0.0),
-            ramp,
-        }]
+        [
+            switch(vox(ChannelParam::Mute), false),
+            ParamSet {
+                target: vox(ChannelParam::Fader),
+                value: ParamValue::Number(0.0),
+                ramp,
+            },
+        ]
     );
     assert_eq!(
         plan.end,
@@ -1101,7 +1117,6 @@ fn recall_plan_respects_scope_safes_and_mute_timing() {
                 value: ParamValue::Source(SourceSide::A),
                 ramp: None,
             },
-            switch(vox(ChannelParam::Mute), false),
             switch(vox_verb_on, true)
         ]
     );
@@ -1115,12 +1130,13 @@ fn recall_plan_respects_scope_safes_and_mute_timing() {
     }]);
     show.apply_sets(&[switch(vox(ChannelParam::Mute), false)])
         .unwrap();
-    for setting in &mut quiet.values {
+    let mut quiet_body = body.clone();
+    for setting in &mut quiet_body.values {
         if setting.target == vox(ChannelParam::Mute) {
             setting.value = ParamValue::Switch(true);
         }
     }
-    let plan = show.plan_recall(&quiet);
+    let plan = show.plan_recall(&quiet, &quiet_body);
     assert_eq!(
         plan.start,
         [
@@ -1133,6 +1149,23 @@ fn recall_plan_respects_scope_safes_and_mute_timing() {
         ]
     );
     assert!(plan.end.is_empty());
+
+    // A fade-out: the fader ramps down, so the mute closes at the end.
+    for setting in &mut quiet_body.values {
+        if setting.target == vox(ChannelParam::Fader) {
+            setting.value = ParamValue::Number(-40.0);
+        }
+    }
+    let plan = show.plan_recall(&quiet, &quiet_body);
+    assert_eq!(
+        plan.start,
+        [ParamSet {
+            target: vox(ChannelParam::Fader),
+            value: ParamValue::Number(-40.0),
+            ramp,
+        }]
+    );
+    assert_eq!(plan.end, [switch(vox(ChannelParam::Mute), true)]);
 }
 
 /// Templates saved before the bypass key load as not bypassed, and a
@@ -1234,7 +1267,8 @@ fn every_starter_validates_for_any_io_counts() {
 fn show_output_width(show: &Show, source: OutputSource) -> u16 {
     match source {
         OutputSource::Bus(id) => lambda_model::format_channels(show.bus(id).unwrap().format),
-        OutputSource::Cue => 2,
+        OutputSource::Cue(_) => 2,
+        OutputSource::Tie(_) => 1,
         OutputSource::Direct { channel, .. } => {
             lambda_model::channel_count(show.channel(channel).unwrap().width)
         }

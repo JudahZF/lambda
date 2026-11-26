@@ -221,6 +221,11 @@ pub struct Capabilities {
     /// not, as on the Qubit role; the show keeps its taps.
     #[n(20)]
     pub loudness: Option<LoudnessSupport>,
+    /// Key 17: true if the engine runs automix groups
+    /// (`spec/dsp/automix.md`). Absent: it keeps them and passes every
+    /// member at unity gain, as a placeholder.
+    #[cbor(n(17), default, skip_if = "std::ops::Not::not")]
+    pub automix: bool,
     /// Key 16: the latency of each output alignment group, the default
     /// group first, then the show's groups in order. Empty: the engine has
     /// no alignment groups, and every output plays at key 3.

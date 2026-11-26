@@ -26,7 +26,7 @@ use lambda_dsp::{BusFormat, FxKind, Width};
 use lambda_model::BusProfile;
 
 pub(crate) use admit::admit_layout;
-pub use admit::{Admission, admit};
+pub use admit::{Admission, admit, clock_io};
 pub use calibrate::calibrate;
 pub use model::{CalibrationError, CostModel};
 
@@ -65,6 +65,11 @@ pub enum Op {
     /// Talkback: one block of its input through its level and on ramps.
     /// The sum into each destination bus is one mono [`Op::Source`].
     Talkback,
+    /// One member of an automix group, at its channel's width: its
+    /// detector and gain, and the group's pass over two members, in the
+    /// costlier mode (the pass costs the same per member at any member
+    /// count). Its alignment pad is an [`Op::Source`] with its stages.
+    Automix(Width),
     /// An op on a bus with more than two channels, for that many channels.
     /// It has no entry in the cost table: [`CostModel::op_ns`] prices it at
     /// the count times the per-channel cost of the op, the larger of its

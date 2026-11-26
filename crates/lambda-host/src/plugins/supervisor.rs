@@ -57,10 +57,12 @@
 //! For each running plug-in the supervisor reads the live parameter
 //! metadata (flags and display text, `ControlOperation::ParameterMetadata`),
 //! at most [`METADATA_BUDGET`] per pass: every parameter after a worker
-//! starts, then each parameter whose value changed. Every
-//! [`FEEDBACK_POLL`] it reads the bank's parameter feedback, the values that
-//! the plug-in changed itself ([`super::live`]); a window edit goes to the
-//! control thread ([`Shared::edits`]).
+//! starts, then each parameter whose value changed. When every parameter of
+//! a started instance was read, the values that the show does not hold go
+//! to the control thread as window edits ([`Shared::edits`]), so the show
+//! knows every value that a scene stores. Every [`FEEDBACK_POLL`] it reads
+//! the bank's parameter feedback, the values that the plug-in changed
+//! itself ([`super::live`]); a window edit goes to the control thread.
 //!
 //! # Editors
 //!
@@ -263,8 +265,8 @@ pub(super) struct Shared {
     pub(super) live: HashMap<FxId, LiveView>,
     /// The mark of the newest display text.
     pub(super) mark: u64,
-    /// Window edits that the control thread did not take: the latest value
-    /// of each parameter.
+    /// Window edits that the control thread did not take, and the adopted
+    /// values of started instances: the latest value of each parameter.
     pub(super) edits: BTreeMap<(FxId, PluginParamId), f32>,
     /// States saved when a window closed, that the control thread did not
     /// take.
@@ -306,6 +308,8 @@ pub(super) struct LiveView {
     pub(super) texts: BTreeMap<PluginParamId, (f32, String, u64)>,
     /// The parameter of the newest window edit.
     pub(super) touched: Option<PluginParamId>,
+    /// The parameters that could not be read after [`READ_TRIES`].
+    pub(super) unread: Vec<PluginParamId>,
 }
 
 /// The shared view, locked.
@@ -332,6 +336,8 @@ struct Plugin {
     stale: BTreeSet<PluginParamId>,
     /// The metadata read from the running instance, with the value.
     read: BTreeMap<PluginParamId, (PluginParam, f32)>,
+    /// The reads that the worker refused.
+    failed: FailedReads,
     /// True once every parameter of the instance was read.
     complete: bool,
     /// The editor window.
@@ -387,6 +393,7 @@ impl Plugin {
             .flat_map(|entry| entry.params.iter().map(|param| param.id))
             .collect();
         self.read.clear();
+        self.failed = FailedReads::default();
         self.complete = false;
         self.editor = Editor::Closed;
         self.want = None;
@@ -1930,6 +1937,7 @@ fn show_live(shared: &Mutex<Shared>, plugins: &[Plugin]) {
             params: None,
             texts: BTreeMap::new(),
             touched: None,
+            unread: Vec::new(),
         });
     }
 }
@@ -1950,6 +1958,7 @@ fn rack_plugins(spec: &RackSpec) -> Vec<Plugin> {
                 feedback: Feedback::default(),
                 stale: BTreeSet::new(),
                 read: BTreeMap::new(),
+                failed: FailedReads::default(),
                 complete: false,
                 editor: Editor::Closed,
                 want: None,
@@ -2311,12 +2320,62 @@ fn follow_feedback(shared: &Mutex<Shared>, rack: &mut Rack, now: Instant) {
     }
 }
 
+/// How many times the supervisor asks a worker for the metadata of one
+/// parameter before it gives up and lists the parameter as unread.
+const READ_TRIES: u8 = 3;
+
+/// The metadata reads of one plug-in that its worker refused.
+#[derive(Debug, Default)]
+struct FailedReads {
+    /// The refusals of each parameter that waits for another try.
+    tries: BTreeMap<PluginParamId, u8>,
+    /// The parameters that failed [`READ_TRIES`] reads: their values stay
+    /// unknown until a new worker reads them.
+    unread: BTreeSet<PluginParamId>,
+}
+
+/// What follows a refused read.
+#[derive(Debug, PartialEq, Eq)]
+enum Failed {
+    /// Ask again at the next pass.
+    Retry,
+    /// The parameter is unread now.
+    GaveUp,
+}
+
+impl FailedReads {
+    /// Counts a refused read of `id`.
+    fn refused(&mut self, id: PluginParamId) -> Failed {
+        let tries = self.tries.entry(id).or_default();
+        *tries += 1;
+        if *tries < READ_TRIES {
+            return Failed::Retry;
+        }
+        self.tries.remove(&id);
+        self.unread.insert(id);
+        Failed::GaveUp
+    }
+
+    /// Forgets the refusals of `id` after a read. True if it was unread.
+    fn read(&mut self, id: PluginParamId) -> bool {
+        self.tries.remove(&id);
+        self.unread.remove(&id)
+    }
+
+    /// The unread parameters, in ID order.
+    fn unread(&self) -> Vec<PluginParamId> {
+        self.unread.iter().copied().collect()
+    }
+}
+
 /// Reads the stale parameter metadata of a rack until `deadline`: the
 /// flags, the value and the display text. When every parameter of a new
 /// instance was read, its live parameter list replaces the catalogue's.
 fn read_metadata(shared: &Mutex<Shared>, rack: &mut Rack, deadline: Instant) {
     let mut texts = Vec::new();
     let mut lists = Vec::new();
+    let mut adopted = Vec::new();
+    let mut unread: Vec<(FxId, Vec<PluginParamId>)> = Vec::new();
     for segment in &mut rack.segments {
         let Some(session) = segment
             .session
@@ -2326,20 +2385,42 @@ fn read_metadata(shared: &Mutex<Shared>, rack: &mut Rack, deadline: Instant) {
             continue;
         };
         for (local, plugin) in rack.plugins[segment.slots.clone()].iter_mut().enumerate() {
+            // A refused read waits for the next pass, so one pass does not
+            // ask the same parameter again at once.
+            let mut retry = Vec::new();
             while Instant::now() < deadline
                 && let Some(id) = plugin.stale.pop_first()
             {
                 // A parameter that the worker refuses keeps its last text.
-                if let Some((param, value, text)) = metadata(session, local, id) {
-                    plugin.read.insert(id, (param, value));
-                    texts.push((plugin.fx, id, value, text));
+                let Some((param, value, text)) = metadata(session, local, id) else {
+                    match plugin.failed.refused(id) {
+                        Failed::Retry => retry.push(id),
+                        Failed::GaveUp => unread.push((plugin.fx, plugin.failed.unread())),
+                    }
+                    continue;
+                };
+                plugin.read.insert(id, (param, value));
+                if plugin.failed.read(id) {
+                    unread.push((plugin.fx, plugin.failed.unread()));
                 }
+                texts.push((plugin.fx, id, value, text));
             }
+            plugin.stale.extend(retry);
+            // Adoption ends once every parameter was read or failed its
+            // retries; the ones that failed are named in the live view.
             if !plugin.complete
                 && plugin.stale.is_empty()
                 && let Some(entry) = &plugin.entry
             {
                 plugin.complete = true;
+                // Also an empty list: a new worker read what an old one could not.
+                unread.push((plugin.fx, plugin.failed.unread()));
+                let values = plugin.feedback.adopt(&plugin.read, &mut plugin.values);
+                adopted.extend(
+                    values
+                        .into_iter()
+                        .map(|(id, value)| ((plugin.fx, id), value)),
+                );
                 let list = (entry.params.iter())
                     .map(|known| plugin.read.get(&known.id).map_or(known, |(param, _)| param))
                     .cloned()
@@ -2348,10 +2429,16 @@ fn read_metadata(shared: &Mutex<Shared>, rack: &mut Rack, deadline: Instant) {
             }
         }
     }
-    if texts.is_empty() && lists.is_empty() {
+    if texts.is_empty() && lists.is_empty() && adopted.is_empty() && unread.is_empty() {
         return;
     }
     let mut shared = lock(shared);
+    shared.edits.extend(adopted);
+    for (fx, list) in unread {
+        if let Some(view) = shared.live.get_mut(&fx) {
+            view.unread = list;
+        }
+    }
     for (fx, id, value, text) in texts {
         shared.mark += 1;
         let mark = shared.mark;
@@ -2481,5 +2568,27 @@ pub fn helper_dir() -> PathBuf {
         Some(dir) if dir.join("../libexec/lambda").is_dir() => dir.join("../libexec/lambda"),
         Some(dir) => dir,
         None => PathBuf::from("."),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Finding K3: a refused read is tried again until [`READ_TRIES`]
+    /// refusals, then the parameter is unread, so adoption does not end
+    /// with a value missing and nobody told; a later read clears it.
+    #[test]
+    fn a_refused_read_retries_then_lists_the_parameter_as_unread() {
+        let id = PluginParamId(4);
+        let mut failed = FailedReads::default();
+        for _ in 1..READ_TRIES {
+            assert_eq!(failed.refused(id), Failed::Retry);
+            assert!(failed.unread().is_empty());
+        }
+        assert_eq!(failed.refused(id), Failed::GaveUp);
+        assert_eq!(failed.unread(), [id]);
+        assert!(failed.read(id), "a later read clears it");
+        assert!(failed.unread().is_empty());
     }
 }

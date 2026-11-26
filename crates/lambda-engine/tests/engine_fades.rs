@@ -20,9 +20,9 @@ use lambda_engine::offline::{Offline, OfflineConfig};
 use lambda_engine::plan::{BlockFrames, IoChannels, Planar};
 use lambda_model::{
     AlignmentGroup, AlignmentGroupId, Bus, BusId, BusPreset, BusProfile, BusSend, Channel,
-    ChannelId, ClockSource, CueSource, DirectTap, Edit, FxId, FxInstance, InputPatch, InsertSlot,
-    IoChannel, KeySource, OutputPatch, OutputSource, ParamRef, ParamSet, ParamValue, PreFaderPoint,
-    SendParam, Show, ShowId, SourceSide, StripRef, Tap,
+    ChannelId, ClockSource, CueId, CueSource, DirectTap, Edit, FxId, FxInstance, InputPatch,
+    InsertSlot, IoChannel, KeySource, OutputPatch, OutputSource, ParamRef, ParamSet, ParamValue,
+    PreFaderPoint, SendParam, Show, ShowId, SourceSide, StripRef, Tap,
 };
 use lambda_protocol::{Request, Response, Revision, Subscribe, Transaction};
 
@@ -871,7 +871,7 @@ fn listen_show(key: bool, listen: bool) -> (Fixture, Keyed) {
     show.cue.idle = CueSource::Bus(main);
     show.patch.outputs = vec![
         output(OutputSource::Bus(main), 0),
-        output(OutputSource::Cue, 2),
+        output(OutputSource::Cue(CueId::A), 2),
     ];
     show.validate().unwrap();
     let fixture = Fixture {

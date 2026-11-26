@@ -35,7 +35,7 @@ use crate::theme::{DOT, LINE, Role, Token, radius, space};
 /// The width of one meter cell.
 const CELL: f32 = 48.0;
 /// The height of a meter.
-const METER: f32 = 132.0;
+const METER: f32 = 160.0;
 /// The gap between cells.
 const GAP: f32 = space::S6;
 /// The width of the gain reduction bar.
@@ -121,9 +121,10 @@ pub fn clip_latch(
             .x;
     let left = at.x - align.x().to_factor() * width;
     let rect = paint_state(ui, left, at.y, Token::Fault, CLIP, Token::Fault, width);
-    let response = ui
-        .interact(rect.expand(space::S2), id, Sense::click())
-        .on_hover_text("A peak reached full scale. Click to clear.");
+    let area = crate::theme::Density::of(ui.ctx()).hit(rect.expand(space::S2));
+    let response = ui.interact(area, id, Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, CLIP));
+    let response = response.on_hover_text("A peak reached full scale. Click to clear.");
     if response.clicked() {
         cx.view.meters.clips.clear(meter, cx.now);
     }
@@ -136,8 +137,10 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
         text(ui, "No show yet.", Role::Body, Token::Dim);
         return;
     };
+    // The bar shows always: more sections wait under the window's foot.
     egui::ScrollArea::vertical()
         .auto_shrink(false)
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
         .show(ui, |ui| {
             ui.add_space(space::S8);
             ui.horizontal(|ui| {
@@ -237,7 +240,7 @@ fn sections(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
                 .unwrap_or_default();
             let parts = Parts {
                 meter: MeterId::Output(*channel),
-                label: &io_label("Out", *channel, 1),
+                label: &io_label(crate::screens::patch::Port::Out, *channel, 1),
                 name: &source_name(show, *source),
                 peaks: &[peak],
                 reduction: None,
@@ -268,18 +271,31 @@ fn sections(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
 /// Lays out `count` cells in rows that wrap to the width. Returns the
 /// rectangle of each, in order.
 fn cells(ui: &mut Ui, count: usize) -> impl Iterator<Item = Rect> + use<> {
-    let width = ui.available_width();
+    // A wider card above (the loudness on a phone) widens the layout; the
+    // cells wrap at the screen's edge all the same.
+    let edge = ui.clip_rect().right() - space::S16;
+    let width = ui.available_width().min(edge - ui.cursor().left());
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         reason = "a window holds a few dozen cells per row"
     )]
-    let per_row = (((width + GAP) / (CELL + GAP)).floor() as usize).max(1);
+    let per_row = (((width - SCALE + GAP) / (CELL + GAP)).floor() as usize).max(1);
     let rows = count.div_ceil(per_row);
     let height = cell_height();
     #[allow(clippy::cast_precision_loss, reason = "a few hundred cells")]
     let total = rows as f32 * (height + GAP);
-    let (area, _) = ui.allocate_exact_size(Vec2::new(width, total), Sense::hover());
+    let (full, _) = ui.allocate_exact_size(Vec2::new(width, total), Sense::hover());
+    // A dBFS scale at the left of each row of meters.
+    for row in 0..rows {
+        #[allow(clippy::cast_precision_loss, reason = "a few rows")]
+        let top = full.top() + row as f32 * (height + GAP) + LINE + space::S4;
+        row_scale(
+            ui,
+            Rect::from_min_size(Pos2::new(full.left(), top), Vec2::new(SCALE, METER)),
+        );
+    }
+    let area = Rect::from_min_max(Pos2::new(full.left() + SCALE, full.top()), full.max);
     (0..count).map(move |index| {
         #[allow(clippy::cast_precision_loss, reason = "a few hundred cells")]
         let (row, column) = ((index / per_row) as f32, (index % per_row) as f32);
@@ -291,6 +307,32 @@ fn cells(ui: &mut Ui, count: usize) -> impl Iterator<Item = Rect> + use<> {
             Vec2::new(CELL, height),
         )
     })
+}
+
+/// The width of the dBFS scale at the left of a row of meters.
+const SCALE: f32 = 24.0;
+
+/// The dBFS marks of a row of meters, right-aligned in `rect`, which is as
+/// high as a meter.
+fn row_scale(ui: &Ui, rect: Rect) {
+    for (db, label) in [
+        (0.0, "0"),
+        (-6.0, "-6"),
+        (-12.0, "-12"),
+        (-20.0, "-20"),
+        (-40.0, "-40"),
+    ] {
+        let y = rect.bottom() - crate::meters::fraction(db) * rect.height();
+        paint_text(
+            ui,
+            Pos2::new(rect.right() - space::S6, y),
+            Align2::RIGHT_CENTER,
+            label,
+            Role::MonoSmall,
+            Token::Dim,
+            f32::INFINITY,
+        );
+    }
 }
 
 /// The height of a cell: the latch line, the meter, the number and the

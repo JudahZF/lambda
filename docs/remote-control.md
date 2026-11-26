@@ -47,6 +47,96 @@ counts 16 bytes for each. An answer that is larger anyway comes as
 5. A successful code is single-use. The client saves its token and certificate
    fingerprint. Later connections use them without asking for a new code.
 
+A code that a remote request makes (steps 2 and 3) pairs a client that only
+views, unless the operator gives it more first. The desktop's pairing
+prompt says which access the code gives and offers Full, View and the mix
+of each bus of this machine's show: a pick changes the access of the same
+code (`Server::set_pairing_access`), before the client enters it. On a
+headless engine, `serve` prints the access with the code and how to get
+another: run `lambda-engine pair` (full control) or `pair --mix BUS` (see
+"Pairing on a service") and give the client the new code that it prints.
+A client with full control also makes a code for any access in Setup,
+Remote clients ("New code"). A client that has a code connects with it and
+does not ask for one.
+
+### Client access
+
+Each paired client has one access, stored with its token on the engine. The
+engine's server checks every request of a remote client against it, before
+the engine sees the request; the UI only follows it.
+
+- **Full**: every request. The local desktop UI, MIDI and OSC always have
+  full access. A client paired with `lambda-engine pair` (no option) has
+  full access; pair the other engine of a protected group so, as it must
+  send the requests between the two engines.
+- **Mix** of one or more buses: it reads the show and the meters, and
+  changes only the level, pan and on of each send into those buses (a fader move on a
+  missing send adds it, `Edit::AddSend`: from a channel, pre-fader, at
+  every default but its level), and the fader and mute of those
+  buses. Not their processing (pan, inserts, EQ), not channels, the patch,
+  scenes, shows, presets, the setup, talkback, the generator, and no solo
+  or cue, on Cue A or Cue B: solo and solo in place change what an
+  operator hears and, armed, what the audience hears, so only a full
+  client changes them (decided 25 November 2026; a monitor engineer who
+  solos on Cue B pairs with full access). A smaller grant, solo only on a
+  cue bus that a full client gives to it and only of strips that feed its
+  mix, is not offered: a solo is show state that every operator on that
+  cue bus hears, solo in place on it changes the main outputs, and the
+  server checks access without the show, so it could not refuse either.
+  Its UI shows the personal mix of its first bus (the sends
+  as faders, the bus master, paging, and groups of sends that stay on the
+  client and send only these requests) and the meters, and nothing that it
+  cannot use: no operator notice either; it suits a musician's phone in portrait (a personal monitor
+  mix).
+- **View**: an observer of the mix. It reads what it needs to draw the
+  show (the show, meters, the host report and settings, scene bodies and
+  plug-in states by reference, plug-in editor pictures) and changes
+  nothing. It does not download show, preset or recording files, does not
+  see the paired clients or the plug-in VM's screen. Its UI shows every
+  control off, with "View only", and says why on hover; a control that
+  its access refuses says so ("View access cannot download recordings").
+
+The rule for each request, as `Access::allows` applies it ("yes": the
+server passes it on; every change not listed needs full access):
+
+| Request | View | Mix |
+| --- | --- | --- |
+| `Subscribe` | yes, without `listen` and `midi` | yes, the show, telemetry and strip meters only |
+| `Set`, `Transaction`, `Changes` | no | only the sends into its buses (level, pan, on; `AddSend` from a channel, pre-fader, default values but the level) and its buses' fader and mute |
+| show `List`, `Autosaves` | yes | no |
+| show `Download` (a show file) | no | no |
+| plug-in `Catalog`, `Params`, `Picture`, `StopPicture`, `GetState` | yes | no |
+| host `Read`, recorder `Refresh` | yes | no |
+| recorder `Download` (a recording) | no | no |
+| `Clients(List)` (the paired clients) | no | no |
+| VM screen `Picture`, `StopPicture` | no | no |
+| preset `List` | yes | no |
+| preset `Get`, `Export` (a preset's content, a file) | no | no |
+| scenes, solo, `ClearSolo`, `Loudness`, `HandOver`, `Peer` | no | no |
+
+The server has no show, so it cannot tell the strips that feed a mix
+client's buses from the others: a mix client may meter any strip.
+
+A refused request changes nothing and gets `Failed(ViewOnly)` or
+`Failed(MixOnly)`. In Setup, Remote clients ("Show remote clients", full
+access only) lists each paired client with its name, access and when it
+was last seen in this run of the engine, each with "Change…" (which opens
+its access picker and Apply) and Revoke; under the list, "A new client"
+says the access to give, with "Change…" to pick another, and makes a code
+for it. A
+change closes the client's sessions: it connects again by itself, with the
+new access. A token paired before access existed has full access and no
+name.
+
+### Surface lock
+
+Lock (in Setup, under Remote clients, on the Connect screen, and as a soft key) blocks every
+control of that one UI until the operator unlocks it, with an optional PIN
+that only that UI keeps, in memory. Meters run on and the screen says
+"Locked". Without a PIN, Unlock needs two presses. The lock guards against
+a stray touch by a passer-by. It is not a security boundary: give a client
+that must not change the show View or Mix access instead.
+
 The attempt budget survives code expiry. A locked server stays locked
 **after expiry**. Successful pairing or a local reset clears the counter. A locked server sends no new
 prompt and makes no new code. Only the local operator can clear the lock:
@@ -70,17 +160,23 @@ window for a prompt. Its operator opens pairing from a shell on the same
 machine, on the console or over SSH:
 
 ```sh
-sudo lambda-engine pair            # on the appliance (NixOS module)
+sudo lambda-engine pair            # on the appliance (NixOS module): full access
 lambda-engine pair --data-dir D    # as the engine's user, with its data directory
+sudo lambda-engine pair --view     # a client that only views
+sudo lambda-engine pair --mix "Drums IEM" --mix "Bass IEM"   # a mix client
 ```
 
 1. `pair` connects to `<data>/local.sock`. The socket has mode `0600` and the
    engine accepts a peer only if the peer's user (`SO_PEERCRED`) is the
    engine's user or root. Other users get "only the engine's user or root
    can pair".
-2. The engine returns the live code, or makes a new one for five minutes, and
-   `pair` prints it with its time left. A second `pair` within that time
-   prints the same code.
+2. The engine returns the live code for the same access, or makes a new one
+   for five minutes, and `pair` prints it with its time left. A second
+   `pair` for the same access within that time prints the same code; one
+   for another access makes a new code, and the earlier code no longer
+   works. `--mix` names buses of the running show; a name that no bus or
+   more than one bus has fails with "no single bus of the running show is
+   named NAME".
 3. On the remote client, connect to the engine and enter the code (step 2 and
    4 of "Operators"). A request on `/pair` now gets `pair-ready`, because a
    live code exists. After a successful pairing, or when the code expires,
@@ -96,7 +192,8 @@ The engine that follows (architecture section 8.8) is a remote client of
 the engine in control. Either engine can follow, so each pairs once with
 the other, like any client. On each engine in turn:
 
-1. On the other engine, run `lambda-engine pair` and read the code.
+1. On the other engine, run `lambda-engine pair` (full access, no option)
+   and read the code.
 2. On this engine, as its user (on the NixOS appliance, `sudo -u lambda`),
    run `lambda-engine pair-peer --code DDDDDD`. It connects to the peer
    address in this engine's settings, pairs, and saves the token and pin in
@@ -133,7 +230,9 @@ not part of the control protocol:
 
 | Request | Reply |
 | --- | --- |
-| `pair` | `code DDDDDD SECONDS`, or `locked` |
+| `pair` | `code DDDDDD SECONDS` for a full client, or `locked` |
+| `pair view` | the same, for a client that only views |
+| `pair mix` and a tab before each bus name | the same, for a mix client; or `no-bus NAME` |
 | `hand-over` | `done`, `not-protected`, `not-in-control`, `no-master`, or `not-ready REASONS` |
 | other | `unknown` |
 
@@ -169,6 +268,9 @@ The server stores:
   file keeps certificate and key updates together.
 - `clients/<sha256-token-hex>.token`: the 32-byte SHA-256 digest of an issued
   random 32-byte bearer token. The server never stores the raw token.
+- `clients/<sha256-token-hex>.access`: the client's name and access, as the
+  CBOR array `[tstr, access]`. The server writes it before the token. A
+  token without one has full access.
 
 A remote client stores one `Credentials` record per address through the
 `CredentialStore` trait: `load` before TLS, and `save` once after pairing,
@@ -195,10 +297,11 @@ engine stores hashed tokens under
 three directories. A client token is a bearer
 credential and must not appear in logs, URLs, HTTP headers, or crash reports.
 
-The server loads token digests at startup. To revoke a client, stop the server,
-remove its `.token` file, and start the server again. This also closes existing
-sessions. If all clients must be revoked, remove all `.token` files while the
-server is stopped. Do not delete the TLS identity merely to revoke a token.
+The server loads token digests at startup. To revoke a client, use Revoke in
+Setup, Remote clients: the server removes its files and closes its sessions
+at once. Without a client with full control, stop the server, remove its
+`.token` and `.access` files, and start the server again. If all clients
+must be revoked, remove all of them while the server is stopped. Do not delete the TLS identity merely to revoke a token.
 Malformed existing identity or credential files cause an error; they never
 silently trigger a new identity or unpinned connection.
 
@@ -214,7 +317,9 @@ Use TLS, then a normal RFC 6455 handshake to one of these paths:
 A request that is not a WebSocket upgrade gets a web client file, or HTTP
 404 (see "Web client"). An upgrade on another path returns HTTP 404. Text
 data messages are not accepted. WebSocket ping,
-pong, and close control frames are supported. Both endpoints use the same
+pong, and close control frames are supported. A client that cannot send a
+WebSocket ping (a browser) sends `ClientMessage::Ping`; the server answers
+`EngineMessage::Pong` itself. Both endpoints use the same
 certificate and frame limits. There is no bearer token in the WebSocket HTTP
 handshake.
 
@@ -272,6 +377,9 @@ stop at the first match. If authentication fails, it sends
 authenticated session gets one `ClientHandle`. The server removes the token from
 the hello before passing it to the trusted in-process hub.
 
+After an accepted hello, the server sends `EngineMessage::Access` with the
+client's access, then the engine's answers follow. See "Client access" below.
+
 After the hello, each binary message is one `ClientMessage` or `EngineMessage`,
 encoded with `lambda_model::cbor`. The protocol version check and engine replies
 belong to the control loop, not to the TLS server. A second hello on the same
@@ -279,16 +387,45 @@ WebSocket is invalid. Responses and broadcasts preserve the hub's order.
 Unknown top-level ClientMessage variants are optional extensions and are ignored.
 A known Request with an unknown inner enum value receives a matching
 `Response::Failed(Failure::Unsupported)`; it is not silently dropped. Show uploads
-have a total document cap of 128 MiB (`MAX_SHOW_BYTES`), separate from the
+have a total document cap of 256 MiB (`MAX_SHOW_BYTES`), separate from the
 64 KiB chunk cap. A client has at most one show upload and one state upload
 in progress; offset 0 starts a new one in place of the old. The uploads of
-all clients together hold at most 160 MiB by their declared totals
+all clients together hold at most 288 MiB by their declared totals
 (`UPLOAD_BYTES`): a first chunk past it fails with `UploadBusy`, and
 nothing starts. An upload with no chunk for 30 s (`UPLOAD_EXPIRY`) expires:
 its next chunk fails with `UploadExpired`; start again at offset 0. An
 uploaded show holds its states' bytes, or names only states that the engine
 has (the stored file then gets their bytes); a state that the engine does
 not have fails the upload with `StateNotFound`, and nothing is stored.
+
+### Versions
+
+The hello carries `ProtocolVersion` (CDDL `version`, `[major, minor,
+build]`). Two peers talk when the major version and the pre-release build
+are the same; a minor version adds only optional keys and new top-level
+messages. Before the first release, version 1.0 changes in place, and the
+pre-release build (`PRERELEASE_BUILD`, one constant in `lambda-protocol`)
+rises with each change that a peer of the build before cannot read: a
+message or the show model. A peer from before the build number sends
+`[1, 0]`, which reads as build 0. At the first release the build goes, and
+the major and minor rules alone apply.
+
+A mismatch fails at the hello, in both directions, never later with a
+decode error:
+
+- An engine refuses the hello of a client of another major or build with
+  `Refused(UnsupportedVersion)` and closes. A client that gets an engine
+  hello of another major or build (an engine from before this check
+  accepts it) stops there and does not subscribe.
+- The UI shows both cases in words on the Connect screen and as the
+  notice: "This client and the engine are different versions. Update both
+  to the same version." Pairing itself carries no version, so a client
+  pairs and then gets this message at its first hello.
+- The two engines of a protected group check each other the same way: the
+  engine that follows reports `NotReady::Link` with "the two engines are
+  different versions; update both to the same version".
+- The web client is served by the engine it connects to (below), so it is
+  always of the engine's build.
 
 ### Rust remote client API
 
@@ -334,7 +471,10 @@ a pairing code is single-use.
 The server keeps no state for a closed session. After each reconnect, the
 client sends a new hello and subscribes again: with `Since` and its revision if
 the engine hello has the same run ID, else with a snapshot. The operator UI
-(`lambda-ui` `Session`) does this when the link state changes to `Connected`.
+(`lambda-ui` `Session`) does this when the link state changes to `Connected`,
+and also when `Connection::opens` (how many times the link opened) changed
+since its last look, so a loss and a reopen between two UI frames still get
+a new hello.
 A reconnect does not touch audio: the engine runs on without the client.
 
 ### Engine restarts
@@ -347,6 +487,23 @@ session (architecture section 8.3). The WebSocket stays open. The client receive
 `EngineMessage::Host` report. Its subscriptions are gone, MIDI learn included:
 subscribe again with a snapshot. Requests sent while no engine runs wait and go
 to the next engine.
+
+### Answers that come later
+
+`Save`, `SaveAs`, `Load`, `LoadAutosave`, `Autosaves` and the last chunk of
+a show `Upload` read or write a whole show on the engine's storage thread.
+Their answer comes when that work ends, so answers to later requests, deltas
+and meters can come first: match each answer by its request ID. A `SaveAs`
+or a load commits its `Change::Show` delta just before its answer. A `Save`
+that comes while another `Save` runs is answered by one more save after it,
+which stores the show as it is then. Each answer belongs to the running show
+that the request was made on: when that show stops running first (a load, a
+new show, a takeover), a waiting `Save`, a `SaveAs`, a load and a scene
+capture change nothing and fail with `Failed(ShowChanged)` (failure 21); a
+`Save` that already took its show stores that show, under its own ID.
+`LoadAutosave` names the autosave by the
+`hash` of its `Autosaves` entry; `Failed(AutosaveGone)` means that the engine
+wrote newer ones since the list and that one is gone: list them again.
 
 ### Host report
 
@@ -363,11 +520,31 @@ host (architecture section 8.4):
   operator restarts it on its machine. `Start`: the engine did not start, with
   the reason; the host tries again.
 - `unadmitted`: why the show does not run on this engine. Empty: it runs.
+- `recovery`: absent unless the stored running show did not load at the
+  host's start. The reason, where each file that did not load is now (the
+  host moved it aside and never deletes it), the autosave generation that
+  runs (absent: the last running show, repaired, or a new empty show), and
+  the scenes whose stored values were lost (their bodies were missing or
+  damaged; they recall nothing until updated). It stays until a client
+  sends `HostRequest::DismissRecovery`, for every client.
+- `recall` (key 81): absent unless the last ramped recall did not apply
+  all of its end values (the switches and other values that change when
+  the ramp ends) because the show changed during the ramp: a value that
+  the show no longer accepts, or a tap change whose new plan no longer
+  fits. It names the scene (absent: the undo of a recall) and those
+  values. Every other value applied, and the pointers name the scene. It
+  stays until the next recall, its undo or a show load.
 - `midi` and `osc`: `Off`, `Running`, or `Failed` with the reason.
+  `midi` covers the MIDI map ports; with only a surface set it is `Off`.
+- `surface` (key 11, absent: the settings name no surface): the state of
+  each unit of the Mackie Control surface, left to right: `Connected`,
+  `NoAnswer` (the ports are open, but the unit sent nothing or stopped
+  answering the device query: off, or not in Mackie Control mode) or
+  `PortLost` with the name of a missing port.
 - `aes67`: present only while the show clock is AES67. The PTP state and
   grandmaster, the streams that SAP announces (a client patches a receive
-  by session name), and the state of each show stream. The host does not
-  fill it yet (AES67 plan, phase A4).
+  by session name), and the state of each show stream. The host fills it
+  at each report while an AES67 session runs.
 - `racks`: one entry per plug-in rack of the running plan, in strip order:
   its plug-in instances (also the disabled ones of the rack: slots that
   are off), its state (`Starting`, `Running`, `Recovering`, or
@@ -405,14 +582,29 @@ host (architecture section 8.4):
   `following`) and, for an engine that follows, why it is not ready: `Link`
   (no link to the engine in control, with the reason), `Syncing` (it waits
   for a snapshot), `Diverged` (a change did not apply here, with the
-  reason), `Inventory` (the engines run different FX or plug-ins),
+  reason), `Inventory` (the engines run different FX kinds),
   `Latency` (the declared latencies differ), `Inputs` (no clock, the engine
   is down, or the show is not admitted), `States` (plug-in states still to
-  fetch). Empty: ready. For an engine in control, `peer` is the other
+  fetch), and by plug-in name `PluginMissing` (this engine does not have
+  it, the engine in control has it), `PluginOnlyHere` (only this engine
+  has it: the engine in control plays it dry), `PluginVersion` (another
+  version) and `PluginFallback` (both have it, and it plays dry here: its
+  rack starts or recovers, quarantine, a failed worker, no runtime). A
+  plug-in that neither engine has, or that is in no insert, is no reason.
+  Empty: ready. For an engine in control, `peer` is the other
   engine's last status in the same terms; absent while the other engine
   does not follow it. `lost` (absent: none) is, for an engine that took
   control, the changes of the other engine that it did not apply first,
   because the other engine was gone or did not send a state within 10 s.
+  `limits` (key 6, absent: none) is what the pair cannot protect, as the
+  engine in control reports it (an engine that follows repeats it): a
+  `Playback` limit while the show reads player tracks now (on a
+  channel's active source, a cue external input that is on, talkback with
+  a bus, a tie line) and that engine's player holds a file (the first use, by name, and how many more), and a
+  `Recording` limit while a take runs there (it stops at a takeover).
+  `ProtectionLimit::words` gives the words: "Playback is not protected:
+  Play 1-2 feeds Walk-in". A limit is a warning beside readiness, never a
+  not-ready reason: a takeover on a fault must still happen.
 - `devices`: why connected extra Core Audio devices are silent in this
   session: Core Audio did not join them to the clock device, or left one
   out. Absent: every connected extra device runs, or there is none.
@@ -506,8 +698,9 @@ restarts the engine with `HostRequest::Restart` (see "Host settings").
 `Request::Host(HostRequest)` goes to the engine's host, not to the engine.
 The host answers it in its control loop (architecture section 8.2), also
 while the engine is down and while the engine follows the other engine of
-its protected group: the settings belong to one host. Every paired client
-may send it.
+its protected group: the settings belong to one host. A client with full
+access may send each of them; a view client only `Read` and the
+recorder's `Refresh`, a mix client none (see "Client access").
 
 - `Read` answers `Response::HostSettings` with no effects. The settings:
   the engine name, the block size that the host asks a local device for,
@@ -526,7 +719,11 @@ may send it.
   `learned`);
   and the preamp targets that this engine owns (key 14, absent: none), and
   the preamp driver packages that are on (with the hash of the package as
-  it was turned on) or have setting values (key 24, absent: none). The choices that the host knows: the MIDI inputs and the MIDI
+  it was turned on) or have setting values (key 24, absent: none), and the
+  Mackie Control surface (key 15, absent: none): its units from left to
+  right, each with its MIDI input and output by exact port name and
+  whether it is an extender, and what the Rec buttons do (`RecButton`:
+  `Off`, the default, or `Source`). The choices that the host knows: the MIDI inputs and the MIDI
   outputs (key 11) that exist now (each absent when it cannot list them),
   and the smallest and largest block size of the show's local device, when
   the device reports them.
@@ -546,6 +743,14 @@ may send it.
   does not cut the control link: the server listens on every interface.
   `HostChange::effect` gives the effect for a clock, so a client can ask
   the operator first.
+- `HostChange::Surface` (index 14, effect `Now`) sets the Mackie Control
+  surface, or none. The host refuses a surface without exactly one main
+  unit, with more than `MAX_EXTENDERS` (3) extenders, with a port that two
+  units use, or with a port that is a MIDI input or output of the MIDI map
+  too (one fader move would act twice), and a MIDI input or output change
+  that makes one. Mackie Control (MCU) and its XT extenders are supported;
+  HUI is not. What each control does is in architecture
+  section 8.5, "Mackie Control surface".
 - `HostChange::Devices` (index 9) is the complete new list of extra
   devices, by UID, in channel order. A stored UID keeps its stored name and
   counts, also while its device is gone. A new UID takes the name and the
@@ -680,7 +885,9 @@ the static catalogue: the engine gives them.
   refuses there (or at `PluginRequest::State`) leaves the show's earlier
   state, and `PluginLive::refused` gives the reason (`StateRefusal`: a model
   error, or rejection reasons) until the engine keeps a state of the
-  instance.
+  instance. `PluginLive::unread` (key 5) lists the parameters whose value
+  the engine could not read from the running plug-in after 3 tries; the
+  show does not know them, so a scene does not store them.
 - **Streamed editors** (`Stream`). A client asks for the picture of one
   instance's window with `PluginRequest::Picture { fx, full }` and keeps
   one such request in flight. The engine answers `Response::Picture` when
@@ -780,8 +987,8 @@ works as a streamed editor (above), with one window:
   gets `Failed(NotInControl)`.
 
 `Request::Host(HostRequest::VmInstall { name, chunk })` sends a file to run
-in the VM: the installer of a plug-in or of a licence manager. Any paired
-client can send one. The chunks come in order from offset 0, as for a show
+in the VM: the installer of a plug-in or of a licence manager. A client
+with full access can send one. The chunks come in order from offset 0, as for a show
 upload (`Chunk`, at most 64 KiB of data each), with the file's size in
 each; offset 0 starts a new file. The name is a plain file name of at most
 128 bytes, and the file is at most 2 GiB (`MAX_INSTALLER_BYTES`). The
@@ -800,7 +1007,8 @@ offset 0.
 
 The engine keeps presets outside every show (architecture section 6). A
 preset is the settings of one FX, or of a strip's processing.
-`spec/protocol.cddl` gives the shapes (`preset`, `preset-request`).
+`spec/protocol.cddl` gives the shapes (`preset`, `preset-request`,
+`preset-file`).
 
 - `Request::Preset(PresetRequest::List { filter, offset })` answers
   `Response::PresetList` with one page: the offset, the total, and at most
@@ -809,10 +1017,22 @@ preset is the settings of one FX, or of a strip's processing.
   `Strip`. Factory presets come first, then user presets by name. Ask again
   from `offset + entries.len()` until `total`.
 - `PresetRequest::Get(id)` answers `Response::Preset` with the whole
-  preset. That CBOR document is the export.
+  preset, its plug-in states by reference (the wire form).
 - `PresetRequest::Save(preset)` stores a user preset under its ID: new, or
   in place of the one with that ID. The client makes the ID of a new
-  preset. Saving an exported document is the import. Answer: `Done`.
+  preset. Answer: `Done`.
+- `PresetRequest::Export { preset, offset }` answers
+  `Response::PresetChunk` with at most 64 KiB of a preset file
+  (`lambda_model::PresetFile`, format 1): one user preset, or with `None`
+  every user preset, each with its plug-in states' bytes. Offset 0 builds
+  the file; ask again from `offset + data.len()` until `total`. A factory
+  preset does not export (`ReadOnly`); a file over 32 MiB is `TooLarge`.
+- `PresetRequest::Import(chunk)` takes a preset file, or one bare preset
+  document, in chunks as a show upload (one document upload per client: a
+  show or a preset file). After the last chunk the engine stores every
+  preset, each in place of one with the same ID; a file that is not one,
+  of a newer format, with a factory preset or a preset that is not valid
+  stores none (`BadDocument`). Answer: `Done`.
 - `PresetRequest::Rename { preset, name }` and `PresetRequest::Delete(id)`
   change a user preset. Answer: `Done`.
 - Failures: `ReadOnly` for a factory preset or a factory ID (also a save
@@ -833,19 +1053,116 @@ the operator wants them. The show then holds the values, not the preset.
 `Request::Scene(SceneRequest)` stores, changes and recalls scenes. The
 engine sends each result to every client as deltas.
 
-- `Recall(scene)` recalls a scene; `Go` recalls the show's next scene
-  (`Show::pointers.next`). Each makes the scene the last scene
-  (`pointers.last`) and the scene after it, by scene number, the next
-  scene, in one `Edit::SetScenePointers` after the recall's parameter
-  sets. `Go` with no next scene answers `Failed(NothingToRecall)`.
+How to read a scene (format 2, architecture section 6, "Scenes by
+reference"): a snapshot and a delta hold each scene's head only
+(`Scene`: ID, number, name, ramp, scope, notes, lock, the body's
+reference `Scene::body` and its counts `Scene::counts`). A list, a cue
+view or a Go button needs nothing more: show the counts, never fetch for
+a list. A client that needs the stored values (an editor of a scene's
+values, an export) fetches the body by hash in chunks with
+`Request::Plugin(PluginRequest::GetState { state: body.hash, offset })`,
+the request of every item by reference (a read: a View client may send
+it), until it has `body.size` bytes, and checks the SHA-256. The body
+(`scene-body`) names its target table at key 0, a second item by
+reference: fetch it the same way (scenes of one scope share it; keep it
+by hash). `lambda_model::SceneReader::new(&store).content(&scene)` reads
+both from any `SceneStore` and checks the counts. A body that the engine
+no longer holds (a later `Update` replaced it) answers
+`Failed(StateNotFound)`: take the head of the newest delta and fetch
+again. A body may name objects that the show no longer has; a recall
+skips them. A client never sends a body: `Store`, `Update`, `Capture` and
+`UpdateFxInScenes` make them on the engine, and `Edit::PutScene` (rename,
+notes, lock, Duplicate) names a body that the engine has, with its counts
+(else `Invalid(SceneData)` or `Failed(StateNotFound)`). A show holds at
+most 1000 scenes (`Invalid(TooManyScenes)`) and 128 MiB of scene data
+(`Invalid(SceneDataSize)`).
+
+- `Recall(scene)` recalls a scene; `Go(expected)` recalls the show's next
+  scene (`Show::pointers.next`). Each makes the scene the last scene
+  (`pointers.last`) and the scene after it, by scene number or along the
+  active cue list (below), the next scene, with one
+  `Edit::SetScenePointers`; every recall sends it, also when the pointers
+  stay. The scene's actions (`Scene::actions`) commit in the
+  same delta, at the start; Undo does not take them back. A recall is one delta: its
+  preamp, name and membership edits and the pointers, with the parameter
+  sets that change at its start (`Change::Combined`); the sets of the end
+  of a ramp follow as a `Change::Sets` delta (with no set when none of
+  them applied). These deltas, a whole show's delta and the answer to a
+  subscription name the engine's recall state by reference
+  (`Delta::recall`, `Subscribed::recall`: a `state-ref` whose bytes are a
+  CDDL `recall-state`: the ends that wait, the strips that glide or hold
+  their mute, the undo record, and with a whole show the values that
+  ramp), fetched as a scene body, for an engine that follows (architecture
+  section 8.8, "Recalls"); any other client may ignore it. A recall that the engine
+  refuses (the message guard, or a tap change of its start or end whose
+  new plan does not fit) answers `Rejected` and changes nothing. `Go`
+  with no next scene answers `Failed(NothingToRecall)`. A
+  client that shows the next scene on its Go button sends that scene's
+  ID: when the next scene is another one by then (another client, a MIDI
+  or OSC cue, or an earlier Go moved it), the engine answers
+  `Failed(NotNext)` and recalls nothing. `Go(None)` recalls whatever
+  scene is next. A client should not send a second Go before the answer
+  to the first.
 - `Next`, `Previous` and `SetNext(scene)` (or `SetNext` with no scene)
   move the next scene with no recall. From none, `Next` goes to the first
   scene and `Previous` to the last; past the last scene, `Next` goes to
   none; `Previous` stays on the first scene. A move that changes nothing
   answers `Done` and sends no delta.
+- Cue lists (`Show::cue_lists`, `Edit::PutCueList` 160 and
+  `Edit::RemoveCueList` 161 in a transaction): named lists of cues, each a
+  scene with an optional number (`12.5`) and name. `ActivateList(Some(list))`
+  makes one active, with its first cue next (`pointers.list`,
+  `pointers.cue`, `pointers.last_cue`); then `Go`, `Next`, `Previous`
+  follow its cues, and `pointers.next` stays the scene of the next cue.
+  A client that shows the next cue sends `GoCue { list, cue, scene }`
+  (`lambda_protocol::guarded_go` makes the right request): the engine
+  answers `Failed(NotNext)` when that is not the active list, its next
+  cue and that cue's scene, and also for a `Go` with a scene ID while a
+  list is active. With a list active, `pointers.next` is always the next
+  cue's scene: a `SetScenePointers` that says otherwise is
+  `Invalid(CuePointers)`.
+- A scene's actions (`Scene::actions`) each set a state that
+  is not a number (a scene stores levels itself), at most one for each
+  target (`lambda_model::action_target`); a number, turning on a live
+  switch that needs a holder (talkback, the generator, solo in place) or a second
+  one is `Invalid(SceneAction)`. An action changes no recall-safe control. Its MIDI and OSC messages (`Scene::sends`)
+  go from the host of the engine in control once after each recall, to a
+  MIDI output by name or to an OSC target of `Show::osc_targets`
+  (`Edit::SetOscTargets`, index 162); what did not go is in the host
+  report's recall fault (`unsent`). An OSC message goes to the address
+  and port that its target had at the commit; what the queue held when
+  the engine gave up control is not sent, and the recall fault counts it.
+  `HostRequest::SendNow(send)` sends one at once: `Done`, or
+  `HostRefused` with why not, or `Failed(NotInControl)` on an engine that
+  follows. `Go`
+  with no ID recalls whatever is next. When the next cue is removed, the
+  cue after it is next; past the last, or in an empty list, nothing is.
+  Removing the active list goes back to scene numbers. `SetNext(scene)` takes
+  the first cue of that scene after the last cue; `SetNextCue(cue)` names
+  one; either answers `Failed(NotInList)` when the list does not hold it.
+  A `Recall` of a scene that the list does not hold leaves the next cue.
+  `ActivateList(None)` goes back to scene numbers.
+- `CopyScope { from, to }` gives the scenes of a `SceneSet` (`All`,
+  `Numbers { first, last }`, `Only(ids)`) the scope of `from`; locked
+  scenes and `from` are skipped, and bodies do not change.
+- `Capture(SceneCapture { part, scenes, reference })` stores the current
+  values of `part` (a `RecallScope`: strips and groups, or an FX rule)
+  into the scenes of the set and keeps every other stored value. With a
+  `reference` scene it is relative: each fader, send level and DCA fader
+  of the part that a scene stores moves by its change since the
+  reference's value, in dB, and nothing else changes. A listed locked
+  scene refuses it (`Invalid(SceneLocked)`); a range or `All` skips locked
+  scenes. The engine writes the bodies on its storage thread and answers
+  when one `PutScene` per changed scene commits, as one delta; `Stale`
+  when one of the scenes changed meanwhile, and then nothing changed.
+- Each scene head says which groups of which strips its body holds
+  (`Scene::stored`, key 13; absent in a scene from before it: the scope
+  stands in). A group that a scope gained after the store holds nothing
+  until `Update` or `Capture` stores it.
 - `Undo` takes back the last recall, from any client, MIDI or OSC: the
   values that it changed go back over the scene's ramp time, also values
-  changed since, and the pointers go back. `pointers.undo` is true while
+  changed since, and the pointers go back, in one delta as a recall. A
+  refused Undo keeps what it would take back. `pointers.undo` is true while
   the engine can undo; else `Undo` answers `Failed(NothingToRecall)`. One
   level only. A new recall replaces what Undo takes back. A show load, a
   new show, an engine restart, and an edit that removes an object whose
@@ -861,30 +1178,51 @@ engine sends each result to every client as deltas.
   instance in at most one rule, with no other group; else
   `Invalid(FxRule)`. Removing the instance removes its rules.
 - Preamps: a scene stores the gain and pad of every preamp when its scope
-  holds `ParamGroup::Preamps` in a rule for every strip (`Scene::preamps`).
+  holds `ParamGroup::Preamps` in a rule for every strip
+  (`SceneContent::preamps`, body key 2).
   A recall that is not stopped by the safes commits `Edit::SetPreamp`
   edits with the scene pointers. A new show's safes hold `Preamps`, so a
   recall moves no preamp until the operator changes them. Phantom power
   and the high-pass filter are never in a scene.
+- Names and membership: `ParamGroup::Names` (7) holds a strip's name and
+  colour (`SceneContent::names`, body key 3) and `ParamGroup::Membership`
+  (8) its DCA and mute groups (`SceneContent::members`, body key 4). Both
+  are groups of
+  each strip. `RecallScope::everything()`, the scope of a new scene, holds
+  neither, and a `group-set` from before them (at most 127) holds neither,
+  so old scenes recall as before. `Store` and `Update` capture them; a
+  recall commits `RenameStrip`, `SetColour` and `SetMember` edits with the
+  scene pointers, and a client sees them as any remote edit. A strip whose
+  groups change moves to its new acting fader over the ramp time (the
+  engine's plan values; the show has the new groups at once). Undo puts
+  the names and groups back. A recall safe of either group keeps them.
 - `Edit::UpdateFxInScenes { fx, scenes }` (index 69), in a transaction,
   copies the instance's current values into the listed scenes, or into
-  every scene that is not locked when the list is empty. A named locked
+  every scene that is not locked when the list is empty, on the control
+  thread; `Capture` with the instance's FX rule does the same on the
+  storage thread. A named locked
   scene refuses the edit with `Invalid(SceneLocked)`. Scopes do not
-  change.
+  change. The engine commits it as one `Edit::PutScene` for each changed
+  scene, with its new body, so a client applies the delta from heads.
 
 ### Engines that are not in control
 
 An engine that follows the other engine of its protected group is not in
 control (architecture section 8.8). It answers each request that changes
 the running show with `Response::Failed(Failure::NotInControl)`: a
-transaction, parameter sets, `ClearSolo`, a scene request, a show load, a
+transaction, parameter sets, a combined change (`Request::Changes`),
+`ClearSolo`, a scene request, a show or autosave load, a
 new show, a save as and a library rename, and also `HandOver`. Nothing changes.
-Subscriptions, show lists, saves, uploads, downloads, library deletes,
-preset requests and host requests work, so a client can watch the engine and set up its host. The host report's
+Subscriptions, show and autosave lists, saves, uploads, downloads, library deletes,
+preset requests and host requests work (but `HostRequest::SendNow`: a
+scene message goes only from the engine in control), so a client can watch the engine and set up its host. The host report's
 `redundancy` field tells the state. A client edits the engine in control.
 After a takeover, a client of the old main reconnects to the backup from
 its saved engines; the backup accepts edits once it has the main's last
-edit.
+edit. What a client of the old engine held is released on the new one
+(architecture section 8.8, "Promotion"): talkback is off, and every solo
+on a cue bus with solo in place armed is off. Key listen and MIDI learn
+start again from the client's next request.
 
 ### Requests between the two engines
 
@@ -907,17 +1245,20 @@ its follow link. Clients do not send them.
 
 To learn a MIDI binding, subscribe with `Subscribe::midi` set to `true`. The
 host then sends `EngineMessage::Midi(MidiPattern)` for each MIDI message that
-its inputs receive: the channel and the controller, note or program, without
-the value. Only clients whose current subscription has `midi` set get these
+its inputs receive: the channel and the controller, note or program (or
+pitch bend, which has no number), without the value. The ports of a
+Mackie Control surface give no learn messages. Only clients whose current subscription has `midi` set get these
 messages. Each new subscription replaces the setting, and an engine restart
 clears it. The host sends each pattern at most once per 250 ms and drops repeats
 in that time. Bind a pattern with `Edit::SetMidiMap`.
 
-A binding (`MidiAction`) sets a number across a range (`SetParam`; on an
-FX toggle or choice it gives the nearest whole number), toggles a mute
+A binding (`MidiAction`) sets a number across a range (`SetParam`: data 0
+to 127, or 0 to 16383 for a 14-bit pitch bend, the motor fader of a
+controller; on an FX toggle or choice it gives the nearest whole number), toggles a mute
 (`ToggleMute`) or any switch (`Toggle`), sets one value (`SetTo`: a switch
 state, a source side, a tap, a solo state or a whole number), or recalls a
-scene. A note on, or a control change at 64 or above, triggers a toggle, a
+scene. A note on, a control change at 64 or above, or a pitch bend at 8192
+or above, triggers a toggle, a
 fixed value and a recall. The model refuses an action that does not fit
 the value type of its target (`ModelError::MidiTarget`). The host report's
 `midi` field covers the MIDI inputs and outputs: a missing port of either
@@ -937,11 +1278,27 @@ structural edits do. `Capabilities::key_lags` (key 13) lists each key that
 the engine uses late, with its lag in frames; it is absent while every key
 is aligned.
 
+A show has two cue buses, Cue A and Cue B. `Subscribe::cue_bus` (key 14,
+absent: Cue A) names the cue bus of the client: the engine sends its cue
+meter (key 5), plays its key listen, clears its solos (`ClearSolo`) and
+dims it for its talkback. The client's PFL and AFL buttons set
+`ParamRef::Solo` (Cue A) or `ParamRef::SoloB` (Cue B), so two operators
+solo with no conflict. A client that turns a solo on while solo in place
+is armed on that cue bus holds it: when the client goes, the engine turns
+its solos off at the next tick, as it does for talkback. One cue bus at a
+time holds solo in place: a set that arms it on the other one is refused
+with `Invalid` and `ModelError::SoloInPlaceHeld`, which names the cue bus
+that holds it. The engine checks a batch of sets (a `Set`, the sets of a
+`Changes`) on its final state: one batch that arms both is refused, and one
+that turns it off on one cue bus and on on the other hands it over.
+
 Key listen is part of the subscription: `Subscribe::listen` (key 8) names
-the instance whose key, after its key filter, the client hears on the cue
+the instance whose key, after its key filter, the client hears on its cue
 bus in place of the solos. Set it while the effect view of that instance is
-open and subscribe again without it when the view closes. The engine takes
-the listen of the first client in client order that asks; a new
+open and subscribe again without it when the view closes. Each cue bus has
+its own listen, so clients on Cue A and Cue B listen at the same time. On
+one cue bus the engine takes the listen of the first client in client
+order that asks; the next one takes over when it ends. A new
 subscription without it, or the client's disconnect, ends it, so a client
 that goes away cannot leave key listen on. It changes no other output. An
 engine without a cue output, or an instance that the engine does not run,
@@ -1107,9 +1464,177 @@ soft keys. `Capabilities::renderers` (key 62) lists the protocols that
 the engine's host sends; empty (absent) on an engine that sends none,
 which keeps the renderers and objects of a show as they are.
 
-### Not in version 1
+### Automix groups
 
-- Per-client permissions. Every paired client has full control.
+The show's automix groups (`Show.automix`, key 23) are automatic
+microphone mixers in gain-sharing or NOM mode (`spec/dsp/automix.md`).
+`Edit::AddAutomixGroup(group)` (index 149) adds one at the end;
+`RemoveAutomixGroup(id)` (150) removes it and the scene values, MIDI
+bindings and soft keys of its values and its members' values;
+`RenameAutomixGroup { group, name }` (151) needs no plan;
+`SetAutomixMember { group, channel, member }` (152) adds a channel (one in
+another group moves, with its weight, bypass and chair) or removes it;
+`SetAutomixSetup { group, mode, monitors }` (159) sets the mode and "Automix
+the monitor sends too" (a plan; the members' strips fade). More than 4
+groups is `Invalid(TooManyAutomixGroups)` (model error 147), more than 64
+members `Invalid(AutomixMembers)` (148), a channel in two groups
+`Invalid(AutomixChannel)` (149); a key between two members of a group is
+`KeyCycle` (50). The values are parameters: `param-ref` 14 (a group's On,
+NOM threshold −20 to 0 dB and NOM step 0 to 6 dB) and 15 (a member
+channel's weight, −12 to +12 dB, bypass and chair). Each member's strip
+meters carry its gain reduction (`strip-meters` key 5) and whether it was
+open (key 6). `Capabilities::automix` (key 17) is true on an engine that
+runs them; an engine without it keeps the groups and passes every member
+at unity.
+
+### Gangs
+
+The show's gangs (`Show.gangs`, key 26, at most 16) link chosen controls
+of their member channels (architecture section 6, "Gangs").
+`Edit::PutGang(gang)` (index 155) adds a gang at the end or replaces the
+one with its ID (name, colour, members, `link-set`, `suspended`);
+`RemoveGang(id)` (156) removes it. Neither needs a plan. A channel in two
+gangs is `Invalid(GangMember)` (model error 152), more than 16 gangs
+`Invalid(TooManyGangs)` (151). The engine applies the link: the sets of a
+`Set` or `Changes` request of a linked control of a member commit with
+the sets of the other members, in one delta (`Change::Sets`, or
+`Change::Combined` for `Changes`), so a client replays
+them and never links on its own. A scene recall and its undo do not link.
+A send links only into the same bus, so a mix client of that bus may make
+every set of the fan-out. A suspended gang links nothing.
+
+### Recorder and player
+
+A PC engine's host has a recorder and a player (architecture section
+8.11). They are virtual devices in the patch: the recorder's 64 tracks
+are engine outputs 128 to 191 ("Rec 1" up) and the player's 64 tracks are
+engine inputs 128 to 191 ("Play 1" up). A client patches them with the
+normal `PatchOutput` and `PatchInput` edits; a tie line, a cue bus's
+external input and the talkback input can take Play tracks too.
+
+`HostRequest::Recorder(request)` (`host-request` 8) works also while the
+engine follows. `Record { tracks, format }` starts tracks 1 to `tracks` in
+`Int24` or `Float32`; `Stop` ends the take; `Load(Some(name))` puts a file
+of the folder in the player, paused at its start, and `Load(None)` takes
+it out; `Play`, `Pause`, `Locate(frame)` and `Loop(bool)` move it;
+`Refresh` reads the folder and the free space again; `Delete(name)` and
+`Rename { from, to }` change the folder, and refuse the file in the
+player and the file that records. The
+answer is `Done`, or `HostRefused` with the reason: a take that runs, no
+clock, less than 1 GiB free (`RECORDER_RESERVE_BYTES`), a file with more
+than 64 tracks or a rate outside 8 to 384 kHz, no file in the player. A
+WAV or FLAC file at another rate than the engine plays resampled; a take
+is always at the engine rate. The answers of `Download`, `Upload`,
+`Delete` and `Rename` come later than others: the host's file worker
+does their file I/O, never its control thread. A host without a recorder
+answers `Failed(Unsupported)`.
+
+An engine session restart (a clock failure, another clock or rate) ends
+the take that runs. A recording that the operator did not stop goes on
+at once in the next session with a clock at the same rate, in its next
+part `take-NNN-2.wav` and on; at another rate it stops, and the notice
+says both rates.
+
+`EngineMessage::Recorder(state)` (`engine-message` 11) goes to every
+client with an accepted hello, after its host report, at each change, and
+five times a second while a take or the player runs, so every client
+shows the same take time, levels and position. `RecorderState` holds the
+track counts (key 0 and 1), the take (key 2: file, tracks, format, frames
+recorded, frames lost because the disk did not keep up, the peak of each
+track since the last state), the player (key 3: file, tracks, length,
+position, playing, looping, underruns, peaks; length and position at
+the engine rate), the WAV and FLAC files of the folder by name with their
+tracks, rate, format, length at their own rate, size in bytes, the
+frames that their recording lost and their kind (key 4), the free bytes
+(key 5), the last failure or refusal in words (key 6, cleared by the
+next request that works) and the gaps since the last Record (key 7: the
+file that stopped, the file it goes on in or absent, the time not
+recorded in ms, about).
+
+Files move in parts, as shows do. `Download { name, offset }` answers
+`RecordingChunk` (`response` 23) with at most 64 KiB from `offset` and the
+file's size; ask again from the next offset until the size. It is
+refused for the file that records. `Upload { name, chunk }` takes the
+parts of a WAV or FLAC file in order from offset 0 (offset 0 starts it
+again) and answers `Done` for each, or `Failed(ChunkOrder)` for a part
+out of order; after the last part the file joins the folder if the
+player plays it, never over a file, else the host refuses it and drops
+it. The name is a plain file name that ends in `.wav` or `.flac` that no
+file, take or other client's upload has; another client's upload of the
+same name is refused, and an upload with no part for 60 s ends. The
+file must leave 1 GiB free. A
+view-only client may `Download` and `Refresh`. Files that come by SSH or a
+USB drive show after `Refresh`: the host reads the folder by itself only
+at its start, after each take and every 2 s while a take runs.
+
+### Virtual soundcheck
+
+`Request::Soundcheck(bool, patches)` (index 16, full access) starts the
+virtual soundcheck (`true`) or returns to live (`false`). Start names the
+B patch of each channel that it switches, each as `[input-patch, width]`
+with the number of inputs that the channel takes (1 or 2), in channel order
+(each channel with a B patch that does not stay live); when the engine's list differs it
+answers
+`Failed(PatchChanged)` (failure 23) and nothing changes. Return names none.
+The engine makes the
+change from the running show and commits it as one `Change::Combined`:
+`Edit::SetSoundcheck` (edit 158) with each channel's source from just
+before, or none, and the source sets. Start puts each channel with a B
+patch on source B, except the channels that stay live
+(`Edit::SetStaysLive`, edit 157, a client's transaction); Return puts each
+kept source back. The answer is `Committed`, also with no change when the
+mode already is so. The mode is in the show (`Show::soundcheck`, show key
+28), so a client reads it from the snapshot and the deltas. While it is on,
+a scene recall leaves channel sources as they are and a stored scene keeps
+the source from before. An engine start and a show load end it. A soft key
+can hold `SoftKeyAction::Soundcheck` (action 6).
+
+`Request::AllSources(side)` (index 17, full access) puts the channels on
+source A or B as the engine's show is when it commits: each channel with a
+patch on that side that does not stay live. The answer is `Committed`, with
+no change when they all are on that side, or `Failed(Soundcheck)` (failure
+22) while the virtual soundcheck is on: then nothing changes.
+
+### Client access
+
+`EngineMessage::Access` (index 10) is the first message of each remote
+session, before the engine hello: what this client may change
+(`lambda_protocol::Access`, CDDL `access`). The in-process link gets none
+and has full access. A session keeps its access; a change of it closes the
+session, and the next one has the new access.
+
+The server checks each request against the access in one place,
+`Access::allows`, which matches every request, host request, edit and
+parameter in full, so a new one is refused until it is classified there:
+
+- The table under "Client access" (operators) is the rule. A
+  `Subscribe` passes `Access::limit`: a view client loses `listen` (key
+  listen plays on a cue bus of the operators) and `midi`; a mix client
+  keeps only `state`, `meters` and `telemetry`.
+- Mix: `Set` with only these targets, a transaction with only
+  `Edit::AddSend` into its buses (the sending strip a channel, the tap
+  `MIX_SEND_TAP`, pre-fader as for an aux, and every value but the level at
+  its default: the server has no show, so the rule is fixed), or `Changes`
+  of both: `ParamRef::Send`
+  into its buses with `Level`, `Pan` or `On`, and `ParamRef::Bus` of its
+  buses with `Fader` or `Mute`.
+- Every other request needs full access: the server answers it with
+  `Failed(ViewOnly)` or `Failed(MixOnly)` (failure 17, 18), and the engine
+  never sees it. This answer can come before the answers to earlier
+  requests, which the engine gives.
+
+`HostRequest::Clients(ClientsRequest)` (index 9) is about the paired
+clients; the server answers it, also for the local UI. `List` answers
+`Response::Clients` (index 21): each client's ID (the first 8 bytes of its
+token digest), name, access, open sessions and seconds since a session of it
+last opened or closed (absent: not since the engine started). `Pair(access)`
+answers `Response::PairingCode` (index 22) with a code for a new client
+with that access, its seconds left and the access, as `lambda-engine pair`
+does: a live code for the same access stays, else a new code replaces it;
+`HostRefused` while pairing is locked. `SetAccess { client, access }` and
+`Revoke(client)` answer `Clients`, `HostRefused` for an unknown client and
+`Failed(Storage)` when the file could not change. A mix needs 1 to 64
+buses (`MAX_MIX_BUSES`); else `HostRefused`.
 
 ## Web client
 
@@ -1148,10 +1673,14 @@ Rust client:
   `lambda-token:HOST:PORT`, as hex text. Anyone with access to that browser
   profile can use it. Forget on the Connect screen removes it; revoke it on
   the engine as for any client.
-- **Link loss.** The browser API has no WebSocket ping, so the client sees a
-  silent network only when the browser closes the socket. After a link that
-  was open closes, it opens again with the same waits as `Connection`
-  (0.5 s, doubling to 5 s).
+- **Link loss.** The browser API has no WebSocket ping, and a browser closes
+  a dead socket only after minutes. So the client sends `ClientMessage::Ping`
+  every 2 s; the server answers `EngineMessage::Pong` itself, also while the
+  engine is down. When no message comes for 6 s, the same limits as
+  `lambda-client`, the client closes the socket: the UI shows Connecting
+  and its controls are off at once. After a link that was open closes, it
+  opens again with the same waits as `Connection` (0.5 s, doubling to
+  5 s).
 - **Errors.** The browser gives no reason for a failed WebSocket; the client
   shows "No engine answered", which also covers a certificate that the
   browser does not accept.

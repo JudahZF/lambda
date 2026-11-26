@@ -29,8 +29,8 @@ use lambda_model::{
 };
 
 use super::{
-    METERS, curve_key, drag_by, drag_set, find, grouped, in_group, keep_graph, level_text,
-    meter_row, meter_rows, modifiers, rate, state_row, value_of, values,
+    METERS, controls_beside, curve_key, drag_by, drag_set, find, grouped, in_group, keep_graph,
+    level_text, meter_row, meter_rows, modifiers, rate, state_row, value_of, values,
 };
 use crate::app::Cx;
 use crate::screens::notice::object_name;
@@ -129,6 +129,9 @@ pub(super) fn cached(
     Some(curve)
 }
 
+/// The side of the curve when the controls are beside it.
+const TOUCH_GRAPH: f32 = 170.0;
+
 /// The dynamics view of a running instance.
 pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool) {
     let values = values(ui, fx);
@@ -168,6 +171,26 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
         detector,
         editable,
     };
+    // The curve and the meters take the left and the controls the right
+    // (`controls_beside`), so the gain reduction and the threshold,
+    // ratio, attack and release show without a scroll.
+    if controls_beside(ui) {
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(TOUCH_GRAPH);
+                curve.show(ui, cx, TOUCH_GRAPH);
+                ui.add_space(space::S8);
+                beside(ui, cx);
+            });
+            ui.add_space(space::S16);
+            ui.vertical(|ui| {
+                grouped(ui, cx, fx, editable, |_| true);
+                ui.add_space(space::S8);
+                key_row(ui, cx, fx, editable);
+            });
+        });
+        return;
+    }
     if side_by_side {
         ui.horizontal_top(|ui| {
             curve.show(ui, cx, GRAPH);

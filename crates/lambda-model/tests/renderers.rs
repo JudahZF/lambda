@@ -12,8 +12,8 @@ use std::num::NonZeroU16;
 use lambda_model::{
     BusFormat, ChannelObject, ChannelParam, Edit, MidiAction, MidiBinding, MidiChannel,
     MidiMessage, MidiPattern, ModelError, ObjectRef, ParamRef, ParamSet, ParamValue, Ramp,
-    RecallScope, Renderer, RendererId, RendererProtocol, Scene, SceneId, Setting, Show, StripRef,
-    U7, cbor,
+    RecallScope, Renderer, RendererId, RendererProtocol, Scene, SceneContent, SceneId, Setting,
+    Show, StripRef, U7, cbor,
 };
 use uuid::Uuid;
 
@@ -125,7 +125,8 @@ fn edits_keep_one_channel_per_object() {
 /// An object gives a channel the position parameters with no surround
 /// send, and the distance (0 to 1). They are in the Pan group, so scenes
 /// store them. When the object goes, the parameters and every reference
-/// to them go; the channel keeps its position values.
+/// to them go (a scene body keeps them; a recall skips them); the channel
+/// keeps its position values.
 #[test]
 fn an_object_gives_the_position_parameters() {
     let mut show = example_show();
@@ -161,33 +162,31 @@ fn an_object_gives_the_position_parameters() {
         Some(lambda_model::ParamGroup::Pan)
     );
 
-    let scene = Scene::capture(
-        &show,
-        OBJECTS,
-        7,
-        "Objects",
-        Ramp::ZERO,
-        RecallScope::everything(),
-    );
-    assert!(scene.values.iter().any(|s| s.target == distance));
-    assert!(scene.values.iter().any(|s| s.target == azimuth));
-    show.apply(&[Edit::PutScene(scene)]).unwrap();
+    let scene = show
+        .capture_scene(OBJECTS, 7, "Objects", Ramp::ZERO, RecallScope::everything())
+        .unwrap();
+    let mut body = show.scene_content(&scene).unwrap();
+    assert!(body.values.iter().any(|s| s.target == distance));
+    assert!(body.values.iter().any(|s| s.target == azimuth));
+    show.apply(&[Edit::PutScene(scene.clone())]).unwrap();
 
-    // Clearing the object takes the parameters and the scene values.
+    // Clearing the object takes the parameters; a recall skips their
+    // stored values.
     show.apply(&[place(KICK, None)]).unwrap();
     assert!(show.param(&azimuth).is_err());
-    let stored = &show.scene(OBJECTS).unwrap().values;
-    assert!(
-        stored
-            .iter()
-            .all(|s| s.target != distance && s.target != azimuth)
+    body.values
+        .retain(|s| s.target == distance || s.target == azimuth);
+    assert_eq!(
+        show.plan_recall(&scene, &body),
+        lambda_model::RecallPlan::default()
     );
     assert_eq!(show.channel(KICK).unwrap().position.azimuth, -45.0);
 }
 
 /// The ways a channel's position parameters go away. Each edit succeeds
-/// and takes every reference to them (a scene value, a MIDI binding) in
-/// the same transaction; the channel keeps its position values.
+/// and takes every MIDI binding to them in the same transaction; a scene
+/// body keeps its value and a recall skips it; the channel keeps its
+/// position values.
 #[test]
 fn every_way_that_positions_go_takes_their_references() {
     let azimuth = ParamRef::Channel(KICK, ChannelParam::Azimuth);
@@ -235,20 +234,22 @@ fn every_way_that_positions_go_takes_their_references() {
     ];
     for (way, mut show, edit) in ways {
         show.apply_sets(&[number(azimuth, 90.0)]).unwrap();
-        let scene = Scene {
+        let body = SceneContent {
             values: vec![Setting {
                 target: azimuth,
-                value: ParamValue::Number(90.0),
+                value: ParamValue::Number(10.0),
             }],
-            ..Scene::capture(
-                &show,
-                OBJECTS,
-                7,
-                "Wide",
-                Ramp::ZERO,
-                RecallScope::everything(),
-            )
+            ..SceneContent::default()
         };
+        let reference = body.write(&mut show.scene_data).unwrap();
+        let scene = Scene::new(
+            OBJECTS,
+            7,
+            "Wide",
+            Ramp::ZERO,
+            RecallScope::everything(),
+            reference,
+        );
         let binding = MidiBinding {
             pattern: MidiPattern {
                 channel: MidiChannel::new(0).unwrap(),
@@ -262,14 +263,15 @@ fn every_way_that_positions_go_takes_their_references() {
         };
         let mut midi = show.midi.clone();
         midi.0.push(binding);
-        show.apply(&[Edit::PutScene(scene), Edit::SetMidiMap(midi)])
+        show.apply(&[Edit::PutScene(scene.clone()), Edit::SetMidiMap(midi)])
             .unwrap();
 
         show.apply(&[edit]).unwrap_or_else(|e| panic!("{way}: {e}"));
         assert!(show.param(&azimuth).is_err(), "{way}: no position");
+        let plan = show.plan_recall(&scene, &body);
         assert!(
-            (show.scene(OBJECTS).unwrap().values.iter()).all(|s| s.target != azimuth),
-            "{way}: the scene value goes"
+            plan.start.is_empty(),
+            "{way}: a recall skips the scene value"
         );
         assert!(
             (show.midi.0.iter()).all(|b| b.action.target() != Some(azimuth)),

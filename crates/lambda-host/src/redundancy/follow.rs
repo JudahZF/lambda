@@ -6,7 +6,11 @@
 //! progress). The same link carries its status and its claim of control to
 //! the engine in control. After a release, the follower still applies the
 //! changes up to the released revision that wait, while the other engine
-//! answers.
+//! answers. Every [`PLUGIN_CHECK`] the follower reads both plug-in
+//! catalogues ([`PluginCheck`]), so it is not ready while a plug-in of the
+//! show would not play here as it plays there. The recall state that comes
+//! with a change (architecture section 8.8, "Recalls") waits and applies
+//! with it, its times counted from when it came.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -15,13 +19,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use lambda_client::{Connection, ConnectionState, FileStore, RemoteLink};
+use lambda_dsp::FxKind;
 use lambda_engine::EngineControl;
-use lambda_engine::control::Outgoing;
-use lambda_model::{Change, StateRef};
+use lambda_engine::control::{Origin, Outgoing};
+use lambda_model::{Change, PluginRef, Show, StateRef};
 use lambda_protocol::{
     Capabilities, ClientHello, ClientMessage, EngineMessage, NotReady, PROTOCOL_VERSION,
-    PeerRequest, PeerStatus, PluginRequest, RedundancyState, Request, RequestId, Response,
-    Revision, RunId, StateMode, Subscribe,
+    PeerRequest, PeerStatus, PluginRequest, ProtectionLimit, RackReport, RackState,
+    RedundancyState, RefusalReason, Request, RequestId, Response, Revision, RunId, StateMode,
+    Subscribe,
 };
 
 /// How long a follower waits before it takes a new snapshot after a change
@@ -35,9 +41,18 @@ pub const SYNC_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often a follower that the master selected asks again for control.
 pub const CLAIM_RETRY: Duration = Duration::from_millis(100);
 
+/// How often a follower reads its own plug-in catalogue and the other
+/// engine's.
+pub const PLUGIN_CHECK: Duration = Duration::from_secs(2);
+
 /// The most bytes of the changes that wait for plug-in states, encoded:
 /// 16 messages. Past it, the follower drops them and takes a new snapshot.
 pub const PENDING_BYTES: usize = 16 * 1024 * 1024;
+
+/// Why the link is down when one engine refused the other's hello for its
+/// version: they are of different builds.
+const OTHER_VERSION: &str =
+    "the two engines are different versions; update both to the same version";
 
 /// The state of the link to the other engine.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -152,6 +167,39 @@ enum Phase {
     Diverged { reason: String, retry: Instant },
 }
 
+/// The plug-ins that the two engines can load, and why the show's
+/// plug-ins would not play on this engine as they play on the engine in
+/// control.
+#[derive(Debug)]
+struct PluginCheck {
+    /// This engine's catalogue.
+    own: Vec<PluginRef>,
+    /// The catalogue of the engine in control on this link, once it came.
+    leader: Option<Vec<PluginRef>>,
+    /// The open catalogue request to the engine in control.
+    request: Option<RequestId>,
+    /// When to read the catalogues again.
+    next: Instant,
+    /// The revision of this engine at the last check, or `None`: check
+    /// again at the next pass.
+    checked: Option<Revision>,
+    /// The reasons of the last check.
+    reasons: Vec<NotReady>,
+}
+
+impl PluginCheck {
+    fn new(now: Instant) -> Self {
+        Self {
+            own: Vec::new(),
+            leader: None,
+            request: None,
+            next: now,
+            checked: None,
+            reasons: Vec::new(),
+        }
+    }
+}
+
 /// A plug-in state that the follower fetches in chunks.
 #[derive(Debug)]
 struct Fetch {
@@ -160,6 +208,11 @@ struct Fetch {
     bytes: Vec<u8>,
 }
 
+/// The recall state of the engine in control that came with a change, by
+/// reference (fetched as a scene body), and when it came: its times count
+/// from then (architecture section 8.8, "Recalls").
+type Recall = (StateRef, Instant);
+
 /// The follow state of an engine that is not in control. Control thread.
 pub(crate) struct Follower {
     link: Box<dyn PeerLink>,
@@ -167,11 +220,16 @@ pub(crate) struct Follower {
     /// The open count of the link at the last hello, or `None` while down.
     session: Option<u64>,
     link_down: Option<String>,
+    /// Why the other engine refused this one, or this one the other: it
+    /// stays across the link losses that follow, until a hello passes.
+    refusal: Option<String>,
     /// The run of the other engine on this link, from its hello.
     run: Option<RunId>,
     /// The other engine reports that it is in control.
     leader: bool,
     leader_capabilities: Option<Box<Capabilities>>,
+    /// The protection limits of the other engine's last host report.
+    leader_limits: Vec<ProtectionLimit>,
     /// The run and revision of the other engine's last change that applied
     /// here. It stays across a link loss.
     applied: Option<(RunId, Revision)>,
@@ -186,8 +244,8 @@ pub(crate) struct Follower {
     released: Option<(Revision, Instant)>,
     next_request: u32,
     /// Changes in order, from the snapshot or the deltas, that wait for
-    /// their plug-in states.
-    pending: VecDeque<(Change, Revision)>,
+    /// their plug-in states, each with the recall state that came with it.
+    pending: VecDeque<(Change, Revision, Option<Recall>)>,
     /// The encoded bytes of `pending`.
     pending_bytes: usize,
     /// The bound of `pending_bytes`: [`PENDING_BYTES`]; tests make it small.
@@ -199,6 +257,8 @@ pub(crate) struct Follower {
     fetch: Option<Fetch>,
     /// The states that the first pending change still needs.
     missing: u32,
+    /// The plug-in catalogues of the two engines.
+    plugins: PluginCheck,
     /// The run and the last revision of the other engine that this
     /// follower knows of: in a snapshot, a delta or a release. It stays
     /// across a link loss, as `applied` does.
@@ -212,9 +272,11 @@ impl Follower {
             phase: Phase::Hello { since: now },
             session: None,
             link_down: Some("connecting".into()),
+            refusal: None,
             run: None,
             leader: false,
             leader_capabilities: None,
+            leader_limits: Vec::new(),
             applied: None,
             sent: None,
             claim: None,
@@ -227,6 +289,7 @@ impl Follower {
             progress: now,
             fetch: None,
             missing: 0,
+            plugins: PluginCheck::new(now),
             seen: None,
         }
     }
@@ -268,6 +331,7 @@ impl Follower {
         while let Some(message) = self.link.recv() {
             self.receive(message, control, now, out);
         }
+        self.check_plugins(control, now, out);
         if !self.pending.is_empty() && now.saturating_duration_since(self.progress) >= SYNC_TIMEOUT
         {
             self.diverge(control, "a plug-in state did not come in time".into(), now);
@@ -296,8 +360,10 @@ impl Follower {
         self.run = None;
         self.leader = false;
         self.leader_capabilities = None;
+        self.leader_limits.clear();
         self.sent = None;
         self.claim = None;
+        self.plugins = PluginCheck::new(now);
         self.drop_pending(control);
     }
 
@@ -313,11 +379,13 @@ impl Follower {
         self.missing = 0;
     }
 
-    /// Queues `change` at `revision` and applies what it can. Past the
-    /// bound, the queue goes and a new snapshot follows.
+    /// Queues `change` at `revision`, with its `recall` state, and applies
+    /// what it can. Past the bound, the queue goes and a new snapshot
+    /// follows.
     fn queue(
         &mut self,
         change: Change,
+        recall: Option<Recall>,
         revision: Revision,
         control: &mut EngineControl,
         now: Instant,
@@ -328,7 +396,7 @@ impl Follower {
         }
         self.seen = self.run.map(|run| (run, revision));
         self.pending_bytes += lambda_model::cbor::encoded_len(&change);
-        self.pending.push_back((change, revision));
+        self.pending.push_back((change, revision, recall));
         if self.pending_bytes > self.pending_limit {
             return self.diverge(
                 control,
@@ -361,26 +429,37 @@ impl Follower {
             return;
         }
         match message {
+            // An engine of another build: nothing of it applies here. One
+            // from before this check accepts every hello of version 1.
+            EngineMessage::Hello(hello) if !PROTOCOL_VERSION.is_compatible(hello.version) => {
+                self.refusal = Some(OTHER_VERSION.into());
+            }
             // A new link or a new run: revisions start again. The host
             // report follows the hello.
             EngineMessage::Hello(hello) => {
+                self.refusal = None;
                 self.run = Some(hello.run);
                 self.leader = false;
                 self.phase = Phase::Waiting;
             }
             EngineMessage::Refused(refusal) => {
-                self.link_down = Some(format!(
-                    "the other engine refused this engine: {:?}",
-                    refusal.reason
-                ));
+                self.refusal = Some(match refusal.reason {
+                    RefusalReason::UnsupportedVersion => OTHER_VERSION.into(),
+                    RefusalReason::Unauthorized => {
+                        "the other engine refused this engine: pair them again".into()
+                    }
+                });
             }
             EngineMessage::Capabilities(capabilities) => {
                 self.leader_capabilities = Some(capabilities);
             }
             EngineMessage::Host(report) => {
-                self.leader = report
-                    .redundancy
+                let redundancy = report.redundancy;
+                self.leader = (redundancy.as_ref())
                     .is_some_and(|report| report.state == RedundancyState::InControl);
+                self.leader_limits = (redundancy.filter(|_| self.leader))
+                    .map(|report| report.limits)
+                    .unwrap_or_default();
                 match self.phase {
                     Phase::Waiting if self.leader => self.subscribe(now),
                     Phase::Hello { .. } | Phase::Waiting => {}
@@ -392,7 +471,12 @@ impl Follower {
                 self.response(id, *response, control, now, out);
             }
             EngineMessage::Delta(delta) => self.delta(delta, control, now, out),
-            EngineMessage::Meters(_) | EngineMessage::Telemetry(_) | EngineMessage::Midi(_) => {}
+            EngineMessage::Meters(_)
+            | EngineMessage::Telemetry(_)
+            | EngineMessage::Midi(_)
+            | EngineMessage::Pong
+            | EngineMessage::Access(_)
+            | EngineMessage::Recorder(_) => {}
         }
     }
 
@@ -411,7 +495,8 @@ impl Follower {
             self.phase = Phase::Synced {
                 revision: delta.revision,
             };
-            self.queue(delta.change, delta.revision, control, now, out);
+            let recall = delta.recall.map(|state| (state, now));
+            self.queue(delta.change, recall, delta.revision, control, now, out);
         } else if self.released.is_none() {
             self.subscribe(now);
         }
@@ -425,6 +510,14 @@ impl Follower {
         now: Instant,
         out: &mut Vec<Outgoing>,
     ) {
+        if self.plugins.request == Some(id) {
+            self.plugins.request = None;
+            if let Response::Plugins(catalog) = response {
+                self.plugins.leader = Some(catalog);
+                self.plugins.checked = None;
+            }
+            return;
+        }
         if self.claim == Some(id) {
             self.claim = None;
             // Any other answer means not yet: the next claim follows at
@@ -454,7 +547,9 @@ impl Follower {
                     self.phase = Phase::Synced {
                         revision: subscribed.revision,
                     };
-                    self.queue(Change::Show(show), subscribed.revision, control, now, out);
+                    let recall = subscribed.recall.map(|state| (state, now));
+                    let revision = subscribed.revision;
+                    self.queue(Change::Show(show), recall, revision, control, now, out);
                 }
                 None => self.diverge(control, "the other engine sent no snapshot".into(), now),
             },
@@ -469,8 +564,9 @@ impl Follower {
     /// Applies the pending changes in order while the engine has every
     /// state that they name; else fetches the first missing state.
     fn drain(&mut self, control: &mut EngineControl, now: Instant, out: &mut Vec<Outgoing>) {
-        while let Some((change, _)) = self.pending.front() {
-            let missing = match control.missing_states(change) {
+        while let Some((change, _, recall)) = self.pending.front() {
+            let recall = recall.as_ref().map(|(state, _)| state);
+            let missing = match control.missing_states(change, recall) {
                 Ok(missing) => missing,
                 Err(error) => return self.diverge(control, error.to_string(), now),
             };
@@ -481,12 +577,12 @@ impl Follower {
                 }
                 return;
             }
-            if let Some((change, revision)) = self.pending.pop_front() {
+            if let Some((change, revision, recall)) = self.pending.pop_front() {
                 self.pending_bytes = self
                     .pending_bytes
                     .saturating_sub(lambda_model::cbor::encoded_len(&change));
                 self.progress = now;
-                self.apply(change, revision, control, now, out);
+                self.apply(change, recall.as_ref(), revision, control, now, out);
             }
         }
     }
@@ -564,16 +660,18 @@ impl Follower {
         self.drain(control, now, out);
     }
 
-    /// Applies one change of the engine in control at `revision`.
+    /// Applies one change of the engine in control at `revision`, with its
+    /// recall state.
     fn apply(
         &mut self,
         change: Change,
+        recall: Option<&Recall>,
         revision: Revision,
         control: &mut EngineControl,
         now: Instant,
         out: &mut Vec<Outgoing>,
     ) {
-        match control.follow(change, now, out) {
+        match control.follow(change, recall.copied(), now, out) {
             Response::Committed(_) | Response::Accepted(_) => {
                 self.applied = self.run.map(|run| (run, revision));
             }
@@ -608,6 +706,45 @@ impl Follower {
         self.link
             .send(ClientMessage::Request(id, request))
             .then_some(id)
+    }
+
+    /// Reads both catalogues every [`PLUGIN_CHECK`], and checks the show's
+    /// plug-ins again after each change of this engine's show.
+    fn check_plugins(
+        &mut self,
+        control: &mut EngineControl,
+        now: Instant,
+        out: &mut Vec<Outgoing>,
+    ) {
+        if now >= self.plugins.next {
+            self.plugins.next = now + PLUGIN_CHECK;
+            self.plugins.checked = None;
+            let catalog = Request::Plugin(PluginRequest::Catalog);
+            if let Response::Plugins(own) = control.handle(Origin::Local, catalog.clone(), now, out)
+            {
+                self.plugins.own = own;
+            }
+            if self.run.is_some() {
+                self.plugins.request = self.request(catalog);
+            }
+        }
+        if self.plugins.checked == Some(control.revision()) {
+            return;
+        }
+        self.plugins.checked = Some(control.revision());
+        let runs = (control.capabilities().fx.iter()).any(|fx| fx.kind == FxKind::Plugin);
+        self.plugins.reasons = if runs {
+            plugin_reasons(
+                control.show(),
+                &self.plugins.own,
+                self.plugins.leader.as_deref(),
+                &control.racks(),
+            )
+        } else {
+            // No plug-in runs here: plug-in FX are placeholders, and the
+            // FX inventory says if they run on the engine in control.
+            Vec::new()
+        };
     }
 
     /// Asks for a snapshot. Deltas wait until it comes.
@@ -694,15 +831,15 @@ impl Follower {
         }
     }
 
-    /// True while the link is open.
+    /// True while the link is open and the other engine accepted this one.
     pub(crate) fn link_up(&self) -> bool {
-        self.link_down.is_none()
+        self.link_down.is_none() && self.refusal.is_none()
     }
 
     /// Why the follow state does not make the engine ready, in report
     /// order: the link, then the snapshot.
     pub(crate) fn not_ready(&self, reasons: &mut Vec<NotReady>) {
-        if let Some(reason) = &self.link_down {
+        if let Some(reason) = self.refusal.as_ref().or(self.link_down.as_ref()) {
             reasons.push(NotReady::Link(reason.clone()));
         }
         match &self.phase {
@@ -710,9 +847,7 @@ impl Follower {
             Phase::Synced { .. } if !self.pending.is_empty() => {
                 reasons.push(NotReady::States(self.missing));
             }
-            Phase::Hello { .. } | Phase::Waiting | Phase::Subscribing { .. }
-                if self.link_down.is_none() =>
-            {
+            Phase::Hello { .. } | Phase::Waiting | Phase::Subscribing { .. } if self.link_up() => {
                 reasons.push(NotReady::Syncing);
             }
             Phase::Synced { .. }
@@ -727,4 +862,81 @@ impl Follower {
     pub(crate) fn leader(&self) -> Option<&Capabilities> {
         self.leader_capabilities.as_deref()
     }
+
+    /// The protection limits of the engine in control, from its last host
+    /// report on this link.
+    pub(crate) fn leader_limits(&self) -> &[ProtectionLimit] {
+        &self.leader_limits
+    }
+
+    /// Why the show's plug-ins would not play on this engine as they play
+    /// on the engine in control, at the last check.
+    pub(crate) fn plugin_reasons(&self) -> &[NotReady] {
+        &self.plugins.reasons
+    }
+}
+
+/// Why the plug-ins that `show` uses (in an insert) would not play on this
+/// engine as on the engine in control, one reason per plug-in. By the
+/// catalogues, this engine's `own` and the other engine's `leader`:
+///
+/// - on neither: both pass dry audio, the same; no reason;
+/// - only on the engine in control: `PluginMissing`;
+/// - only on this engine: `PluginOnlyHere`, as the two would differ;
+/// - on both at other versions: `PluginVersion`;
+/// - on both at one version: this engine's rack (`racks`) must be
+///   `Running`, else `PluginFallback`.
+///
+/// The rack state of the engine in control is no reason: when it passes
+/// dry audio and this engine would not, a takeover is the repair, and
+/// that engine's own report shows its fallback to its operator. Without
+/// `leader` yet, a show with plug-ins is not synced.
+pub(super) fn plugin_reasons(
+    show: &Show,
+    own: &[PluginRef],
+    leader: Option<&[PluginRef]>,
+    racks: &[RackReport],
+) -> Vec<NotReady> {
+    // The host's catalogue rule: the same reference, else a build of the
+    // same class and platform.
+    let find = |catalog: &'_ [PluginRef], plugin: &PluginRef| -> Option<String> {
+        (catalog.iter().find(|entry| *entry == plugin))
+            .or_else(|| {
+                (catalog.iter()).find(|entry| {
+                    entry.class_id == plugin.class_id && entry.platform == plugin.platform
+                })
+            })
+            .map(|entry| entry.version.clone())
+    };
+    let mut reasons = Vec::new();
+    for fx in &show.fx {
+        let Some(data) = fx.plugin.as_deref() else {
+            continue;
+        };
+        if show.fx_owner(fx.id).is_none() {
+            continue;
+        }
+        let Some(leader) = leader else {
+            return vec![NotReady::Syncing];
+        };
+        let name = data.plugin.name.clone();
+        let running = || {
+            (racks.iter())
+                .any(|rack| rack.fx.contains(&fx.id) && matches!(rack.state, RackState::Running))
+        };
+        let reason = match (find(own, &data.plugin), find(leader, &data.plugin)) {
+            (None, None) => continue,
+            (None, Some(_)) => NotReady::PluginMissing(name),
+            (Some(_), None) => NotReady::PluginOnlyHere(name),
+            (Some(own), Some(control)) if own != control => {
+                NotReady::PluginVersion { name, control, own }
+            }
+            _ if !running() => NotReady::PluginFallback(name),
+            _ => continue,
+        };
+        if !reasons.contains(&reason) {
+            reasons.push(reason);
+        }
+    }
+    reasons
 }

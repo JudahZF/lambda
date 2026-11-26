@@ -7,7 +7,7 @@ mod support;
 
 use lambda_model::{
     Channel, ChannelId, ChannelParam, Dca, DcaId, Edit, LayerItem, LayerSize, MidiAction,
-    MuteGroup, MuteGroupId, ParamRef, Ramp, RecallScope, Scene, SceneId, SceneStep, Show, SoftKey,
+    MuteGroup, MuteGroupId, ParamRef, Ramp, RecallScope, SceneId, SceneStep, Show, SoftKey,
     SoftKeyAction, SoftKeyId, Solo, StripRef, Width,
 };
 use lambda_ui::{FakeLink, Overlay, Screen};
@@ -37,14 +37,9 @@ fn show(keys: Vec<SoftKey>) -> Show {
     band.members.push(StripRef::Channel(VOX));
     show.mute_groups.push(band);
     for (id, number, name) in [(INTRO, 1, "Intro"), (VERSE, 2, "Verse")] {
-        let scene = Scene::capture(
-            &show,
-            id,
-            number,
-            name,
-            Ramp::ZERO,
-            RecallScope::everything(),
-        );
+        let scene = show
+            .capture_scene(id, number, name, Ramp::ZERO, RecallScope::everything())
+            .unwrap();
         show.scenes.push(scene);
     }
     show.pointers.next = Some(VERSE);
@@ -129,6 +124,30 @@ fn a_go_key_names_the_next_scene_and_sends_go() {
     ui.click(key_at(&painted, "Go"));
     ui.frames(2);
     assert_eq!(fake.show().pointers.last, Some(VERSE), "Go recalled Verse");
+}
+
+/// Finding A5: a Go key waits while a scene request waits for its answer,
+/// as Go on the Scenes screen does, so a second press on a slow link sends
+/// no stale Go that fails.
+#[test]
+fn a_go_key_waits_for_the_answer_to_the_first_press() {
+    let fake = FakeLink::new(show(vec![key(
+        1,
+        "",
+        SoftKeyAction::Control(MidiAction::Scene(SceneStep::Go)),
+    )]));
+    let mut ui = Harness::new(&fake);
+    let painted = ui.open(Screen::Mixer);
+    fake.hold(true);
+    let go = key_at(&painted, "Go");
+    ui.click(go);
+    let painted = ui.frames(1);
+    assert!(shows(&painted, "2 Verse · waiting"));
+    ui.click(go);
+    fake.hold(false);
+    ui.frames(2);
+    assert_eq!(fake.show().pointers.last, Some(VERSE));
+    assert!(ui.app.session().mirror().notice().is_none(), "no stale Go");
 }
 
 /// Clear solo sends the one request; with no solo it is off.

@@ -18,7 +18,7 @@ use lambda_engine::offline::{Offline, OfflineConfig};
 use lambda_engine::plan::{BlockFrames, IoChannels, Layout, PlanConfig, Planar};
 use lambda_model::{
     Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ChannelParam, ClockSource,
-    DirectTap, Edit, FxId, FxInstance, InputPatch, IoChannel, LoudnessTap, OutputPatch,
+    CueId, DirectTap, Edit, FxId, FxInstance, InputPatch, IoChannel, LoudnessTap, OutputPatch,
     OutputSource, ParamRef, ParamSet, ParamValue, Position, SendParam, Show, ShowId, Solo,
     SourceSide, StripRef, Tap,
 };
@@ -298,7 +298,7 @@ fn the_fold_plays_on_the_cue_bus_and_into_a_stereo_bus() {
     let (mut cue_show, bus) = source(60.0);
     cue_show.buses[0].solo = Solo::Afl;
     cue_show.patch.outputs.push(OutputPatch {
-        source: OutputSource::Cue,
+        source: OutputSource::Cue(CueId::A),
         output: IoChannel(12),
         group: None,
     });
@@ -611,7 +611,7 @@ fn a_surround_show_runs_within_its_admitted_cost() {
     ));
     show.buses[0].solo = Solo::Afl;
     show.patch.outputs.push(OutputPatch {
-        source: OutputSource::Cue,
+        source: OutputSource::Cue(CueId::A),
         output: IoChannel(12),
         group: None,
     });
@@ -632,7 +632,8 @@ fn a_surround_show_runs_within_its_admitted_cost() {
     };
     // A debug build may not fit one block: then the bound is the
     // budget reason's need, the same schedule bound.
-    let bound = match admit(&show, layout.costs(), &model, &plan, &policy, false) {
+    let costs = layout.costs();
+    let bound = match admit(&show, costs, &model, &plan, plan.io, &policy, false) {
         Ok(admission) => admission.bound_ns,
         Err(reasons) => {
             (reasons.iter())
@@ -724,7 +725,8 @@ fn moving_surround_panners_run_within_their_admitted_cost() {
     };
     // A debug build may not fit one block: then the bound is the budget
     // reason's need, the same schedule bound.
-    let bound = match admit(&show, layout.costs(), &model, &plan, &policy, false) {
+    let costs = layout.costs();
+    let bound = match admit(&show, costs, &model, &plan, plan.io, &policy, false) {
         Ok(admission) => admission.bound_ns,
         Err(reasons) => {
             (reasons.iter())

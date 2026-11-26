@@ -299,6 +299,95 @@ impl Preset {
     }
 }
 
+/// The format of a [`PresetFile`]. A file of a newer format does not load.
+pub const PRESET_FILE_FORMAT: u16 = 1;
+
+/// A preset file: the export of one user preset or of the user library,
+/// and an import. Each preset holds its plug-in states' bytes (the
+/// document form). CDDL `preset-file`.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+#[cbor(map)]
+pub struct PresetFile {
+    /// Key 0: the format, [`PRESET_FILE_FORMAT`].
+    #[n(0)]
+    pub format: u16,
+    /// Key 1: the presets.
+    #[n(1)]
+    pub presets: Vec<Preset>,
+}
+
+/// The format key of a preset file, read before the rest.
+#[derive(Decode)]
+#[cbor(map)]
+struct FileFormat {
+    #[n(0)]
+    format: u16,
+}
+
+/// Why bytes are not a preset file that this build loads.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum PresetFileError {
+    /// The bytes are not a preset file, nor one preset document.
+    #[error("not a Lambda preset file")]
+    NotPresets,
+    /// The file has a newer format than [`PRESET_FILE_FORMAT`].
+    #[error("preset file format {0}, newer than {PRESET_FILE_FORMAT}")]
+    Newer(u16),
+    /// A preset is a factory preset, which every engine has.
+    #[error("the preset {0:?} is a factory preset")]
+    Factory(String),
+    /// A preset is not valid.
+    #[error("the preset {name:?} is not valid: {error}")]
+    Invalid {
+        /// The preset name.
+        name: String,
+        /// The rule.
+        error: PresetError,
+    },
+}
+
+impl PresetFile {
+    /// A file of `presets` at [`PRESET_FILE_FORMAT`].
+    pub const fn new(presets: Vec<Preset>) -> Self {
+        Self {
+            format: PRESET_FILE_FORMAT,
+            presets,
+        }
+    }
+
+    /// Loads the user presets of a preset file, or of one bare preset
+    /// document (a file of the engine's preset store), and validates each.
+    ///
+    /// # Errors
+    ///
+    /// The first [`PresetFileError`].
+    pub fn load(bytes: &[u8]) -> Result<Vec<Preset>, PresetFileError> {
+        let presets = match cbor::decode::<FileFormat>(bytes) {
+            Ok(FileFormat { format }) if format > PRESET_FILE_FORMAT => {
+                return Err(PresetFileError::Newer(format));
+            }
+            Ok(_) => {
+                cbor::decode::<Self>(bytes)
+                    .map_err(|_| PresetFileError::NotPresets)?
+                    .presets
+            }
+            Err(_) => vec![cbor::decode::<Preset>(bytes).map_err(|_| PresetFileError::NotPresets)?],
+        };
+        for preset in &presets {
+            if preset.factory || preset.id.is_factory() {
+                return Err(PresetFileError::Factory(preset.name.clone()));
+            }
+            preset
+                .validate()
+                .map_err(|error| PresetFileError::Invalid {
+                    name: preset.name.clone(),
+                    error,
+                })?;
+        }
+        Ok(presets)
+    }
+}
+
 /// Checks one FX of a preset. `at` is its insert position in a strip
 /// preset.
 fn check_fx(fx: &PresetFx, at: Option<u8>) -> Result<(), PresetError> {

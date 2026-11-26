@@ -9,8 +9,8 @@ use lambda_model::cbor;
 use lambda_model::{
     Channel, ChannelId, ChannelParam, ChannelTemplate, Edit, FxId, FxInstance, FxKind, GroupSet,
     ModelError, ObjectRef, ParamGroup, ParamRef, ParamSet, ParamValue, PluginParamId, PresetFx,
-    Ramp, RecallScope, Scene, SceneId, ScopeRule, Show, StripRef, StripSet, TemplateFx, TemplateId,
-    Width, load_show,
+    Ramp, RecallScope, SceneId, ScopeRule, Show, StripRef, StripSet, TemplateFx, TemplateId, Width,
+    load_show,
 };
 use uuid::Uuid;
 
@@ -36,7 +36,9 @@ fn vox_fader_scope() -> RecallScope {
 /// The example show with a second scene that holds no FX values.
 fn with_vox_scene() -> Show {
     let mut show = example_show();
-    let scene = Scene::capture(&show, VOX_ONLY, 2, "Vox", Ramp::ZERO, vox_fader_scope());
+    let scene = show
+        .capture_scene(VOX_ONLY, 2, "Vox", Ramp::ZERO, vox_fader_scope())
+        .unwrap();
     show.apply(&[Edit::PutScene(scene)]).unwrap();
     show
 }
@@ -51,7 +53,7 @@ fn set(target: ParamRef, value: ParamValue) -> ParamSet {
 
 /// The settings of `scene` that belong to `fx`.
 fn fx_values(show: &Show, scene: SceneId, fx: FxId) -> Vec<(ParamRef, ParamValue)> {
-    (show.scene(scene).unwrap().values.iter())
+    (stored(show, scene).into_iter())
         .filter(|setting| setting.target.fx() == Some(fx))
         .map(|setting| (setting.target, setting.value))
         .collect()
@@ -217,7 +219,8 @@ fn a_safe_fx_keeps_values_bypass_and_plugin_values_through_a_recall() {
     safes.0.push(fx_rule(PLUGIN, GroupSet::INSERTS));
     show.apply(&[Edit::SetSafes(safes)]).unwrap();
 
-    let plan = show.plan_recall(show.scene(VERSE).unwrap());
+    let verse = show.scene(VERSE).unwrap();
+    let plan = show.plan_recall(verse, &show.scene_content(verse).unwrap());
     let targets: Vec<_> = (plan.start.iter().chain(&plan.end))
         .map(|set| set.target)
         .collect();
@@ -311,14 +314,14 @@ fn update_fx_in_every_scene_skips_locked_scenes() {
     let expected = (before.capture(&held).into_iter())
         .map(|setting| {
             if setting.target == ParamRef::Channel(VOX, ChannelParam::Fader) {
-                *before.scene(VOX_ONLY).unwrap().values.last().unwrap()
+                *stored(&before, VOX_ONLY).last().unwrap()
             } else {
                 setting
             }
         })
         .collect::<Vec<_>>();
     let scene = show.scene(VOX_ONLY).unwrap();
-    assert_eq!(scene.values, expected);
+    assert_eq!(stored(&show, VOX_ONLY), expected);
     assert_eq!(scene.scope, vox_fader_scope(), "the scope does not change");
     assert_eq!(
         fx_values(&show, VOX_ONLY, COMP)[0],
@@ -335,14 +338,14 @@ fn update_fx_in_named_scenes_refuses_a_locked_scene() {
     show.apply_sets(&[set(ParamRef::FxBypass(HPF), ParamValue::Switch(true))])
         .unwrap();
     let vox_scene = show.scene(VOX_ONLY).unwrap().clone();
-    let old = show.scene(VERSE).unwrap().values.clone();
+    let old = stored(&show, VERSE);
     show.apply(&[Edit::UpdateFxInScenes {
         fx: HPF,
         scenes: vec![VERSE],
     }])
     .unwrap();
     assert_eq!(show.scene(VOX_ONLY).unwrap(), &vox_scene);
-    let new = &show.scene(VERSE).unwrap().values;
+    let new = &stored(&show, VERSE);
     assert_eq!(new.len(), old.len(), "replaced in place");
     for (old, new) in old.iter().zip(new) {
         assert_eq!(old.target, new.target);

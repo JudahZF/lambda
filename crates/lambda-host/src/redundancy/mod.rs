@@ -35,6 +35,7 @@
 
 mod follow;
 mod group;
+mod limits;
 #[cfg(test)]
 mod tests;
 
@@ -48,12 +49,13 @@ use lambda_client::{FileStore, PairingCode, RemoteError, RemoteLink};
 use lambda_engine::EngineControl;
 use lambda_engine::control::{ClientId, Outgoing};
 use lambda_protocol::{
-    Capabilities, Failure, NotReady, PeerRequest, PeerStatus, RedundancyReport, RedundancyState,
-    Request, Response, ShowRequest,
+    Capabilities, Failure, NotReady, PeerRequest, PeerStatus, ProtectionLimit, RedundancyReport,
+    RedundancyState, Request, Response, ShowRequest,
 };
 
 pub use follow::{CLAIM_RETRY, LinkState, PeerLink, RETRY, RemotePeer, SYNC_TIMEOUT};
 pub use group::{GroupError, own_endpoints, set_group};
+pub use limits::protection_limits;
 
 use crate::paths::{Paths, Settings};
 use crate::tunnel::protect::{ProtectSelect, ProtectSwitch, Side, SwitchEvents};
@@ -146,6 +148,9 @@ pub struct Redundancy {
     /// In control: the changes of the other engine that this engine did
     /// not apply when it took control.
     lost: u32,
+    /// What this engine's audio has that the other engine cannot play
+    /// ([`protection_limits`]), from the host.
+    limits: Vec<ProtectionLimit>,
 }
 
 /// The role's hooks to the Tunnel master, through the device.
@@ -223,6 +228,7 @@ impl Redundancy {
             peer: None,
             published: None,
             lost: 0,
+            limits: Vec::new(),
         };
         if group.is_some() {
             role.state = if control == side {
@@ -249,8 +255,9 @@ impl Redundancy {
         self.take_switches(now);
         self.not_ready.clear();
         let mut take = None;
+        let mut control = control;
         if let State::Following(follower) = &mut self.state {
-            let control = control.map(|control| {
+            let control = control.as_deref_mut().map(|control| {
                 follower.poll(control, now, out);
                 &*control
             });
@@ -270,9 +277,16 @@ impl Redundancy {
             if let (Some(leader), Some(control), true) =
                 (follower.leader(), control, follower.link_up())
             {
+                // The same FX kinds must run (not as placeholders), and each
+                // plug-in of the show must load here as there.
                 let capabilities = control.capabilities();
-                if !same_inventory(leader, &capabilities) {
+                if leader.fx != capabilities.fx {
                     self.not_ready.push(NotReady::Inventory);
+                }
+                for reason in follower.plugin_reasons() {
+                    if !self.not_ready.contains(reason) {
+                        self.not_ready.push(reason.clone());
+                    }
                 }
                 let own = control.latency();
                 if leader.latency != own {
@@ -312,6 +326,11 @@ impl Redundancy {
             self.enter(State::InControl);
             self.lost = lost;
             self.not_ready.clear();
+        }
+        // Before the engine's next tick: a follower changes no show of its
+        // own. A claim that `answer` released took effect before this pass.
+        if let Some(control) = control {
+            control.set_following(!self.in_control());
         }
         let renders = health.running && health.admitted;
         let send = match &self.state {
@@ -510,11 +529,15 @@ impl Redundancy {
             && matches!(
                 request,
                 Request::Transaction(_)
+                    | Request::Changes { .. }
+                    | Request::Soundcheck(..)
+                    | Request::AllSources(_)
                     | Request::Set(_)
                     | Request::ClearSolo
                     | Request::Scene(_)
                     | Request::Show(
                         ShowRequest::Load(_)
+                            | ShowRequest::LoadAutosave(_)
                             | ShowRequest::New { .. }
                             | ShowRequest::SaveAs { .. }
                             | ShowRequest::Rename { .. }
@@ -528,17 +551,30 @@ impl Redundancy {
         !matches!(self.state, State::Following(_))
     }
 
-    /// The host report field. None for a standalone engine.
+    /// Sets what this engine's audio has that the other engine cannot
+    /// play; the host calls it at each pass. The report carries it while
+    /// this engine is in control, and the next poll publishes a change.
+    pub fn set_limits(&mut self, limits: Vec<ProtectionLimit>) {
+        self.limits = limits;
+    }
+
+    /// The host report field. None for a standalone engine. An engine that
+    /// follows repeats the limits of the engine in control.
     pub fn report(&self) -> Option<RedundancyReport> {
-        let (state, peer) = match self.state {
+        let (state, peer, limits) = match &self.state {
             State::Standalone => return None,
             State::InControl => (
                 RedundancyState::InControl,
                 self.peer
                     .as_ref()
                     .map(|(_, status)| status.not_ready.clone()),
+                self.limits.clone(),
             ),
-            State::Following(_) => (RedundancyState::Following, None),
+            State::Following(follower) => (
+                RedundancyState::Following,
+                None,
+                follower.leader_limits().to_vec(),
+            ),
         };
         Some(RedundancyReport {
             group: self.group?,
@@ -547,6 +583,7 @@ impl Redundancy {
             side: self.side,
             peer,
             lost: (self.lost > 0).then_some(self.lost),
+            limits,
         })
     }
 }
@@ -591,14 +628,6 @@ impl PeerLink for NoLink {
     fn recv(&mut self) -> Option<lambda_protocol::EngineMessage> {
         None
     }
-}
-
-/// True if both engines run the same processing: the same FX kinds run
-/// (not as placeholders). Plugin FX adds its plug-in inventory here: the
-/// plug-ins, their versions and their declared latencies that each engine
-/// can load. The plug-in state is in the show, which the follower follows.
-fn same_inventory(leader: &Capabilities, own: &Capabilities) -> bool {
-    leader.fx == own.fx
 }
 
 /// The first output alignment group whose latency differs between the

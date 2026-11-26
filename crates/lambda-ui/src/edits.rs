@@ -13,8 +13,8 @@ use std::num::NonZeroU8;
 use lambda_dsp::FxFamily;
 use lambda_model::{
     AES67_CHANNELS, Aes67Send, Bus, BusFormat, BusId, BusParam, BusPreset, BusProfile, BusSend,
-    Channel, ChannelId, ChannelParam, ChannelTemplate, Dca, DcaId, Edit, FxId, FxInstance, FxKind,
-    GroupSet, InputPatch, InsertSlot, IoChannel, Layer, LayerId, LayerItem, MidiAction,
+    Channel, ChannelId, ChannelParam, ChannelTemplate, CueId, Dca, DcaId, Edit, FxId, FxInstance,
+    FxKind, GroupSet, InputPatch, InsertSlot, IoChannel, Layer, LayerId, LayerItem, MidiAction,
     MidiBinding, MidiChannel, MidiMap, MidiMessage, MidiPattern, ModelError, MulticastGroup,
     MuteGroup, MuteGroupId, OutputPatch, OutputSource, PacketTime, ParamRef, ParamSet, ParamValue,
     PluginRef, PresetFx, PresetInput, PresetLabel, RecallScope, STANDARD_TEMPLATE, SceneId,
@@ -23,7 +23,7 @@ use lambda_model::{
 };
 
 use crate::screens::mixer::automatic_layers;
-use crate::screens::patch::{covers, io_label, source_format, starts};
+use crate::screens::patch::{Port, covers, io_label, source_format, starts};
 use crate::screens::strip::{Base, base_param};
 
 /// What the add-channels form asks for.
@@ -363,21 +363,6 @@ pub fn add_bus(show: &Show, form: NewBus, outputs: u16) -> Vec<Edit> {
     edits
 }
 
-/// The parameter sets that put every channel of `show` on source `side`:
-/// one for each channel that is not on it. A virtual soundcheck plays the
-/// recording on source B.
-pub fn all_sources(show: &Show, side: SourceSide) -> Vec<ParamSet> {
-    show.channels
-        .iter()
-        .filter(|channel| channel.source != side)
-        .map(|channel| ParamSet {
-            target: ParamRef::Channel(channel.id, ChannelParam::Source),
-            value: ParamValue::Source(side),
-            ramp: None,
-        })
-        .collect()
-}
-
 /// True if `from` can send to the bus `to`: a channel always can; a bus can
 /// when its format can feed `to` ([`formats_fit`]), it is not `to` and `to`
 /// does not feed it, through any chain of bus sends, as a send back would
@@ -406,6 +391,24 @@ pub fn can_send(show: &Show, from: StripRef, to: BusId) -> bool {
         }
     }
     true
+}
+
+/// Why `from` cannot send to the bus `to`, in words for a picker, or
+/// `None` when it can ([`can_send`]).
+pub fn send_refusal(show: &Show, from: StripRef, to: BusId) -> Option<String> {
+    if can_send(show, from, to) {
+        return None;
+    }
+    let formats = |id| show.bus(id).map(|bus| bus.format);
+    Some(match (from, formats(to)) {
+        (StripRef::Bus(from), Ok(target))
+            if formats(from).is_ok_and(|f| !formats_fit(f, target)) =>
+        {
+            "Two surround buses of different formats do not feed each other".to_owned()
+        }
+        (StripRef::Bus(from), _) if from == to => "A bus does not send to itself".to_owned(),
+        _ => "It feeds this bus: a send back would make a loop".to_owned(),
+    })
 }
 
 /// The strips that send to `bus`, in show order (channels, then buses),
@@ -457,14 +460,14 @@ pub fn width_note(show: &Show, strip: StripRef, width: Width) -> String {
     };
     let inputs = (show.patch.inputs.iter())
         .filter(|input| StripRef::Channel(input.channel) == strip)
-        .map(|input| ("In", input.input));
+        .map(|input| (Port::In, input.input));
     let outputs = (show.patch.outputs.iter())
         .filter(|output| match output.source {
             OutputSource::Bus(bus) => StripRef::Bus(bus) == strip,
             OutputSource::Direct { channel, .. } => StripRef::Channel(channel) == strip,
-            OutputSource::Cue => false,
+            OutputSource::Cue(_) | OutputSource::Tie(_) => false,
         })
-        .map(|output| ("Out", output.output));
+        .map(|output| (Port::Out, output.output));
     let changes: Vec<String> = inputs
         .chain(outputs)
         .map(|(prefix, first)| {
@@ -644,6 +647,8 @@ pub enum MessageKind {
     Note,
     /// A program change.
     ProgramChange,
+    /// A 14-bit pitch bend: a motor fader. It has no number.
+    PitchBend,
 }
 
 /// The MIDI map editor's form for a new binding.
@@ -680,6 +685,7 @@ impl NewBinding {
                 MessageKind::ControlChange => MidiMessage::ControlChange(number),
                 MessageKind::Note => MidiMessage::Note(number),
                 MessageKind::ProgramChange => MidiMessage::ProgramChange(number),
+                MessageKind::PitchBend => MidiMessage::PitchBend,
             },
         })
     }
@@ -691,6 +697,7 @@ impl NewBinding {
             MidiMessage::ControlChange(n) => (MessageKind::ControlChange, n.get()),
             MidiMessage::Note(n) => (MessageKind::Note, n.get()),
             MidiMessage::ProgramChange(n) => (MessageKind::ProgramChange, n.get()),
+            MidiMessage::PitchBend => (MessageKind::PitchBend, self.number),
         };
     }
 }
@@ -1454,8 +1461,10 @@ pub fn paste_strip(
 }
 
 /// The changes that paste `sends` onto `strip`: each send that the strip
-/// lacks is added, and each one takes the copy's level, pan, tap and on.
-/// Its other sends stay. Also returns the buses left out: a send to them
+/// lacks is added, and each one that it has takes every value of the copy
+/// that a send into its bus has ([`lambda_model::send_params`]): level,
+/// pan, tap and on, and the position and LFE level where the format has
+/// them. Its other sends stay. Also returns the buses left out: a send to them
 /// would make a loop, or the bus is gone.
 ///
 /// # Errors
@@ -1472,16 +1481,17 @@ pub fn paste_sends(
     for send in sends {
         if show.bus(send.bus).is_err() || !can_send(show, strip, send.bus) {
             left_out.push(send.bus);
-        } else if existing.iter().any(|other| other.bus == send.bus) {
-            let target = |param| ParamRef::Send {
-                from: strip,
-                to: send.bus,
-                param,
-            };
-            changes.set(target(SendParam::Level), ParamValue::Number(send.level_db));
-            changes.set(target(SendParam::Pan), ParamValue::Number(send.pan));
-            changes.set(target(SendParam::Tap), ParamValue::Tap(send.tap));
-            changes.set(target(SendParam::On), ParamValue::Switch(send.on));
+        } else if let Ok(bus) = show.bus(send.bus)
+            && existing.iter().any(|other| other.bus == send.bus)
+        {
+            for param in lambda_model::send_params(bus.format) {
+                let target = ParamRef::Send {
+                    from: strip,
+                    to: send.bus,
+                    param,
+                };
+                changes.set(target, lambda_model::send_param(send, param).0);
+            }
         } else {
             changes.edits.push(Edit::AddSend {
                 from: strip,
@@ -1555,27 +1565,15 @@ pub enum Gang {
 }
 
 /// The level that a ganged fader at `level` takes when the moved fader goes
-/// from `old` to `new`. A relative move adds the same change in dB and
-/// stops at the limits: the top of the fader, and Off under
-/// [`MIDI_FLOOR_DB`], as the Down key does. A move to Off takes every fader
-/// to Off. A move from Off has no change in dB: the faders at Off take the
-/// new level, and the others stay.
+/// from `old` to `new`. A relative move follows the rule of a stored gang
+/// ([`lambda_model::linked_level`]): the same change in dB, stopping at the
+/// top and going to Off under [`lambda_model::LINK_FLOOR_DB`]; a move to
+/// Off takes every fader to Off, and a move from Off moves only the faders
+/// at Off.
 pub fn ganged_level(level: f32, old: f32, new: f32, gang: Gang) -> f32 {
-    if gang == Gang::Absolute || new == f32::NEG_INFINITY {
-        return new;
-    }
-    if old == f32::NEG_INFINITY || level == f32::NEG_INFINITY {
-        return if level == f32::NEG_INFINITY && old == f32::NEG_INFINITY {
-            new
-        } else {
-            level
-        };
-    }
-    let moved = level + (new - old);
-    if moved < MIDI_FLOOR_DB {
-        f32::NEG_INFINITY
-    } else {
-        moved.min(*range::FADER_DB.end())
+    match gang {
+        Gang::Absolute => new,
+        Gang::Relative => lambda_model::linked_level(level, old, new),
     }
 }
 
@@ -1612,18 +1610,19 @@ pub fn ganged_mute(show: &Show, pressed: LayerItem, gang: &[LayerItem]) -> Vec<P
         .collect()
 }
 
-/// The sets of a press on the `solo` switch (PFL or AFL) of `pressed`:
-/// every strip of `gang` takes the new solo state of `pressed`, off when
-/// `pressed` had that solo. Groups have no solo. In the exclusive solo
-/// mode one strip is soloed at a time, so a solo that turns on goes to
-/// `pressed` alone; turning off still goes to the whole gang.
+/// The sets of a press on the `solo` switch (PFL or AFL) of `pressed` on
+/// the cue bus `cue`: every strip of `gang` takes the new solo state of
+/// `pressed`, off when `pressed` had that solo. Groups have no solo. In the
+/// exclusive solo mode one strip is soloed at a time, so a solo that turns
+/// on goes to `pressed` alone; turning off still goes to the whole gang.
 pub fn ganged_solo(
     show: &Show,
+    cue: CueId,
     pressed: StripRef,
     solo: Solo,
     gang: &[LayerItem],
 ) -> Vec<ParamSet> {
-    let state = |strip: StripRef| match show.param(&ParamRef::Solo(strip)) {
+    let state = |strip: StripRef| match show.param(&ParamRef::solo(cue, strip)) {
         Ok((ParamValue::Solo(state), _)) => Some(state),
         _ => None,
     };
@@ -1631,7 +1630,7 @@ pub fn ganged_solo(
         return Vec::new();
     };
     let alone = [LayerItem::from(pressed)];
-    let gang = if show.cue.solo_mode == SoloMode::Exclusive && next != Solo::Off {
+    let gang = if show.cue_bus(cue).solo_mode == SoloMode::Exclusive && next != Solo::Off {
         &alone[..]
     } else {
         gang
@@ -1640,8 +1639,9 @@ pub fn ganged_solo(
         .filter_map(|item| item.strip())
         .filter(|strip| state(*strip).is_some_and(|now| now != next))
         .map(|strip| ParamSet {
-            target: ParamRef::Solo(strip),
+            target: ParamRef::solo(cue, strip),
             value: ParamValue::Solo(next),
+
             ramp: None,
         })
         .collect()
@@ -1774,6 +1774,9 @@ mod tests {
         assert!(!can_send(&show, bus(ids[1]), ids[1]), "a bus to itself");
         let channel = StripRef::Channel(ChannelId::generate());
         assert!(can_send(&show, channel, ids[0]));
+        // The pickers show a refused send with its reason.
+        assert_eq!(send_refusal(&show, bus(ids[0]), ids[2]), None);
+        assert!(send_refusal(&show, bus(ids[2]), ids[0]).is_some_and(|why| why.contains("loop")));
     }
 
     /// An FX return with an effect is one valid transaction: the bus takes
@@ -2277,6 +2280,37 @@ mod tests {
         assert_eq!(sends.iter().find(|s| s.bus == second), Some(&to_second));
     }
 
+    /// Finding K2: a pasted send onto a send that exists into a 5.1 bus
+    /// sets its own position and LFE level too, as an added send has them.
+    #[test]
+    fn a_pasted_send_that_exists_takes_position_and_lfe() {
+        let mut show = mix_show();
+        let bus = show.buses[1].id;
+        show.buses[1].format = BusFormat::Surround51;
+        show.channels[0]
+            .sends
+            .push(BusSend::new(bus, Tap::PostFader));
+        let mut copy = BusSend::new(bus, Tap::PostFader);
+        copy.lfe_db = -6.0;
+        copy.position.azimuth = 30.0;
+        let kick = strip(&show, 0);
+        let (changes, _) = paste_sends(&show, kick, &[copy]).expect("it builds");
+        let value = |param| {
+            (changes.sets.iter())
+                .find(|set| {
+                    set.target
+                        == ParamRef::Send {
+                            from: kick,
+                            to: bus,
+                            param,
+                        }
+                })
+                .map(|set| set.value)
+        };
+        assert_eq!(value(SendParam::Lfe), Some(ParamValue::Number(-6.0)));
+        assert_eq!(value(SendParam::Azimuth), Some(ParamValue::Number(30.0)));
+    }
+
     /// Reset puts an insert at its catalogue defaults with bypass off, and
     /// a strip's inserts, input values and pan at the model defaults. It
     /// removes nothing.
@@ -2493,14 +2527,14 @@ mod tests {
         let gang = strips.map(LayerItem::from);
         let targets = |sets: &[ParamSet]| sets.iter().map(|set| set.target).collect::<Vec<_>>();
         let all = strips.map(ParamRef::Solo);
-        let on = ganged_solo(&show, strips[0], Solo::Pfl, &gang);
+        let on = ganged_solo(&show, CueId::A, strips[0], Solo::Pfl, &gang);
         assert_eq!(targets(&on), all, "additive: all three");
         show.apply_sets(&on).expect("the sets apply");
         show.cue.solo_mode = SoloMode::Exclusive;
-        let off = ganged_solo(&show, strips[1], Solo::Pfl, &gang);
+        let off = ganged_solo(&show, CueId::A, strips[1], Solo::Pfl, &gang);
         assert_eq!(targets(&off), all, "off goes to the whole gang");
         show.apply_sets(&off).expect("the sets apply");
-        let one = ganged_solo(&show, strips[1], Solo::Afl, &gang);
+        let one = ganged_solo(&show, CueId::A, strips[1], Solo::Afl, &gang);
         assert_eq!(targets(&one), [ParamRef::Solo(strips[1])], "one at a time");
     }
 

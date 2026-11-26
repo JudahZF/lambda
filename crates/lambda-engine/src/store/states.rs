@@ -1,11 +1,12 @@
-//! The engine's plug-in states by hash (architecture section 6, "Plug-in
-//! states"). The running show names its states by reference; this store
-//! keeps their bytes. Control thread.
+//! The engine's bytes by hash: plug-in states and scene data (architecture
+//! section 6, "Plug-in states by reference" and "Scenes by reference").
+//! The running show names them by reference; this store keeps their bytes.
+//! Control thread.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use lambda_model::{PluginState, Show, StateHash, StateRef};
+use lambda_model::{PluginState, SceneStore, Show, StateHash, StateRef, body_targets};
 
 /// The most bytes of the states that the store keeps for a while only:
 /// 64 MiB. They are uploads that no edit named yet, the states of presets
@@ -13,11 +14,13 @@ use lambda_model::{PluginState, Show, StateHash, StateRef};
 /// preset recall can name them for a while.
 pub const RECENT_STATE_BYTES: usize = 64 * 1024 * 1024;
 
-/// Plug-in state bytes by hash.
+/// Plug-in states, scene bodies and target tables, by hash. Each is a
+/// *state* here.
 ///
-/// A state is *kept* while the running show names it, or while a change
-/// that names it is on its way (a show that loads, a change that the
-/// engine that follows fetches states for): a kept state is never
+/// A state is *kept* while the running show names it (a plug-in's state,
+/// a scene's body, the target table of that body), or while a change that
+/// names it is on its way (a show that loads, a new scene body, a change
+/// that the engine that follows fetches states for): a kept state is never
 /// dropped. Every other state is *recent*, oldest first, and the oldest go
 /// above [`RECENT_STATE_BYTES`]. [`States::retain`] sorts them again after
 /// each commit and after a change that did not commit.
@@ -104,8 +107,8 @@ impl States {
         }
     }
 
-    /// A copy of `show` with the bytes of its states attached: the show
-    /// document.
+    /// A copy of `show` with the bytes of its states attached and its scene
+    /// data filled: the show document.
     ///
     /// # Errors
     ///
@@ -120,15 +123,37 @@ impl States {
                 return Err(reference);
             }
         }
+        for reference in self.scene_names(show) {
+            let bytes = self.bytes(&reference).ok_or(reference)?;
+            document.scene_data.put(reference, Arc::clone(bytes));
+        }
         Ok(document)
+    }
+
+    /// The scene bodies of `show` and the target table of each body that
+    /// the store holds, each once.
+    pub fn scene_names(&self, show: &Show) -> Vec<StateRef> {
+        let mut names = Vec::new();
+        let mut seen = HashSet::new();
+        for scene in &show.scenes {
+            let table = (self.bytes(&scene.body)).and_then(|bytes| body_targets(bytes));
+            for reference in std::iter::once(scene.body).chain(table) {
+                if seen.insert(reference) {
+                    names.push(reference);
+                }
+            }
+        }
+        names
     }
 
     /// Sorts the states after a commit, or after a change that did not
     /// commit: the states that `show` names are kept, every other state
     /// becomes recent.
     pub fn retain(&mut self, show: &Show) {
-        let names: Vec<StateHash> = (show.states())
-            .filter_map(|state| state.reference().map(|reference| reference.hash))
+        let names: HashSet<StateHash> = (show.states())
+            .filter_map(PluginState::reference)
+            .chain(self.scene_names(show))
+            .map(|reference| reference.hash)
             .collect();
         let old: Vec<StateHash> = (self.kept.keys())
             .filter(|hash| !names.contains(hash))
@@ -139,11 +164,11 @@ impl States {
                 self.recent.push_back((hash, bytes));
             }
         }
-        for hash in names {
-            if let Some(at) = self.recent.iter().position(|(recent, _)| *recent == hash)
-                && let Some((hash, bytes)) = self.recent.remove(at)
-            {
+        for (hash, bytes) in std::mem::take(&mut self.recent) {
+            if names.contains(&hash) {
                 self.kept.insert(hash, bytes);
+            } else {
+                self.recent.push_back((hash, bytes));
             }
         }
         self.trim();
@@ -157,6 +182,16 @@ impl States {
         {
             total -= bytes.len();
         }
+    }
+}
+
+impl SceneStore for States {
+    fn scene_data(&self, reference: &StateRef) -> Option<&[u8]> {
+        self.bytes(reference).map(AsRef::as_ref)
+    }
+
+    fn put_scene_data(&mut self, bytes: Vec<u8>) -> StateRef {
+        self.keep(bytes.into())
     }
 }
 

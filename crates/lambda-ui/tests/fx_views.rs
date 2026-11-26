@@ -569,3 +569,98 @@ fn the_limiter_view_has_the_detect_choice_and_its_reading() {
         "the reading in true-peak mode"
     );
 }
+
+/// On a 1024 x 768 touch screen the strip page gives an open effect the
+/// room of the sends: the selected EQ band's Shape, Frequency, Gain and Q,
+/// and the compressor's Threshold, Ratio, Attack, Release and gain
+/// reduction, show without a scroll.
+#[test]
+fn a_touch_tablet_shows_an_effects_main_controls_without_a_scroll() {
+    let cases: [(FxKind, &[&str]); 2] = [
+        (FxKind::Eq4, &["Shape", "Frequency", "Gain", "Q"]),
+        (
+            FxKind::Compressor,
+            &["Threshold", "Ratio", "Attack", "Release", "Gain reduction"],
+        ),
+    ];
+    for (kind, words) in cases {
+        let (show, strip) = show_with(FxInstance::new(FX, kind, Width::Mono));
+        let fake = FakeLink::new(show);
+        fake.set_meters(Some(METERS));
+        let mut ui = Harness::new(&fake);
+        ui.app.view_mut().touch = lambda_ui::TouchMode::On;
+        ui.size = Vec2::new(1024.0, 768.0);
+        ui.frames(4);
+        let view = ui.app.view_mut();
+        view.select(strip);
+        view.insert = Some(0);
+        ui.open(Screen::Strip);
+        let painted = ui.frames(3);
+        for word in words {
+            let whole = (painted.iter()).any(|line| {
+                line.text == *word && line.shown && !line.cut && line.rect.bottom() < 768.0
+            });
+            assert!(whole, "{kind:?}: {word} is in view");
+        }
+    }
+}
+
+/// Finding U8 (round 7): on a 1280 x 800 mouse screen the selected EQ
+/// band's Frequency, Gain and Q sit beside the graph and its band tabs, not
+/// below them, so a page with banners above still shows them without a
+/// scroll.
+#[test]
+fn a_short_mouse_window_puts_the_eq_band_beside_the_graph() {
+    let (show, strip) = show_with(FxInstance::new(FX, FxKind::Eq4, Width::Mono));
+    let fake = FakeLink::new(show);
+    let mut ui = Harness::new(&fake);
+    ui.size = Vec2::new(1280.0, 800.0);
+    ui.frames(4);
+    let view = ui.app.view_mut();
+    view.select(strip);
+    view.insert = Some(0);
+    ui.open(Screen::Strip);
+    let painted = ui.frames(3);
+    let tabs = (painted.iter())
+        .find(|line| line.text == "Band 1" && line.shown)
+        .expect("the band tabs show");
+    for word in ["Frequency", "Gain", "Q"] {
+        let beside = (painted.iter()).any(|line| {
+            line.text == word
+                && line.shown
+                && line.rect.top() < tabs.rect.bottom()
+                && line.rect.left() > tabs.rect.right()
+        });
+        assert!(beside, "{word} is beside the band tabs");
+    }
+}
+
+/// Finding P1 (round 8): on a 1280 x 800 mouse screen a dynamics view
+/// follows the rule of the EQ: the compressor's Threshold, Ratio, Attack
+/// and Release sit beside the curve and its gain reduction, not below.
+#[test]
+fn a_short_mouse_window_puts_the_dynamics_controls_beside_the_curve() {
+    let (show, strip) = show_with(FxInstance::new(FX, FxKind::Compressor, Width::Mono));
+    let fake = FakeLink::new(show);
+    fake.set_meters(Some(METERS));
+    let mut ui = Harness::new(&fake);
+    ui.size = Vec2::new(1280.0, 800.0);
+    ui.frames(4);
+    let view = ui.app.view_mut();
+    view.select(strip);
+    view.insert = Some(0);
+    ui.open(Screen::Strip);
+    let painted = ui.frames(3);
+    let reduction = (painted.iter())
+        .find(|line| line.text == "Gain reduction" && line.shown)
+        .expect("the gain reduction shows");
+    for word in ["Threshold", "Ratio", "Attack", "Release"] {
+        let beside = (painted.iter()).any(|line| {
+            line.text == word
+                && line.shown
+                && line.rect.top() < reduction.rect.top()
+                && line.rect.left() > reduction.rect.right()
+        });
+        assert!(beside, "{word} is beside the curve");
+    }
+}

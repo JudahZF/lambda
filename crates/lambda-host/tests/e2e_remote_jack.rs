@@ -213,6 +213,10 @@ impl Rig {
             .recv_pairing_timeout(support::TIMEOUT)
             .expect("the server shows a pairing code");
         assert_eq!(prompt.client_name, "End to end");
+        // The operator gives the code full access in the prompt.
+        server
+            .set_pairing_access(lambda_protocol::Access::Full)
+            .unwrap();
         let link = RemoteLink::connect(address, Some(prompt.code), "End to end", &store).unwrap();
 
         let (mut client, run) = TestClient::hello(link);

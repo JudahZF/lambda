@@ -10,6 +10,10 @@
 #[cfg(target_arch = "wasm32")]
 mod connector;
 #[cfg(target_arch = "wasm32")]
+mod files;
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod heartbeat;
+#[cfg(target_arch = "wasm32")]
 mod link;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod pairing;
@@ -18,15 +22,27 @@ mod store;
 
 #[cfg(target_arch = "wasm32")]
 fn main() {
+    use lambda_ui::screens::personal::{groups_from_text, groups_text};
     use lambda_ui::{Connector, LambdaApp, Screen};
     use wasm_bindgen::JsCast;
 
-    /// The UI in the browser's frame loop.
-    struct WebApp(LambdaApp);
+    /// The UI in the browser's frame loop, and the touch mode and the
+    /// personal mix's groups (as text) that the browser keeps.
+    struct WebApp(LambdaApp, lambda_ui::TouchMode, String);
 
     impl eframe::App for WebApp {
         fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
             self.0.frame(ui);
+            let mode = self.0.touch_mode();
+            if mode != self.1 {
+                self.1 = mode;
+                store::save_touch(mode);
+            }
+            let groups = groups_text(self.0.send_groups());
+            if groups != self.2 {
+                store::save_groups(&groups);
+                self.2 = groups;
+            }
         }
     }
 
@@ -34,6 +50,10 @@ fn main() {
         return;
     };
     let host = window.location().host().unwrap_or_default();
+    // A tablet or a phone starts in touch sizes, before its first touch.
+    let touch_device = window.navigator().max_touch_points() > 0;
+    let touch = store::load_touch().unwrap_or_default();
+    let groups = store::load_groups();
     let Some(canvas) = window
         .document()
         .and_then(|document| document.get_element_by_id("lambda"))
@@ -57,14 +77,18 @@ fn main() {
                         Box::new(link::NoEngine)
                     };
                     let mut app = LambdaApp::new(&creation.egui_ctx, link, None)
-                        .with_connector(Box::new(connector));
+                        .with_connector(Box::new(connector))
+                        .with_files(Box::new(files::WebFiles::new(creation.egui_ctx.clone())));
                     let view = app.view_mut();
+                    view.touch = touch;
+                    view.touched = touch_device;
+                    view.personal.groups = groups_from_text(&groups);
                     if !paired {
                         view.screen = Screen::Connect;
                     }
                     view.connect.address.clone_from(&host);
                     view.connect.current = Some(host);
-                    Ok(Box::new(WebApp(app)))
+                    Ok(Box::new(WebApp(app, touch, groups)))
                 }),
             )
             .await;

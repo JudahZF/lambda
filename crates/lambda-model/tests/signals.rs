@@ -7,8 +7,8 @@
 mod example;
 
 use lambda_model::{
-    Edit, GeneratorKind, GeneratorParam, IoChannel, ModelError, ObjectRef, ParamRef, ParamSet,
-    ParamValue, Ramp, RecallScope, Setting, Show, Signal, TalkbackParam,
+    CueId, Edit, GeneratorKind, GeneratorParam, IoChannel, ModelError, ObjectRef, ParamRef,
+    ParamSet, ParamValue, Ramp, RecallScope, Setting, Show, Signal, TalkbackParam,
 };
 
 use example::*;
@@ -186,18 +186,23 @@ fn parameters_have_their_ranges() {
 }
 
 /// Dim acts while the Dim switch is on, or while talkback is on with its
-/// dim option set.
+/// dim option set, on the cue bus of the client that talks only.
 #[test]
 fn dim_acts_for_the_switch_or_for_talkback() {
     let mut show = signals();
-    assert!(!show.acting_dim());
+    assert!(!show.acting_dim(CueId::A, CueId::A));
     show.apply_sets(&[set(TALK_ON, ParamValue::Switch(true))])
         .unwrap();
-    assert!(show.acting_dim());
+    assert!(show.acting_dim(CueId::A, CueId::A));
+    assert!(
+        !show.acting_dim(CueId::A, CueId::B),
+        "the talker is on Cue B"
+    );
+    assert!(show.acting_dim(CueId::B, CueId::B));
     show.apply(&[Edit::SetTalkbackDim(false)]).unwrap();
-    assert!(!show.acting_dim());
+    assert!(!show.acting_dim(CueId::A, CueId::A));
     show.cue.dim = true;
-    assert!(show.acting_dim());
+    assert!(show.acting_dim(CueId::A, CueId::B));
 }
 
 /// A scene never stores or recalls the generator or talkback: a capture of
@@ -222,12 +227,14 @@ fn scenes_never_hold_the_signals() {
 
     let mut stored = show.clone();
     stored.scenes[0].scope = RecallScope::everything();
-    stored.scenes[0].values.push(Setting {
+    let mut body = stored.scene_content(&stored.scenes[0]).unwrap();
+    body.values.push(Setting {
         target: GEN_ON,
         value: ParamValue::Switch(true),
     });
+    (stored.scenes[0].body, stored.scenes[0].counts) = body.write(&mut stored.scene_data).unwrap();
     assert_eq!(
-        stored.validate(),
+        stored.check_scene_data(),
         Err(ModelError::NotSceneParam {
             scene: VERSE,
             target: GEN_ON,
@@ -236,8 +243,11 @@ fn scenes_never_hold_the_signals() {
 
     let mut scene = show.scenes[0].clone();
     scene.scope = RecallScope::everything();
-    scene.values = captured;
-    let plan = show.plan_recall(&scene);
+    let body = lambda_model::SceneContent {
+        values: captured,
+        ..lambda_model::SceneContent::default()
+    };
+    let plan = show.plan_recall(&scene, &body);
     assert!(
         (plan.start.iter().chain(&plan.end))
             .all(|set| !matches!(set.target, ParamRef::Generator(_) | ParamRef::Talkback(_)))

@@ -141,6 +141,9 @@ impl Node {
             compensation: None,
             renderers: Vec::new(),
             drivers: Vec::new(),
+            recovery: None,
+            recall: None,
+            surface: Vec::new(),
         }
     }
 
@@ -198,6 +201,7 @@ impl Node {
                     .push_back(EngineMessage::Capabilities(Box::new(capabilities)));
                 self.queue.push_back(EngineMessage::Host(Box::new(report)));
             }
+            ClientMessage::Ping => self.queue.push_back(EngineMessage::Pong),
             ClientMessage::Request(id, request) => {
                 if matches!(request, Request::Subscribe(_)) {
                     self.snapshots += 1;
@@ -1192,6 +1196,57 @@ fn release_states(node: &mut Node) {
     node.queue.extend(held);
 }
 
+/// Architecture section 8.8, "Ready" 1, for scenes: a delta and a snapshot
+/// hold scene heads only. The follower fetches each body, then the target
+/// table that the body names, and is not ready until it holds both; then
+/// it recalls the scene from its own store.
+#[test]
+fn a_follower_is_ready_only_with_every_scene_body() {
+    use lambda_model::{Ramp, RecallScope, SceneId};
+    use lambda_protocol::SceneRequest;
+
+    let pair = pair_with_a_channel();
+    pair.main().hold_states = true;
+    let id = SceneId::generate();
+    let store = Request::Scene(SceneRequest::Store {
+        id,
+        number: 1,
+        name: "Walk in".into(),
+        ramp: Ramp::ZERO,
+        scope: RecallScope::everything(),
+    });
+    assert!(matches!(
+        operator(&mut pair.main(), store),
+        Response::Committed(_)
+    ));
+    pair.settle();
+    assert_eq!(
+        pair.backup().not_ready(),
+        vec![NotReady::States(1)],
+        "the body"
+    );
+    release_states(&mut pair.main());
+    pair.main().hold_states = true;
+    pair.settle();
+    assert_eq!(
+        pair.backup().not_ready(),
+        vec![NotReady::States(1)],
+        "the table"
+    );
+    release_states(&mut pair.main());
+    pair.settle();
+    assert_eq!(pair.backup().not_ready(), Vec::new());
+    assert!(pair.synced());
+    let document = pair.backup().control.document();
+    assert_eq!(
+        document.scene_content(document.scene(id).unwrap()),
+        pair.main()
+            .control
+            .document()
+            .scene_content(document.scene(id).unwrap())
+    );
+}
+
 /// Review finding 2, the engine in control: a hand-over needs the other
 /// engine's status at the current revision. A status from before the last
 /// commit is stale, so the hand-over is refused until the follower has
@@ -1337,4 +1392,306 @@ fn changes_that_wait_for_a_state_have_a_bound_and_a_deadline() {
     pair.settle();
     pair.settle();
     assert!(pair.synced(), "a new snapshot brings it back");
+}
+
+/// Review findings: readiness compared only the FX kinds, so a backup
+/// without a plug-in of the show, with another version of it, or with it in
+/// quarantine was ready. Then it saw only a rack in fallback (one that
+/// starts or recovers also passes dry audio), it was not ready for ever for
+/// a placeholder that neither engine has, and ready with a plug-in that
+/// only it has. Each case of the rule, by name; a plug-in in no insert
+/// does not count; until the other engine's catalogue came, the follower
+/// is not synced.
+#[test]
+fn a_plugin_that_does_not_play_the_same_way_is_named() {
+    use lambda_dsp::Width;
+    use lambda_model::{Channel, ChannelId, FxId, FxInstance, PluginRef};
+    use lambda_protocol::{RackFault, RackReport, RackState, RuntimeKind};
+
+    let plugin = |class: &str, name: &str, version: &str| PluginRef {
+        class_id: class.into(),
+        name: name.into(),
+        version: version.into(),
+        ..PluginRef::default()
+    };
+    let [verb, comp, eq, gate, delay, ghost, only, spare] = [
+        ("A1", "Verb"),
+        ("B2", "Comp"),
+        ("C3", "Eq"),
+        ("D4", "Gate"),
+        ("E5", "Delay"),
+        ("F6", "Ghost"),
+        ("G7", "Only"),
+        ("H8", "Spare"),
+    ]
+    .map(|(class, name)| plugin(class, name, "1.0"));
+    let mut show = Show::new(
+        ShowId::generate(),
+        "Show",
+        SampleRate::Hz48000,
+        ClockSource::Tunnel,
+    );
+    let mut channel = Channel::new(ChannelId::generate(), "Vox", Width::Mono);
+    for reference in [&verb, &comp, &eq, &gate, &delay, &ghost, &only, &spare] {
+        let id = FxId::generate();
+        show.fx
+            .push(FxInstance::plugin(id, Width::Mono, reference.clone()));
+        // Spare is in no insert.
+        if reference != &spare {
+            let slot = channel.inserts.iter().position(Option::is_none).unwrap();
+            channel.inserts[slot] = Some(id);
+        }
+    }
+    show.channels.push(channel);
+    let fx = |index: usize| show.fx[index].id;
+    let rack = |fx: FxId, state: RackState| RackReport {
+        fx: vec![fx],
+        state,
+        misses: 0,
+        faults: 0,
+        fallbacks: 0,
+        replacements: 0,
+        latency: 0,
+        runtime: RuntimeKind::Linux,
+        time: None,
+        unmeasured: Vec::new(),
+        window_ns: 0,
+        costs: Vec::new(),
+        need_ns: 0,
+    };
+    // Neither engine has Ghost; only the leader has Verb and Spare; only
+    // this engine has Only; Comp differs; Eq is quarantined here, Gate
+    // starts here, Delay runs.
+    let leader = [
+        verb,
+        comp.clone(),
+        eq.clone(),
+        gate.clone(),
+        delay.clone(),
+        spare,
+    ];
+    let own = [plugin("B2", "Comp", "1.1"), eq, gate, delay, only];
+    let racks = [
+        rack(fx(1), RackState::Running),
+        rack(fx(2), RackState::Fallback(RackFault::Worker)),
+        rack(fx(3), RackState::Starting),
+        rack(fx(4), RackState::Running),
+        rack(fx(6), RackState::Running),
+    ];
+    assert_eq!(
+        super::follow::plugin_reasons(&show, &own, Some(&leader), &racks),
+        [
+            NotReady::PluginMissing("Verb".into()),
+            NotReady::PluginVersion {
+                name: "Comp".into(),
+                control: "1.0".into(),
+                own: "1.1".into()
+            },
+            NotReady::PluginFallback("Eq".into()),
+            NotReady::PluginFallback("Gate".into()),
+            NotReady::PluginOnlyHere("Only".into()),
+        ]
+    );
+    assert_eq!(
+        super::follow::plugin_reasons(&show, &own, None, &[]),
+        [NotReady::Syncing]
+    );
+}
+
+/// Finding R2: the backup takes over 6 s into a 10 s ramp of a recall on
+/// the main. The recall's delta brought the end of the ramp, so the backup
+/// opens the channel when the ramp ends, 4 s later, as the main would have.
+#[test]
+fn a_backup_that_takes_over_during_a_ramp_finishes_the_recall() {
+    use lambda_model::{ChannelParam, ParamRef, ParamSet, ParamValue, Ramp, RecallScope, SceneId};
+    use lambda_protocol::SceneRequest;
+
+    let pair = pair_with_a_channel();
+    let channel = pair.main().control.show().channels[0].id;
+    let mute = ParamRef::Channel(channel, ChannelParam::Mute);
+    let set = |on| {
+        Request::Set(vec![ParamSet {
+            target: mute,
+            value: ParamValue::Switch(on),
+            ramp: None,
+        }])
+    };
+    let id = SceneId::generate();
+    let store = SceneRequest::Store {
+        id,
+        number: 1,
+        name: "Open".into(),
+        ramp: Ramp::from_ms(10_000).unwrap(),
+        scope: RecallScope::everything(),
+    };
+    for request in [
+        set(false),
+        Request::Scene(store),
+        set(true),
+        Request::Scene(SceneRequest::Recall(id)),
+    ] {
+        let response = operator(&mut pair.main(), request);
+        assert!(matches!(response, Response::Committed(_)), "{response:?}");
+    }
+    pair.settle();
+    assert!(pair.synced());
+
+    pair.tick(Duration::from_secs(6));
+    pair.main().health.running = false;
+    pair.switch(Side::Backup);
+    pair.settle();
+    assert_eq!(pair.states(), (Following, InControl));
+    let tick = |after| {
+        pair.tick(after);
+        let mut backup = pair.backup();
+        let now = backup.now;
+        backup.control.tick(now, &mut Vec::new());
+        backup.control.show().param(&mute).unwrap().0
+    };
+    assert_eq!(tick(Duration::from_millis(3_900)), ParamValue::Switch(true));
+    assert_eq!(tick(Duration::from_millis(100)), ParamValue::Switch(false));
+}
+
+/// Review finding H5: talkback and solo in place solos that a remote
+/// client of the main held stayed on after a takeover: the backup replays
+/// the switches, but only the main knew the holder and released it when
+/// the client went. The promoted engine releases them at its next tick.
+#[test]
+fn a_takeover_releases_what_a_client_of_the_old_main_held() {
+    use lambda_model::TalkbackParam;
+    use lambda_model::{CueId, CueParam, ParamRef, ParamSet, ParamValue, Solo, StripRef};
+
+    let pair = pair_with_a_channel();
+    let strip = StripRef::Channel(pair.main().control.show().channels[0].id);
+    let set = |target, value| ParamSet {
+        target,
+        value,
+        ramp: None,
+    };
+    let held = Request::Set(vec![
+        set(
+            ParamRef::Talkback(TalkbackParam::On),
+            ParamValue::Switch(true),
+        ),
+        set(
+            ParamRef::cue_param(CueId::A, CueParam::SoloInPlace),
+            ParamValue::Switch(true),
+        ),
+        set(ParamRef::solo(CueId::A, strip), ParamValue::Solo(Solo::Pfl)),
+    ]);
+    assert!(matches!(
+        operator(&mut pair.main(), held),
+        Response::Committed(_)
+    ));
+    pair.settle();
+    assert!(pair.backup().control.show().talkback.on);
+
+    pair.main().health.running = false;
+    pair.switch(Side::Backup);
+    pair.settle();
+    assert_eq!(pair.states(), (Following, InControl));
+    {
+        let mut backup = pair.backup();
+        let (now, mut out) = (backup.now, Vec::new());
+        backup.control.tick(now, &mut out);
+        backup.deliver(out);
+    }
+    // The old main runs again and follows the backup.
+    pair.main().health.running = true;
+    pair.settle();
+    for node in [pair.backup(), pair.main()] {
+        let show = node.control.show();
+        assert!(!show.talkback.on, "talkback is off");
+        assert_eq!(show.solo(CueId::A, strip), Solo::Off);
+        assert!(show.cue_bus(CueId::A).solo_in_place, "still armed");
+    }
+}
+
+/// Review finding H7: a Play track that feeds the show is not protected:
+/// the follower does not play the leader's player. The engine in control
+/// names it in its redundancy report while its player holds a file, the
+/// follower repeats it, and it clears when the player is empty. Review
+/// finding X2: only what plays now counts, so the source B (soundcheck)
+/// patch of a channel on source A keeps a normal show quiet, and a
+/// recorder track is "Rec N".
+#[test]
+fn playback_that_the_pair_cannot_protect_is_named_while_it_holds() {
+    use lambda_model::{IoChannel, OutputPatch, OutputSource, SourceSide, VIRTUAL_BASE};
+    use lambda_protocol::{Player, ProtectionLimit, RecorderState};
+
+    let pair = pair_with_a_channel();
+    let mut show = pair.main().control.show().clone();
+    "Walk-in".clone_into(&mut show.channels[0].name);
+    let channel = show.channels[0].id;
+    show.channels[0].source = SourceSide::A;
+    show.patch.inputs.retain(|patch| patch.channel != channel);
+    show.patch.inputs.push(lambda_model::InputPatch {
+        channel,
+        side: lambda_model::SourceSide::A,
+        input: IoChannel(VIRTUAL_BASE),
+    });
+    let width = lambda_model::channel_count(show.channels[0].width);
+    let mut recorder = RecorderState {
+        player: Some(Player {
+            file: "walk-in.wav".into(),
+            tracks: 2,
+            frames: 48_000,
+            position: 0,
+            playing: true,
+            looping: false,
+            underruns: 0,
+            levels: Vec::new(),
+        }),
+        ..RecorderState::default()
+    };
+    let limits = |pair: &Pair| {
+        let backup = pair.backup().role.report().unwrap().limits;
+        assert_eq!(pair.main().role.report().unwrap().limits, backup);
+        backup
+    };
+
+    let playing = super::protection_limits(&show, Some(&recorder));
+    pair.main().role.set_limits(playing);
+    pair.settle();
+    assert_eq!(
+        limits(&pair),
+        [ProtectionLimit::Playback {
+            first: 1,
+            last: width,
+            feeds: "Walk-in".into(),
+            others: 0,
+        }]
+    );
+    let mut quiet = show.clone();
+    if let Some(patch) = quiet.patch.inputs.last_mut() {
+        patch.side = SourceSide::B;
+    }
+    assert_eq!(super::protection_limits(&quiet, Some(&recorder)), []);
+    quiet.channels[0].source = SourceSide::B;
+    assert_eq!(
+        super::protection_limits(&quiet, Some(&recorder)).len(),
+        1,
+        "on source B (virtual soundcheck) it plays"
+    );
+    quiet.channels[0].source = SourceSide::A;
+    quiet.patch.outputs.push(OutputPatch {
+        source: OutputSource::Tie(IoChannel(VIRTUAL_BASE + 2)),
+        output: IoChannel(VIRTUAL_BASE),
+        group: None,
+    });
+    assert_eq!(
+        super::protection_limits(&quiet, Some(&recorder)),
+        [ProtectionLimit::Playback {
+            first: 3,
+            last: 3,
+            feeds: "the tie line to Rec 1".into(),
+            others: 0,
+        }]
+    );
+    recorder.player = None;
+    pair.main()
+        .role
+        .set_limits(super::protection_limits(&show, Some(&recorder)));
+    pair.settle();
+    assert_eq!(limits(&pair), []);
 }

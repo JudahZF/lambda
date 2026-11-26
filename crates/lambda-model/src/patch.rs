@@ -1,19 +1,27 @@
 //! The patch: backend I/O channels to channel sources, and buses, the cue
-//! bus and channel direct outputs to output channels; and the output
-//! alignment groups.
+//! bus, channel direct outputs and tie lines (an input straight to an
+//! output) to output channels; and the output alignment groups.
 //!
 //! The I/O channels are those of the active backend: the channels of the
 //! local device, of the engine's Tunnel input and output endpoints, or of
-//! its AES67 inputs and outputs. A stereo object uses two I/O channels: the
+//! its AES67 inputs and outputs, and from [`VIRTUAL_BASE`] the host's
+//! player and recorder tracks. A stereo object uses two I/O channels: the
 //! patched one and the next.
 
 use minicbor::{Decode, Encode};
 
+use crate::cue::CueId;
 use crate::id::{AlignmentGroupId, BusId, ChannelId};
 use crate::strip::SourceSide;
 
-/// A 0-based input or output channel of the active backend. CDDL
-/// `io-channel`.
+/// The first I/O channel of the host's virtual devices. A PC host plays
+/// its player tracks into the inputs from here and records the outputs
+/// from here on its recorder tracks. The channels of the clock are below
+/// it: a backend has at most 128 channels each way.
+pub const VIRTUAL_BASE: u16 = 128;
+
+/// A 0-based input or output channel of the active backend, or from
+/// [`VIRTUAL_BASE`] of the host's virtual devices. CDDL `io-channel`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Encode, Decode)]
 #[cbor(transparent)]
 pub struct IoChannel(#[n(0)] pub u16);
@@ -42,9 +50,9 @@ pub enum OutputSource {
     /// A bus.
     #[n(0)]
     Bus(#[n(0)] BusId),
-    /// The cue bus (stereo).
+    /// A cue bus (stereo). Cue A is `[1]` in the document, as before Cue B.
     #[n(1)]
-    Cue,
+    Cue(#[cbor(n(0), skip_if = "crate::cue::is_cue_a")] CueId),
     /// The direct output of a channel, at the channel's width. It is never
     /// panned.
     #[n(2)]
@@ -56,6 +64,12 @@ pub enum OutputSource {
         #[n(1)]
         tap: DirectTap,
     },
+    /// A tie line: one engine input channel, mono and bit-exact, with no
+    /// channel, gain or processing between. It is outside output
+    /// compensation: it plays at the engine's minimum latency (one block),
+    /// whatever the alignment group of its output.
+    #[n(3)]
+    Tie(#[n(0)] IoChannel),
 }
 
 /// Where a channel direct output takes its signal. CDDL `direct-tap`.
@@ -78,7 +92,8 @@ impl DirectTap {
     pub const ALL: [Self; 3] = [Self::PreInsert, Self::PreFader, Self::PostFader];
 }
 
-/// An output fed by a bus, the cue bus or a channel. CDDL `output-patch`.
+/// An output fed by a bus, the cue bus, a channel or a tie line. CDDL
+/// `output-patch`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
 #[cbor(map)]
 pub struct OutputPatch {
