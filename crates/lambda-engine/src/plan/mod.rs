@@ -19,7 +19,10 @@
 //!   channel task runs: patch input (source A or B), trim, polarity,
 //!   alignment delay, inserts in order (bypass crossfades to the delayed dry
 //!   path), the strip fade, the pre-fader tap, mute, fader, post-fader tap,
-//!   pan or balance, meters.
+//!   pan or balance, meters. The members of an automix group run in one
+//!   task of their layer (`spec/dsp/automix.md`): each member up to its
+//!   inserts and its alignment pad, the group's detectors and sum, then
+//!   each member's gain (before the strip fade) and the rest of its strip.
 //! - Layers 1 to D: one layer per bus depth. Depth 1 holds the buses fed
 //!   only by channels (and buses with no source), depth 2 the buses fed by
 //!   depth-1 buses, and so on. A strip with a side-chain key runs at least
@@ -32,10 +35,11 @@
 //!   through a compensation delay so that all sources arrive aligned; then
 //!   the generator and talkback where it is their destination, at unity
 //!   with no delay. Then inserts, mute, fader, pan, taps and meters.
-//! - The last layer: parallel tasks. The cue task sums the cue bus (PFL or
-//!   AFL of the soloed strips, or its idle source; a PFL source after the
-//!   PFL trim), then runs mono, the cue level and dim; it exists only if
-//!   an output plays the cue bus. Each output task takes up to
+//! - The last layer: parallel tasks. A cue task (one for Cue A, one for
+//!   Cue B) sums its cue bus (PFL or AFL of the strips soloed on it, or its
+//!   idle source; a PFL source after the PFL trim), adds its external input,
+//!   then runs mono, the cue level, dim and the output delay; it exists only
+//!   if an output plays that cue bus. Each output task takes up to
 //!   [`OUTPUT_BATCH`] bus or direct entries of the output patch and delays
 //!   each signal by its output compensation.
 //! - After the pool, the lead assembles the output block
@@ -76,7 +80,7 @@
 //! - Channel direct outputs have channel width and never pan. Pre-insert
 //!   reads after trim, polarity and alignment; pre-fader reads after inserts;
 //!   post-fader reads after mute and fader, before pan.
-//! - The cue bus is stereo. A mono strip feeds both sides at its PFL tap;
+//! - A cue bus is stereo. A mono strip feeds both sides at its PFL tap;
 //!   channel AFL is the panned tap. Bus AFL and the idle source use the bus
 //!   output signal; a mono bus feeds both cue sides before pan.
 //! - A surround bus (LCR and up, `spec/dsp/base.md`, "Bus formats") has
@@ -112,14 +116,21 @@
 //! - Compensation does not cover the alignment delay: that is the
 //!   operator's deliberate offset. It is not part of the plan latency, and a
 //!   change to it does not compile.
-//! - A cue solo delay runs only while its strip is soloed; a new solo starts
-//!   with a clear delay, so it plays silence for its delay length first.
+//! - A cue solo delay runs only while its strip is soloed or fades out; a
+//!   new solo starts with a clear delay and fades in at its input, so it
+//!   plays silence for its delay length first, then rises.
+//! - Switches with no ramp of their own (source side, polarity, send tap,
+//!   follow pan, solo, key listen) fade over 5 ms (`spec/dsp/base.md`,
+//!   "Engine switches").
 //! - A side-chain key is delayed by the latency of the audio at its
 //!   instance less the latency of its tap. A tap with more latency than
 //!   the audio is used late; the plan reports it ([`Plan::key_lags`]). The
 //!   audio is never delayed for a key.
-//! - Key listen: the cue task plays the filtered key of one instance in
-//!   place of the solos ([`Plan::request_listen`]).
+//! - Key listen: the cue task of the asking client's cue bus plays the
+//!   filtered key of one instance in place of the solos
+//!   ([`Plan::request_listen`]).
+//! - Solo in place and input priority are not in a plan: the control
+//!   thread folds them into the mute and solo targets.
 //!
 //! Meters (architecture section 5.2): each plan has its meter cells
 //! ([`Meters`]) and its analyser slots, with the stereo meter slots of the
@@ -138,6 +149,7 @@
 //! holds the new plan until then.
 
 mod analyser;
+mod automix;
 mod buffer;
 mod build;
 mod layout;

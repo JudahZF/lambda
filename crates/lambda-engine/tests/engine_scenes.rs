@@ -9,8 +9,8 @@ use lambda_engine::offline::{Offline, OfflineConfig};
 use lambda_engine::plan::{BlockFrames, IoChannels, Planar};
 use lambda_model::{
     Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ClockSource, GroupSet,
-    InputPatch, IoChannel, OutputPatch, OutputSource, ParamGroup, Ramp, RecallScope, Scene,
-    SceneId, ScopeRule, Show, ShowId, SourceSide, StripSet, Tap,
+    InputPatch, IoChannel, OutputPatch, OutputSource, ParamGroup, Ramp, RecallScope, SceneId,
+    ScopeRule, Show, ShowId, SourceSide, StripSet, Tap,
 };
 use lambda_protocol::{Request, Response, SceneRequest};
 
@@ -55,8 +55,8 @@ fn show() -> (Show, SceneId) {
     }]);
     let scene = SceneId::generate();
     let ramp = Ramp::from_ms(200).unwrap();
-    show.scenes
-        .push(Scene::capture(&show, scene, 1, "Down", ramp, scope));
+    let down = show.capture_scene(scene, 1, "Down", ramp, scope).unwrap();
+    show.scenes.push(down);
     show.channels[0].fader_db = 0.0;
     show.validate().unwrap();
     (show, scene)

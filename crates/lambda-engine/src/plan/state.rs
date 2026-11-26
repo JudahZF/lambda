@@ -2,8 +2,9 @@
 //! constructor allocates (control thread); every other function is
 //! real-time safe.
 
-use std::sync::atomic::AtomicU32;
+use std::mem;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, AtomicU32};
 
 use atomic_refcell::AtomicRefCell;
 use std::ops::Range;
@@ -14,11 +15,12 @@ use lambda_dsp::base::{
 };
 use lambda_dsp::surround::{SurroundPan, fold};
 use lambda_dsp::{
-    BusFormat, Fx, KernelConfig, MAX_BUS_CHANNELS, ParamId, SampleRate, Width, flush_subnormal,
+    BusFormat, Crossfade, Fx, KernelConfig, MAX_BUS_CHANNELS, ParamId, SampleRate, Width,
+    flush_subnormal,
 };
 use lambda_model::{
-    Bus, BusSend, Channel, ChannelParam, CueBus, FxInstance, Position, Show, Solo, SourceSide,
-    StripRef, Tap,
+    Bus, BusSend, Channel, ChannelParam, CueBus, CueParam, FxInstance, ParamValue, Position, Show,
+    Solo, SourceSide, StripRef, Tap,
 };
 
 use super::Planar;
@@ -134,13 +136,15 @@ impl MuteGains {
 }
 
 /// The input stage of a strip: trim, polarity, and a delay per side. A
+/// polarity change crossfades over 5 ms (`spec/dsp/base.md`, "Engine
+/// switches"), so the sign passes through zero and does not step. A
 /// channel's delay is its alignment, before the inserts (up to 10 ms); a
 /// bus's delay is after the inserts (up to 680 ms). Both are the
 /// operator's offset, not compensated.
 #[derive(Debug)]
 pub(super) struct InputStage {
     pub(super) trim: GainStage,
-    pub(super) polarity: [Polarity; 2],
+    pub(super) polarity: [Crossfade<Polarity>; 2],
     /// The stereo mode and width of a stereo channel, after polarity and
     /// before the delay. `None` for a mono channel and a bus.
     pub(super) image: Option<StereoImage>,
@@ -162,7 +166,7 @@ impl InputStage {
         let samples = delay_samples(rate, delay_ms, max_ms);
         Self {
             trim: GainStage::new(rate, trim_db),
-            polarity: invert.map(polarity),
+            polarity: invert.map(|invert| Crossfade::new(polarity(invert), rate)),
             image: None,
             delay: (0..channels)
                 .map(|_| {
@@ -180,9 +184,28 @@ impl InputStage {
     pub(super) fn trim(&mut self, signal: &mut Planar) {
         linked_gain(signal, || self.trim.next_gain());
         let shared = signal.channels() > 2;
-        for (index, channel) in signal.iter_mut().enumerate() {
-            let side = if shared { 0 } else { index.min(1) };
-            self.polarity[side].process(channel);
+        let side_of = |index: usize| if shared { 0 } else { index.min(1) };
+        for (side, switch) in self.polarity.iter_mut().enumerate() {
+            if let Some(polarity) = switch.settled() {
+                for (index, channel) in signal.iter_mut().enumerate() {
+                    if side_of(index) == side {
+                        polarity.process(channel);
+                    }
+                }
+                continue;
+            }
+            for frame in 0..signal.frames() {
+                let blend = switch.advance();
+                for (index, channel) in signal.iter_mut().enumerate() {
+                    if side_of(index) == side {
+                        let sample = channel[frame];
+                        channel[frame] = blend.mix(|polarity| match polarity {
+                            Polarity::Normal => sample,
+                            Polarity::Inverted => -sample,
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -207,14 +230,17 @@ impl InputStage {
 /// by strip ID.
 #[derive(Debug)]
 pub(super) struct StripState {
-    /// The active source of a channel. A bus keeps A.
-    pub(super) source: SourceSide,
+    /// The source side of a channel. A change crossfades the old input
+    /// into the new one over 5 ms; an unpatched side is silence. A bus
+    /// keeps A.
+    pub(super) source: Crossfade<SourceSide>,
     pub(super) input: InputStage,
     pub(super) mute: Mute,
     pub(super) fader: GainStage,
     pub(super) pan: Pan,
     /// True if the post-fader sources of a stereo bus follow the sending
-    /// strip's pan. A channel and a mono bus keep true.
+    /// strip's pan. A channel and a mono bus keep true. Each source dips
+    /// for a change ([`Source::mix`]).
     pub(super) follow_pan: bool,
     pub(super) fade: StripFade,
 }
@@ -280,9 +306,9 @@ impl StripFade {
 
     /// Applies one block of the fade to the pre-fader signal and, while it
     /// follows, to the pre-insert tap, with the same gain on each frame.
-    /// `listen` (the key listen of an instance of the strip) follows it
-    /// too.
-    pub(super) fn apply(&mut self, taps: &mut Taps, mut listen: Option<&mut Planar>) {
+    /// `listens` (the key listens of instances of the strip, one per cue
+    /// bus) follow it too.
+    pub(super) fn apply(&mut self, taps: &mut Taps, mut listens: [Option<&mut Planar>; 2]) {
         if (self.ramp.settled()).is_some_and(|gain| gain.to_bits() == 1.0_f32.to_bits()) {
             self.pre_insert = false;
             return;
@@ -301,9 +327,14 @@ impl StripFade {
                     ramp.set_muted(false);
                 }
             }
-            for follower in [tap.as_deref_mut(), listen.as_deref_mut()]
-                .into_iter()
-                .flatten()
+            let [first, second] = &mut listens;
+            for follower in [
+                tap.as_deref_mut(),
+                first.as_deref_mut(),
+                second.as_deref_mut(),
+            ]
+            .into_iter()
+            .flatten()
             {
                 for side in follower.iter_mut() {
                     side[frame] = flush_subnormal(side[frame] * gain);
@@ -362,7 +393,7 @@ impl StripState {
         }
         let align = delay_samples(rate, channel.align_ms, MAX_ALIGNMENT_MS);
         let mut state = Self::base(rate, input, acting, channel.pan, rise(fade, align));
-        state.source = channel.source;
+        state.source = Crossfade::new(channel.source, rate);
         state
     }
 
@@ -402,7 +433,7 @@ impl StripState {
         panner.set_position(pan / 100.0);
         panner.reset();
         Self {
-            source: SourceSide::A,
+            source: Crossfade::new(SourceSide::A, rate),
             input,
             mute,
             fader: faded_gain(rate, acting.fader_db, rise.is_some()),
@@ -565,6 +596,20 @@ impl Insert {
         if !self.leaving {
             self.wet.set_gain_db(wet_db(bypass));
         }
+    }
+
+    /// Every kernel (one, or one per channel group of a surround bus), the
+    /// one with the largest gain reduction of the last block last. So the
+    /// last gives the instance's gain reduction, and a meter that keeps
+    /// its latest value reads the group that acts most.
+    pub(super) fn metered(&self) -> impl Iterator<Item = &Fx> {
+        let kernels = || self.fx.iter().chain(self.more.iter()).enumerate();
+        let worst = kernels()
+            .max_by(|(_, a), (_, b)| a.gain_reduction_db().total_cmp(&b.gain_reduction_db()))
+            .map(|(index, _)| index);
+        let others = kernels().filter(move |&(index, _)| Some(index) != worst);
+        let last = kernels().filter(move |&(index, _)| Some(index) == worst);
+        others.chain(last).map(|(_, kernel)| kernel)
     }
 
     /// Crosses to dry before the next plan, which has no place for the
@@ -776,14 +821,24 @@ impl KeyFeed {
     }
 }
 
-/// Key listen of a plan: the instance whose filtered key the cue bus plays
-/// in place of the solos.
+/// The key listen of one cue bus of a plan: the instance whose filtered key
+/// that cue bus plays in place of its solos. Each cue bus has its own, so
+/// two operators on two cue buses listen at the same time. Its cue task
+/// fades a listen in and out over 5 ms; the instance's strip writes the key
+/// until its fade-out ends. A request is a code: the FX index plus one, 0
+/// for none.
 #[derive(Debug)]
 pub(super) struct Listen {
-    /// The FX index plus one that the control thread asks for; 0 is none.
+    /// The code that the control thread asks for.
     requested: AtomicU32,
-    /// The FX index plus one that the lead latched for the running block.
+    /// The request that the lead latched for the running block.
+    wanted: AtomicU32,
+    /// The code whose strip writes its key in the running block. It takes
+    /// `wanted` when the listen before has faded out.
     running: AtomicU32,
+    /// True while the cue task holds the listen at zero, so that the lead
+    /// can change `running`.
+    quiet: AtomicBool,
     /// The filtered key of the block, stereo. The task of the instance's
     /// strip writes it; the cue task reads it in the last layer.
     pub(super) key: AtomicRefCell<Planar>,
@@ -793,7 +848,9 @@ impl Listen {
     pub(super) fn new(frames: usize) -> Self {
         Self {
             requested: AtomicU32::new(0),
+            wanted: AtomicU32::new(0),
             running: AtomicU32::new(0),
+            quiet: AtomicBool::new(true),
             key: AtomicRefCell::new(Planar::new(2, frames)),
         }
     }
@@ -805,16 +862,36 @@ impl Listen {
         self.requested.store(code, Relaxed);
     }
 
-    /// Latches the request for the next block. The lead calls it.
+    /// Latches the request for the next block. The instance that runs
+    /// changes only while the listen is quiet. The lead calls it.
     pub(super) fn latch(&self) {
-        self.running.store(self.requested.load(Relaxed), Relaxed);
+        let requested = self.requested.load(Relaxed);
+        self.wanted.store(requested, Relaxed);
+        if self.quiet.load(Relaxed) || self.running.load(Relaxed) == 0 {
+            self.running.store(requested, Relaxed);
+        }
     }
 
-    /// The FX index that the running block listens to.
+    /// The FX index whose strip writes its key in the running block.
     pub(super) fn running(&self) -> Option<usize> {
-        let code = self.running.load(Relaxed);
-        (code > 0).then(|| usize::try_from(code - 1).unwrap_or(usize::MAX))
+        fx_index(self.running.load(Relaxed))
     }
+
+    /// The FX index that the running block asks to hear.
+    pub(super) fn wanted(&self) -> Option<usize> {
+        fx_index(self.wanted.load(Relaxed))
+    }
+
+    /// Tells the lead whether the listen is at zero. The cue task calls it
+    /// after each block.
+    pub(super) fn set_quiet(&self, quiet: bool) {
+        self.quiet.store(quiet, Relaxed);
+    }
+}
+
+/// The FX index of a listen code: the index plus one, 0 for none.
+fn fx_index(code: u32) -> Option<usize> {
+    (code > 0).then(|| usize::try_from(code - 1).unwrap_or(usize::MAX))
 }
 
 /// One source of a bus: the send state and the compensation delay. It
@@ -822,9 +899,20 @@ impl Listen {
 #[derive(Debug)]
 pub(super) struct Source {
     pub(super) send: Send,
+    /// The route in use: the tap, and true if a post-fader tap follows the
+    /// sending strip's pan.
+    route: (Tap, bool),
+    /// The tap that the send asks for.
     tap: Tap,
     /// The send's on/off gate, after the delay.
     mute: Mute,
+    /// The route gate, after the delay (`spec/dsp/base.md`, "Engine
+    /// switches"). For a change of tap or follow pan it closes over 5 ms;
+    /// then the route changes and the delay starts empty, and the gate
+    /// opens over 5 ms once the delay is full.
+    switch: Mute,
+    /// Frames until the route gate opens: the delay of the new route.
+    hold: u32,
     /// The fade-in of a new source, at the input of its delay: the delay
     /// fills with silence and then the ramp, so the first sample that
     /// leaves it does not step, whatever the delay. Settled at unity
@@ -837,8 +925,6 @@ pub(super) struct Source {
     pre_insert: bool,
     /// The compensation of a post-fader and of a pre-fader tap, in frames.
     delays: [u32; 2],
-    /// Width of the previous tapped signal, for its right-side history.
-    channels: Option<usize>,
     /// One per channel of the tapped signal, at least two.
     delay: Box<[Compensation]>,
     /// The rules of a source into a surround bus, or of a surround source.
@@ -868,9 +954,9 @@ struct Wide {
 impl Source {
     /// The state of `send` from `plan`, settled at its show values. `from`
     /// is the sending strip's format, `channel` true for a channel with
-    /// its pan and position (follow pan), and `to` the bus format. With
-    /// `fade`, the level ramps up from off, and the input of the delay
-    /// fades up over 5 ms.
+    /// its pan and position (follow pan), `to` the bus format and
+    /// `follow_pan` the bus's switch. With `fade`, the level ramps up from
+    /// off, and the input of the delay fades up over 5 ms.
     #[allow(clippy::too_many_arguments, reason = "the facts of one source")]
     pub(super) fn new(
         rate: SampleRate,
@@ -881,6 +967,7 @@ impl Source {
         from: BusFormat,
         channel: Option<(f32, Position)>,
         to: BusFormat,
+        follow_pan: bool,
     ) -> Self {
         let mut state = Send::new(rate);
         state.gain = faded_gain(rate, send.level_db, fade);
@@ -910,13 +997,15 @@ impl Source {
         });
         let mut source = Self {
             send: state,
+            route: route(send.tap, follow_pan),
             tap: send.tap,
             mute,
+            switch: Mute::new(rate),
+            hold: 0,
             rise: rising(rate, fade),
             leaving: false,
             pre_insert: plan.pre_insert,
             delays: [plan.delay, plan.pre_delay],
-            channels: None,
             delay: (0..from.channels().max(2))
                 .map(|_| Compensation::new(rate, plan.capacity()))
                 .collect(),
@@ -935,17 +1024,42 @@ impl Source {
         self.select_delay();
     }
 
-    /// Sets the tap without clearing the common delay history. If the two
-    /// taps have different compensation, the delay crossfades.
+    /// Asks for `tap`. The send dips to it at the next block
+    /// ([`Source::mix`]).
     pub(super) fn set_tap(&mut self, tap: Tap) {
         self.tap = tap;
-        self.select_delay();
     }
 
+    /// Sets the delay of the route in use. A change crossfades.
     fn select_delay(&mut self) {
-        let frames = self.delays[usize::from(self.tap == Tap::PreFader)];
+        let frames = self.delays[usize::from(self.route.0 == Tap::PreFader)];
         for delay in &mut self.delay {
             delay.set(frames);
+        }
+    }
+
+    /// Moves the route toward the tap that the send asks for and the bus's
+    /// `follow_pan`, once per block: the route gate closes; once it is
+    /// shut, the route changes, the delay starts empty, and the gate opens
+    /// after the delay of the new route. So a change dips (5 ms down, the
+    /// fill, 5 ms up) and does not step between two signals.
+    fn follow_route(&mut self, follow_pan: bool) {
+        let wanted = route(self.tap, follow_pan);
+        if wanted == self.route {
+            if self.hold == 0 {
+                self.switch.set_muted(false);
+            }
+            return;
+        }
+        self.switch.set_muted(true);
+        if self.switch.settled() == Some(0.0) {
+            self.route = wanted;
+            self.select_delay();
+            self.delay.iter_mut().for_each(Compensation::reset);
+            self.hold = self.delays[usize::from(self.route.0 == Tap::PreFader)];
+            if self.hold == 0 {
+                self.switch.set_muted(false);
+            }
         }
     }
 
@@ -1011,6 +1125,8 @@ impl Source {
     /// - Into an LCR or surround bus, and from a surround bus: the tap
     ///   before pan, then the rules of `spec/dsp/base.md`, "Sends to a
     ///   surround bus".
+    ///
+    /// A change of tap or of `follow_pan` dips through the route gate.
     pub(super) fn mix(
         &mut self,
         from: &Taps,
@@ -1018,22 +1134,20 @@ impl Source {
         scratch: &mut Planar,
         bus: &mut Planar,
     ) {
+        self.follow_route(follow_pan);
+        let (tap, follows) = self.route;
         let stereo_bus = bus.channels() == 2;
-        let signal = match (self.tap, stereo_bus) {
+        let signal = match (tap, stereo_bus) {
             (Tap::PreFader, _) => match &from.pre_insert {
                 Some(pre_insert) if self.pre_insert => pre_insert,
                 _ => &from.pre,
             },
-            (Tap::PostFader, true) if follow_pan && from.panned.channels() == 2 => &from.panned,
+            (Tap::PostFader, true) if follows && from.panned.channels() == 2 => &from.panned,
             (Tap::PostFader, _) => &from.post,
         };
         let channels = signal.channels();
-        if self.channels.is_some_and(|previous| previous != channels) {
-            self.delay[1].reset();
-        }
-        self.channels = Some(channels);
         let mono_signal = channels == 1;
-        let before_mute = self.tap == Tap::PreFader;
+        let before_mute = tap == Tap::PreFader;
         scratch.fill(0.0);
         for (side, source) in scratch.iter_mut().zip(signal) {
             side.copy_from_slice(source);
@@ -1049,8 +1163,17 @@ impl Source {
         }
         // Keep the delay filled while off, and mix the complete fade-out.
         let mut audible = false;
+        let Self {
+            mute, switch, hold, ..
+        } = self;
         linked_gain(scratch, || {
-            let gain = self.mute.next_gain();
+            let gain = mute.next_gain() * switch.next_gain();
+            if *hold > 0 {
+                *hold -= 1;
+                if *hold == 0 {
+                    switch.set_muted(false);
+                }
+            }
             audible |= gain > 0.0;
             gain
         });
@@ -1058,7 +1181,7 @@ impl Source {
             return;
         }
         if let Some(wide) = &mut self.wide {
-            let follows = self.tap == Tap::PostFader && follow_pan && wide.channel;
+            let follows = follows && wide.channel;
             wide.mix(&mut self.send, scratch, channels, follows, bus);
             return;
         }
@@ -1191,6 +1314,12 @@ impl Wide {
     }
 }
 
+/// The route of a send at `tap` into a bus with `follow_pan`: the tap, and
+/// true if it is post-fader and follows the sending strip's pan.
+fn route(tap: Tap, follow_pan: bool) -> (Tap, bool) {
+    (tap, tap == Tap::PostFader && follow_pan)
+}
+
 /// Sets one position value (a position parameter, in model units) of
 /// `panner`.
 fn set_value(panner: &mut SurroundPan, param: ChannelParam, value: f32) {
@@ -1217,29 +1346,215 @@ fn set_position(panner: &mut SurroundPan, param: ChannelParam, position: Positio
     set_value(panner, param, value);
 }
 
-/// The cue bus: the solo state of every strip, the monitor stages, the bus
-/// and the compensation of each cue source.
+/// A cue bus: the solo source of every strip, the monitor stages, the bus,
+/// the idle source, the external input and the output delay. Every switch
+/// of it fades over 5 ms (`spec/dsp/base.md`, "Engine switches").
 #[derive(Debug)]
 pub(super) struct Cue {
     /// By strip index.
-    pub(super) solos: Box<[Solo]>,
+    pub(super) sources: Box<[CueSource]>,
     pub(super) level: GainStage,
     pub(super) monitor: Monitor,
     /// Stereo.
     pub(super) bus: Planar,
     /// Stereo work buffer for one delayed source.
     pub(super) scratch: Planar,
-    /// The solo compensation of each strip, by strip index. It runs only
-    /// while the strip is soloed.
-    pub(super) delays: Box<[CueDelay]>,
     /// The compensation of the idle source. It runs every block, so its
     /// history is ready when the last solo ends.
     pub(super) idle: CueDelay,
-    /// The gain of the solos and the idle source: zero at once while key
-    /// listen plays, and a 5 ms ramp up when it ends. It carries over, so
-    /// a listen that ends because its instance goes (faded with its strip)
-    /// fades back and does not cut.
+    /// The gain of the idle source, after its delay: down while a solo is
+    /// on or `idle_hold` counts, up otherwise. So the idle source and the
+    /// solos crossfade, and so does a change of the idle source.
+    pub(super) idle_gate: Mute,
+    /// Frames that the idle gate stays shut: while the plan before hands
+    /// over to a plan with another idle source, and in that plan until the
+    /// new source's delay is full.
+    pub(super) idle_hold: usize,
+    /// The gain of the solos and the idle source: down while key listen
+    /// is asked for, up when it is not.
     pub(super) normal: Mute,
+    /// The gain of the key listen: up while the listen that runs is asked
+    /// for, down when it is not. With `normal`, a listen crossfades in and
+    /// out. Both carry over, so a recompile does not restart them.
+    pub(super) listen: Mute,
+    pub(super) external: External,
+    /// The output delay of each side: the operator's offset, 0 to 680 ms,
+    /// that crossfades its taps over 5 ms on a change.
+    pub(super) delay: [AlignmentDelay; 2],
+}
+
+impl Cue {
+    /// Takes the ramps, gates, monitor stages, external input and output
+    /// delay of `old`, the same cue bus in the plan before, so a recompile
+    /// does not restart them. The sources and the idle delay carry by
+    /// strip ([`Plan::install`](super::Plan::install)). No allocation.
+    pub(super) fn take_over(&mut self, old: &mut Self) {
+        mem::swap(&mut self.level, &mut old.level);
+        mem::swap(&mut self.monitor, &mut old.monitor);
+        mem::swap(&mut self.normal, &mut old.normal);
+        mem::swap(&mut self.listen, &mut old.listen);
+        mem::swap(&mut self.idle_gate, &mut old.idle_gate);
+        mem::swap(&mut self.external, &mut old.external);
+        mem::swap(&mut self.delay, &mut old.delay);
+    }
+
+    /// Sets one monitor value. A value of the wrong kind, and the values
+    /// that act on the control side (solo in place, input priority), are
+    /// ignored. No allocation.
+    pub(super) fn set(&mut self, rate: SampleRate, param: CueParam, value: ParamValue) {
+        let monitor = &mut self.monitor;
+        match (param, value) {
+            (CueParam::Dim, ParamValue::Switch(on)) => monitor.set_dim(on),
+            (CueParam::DimLevel, ParamValue::Number(db)) => monitor.set_dim_db(db),
+            (CueParam::Mono, ParamValue::Switch(on)) => monitor.set_mono(on),
+            (CueParam::PflTrim, ParamValue::Number(db)) => monitor.set_pfl_trim(db),
+            (CueParam::Delay, ParamValue::Number(ms)) => {
+                let samples = delay_samples(rate, ms, MAX_BUS_DELAY_MS);
+                for delay in &mut self.delay {
+                    delay.set_delay_samples(samples);
+                }
+            }
+            (CueParam::ExternalLevel, ParamValue::Number(db)) => self.external.gain.set_gain_db(db),
+            (CueParam::ExternalOn, ParamValue::Switch(on)) => self.external.on.set_muted(!on),
+            _ => {}
+        }
+    }
+}
+
+/// The external input of a cue bus (a second console's cue, a comms feed,
+/// a reference player): two backend inputs through a level (the 10 ms gain
+/// ramp) and an on gate (the 5 ms mute ramp), summed into the bus after the
+/// key listen stage. Off, it costs one check.
+#[derive(Debug)]
+pub(super) struct External {
+    gain: GainStage,
+    on: Mute,
+}
+
+impl External {
+    /// The stages of `cue`, settled.
+    pub(super) fn new(rate: SampleRate, cue: &CueBus) -> Self {
+        let mut on = Mute::new(rate);
+        on.set_muted(!cue.external_on);
+        on.reset();
+        Self {
+            gain: GainStage::new(rate, cue.external_db),
+            on,
+        }
+    }
+
+    /// Adds the inputs `first` and `first + 1` of `input` to `bus`
+    /// (stereo), through `scratch`. No allocation.
+    pub(super) fn mix(
+        &mut self,
+        input: &Planar,
+        first: usize,
+        scratch: &mut Planar,
+        bus: &mut Planar,
+    ) {
+        if self.on.settled() == Some(0.0) {
+            return;
+        }
+        for (side, to) in scratch.iter_mut().enumerate() {
+            to.copy_from_slice(input.channel(first + side));
+        }
+        linked_gain(scratch, || self.gain.next_gain() * self.on.next_gain());
+        for (to, from) in bus.iter_mut().zip(scratch.iter()) {
+            sum_into(from, 1.0, to);
+        }
+    }
+}
+
+/// The cue source of one strip: its solo, the 5 ms gate at the input of
+/// its compensation delay, and the delay. A solo that starts clears the
+/// delay and fades in, so the delay fills with silence and then the ramp.
+/// A solo that ends fades out and runs until the delay holds only silence.
+/// A change between PFL and AFL fades out, changes the tap, and fades in.
+/// It carries over with its strip while its delay keeps its stages.
+#[derive(Debug)]
+pub(super) struct CueSource {
+    /// The solo that the show asks for.
+    pub(super) solo: Solo,
+    /// The solo whose tap feeds the delay: `solo`, once a change has faded
+    /// out.
+    playing: Solo,
+    gate: Mute,
+    /// Frames fed with the gate shut since a solo ended.
+    flushed: usize,
+    delay: CueDelay,
+}
+
+impl CueSource {
+    /// A source with `solo`, delayed by `frames`. With `fade`, a solo
+    /// starts from zero; without it (an engine start), it plays at once.
+    /// Allocates.
+    pub(super) fn new(rate: SampleRate, frames: u32, solo: Solo, fade: bool) -> Self {
+        Self {
+            solo,
+            playing: if fade { Solo::Off } else { solo },
+            gate: Mute::new(rate),
+            flushed: 0,
+            delay: CueDelay::new(rate, frames),
+        }
+    }
+
+    /// Sets the delay. A change crossfades.
+    pub(super) fn set(&mut self, frames: u32) {
+        self.delay.set(frames);
+    }
+
+    /// Moves toward `solo` at the start of a block of `frames`, and gives
+    /// the solo whose tap this block feeds, or `None` if the strip plays
+    /// nothing.
+    pub(super) fn begin(&mut self, frames: usize) -> Option<Solo> {
+        match (self.playing, self.solo) {
+            (Solo::Off, Solo::Off) => return None,
+            (Solo::Off, solo) => {
+                // The history is stale: start empty, from zero.
+                self.playing = solo;
+                self.delay.reset();
+                self.gate.set_muted(true);
+                self.gate.reset();
+                self.gate.set_muted(false);
+                self.flushed = 0;
+            }
+            (playing, solo) if playing == solo => {
+                self.gate.set_muted(false);
+                self.flushed = 0;
+            }
+            (_, solo) => {
+                self.gate.set_muted(true);
+                if self.gate.settled() == Some(0.0) {
+                    if solo != Solo::Off {
+                        self.playing = solo;
+                        self.gate.set_muted(false);
+                    } else if self.flushed > self.delay.capacity() {
+                        self.playing = Solo::Off;
+                        return None;
+                    } else {
+                        self.flushed += frames;
+                    }
+                }
+            }
+        }
+        Some(self.playing)
+    }
+
+    /// Writes one block of `signal`, the tap of the solo that
+    /// [`CueSource::begin`] gave, into `scratch` (stereo): through the PFL
+    /// trim for a PFL tap, the gate and the delay.
+    pub(super) fn process(&mut self, signal: &Planar, monitor: &Monitor, scratch: &mut Planar) {
+        let pfl = self.playing == Solo::Pfl;
+        let gate = &mut self.gate;
+        self.delay.process(signal, scratch, |input| {
+            if pfl {
+                monitor.trim_pfl(input);
+            }
+            if (gate.settled()).is_none_or(|gain| gain.to_bits() != 1.0_f32.to_bits()) {
+                linked_gain(input, || gate.next_gain());
+            }
+        });
+    }
 }
 
 /// The monitor stages of the cue bus (`spec/dsp/base.md`, "Engine signal
@@ -1313,7 +1628,7 @@ impl Monitor {
     }
 
     /// Applies the PFL trim of the block to one PFL source (stereo), in
-    /// place: nothing while it is settled at unity.
+    /// place, before its cue delay: nothing while it is settled at unity.
     pub(super) fn trim_pfl(&self, source: &mut Planar) {
         for side in source.iter_mut() {
             match self.pfl_settled {
@@ -1376,25 +1691,36 @@ impl CueDelay {
         self.0.iter_mut().for_each(Compensation::reset);
     }
 
-    /// Writes `signal` into `scratch` (stereo), delayed. A mono signal
-    /// feeds both sides; a surround signal its fold to stereo.
-    pub(super) fn process(&mut self, signal: &Planar, scratch: &mut Planar) {
+    /// The longest delay that the lines hold, in frames.
+    fn capacity(&self) -> usize {
+        self.0[0].capacity()
+    }
+
+    /// Writes `signal` into `scratch` (stereo), passes it through `shape`,
+    /// then delays it. A mono signal feeds both sides; a surround signal
+    /// its fold to stereo.
+    pub(super) fn process(
+        &mut self,
+        signal: &Planar,
+        scratch: &mut Planar,
+        shape: impl FnOnce(&mut Planar),
+    ) {
         if signal.channels() > 2 {
             // A surround bus plays its fold to stereo.
             fold_into(signal, scratch);
-            for (out, delay) in scratch.iter_mut().zip(&mut self.0) {
-                delay.process(out);
+        } else {
+            let mut sides = signal.iter();
+            let Some(left) = sides.next() else {
+                scratch.fill(0.0);
+                return;
+            };
+            let right = sides.next().unwrap_or(left);
+            for (out, side) in scratch.iter_mut().zip([left, right]) {
+                out.copy_from_slice(side);
             }
-            return;
         }
-        let mut sides = signal.iter();
-        let Some(left) = sides.next() else {
-            scratch.fill(0.0);
-            return;
-        };
-        let right = sides.next().unwrap_or(left);
-        for ((out, side), delay) in scratch.iter_mut().zip([left, right]).zip(&mut self.0) {
-            out.copy_from_slice(side);
+        shape(scratch);
+        for (out, delay) in scratch.iter_mut().zip(&mut self.0) {
             delay.process(out);
         }
     }
@@ -1451,6 +1777,14 @@ impl Compensation {
     /// Clears the delay lines and ends any crossfade.
     pub(super) fn reset(&mut self) {
         self.stages.iter_mut().for_each(AlignmentDelay::reset);
+    }
+
+    /// The longest delay that the stages hold, in frames.
+    fn capacity(&self) -> usize {
+        self.stages
+            .iter()
+            .map(AlignmentDelay::max_delay_samples)
+            .sum()
     }
 }
 
@@ -1583,78 +1917,129 @@ mod tests {
         }
     }
 
-    /// A tap change retains the common delay; on/off follows the 5 ms mute ramp.
-    #[test]
-    fn send_switches_keep_delay_history_and_ramp_on_off() {
-        let rate = SampleRate::Hz48000;
-        let mut send = Source::new(
-            rate,
+    /// The largest step between two adjacent samples.
+    fn max_step(samples: &[f32]) -> f32 {
+        samples
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).abs())
+            .fold(0.0, f32::max)
+    }
+
+    /// A send of `tap` from a mono strip into a bus of `to`, with 32 frames
+    /// of compensation, into a bus with `follow_pan`.
+    fn send(tap: Tap, to: BusFormat, follow_pan: bool) -> Source {
+        Source::new(
+            SampleRate::Hz48000,
             64,
-            &BusSend::new(BusId::generate(), Tap::PreFader),
+            &BusSend::new(BusId::generate(), tap),
             &plan(32),
             false,
             BusFormat::Mono,
             None,
-            BusFormat::Stereo,
-        );
+            to,
+            follow_pan,
+        )
+    }
+
+    /// `blocks` blocks of `send` from `taps` into a bus of `channels`, by
+    /// channel.
+    fn run(
+        send: &mut Source,
+        taps: &Taps,
+        follow_pan: bool,
+        channels: usize,
+        blocks: usize,
+    ) -> Vec<Vec<f32>> {
+        let mut scratch = Planar::new(2, 64);
+        let mut bus = Planar::new(channels, 64);
+        let mut out = vec![Vec::new(); channels];
+        for _ in 0..blocks {
+            bus.fill(0.0);
+            send.mix(taps, follow_pan, &mut scratch, &mut bus);
+            for (out, side) in out.iter_mut().zip(bus.iter()) {
+                out.extend_from_slice(side);
+            }
+        }
+        out
+    }
+
+    /// A tap change dips the send: it falls over 5 ms (240 frames), waits
+    /// for its delay to fill with the new tap and rises over 5 ms, with no
+    /// step between the two levels. On/off follows the 5 ms mute ramp and
+    /// keeps the delay filled while off.
+    #[test]
+    fn a_tap_change_dips_and_on_off_ramps() {
+        let mut send = send(Tap::PreFader, BusFormat::Mono, true);
         let mut taps = Taps::new(1, 64, false, true);
         taps.pre.fill(1.0);
-        taps.post.fill(1.0);
-        let mut scratch = Planar::new(2, 64);
-        let mut bus = Planar::new(1, 64);
-        send.mix(&taps, true, &mut scratch, &mut bus);
-        assert_eq!(bus.channel(0)[0].to_bits(), 0.0_f32.to_bits());
+        taps.post.fill(0.5);
+        let settled = run(&mut send, &taps, true, 1, 2);
+        assert_eq!(settled[0][127].to_bits(), 1.0_f32.to_bits());
         send.set_tap(Tap::PostFader);
-        bus.fill(0.0);
-        send.mix(&taps, true, &mut scratch, &mut bus);
-        assert!(
-            bus.channel(0)
-                .iter()
-                .all(|sample| sample.to_bits() == 1.0_f32.to_bits())
-        );
+        let dip = &run(&mut send, &taps, true, 1, 12)[0];
+        assert!(max_step(dip) <= 1.0 / 240.0 + 1e-6, "{}", max_step(dip));
+        assert!(dip.contains(&0.0), "the send passes through silence");
+        assert_eq!(dip[dip.len() - 1].to_bits(), 0.5_f32.to_bits());
+
         send.set_on(false);
-        let mut fade = Vec::new();
-        for _ in 0..4 {
-            bus.fill(0.0);
-            send.mix(&taps, true, &mut scratch, &mut bus);
-            fade.extend_from_slice(bus.channel(0));
-        }
-        assert!(fade[0] > 0.99 && fade[0] < 1.0);
+        let fade = &run(&mut send, &taps, true, 1, 4)[0];
+        assert!(fade[0] > 0.495 && fade[0] < 0.5);
         assert!(fade.windows(2).all(|pair| pair[0] >= pair[1]));
         assert_eq!(fade[239].to_bits(), 0.0_f32.to_bits());
         // Inputs remain in the delay while off. Turning on must not add 32 frames of silence.
         send.set_on(true);
-        bus.fill(0.0);
-        send.mix(&taps, true, &mut scratch, &mut bus);
-        assert!(bus.channel(0)[0] > 0.0 && bus.channel(0)[0] < 0.01);
-        assert!(bus.channel(0).windows(2).all(|pair| pair[0] < pair[1]));
+        let rise = &run(&mut send, &taps, true, 1, 1)[0];
+        assert!(rise[0] > 0.0 && rise[0] < 0.01);
+        assert!(rise.windows(2).all(|pair| pair[0] < pair[1]));
     }
 
-    /// Mono pre-fader to stereo post-fader clears only the new right-side history.
+    /// On a 5.1 bus a limiter runs one kernel per channel group. Heavy
+    /// limiting on the centre alone gives the instance's gain reduction,
+    /// though the first group (L/R) is silent.
     #[test]
-    fn tap_width_changes_keep_the_left_delay() {
-        let rate = SampleRate::Hz48000;
-        let mut send = Source::new(
-            rate,
-            64,
-            &BusSend::new(BusId::generate(), Tap::PreFader),
-            &plan(32),
-            false,
-            BusFormat::Mono,
-            None,
-            BusFormat::Stereo,
+    fn surround_gain_reduction_reads_every_group() {
+        let mut limiter = FxInstance::new(
+            lambda_model::FxId::generate(),
+            lambda_dsp::FxKind::Limiter,
+            Width::Stereo,
         );
+        limiter.params.0.insert(ParamId(1), 12.0);
+        let mut insert = Insert::new(
+            SampleRate::Hz48000,
+            64,
+            &limiter,
+            BusFormat::Surround51,
+            false,
+        );
+        let mut signal = Planar::new(6, 64);
+        for _ in 0..8 {
+            signal.fill(0.0);
+            signal.channel_mut(2).fill(0.9);
+            insert.process(&mut signal, None, None);
+        }
+        let first = insert.fx.as_ref().map(Fx::gain_reduction_db);
+        assert_eq!(first, Some(0.0), "L and R are silent");
+        let reduction = insert.metered().last().map(Fx::gain_reduction_db);
+        assert!(reduction.is_some_and(|db| db > 6.0), "{reduction:?}");
+    }
+
+    /// A follow pan change on a stereo bus dips the post-fader send of a
+    /// mono strip from the panned tap (hard left) to the tap before pan
+    /// with the send's centre pan, with no step on either side.
+    #[test]
+    fn a_follow_pan_change_dips_the_send() {
+        let mut send = send(Tap::PostFader, BusFormat::Stereo, true);
         let mut taps = Taps::new(1, 64, false, true);
-        taps.pre.fill(1.0);
-        taps.panned.fill(1.0);
-        let mut scratch = Planar::new(2, 64);
-        let mut bus = Planar::new(2, 64);
-        send.mix(&taps, true, &mut scratch, &mut bus);
-        send.set_tap(Tap::PostFader);
-        bus.fill(0.0);
-        send.mix(&taps, true, &mut scratch, &mut bus);
-        assert_eq!(bus.channel(0)[0].to_bits(), 1.0_f32.to_bits());
-        assert_eq!(bus.channel(1)[0].to_bits(), 0.0_f32.to_bits());
-        assert_eq!(bus.channel(1)[32].to_bits(), 1.0_f32.to_bits());
+        taps.post.fill(1.0);
+        taps.panned.channel_mut(0).fill(1.0);
+        let settled = run(&mut send, &taps, true, 2, 2);
+        assert_eq!(settled[0][127].to_bits(), 1.0_f32.to_bits());
+        assert_eq!(settled[1][127].to_bits(), 0.0_f32.to_bits());
+        let dip = run(&mut send, &taps, false, 2, 12);
+        let centre = lambda_dsp::base::pan_gains(0.0)[0];
+        for side in &dip {
+            assert!(max_step(side) <= 1.0 / 240.0 + 1e-6, "{}", max_step(side));
+            assert_eq!(side[side.len() - 1].to_bits(), centre.to_bits());
+        }
     }
 }

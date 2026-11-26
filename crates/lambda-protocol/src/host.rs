@@ -59,6 +59,10 @@ pub struct HostReport {
     /// their true state. Absent: none.
     #[cbor(n(10), default, skip_if = "Vec::is_empty")]
     pub preamps: Vec<PreampReport>,
+    /// Key 11: the state of each unit of the Mackie Control surface, left
+    /// to right. Absent: the settings name no surface.
+    #[cbor(n(11), default, skip_if = "Vec::is_empty")]
+    pub surface: Vec<SurfaceState>,
     /// Key 30: the gain compensation of the engine inputs. Absent: no
     /// input has an offset and no compensation came late.
     #[n(30)]
@@ -71,6 +75,63 @@ pub struct HostReport {
     /// none.
     #[cbor(n(61), default, skip_if = "Vec::is_empty")]
     pub drivers: Vec<DriverReport>,
+    /// Key 80: the stored running show did not load at the host's start,
+    /// and what runs in its place. It stays until a client dismisses it
+    /// ([`crate::HostRequest::DismissRecovery`]). Absent: none.
+    #[n(80)]
+    pub recovery: Option<ShowRecovery>,
+    /// Key 81: the last ramped recall did not apply all of its end
+    /// values. It stays until the next recall, its undo or a show load.
+    /// Absent: none.
+    #[n(81)]
+    pub recall: Option<RecallFault>,
+}
+
+/// A ramped scene recall that did not apply some of its end values (the
+/// switches and other values that change when the ramp ends): the show
+/// changed during the ramp so that they no longer hold (a new range, or a
+/// tap change whose new plan the engine does not admit now). The recall
+/// applied every other value, and the pointers name the scene. CDDL
+/// `recall-fault`.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+#[cbor(map)]
+pub struct RecallFault {
+    /// Key 0: the recalled scene. Absent: the undo of a recall.
+    #[n(0)]
+    pub scene: Option<lambda_model::SceneId>,
+    /// Key 1: the values that did not change, as the scene holds them.
+    #[n(1)]
+    pub sets: Vec<lambda_model::ParamSet>,
+    /// Key 2: the scene's MIDI and OSC messages that the host could not
+    /// send, each in words (`MIDI to Lights: the port is not open`).
+    /// Absent while empty.
+    #[cbor(n(2), default, skip_if = "Vec::is_empty")]
+    pub unsent: Vec<String>,
+}
+
+/// The running show of the last run did not load at the host's start. The
+/// host moved each file that did not load aside, never deleted it, and runs
+/// the newest autosave generation that loaded, or a new empty show. CDDL
+/// `show-recovery`.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct ShowRecovery {
+    /// Key 0: why the running show did not load.
+    #[n(0)]
+    pub reason: String,
+    /// Key 1: where each file that did not load is now, the running show
+    /// first. Empty: the host could not move it.
+    #[n(1)]
+    pub moved: Vec<String>,
+    /// Key 2: the autosave generation that runs now. Absent: the running
+    /// show of the last run, or a new empty show (see `moved`).
+    #[n(2)]
+    pub generation: Option<u8>,
+    /// Key 3: the scenes whose stored values were lost (a body that is
+    /// missing or damaged): each recalls nothing until the operator
+    /// updates it. Absent: none.
+    #[cbor(n(3), default, skip_if = "Vec::is_empty")]
+    pub lost_scenes: Vec<lambda_model::SceneId>,
 }
 
 /// The Windows plug-in VM of a host. CDDL `vm-report`.
@@ -168,6 +229,72 @@ pub struct RedundancyReport {
     /// the engine follows.
     #[n(5)]
     pub lost: Option<u32>,
+    /// Key 6: audio of the engine in control that the pair cannot
+    /// protect, as the engine in control reports it (an engine that
+    /// follows repeats its last report). Absent: none.
+    #[cbor(n(6), default, skip_if = "Vec::is_empty")]
+    pub limits: Vec<ProtectionLimit>,
+}
+
+/// Audio of the engine in control that a takeover would change: the other
+/// engine cannot play it. A warning beside readiness, never a not-ready
+/// reason: a takeover on a fault must still happen. CDDL
+/// `protection-limit`.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(flat)]
+pub enum ProtectionLimit {
+    /// The show reads player tracks while the player of the engine in
+    /// control holds a file. The other engine's player does not play it.
+    #[n(0)]
+    Playback {
+        /// The first track of the first use, from 1.
+        #[n(0)]
+        first: u16,
+        /// Its last track.
+        #[n(1)]
+        last: u16,
+        /// What it feeds, by name: a channel, a tie line, a cue bus's
+        /// external input or talkback.
+        #[n(2)]
+        feeds: String,
+        /// How many other uses read player tracks.
+        #[n(3)]
+        others: u16,
+    },
+    /// A recording runs on the engine in control, into this file once it
+    /// is open. Its take stops at a takeover.
+    #[n(1)]
+    Recording(#[n(0)] Option<String>),
+}
+
+impl ProtectionLimit {
+    /// The limit in words, as Setup, the top bar and the hand-over show
+    /// it: "Playback is not protected: Play 1-2 feeds Walk-in".
+    pub fn words(&self) -> String {
+        match self {
+            Self::Playback {
+                first,
+                last,
+                feeds,
+                others,
+            } => {
+                let tracks = if first == last {
+                    format!("Play {first}")
+                } else {
+                    format!("Play {first}-{last}")
+                };
+                let more = match others {
+                    0 => String::new(),
+                    n => format!(" (+{n} more)"),
+                };
+                format!("Playback is not protected: {tracks} feeds {feeds}{more}")
+            }
+            Self::Recording(file) => format!(
+                "Recording is not protected: {} stops at a takeover",
+                file.as_deref().unwrap_or("the take")
+            ),
+        }
+    }
 }
 
 /// The side of a Tunnel protected group (Tunnel `protect-role`): which of
@@ -226,7 +353,8 @@ pub enum NotReady {
     /// this reason. It takes a new snapshot later.
     #[n(2)]
     Diverged(#[n(0)] String),
-    /// The two engines do not run the same FX kinds and plug-ins.
+    /// The two engines do not run the same FX kinds. Plug-ins have their
+    /// own reasons, by name.
     #[n(3)]
     Inventory,
     /// The declared latencies differ, in samples.
@@ -262,6 +390,33 @@ pub enum NotReady {
         #[n(2)]
         own: u32,
     },
+    /// This engine does not have a plug-in that the show uses, by name: its
+    /// insert would pass dry audio after a takeover.
+    #[n(80)]
+    PluginMissing(#[n(0)] String),
+    /// Both engines have a plug-in that the show uses, and it passes dry
+    /// audio on this engine, by name: its rack starts or recovers, is in
+    /// quarantine, its worker failed, or it has no runtime.
+    #[n(81)]
+    PluginFallback(#[n(0)] String),
+    /// This engine runs another version of a plug-in that the show uses.
+    #[n(82)]
+    PluginVersion {
+        /// The plug-in name.
+        #[n(0)]
+        name: String,
+        /// The version on the engine in control.
+        #[n(1)]
+        control: String,
+        /// The version on this engine.
+        #[n(2)]
+        own: String,
+    },
+    /// Only this engine has a plug-in that the show uses, by name: the
+    /// engine in control passes dry audio there, so a takeover would
+    /// change the sound.
+    #[n(83)]
+    PluginOnlyHere(#[n(0)] String),
 }
 
 /// The state of the engine's clock. CDDL `clock-report`.
@@ -296,6 +451,77 @@ pub enum HostFault {
     /// The engine did not start, for this reason. The host tries again.
     #[n(2)]
     Start(#[n(0)] String),
+}
+
+/// The most extender units of a Mackie Control surface: 32 faders with the
+/// main unit.
+pub const MAX_EXTENDERS: usize = 3;
+
+/// A Mackie Control (MCU) surface: a motor fader surface such as the
+/// Mackie MCU, Behringer X-Touch or iCON in Mackie Control mode, with its
+/// extenders. HUI is not supported. CDDL `surface-settings`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Encode, Decode)]
+#[cbor(map)]
+pub struct SurfaceSettings {
+    /// Key 0: the units from left to right: one main unit and at most
+    /// [`MAX_EXTENDERS`] extenders, on either side of it. One bank runs
+    /// across them.
+    #[n(0)]
+    pub units: Vec<SurfaceUnit>,
+    /// Key 1: what the Rec buttons do. Absent: off.
+    #[cbor(n(1), default)]
+    pub rec: RecButton,
+}
+
+/// One unit of a Mackie Control surface on its MIDI port pair. CDDL
+/// `surface-unit`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Encode, Decode)]
+#[cbor(map)]
+pub struct SurfaceUnit {
+    /// Key 0: the MIDI input of the unit, by exact port name.
+    #[n(0)]
+    pub input: String,
+    /// Key 1: the MIDI output to the unit, by exact port name.
+    #[n(1)]
+    pub output: String,
+    /// Key 2: true for an extender (Mackie Control XT: 8 strips, no
+    /// master section); false for the main unit.
+    #[cbor(n(2), default, skip_if = "std::ops::Not::not")]
+    pub extender: bool,
+}
+
+/// What the Rec buttons of a surface do. Operators expect record arm, which
+/// Lambda does not have, so by default they do nothing. CDDL `rec-button`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Encode, Decode)]
+#[cbor(index_only)]
+pub enum RecButton {
+    /// Nothing; the lamp stays off.
+    #[default]
+    #[n(0)]
+    Off,
+    /// A press switches a channel that has a source B patch between source
+    /// A and B; its lamp is lit on B. A channel without a B patch does
+    /// nothing.
+    #[n(1)]
+    Source,
+}
+
+/// The state of one unit of the Mackie Control surface. CDDL
+/// `surface-state`.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(flat)]
+pub enum SurfaceState {
+    /// Both ports are open and the surface answers.
+    #[n(0)]
+    Connected,
+    /// Both ports are open, and the surface sent nothing since they
+    /// opened, or stopped answering the host's device query. It is off, or
+    /// not in Mackie Control mode.
+    #[n(1)]
+    NoAnswer,
+    /// This port is missing or not unique. The host tries it again.
+    #[n(2)]
+    PortLost(#[n(0)] String),
 }
 
 /// The state of the MIDI ports or the OSC listener. CDDL `input-report`.
@@ -380,6 +606,9 @@ pub struct HostSettings {
     /// values, by name. Absent: none, and no driver runs.
     #[cbor(n(24), default, skip_if = "Vec::is_empty")]
     pub drivers: Vec<DriverSettings>,
+    /// Key 15: the Mackie Control surface. Absent: none.
+    #[n(15)]
+    pub surface: Option<SurfaceSettings>,
 }
 
 /// The plug-in rack limits of a host: the qualification table in use and

@@ -1,6 +1,9 @@
 //! The engine link in a browser: a WebSocket to `wss://ADDRESS/pair` or
 //! `/control`. It pairs, inserts the saved token in the hello, and opens
-//! again after a link loss, as `lambda-client`'s `Connection` does.
+//! again after a link loss, as `lambda-client`'s `Connection` does. On
+//! `/control` it pings the engine and takes the link as lost when nothing
+//! comes for [`SILENCE_LIMIT_MS`] ([`Heartbeat`]): a browser closes a dead
+//! socket only after minutes.
 //!
 //! The socket's handlers run from the browser's event loop. They only
 //! change the shared state; [`EngineLink::poll`], on the UI frame, drops a
@@ -17,6 +20,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use web_sys::{BinaryType, MessageEvent, WebSocket};
 
+use crate::heartbeat::{Beat, Heartbeat, SILENCE_LIMIT_MS};
 use crate::pairing::{self, Reply};
 use crate::store;
 
@@ -66,6 +70,8 @@ struct Shared {
     retry_at: Option<f64>,
     backoff: f64,
     socket: Option<Socket>,
+    /// The link check, while the link is connected on `/control`.
+    heartbeat: Option<Heartbeat>,
     ctx: egui::Context,
 }
 
@@ -83,6 +89,28 @@ impl Shared {
     fn send(&self, bytes: &[u8]) -> Result<(), LinkClosed> {
         let socket = self.socket.as_ref().ok_or(LinkClosed)?;
         socket.ws.send_with_u8_array(bytes).map_err(|_| LinkClosed)
+    }
+
+    /// The link closed or went silent: it opens again after the backoff.
+    /// Before it ever connected, it fails.
+    fn lost(&mut self) {
+        self.closed = true;
+        self.heartbeat = None;
+        if self.failure.is_some() {
+            self.state = LinkState::Disconnected;
+        } else if self.connected {
+            self.state = LinkState::Connecting;
+            self.retry_at = Some(js_sys::Date::now() + self.backoff);
+            // The UI frame opens the link again; make sure one comes.
+            self.ctx
+                .request_repaint_after(std::time::Duration::from_secs_f64(self.backoff / 1000.0));
+            self.backoff = (self.backoff * 2.0).min(RECONNECT_MAX_MS);
+        } else {
+            // The browser gives no reason: no engine, or a certificate that
+            // the browser does not trust.
+            self.fail(ConnectError::Unreachable);
+        }
+        self.ctx.request_repaint();
     }
 }
 
@@ -109,6 +137,7 @@ impl WebLink {
             retry_at: None,
             backoff: RECONNECT_FIRST_MS,
             socket: None,
+            heartbeat: None,
             ctx: ctx.clone(),
         }));
         connect(&shared);
@@ -140,7 +169,7 @@ fn connect(shared: &Rc<RefCell<Shared>>) {
     };
     let close = {
         let shared = Rc::clone(shared);
-        Closure::<dyn FnMut()>::new(move || closed(&mut shared.borrow_mut()))
+        Closure::<dyn FnMut()>::new(move || shared.borrow_mut().lost())
     };
     ws.set_onopen(Some(open.as_ref().unchecked_ref()));
     ws.set_onmessage(Some(message.as_ref().unchecked_ref()));
@@ -166,6 +195,7 @@ fn opened(this: &mut Shared) {
             this.state = LinkState::Connected;
             this.connected = true;
             this.backoff = RECONNECT_FIRST_MS;
+            this.heartbeat = Some(Heartbeat::new(js_sys::Date::now()));
         }
     }
     this.ctx.request_repaint();
@@ -196,35 +226,24 @@ fn received(this: &mut Shared, event: &MessageEvent) {
                     this.phase = Phase::Control;
                     this.state = LinkState::Connected;
                     this.connected = true;
+                    this.heartbeat = Some(Heartbeat::new(js_sys::Date::now()));
                 }
             }
             Ok(Reply::Failed(error)) | Err(error) => this.fail(error),
         },
         Phase::Control => match cbor::decode::<EngineMessage>(&bytes) {
-            // The engine served this client, so it speaks the same version.
-            Ok(message) if this.inbox.len() < INBOX => this.inbox.push_back(message),
+            Ok(message) if this.inbox.len() < INBOX => {
+                if let Some(heartbeat) = &mut this.heartbeat {
+                    heartbeat.heard(js_sys::Date::now());
+                }
+                // A pong only shows that the link lives.
+                if !matches!(message, EngineMessage::Pong) {
+                    this.inbox.push_back(message);
+                }
+            }
             Ok(_) => this.fail(ConnectError::Closed),
             Err(_) => this.fail(ConnectError::Protocol),
         },
-    }
-    this.ctx.request_repaint();
-}
-
-fn closed(this: &mut Shared) {
-    this.closed = true;
-    if this.failure.is_some() {
-        this.state = LinkState::Disconnected;
-    } else if this.connected {
-        this.state = LinkState::Connecting;
-        this.retry_at = Some(js_sys::Date::now() + this.backoff);
-        // The UI frame opens the link again; make sure one comes.
-        this.ctx
-            .request_repaint_after(std::time::Duration::from_secs_f64(this.backoff / 1000.0));
-        this.backoff = (this.backoff * 2.0).min(RECONNECT_MAX_MS);
-    } else {
-        // The browser gives no reason: no engine, or a certificate that
-        // the browser does not trust.
-        this.fail(ConnectError::Unreachable);
     }
     this.ctx.request_repaint();
 }
@@ -244,6 +263,24 @@ impl EngineLink for WebLink {
     fn poll(&mut self) -> Option<EngineMessage> {
         let reopen = {
             let mut this = self.0.borrow_mut();
+            let now = js_sys::Date::now();
+            match this.heartbeat.as_mut().map(|heartbeat| heartbeat.beat(now)) {
+                Some(Beat::Ping) => {
+                    if this.send(&cbor::encode(&ClientMessage::Ping)).is_err() {
+                        this.lost();
+                    }
+                }
+                Some(Beat::Lost) => this.lost(),
+                Some(Beat::Wait) | None => {}
+            }
+            if this.heartbeat.is_some() {
+                // The check runs on the UI frame: one must come before the
+                // limit, also while the UI is idle.
+                this.ctx
+                    .request_repaint_after(std::time::Duration::from_secs_f64(
+                        SILENCE_LIMIT_MS / 4_000.0,
+                    ));
+            }
             if this.closed {
                 this.socket = None;
                 this.closed = false;

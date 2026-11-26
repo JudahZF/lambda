@@ -197,6 +197,11 @@ pub struct PluginLive {
     /// engine keeps.
     #[n(4)]
     pub refused: Option<StateRefusal>,
+    /// Key 5: the parameters whose value the engine could not read from the
+    /// running plug-in after its retries. The show does not know them, so a
+    /// scene does not store them. Absent while none.
+    #[cbor(n(5), default, skip_if = "Vec::is_empty")]
+    pub unread: Vec<PluginParamId>,
 }
 
 /// Why the engine refused a plug-in state. CDDL `state-refusal`.

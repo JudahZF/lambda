@@ -5,10 +5,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lambda_model::{
-    Change, ClockSource, DirectTap, Edit, FxId, LoudnessTap, MAX_LOUDNESS_TAPS, MAX_PAYLOAD_BYTES,
-    MAX_PLUGIN_STATE_BYTES, MAX_SHOW_STATE_BYTES, MAX_STREAM_CHANNELS, ModelError, ObjectRef,
-    OutputSource, PacketTime, ParamRef, ParamSet, ParamValue, PluginState, Ramp, SendParam, Show,
-    ShowId, Starter, StateHash, StateRef, StripRef, TalkbackParam,
+    Change, ClockSource, CueId, CueParam, DirectTap, Edit, FxId, LoudnessTap, MAX_LOUDNESS_TAPS,
+    MAX_PAYLOAD_BYTES, MAX_PLUGIN_STATE_BYTES, MAX_SHOW_STATE_BYTES, MAX_STREAM_CHANNELS,
+    ModelError, ObjectRef, OutputSource, PacketTime, ParamRef, ParamSet, ParamValue, PluginState,
+    PreampValue, Ramp, SendParam, Show, ShowId, Solo, SourceSide, Starter, StateHash, StateRef,
+    StripRef, TalkbackParam,
 };
 use lambda_protocol::{
     Accepted, Aes67Support, Aes67Telemetry, Backend, Budget, Capabilities, Chunk, ClientHello,
@@ -17,9 +18,10 @@ use lambda_protocol::{
     MeterSupport, PROTOCOL_VERSION, PluginRequest, PresetRequest, RackReport, Reason, Refusal,
     RefusalReason, Rejected, Request, Response, Revision, RunId, SPECTRUM_BANDS, ShowRequest,
     Spectrum, SpectrumTap, StateMode, StateRefusal, Subscribe, Subscribed, TapLimit, Telemetry,
+    Transaction,
 };
 
-use self::scenes::UndoRecord;
+use self::scenes::RecallEnd;
 use super::groups;
 use super::history::History;
 use super::loudness::Metered;
@@ -29,7 +31,8 @@ use super::{ClientId, METER_INTERVAL, Origin, Outgoing, Restart, TELEMETRY_INTER
 use crate::cost::{self, Admission, BUS_PROFILES, CostModel, Policy};
 use crate::engine::{EngineConfig, FxKinds};
 use crate::plan::{
-    Layout, METER_TAPS, MeterSource, ParamRecord, Plan, PlanConfig, PlanId, SPECTRUM_TAPS,
+    IoChannels, Layout, METER_TAPS, MeterSource, ParamRecord, Plan, PlanConfig, PlanId,
+    SPECTRUM_TAPS,
 };
 use crate::rack::RackConfig;
 use crate::runtime::RuntimeLink;
@@ -39,6 +42,12 @@ use crate::store::{Autosave, PresetStore, ShowStore, States, StoreError, Upload}
 /// or the edits that it carries: the message, response and delta envelopes.
 const ENVELOPE_BYTES: usize = 64;
 
+/// The most bytes that the reference to a recall state adds to a delta or a
+/// subscription's answer (key and `state-ref`: a 32-byte hash and a size).
+/// The state itself goes by reference, so a recall of any size adds no
+/// more to a message.
+pub(crate) const RECALL_REF_BYTES: usize = 48;
+
 /// The most bytes that one new parameter key adds to the show: a plug-in
 /// parameter ID and its value in single precision, with room for a longer
 /// map header.
@@ -46,7 +55,7 @@ const NEW_VALUE_BYTES: usize = 16;
 
 /// The most bytes of all partial uploads of all clients together, by their
 /// declared totals: one show and two states (architecture section 6).
-pub const UPLOAD_BYTES: u64 = 160 * 1024 * 1024;
+pub const UPLOAD_BYTES: u64 = 288 * 1024 * 1024;
 
 /// How long an upload may wait for its next chunk. Then it expires and
 /// its bytes go.
@@ -72,9 +81,9 @@ impl Default for Limits {
 
 /// What a change makes of the show, for the message guard.
 enum After<'a> {
-    /// A new structure: the show after it, and the edits of its delta
-    /// (none for a whole show: the snapshot is the larger one).
-    Structure(&'a Show, &'a [Edit]),
+    /// A new structure: the show after it, and the edits and sets of its
+    /// delta (none for a whole show: the snapshot is the larger one).
+    Structure(&'a Show, &'a [Edit], &'a [ParamSet]),
     /// Parameter sets on the running show.
     Values(&'a [ParamSet]),
 }
@@ -83,6 +92,23 @@ enum After<'a> {
 /// the bound on the snapshot after it. Only the guard makes one, and every
 /// commit takes one, so no path commits around the guard.
 struct Fits(usize);
+
+/// Where a change of edits and sets comes from: what it checks, what it
+/// adds, and how it answers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    /// A client's `Transaction` or `Changes` request: its sets fan out to
+    /// gang members and take the solo rule; a scene body that it names is
+    /// checked. It answers `Accepted`.
+    Client,
+    /// A change that the engine in control committed: it applies as it
+    /// came, with no fan-out and no solo rule (they are in it), and with
+    /// the checks of a client's change. It answers `Accepted`.
+    Leader,
+    /// The engine's own change: a recall, a saved plug-in state, a rename.
+    /// It commits as it is. It answers `Committed`.
+    Engine,
+}
 
 /// What one client receives.
 #[derive(Debug, Default)]
@@ -94,9 +120,12 @@ struct Client {
     state: bool,
     meters: Vec<StripRef>,
     telemetry: bool,
+    /// The show or the preset file that the client uploads.
     upload: Transfer,
     /// The plug-in state that the client uploads.
     state_upload: Transfer,
+    /// The preset file that the client exports.
+    export: Export,
     /// FX detail meters, sorted.
     fx: Vec<FxId>,
     cue: bool,
@@ -104,6 +133,9 @@ struct Client {
     spectrum: Option<SpectrumTap>,
     /// The instance whose key the client listens to.
     listen: Option<FxId>,
+    /// The cue bus of the client: its cue meter, key listen, clear solo
+    /// and talkback dim act on it.
+    cue_bus: CueId,
     /// True for the meters of the metered taps.
     loudness: bool,
     /// The metered tap whose goniometer the client wants.
@@ -136,12 +168,18 @@ impl Transfer {
     }
 }
 
-/// What a client uploads.
+/// What a client uploads. A show and a preset file share one slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UploadKind {
     Show,
     State,
+    Presets,
 }
+
+/// The preset file of a client's export, built at offset 0 and read chunk
+/// by chunk, so a change of the store during the export does not mix two
+/// files. `None`: the whole user library.
+type Export = Option<(Option<lambda_model::PresetId>, Vec<u8>)>;
 
 impl Client {
     /// True if the client gets meter frames.
@@ -156,6 +194,15 @@ impl Client {
     }
 }
 
+/// What a change holds before it runs ([`EngineControl::hold`]).
+struct Held {
+    /// The talkback holder before the change.
+    talker: Talker,
+    /// The solo switches of the change: the cue bus and strip, and true
+    /// for on.
+    solos: Vec<((CueId, StripRef), bool)>,
+}
+
 /// Who holds talkback on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Talker {
@@ -168,6 +215,10 @@ enum Talker {
 }
 
 /// The engine's control side. It owns the show and may allocate and do storage I/O.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each bool is one independent fact: AES67, a commit, output meters, following"
+)]
 pub struct EngineControl {
     engine: EngineId,
     run: RunId,
@@ -183,12 +234,17 @@ pub struct EngineControl {
     policy: Policy,
     costs: CostModel,
     backends: Vec<Backend>,
+    /// The clock's own channels at the start ([`cost::clock_io`]): the
+    /// runtime has I/O rings for them, and admission refuses a patch below
+    /// `VIRTUAL_BASE` outside them.
+    clock_io: IoChannels,
     link: RuntimeLink,
     /// Keeps every plan alive until the lead returns it.
     plans: VecDeque<Arc<Plan>>,
     /// Full plan rings never lose a committed graph. Retry in order.
     pending_plans: VecDeque<Arc<Plan>>,
-    /// The revision that each plan not yet installed commits, oldest first
+    /// For each plan not yet installed, oldest first, the revision that the
+    /// audio side runs until it installs: the revision when it was compiled
     /// ([`EngineControl::installed_revision`]).
     plan_revisions: VecDeque<(PlanId, Revision)>,
     next_plan: PlanId,
@@ -200,6 +256,7 @@ pub struct EngineControl {
     clients: HashMap<ClientId, Client>,
     local_upload: Transfer,
     local_state_upload: Transfer,
+    local_export: Export,
     /// The bytes of the plug-in states that the show names, and of recent
     /// ones. The show holds them by reference.
     states: States,
@@ -213,13 +270,42 @@ pub struct EngineControl {
     waiting: Vec<ParamRecord>,
     /// Input gain records that wait to go to the lead.
     gains: input_gains::InputGains,
-    recall_ends: Vec<(Instant, Vec<ParamSet>)>,
-    /// What the last recall changed, for Undo. In memory only.
-    undo: Option<UndoRecord>,
+    /// The ends of the recall ramps that run, each at its time. An engine
+    /// that follows holds the leader's and applies none of them.
+    recall_ends: Vec<RecallEnd>,
+    /// True around the commit of a recall or of its end: its delta names
+    /// the recall state after it.
+    recall_changed: bool,
+    /// The members of the DCAs that the change on its way removes, from the
+    /// show before it: the commit ends their glides.
+    removed_members: Vec<StripRef>,
+    /// The end values of the last ramped recall that did not apply, for
+    /// the host report ([`EngineControl::recall_fault`]).
+    recall_fault: Option<lambda_protocol::RecallFault>,
+    /// The host report holds `recall_fault` as it is now.
+    fault_published: bool,
+    /// The strips that glide to the membership of a recall, or hold their
+    /// mute for its ramp.
+    glides: groups::Glides,
+    /// What the last recall changed, for Undo. Not in the show; the engine
+    /// in control sends it to the engine that follows.
+    undo: Option<lambda_protocol::UndoRecord>,
     store: Option<ShowStore>,
     /// The presets of the store, or the factory presets alone.
     presets: PresetStore,
     autosave: Option<Autosave>,
+    /// The show requests whose jobs run on the storage thread.
+    jobs: show_jobs::ShowJobs,
+    /// The scene captures that run on the storage thread, by ticket.
+    captures: HashMap<crate::store::Ticket, scene_jobs::CaptureWait>,
+    /// The sends of recalled scenes that the host has not taken yet.
+    /// Each with the scene's number at the recall.
+    scene_sends: Vec<(lambda_model::SceneId, u16, Vec<scene_jobs::QueuedSend>)>,
+    /// The messages that a full queue dropped, by scene (with its number
+    /// at the recall), for the recall fault at the next take.
+    dropped_sends: Vec<(lambda_model::SceneId, u16, usize)>,
+    /// The running show instance, for the late completions of jobs.
+    instance: show_jobs::ShowInstance,
     storage_failures: u64,
     last_storage_attempt: Option<Instant>,
     last_meters: Option<Instant>,
@@ -240,17 +326,28 @@ pub struct EngineControl {
     analyser: Analyser,
     /// The meters of the metered taps of the show.
     metered: Metered,
-    /// The key listen of the first client in client order that asks.
-    listen: Option<FxId>,
+    /// The key listen of each cue bus, by [`CueId::index`]: that of the
+    /// first client in client order on that cue bus that asks.
+    listens: [Option<FxId>; 2],
     /// Who holds talkback on. The holder's disconnect turns it off.
     talker: Talker,
+    /// The client that turned each solo on, by cue bus and strip.
+    soloists: HashMap<(CueId, StripRef), ClientId>,
+    /// The solos of clients that went while solo in place was armed on
+    /// their cue bus: the next tick turns them off.
+    released: Vec<(CueId, StripRef)>,
     /// Why the engine did not keep the last state of each plug-in that it
     /// refused, for the plug-in's live state.
     refused_states: HashMap<FxId, StateRefusal>,
+    /// This engine follows the engine in control of its protected group
+    /// ([`EngineControl::set_following`]): its show changes only by
+    /// [`EngineControl::follow`].
+    following: bool,
 }
 
 impl EngineControl {
     /// Makes the control side with the first plan already installed.
+    #[allow(clippy::too_many_lines, reason = "one line for each field")]
     pub(crate) fn new(
         config: EngineConfig,
         mut show: Show,
@@ -258,6 +355,7 @@ impl EngineControl {
         plan: Arc<Plan>,
         admission: Admission,
         unadmitted: Option<Vec<Reason>>,
+        clock_io: IoChannels,
     ) -> Self {
         let (autosave, storage_failures) = match config
             .store
@@ -270,13 +368,21 @@ impl EngineControl {
         };
         let next_plan = PlanId(plan.id().0 + 1);
         // The undo record does not survive a restart, and a start never
-        // plays a tone or opens talkback (the first plan starts both off).
+        // plays a tone, opens talkback (the first plan starts both off) or
+        // mutes the mix for solo in place. A start returns to live inputs
+        // from a virtual soundcheck: nobody may be there to hear playback.
         show.pointers.undo = false;
         show.generator.on = false;
         show.talkback.on = false;
+        show.cue.solo_in_place = false;
+        show.cue_b.solo_in_place = false;
+        show.end_soundcheck();
         let mut states = States::default();
         for state in show.states_mut() {
             states.take(state);
+        }
+        for bytes in show.scene_data.take().into_values() {
+            states.keep(bytes);
         }
         states.retain(&show);
         let bound = lambda_model::cbor::wide_len(&show);
@@ -294,6 +400,7 @@ impl EngineControl {
             policy: config.policy,
             costs: config.costs,
             backends: config.backends,
+            clock_io,
             link,
             plans: VecDeque::from([plan]),
             pending_plans: VecDeque::new(),
@@ -305,6 +412,7 @@ impl EngineControl {
             clients: HashMap::new(),
             local_upload: Transfer::Idle,
             local_state_upload: Transfer::Idle,
+            local_export: None,
             states,
             bound,
             limits: Limits::default(),
@@ -312,6 +420,11 @@ impl EngineControl {
             waiting: Vec::new(),
             gains: input_gains::InputGains::default(),
             recall_ends: Vec::new(),
+            recall_changed: false,
+            removed_members: Vec::new(),
+            recall_fault: None,
+            fault_published: false,
+            glides: groups::Glides::default(),
             presets: config
                 .store
                 .as_ref()
@@ -320,6 +433,11 @@ impl EngineControl {
             undo: None,
             store: config.store,
             autosave,
+            jobs: show_jobs::ShowJobs::default(),
+            captures: HashMap::new(),
+            scene_sends: Vec::new(),
+            dropped_sends: Vec::new(),
+            instance: show_jobs::ShowInstance::default(),
             storage_failures,
             last_storage_attempt: None,
             last_meters: None,
@@ -336,9 +454,12 @@ impl EngineControl {
             spectrum_wanted: 0,
             analyser: Analyser::new(config.plan.rate),
             metered: Metered::new(config.plan.rate),
-            listen: None,
+            listens: [None; 2],
             talker: Talker::Nobody,
+            soloists: HashMap::new(),
+            released: Vec::new(),
             refused_states: HashMap::new(),
+            following: false,
         };
         // The show's metered taps run from the start, with no client.
         control.sync_metered();
@@ -434,6 +555,7 @@ impl EngineControl {
             }),
             groups: (self.plans.back())
                 .map_or_else(Vec::new, |plan| plan.group_latencies(self.receive_delay())),
+            automix: self.fx.runs_automix(),
         }
     }
 
@@ -443,12 +565,18 @@ impl EngineControl {
     }
 
     /// The show document: the show with its plug-in states' bytes attached
-    /// (architecture section 6), for a file or for the next engine of a new
-    /// session. [`EngineControl::show`] holds the states by reference.
+    /// and its scene data filled (architecture section 6), for a file or
+    /// for the next engine of a new session. [`EngineControl::show`] holds
+    /// the states and the scene bodies by reference.
     pub fn document(&self) -> Show {
         let mut document = self.show.clone();
         for state in document.states_mut() {
             self.states.attach(state);
+        }
+        for reference in self.states.scene_names(&self.show) {
+            if let Some(bytes) = self.states.bytes(&reference) {
+                document.scene_data.put(reference, Arc::clone(bytes));
+            }
         }
         document
     }
@@ -458,6 +586,13 @@ impl EngineControl {
     /// show load clears them. The control side always keeps the real show.
     pub fn unadmitted(&self) -> Option<&[Reason]> {
         self.unadmitted.as_deref()
+    }
+
+    /// The end values of the last ramped recall that did not apply: the
+    /// show changed during the ramp. It lasts until the next recall, its
+    /// undo or a show load.
+    pub fn recall_fault(&self) -> Option<&lambda_protocol::RecallFault> {
+        self.recall_fault.as_ref()
     }
 
     /// Why the host must start a new engine, or `None`. A committed rate
@@ -472,8 +607,8 @@ impl EngineControl {
         self.revision
     }
 
-    /// The newest revision that the audio side runs: the revision before
-    /// the oldest plan that the lead has not installed yet, or
+    /// The newest revision that the audio side runs: the revision when the
+    /// oldest plan that the lead has not installed yet was compiled, or
     /// [`EngineControl::revision`] if it runs the newest plan (a parameter
     /// record reaches the audio at the next block). A plan with a strip
     /// fade installs some milliseconds after its commit (architecture
@@ -490,9 +625,7 @@ impl EngineControl {
         let installed = counters.installed;
         (self.plan_revisions.iter())
             .find(|&&(plan, _)| plan > installed)
-            .map_or(self.revision, |&(_, revision)| {
-                Revision(revision.0.saturating_sub(1))
-            })
+            .map_or(self.revision, |&(_, revision)| revision)
     }
 
     /// The run ID, new at each engine start.
@@ -544,6 +677,32 @@ impl EngineControl {
             .saturating_add(self.autosave.as_ref().map_or(0, Autosave::failures))
     }
 
+    /// Sends the acting fader and mute of each strip in `strips`, which no
+    /// longer glides or holds.
+    fn send_acting(&mut self, strips: &[StripRef], now: Instant) {
+        if strips.is_empty() {
+            return;
+        }
+        for &strip in strips {
+            let current = |show: &Show, target: &ParamRef| self.current(show, target, now);
+            let fader = ParamValue::Number(groups::acting_fader(&self.show, strip, &current));
+            self.queue_record(groups::gain_param(strip, true), fader, now);
+        }
+        self.send_mutes(strips.to_vec(), now);
+    }
+
+    /// Sends the acting mute of each strip in `strips`, whose hold ended.
+    fn send_mutes(&mut self, strips: Vec<StripRef>, now: Instant) {
+        if strips.is_empty() {
+            return;
+        }
+        for strip in strips {
+            let muted = ParamValue::Switch(self.show.acting_mute(strip));
+            self.queue_record(groups::gain_param(strip, false), muted, now);
+        }
+        self.send_params();
+    }
+
     /// Handles a request. The host sends the response before the ordered `out` list.
     pub fn handle(
         &mut self,
@@ -553,40 +712,53 @@ impl EngineControl {
         out: &mut Vec<Outgoing>,
     ) -> Response {
         match request {
-            Request::Subscribe(subscribe) => self.subscribe(from, subscribe, out),
+            Request::Subscribe(subscribe) => self.subscribe(from, subscribe, now, out),
             Request::Transaction(transaction) => {
-                if transaction.base < self.structural || transaction.base > self.revision {
-                    return Response::Stale(self.revision);
-                }
-                // A host tells an operator's phantom power action by its own
-                // transaction (architecture 8.10).
-                if let Err(error) = lambda_model::check_phantom_alone(&transaction.edits) {
-                    return self.invalid(error);
-                }
-                // A client names states by reference, after an upload.
-                let mut edits = transaction.edits;
-                if (edits.iter_mut())
-                    .any(|edit| edit.states_mut().any(|state| state.bytes().is_some()))
-                {
-                    return Response::Failed(Failure::Unsupported);
-                }
-                self.edits(edits, now, out, true)
+                self.transaction(transaction, Vec::new(), now, out)
             }
-            Request::Set(sets) => {
-                let talk = sets
-                    .iter()
-                    .rev()
-                    .find_map(|set| match (set.target, set.value) {
-                        (ParamRef::Talkback(TalkbackParam::On), ParamValue::Switch(on)) => Some(on),
-                        _ => None,
-                    });
-                let response = self.sets(sets, now, out);
-                if let (Some(on), Response::Committed(_)) = (talk, &response) {
-                    self.talker = match from {
-                        Origin::Client(client) if on => Talker::Client(client),
-                        _ => Talker::Nobody,
-                    };
+            // Start switches only what its preview showed. A Start while
+            // the mode is on changes nothing, so it needs no check.
+            Request::Soundcheck(true, shown)
+                if !self.show.soundcheck.is_on() && shown != self.show.soundcheck_preview() =>
+            {
+                Response::Failed(Failure::PatchChanged)
+            }
+            Request::Soundcheck(on, _) => {
+                let change = if on {
+                    self.show.soundcheck_start()
+                } else {
+                    self.show.soundcheck_return()
+                };
+                let response = match change {
+                    // The engine's own change: no gang fan-out, no solo rule.
+                    Some((edits, sets)) => self.change(edits, sets, now, out, Source::Engine),
+                    None => Response::Committed(self.revision),
+                };
+                if self.show.soundcheck.is_on() {
+                    self.drop_waiting_sources(now, out);
                 }
+                // The answer names the last revision: the drop may commit
+                // one more.
+                match response {
+                    Response::Committed(_) => Response::Committed(self.revision),
+                    other => other,
+                }
+            }
+            Request::AllSources(side) => self.all_sources(side, now, out),
+            Request::Changes { transaction, sets } => {
+                let held = self.hold(from, &sets);
+                let response = self.transaction(transaction, sets, now, out);
+                self.follow_holders(from, held, &response);
+                response
+            }
+            Request::Set(mut sets) => {
+                let held = self.hold(from, &sets);
+                // Only a request fans out to gang members: a recall, its
+                // undo and the engine's own sets do not.
+                let linked = self.show.gang_sets(&sets);
+                sets.extend(linked);
+                let response = self.sets(sets, now, out);
+                self.follow_holders(from, held, &response);
                 response
             }
             Request::Show(request) => self.show_request(from, request, now, out),
@@ -597,9 +769,9 @@ impl EngineControl {
             Request::HandOver | Request::Peer(_) => Response::Failed(Failure::NotProtected),
             // The host answers these; an engine alone has no host.
             Request::Host(_) => Response::Failed(Failure::Unsupported),
-            Request::Preset(request) => self.preset_request(request),
+            Request::Preset(request) => self.preset_request(from, request, now),
             Request::ClearSolo => {
-                let sets = self.show.clear_solo();
+                let sets = self.show.clear_solo(self.cue_of(from));
                 if sets.is_empty() {
                     Response::Committed(self.revision)
                 } else {
@@ -623,19 +795,149 @@ impl EngineControl {
     /// Applies a change that another engine committed: an engine of a
     /// protected group follows the engine in control this way
     /// (architecture section 8.8). Edits and a show need admission here; a
-    /// show replaces the running show as a show load does. The change commits as a new revision of this engine
-    /// and goes to its own subscribers.
-    pub fn follow(&mut self, change: Change, now: Instant, out: &mut Vec<Outgoing>) -> Response {
-        match change {
-            Change::Edits(edits) => self.edits(edits, now, out, true),
-            Change::Sets(sets) => self.sets(sets, now, out),
-            Change::Show(show) => self.install_show(*show, now, out),
+    /// show replaces the running show as a show load does. The change
+    /// applies as it came, with no gang fan-out and no solo rule (the
+    /// engine in control put them in it), and commits as one new revision
+    /// of this engine, which goes to its own subscribers: a combined
+    /// change stays one step.
+    ///
+    /// `recall` names the recall state that came with the change, in this
+    /// engine's store (the follower fetched it as it fetches a scene
+    /// body), and when it came: it takes the place of this engine's own
+    /// (section 8.8, "Recalls"). A whole show installs with it as one value
+    /// ([`EngineControl::install_show`]). Another change meets it before
+    /// it applies, so the change's gains meet its glides and holds and the
+    /// commit gives a new hold its basis as on the engine in control; a
+    /// refused change puts this engine's state back. After a commit, each
+    /// strip that held or glided before and does not now, or no longer
+    /// holds as it did, gets its acting values, and a change that cleared
+    /// the undo flag drops the undo record.
+    pub fn follow(
+        &mut self,
+        change: Change,
+        recall: Option<(StateRef, Instant)>,
+        now: Instant,
+        out: &mut Vec<Outgoing>,
+    ) -> Response {
+        let state = match recall {
+            Some((reference, at)) => {
+                let bytes = self.states.bytes(&reference);
+                match bytes
+                    .map(|bytes| lambda_model::cbor::decode::<lambda_protocol::RecallState>(bytes))
+                {
+                    Some(Ok(state)) => Some((state, at)),
+                    _ => return Response::Failed(Failure::StateNotFound),
+                }
+            }
+            None => None,
+        };
+        let incoming = state.as_ref().map(|(state, at)| (state, *at));
+        let response = match change {
+            Change::Show(show) => self.install_show(*show, incoming, now, out),
+            Change::Edits(edits) => self.follow_with(incoming, now, |control| {
+                control.change(edits, Vec::new(), now, out, Source::Leader)
+            }),
+            Change::Combined { edits, sets } => self.follow_with(incoming, now, |control| {
+                control.change(edits, sets, now, out, Source::Leader)
+            }),
+            Change::Sets(sets) => self.follow_with(incoming, now, |control| {
+                let previous = control.previous(&sets, now);
+                control.sets_from(sets, previous, now, out)
+            }),
+        };
+        if matches!(response, Response::Committed(_) | Response::Accepted(_))
+            && !self.show.pointers.undo
+        {
+            self.undo = None;
         }
+        response
+    }
+
+    /// Applies a followed change (`apply`) with the recall state that came
+    /// with it, if any: the state meets the change before it applies; a
+    /// refusal puts this engine's state back; after a commit each strip
+    /// that held or glided before and does not now, or no longer holds as
+    /// it did, gets its acting values.
+    fn follow_with(
+        &mut self,
+        incoming: Option<(&lambda_protocol::RecallState, Instant)>,
+        now: Instant,
+        apply: impl FnOnce(&mut Self) -> Response,
+    ) -> Response {
+        let kept = (
+            self.recall_ends.clone(),
+            self.glides.clone(),
+            self.undo.clone(),
+        );
+        let before = self.glides.holds();
+        if let Some((state, at)) = incoming {
+            self.take_recall_state(state, at, false);
+        }
+        // A change that brings a recall state is a recall's (or its end's),
+        // as on the engine in control: its fader sets end no glide.
+        self.recall_changed = incoming.is_some();
+        let response = apply(self);
+        self.recall_changed = false;
+        if matches!(response, Response::Committed(_) | Response::Accepted(_)) {
+            let after = self.glides.holds();
+            let left: Vec<StripRef> = (before.into_iter())
+                .filter(|held| !after.contains(held))
+                .map(|(strip, _)| strip)
+                .collect();
+            self.send_acting(&left, now);
+        } else {
+            (self.recall_ends, self.glides, self.undo) = kept;
+        }
+        response
+    }
+
+    /// Tells the engine that it follows the engine in control of its
+    /// protected group, or no longer does. The host's redundancy role sets
+    /// it at each pass. While it follows, nothing on this engine changes
+    /// its show: a tick commits no set of its own (a gone client's talkback
+    /// or solo, a recall's end, a plug-in window's value or saved state), a
+    /// plug-in value or state that only this engine's plug-in reports goes
+    /// back to the show's, and a state request keeps the show's state. The
+    /// engine in control does each of these itself, and its deltas bring
+    /// them. At the start of a follow, the work of this engine's own
+    /// changes goes: the recall ends that wait, the undo record, the
+    /// holders of talkback and solos. At its end (promotion), what a
+    /// client of the other engine held goes to a safe state.
+    pub fn set_following(&mut self, following: bool) {
+        if following && !self.following {
+            self.recall_ends.clear();
+            self.undo = None;
+            self.talker = Talker::Nobody;
+            self.soloists.clear();
+            self.released.clear();
+        }
+        // Promotion (a takeover or a hand-over): every client of the engine
+        // that was in control is gone, and this engine cannot tell whose
+        // talkback or solo it was. The next tick releases them as for a
+        // client that detached: talkback off, and every solo off on a cue
+        // bus whose solo in place is armed (it mutes the mix).
+        if !following && self.following {
+            self.talker = Talker::Gone;
+            self.released = (CueId::ALL.into_iter())
+                .filter(|&cue| self.show.cue_bus(cue).solo_in_place)
+                .flat_map(|cue| {
+                    let show = &self.show;
+                    (show.strips()).map(move |strip| (cue, strip.strip_ref()))
+                })
+                .filter(|&(cue, strip)| self.show.solo(cue, strip) != Solo::Off)
+                .collect();
+        }
+        // A takeover, or the start of following: no late commit of before.
+        if following != self.following {
+            self.instance = self.instance.next();
+        }
+        self.following = following;
     }
 
     /// Removes a client's subscriptions and upload. If the client turned
-    /// talkback on, the next [`EngineControl::tick`] turns it off: a lost
-    /// link never leaves talkback open.
+    /// talkback on, or turned solos on while solo in place is armed on
+    /// their cue bus, the next [`EngineControl::tick`] turns them off: a
+    /// lost link never leaves talkback open or the mix muted.
     pub fn disconnect(&mut self, client: ClientId) {
         if self.clients.remove(&client).is_some() {
             self.request_meters();
@@ -643,11 +945,32 @@ impl EngineControl {
         if self.talker == Talker::Client(client) {
             self.talker = Talker::Gone;
         }
+        let show = &self.show;
+        let released = &mut self.released;
+        self.soloists.retain(|&(cue, strip), owner| {
+            let mine = *owner == client;
+            if mine && show.cue_bus(cue).solo_in_place {
+                released.push((cue, strip));
+            }
+            !mine
+        });
     }
 
-    /// Retries rings, steps recalls, turns talkback off after its client
-    /// detached, reads meters and telemetry, and polls autosave.
+    /// Retries rings, steps recalls, turns talkback and solo in place
+    /// solos off after their client detached, reads meters and telemetry,
+    /// and polls autosave.
     pub fn tick(&mut self, now: Instant, out: &mut Vec<Outgoing>) {
+        let released: Vec<ParamSet> = (self.released.drain(..))
+            .filter(|&(cue, strip)| self.show.solo(cue, strip) != Solo::Off)
+            .map(|(cue, strip)| ParamSet {
+                target: ParamRef::solo(cue, strip),
+                value: ParamValue::Solo(Solo::Off),
+                ramp: None,
+            })
+            .collect();
+        if !released.is_empty() {
+            self.sets(released, now, out);
+        }
         if self.talker == Talker::Gone {
             self.talker = Talker::Nobody;
             if self.show.talkback.on {
@@ -674,19 +997,18 @@ impl EngineControl {
         for (target, value) in intermediate {
             self.queue_param(target, value, now);
         }
-        let mut due = Vec::new();
-        self.recall_ends.retain_mut(|(at, sets)| {
-            if now >= *at {
-                due.append(sets);
-                false
-            } else {
-                true
+        // Before the recall ends: a glide that ends now lets their unmutes
+        // through.
+        self.step_glides(now);
+        // An engine that follows holds a due end: the leader's delta of it
+        // ends it here, or this engine applies it once it takes over.
+        if !self.following {
+            // One end at a time: the delta of each names the queue with the
+            // ends that are still to come, also one due in this tick.
+            while let Some(at) = (self.recall_ends.iter()).position(|end| now >= end.at) {
+                let end = self.recall_ends.remove(at);
+                self.end_recall(end, now, out);
             }
-        });
-        // A structural edit can remove an object while its recall is running.
-        due.retain(|set| self.show.check_set(set).is_ok());
-        if !due.is_empty() {
-            self.sets(due, now, out);
         }
         self.send_params();
         self.expire_uploads(now);
@@ -702,6 +1024,7 @@ impl EngineControl {
             self.last_telemetry = Some(now);
             self.publish_telemetry(out);
         }
+        self.finish_show_jobs(now, out);
         self.poll_autosave(now);
     }
 
@@ -729,12 +1052,14 @@ impl EngineControl {
         &mut self,
         from: Origin,
         subscribe: Subscribe,
+        now: Instant,
         out: &mut Vec<Outgoing>,
     ) -> Response {
         let Origin::Client(client) = from else {
             return Response::Subscribed(Subscribed {
                 revision: self.revision,
                 snapshot: None,
+                recall: None,
             });
         };
         let mut meters = subscribe.meters;
@@ -753,9 +1078,19 @@ impl EngineControl {
         entry.outputs = subscribe.outputs;
         entry.spectrum = subscribe.spectrum;
         entry.listen = subscribe.listen;
+        let moved = std::mem::replace(&mut entry.cue_bus, subscribe.cue_bus) != subscribe.cue_bus;
         entry.loudness = subscribe.loudness;
         entry.goniometer = subscribe.goniometer;
         self.request_meters();
+        if moved && self.talker == Talker::Client(client) {
+            // Dim on talkback moves with the talker's cue bus.
+            for cue in CueId::ALL {
+                let dim = self.show.acting_dim(cue, subscribe.cue_bus);
+                let target = ParamRef::cue_param(cue, CueParam::Dim);
+                self.queue_record(target, ParamValue::Switch(dim), now);
+            }
+            self.send_params();
+        }
         let snapshot = match subscribe.state {
             StateMode::Off => None,
             StateMode::Since { run, revision } if run == self.run => {
@@ -771,9 +1106,12 @@ impl EngineControl {
             }
             StateMode::Snapshot | StateMode::Since { .. } => Some(Box::new(self.show.clone())),
         };
+        let recall = self.recall_state(now, true);
+        let recall = (!recall.is_empty()).then(|| self.store_recall(&recall));
         Response::Subscribed(Subscribed {
             revision: self.revision,
             snapshot,
+            recall,
         })
     }
 
@@ -799,9 +1137,9 @@ impl EngineControl {
         objects: impl FnOnce() -> Vec<ObjectRef>,
     ) -> Result<Fits, Response> {
         let (bound, delta) = match after {
-            After::Structure(show, edits) => (
+            After::Structure(show, edits, sets) => (
                 lambda_model::cbor::wide_len(*show),
-                lambda_model::cbor::encoded_len(edits),
+                lambda_model::cbor::encoded_len(edits) + lambda_model::cbor::encoded_len(sets),
             ),
             After::Values(sets) => (
                 self.bound + NEW_VALUE_BYTES * new_keys(&self.show, sets).len(),
@@ -811,7 +1149,8 @@ impl EngineControl {
         // A set that adds no key keeps the bound: it cannot pass it, also
         // when a show from before this rule starts above it.
         let grows = matches!(after, After::Structure(..)) || bound > self.bound;
-        let needed = if grows { bound.max(delta) } else { delta } + ENVELOPE_BYTES;
+        let needed =
+            if grows { bound.max(delta) } else { delta } + ENVELOPE_BYTES + RECALL_REF_BYTES;
         if needed <= self.limits.message {
             return Ok(Fits(bound));
         }
@@ -836,30 +1175,146 @@ impl EngineControl {
         }))
     }
 
-    /// Applies `edits`. A refusal keeps no state that the edits named but
-    /// the show does not.
-    fn edits(
+    /// Checks a client's transaction, and the sets of a combined change,
+    /// then applies them as one change.
+    fn transaction(
         &mut self,
-        edits: Vec<Edit>,
+        transaction: Transaction,
+        sets: Vec<ParamSet>,
         now: Instant,
         out: &mut Vec<Outgoing>,
-        transaction: bool,
     ) -> Response {
-        let response = self.try_edits(edits, now, out, transaction);
+        if transaction.base < self.structural || transaction.base > self.revision {
+            return Response::Stale(self.revision);
+        }
+        // A host tells an operator's phantom power action by its own
+        // transaction (architecture 8.10): sets make it not alone.
+        let phantom = (transaction.edits.iter()).find_map(|edit| match edit {
+            Edit::SetPreamp {
+                preamp,
+                value: PreampValue::Phantom(_),
+            } => Some(*preamp),
+            _ => None,
+        });
+        if let (Some(preamp), false) = (phantom, sets.is_empty()) {
+            return self.invalid(ModelError::PhantomNotAlone(preamp));
+        }
+        if let Err(error) = lambda_model::check_phantom_alone(&transaction.edits) {
+            return self.invalid(error);
+        }
+        // A client names states by reference, after an upload.
+        let mut edits = transaction.edits;
+        if (edits.iter_mut()).any(|edit| edit.states_mut().any(|state| state.bytes().is_some())) {
+            return Response::Failed(Failure::Unsupported);
+        }
+        self.change(edits, sets, now, out, Source::Client)
+    }
+
+    /// The cue bus of the sender `from`: a client's choice, Cue A for the
+    /// host.
+    fn cue_of(&self, from: Origin) -> CueId {
+        match from {
+            Origin::Client(client) => self.clients.get(&client).map_or(CueId::A, |c| c.cue_bus),
+            Origin::Local => CueId::A,
+        }
+    }
+
+    /// The cue bus of the client that holds talkback on; Cue A for none.
+    fn talker_cue(&self) -> CueId {
+        match self.talker {
+            Talker::Client(client) => self.cue_of(Origin::Client(client)),
+            Talker::Nobody | Talker::Gone => CueId::A,
+        }
+    }
+
+    /// Before a change from `from` runs: makes the sender of a talkback
+    /// switch in `sets` the holder of talkback, so that dim on talkback
+    /// acts on its cue bus. Returns the holder before and the solo switches
+    /// of `sets`, for [`EngineControl::follow_holders`].
+    fn hold(&mut self, from: Origin, sets: &[ParamSet]) -> Held {
+        let talker = self.talker;
+        if let Some(on) = talk_switch(sets) {
+            self.talker = match from {
+                Origin::Client(client) if on => Talker::Client(client),
+                _ => Talker::Nobody,
+            };
+        }
+        let solos = (sets.iter())
+            .filter_map(|set| match (set.target.solo_strip(), set.value) {
+                (Some(solo), ParamValue::Solo(value)) => Some((solo, value != Solo::Off)),
+                _ => None,
+            })
+            .collect();
+        Held { talker, solos }
+    }
+
+    /// After a change from `from`: keeps the new talkback holder if the
+    /// change committed, else gives it back. A committed solo that a client
+    /// turned on is that client's: if the client goes while solo in place
+    /// is armed on that cue bus, the next tick turns the solo off.
+    fn follow_holders(&mut self, from: Origin, held: Held, response: &Response) {
+        if !matches!(response, Response::Committed(_) | Response::Accepted(_)) {
+            self.talker = held.talker;
+            return;
+        }
+        for (solo, on) in held.solos {
+            match from {
+                Origin::Client(client) if on => {
+                    self.soloists.insert(solo, client);
+                }
+                _ => {
+                    self.soloists.remove(&solo);
+                }
+            }
+        }
+    }
+
+    /// Applies the engine's own `edits` alone.
+    fn edits(&mut self, edits: Vec<Edit>, now: Instant, out: &mut Vec<Outgoing>) -> Response {
+        self.change(edits, Vec::new(), now, out, Source::Engine)
+    }
+
+    /// Applies `edits`, then `sets` on the show after them, as one change
+    /// and one revision: `Change::Combined` when both are there. A scene
+    /// recall commits its edits, sets and pointers this way with
+    /// [`Source::Engine`]. A refusal keeps no state that the edits named
+    /// but the show does not.
+    fn change(
+        &mut self,
+        edits: Vec<Edit>,
+        sets: Vec<ParamSet>,
+        now: Instant,
+        out: &mut Vec<Outgoing>,
+        source: Source,
+    ) -> Response {
+        let response = self.try_change(edits, sets, now, out, source);
         if !matches!(response, Response::Accepted(_) | Response::Committed(_)) {
             self.states.retain(&self.show);
         }
         response
     }
 
-    fn try_edits(
+    /// Checks, admits and commits the edits and the sets together, as one
+    /// delta, or changes nothing. One plan, compiled for the show after
+    /// both, covers them.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the checks, the plan and the commit of one change, in order"
+    )]
+    fn try_change(
         &mut self,
         edits: Vec<Edit>,
+        sets: Vec<ParamSet>,
         now: Instant,
         out: &mut Vec<Outgoing>,
-        transaction: bool,
+        source: Source,
     ) -> Response {
-        let mut edits = edits;
+        let checked = source != Source::Engine;
+        let mut edits = match self.scene_edits(edits, checked) {
+            Ok(edits) => edits,
+            Err(response) => return response,
+        };
+        let mut sets = sets;
         for state in edits.iter_mut().flat_map(Edit::states_mut) {
             if !self.states.take(state) {
                 return Response::Failed(Failure::StateNotFound);
@@ -869,8 +1324,24 @@ impl EngineControl {
         if let Err(error) = candidate.apply(&edits) {
             return self.invalid(error);
         }
-        let undo_lost = self.undo_lost(&mut candidate, &mut edits);
-        let fits = match self.guard(&After::Structure(&candidate, &edits), || {
+        if edits.iter().any(|edit| matches!(edit, Edit::PutScene(_)))
+            && let Err(error) = self.check_scene_bytes(&candidate)
+        {
+            return self.invalid(error);
+        }
+        // A followed change holds the pointer edit of the leader's record.
+        let undo_lost = source != Source::Leader && self.undo_lost(&mut candidate, &mut edits);
+        if !sets.is_empty() {
+            if source == Source::Client {
+                // A client's sets fan out to gang members, as a set does.
+                sets.extend(candidate.gang_sets(&sets));
+                sets.extend(candidate.solo_rule(&sets));
+            }
+            if let Err(error) = candidate.apply_sets(&sets) {
+                return self.invalid(error);
+            }
+        }
+        let fits = match self.guard(&After::Structure(&candidate, &edits, &sets), || {
             let mut objects = added_objects(&self.show, &candidate);
             objects.extend(edits.iter().filter_map(|edit| match edit {
                 Edit::SetPluginState { fx, .. } => Some(ObjectRef::Fx(*fx)),
@@ -893,7 +1364,8 @@ impl EngineControl {
                     Edit::SetLoudnessTap { .. } | Edit::SetLoudnessMarks(_)
                 )
             });
-        let replan = !meters && (self.unadmitted.is_some() || edits.iter().any(needs_plan));
+        let replan = (!meters && (self.unadmitted.is_some() || edits.iter().any(needs_plan)))
+            || sets.iter().any(|set| self.retaps(set));
         // A new receive delay changes the declared latency, not the plan.
         let previous_capabilities = (replan
             || edits
@@ -909,8 +1381,18 @@ impl EngineControl {
                 return self.rejected(reasons);
             }
         }
+        let previous = self.previous(&sets, now);
         let before = std::mem::replace(&mut self.show, candidate);
-        if transaction {
+        // The members of each removed DCA, from the show before the edit,
+        // for the commit's glide rule.
+        self.removed_members = (edits.iter())
+            .filter_map(|edit| match edit {
+                Edit::RemoveGroup(lambda_model::GroupRef::Dca(id)) => before.dca(*id).ok(),
+                _ => None,
+            })
+            .flat_map(|dca| dca.members.iter().copied())
+            .collect();
+        if checked {
             self.sync_plugins(&before);
         }
         if undo_lost {
@@ -925,21 +1407,31 @@ impl EngineControl {
         self.refused_states.retain(|fx, _| show.fx(*fx).is_ok());
         if !replan {
             // A member edit changes fader and mute targets, not the plan.
-            let changes = groups::changed_gains(&before, &self.show, |show, target| {
-                self.current(show, target, now)
-            });
+            let changes =
+                groups::changed_gains(&before, &self.show, self.talker_cue(), |show, target| {
+                    self.current(show, target, now)
+                });
             for (target, value) in changes {
-                self.queue_record(target, value);
+                self.queue_record(target, value, now);
             }
-            self.send_params();
         }
-        self.commit(fits, Change::Edits(edits), now, out);
+        // After the gains: a set's ramp starts from its previous value.
+        self.run_sets(&sets, previous, now);
+        self.send_params();
+        // One revision for every listener: a takeover between two
+        // revisions can never show half of one action.
+        let change = match (edits.is_empty(), sets.is_empty()) {
+            (_, true) => Change::Edits(edits),
+            (true, false) => Change::Sets(sets),
+            (false, false) => Change::Combined { edits, sets },
+        };
+        self.commit(fits, change, now, out);
         if let Some(previous) = previous_capabilities
             && previous != self.capabilities()
         {
             self.publish_capabilities(out);
         }
-        if transaction {
+        if checked {
             Response::Accepted(Accepted {
                 revision: self.revision,
                 load: self.admission.load(),
@@ -1000,61 +1492,8 @@ impl EngineControl {
         added: &[ObjectRef],
         now: Instant,
     ) -> Result<(), Vec<Reason>> {
-        if candidate.rate != self.plan_config.rate {
-            let plan = PlanConfig {
-                rate: candidate.rate,
-                ..self.plan_config
-            };
-            let mut layout = Layout::new(candidate, plan, self.fx);
-            if let Some(racks) = &mut self.racks {
-                layout.ask_runtimes(candidate, &mut *racks.host);
-            }
-            let costs = CostModel::free(plan.rate, plan.block);
-            return cost::admit_layout(
-                candidate,
-                &mut layout,
-                &costs,
-                self.policy,
-                self.aes67,
-                self.racks.as_ref().map(|racks| &racks.rules),
-            )
-            .map(drop);
-        }
-        // Layout holds install targets too, so it must use current ramp
-        // values. Racks open with their states' bytes: the change took
-        // them into the store.
-        let mut dsp_show = candidate.clone();
-        for state in dsp_show.states_mut() {
-            self.states.attach(state);
-        }
-        for (target, value) in self.ramps.values(now) {
-            let _ = dsp_show.apply_sets(&[ParamSet {
-                target,
-                value: ParamValue::Number(value),
-                ramp: None,
-            }]);
-        }
-        let mut layout = Layout::new(&dsp_show, self.plan_config, self.fx);
-        if let Some(racks) = &mut self.racks {
-            layout.ask_runtimes(&dsp_show, &mut *racks.host);
-        }
-        let admission = match cost::admit_layout(
-            candidate,
-            &mut layout,
-            &self.costs,
-            self.policy,
-            self.aes67,
-            self.racks.as_ref().map(|racks| &racks.rules),
-        ) {
-            Ok(admission) => admission,
-            Err(mut reasons) => {
-                for reason in &mut reasons {
-                    if reason.limit == Limit::DspBudget {
-                        reason.objects = added.to_vec();
-                    }
-                }
-                return Err(reasons);
-            }
+        let Some((layout, dsp_show, admission)) = self.admit(candidate, added, now)? else {
+            return Ok(());
         };
         let plan = Arc::new(Plan::build(
             self.next_plan,
@@ -1069,26 +1508,138 @@ impl EngineControl {
         self.admission = admission;
         self.unadmitted = None;
         self.waiting.clear();
-        // Every compile that builds a plan is followed by its commit.
-        self.plan_revisions
-            .push_back((plan.id(), self.revision.next()));
+        // The audio side runs the current revision until this plan
+        // installs: also for a recompile, which commits no revision.
+        self.plan_revisions.push_back((plan.id(), self.revision));
         self.plans.push_back(Arc::clone(&plan));
         self.pending_plans.push_back(plan);
         self.send_plans();
         Ok(())
     }
 
+    /// Admits `candidate` as [`EngineControl::compile`] does, with no plan
+    /// built and nothing kept: the layout, the show that the plan runs (at
+    /// the current ramp values, with the states' bytes) and the admission.
+    /// `None` for a show at another rate, which gets only the hard caps.
+    fn admit(
+        &mut self,
+        candidate: &Show,
+        added: &[ObjectRef],
+        now: Instant,
+    ) -> Result<Option<(Layout, Show, Admission)>, Vec<Reason>> {
+        if candidate.rate != self.plan_config.rate {
+            let plan = PlanConfig {
+                rate: candidate.rate,
+                ..self.plan_config
+            };
+            let mut layout = Layout::new(candidate, plan, self.fx);
+            if let Some(racks) = &mut self.racks {
+                layout.ask_runtimes(candidate, &mut *racks.host);
+            }
+            let costs = CostModel::free(plan.rate, plan.block);
+            return cost::admit_layout(
+                candidate,
+                &mut layout,
+                &costs,
+                self.clock_io,
+                self.policy,
+                self.aes67,
+                self.racks.as_ref().map(|racks| &racks.rules),
+            )
+            .map(|_| None);
+        }
+        // Layout holds install targets too, so it must start from the
+        // acting state: the ramps, glides and holds as they are now. Racks
+        // open with their states' bytes: the change took them into the
+        // store.
+        let mut dsp_show = candidate.clone();
+        for state in dsp_show.states_mut() {
+            self.states.attach(state);
+        }
+        let acting = self.write_acting(&mut dsp_show, now);
+        let mut layout = Layout::new(&dsp_show, self.plan_config, self.fx);
+        for (target, value) in acting {
+            layout.set_value(&target, self.glides.apply(&target, value, now));
+        }
+        layout.set_talker(&dsp_show, self.talker_cue());
+        if let Some(racks) = &mut self.racks {
+            layout.ask_runtimes(&dsp_show, &mut *racks.host);
+        }
+        let admission = match cost::admit_layout(
+            candidate,
+            &mut layout,
+            &self.costs,
+            self.clock_io,
+            self.policy,
+            self.aes67,
+            self.racks.as_ref().map(|racks| &racks.rules),
+        ) {
+            Ok(admission) => admission,
+            Err(mut reasons) => {
+                for reason in &mut reasons {
+                    if reason.limit == Limit::DspBudget {
+                        reason.objects = added.to_vec();
+                    }
+                }
+                return Err(reasons);
+            }
+        };
+        Ok(Some((layout, dsp_show, admission)))
+    }
+
     fn commit(&mut self, Fits(bound): Fits, change: Change, now: Instant, out: &mut Vec<Outgoing>) {
         self.bound = bound;
         self.committed = true;
         self.revision = self.revision.next();
-        if matches!(&change, Change::Edits(_) | Change::Show(_)) {
+        if matches!(
+            &change,
+            Change::Edits(_) | Change::Combined { .. } | Change::Show(_)
+        ) {
             self.structural = self.revision;
             self.states.retain(&self.show);
         }
+        // After every commit, on every engine: the one rule of the holds,
+        // and a client's fader set ends the glides that it touches (not a
+        // recall's own sets: their change names a recall state). Before the
+        // recall state is made, so it holds none that this commit ended.
+        let mut ended = self.glides.end_changed(&self.show);
+        if !self.recall_changed
+            && let Change::Sets(sets) | Change::Combined { sets, .. } = &change
+        {
+            ended.extend(self.glides.end_faders(&self.show, sets));
+        }
+        // An operator's DCA membership edit ends the glides that it touches:
+        // of a removed DCA, those of its members.
+        let removed = std::mem::take(&mut self.removed_members);
+        if !self.recall_changed
+            && let Change::Edits(edits) | Change::Combined { edits, .. } = &change
+        {
+            let mut strips = removed;
+            strips.extend(edits.iter().filter_map(|edit| match edit {
+                Edit::SetMember {
+                    group: lambda_model::GroupRef::Dca(_),
+                    strip,
+                    ..
+                } => Some(*strip),
+                _ => None,
+            }));
+            ended.extend(self.glides.end_strips(&strips));
+        }
+        self.send_acting(&ended, now);
+        // The recall state goes with a change that started or ended a
+        // recall, and with a whole show, which would else clear it on the
+        // engine that follows (a Save as keeps the running recall).
+        let show = matches!(change, Change::Show(_));
+        let recall = if self.recall_changed {
+            Some(self.recall_state(now, false))
+        } else {
+            show.then(|| self.recall_state(now, true))
+                .filter(|state| !state.is_empty())
+        };
         let delta = Delta {
             revision: self.revision,
             change,
+            recall: recall.map(|state| self.store_recall(&state)),
         };
         self.history.push(delta.clone());
         let mut clients: Vec<_> = self
@@ -1107,6 +1658,12 @@ impl EngineControl {
         self.sync_metered();
     }
 
+    /// Puts `state` in the store, where a client fetches it by reference
+    /// (a delta or a subscription's answer names it).
+    fn store_recall(&mut self, state: &lambda_protocol::RecallState) -> StateRef {
+        self.states.put(lambda_model::cbor::encode(state).into())
+    }
+
     fn publish_capabilities(&self, out: &mut Vec<Outgoing>) {
         let capabilities = self.capabilities();
         out.extend(self.client_ids().into_iter().map(|to| Outgoing {
@@ -1115,21 +1672,67 @@ impl EngineControl {
         }));
     }
 
+    /// "All channels to `side`", resolved now from the running show
+    /// ([`Show::all_to`]): so a request that a client made from an older
+    /// copy cannot switch a source in a virtual soundcheck that started
+    /// since. Scene actions use it too.
+    pub(super) fn all_sources(
+        &mut self,
+        side: SourceSide,
+        now: Instant,
+        out: &mut Vec<Outgoing>,
+    ) -> Response {
+        if self.show.soundcheck.is_on() {
+            return Response::Failed(Failure::Soundcheck);
+        }
+        let sets = self.show.all_to(side);
+        if sets.is_empty() {
+            return Response::Committed(self.revision);
+        }
+        self.sets(sets, now, out)
+    }
+
     fn sets(&mut self, mut sets: Vec<ParamSet>, now: Instant, out: &mut Vec<Outgoing>) -> Response {
         let solo_rule = self.show.solo_rule(&sets);
         sets.extend(solo_rule);
-        let previous: Vec<_> = sets
-            .iter()
+        let previous = self.previous(&sets, now);
+        self.sets_from(sets, previous, now, out)
+    }
+
+    /// The value of each target of `sets` now, where a ramp starts: a
+    /// running ramp's value, else the show's.
+    fn previous(&self, sets: &[ParamSet], now: Instant) -> Vec<Option<ParamValue>> {
+        sets.iter()
             .map(|set| {
                 self.ramps
                     .value(&set.target, now)
                     .map(ParamValue::Number)
-                    .or_else(|| self.show.param(&set.target).ok().map(|(value, _)| value))
+                    .or_else(|| self.show.known_value(&set.target))
             })
-            .collect();
-        self.sets_from(sets, previous, now, out)
+            .collect()
     }
 
+    /// True if `set` is a send tap change that moves the alignment
+    /// (architecture section 5, "Pre-fader point"): it needs a new plan,
+    /// not a record for the old one.
+    /// A set that keeps the tap changes nothing and needs none.
+    fn retaps(&self, set: &ParamSet) -> bool {
+        match set.target {
+            ParamRef::Send {
+                from,
+                to,
+                param: SendParam::Tap,
+            } => {
+                self.show.known_value(&set.target) != Some(set.value)
+                    && (self.plans.back()).is_some_and(|plan| plan.tap_moves_alignment(from, to))
+            }
+            _ => false,
+        }
+    }
+
+    /// Commits parameter sets. A tap change that moves the alignment
+    /// builds and admits its new plan first; when that plan does not
+    /// build, the sets are refused with the reasons and nothing changes.
     fn sets_from(
         &mut self,
         sets: Vec<ParamSet>,
@@ -1137,33 +1740,69 @@ impl EngineControl {
         now: Instant,
         out: &mut Vec<Outgoing>,
     ) -> Response {
-        if let Err(error) = sets.iter().try_for_each(|set| self.show.check_set(set)) {
+        if let Err(error) = self.show.check_sets(&sets) {
             return self.invalid(error);
         }
         let fits = match self.guard(&After::Values(&sets), Vec::new) {
             Ok(fits) => fits,
             Err(response) => return response,
         };
-        if let Err(error) = self.show.apply_sets(&sets) {
+        let retaps: Vec<StripRef> = (sets.iter())
+            .filter(|set| self.retaps(set))
+            .filter_map(|set| match set.target {
+                ParamRef::Send { from, .. } => Some(from),
+                _ => None,
+            })
+            .collect();
+        let replan = !retaps.is_empty() && self.restart().is_none();
+        let previous_capabilities = replan.then(|| self.capabilities());
+        // A solo, a cue switch or talkback can change the acting mutes (solo
+        // in place), the acting solos (input priority) and the cue dims.
+        let monitoring = (sets.iter())
+            .any(|set| set.target.cue().is_some() || matches!(set.target, ParamRef::Talkback(_)));
+        let before = monitoring.then(|| self.show.clone());
+        if replan {
+            let mut candidate = self.show.clone();
+            if let Err(error) = candidate.apply_sets(&sets) {
+                return self.invalid(error);
+            }
+            let objects: Vec<ObjectRef> = retaps.into_iter().map(ObjectRef::from).collect();
+            if let Err(reasons) = self.compile(&candidate, &objects, now) {
+                return self.rejected(reasons);
+            }
+            self.show = candidate;
+        } else if let Err(error) = self.show.apply_sets(&sets) {
             return self.invalid(error);
         }
-        // A send tap change that moves the alignment (architecture section
-        // 5, "Pre-fader point") goes to a new plan, not to the old one.
-        let retap = |set: &ParamSet| match set.target {
-            ParamRef::Send {
-                from,
-                to,
-                param: SendParam::Tap,
-            } => (self.plans.back()).is_some_and(|plan| plan.tap_moves_alignment(from, to)),
-            _ => false,
-        };
-        let retaps: Vec<bool> = sets.iter().map(retap).collect();
-        let replan = retaps.contains(&true) && self.restart().is_none();
-        for ((set, previous), retap) in sets.iter().zip(previous).zip(&retaps) {
-            self.cancel_target(&set.target);
-            if *retap && replan {
-                continue;
+        if let Some(before) = before {
+            let changes =
+                groups::changed_gains(&before, &self.show, self.talker_cue(), |show, target| {
+                    self.current(show, target, now)
+                });
+            for (target, value) in changes {
+                self.queue_record(target, value, now);
             }
+        }
+        // After the compile: the records go to the newest plan.
+
+        self.run_sets(&sets, previous, now);
+
+        self.send_params();
+        self.commit(fits, Change::Sets(sets), now, out);
+        if let Some(previous) = previous_capabilities
+            && previous != self.capabilities()
+        {
+            self.publish_capabilities(out);
+        }
+        Response::Committed(self.revision)
+    }
+
+    /// Sends committed `sets` to the plan: each ends the ramp or recall
+    /// on its target, then starts its own ramp from `previous` or goes at
+    /// once.
+    fn run_sets(&mut self, sets: &[ParamSet], previous: Vec<Option<ParamValue>>, now: Instant) {
+        for (set, previous) in sets.iter().zip(previous) {
+            self.cancel_target(&set.target);
             if let (Some(ramp), Some(ParamValue::Number(from)), ParamValue::Number(to)) =
                 (set.ramp, previous, set.value)
                 && ramp != Ramp::ZERO
@@ -1180,30 +1819,14 @@ impl EngineControl {
                 self.queue_param(set.target, set.value, now);
             }
         }
-        let previous_capabilities = replan.then(|| self.capabilities());
-        if replan && self.compile(&self.show.clone(), &[], now).is_err() {
-            // The tap needs no admission; if the plan still does not build,
-            // the old plan takes the tap as before.
-            for (set, _) in (sets.iter().zip(&retaps)).filter(|(_, retap)| **retap) {
-                self.queue_param(set.target, set.value, now);
-            }
-        }
-        self.send_params();
-        self.commit(fits, Change::Sets(sets), now, out);
-        if let Some(previous) = previous_capabilities
-            && previous != self.capabilities()
-        {
-            self.publish_capabilities(out);
-        }
-        Response::Committed(self.revision)
     }
 
     fn cancel_target(&mut self, target: &ParamRef) {
         self.ramps.cancel(target);
-        for (_, sets) in &mut self.recall_ends {
-            sets.retain(|set| &set.target != target);
+        for end in &mut self.recall_ends {
+            end.sets.retain(|set| &set.target != target);
         }
-        self.recall_ends.retain(|(_, sets)| !sets.is_empty());
+        self.recall_ends.retain(|end| !end.sets.is_empty());
     }
 
     /// The value of the fader `target` of `show` now: a running ramp's
@@ -1221,15 +1844,41 @@ impl EngineControl {
     /// its members' faders and mutes, a strip's fader and mute take its
     /// groups (see [`groups::dsp_targets`]).
     fn queue_param(&mut self, target: ParamRef, value: ParamValue, now: Instant) {
-        let targets = groups::dsp_targets(&self.show, target, value, |show, t| {
-            self.current(show, t, now)
-        });
+        let targets =
+            groups::dsp_targets(&self.show, target, value, self.talker_cue(), |show, t| {
+                self.current(show, t, now)
+            });
         for (target, value) in targets {
-            self.queue_record(target, value);
+            self.queue_record(target, value, now);
         }
     }
 
-    fn queue_record(&mut self, target: ParamRef, value: ParamValue) {
+    /// Sends the fader of each gliding strip about every ramp step, and
+    /// its last fader and mute when its glide ends.
+    fn step_glides(&mut self, now: Instant) {
+        for (strip, finished) in self.glides.step(now) {
+            let current = |show: &Show, target: &ParamRef| self.current(show, target, now);
+            let fader = groups::acting_fader(&self.show, strip, &current);
+            let muted = self.show.acting_mute(strip);
+            self.queue_record(
+                groups::gain_param(strip, true),
+                ParamValue::Number(fader),
+                now,
+            );
+            if finished {
+                self.queue_record(
+                    groups::gain_param(strip, false),
+                    ParamValue::Switch(muted),
+                    now,
+                );
+            }
+        }
+    }
+
+    /// Queues one plan record. A gliding strip's fader and mute take its
+    /// glide ([`groups::Glides::apply`]).
+    fn queue_record(&mut self, target: ParamRef, value: ParamValue, now: Instant) {
+        let value = self.glides.apply(&target, value, now);
         if let (ParamRef::Plugin(fx, param), ParamValue::Number(value), Some(racks)) =
             (target, value, &mut self.racks)
         {
@@ -1344,7 +1993,8 @@ impl EngineControl {
                     .and_then(|racks| racks.host.save_state(fx))
                     .map(PluginState::new);
                 match saved {
-                    Some(state) if state != data.state => {
+                    // An engine that follows keeps the show's state.
+                    Some(state) if state != data.state && !self.following => {
                         let named = state.reference().map(PluginState::named);
                         match self.keep_state(fx, state, now, out) {
                             Response::Committed(_) => {
@@ -1380,13 +2030,13 @@ impl EngineControl {
     /// The upload slot of `kind` of `from`.
     fn transfer(&mut self, from: Origin, kind: UploadKind) -> &mut Transfer {
         match (from, kind) {
-            (Origin::Client(client), UploadKind::Show) => {
+            (Origin::Client(client), UploadKind::Show | UploadKind::Presets) => {
                 &mut self.clients.entry(client).or_default().upload
             }
             (Origin::Client(client), UploadKind::State) => {
                 &mut self.clients.entry(client).or_default().state_upload
             }
-            (Origin::Local, UploadKind::Show) => &mut self.local_upload,
+            (Origin::Local, UploadKind::Show | UploadKind::Presets) => &mut self.local_upload,
             (Origin::Local, UploadKind::State) => &mut self.local_state_upload,
         }
     }
@@ -1432,6 +2082,7 @@ impl EngineControl {
             let upload = match kind {
                 UploadKind::Show => Upload::default(),
                 UploadKind::State => Upload::with_limit(MAX_PLUGIN_STATE_BYTES as u64),
+                UploadKind::Presets => Upload::with_limit(lambda_protocol::MAX_PRESET_FILE_BYTES),
             };
             *transfer = Transfer::Open { upload, last: now };
         }
@@ -1454,18 +2105,7 @@ impl EngineControl {
         let Some(bytes) = self.states.get(hash) else {
             return Response::Failed(Failure::StateNotFound);
         };
-        let total = bytes.len() as u64;
-        match usize::try_from(offset).ok().and_then(|start| {
-            let end = start.checked_add(MAX_CHUNK)?.min(bytes.len());
-            bytes.get(start..end)
-        }) {
-            Some(data) => Response::StateChunk(Chunk {
-                offset,
-                total,
-                data: data.to_vec(),
-            }),
-            None => Response::Failed(Failure::ChunkOrder),
-        }
+        chunk_of(bytes, offset).map_or(Response::Failed(Failure::ChunkOrder), Response::StateChunk)
     }
 
     /// Keeps the bytes of a state that the engine that follows fetched
@@ -1497,14 +2137,29 @@ impl EngineControl {
     /// The states that the change names have more bytes than one show may
     /// hold ([`ModelError::ShowStateSize`]): the change cannot apply, so
     /// the engine fetches none of them.
-    pub fn missing_states(&self, change: &Change) -> Result<Vec<StateRef>, ModelError> {
-        let mut named: Vec<StateRef> = match change {
-            Change::Show(show) => show.states().filter_map(PluginState::reference).collect(),
-            Change::Edits(edits) => (edits.iter())
-                .flat_map(Edit::states)
-                .filter_map(PluginState::reference)
-                .collect(),
-            Change::Sets(_) => Vec::new(),
+    pub fn missing_states(
+        &self,
+        change: &Change,
+        recall: Option<&StateRef>,
+    ) -> Result<Vec<StateRef>, ModelError> {
+        let (mut named, bodies): (Vec<StateRef>, Vec<StateRef>) = match change {
+            Change::Show(show) => (
+                show.states().filter_map(PluginState::reference).collect(),
+                show.scenes.iter().map(|scene| scene.body).collect(),
+            ),
+            Change::Edits(edits) | Change::Combined { edits, .. } => (
+                (edits.iter())
+                    .flat_map(Edit::states)
+                    .filter_map(PluginState::reference)
+                    .collect(),
+                (edits.iter())
+                    .filter_map(|edit| match edit {
+                        Edit::PutScene(scene) => Some(scene.body),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+            Change::Sets(_) => (Vec::new(), Vec::new()),
         };
         let total: u64 = named
             .iter()
@@ -1513,6 +2168,13 @@ impl EngineControl {
         if total > MAX_SHOW_STATE_BYTES {
             return Err(ModelError::ShowStateSize(total));
         }
+        // A body names its target table: the table is known once the body
+        // is here, so the follower asks again after each fetch. The budget
+        // is the one of the engine in control: each body and table once.
+        named.extend(lambda_model::scene_data_names(&self.states, bodies)?);
+        // The recall state that came with the change: so a follower has it
+        // before it counts as synced.
+        named.extend(recall.copied());
         named.retain(|reference| self.states.bytes(reference).is_none());
         named.sort_unstable();
         named.dedup();
@@ -1523,9 +2185,36 @@ impl EngineControl {
     /// plug-in's window becomes a parameter set from no client, and the
     /// state saved when a window closed replaces the show's state when the
     /// show holds one. Neither goes back to the plug-in.
+    ///
+    /// An engine that follows commits neither: the show of the engine in
+    /// control is the truth. A value that differs from the show's, and a
+    /// state that differs from the show's state, go back to the plug-in
+    /// as the show has them. A value that the show does not hold yet is
+    /// dropped: the delta of the engine in control brings its own.
     fn follow_plugins(&mut self, now: Instant, out: &mut Vec<Outgoing>) {
         let Some(racks) = &mut self.racks else { return };
         let news = racks.host.take_news();
+        if self.following {
+            for (fx, param, value) in news.values {
+                if let Some(ParamValue::Number(kept)) =
+                    self.show.known_value(&ParamRef::Plugin(fx, param))
+                    && kept.to_bits() != value.to_bits()
+                {
+                    racks.host.set_value(fx, param, kept);
+                }
+            }
+            for (fx, state) in news.states {
+                let Some(data) = (self.show.fx(fx).ok()).and_then(|fx| fx.plugin.as_deref()) else {
+                    continue;
+                };
+                if !data.state.is_empty() && data.state != PluginState::new(state) {
+                    let bytes = (data.state.reference())
+                        .and_then(|reference| self.states.bytes(&reference));
+                    racks.host.set_state(fx, bytes.map_or(&[], AsRef::as_ref));
+                }
+            }
+            return;
+        }
         let sets: Vec<ParamSet> = (news.values.into_iter())
             .map(|(fx, param, value)| ParamSet {
                 target: ParamRef::Plugin(fx, param),
@@ -1537,8 +2226,8 @@ impl EngineControl {
                     return false;
                 };
                 self.show.check_set(set).is_ok()
-                    && !matches!(self.show.param(&set.target),
-                        Ok((ParamValue::Number(old), _)) if old.to_bits() == value.to_bits())
+                    && !matches!(self.show.known_value(&set.target),
+                        Some(ParamValue::Number(old)) if old.to_bits() == value.to_bits())
             })
             .collect();
         if !sets.is_empty() {
@@ -1565,7 +2254,7 @@ impl EngineControl {
         now: Instant,
         out: &mut Vec<Outgoing>,
     ) -> Response {
-        let response = self.edits(vec![Edit::SetPluginState { fx, state }], now, out, false);
+        let response = self.edits(vec![Edit::SetPluginState { fx, state }], now, out);
         let refusal = match &response {
             Response::Invalid { error, .. } => StateRefusal::Invalid(error.clone()),
             Response::Rejected(rejected) => StateRefusal::Rejected(rejected.reasons.clone()),
@@ -1621,18 +2310,20 @@ impl EngineControl {
                 |error| Response::Failed(error.failure()),
                 Response::ShowList,
             ),
-            ShowRequest::Save => match self.states.document(&self.show) {
-                Ok(document) => store.save(&document).map_or_else(
-                    |error| Response::Failed(error.failure()),
-                    |()| Response::Done,
-                ),
-                Err(_) => Response::Failed(Failure::StateNotFound),
-            },
+            // With no request ID the job runs here and answers now
+            // (`show_jobs`; `handle_request` runs it on the storage thread).
+            request @ (ShowRequest::Save
+            | ShowRequest::SaveAs { .. }
+            | ShowRequest::Autosaves
+            | ShowRequest::Load(_)
+            | ShowRequest::LoadAutosave(_)
+            | ShowRequest::Upload(_)) => self
+                .show_job(from, None, request, now, out)
+                .unwrap_or(Response::Failed(Failure::Storage)),
             ShowRequest::Download { show, offset } => store.chunk(show, offset).map_or_else(
                 |error| Response::Failed(error.failure()),
                 Response::ShowChunk,
             ),
-            ShowRequest::SaveAs { name } => self.save_as(&store, name, now, out),
             ShowRequest::Delete(id) => store.delete(id).map_or_else(
                 |error| Response::Failed(error.failure()),
                 |()| Response::Done,
@@ -1640,8 +2331,7 @@ impl EngineControl {
             ShowRequest::Rename { show, name } => {
                 // The running show first: its edit can be refused.
                 if show == self.show.id {
-                    let response =
-                        self.edits(vec![Edit::RenameShow(name.clone())], now, out, false);
+                    let response = self.edits(vec![Edit::RenameShow(name.clone())], now, out);
                     if !matches!(response, Response::Committed(_)) {
                         return response;
                     }
@@ -1652,63 +2342,39 @@ impl EngineControl {
                     Err(error) => Response::Failed(error.failure()),
                 }
             }
-            ShowRequest::Load(id) => match store.load(id) {
-                Ok(mut show) => {
-                    show.pointers.undo = false;
-                    show.generator.on = false;
-                    show.talkback.on = false;
-                    self.install_show(show, now, out)
-                }
-                Err(error) => Response::Failed(error.failure()),
-            },
-            ShowRequest::Upload(chunk) => match self.upload(from, UploadKind::Show, chunk, now) {
-                Ok(Some(document)) => store.store_document(&document, &self.states).map_or_else(
-                    |error| Response::Failed(error.failure()),
-                    |_| Response::Done,
-                ),
-                Ok(None) => Response::Done,
-                Err(failure) => Response::Failed(failure),
-            },
         }
     }
 
-    /// Gives the running show a new ID and `name`, stores it and commits
-    /// it. Only the ID and the name change, so the plan stays.
-    fn save_as(
+    /// Makes a show that the store read the running show, with the undo
+    /// pointer, the generator, talkback and solo in place off, and on live
+    /// inputs (no virtual soundcheck).
+    fn load_stored(
         &mut self,
-        store: &ShowStore,
-        name: String,
+        loaded: Result<Show, StoreError>,
         now: Instant,
         out: &mut Vec<Outgoing>,
     ) -> Response {
-        let mut show = self.show.clone();
-        show.id = ShowId::generate();
-        show.name = name;
-        if let Err(error) = show.validate() {
-            return self.invalid(error);
+        match loaded {
+            Ok(mut show) => {
+                show.pointers.undo = false;
+                show.generator.on = false;
+                show.talkback.on = false;
+                show.cue.solo_in_place = false;
+                show.cue_b.solo_in_place = false;
+                show.end_soundcheck();
+                self.install_show(show, None, now, out)
+            }
+            Err(error) => Response::Failed(error.failure()),
         }
-        let fits = match self.guard(&After::Structure(&show, &[]), Vec::new) {
-            Ok(fits) => fits,
-            Err(response) => return response,
-        };
-        let saved = match self.states.document(&show) {
-            Ok(document) => store.save(&document).map_err(|error| error.failure()),
-            Err(_) => Err(Failure::StateNotFound),
-        };
-        if let Err(failure) = saved {
-            return Response::Failed(failure);
-        }
-        self.show = show;
-        self.commit(fits, Change::Show(Box::new(self.show.clone())), now, out);
-        Response::Committed(self.revision)
     }
 
     /// Answers a preset request from the preset store. It never changes the
     /// running show. With no store, the factory presets list and read, and
     /// a save fails as a show save does. A preset file holds its plug-in
     /// states' bytes; in messages they are by reference, and the bytes are
-    /// in the state store (a read puts them there, a save takes them).
-    fn preset_request(&mut self, request: PresetRequest) -> Response {
+    /// in the state store (a read puts them there, a save takes them). An
+    /// export and an import move preset files, which hold the bytes.
+    fn preset_request(&mut self, from: Origin, request: PresetRequest, now: Instant) -> Response {
         let failed = |error: StoreError| Response::Failed(error.failure());
         let done = |result: Result<(), StoreError>| result.map_or_else(failed, |()| Response::Done);
         match request {
@@ -1740,6 +2406,38 @@ impl EngineControl {
             }
             PresetRequest::Rename { preset, name } => done(self.presets.rename(preset, &name)),
             PresetRequest::Delete(id) => done(self.presets.delete(id)),
+            PresetRequest::Export { preset, offset } => {
+                let export = match from {
+                    Origin::Client(client) => &mut self.clients.entry(client).or_default().export,
+                    Origin::Local => &mut self.local_export,
+                };
+                if offset == 0 || export.as_ref().is_none_or(|(scope, _)| *scope != preset) {
+                    *export = None;
+                    match self.presets.export(preset) {
+                        Ok(bytes) => *export = Some((preset, bytes)),
+                        Err(error) => return failed(error),
+                    }
+                }
+                let Some((_, bytes)) = export.as_ref() else {
+                    return Response::Failed(Failure::Storage);
+                };
+                let chunk = chunk_of(bytes, offset)
+                    .map_or(Response::Failed(Failure::ChunkOrder), Response::PresetChunk);
+                // The last chunk ends the export and frees its bytes.
+                let more = usize::try_from(offset)
+                    .is_ok_and(|start| start.saturating_add(MAX_CHUNK) < bytes.len());
+                if !more {
+                    *export = None;
+                }
+                chunk
+            }
+            PresetRequest::Import(chunk) => {
+                match self.upload(from, UploadKind::Presets, chunk, now) {
+                    Ok(Some(bytes)) => done(self.presets.import(&bytes).map(|_| ())),
+                    Ok(None) => Response::Done,
+                    Err(failure) => Response::Failed(failure),
+                }
+            }
         }
     }
 
@@ -1752,7 +2450,8 @@ impl EngineControl {
         now: Instant,
         out: &mut Vec<Outgoing>,
     ) -> Response {
-        let io = self.plan_config.io;
+        // The starter fits the clock's own channels, not the virtual ones.
+        let io = self.clock_io;
         let mut show = Show::new(
             ShowId::generate(),
             name,
@@ -1763,17 +2462,27 @@ impl EngineControl {
             .edits(io.inputs, io.outputs)
             .and_then(|edits| show.apply(&edits))
         {
-            Ok(()) => self.install_show(show, now, out),
+            Ok(()) => self.install_show(show, None, now, out),
             Err(error) => self.invalid(error),
         }
     }
 
     /// Makes `candidate` the running show, as a show load does: it needs
-    /// admission and cancels every ramp. Its states are kept from the
-    /// moment they enter the store; a refusal keeps none that the running
-    /// show does not name.
-    fn install_show(&mut self, candidate: Show, now: Instant, out: &mut Vec<Outgoing>) -> Response {
-        let response = self.try_install_show(candidate, now, out);
+    /// admission. The show and its acting state install as one value:
+    /// `recall` is the recall state that comes with it (the engine in
+    /// control's, with its ramps, and when it came), or none for a load or a
+    /// new show, which ends every ramp, glide, hold and recall end. Its
+    /// states are kept from the moment they enter the store; a refusal
+    /// keeps none that the running show does not name, and changes nothing
+    /// else.
+    fn install_show(
+        &mut self,
+        candidate: Show,
+        recall: Option<(&lambda_protocol::RecallState, Instant)>,
+        now: Instant,
+        out: &mut Vec<Outgoing>,
+    ) -> Response {
+        let response = self.try_install_show(candidate, recall, now, out);
         if !matches!(response, Response::Committed(_)) {
             self.states.retain(&self.show);
         }
@@ -1783,6 +2492,7 @@ impl EngineControl {
     fn try_install_show(
         &mut self,
         mut candidate: Show,
+        recall: Option<(&lambda_protocol::RecallState, Instant)>,
         now: Instant,
         out: &mut Vec<Outgoing>,
     ) -> Response {
@@ -1791,26 +2501,59 @@ impl EngineControl {
                 return Response::Failed(Failure::StateNotFound);
             }
         }
+        // A document brings its scene data (checked as it loaded); a
+        // followed snapshot names bodies that the follower fetched.
+        for bytes in candidate.scene_data.take().into_values() {
+            self.states.keep(bytes);
+        }
         if let Err(error) = candidate.validate() {
             return self.invalid(error);
         }
-        let fits = match self.guard(&After::Structure(&candidate, &[]), Vec::new) {
+        // Every body, and the table of every body that is here.
+        let names = self.states.scene_names(&candidate);
+        if names.iter().any(|name| self.states.bytes(name).is_none()) {
+            return Response::Failed(Failure::StateNotFound);
+        }
+        if let Err(error) = self.check_scene_bytes(&candidate) {
+            return self.invalid(error);
+        }
+        let fits = match self.guard(&After::Structure(&candidate, &[], &[]), Vec::new) {
             Ok(fits) => fits,
             Err(response) => return response,
         };
         let previous_capabilities = self.capabilities();
         let added = added_objects(&self.show, &candidate);
-        // Show loads cancel all ramps. Do not carry their values to the loaded show.
-        let ramps = std::mem::take(&mut self.ramps);
+        // The acting state of the show before goes before the plan is built,
+        // and the incoming one (none for a load) comes in, so the plan
+        // starts from the incoming show's acting values alone. A refusal
+        // puts the outgoing state back.
+        let outgoing = (
+            std::mem::take(&mut self.ramps),
+            std::mem::take(&mut self.glides),
+            std::mem::take(&mut self.recall_ends),
+            self.undo.take(),
+            // The holders of talkback and of solos belong to the show before.
+            std::mem::replace(&mut self.talker, Talker::Nobody),
+        );
+        if let Some((state, at)) = recall {
+            self.take_recall_state(state, at, true);
+        }
         if let Err(reasons) = self.compile(&candidate, &added, now) {
-            self.ramps = ramps;
+            (
+                self.ramps,
+                self.glides,
+                self.recall_ends,
+                self.undo,
+                self.talker,
+            ) = outgoing;
             return self.rejected(reasons);
         }
-        self.recall_ends.clear();
-        self.undo = None;
-        self.talker = Talker::Nobody;
+        self.recall_fault = None;
+        self.soloists.clear();
+        self.released.clear();
         self.refused_states.clear();
         let before = std::mem::replace(&mut self.show, candidate);
+        self.instance = self.instance.next();
         self.sync_plugins(&before);
         self.commit(fits, Change::Show(Box::new(self.show.clone())), now, out);
         if previous_capabilities != self.capabilities() {
@@ -1838,7 +2581,11 @@ impl EngineControl {
         }
         self.spectrum_wanted = wanted.len();
         self.analyser.assign(&wanted);
-        self.listen = clients().find_map(|client| client.listen);
+        self.listens = CueId::ALL.map(|cue| {
+            clients()
+                .filter(|client| client.cue_bus == cue)
+                .find_map(|client| client.listen)
+        });
         for plan in &self.plans {
             self.request_plan_meters(plan);
         }
@@ -1847,7 +2594,9 @@ impl EngineControl {
     /// Applies the meter subscriptions to one plan. No allocation.
     fn request_plan_meters(&self, plan: &Plan) {
         plan.meters().request(&self.meter_fx, self.meter_outputs);
-        plan.request_listen(self.listen);
+        for (cue, fx) in CueId::ALL.into_iter().zip(self.listens) {
+            plan.request_listen(fx, cue);
+        }
         for slot in 0..SPECTRUM_TAPS {
             let source = self.analyser.tap(slot).and_then(|tap| plan.tap_source(tap));
             plan.request_tap(slot, source);
@@ -1880,7 +2629,7 @@ impl EngineControl {
         // Drain every installed strip and the cue bus each interval, even
         // with no subscriber.
         let strips = meters.read_all();
-        let cue = meters.read_cue();
+        let cues = meters.read_cue();
         let outputs = if self.meter_outputs {
             meters.read_outputs()
         } else {
@@ -1947,7 +2696,11 @@ impl EngineControl {
                     .filter(|meter| client.meters.contains(&meter.strip))
                     .cloned()
                     .collect(),
-                cue: if client.cue { cue.clone() } else { Vec::new() },
+                cue: if client.cue {
+                    cues[client.cue_bus.index()].clone()
+                } else {
+                    Vec::new()
+                },
                 outputs: if client.outputs {
                     outputs.clone()
                 } else {
@@ -2092,6 +2845,28 @@ fn new_keys(show: &Show, sets: &[ParamSet]) -> Vec<(FxId, u32)> {
     keys
 }
 
+/// The last talkback switch that `sets` hold, if any.
+fn talk_switch(sets: &[ParamSet]) -> Option<bool> {
+    sets.iter()
+        .rev()
+        .find_map(|set| match (set.target, set.value) {
+            (ParamRef::Talkback(TalkbackParam::On), ParamValue::Switch(on)) => Some(on),
+            _ => None,
+        })
+}
+
+/// The chunk of `bytes` at `offset`, at most [`MAX_CHUNK`] bytes, or `None`
+/// past the end.
+fn chunk_of(bytes: &[u8], offset: u64) -> Option<Chunk> {
+    let start = usize::try_from(offset).ok()?;
+    let end = start.checked_add(MAX_CHUNK)?.min(bytes.len());
+    Some(Chunk {
+        offset,
+        total: bytes.len() as u64,
+        data: bytes.get(start..end)?.to_vec(),
+    })
+}
+
 fn interval_due(previous: Option<Instant>, now: Instant, interval: Duration) -> bool {
     previous.is_none_or(|previous| now.saturating_duration_since(previous) >= interval)
 }
@@ -2139,7 +2914,8 @@ fn needs_plan(edit: &Edit) -> bool {
             | Edit::SetMember { .. }
             | Edit::RenameGroup { .. }
             | Edit::SetDcaColour { .. }
-            | Edit::SetSoloMode(_)
+            | Edit::SetSoloMode(..)
+            | Edit::SetSoloSafe { .. }
             | Edit::PutSoftKey { .. }
             | Edit::RemoveSoftKey(_)
             | Edit::MoveSoftKey { .. }
@@ -2157,6 +2933,14 @@ fn needs_plan(edit: &Edit) -> bool {
             | Edit::SetRenderer(_)
             | Edit::RemoveRenderer(_)
             | Edit::SetChannelObject { .. }
+            | Edit::RenameAutomixGroup { .. }
+            | Edit::PutGang(_)
+            | Edit::RemoveGang(_)
+            | Edit::SetStaysLive { .. }
+            | Edit::SetSoundcheck(_)
+            | Edit::PutCueList(_)
+            | Edit::RemoveCueList(_)
+            | Edit::SetOscTargets(_)
     )
 }
 
@@ -2199,7 +2983,7 @@ fn touched_objects(edits: &[Edit], before: &Show) -> Vec<ObjectRef> {
             | Edit::MoveBus { bus, .. }
             | Edit::RemoveBus(bus)
             | Edit::SetSignalBus { bus, .. }
-            | Edit::SetCueSource(lambda_model::CueSource::Bus(bus)) => {
+            | Edit::SetCueSource(lambda_model::CueSource::Bus(bus), _) => {
                 objects.push(ObjectRef::Bus(*bus));
             }
             Edit::MoveFx { fx, .. }
@@ -2212,7 +2996,7 @@ fn touched_objects(edits: &[Edit], before: &Show) -> Vec<ObjectRef> {
             Edit::PatchOutput(patch) => match patch.source {
                 OutputSource::Bus(bus) => objects.push(ObjectRef::Bus(bus)),
                 OutputSource::Direct { channel, .. } => objects.push(ObjectRef::Channel(channel)),
-                OutputSource::Cue => {}
+                OutputSource::Cue(_) | OutputSource::Tie(_) => {}
             },
             Edit::UnpatchOutput(output) => {
                 for patch in &before.patch.outputs {
@@ -2222,7 +3006,7 @@ fn touched_objects(edits: &[Edit], before: &Show) -> Vec<ObjectRef> {
                             OutputSource::Direct { channel, .. } => {
                                 objects.push(ObjectRef::Channel(channel));
                             }
-                            OutputSource::Cue => {}
+                            OutputSource::Cue(_) | OutputSource::Tie(_) => {}
                         }
                     }
                 }
@@ -2232,7 +3016,8 @@ fn touched_objects(edits: &[Edit], before: &Show) -> Vec<ObjectRef> {
             Edit::SetBusFormat { bus, .. } => objects.push(ObjectRef::Bus(*bus)),
             Edit::UnpatchInput { channel, .. }
             | Edit::MoveChannel { channel, .. }
-            | Edit::RemoveChannel(channel) => objects.push(ObjectRef::Channel(*channel)),
+            | Edit::RemoveChannel(channel)
+            | Edit::SetAutomixMember { channel, .. } => objects.push(ObjectRef::Channel(*channel)),
             _ => {}
         }
     }
@@ -2243,8 +3028,13 @@ fn touched_objects(edits: &[Edit], before: &Show) -> Vec<ObjectRef> {
 
 #[path = "input_gains.rs"]
 mod input_gains;
+#[path = "scene_jobs.rs"]
+mod scene_jobs;
+pub use scene_jobs::QueuedSend;
 #[path = "scenes.rs"]
 mod scenes;
+#[path = "show_jobs.rs"]
+mod show_jobs;
 
 #[cfg(test)]
 #[path = "tests.rs"]

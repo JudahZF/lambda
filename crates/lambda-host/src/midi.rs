@@ -8,9 +8,16 @@
 //! An input and an output with the same port name are one controller: a
 //! move on that input holds the feedback of that binding on that output
 //! ([`feedback::HOLD`]).
+//!
+//! A Mackie Control surface ([`mackie`]) has a port pair for each unit,
+//! apart
+//! from the MIDI map ports. The same worker runs it: the input callback
+//! copies each message into a fixed [`mackie::wire::Packet`], and the
+//! worker turns the surface's state machine into requests and bytes.
 
 pub(crate) mod client;
 pub mod feedback;
+pub mod mackie;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -19,14 +26,17 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use lambda_model::{
-    MidiAction, MidiBinding, MidiChannel, MidiMessage, MidiPattern, ParamSet, SceneStep, Show, U7,
+    MidiAction, MidiBinding, MidiChannel, MidiMessage, MidiPattern, ParamSet, SceneStep, Show,
+    StripRef, U7,
 };
-use lambda_protocol::{Request, SceneRequest};
+use lambda_protocol::{Request, SceneRequest, SurfaceSettings, SurfaceState, SurfaceUnit};
 use midir::{MidiInput, MidiInputConnection, MidiInputPort, MidiOutput, MidiOutputConnection};
 
 use crate::clients::Hub;
-use client::ControlLink;
+use client::{ControlLink, MeterLink};
 use feedback::Feedback;
+use mackie::Surface;
+use mackie::wire::Packet;
 
 pub use client::ControlError;
 
@@ -67,6 +77,13 @@ pub enum MidiEvent {
         /// The program number.
         program: U7,
     },
+    /// A 14-bit pitch bend, 0 to 16383, as a motor fader sends it.
+    PitchBend {
+        /// The MIDI channel.
+        channel: MidiChannel,
+        /// The value.
+        value: u16,
+    },
 }
 
 impl MidiEvent {
@@ -82,16 +99,20 @@ impl MidiEvent {
             Self::ProgramChange { channel, program } => {
                 (channel, MidiMessage::ProgramChange(program))
             }
+            Self::PitchBend { channel, .. } => (channel, MidiMessage::PitchBend),
         };
         MidiPattern { channel, message }
     }
 
-    /// The data value: the controller value, the velocity or the program.
-    pub fn value(self) -> U7 {
+    /// The data value on the scale of its message
+    /// ([`MidiMessage::full_scale`]): the controller value, the velocity,
+    /// the program or the pitch bend.
+    pub fn value(self) -> u16 {
         match self {
-            Self::ControlChange { value, .. } => value,
-            Self::Note { velocity, .. } => velocity,
-            Self::ProgramChange { program, .. } => program,
+            Self::ControlChange { value, .. } => value.get().into(),
+            Self::Note { velocity, .. } => velocity.get().into(),
+            Self::ProgramChange { program, .. } => program.get().into(),
+            Self::PitchBend { value, .. } => value,
         }
     }
 }
@@ -123,6 +144,11 @@ pub fn parse(bytes: &[u8]) -> Option<MidiEvent> {
             channel,
             program: U7::new(*program)?,
         }),
+        // Least significant 7 bits first.
+        (0xe0, [_, low, high]) => Some(MidiEvent::PitchBend {
+            channel,
+            value: u16::from(U7::new(*low)?.get()) | u16::from(U7::new(*high)?.get()) << 7,
+        }),
         _ => None,
     }
 }
@@ -138,21 +164,39 @@ pub fn binding(show: &Show, event: MidiEvent) -> Option<(usize, &MidiBinding)> {
 }
 
 /// Matches the first binding and makes an engine request from the current
-/// show ([`MidiAction::value`]). Only a trigger
+/// show ([`action_request`]). Only a trigger
 /// ([`MidiMessage::triggers`]) toggles, sets a fixed value, recalls, steps
 /// through the scenes or clears the solos. Invalid targets return `None`.
 pub fn request(show: &Show, event: MidiEvent) -> Option<Request> {
     let data = event.value();
     let (_, binding) = binding(show, event)?;
-    let trigger = binding.pattern.message.triggers(data);
-    match binding.action {
+    let message = binding.pattern.message;
+    action_request(
+        show,
+        &binding.action,
+        message.triggers(data),
+        message.position(data),
+    )
+}
+
+/// The engine request of `action` at `position` (0 to 1) of its scale, with
+/// or without a `trigger`, from the current show. A scene Go recalls
+/// whichever scene is next. `None` for an invalid target, and for an
+/// action that needs a trigger without one.
+pub fn action_request(
+    show: &Show,
+    action: &MidiAction,
+    trigger: bool,
+    position: f32,
+) -> Option<Request> {
+    match *action {
         MidiAction::RecallScene(scene) => {
             show.scene(scene).ok()?;
             return trigger.then_some(Request::Scene(SceneRequest::Recall(scene)));
         }
         MidiAction::Scene(step) => {
             return trigger.then_some(Request::Scene(match step {
-                SceneStep::Go => SceneRequest::Go,
+                SceneStep::Go => SceneRequest::Go(None),
                 SceneStep::Next => SceneRequest::Next,
                 SceneStep::Previous => SceneRequest::Previous,
                 SceneStep::Undo => SceneRequest::Undo,
@@ -161,11 +205,11 @@ pub fn request(show: &Show, event: MidiEvent) -> Option<Request> {
         MidiAction::ClearSolo => return trigger.then_some(Request::ClearSolo),
         _ => {}
     }
-    let target = binding.action.target()?;
+    let target = action.target()?;
     let (current, spec) = show.param(&target).ok()?;
     let set = ParamSet {
         target,
-        value: binding.action.value(trigger, data, current, &spec)?,
+        value: action.value(trigger, position, current, &spec)?,
         ramp: None,
     };
     show.check_set(&set).ok()?;
@@ -264,8 +308,32 @@ struct Output {
     open: Option<String>,
 }
 
-/// An output that opened (with its connection) or closed, for the worker.
-type Opened = (usize, Option<MidiOutputConnection>);
+/// A port that opened or closed, for the worker.
+enum Opened {
+    /// The output of this index opened (with its connection) or closed.
+    Output(usize, Option<MidiOutputConnection>),
+    /// The output of this surface unit opened (with its connection) or
+    /// closed.
+    SurfaceOutput(usize, Option<MidiOutputConnection>),
+    /// The input of this surface unit opened again.
+    SurfaceInput(usize),
+    /// A message of a recalled scene, once, on the output of this index.
+    Send(usize, Vec<u8>),
+}
+
+/// The ports of one unit of the Mackie Control surface.
+struct UnitIo {
+    ports: SurfaceUnit,
+    /// The input's port ID and its connection.
+    input: Option<(String, MidiInputConnection<()>)>,
+    /// The ID of the open output port.
+    output: Option<String>,
+    /// The first port that did not open at the last reconnect.
+    lost: Option<String>,
+    /// True while the worker sees the unit answer.
+    connected: Arc<AtomicBool>,
+    events: SyncSender<Packet>,
+}
 
 /// Owns the configured MIDI ports and one non-real-time worker. Dropping
 /// it closes only its own ports and joins its worker.
@@ -275,18 +343,20 @@ pub struct MidiPorts {
     events: SyncSender<(usize, MidiEvent)>,
     opened: Sender<Opened>,
     learn: Option<SyncSender<MidiEvent>>,
+    /// The units of the Mackie Control surface, left to right.
+    surface: Vec<UnitIo>,
     stop: Arc<AtomicBool>,
     counters: Arc<Counters>,
     worker: Option<JoinHandle<Result<(), MidiError>>>,
 }
 
 impl MidiPorts {
-    /// Starts the worker for the exact input and output names from the
-    /// host settings. It opens no port: call [`MidiPorts::reconnect`]. Two
-    /// empty lists start nothing. The attached client starts with hello
-    /// and subscribes to the running show. Each supported input message
-    /// also goes to `learn`, if given, without waiting; a full queue drops
-    /// it.
+    /// Starts the worker for the exact input and output names and the
+    /// Mackie Control `surface` from the host settings. It opens no port:
+    /// call [`MidiPorts::reconnect`]. No port starts nothing. The attached
+    /// client starts with hello and subscribes to the running show. Each
+    /// supported input message of the MIDI map also goes to `learn`, if
+    /// given, without waiting; a full queue drops it.
     ///
     /// # Errors
     ///
@@ -294,6 +364,7 @@ impl MidiPorts {
     pub fn start(
         inputs: &[String],
         outputs: &[String],
+        surface: Option<&SurfaceSettings>,
         hub: &Hub,
         learn: Option<SyncSender<MidiEvent>>,
     ) -> Result<Self, MidiError> {
@@ -308,7 +379,20 @@ impl MidiPorts {
         let (opened, open) = mpsc::channel();
         let counters = Arc::new(Counters::default());
         let stop = Arc::new(AtomicBool::new(false));
-        let worker = if inputs.is_empty() && outputs.is_empty() {
+        let units = surface.map_or(&[][..], |surface| &surface.units);
+        let mut senders = Vec::new();
+        let mut workers = Vec::new();
+        for _ in units {
+            let (events, packets) = mpsc::sync_channel(QUEUE_CAPACITY);
+            let connected = Arc::new(AtomicBool::new(false));
+            senders.push((events, Arc::clone(&connected)));
+            workers.push(UnitWorker {
+                packets,
+                out: None,
+                connected,
+            });
+        }
+        let worker = if inputs.is_empty() && outputs.is_empty() && surface.is_none() {
             None
         } else {
             let worker = Worker {
@@ -325,6 +409,14 @@ impl MidiPorts {
                     .collect(),
                 map: Vec::new(),
                 want: Vec::new(),
+                surface: match surface {
+                    Some(settings) => Some(SurfaceWorker {
+                        machine: Surface::new(settings),
+                        units: workers,
+                        meters: MeterLink::new(hub)?,
+                    }),
+                    None => None,
+                },
             };
             let stop = Arc::clone(&stop);
             let counters = Arc::clone(&counters);
@@ -353,10 +445,37 @@ impl MidiPorts {
             events: send,
             opened,
             learn,
+            surface: (units.iter().zip(senders))
+                .map(|(ports, (events, connected))| UnitIo {
+                    ports: ports.clone(),
+                    input: None,
+                    output: None,
+                    lost: None,
+                    connected,
+                    events,
+                })
+                .collect(),
             stop,
             counters,
             worker,
         })
+    }
+
+    /// Sends `bytes` once on the output named `port` (a message of a
+    /// recalled scene).
+    ///
+    /// # Errors
+    ///
+    /// Why it cannot go: the settings name no such output, or it is not
+    /// open, or the worker stopped.
+    pub fn send(&self, port: &str, bytes: Vec<u8>) -> Result<(), &'static str> {
+        let index = (self.outputs.iter())
+            .position(|output| output.name == port)
+            .ok_or("the host settings name no such MIDI output")?;
+        if self.outputs[index].open.is_none() {
+            return Err("the port is not open");
+        }
+        (self.opened.send(Opened::Send(index, bytes))).map_err(|_| "the MIDI worker stopped")
     }
 
     /// Opens each named port that has exactly one match and is not open on
@@ -370,7 +489,99 @@ impl MidiPorts {
     /// did not open. The error names the first such port; the others still
     /// open.
     pub fn reconnect(&mut self) -> (Result<(), MidiError>, Result<(), MidiError>) {
+        self.reconnect_surface();
         (self.reconnect_inputs(), self.reconnect_outputs())
+    }
+
+    /// True if the settings name ports of the MIDI map.
+    pub fn maps(&self) -> bool {
+        !self.inputs.is_empty() || !self.outputs.is_empty()
+    }
+
+    /// The state of each unit of the Mackie Control surface, left to right;
+    /// empty without one.
+    pub fn surface(&self) -> Vec<SurfaceState> {
+        (self.surface.iter())
+            .map(|unit| match &unit.lost {
+                Some(port) => SurfaceState::PortLost(port.clone()),
+                None if unit.connected.load(Ordering::Relaxed) => SurfaceState::Connected,
+                None => SurfaceState::NoAnswer,
+            })
+            .collect()
+    }
+
+    /// Opens the surface ports that appeared and closes the ones that went,
+    /// as [`MidiPorts::reconnect`] does for the map ports.
+    fn reconnect_surface(&mut self) {
+        for (index, surface) in self.surface.iter_mut().enumerate() {
+            Self::reconnect_unit(index, surface, &self.opened, &self.counters);
+        }
+    }
+
+    /// Reconnects the ports of surface unit `index`.
+    fn reconnect_unit(
+        index: usize,
+        surface: &mut UnitIo,
+        opened: &Sender<Opened>,
+        counters: &Arc<Counters>,
+    ) {
+        let mut lost = None;
+        let input = MidiInput::new("Lambda inputs")
+            .map_err(backend)
+            .and_then(|listing| {
+                let ports = listing.ports();
+                let names = ports
+                    .iter()
+                    .map(|port| listing.port_name(port).map_err(backend))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let port = unique(&ports, &names, &surface.ports.input)?;
+                let id = port.id();
+                if surface.input.as_ref().is_some_and(|(open, _)| *open == id) {
+                    return Ok(());
+                }
+                surface.input = None;
+                let connection = connect_surface(port, &surface.events, counters)?;
+                surface.input = Some((id, connection));
+                let _ = opened.send(Opened::SurfaceInput(index));
+                Ok(())
+            });
+        if input.is_err() {
+            surface.input = None;
+            lost = Some(surface.ports.input.clone());
+        }
+        let output = MidiOutput::new("Lambda outputs")
+            .map_err(backend)
+            .and_then(|listing| {
+                let ports = listing.ports();
+                let names = ports
+                    .iter()
+                    .map(|port| listing.port_name(port).map_err(backend))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let port = unique(&ports, &names, &surface.ports.output)?;
+                let id = port.id();
+                if surface.output.as_ref() == Some(&id) {
+                    return Ok(None);
+                }
+                let connection = MidiOutput::new("Lambda surface")
+                    .map_err(backend)?
+                    .connect(port, "Lambda Mackie Control")
+                    .map_err(backend)?;
+                Ok(Some((id, connection)))
+            });
+        match output {
+            Ok(None) => {}
+            Ok(Some((id, connection))) => {
+                surface.output = Some(id);
+                let _ = opened.send(Opened::SurfaceOutput(index, Some(connection)));
+            }
+            Err(_) => {
+                if surface.output.take().is_some() {
+                    let _ = opened.send(Opened::SurfaceOutput(index, None));
+                }
+                lost.get_or_insert_with(|| surface.ports.output.clone());
+            }
+        }
+        surface.lost = lost;
     }
 
     fn reconnect_inputs(&mut self) -> Result<(), MidiError> {
@@ -443,11 +654,11 @@ impl MidiPorts {
                 Ok(Some((id, connection))) => {
                     output.open = Some(id);
                     // The worker is gone only while it stops.
-                    let _ = self.opened.send((index, Some(connection)));
+                    let _ = self.opened.send(Opened::Output(index, Some(connection)));
                 }
                 Err(error) => {
                     if output.open.take().is_some() {
-                        let _ = self.opened.send((index, None));
+                        let _ = self.opened.send(Opened::Output(index, None));
                     }
                     first_error.get_or_insert(error);
                 }
@@ -487,6 +698,7 @@ impl MidiPorts {
     fn finish(&mut self) -> Result<(), MidiError> {
         self.stop.store(true, Ordering::Relaxed);
         self.inputs.clear();
+        self.surface.clear();
         if let Some(worker) = self.worker.take() {
             worker.join().map_err(|_| MidiError::WorkerPanic)??;
         }
@@ -550,6 +762,89 @@ fn connect(
         .map_err(backend)
 }
 
+/// Opens the surface input `port`. Its callback counts each message and
+/// copies it for the worker, without waiting or allocating; a full queue or
+/// a message longer than [`mackie::wire::PACKET`] is dropped.
+fn connect_surface(
+    port: &MidiInputPort,
+    events: &SyncSender<Packet>,
+    counters: &Arc<Counters>,
+) -> Result<MidiInputConnection<()>, MidiError> {
+    let input = MidiInput::new("Lambda surface").map_err(backend)?;
+    let events = events.clone();
+    let counters = Arc::clone(counters);
+    input
+        .connect(
+            port,
+            "Lambda Mackie Control",
+            move |_, bytes, ()| {
+                counters.received.fetch_add(1, Ordering::Relaxed);
+                let sent = Packet::new(bytes).is_some_and(|packet| events.try_send(packet).is_ok());
+                if !sent {
+                    counters.dropped.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            (),
+        )
+        .map_err(backend)
+}
+
+/// The worker's side of the Mackie Control surface.
+struct SurfaceWorker {
+    machine: Surface,
+    /// The units, left to right.
+    units: Vec<UnitWorker>,
+    /// The meters of the strips on the surface.
+    meters: MeterLink,
+}
+
+/// The worker's side of one surface unit.
+struct UnitWorker {
+    /// The messages from the unit.
+    packets: Receiver<Packet>,
+    /// The output connection, while open.
+    out: Option<MidiOutputConnection>,
+    /// Written for [`MidiPorts::surface`].
+    connected: Arc<AtomicBool>,
+}
+
+impl SurfaceWorker {
+    /// Takes the surface's messages and meters, and sends what it should
+    /// show.
+    fn run(
+        &mut self,
+        now: Instant,
+        show: Option<&Show>,
+        counters: &Counters,
+    ) -> Result<(), MidiError> {
+        for (index, unit) in self.units.iter().enumerate() {
+            for packet in unit.packets.try_iter() {
+                self.machine.input(index, now, show, packet.bytes());
+            }
+        }
+        if let Some(frame) = self.meters.poll()? {
+            self.machine.meters(&frame);
+        }
+        let output = self.machine.output(now, show);
+        for (index, (unit, messages)) in self.units.iter_mut().zip(output).enumerate() {
+            if let Some(out) = &mut unit.out {
+                for message in messages {
+                    // A failed send is a port that went: reconnect opens it
+                    // again.
+                    if out.send(&message).is_ok() {
+                        counters.feedback.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            let connected = unit.out.is_some() && self.machine.connected(index, now);
+            unit.connected.store(connected, Ordering::Relaxed);
+        }
+        let strips: Vec<StripRef> = self.machine.metered().collect();
+        self.meters.watch(&strips)?;
+        Ok(())
+    }
+}
+
 /// The MIDI worker's state.
 struct Worker {
     link: ControlLink,
@@ -564,7 +859,9 @@ struct Worker {
     /// The MIDI map that `want` is for.
     map: Vec<MidiBinding>,
     /// What each binding shows ([`feedback::shown`]).
-    want: Vec<Option<U7>>,
+    want: Vec<Option<u16>>,
+    /// The Mackie Control surface, if the settings name one.
+    surface: Option<SurfaceWorker>,
 }
 
 impl Worker {
@@ -573,6 +870,9 @@ impl Worker {
             self.link.poll()?;
             let now = Instant::now();
             self.feedback(now, counters);
+            if let Some(surface) = &mut self.surface {
+                surface.run(now, self.link.show(), counters)?;
+            }
             if let Some(show) = self.link.ready() {
                 match self.events.try_recv() {
                     Ok((input, event)) => {
@@ -595,6 +895,13 @@ impl Worker {
                     Err(TryRecvError::Disconnected) => break,
                     Err(TryRecvError::Empty) => {}
                 }
+                if let Some(request) =
+                    (self.surface.as_mut()).and_then(|surface| surface.machine.request(show))
+                {
+                    self.link.send(request)?;
+                    counters.sent.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
             }
             thread::sleep(POLL);
         }
@@ -604,10 +911,32 @@ impl Worker {
     /// Takes outputs that opened or closed and the show's changes, and
     /// sends the feedback that is due.
     fn feedback(&mut self, now: Instant, counters: &Counters) {
-        for (index, connection) in self.open.try_iter() {
-            if let Some((open, feedback)) = self.outputs.get_mut(index) {
-                *open = connection;
-                feedback.reset();
+        for opened in self.open.try_iter() {
+            match opened {
+                Opened::Send(index, bytes) => {
+                    if let Some((Some(output), _)) = self.outputs.get_mut(index) {
+                        let _ = output.send(&bytes);
+                    }
+                }
+                Opened::Output(index, connection) => {
+                    if let Some((open, feedback)) = self.outputs.get_mut(index) {
+                        *open = connection;
+                        feedback.reset();
+                    }
+                }
+                Opened::SurfaceOutput(index, connection) => {
+                    if let Some(surface) = &mut self.surface
+                        && let Some(unit) = surface.units.get_mut(index)
+                    {
+                        unit.out = connection;
+                        surface.machine.reset(index);
+                    }
+                }
+                Opened::SurfaceInput(index) => {
+                    if let Some(surface) = &mut self.surface {
+                        surface.machine.reset(index);
+                    }
+                }
             }
         }
         let changes = self.link.take_changes();
@@ -730,6 +1059,40 @@ mod tests {
         assert_eq!(sets[0].value, ParamValue::Number(-60.0));
     }
 
+    /// A motor fader on pitch bend sets the level with 14 bits, and its
+    /// feedback is the same 14-bit message.
+    #[test]
+    fn pitch_bend_sets_a_fader_with_14_bits_and_shows_it() {
+        let mut show = show();
+        let target = ParamRef::Channel(show.channels[0].id, ChannelParam::Fader);
+        bind(
+            &mut show,
+            &[0xe3, 0, 0],
+            MidiAction::SetParam {
+                target,
+                min: -80.0,
+                max: 10.0,
+            },
+        );
+        show.validate().unwrap();
+        // 0x2000 is the centre: 8192 / 16383 of the range.
+        let Some(Request::Set(sets)) = request(&show, parse(&[0xe3, 0x00, 0x40]).unwrap()) else {
+            panic!("pitch bend did not produce a set");
+        };
+        assert_eq!(
+            sets[0].value,
+            ParamValue::Number(-80.0 + 90.0 * 8192.0 / 16383.0)
+        );
+        show.apply_sets(&sets).unwrap();
+        assert_eq!(feedback::shown(&show), vec![Some(0x2000)]);
+        assert_eq!(
+            feedback::message(show.midi.0[0].pattern, 0x2000),
+            Some([0xe3, 0x00, 0x40])
+        );
+        // Another channel does not match.
+        assert!(request(&show, parse(&[0xe4, 0, 0x40]).unwrap()).is_none());
+    }
+
     #[test]
     fn note_and_cc_toggles_obey_trigger_rules() {
         let mut show = show();
@@ -756,17 +1119,14 @@ mod tests {
     fn program_change_recalls_the_bound_scene() {
         let mut show = show();
         let id = SceneId::generate();
-        show.scenes.push(Scene {
+        show.scenes.push(Scene::new(
             id,
-            number: 17,
-            name: "Cue".into(),
-            ramp: Ramp::ZERO,
-            scope: RecallScope::everything(),
-            values: Vec::new(),
-            notes: String::new(),
-            locked: false,
-            preamps: Vec::new(),
-        });
+            17,
+            "Cue",
+            Ramp::ZERO,
+            RecallScope::everything(),
+            Default::default(),
+        ));
         bind(&mut show, &[0xc3, 16], MidiAction::RecallScene(id));
         assert_eq!(
             request(&show, parse(&[0xc3, 16]).unwrap()),
@@ -788,7 +1148,8 @@ mod tests {
             &[0xc0, 1, 2],
             &[7, 1, 2],
             &[0xf8],
-            &[0xe0, 0, 64],
+            &[0xe0, 0],
+            &[0xe0, 0, 128],
         ] {
             assert!(parse(bytes).is_none(), "accepted {bytes:?}");
         }
@@ -882,7 +1243,7 @@ mod tests {
         bind(&mut show, &[0xb0, 64, 0], MidiAction::Scene(SceneStep::Go));
         show.validate().unwrap();
         let steps = [
-            SceneRequest::Go,
+            SceneRequest::Go(None),
             SceneRequest::Next,
             SceneRequest::Previous,
             SceneRequest::Undo,
@@ -899,7 +1260,7 @@ mod tests {
         // A sustain pedal on CC 64: down at 127, up at 0.
         assert_eq!(
             request(&show, parse(&[0xb0, 64, 127]).unwrap()),
-            Some(Request::Scene(SceneRequest::Go))
+            Some(Request::Scene(SceneRequest::Go(None)))
         );
         assert_eq!(request(&show, parse(&[0xb0, 64, 0]).unwrap()), None);
         // A scene step shows nothing on a controller.
@@ -947,8 +1308,8 @@ mod tests {
                 ramp: None,
             }])
             .unwrap();
-            let data = feedback::shown(&show)[0].unwrap();
-            assert_eq!(press(&mut show, &[0xb0, 30, data.get()]), Some(mode));
+            let data = feedback::shown(&show)[0].and_then(|data| u8::try_from(data).ok());
+            assert_eq!(press(&mut show, &[0xb0, 30, data.unwrap()]), Some(mode));
         }
     }
 
@@ -979,7 +1340,7 @@ mod tests {
             let ParamValue::Switch(on) = before else {
                 panic!("not a switch")
             };
-            let shown = |on: bool| U7::new(if on { 127 } else { 0 });
+            let shown = |on: bool| Some(if on { 127 } else { 0 });
             assert_eq!(feedback::shown(&show)[index], shown(on));
             assert_eq!(
                 press(&mut show, &[0x90, note, 100]),
@@ -1023,17 +1384,17 @@ mod tests {
             press(&mut show, &[0xb0, 1, 127]),
             Some(ParamValue::Number(10.0))
         );
-        assert_eq!(feedback::shown(&show)[0], U7::new(127));
+        assert_eq!(feedback::shown(&show)[0], Some(127));
         // A change from elsewhere moves the motor fader.
         show.dcas[0].fader_db = -80.0;
-        assert_eq!(feedback::shown(&show)[0], U7::new(0));
+        assert_eq!(feedback::shown(&show)[0], Some(0));
         for (index, note) in (1..).zip(60..64) {
-            assert_eq!(feedback::shown(&show)[index], U7::new(0));
+            assert_eq!(feedback::shown(&show)[index], Some(0));
             assert_eq!(
                 press(&mut show, &[0x90, note, 100]),
                 Some(ParamValue::Switch(true))
             );
-            assert_eq!(feedback::shown(&show)[index], U7::new(127));
+            assert_eq!(feedback::shown(&show)[index], Some(127));
             assert_eq!(press(&mut show, &[0x80, note, 0]), None);
         }
         assert!(show.dcas[0].mute && show.mute_groups[0].on);

@@ -108,6 +108,9 @@ fn report(preamps: Vec<PreampReport>, drivers: Vec<DriverReport>) -> HostReport 
         compensation: None,
         renderers: Vec::new(),
         drivers,
+        recovery: None,
+        recall: None,
+        surface: Vec::new(),
     }
 }
 

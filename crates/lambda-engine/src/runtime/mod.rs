@@ -20,10 +20,13 @@
 //! | return | lead | control | `Arc<Plan>` | [`PLAN_RING`] |
 //! | parameter | control | lead | [`ParamRecord`] | [`PARAM_RING`] |
 //! | input gain | control | lead | [`InputGain`] | [`INPUT_GAIN_RING`] |
-//! | input, one per channel | I/O | lead | `f32` | 2 blocks |
-//! | output, one per channel | lead | I/O | `f32` | 2 blocks |
+//! | input, one per clock channel | I/O | lead | `f32` | 2 blocks |
+//! | output, one per clock channel | lead | I/O | `f32` | 2 blocks |
 //! | spectrum, one per analyser slot | lead | control | `f32` | [`SPECTRUM_RING`] |
 //! | meter, one per meter slot | lead | control | `f32` (L, R) | [`METER_RING`](crate::plan::METER_RING) |
+//!
+//! The plan's channels from `VIRTUAL_BASE` (the host's virtual devices)
+//! have no ring: the lead copies them itself ([`VirtualIo`]).
 //!
 //! The I/O rings move whole blocks only. Shared block counters tell
 //! each side how many whole blocks wait, so that all channels stay in step
@@ -59,11 +62,13 @@ use std::time::Duration;
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
 
 use crate::exec::{Pool, PoolConfig, StartError, Telemetry, WorkerHooks};
-use crate::plan::{MeterRx, ParamRecord, Plan, PlanConfig, PlanId, SPECTRUM_TAPS, meter_rings};
+use crate::plan::{
+    IoChannels, MeterRx, ParamRecord, Plan, PlanConfig, PlanId, SPECTRUM_TAPS, meter_rings,
+};
 
 pub use gain::{GainAt, INPUT_GAIN_RING, INPUT_GAINS_PER_BLOCK, InputGain, MAX_INPUT_GAIN_DB};
 pub use io::{IoBlock, IoSide};
-pub use lead::{Lead, Step};
+pub use lead::{Lead, Step, VirtualIo};
 
 /// Plans that may wait in the plan ring.
 pub const PLAN_RING: usize = 8;
@@ -292,9 +297,11 @@ impl RuntimeLink {
 }
 
 /// Starts the runtime with `plan` installed. Starts the pool helpers (see
-/// [`Pool::start`]) and makes every ring. The block size and I/O channel
-/// counts come from `plan.config()` and stay fixed: to change them, the
-/// host stops this runtime and starts a new one.
+/// [`Pool::start`]) and makes every ring: one I/O ring per channel of
+/// `clock`, the clock's own channels, at most the plan's. The plan's other
+/// channels (the host's virtual devices) have no ring. The block size and
+/// I/O channel counts come from `plan.config()` and stay fixed: to change
+/// them, the host stops this runtime and starts a new one.
 ///
 /// Control thread; allocates.
 ///
@@ -303,6 +310,7 @@ impl RuntimeLink {
 /// A pool helper did not start.
 pub fn start<H: WorkerHooks>(
     plan: Arc<Plan>,
+    clock: IoChannels,
     pool: PoolConfig,
     hooks: H,
 ) -> Result<(RuntimeLink, IoSide, Lead), StartError> {
@@ -332,10 +340,10 @@ pub fn start<H: WorkerHooks>(
         .map(|_| RingBuffer::new(SPECTRUM_RING))
         .unzip();
     let (meters_tx, meters_rx) = meter_rings();
-    let (input_tx, input_rx): (Vec<_>, Vec<_>) = (0..config.io.inputs)
+    let (input_tx, input_rx): (Vec<_>, Vec<_>) = (0..clock.inputs.min(config.io.inputs))
         .map(|_| RingBuffer::new(RING_BLOCKS * frames))
         .unzip();
-    let (output_tx, output_rx): (Vec<_>, Vec<_>) = (0..config.io.outputs)
+    let (output_tx, output_rx): (Vec<_>, Vec<_>) = (0..clock.outputs.min(config.io.outputs))
         .map(|_| RingBuffer::new(RING_BLOCKS * frames))
         .unzip();
     let pool = Pool::start(pool, hooks, Arc::clone(&plan))?;

@@ -52,7 +52,7 @@ use crate::theme::widgets::{
     action, horizontal_meter, inline_slider, paint_state, paint_text, reduction_meter, section,
     slider, toggle, two_step,
 };
-use crate::theme::{LINE, ROW, Role, Token, space};
+use crate::theme::{Density, LINE, ROW, Role, Token, space};
 
 /// The narrowest column of parameters.
 const PARAM_COLUMN: f32 = 240.0;
@@ -60,6 +60,22 @@ const PARAM_COLUMN: f32 = 240.0;
 const METERS: f32 = 2.0 * PARAM_COLUMN;
 /// The key of the mix parameter of a kind.
 const MIX_KEY: &str = "mix_percent";
+/// The width from which a touch view puts its controls beside its graph.
+const WIDE: f32 = 760.0;
+/// The window height at or under which a mouse view does so, from
+/// [`SHORT_WIDE`] wide.
+const SHORT: f32 = 800.0;
+/// The width from which a short window puts the controls beside the graph.
+const SHORT_WIDE: f32 = 600.0;
+
+/// True when an EQ or dynamics view puts its controls beside its graph, so
+/// both show without a scroll: in touch mode with room, and in a window of
+/// [`SHORT`] points or less with room. One rule for every such view.
+fn controls_beside(ui: &Ui) -> bool {
+    let width = ui.available_width();
+    (Density::of(ui.ctx()) == Density::Touch && width >= WIDE)
+        || (ui.ctx().content_rect().height() <= SHORT && width >= SHORT_WIDE)
+}
 
 /// The view of one instance, with Bypass, Remove and every parameter.
 /// When the engine does not run the kind (not `running`), only Remove
@@ -115,8 +131,9 @@ fn keep_graph(ui: &Ui, fx: FxId, part: u8, graph: Graph) {
 /// [`library::fx_library`]) and Remove (two steps).
 fn header(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool) -> bool {
     let mut remove = false;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = space::S8;
+    // The row wraps in a narrow popout, so it never runs past its edge.
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(space::S8, space::S4);
         if toggle(ui, "Bypass", editable, fx.bypass, Token::Info, None)
             .on_hover_text("The FX stays in the chain and keeps its latency")
             .clicked()
@@ -135,7 +152,14 @@ fn header(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool) -> bool
             }]);
         }
         if let Some(mix) = fx.kind.params().iter().find(|desc| desc.key == MIX_KEY) {
-            ui.add_space(space::S16);
+            // The name and its slider wrap together.
+            if ui.available_size_before_wrap().x
+                < space::S16 + 24.0 + space::S8 + PARAM_COLUMN - 40.0
+            {
+                ui.end_row();
+            } else {
+                ui.add_space(space::S16);
+            }
             let (label, _) = ui.allocate_exact_size(Vec2::new(24.0, ROW), Sense::hover());
             paint_text(
                 ui,
@@ -148,21 +172,24 @@ fn header(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool) -> bool
             );
             let value = fx.params.value(mix);
             let id = drag_id(fx.id, mix.id);
-            let width = PARAM_COLUMN - 40.0;
-            ui.allocate_ui(Vec2::new(width, ROW), |ui| {
-                ui.set_width(width);
-                if let Some(new) = inline_slider(
-                    ui,
-                    id,
-                    mix.name,
-                    value,
-                    Scale::fx(mix),
-                    mix.default,
-                    editable,
-                ) {
-                    cx.set(ParamRef::Fx(fx.id, mix.id), ParamValue::Number(new));
-                }
-            });
+            let width = (PARAM_COLUMN - 40.0).min(ui.available_width());
+            ui.allocate_ui(
+                Vec2::new(width, crate::theme::Density::of(ui.ctx()).row()),
+                |ui| {
+                    ui.set_width(width);
+                    if let Some(new) = inline_slider(
+                        ui,
+                        id,
+                        mix.name,
+                        value,
+                        Scale::fx(mix),
+                        mix.default,
+                        editable,
+                    ) {
+                        cx.set(ParamRef::Fx(fx.id, mix.id), ParamValue::Number(new));
+                    }
+                },
+            );
         }
         ui.add_space(space::S24);
         let slot = cx.mirror.show().and_then(|show| {
@@ -500,6 +527,32 @@ fn param(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, desc: &ParamDesc, editab
     let target = ParamRef::Fx(fx.id, desc.id);
     let label = short_name(desc);
     match desc.kind {
+        // In touch mode the name, the track and the reading share one row,
+        // so a band's or a compressor's controls fit under a short graph.
+        ParamKind::Continuous if Density::of(ui.ctx()) == Density::Touch => {
+            let id = drag_id(fx.id, desc.id);
+            let scale = Scale::fx(desc);
+            let moved = ui.horizontal(|ui| {
+                // As high as the track, so the name sits beside it.
+                let (rect, _) = ui.allocate_exact_size(
+                    Vec2::new(96.0, Density::of(ui.ctx()).row()),
+                    Sense::hover(),
+                );
+                paint_text(
+                    ui,
+                    rect.left_center(),
+                    Align2::LEFT_CENTER,
+                    label.as_ref(),
+                    Role::Body,
+                    Token::Dim,
+                    rect.width(),
+                );
+                inline_slider(ui, id, &label, value, scale, desc.default, editable)
+            });
+            if let Some(new) = moved.inner {
+                cx.set(target, ParamValue::Number(new));
+            }
+        }
         ParamKind::Continuous => {
             if let Some(new) = slider(
                 ui,

@@ -6,13 +6,13 @@ mod support;
 
 use egui::Pos2;
 use lambda_model::{
-    Bus, BusId, BusPreset, BusProfile, Channel, ChannelId, ClockSource, Edit, InputPatch,
+    Bus, BusId, BusPreset, BusProfile, Change, Channel, ChannelId, ClockSource, Edit, InputPatch,
     IoChannel, SampleRate, Show, ShowId, SourceSide, Width,
 };
 use lambda_protocol::{Backend, BackendKind, ExtraDevice, HostChange, HostRequest, RackPlatform};
 use lambda_ui::fake::LOCAL_DEVICE;
 use lambda_ui::{FakeLink, Screen};
-use support::harness::{Harness, Painted, contains, find};
+use support::harness::{Harness, Painted, contains, find, shows};
 use uuid::Uuid;
 
 const KICK: ChannelId = ChannelId(Uuid::from_u128(0x11));
@@ -140,28 +140,307 @@ fn the_patch_screen_shows_port_names_and_the_matrix_patches() {
     );
 }
 
-/// "All to B" puts every channel on source B in one request, and "All to
-/// A" puts them back: the switch of a virtual soundcheck.
+/// Finding U6: by touch the matrix never patches on a touch. A tap selects
+/// a cross point and the bar says what Apply does; only Apply patches. A
+/// drag across the grid scrolls it and patches nothing.
 #[test]
-fn all_channels_switch_to_one_source() {
+fn a_touch_matrix_patches_only_on_apply() {
     let fake = FakeLink::new(local_show());
+    let mut ui = Harness::new(&fake);
+    ui.app.view_mut().touch = lambda_ui::TouchMode::On;
+    ui.frames(4);
+    ui.open(Screen::Patch);
+    let painted = ui.click_text("Matrix");
+    let column = find(&painted, "3").center().x;
+    let row = find(&painted, "Kick").center().y;
+    let before = fake.show().patch.inputs;
+    ui.drag(
+        Pos2::new(column, row),
+        Pos2::new(column, row + 120.0),
+        6,
+        false,
+    );
+    ui.frames(2);
+    assert_eq!(fake.show().patch.inputs, before, "a drag patches nothing");
+    let painted = ui.frames(2);
+    let column = find(&painted, "3").center().x;
+    let row = find(&painted, "Kick").center().y;
+    ui.click(Pos2::new(column, row));
+    let painted = ui.frames(2);
+    assert_eq!(fake.show().patch.inputs, before, "a tap patches nothing");
+    assert!(
+        contains(&painted, "In 3 to Kick"),
+        "the bar says what changes"
+    );
+    ui.click_text("Apply");
+    assert!(
+        fake.show().patch.inputs.iter().any(|patch| {
+            (patch.channel, patch.side, patch.input) == (KICK, SourceSide::A, IoChannel(2))
+        }),
+        "Apply patches Kick to input 3"
+    );
+}
+
+/// Finding P1: a touch selection names its strip and its port, not a row.
+/// After another client moves the strip, Apply still patches that strip;
+/// after it removes the strip, the selection ends and the bar says so.
+#[test]
+fn a_touch_selection_follows_its_strip_or_ends() {
+    let fake = FakeLink::new(local_show());
+    let mut ui = Harness::new(&fake);
+    ui.app.view_mut().touch = lambda_ui::TouchMode::On;
+    ui.frames(4);
+    ui.open(Screen::Patch);
+    let tap = |ui: &mut Harness, painted: &[Painted], column: &str| {
+        let at = Pos2::new(
+            find(painted, column).center().x,
+            find(painted, "Kick").center().y,
+        );
+        ui.click(at);
+        ui.frames(2)
+    };
+    let painted = ui.click_text("Matrix");
+    tap(&mut ui, &painted, "3");
+    fake.commit(Change::Edits(vec![Edit::MoveChannel {
+        channel: KICK,
+        to: 1,
+    }]));
+    let painted = ui.frames(3);
+    assert!(
+        contains(&painted, "In 3 to Kick"),
+        "the same patch after a move"
+    );
+    ui.click_text("Apply");
+    let kick_on = |input| {
+        fake.show().patch.inputs.iter().any(|patch| {
+            (patch.channel, patch.side, patch.input) == (KICK, SourceSide::A, IoChannel(input))
+        })
+    };
+    assert!(kick_on(2), "Apply patches Kick, now the second row");
+    let painted = ui.frames(2);
+    tap(&mut ui, &painted, "4");
+    fake.commit(Change::Edits(vec![Edit::RemoveChannel(KICK)]));
+    let painted = ui.frames(3);
+    assert!(contains(&painted, "The patch changed. Select again."));
+    assert!(!shows(&painted, "Apply"));
+}
+
+/// Finding B3: a prompt holds what it showed of one engine. A new link to
+/// a second engine at the same revision, on the same device, ends every
+/// pending prompt: the matrix Replace prompt and the shortcut prompts.
+#[test]
+fn a_new_link_ends_every_pending_prompt() {
+    use lambda_model::{OutputPatch, OutputSource};
+    use lambda_protocol::Revision;
+    use lambda_ui::screens::patch::matrix::Confirm;
+    use lambda_ui::screens::soundcheck::Armed;
+    let mut show = local_show();
+    show.apply(&[Edit::PatchOutput(OutputPatch::new(
+        OutputSource::Bus(MAIN),
+        IoChannel(0),
+    ))])
+    .expect("Main on Out 1-2");
+    let fake = FakeLink::new(show.clone());
     let mut ui = Harness::new(&fake);
     ui.frames(4);
     ui.open(Screen::Patch);
-    ui.click_text("All to B");
+    let edits = vec![Edit::PatchOutput(OutputPatch::new(
+        OutputSource::Cue(lambda_model::CueId::A),
+        IoChannel(0),
+    ))];
+    let device = Some((BackendKind::Jack, LOCAL_DEVICE.to_owned()));
+    let confirm = Confirm::new(&show, edits, Revision(0), device);
+    let view = ui.app.view_mut();
+    view.patch.matrix.confirm = Some(confirm.clone());
+    view.patch.shortcut = Some((Armed::RecPatch, confirm));
+    ui.frames(2);
+    assert!(ui.app.view_mut().patch.matrix.confirm.is_some(), "it waits");
+    let second = FakeLink::new(show);
+    ui.app.replace_link(Box::new(second.clone()), None);
+    ui.frames(4);
+    let view = ui.app.view_mut();
+    assert_eq!(view.patch.matrix.confirm, None);
+    assert_eq!(view.patch.shortcut, None);
+}
+
+/// Findings P1, S1: a recording patch shortcut that replaces a feed asks
+/// first and holds what its prompt showed, also the feed that it replaces.
+/// When another client repatches that Rec track from another source, the
+/// edits stay equal but the prompt ends and says so, and the next click
+/// sends nothing: it asks again.
+#[test]
+fn a_stale_shortcut_prompt_sends_nothing() {
+    use lambda_model::{OutputPatch, OutputSource, VIRTUAL_BASE};
+    let mut show = local_show();
+    show.apply(&[Edit::PatchOutput(OutputPatch::new(
+        OutputSource::Bus(MAIN),
+        IoChannel(VIRTUAL_BASE),
+    ))])
+    .expect("Main on Rec 1-2");
+    let fake = FakeLink::new(show);
+    fake.push(lambda_protocol::EngineMessage::Recorder(Box::new(
+        lambda_protocol::RecorderState {
+            tracks: 64,
+            players: 64,
+            ..lambda_protocol::RecorderState::default()
+        },
+    )));
+    let mut ui = Harness::new(&fake);
+    ui.frames(4);
+    ui.open(Screen::Patch);
+    ui.click_text("Virtual soundcheck…");
+    let painted = ui.click_text("Patch all channel inputs to Rec");
+    assert!(contains(&painted, "This replaces Main on the Rec tracks."));
+    fake.commit(Change::Edits(vec![Edit::PatchOutput(OutputPatch::new(
+        OutputSource::Cue(lambda_model::CueId::A),
+        IoChannel(VIRTUAL_BASE),
+    ))]));
+    let outputs = fake.show().patch.outputs;
+    let painted = ui.frames(3);
+    assert!(contains(&painted, "The patch changed. Select again."));
+    ui.click_text("Patch all channel inputs to Rec");
+    assert_eq!(fake.show().patch.outputs, outputs, "nothing was sent");
+}
+
+/// Finding S2 (round 7): a Start that would put a channel on a Play track
+/// that the player's file does not have (here: no file) says so and needs
+/// a second, deliberate press; the first press changes nothing.
+#[test]
+fn a_soundcheck_start_into_silence_needs_a_second_press() {
+    let mut show = local_show();
+    show.apply(&[Edit::PatchInput(InputPatch {
+        channel: KICK,
+        side: SourceSide::B,
+        input: IoChannel(lambda_model::VIRTUAL_BASE),
+    })])
+    .expect("Kick's B on Play 1");
+    let fake = FakeLink::new(show);
+    fake.push(lambda_protocol::EngineMessage::Recorder(Box::new(
+        lambda_protocol::RecorderState {
+            tracks: 64,
+            players: 64,
+            ..lambda_protocol::RecorderState::default()
+        },
+    )));
+    let mut ui = Harness::new(&fake);
+    ui.frames(4);
+    ui.open(Screen::Patch);
+    ui.click_text("Virtual soundcheck…");
+    let painted = ui.click_text("Start: 1 channel to B · 1 will be silent");
+    assert!(!fake.show().soundcheck.is_on(), "the first press asks");
+    assert!(contains(&painted, "1 channel will be silent. Start anyway"));
+    ui.click_text("1 channel will be silent. Start anyway");
+    assert!(fake.show().soundcheck.is_on());
+}
+
+/// Finding D5 (pass 8): the second press of Start holds for what the first
+/// one showed. A file that the player loads between the presses changes
+/// which channels play silence, and leaving the panel ends the prompt: in
+/// both cases the next press asks again and starts nothing.
+#[test]
+fn a_soundcheck_start_prompt_ends_when_its_warning_changes() {
+    let mut show = local_show();
+    show.apply(&[
+        Edit::PatchInput(InputPatch {
+            channel: KICK,
+            side: SourceSide::B,
+            input: IoChannel(lambda_model::VIRTUAL_BASE),
+        }),
+        Edit::PatchInput(InputPatch {
+            channel: KEYS,
+            side: SourceSide::B,
+            input: IoChannel(lambda_model::VIRTUAL_BASE + 1),
+        }),
+    ])
+    .expect("Kick's B on Play 1, Keys' on Play 2-3");
+    let fake = FakeLink::new(show);
+    let recorder = |tracks: Option<u16>| {
+        lambda_protocol::EngineMessage::Recorder(Box::new(lambda_protocol::RecorderState {
+            tracks: 64,
+            players: 64,
+            player: tracks.map(|tracks| lambda_protocol::Player {
+                file: "take.wav".into(),
+                tracks,
+                frames: 48_000,
+                position: 0,
+                playing: false,
+                looping: false,
+                underruns: 0,
+                levels: vec![0.0; usize::from(tracks)],
+            }),
+            ..lambda_protocol::RecorderState::default()
+        }))
+    };
+    fake.push(recorder(None));
+    let mut ui = Harness::new(&fake);
+    ui.frames(4);
+    ui.open(Screen::Patch);
+    ui.click_text("Virtual soundcheck…");
+    let painted = ui.click_text("Start: 2 channels to B · 2 will be silent");
+    assert!(contains(
+        &painted,
+        "2 channels will be silent. Start anyway"
+    ));
+    // A one-track file: Kick plays, Keys is still silent.
+    fake.push(recorder(Some(1)));
+    let painted = ui.frames(3);
+    assert!(!contains(
+        &painted,
+        "2 channels will be silent. Start anyway"
+    ));
+    ui.click_text("Start: 2 channels to B · 1 will be silent");
     assert!(
-        fake.show()
-            .channels
-            .iter()
-            .all(|channel| channel.source == SourceSide::B)
+        !fake.show().soundcheck.is_on(),
+        "the warning changed: it asks again"
     );
-    ui.click_text("All to A");
+    // Away and back: the prompt ends.
+    ui.open(Screen::Mixer);
+    let painted = ui.open(Screen::Patch);
+    assert!(contains(
+        &painted,
+        "Start: 2 channels to B · 1 will be silent"
+    ));
+    ui.click_text("Start: 2 channels to B · 1 will be silent");
     assert!(
-        fake.show()
-            .channels
-            .iter()
-            .all(|channel| channel.source == SourceSide::A)
+        !fake.show().soundcheck.is_on(),
+        "the panel was left: it asks again"
     );
+    ui.click_text("1 channel will be silent. Start anyway");
+    assert!(fake.show().soundcheck.is_on());
+}
+
+/// Finding K4: the virtual soundcheck. "Virtual soundcheck…" opens the
+/// panel and changes nothing; Start puts the channels with a B patch on B
+/// and keeps the others live; the top bar says so on another screen; its
+/// Return to live puts back the sources from before.
+#[test]
+fn a_virtual_soundcheck_starts_from_its_panel_and_returns_from_any_screen() {
+    let mut show = local_show();
+    show.apply(&[Edit::PatchInput(InputPatch {
+        channel: KICK,
+        side: SourceSide::B,
+        input: IoChannel(4),
+    })])
+    .expect("the B patch is valid");
+    let fake = FakeLink::new(show);
+    let mut ui = Harness::new(&fake);
+    ui.frames(4);
+    ui.open(Screen::Patch);
+    let source = |id| (fake.show().channel(id)).map(|channel| channel.source);
+    let revision = fake.revision();
+    ui.click_text("Virtual soundcheck…");
+    assert_eq!(fake.revision(), revision, "the panel changes nothing");
+    ui.click_text("Start: 1 channel to B");
+    assert_eq!(source(KICK), Ok(SourceSide::B));
+    assert_eq!(source(KEYS), Ok(SourceSide::A), "no B patch: it stays live");
+    let painted = ui.open(Screen::Mixer);
+    assert!(contains(
+        &painted,
+        "Virtual soundcheck: 1 channel on source B"
+    ));
+    ui.click_text("Return to live");
+    assert_eq!(source(KICK), Ok(SourceSide::A));
+    assert!(!fake.show().soundcheck.is_on());
 }
 
 /// A Core Audio device of the fake, with `names` for its channels.
@@ -369,4 +648,112 @@ fn the_rack_times_show_and_an_edit_sends_the_change() {
     );
     let painted = ui.frames(2);
     assert!(painted.iter().any(|line| line.text == "changed"));
+}
+
+/// Finding D7 (pass 8): a Mackie port row whose reason does not fit shows
+/// the reason once on hover, not twice.
+#[test]
+fn a_cut_mackie_port_row_has_one_hover() {
+    let fake = FakeLink::new(local_show());
+    let mut settings = fake.host_settings();
+    let unit = |port: &str, extender| lambda_protocol::SurfaceUnit {
+        input: port.into(),
+        output: port.into(),
+        extender,
+    };
+    settings.surface = Some(lambda_protocol::SurfaceSettings {
+        units: vec![unit("X-Touch", false), unit("X-Touch Ext", true)],
+        rec: lambda_protocol::RecButton::default(),
+    });
+    settings.midi_available = Some(vec!["X-Touch".into(), "X-Touch Ext".into()]);
+    settings.midi_outputs_available = Some(vec!["X-Touch".into(), "X-Touch Ext".into()]);
+    fake.set_host_settings(settings);
+    let mut ui = Harness::new(&fake);
+    ui.frames(4);
+    ui.open(Screen::Setup);
+    let painted = ui.click_text("Edit");
+    let why = "Another unit of the surface uses this port.";
+    assert!(
+        !contains(&painted, why),
+        "the reason does not fit in the row"
+    );
+    let list = find(&painted, "Unit 1 input");
+    let row = (painted.iter())
+        .filter(|line| line.text == "X-Touch Ext" && line.shown)
+        .filter(|line| line.rect.top() > list.bottom())
+        .map(|line| line.rect.center())
+        .next()
+        .expect("unit 1 lists the extender's port");
+    ui.frame(vec![egui::Event::PointerMoved(row)]);
+    let hovered = ui.frames(60);
+    let count = (hovered.iter()).filter(|line| line.text == why).count();
+    assert_eq!(count, 1, "one hover");
+}
+
+/// Finding P2 (round 8): Esc disarms every two-step action that keeps its
+/// own state: the soundcheck Start into silence, Revoke of a remote client,
+/// and Remove group in the Automix popover (Esc closes the popover first;
+/// it opens again with nothing armed).
+#[test]
+fn esc_disarms_start_revoke_and_automix_remove() {
+    let mut show = local_show();
+    show.apply(&[Edit::PatchInput(InputPatch {
+        channel: KICK,
+        side: SourceSide::B,
+        input: IoChannel(lambda_model::VIRTUAL_BASE),
+    })])
+    .expect("Kick's B on Play 1");
+    let fake = FakeLink::new(show);
+    fake.push(lambda_protocol::EngineMessage::Recorder(Box::new(
+        lambda_protocol::RecorderState {
+            tracks: 64,
+            players: 64,
+            ..lambda_protocol::RecorderState::default()
+        },
+    )));
+    fake.set_clients(vec![lambda_protocol::PairedClient {
+        id: lambda_protocol::PairedId(1),
+        name: "FOH laptop".into(),
+        access: lambda_protocol::Access::Full,
+        sessions: 0,
+        seen: None,
+    }]);
+    let mut ui = Harness::new(&fake);
+    ui.frames(4);
+    ui.open(Screen::Patch);
+    ui.click_text("Virtual soundcheck…");
+    let painted = ui.click_text("Start: 1 channel to B · 1 will be silent");
+    assert!(contains(&painted, "1 channel will be silent. Start anyway"));
+    let painted = ui.key(egui::Key::Escape);
+    assert!(
+        shows(&painted, "Start: 1 channel to B · 1 will be silent"),
+        "Start"
+    );
+
+    ui.open(Screen::Setup);
+    ui.click_text("Show remote clients");
+    let painted = ui.click_text("Revoke");
+    assert!(contains(&painted, "Confirm revoke"));
+    let painted = ui.key(egui::Key::Escape);
+    assert!(!contains(&painted, "Confirm revoke"), "Revoke");
+
+    let mut show = support::demo_show();
+    let group = lambda_model::AutomixGroup::new(
+        lambda_model::AutomixGroupId(Uuid::from_u128(0xa1)),
+        "Panel",
+    );
+    show.automix.push(group);
+    let fake = FakeLink::new(show);
+    let mut ui = Harness::new(&fake);
+    ui.open(Screen::Mixer);
+    let popover = Some((lambda_ui::Overlay::Automix(None), Pos2::new(16.0, 120.0)));
+    ui.app.view_mut().overlay = popover.clone();
+    ui.frames(2);
+    let painted = ui.click_text("Remove group");
+    assert!(contains(&painted, "Confirm remove"));
+    ui.key(egui::Key::Escape);
+    ui.app.view_mut().overlay = popover;
+    let painted = ui.frames(2);
+    assert!(shows(&painted, "Remove group"), "Automix");
+    assert!(!contains(&painted, "Confirm remove"), "Automix");
 }

@@ -21,12 +21,16 @@ pub const DEFAULT_HISTORY: usize = 1024;
 ///
 /// It also holds the plug-in platforms that run when [`FxKind::Plugin`]
 /// runs: a plug-in of another platform is a placeholder too, and makes no
-/// rack. Every platform runs by default.
+/// rack. Every platform runs by default. And it says if the automix groups
+/// run (`spec/dsp/automix.md`): the automixer is no FX kind, but an engine
+/// that does not run it keeps its groups as placeholders in the same way.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FxKinds {
     kinds: u32,
     /// One bit per [`PluginPlatform`] that does not run.
     skipped: u8,
+    /// True if the automix groups run.
+    automix: bool,
 }
 
 impl FxKinds {
@@ -34,8 +38,9 @@ impl FxKinds {
     pub const NONE: Self = Self {
         kinds: 0,
         skipped: 0,
+        automix: false,
     };
-    /// Every kernel in the catalogue enabled.
+    /// Every kernel in the catalogue and the automix enabled.
     pub const ALL: Self = {
         let mut kinds = 0;
         let mut i = 0;
@@ -43,7 +48,11 @@ impl FxKinds {
             kinds |= 1 << FxKind::ALL[i] as u32;
             i += 1;
         }
-        Self { kinds, skipped: 0 }
+        Self {
+            kinds,
+            skipped: 0,
+            automix: true,
+        }
     };
 
     /// True when this kind runs a kernel.
@@ -62,6 +71,7 @@ impl FxKinds {
                 self.kinds & !bit
             },
             skipped: self.skipped,
+            automix: self.automix,
         }
     }
 
@@ -82,6 +92,22 @@ impl FxKinds {
             } else {
                 self.skipped | bit
             },
+            automix: self.automix,
+        }
+    }
+
+    /// True when the automix groups run.
+    pub const fn runs_automix(self) -> bool {
+        self.automix
+    }
+
+    /// Runs the automix groups, or keeps them as placeholders: every member
+    /// passes at unity gain.
+    #[must_use]
+    pub const fn with_automix(self, enabled: bool) -> Self {
+        Self {
+            automix: enabled,
+            ..self
         }
     }
 }
@@ -167,7 +193,8 @@ pub enum StartError {
 /// show load installs the real plan. No startup autosave replaces the saved show.
 /// Control thread; allocates and makes a new run ID.
 ///
-/// To restore the show of the last run, load it with [`ShowStore::load_running`].
+/// To restore the show of the last run, load it with
+/// [`ShowStore::recover_running`].
 /// Use [`start_strict`] when silence is not an acceptable fallback.
 ///
 /// # Errors
@@ -210,10 +237,12 @@ fn start_inner<H: WorkerHooks>(
     if let Some(racks) = &mut config.racks {
         layout.ask_runtimes(&show, &mut *racks.host);
     }
+    let clock = cost::clock_io(&config.backends, &show.clock, config.plan.io);
     let admitted = cost::admit_layout(
         &show,
         &mut layout,
         &config.costs,
+        clock,
         config.policy,
         config.aes67,
         config.racks.as_ref().map(|racks| &racks.rules),
@@ -261,7 +290,7 @@ fn start_inner<H: WorkerHooks>(
         workers: config.policy.pool,
         realtime: config.realtime,
     };
-    let (link, io, lead) = runtime::start(Arc::clone(&plan), pool, hooks)?;
-    let control = EngineControl::new(config, show, link, plan, admission, unadmitted);
+    let (link, io, lead) = runtime::start(Arc::clone(&plan), clock, pool, hooks)?;
+    let control = EngineControl::new(config, show, link, plan, admission, unadmitted, clock);
     Ok(Engine { control, io, lead })
 }

@@ -15,17 +15,18 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt;
 use lambda_model::cbor;
 use lambda_protocol::{
-    ClientMessage, ClientToken, EngineId, EngineMessage, Refusal, RefusalReason,
+    Access, ClientMessage, ClientToken, ClientsRequest, EngineId, EngineMessage, Failure,
+    MAX_MIX_BUSES, PairedClient, PairedId, PairingOffer, Refusal, RefusalReason, Request, Response,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::{Semaphore, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::{
     Message,
-    handshake::server::{Request, Response},
+    handshake::server::{Request as Upgrade, Response as UpgradeResponse},
 };
 
 use crate::clients::Hub;
@@ -69,6 +70,8 @@ pub struct PairingPrompt {
     pub code: PairingCode,
     /// Time left to submit this code.
     pub valid_for: Duration,
+    /// What the client that pairs with this code may change.
+    pub access: Access,
 }
 
 /// Persistent identity and listening settings for one engine.
@@ -122,6 +125,9 @@ pub enum ServerError {
     /// A WebSocket operation failed.
     #[error("WebSocket transport failed")]
     WebSocket,
+    /// An access that a client cannot have.
+    #[error("{0}")]
+    Access(&'static str),
     /// A peer did not follow the documented wire format.
     #[error("invalid remote-control message")]
     Protocol,
@@ -139,19 +145,59 @@ pub enum ServerError {
     LocalSocketInUse(PathBuf),
 }
 
-#[derive(Clone, Copy)]
+/// A live pairing code and the access of the client that it pairs.
+#[derive(Clone)]
 struct Challenge {
     code: PairingCode,
     expires: Instant,
+    access: Access,
 }
 
-struct PairingState {
+/// One paired client: its token digest, its name and access, and its
+/// sessions now.
+struct Paired {
+    hash: [u8; 32],
+    name: String,
+    access: Access,
+    sessions: u16,
+    /// When a session of it last opened or closed, in this run.
+    seen: Option<Instant>,
+    /// A change closes the client's sessions; dropping it at revoke too.
+    kick: watch::Sender<()>,
+}
+
+impl Paired {
+    fn new(hash: [u8; 32], name: String, access: Access) -> Self {
+        Self {
+            hash,
+            name,
+            access,
+            sessions: 0,
+            seen: None,
+            kick: watch::Sender::new(()),
+        }
+    }
+
+    fn id(&self) -> PairedId {
+        id_of(&self.hash)
+    }
+}
+
+/// The ID of the client with token digest `hash`.
+fn id_of(hash: &[u8; 32]) -> PairedId {
+    let mut first = [0; 8];
+    first.copy_from_slice(&hash[..8]);
+    PairedId(u64::from_be_bytes(first))
+}
+
+/// The pairing window, the paired clients and their access.
+pub(crate) struct PairingState {
     /// Remote requests may make a code. When false, only a code that the
-    /// local socket opened can pair.
+    /// local socket or a full client opened can pair.
     enabled: bool,
     failures: u8,
     challenge: Option<Challenge>,
-    hashes: Vec<[u8; 32]>,
+    clients: Vec<Paired>,
     clients_dir: PathBuf,
     prompts: mpsc::SyncSender<PairingPrompt>,
 }
@@ -161,41 +207,61 @@ impl PairingState {
         let now = Instant::now();
         let live = self
             .challenge
+            .as_ref()
             .is_some_and(|challenge| challenge.expires > now);
         if self.failures >= MAX_PAIRING_ATTEMPTS || !(self.enabled || live) {
             return Ok(false);
         }
-        let challenge = self.live_challenge(now)?;
+        // A code that a remote request makes pairs a client that only
+        // views; the operator gives it more in the client list.
+        let challenge = self.live_challenge(now, None)?;
         let _ = self.prompts.try_send(PairingPrompt {
             client_name,
             code: challenge.code,
             valid_for: challenge.expires.saturating_duration_since(now),
+            access: challenge.access,
         });
         Ok(true)
     }
 
-    /// Opens pairing for a local operator, also when `enabled` is false.
-    /// `None` while pairing is locked.
-    fn open(&mut self) -> Result<Option<Challenge>, ServerError> {
+    /// Opens pairing for a local operator or a full client, also when
+    /// `enabled` is false, for a client with `access`. A live code for the
+    /// same access stays; else a new code replaces it. `None` while
+    /// pairing is locked.
+    fn open(&mut self, access: Access) -> Result<Option<Challenge>, ServerError> {
         if self.failures >= MAX_PAIRING_ATTEMPTS {
             return Ok(None);
         }
-        self.live_challenge(Instant::now()).map(Some)
+        self.live_challenge(Instant::now(), Some(access)).map(Some)
     }
 
-    /// The live challenge, or a new one if there is none.
-    fn live_challenge(&mut self, now: Instant) -> Result<Challenge, ServerError> {
-        let challenge = match self.challenge {
-            Some(challenge) if challenge.expires > now => challenge,
+    /// The live challenge, or a new one if there is none or if `access`
+    /// differs from its access. A new challenge without `access` pairs a
+    /// view client.
+    fn live_challenge(
+        &mut self,
+        now: Instant,
+        access: Option<Access>,
+    ) -> Result<Challenge, ServerError> {
+        let challenge = match &self.challenge {
+            Some(challenge)
+                if challenge.expires > now
+                    && access
+                        .as_ref()
+                        .is_none_or(|access| *access == challenge.access) =>
+            {
+                challenge.clone()
+            }
             _ => Challenge {
                 code: generate_code()?,
                 expires: now + PAIRING_LIFETIME,
+                access: access.unwrap_or(Access::View),
             },
         };
-        Ok(*self.challenge.insert(challenge))
+        Ok(self.challenge.insert(challenge).clone())
     }
 
-    fn submit(&mut self, input: &str) -> Result<ClientToken, u8> {
+    fn submit(&mut self, input: &str, name: String) -> Result<ClientToken, u8> {
         // `request` checks `enabled` before a client can submit.
         if self.failures >= MAX_PAIRING_ATTEMPTS {
             return Err(wire::LOCKED);
@@ -218,29 +284,160 @@ impl PairingState {
                 wire::WRONG_CODE
             });
         }
-        if self.hashes.len() >= MAX_TOKENS {
+        if self.clients.len() >= MAX_TOKENS {
             return Err(wire::STORE_FAILED);
         }
         let mut token = [0; 32];
         getrandom::fill(&mut token).map_err(|_| wire::STORE_FAILED)?;
         let hash = wire::fingerprint(&token);
-        wire::atomic_write(
-            &self.clients_dir.join(format!("{}.token", wire::hex(&hash))),
-            &hash,
-        )
-        .map_err(|_| wire::STORE_FAILED)?;
-        self.hashes.push(hash);
+        let paired = Paired::new(hash, name, challenge.access.clone());
+        // The access first: a token file without one would load as full.
+        self.store(&paired).map_err(|_| wire::STORE_FAILED)?;
+        wire::atomic_write(&self.token_path(&hash), &hash).map_err(|_| wire::STORE_FAILED)?;
+        self.clients.push(paired);
         // A successful code is single-use. Other pending sessions cannot reuse it.
         self.challenge = None;
         self.failures = 0;
         Ok(ClientToken(token))
     }
 
-    fn authorized(&self, token: ClientToken) -> bool {
+    /// The index of the client with `token`. The search compares every
+    /// digest in constant time and does not stop at a match.
+    fn authorized(&self, token: ClientToken) -> Option<usize> {
         let candidate = wire::fingerprint(&token.0);
-        self.hashes.iter().fold(false, |found, hash| {
-            wire::constant_time_eq(hash, &candidate) | found
+        self.clients
+            .iter()
+            .enumerate()
+            .fold(None, |found, (index, client)| {
+                let equal = wire::constant_time_eq(&client.hash, &candidate);
+                if equal { Some(index) } else { found }
+            })
+    }
+
+    fn token_path(&self, hash: &[u8; 32]) -> PathBuf {
+        self.clients_dir.join(format!("{}.token", wire::hex(hash)))
+    }
+
+    /// Writes the name and access of `client` next to its token.
+    fn store(&self, client: &Paired) -> std::io::Result<()> {
+        let path = self.token_path(&client.hash).with_extension("access");
+        wire::atomic_write(&path, &cbor::encode(&(&client.name, &client.access)))
+    }
+
+    /// The answer to a request about the paired clients. Changes close the
+    /// client's sessions, so that it connects again with its new access.
+    fn answer(&mut self, request: ClientsRequest) -> Response {
+        let index =
+            |state: &Self, id: PairedId| state.clients.iter().position(|client| client.id() == id);
+        match request {
+            ClientsRequest::List => {}
+            ClientsRequest::Pair(access) => {
+                if let Err(reason) = check(&access) {
+                    return Response::HostRefused(reason.into());
+                }
+                return match self.open(access) {
+                    Ok(Some(challenge)) => Response::PairingCode(PairingOffer {
+                        code: challenge.code.to_string(),
+                        seconds: u32::try_from(
+                            challenge
+                                .expires
+                                .saturating_duration_since(Instant::now())
+                                .as_secs(),
+                        )
+                        .unwrap_or(u32::MAX),
+                        access: challenge.access,
+                    }),
+                    Ok(None) => Response::HostRefused(format!(
+                        "pairing is locked after {MAX_PAIRING_ATTEMPTS} wrong codes; reset \
+                         pairing or restart the engine"
+                    )),
+                    Err(_) => Response::Failed(Failure::Storage),
+                };
+            }
+            ClientsRequest::SetAccess { client, access } => {
+                if let Err(reason) = check(&access) {
+                    return Response::HostRefused(reason.into());
+                }
+                let Some(index) = index(self, client) else {
+                    return Response::HostRefused("no paired client has this ID".into());
+                };
+                let old = std::mem::replace(&mut self.clients[index].access, access);
+                if self.store(&self.clients[index]).is_err() {
+                    self.clients[index].access = old;
+                    return Response::Failed(Failure::Storage);
+                }
+                self.clients[index].kick.send_replace(());
+            }
+            ClientsRequest::Revoke(client) => {
+                let Some(index) = index(self, client) else {
+                    return Response::HostRefused("no paired client has this ID".into());
+                };
+                let hash = self.clients[index].hash;
+                // The token goes first: without it the client cannot connect.
+                if std::fs::remove_file(self.token_path(&hash)).is_err() {
+                    return Response::Failed(Failure::Storage);
+                }
+                let _ = std::fs::remove_file(self.token_path(&hash).with_extension("access"));
+                // Dropping the sender closes the client's sessions.
+                self.clients.remove(index);
+            }
+        }
+        let now = Instant::now();
+        Response::Clients(
+            self.clients
+                .iter()
+                .map(|client| PairedClient {
+                    id: client.id(),
+                    name: client.name.clone(),
+                    access: client.access.clone(),
+                    sessions: client.sessions,
+                    seen: client
+                        .seen
+                        .map(|seen| now.saturating_duration_since(seen).as_secs()),
+                })
+                .collect(),
+        )
+    }
+}
+
+/// Why `access` cannot be given: a mix with no bus or too many.
+const fn check(access: &Access) -> Result<(), &'static str> {
+    match access {
+        Access::Mix(buses) if buses.is_empty() => Err("a mix client needs at least one bus"),
+        Access::Mix(buses) if buses.len() > MAX_MIX_BUSES => {
+            Err("a mix client has at most 64 buses")
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Answers a request about the paired clients from the control loop: the
+/// local UI and full remote clients send them.
+pub(crate) fn answer_clients(state: &Mutex<PairingState>, request: ClientsRequest) -> Response {
+    state
+        .lock()
+        .map_or(Response::Failed(Failure::Storage), |mut state| {
+            state.answer(request)
         })
+}
+
+/// One open session of a paired client. Dropping it counts the session
+/// closed.
+struct Session {
+    access: Access,
+    kick: watch::Receiver<()>,
+    pairing: Arc<Mutex<PairingState>>,
+    hash: [u8; 32],
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.pairing.lock()
+            && let Some(client) = state.clients.iter_mut().find(|c| c.hash == self.hash)
+        {
+            client.sessions = client.sessions.saturating_sub(1);
+            client.seen = Some(Instant::now());
+        }
     }
 }
 
@@ -296,16 +493,17 @@ impl Server {
             vec![CertificateDer::from(certificate)],
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)),
         )?;
-        let hashes = token_hashes(&clients_dir)?;
+        let clients = paired_clients(&clients_dir)?;
         let (prompt_tx, prompts) = mpsc::sync_channel(16);
         let pairing = Arc::new(Mutex::new(PairingState {
             challenge: None,
             enabled,
             failures: 0,
-            hashes,
+            clients,
             clients_dir,
             prompts: prompt_tx,
         }));
+        hub.serve_clients(&pairing);
         let listener = std::net::TcpListener::bind((bind, port))
             .map_err(|source| ServerError::Bind { port, source })?;
         listener.set_nonblocking(true)?;
@@ -404,6 +602,27 @@ impl Server {
         self.prompts.recv_timeout(timeout).ok()
     }
 
+    /// Sets the access that the live code gives, with no new code: the
+    /// local operator chooses it in the pairing prompt before the client
+    /// enters the code. Returns the access now, or `None` with no live
+    /// code. A remote client cannot reach this.
+    ///
+    /// # Errors
+    /// A mix with no bus or too many buses, or a poisoned state lock.
+    pub fn set_pairing_access(&self, access: Access) -> Result<Option<Access>, ServerError> {
+        check(&access).map_err(ServerError::Access)?;
+        let mut state = self.pairing.lock().map_err(|_| ServerError::WorkerFailed)?;
+        let now = Instant::now();
+        Ok(state
+            .challenge
+            .as_mut()
+            .filter(|challenge| challenge.expires > now)
+            .map(|challenge| {
+                challenge.access = access;
+                challenge.access.clone()
+            }))
+    }
+
     /// Invalidates the current code and resets its attempt limit. Only the local
     /// operator should call this; a remote request cannot reset a live code.
     ///
@@ -445,9 +664,11 @@ impl Drop for Server {
     }
 }
 
-/// The token digests in `clients_dir`: one 32-byte `.token` file each.
-fn token_hashes(clients_dir: &std::path::Path) -> Result<Vec<[u8; 32]>, ServerError> {
-    let mut hashes = Vec::new();
+/// The paired clients in `clients_dir`: one 32-byte `.token` file each,
+/// with its name and access in a `.access` file. A token without one, from
+/// a version before access, is a full client with no name.
+fn paired_clients(clients_dir: &std::path::Path) -> Result<Vec<Paired>, ServerError> {
+    let mut clients = Vec::new();
     for entry in std::fs::read_dir(clients_dir)? {
         let path = entry?.path();
         if path
@@ -457,16 +678,27 @@ fn token_hashes(clients_dir: &std::path::Path) -> Result<Vec<[u8; 32]>, ServerEr
             if std::fs::metadata(&path)?.len() != 32 {
                 return Err(ServerError::InvalidStore);
             }
-            let hash = std::fs::read(path)?
+            let hash = std::fs::read(&path)?
                 .try_into()
                 .map_err(|_| ServerError::InvalidStore)?;
-            hashes.push(hash);
-            if hashes.len() > MAX_TOKENS {
+            let (name, access) = match std::fs::read(path.with_extension("access")) {
+                Ok(bytes) if bytes.len() <= 64 * 1024 => {
+                    cbor::decode(&bytes).map_err(|_| ServerError::InvalidStore)?
+                }
+                Ok(_) => return Err(ServerError::InvalidStore),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    (String::new(), Access::Full)
+                }
+                Err(error) => return Err(error.into()),
+            };
+            check(&access).map_err(|_| ServerError::InvalidStore)?;
+            clients.push(Paired::new(hash, name, access));
+            if clients.len() > MAX_TOKENS {
                 return Err(ServerError::InvalidStore);
             }
         }
     }
-    Ok(hashes)
+    Ok(clients)
 }
 
 #[allow(
@@ -525,7 +757,7 @@ async fn serve(
                         let mut pair = false;
                         let websocket = tokio_tungstenite::accept_hdr_async_with_config(
                             stream,
-                            |request: &Request, response: Response| {
+                            |request: &Upgrade, response: UpgradeResponse| {
                                 match request.uri().path() {
                                     "/pair" => pair = true,
                                     "/control" => {},
@@ -546,11 +778,15 @@ async fn serve(
                         let Ok(auth_permit) = budget.try_acquire_owned() else { return };
                         drop(pending);
                         let authenticated = authenticate(&mut websocket, pair, &pairing, fingerprint).await;
-                        if let Ok(hello) = authenticated {
+                        if let Ok((hello, session)) = authenticated {
                             drop(auth_permit);
+                            let access = EngineMessage::Access(session.access.clone());
+                            if wire::write_binary(&mut websocket, cbor::encode(&access)).await.is_err() {
+                                return;
+                            }
                             let handle = hub.attach_bounded(REMOTE_BACKLOG);
                             if handle.send(hello).is_ok() {
-                                let _ = bridge(websocket, handle).await;
+                                let _ = bridge(websocket, handle, session).await;
                             }
                         }
                     }
@@ -613,12 +849,14 @@ fn decode_hello(bytes: &[u8]) -> Result<lambda_protocol::ClientHello, ServerErro
     Ok(hello)
 }
 
+/// Pairs on `/pair`, then checks the hello's token. Returns the hello for
+/// the hub, without the token, and the client's session.
 async fn authenticate(
     socket: &mut Socket,
     pair: bool,
-    pairing: &Mutex<PairingState>,
+    pairing: &Arc<Mutex<PairingState>>,
     fingerprint: [u8; 32],
-) -> Result<ClientMessage, ServerError> {
+) -> Result<(ClientMessage, Session), ServerError> {
     if pair {
         let request = read_handshake(socket, HANDSHAKE_TIMEOUT).await?;
         let (tag, name): (u8, String) =
@@ -629,7 +867,7 @@ async fn authenticate(
         let ready = pairing
             .lock()
             .map_err(|_| ServerError::WorkerFailed)?
-            .request(name)?;
+            .request(name.clone())?;
         if !ready {
             wire::write_binary(socket, cbor::encode(&(wire::PAIR_FAILED, wire::LOCKED)))
                 .await
@@ -649,7 +887,7 @@ async fn authenticate(
         let result = pairing
             .lock()
             .map_err(|_| ServerError::WorkerFailed)?
-            .submit(&code);
+            .submit(&code, name);
         match result {
             Ok(token) => {
                 wire::write_binary(
@@ -670,10 +908,20 @@ async fn authenticate(
     }
     let bytes = read_handshake(socket, HANDSHAKE_TIMEOUT).await?;
     let mut hello = decode_hello(&bytes)?;
-    let authorized = hello
-        .token
-        .is_some_and(|token| pairing.lock().is_ok_and(|state| state.authorized(token)));
-    if !authorized {
+    let session = hello.token.and_then(|token| {
+        let mut state = pairing.lock().ok()?;
+        let index = state.authorized(token)?;
+        let client = &mut state.clients[index];
+        client.sessions = client.sessions.saturating_add(1);
+        client.seen = Some(Instant::now());
+        Some(Session {
+            access: client.access.clone(),
+            kick: client.kick.subscribe(),
+            pairing: Arc::clone(pairing),
+            hash: client.hash,
+        })
+    });
+    let Some(session) = session else {
         let refused = EngineMessage::Refused(Refusal {
             version: lambda_protocol::PROTOCOL_VERSION,
             reason: RefusalReason::Unauthorized,
@@ -681,15 +929,21 @@ async fn authenticate(
         let _ = wire::write_binary(socket, cbor::encode(&refused)).await;
         let _ = socket.close(None).await;
         return Err(ServerError::Protocol);
-    }
+    };
     // The hub is a trusted, in-process link. Do not expose bearer tokens there.
     hello.token = None;
-    Ok(ClientMessage::Hello(hello))
+    Ok((ClientMessage::Hello(hello), session))
 }
 
+/// Carries one session's messages between the socket and the hub. Every
+/// request is checked against the client's access here, before the hub:
+/// a refused one gets its failure from the bridge and never reaches the
+/// engine. A change of the client's access, or its revocation, closes the
+/// session.
 async fn bridge(
     mut socket: Socket,
     handle: crate::clients::ClientHandle,
+    mut session: Session,
 ) -> Result<(), ServerError> {
     let mut poll = tokio::time::interval(Duration::from_millis(2));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -699,8 +953,20 @@ async fn bridge(
                 match message {
                     Some(Ok(Message::Binary(bytes))) => {
                         match cbor::decode::<ClientMessage>(&bytes) {
-                            Ok(message @ ClientMessage::Request(..)) => {
-                                handle.send(message).map_err(|_| ServerError::WorkerFailed)?;
+                            Ok(ClientMessage::Request(id, request)) if !session.access.allows(&request) => {
+                                let refused = EngineMessage::Response(id, Box::new(Response::Failed(session.access.refusal())));
+                                wire::write_binary(&mut socket, cbor::encode(&refused)).await.map_err(|_| ServerError::WebSocket)?;
+                            }
+                            Ok(ClientMessage::Request(id, mut request)) => {
+                                // Only what the access may receive (`Access::limit`).
+                                if let Request::Subscribe(subscribe) = &mut request {
+                                    session.access.limit(subscribe);
+                                }
+                                handle.send(ClientMessage::Request(id, request)).map_err(|_| ServerError::WorkerFailed)?;
+                            }
+                            // The transport answers, so a ping also works while the engine is down.
+                            Ok(ClientMessage::Ping) => {
+                                wire::write_binary(&mut socket, cbor::encode(&EngineMessage::Pong)).await.map_err(|_| ServerError::WebSocket)?;
                             }
                             Err(cbor::CborError::UnknownValue) => {
                                 if let Some(id) = unknown_message(&bytes)? {
@@ -718,6 +984,10 @@ async fn bridge(
                     Some(Ok(Message::Close(_))) | None => return Ok(()),
                     _ => return Err(ServerError::WebSocket),
                 }
+            }
+            _ = session.kick.changed() => {
+                let _ = socket.close(None).await;
+                return Ok(());
             }
             _ = poll.tick() => {
                 for _ in 0..64 {
@@ -774,13 +1044,14 @@ mod tests {
             challenge: Some(Challenge {
                 code: "123456".parse().unwrap(),
                 expires: Instant::now().checked_sub(Duration::from_secs(1)).unwrap(),
+                access: Access::Full,
             }),
-            hashes: Vec::new(),
+            clients: Vec::new(),
             clients_dir: PathBuf::new(),
             prompts,
         };
-        assert_eq!(state.submit("123456"), Err(wire::EXPIRED));
-        assert!(state.hashes.is_empty());
+        assert_eq!(state.submit("123456", String::new()), Err(wire::EXPIRED));
+        assert!(state.clients.is_empty());
         state.request("Test client".into()).unwrap();
         assert!(state.challenge.as_ref().unwrap().expires > Instant::now());
         assert_eq!(state.failures, 4);
@@ -790,9 +1061,27 @@ mod tests {
         } else {
             "000000"
         };
-        assert_eq!(state.submit(wrong), Err(wire::LOCKED));
+        assert_eq!(state.submit(wrong, String::new()), Err(wire::LOCKED));
         assert!(!state.request("Another client".into()).unwrap());
     }
+    /// A token stored before access existed has no `.access` file: it
+    /// loads as a full client, so an upgrade locks no one out.
+    #[test]
+    fn an_old_token_loads_as_full() {
+        let dir = std::env::temp_dir().join(format!("lambda-old-token-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{}.token", wire::hex(&[1; 32]))), [1; 32]).unwrap();
+        let clients = paired_clients(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let [client] = clients.as_slice() else {
+            panic!("one client");
+        };
+        assert_eq!(
+            (client.access.clone(), client.name.as_str()),
+            (Access::Full, "")
+        );
+    }
+
     #[test]
     fn locked_pairing_stays_locked_after_expiry() {
         let (prompts, receiver) = mpsc::sync_channel(1);
@@ -802,15 +1091,16 @@ mod tests {
             challenge: Some(Challenge {
                 code: "123456".parse().unwrap(),
                 expires: Instant::now().checked_sub(Duration::from_secs(1)).unwrap(),
+                access: Access::Full,
             }),
-            hashes: Vec::new(),
+            clients: Vec::new(),
             clients_dir: PathBuf::new(),
             prompts,
         };
         state.request("Remote client".into()).unwrap();
-        assert_eq!(state.submit("123456"), Err(wire::LOCKED));
+        assert_eq!(state.submit("123456", String::new()), Err(wire::LOCKED));
         assert_eq!(state.failures, MAX_PAIRING_ATTEMPTS);
         assert!(receiver.try_recv().is_err());
-        assert!(state.hashes.is_empty());
+        assert!(state.clients.is_empty());
     }
 }

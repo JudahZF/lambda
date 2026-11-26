@@ -105,6 +105,49 @@ fn midi_ports(names: &[String]) -> Result<Vec<String>, String> {
     Ok(ports)
 }
 
+/// Checks the Mackie Control surface: one main unit, at most
+/// [`lambda_protocol::MAX_EXTENDERS`] extenders, each port once, and no port
+/// of the MIDI map (one fader move would then act twice).
+///
+/// # Errors
+/// The surface breaks one of these rules.
+fn check_surface(settings: &crate::Settings) -> Result<(), String> {
+    let Some(surface) = &settings.surface else {
+        return Ok(());
+    };
+    let units = &surface.units;
+    let extenders = units.iter().filter(|unit| unit.extender).count();
+    if units.len() - extenders != 1 {
+        return Err("a Mackie Control surface needs exactly one main unit".into());
+    }
+    if extenders > lambda_protocol::MAX_EXTENDERS {
+        return Err(format!(
+            "a Mackie Control surface has at most {} extenders",
+            lambda_protocol::MAX_EXTENDERS
+        ));
+    }
+    for (index, unit) in units.iter().enumerate() {
+        midi_port(&unit.input)?;
+        midi_port(&unit.output)?;
+        let earlier = &units[..index];
+        if earlier
+            .iter()
+            .any(|other| other.input == unit.input || other.output == unit.output)
+        {
+            return Err("two units of the Mackie Control surface use the same port".into());
+        }
+        if settings.midi_inputs.contains(&unit.input)
+            || settings.midi_outputs.contains(&unit.output)
+        {
+            return Err(
+                "a port of the Mackie Control surface is a MIDI map port too; turn it off there first"
+                    .into(),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Checks a PTP priority1 for AES67 master mode: 0 to 254. 255 means
 /// "never master", which is master mode off.
 ///
@@ -215,8 +258,18 @@ pub fn change(
             settings.block =
                 BlockFrames::new(*frames).ok_or("the block size must be 1 to 1024 frames")?;
         }
-        HostChange::MidiInputs(names) => settings.midi_inputs = midi_ports(names)?,
-        HostChange::MidiOutputs(names) => settings.midi_outputs = midi_ports(names)?,
+        HostChange::MidiInputs(names) => {
+            settings.midi_inputs = midi_ports(names)?;
+            check_surface(settings)?;
+        }
+        HostChange::MidiOutputs(names) => {
+            settings.midi_outputs = midi_ports(names)?;
+            check_surface(settings)?;
+        }
+        HostChange::Surface(surface) => {
+            settings.surface.clone_from(surface);
+            check_surface(settings)?;
+        }
         HostChange::TunnelInterfaces(texts) => {
             if texts.len() > 2 {
                 return Err(TUNNEL_PATHS.into());

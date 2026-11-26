@@ -57,6 +57,7 @@ impl Client {
                 if let Response::Subscribed(Subscribed {
                     revision,
                     snapshot: Some(snapshot),
+                    ..
                 }) = *response
                 {
                     self.show = Some(*snapshot);
@@ -348,12 +349,14 @@ fn desk_session(link: &mut Link, vocal: ChannelId, main: BusId) {
             scope: RecallScope::everything(),
         }),
     );
+    // The fader goes above the scene's level, so the recall is no fade-in
+    // and its mute-off waits for the end of the ramp.
     link.commit(
         None,
         Request::Set(vec![
             ParamSet {
                 target: fader,
-                value: ParamValue::Number(-30.0),
+                value: ParamValue::Number(-5.0),
                 ramp: None,
             },
             ParamSet {

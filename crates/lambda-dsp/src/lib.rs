@@ -12,6 +12,8 @@
 //!   [`Smoother`], [`db_to_gain`], [`gain_to_db`], [`flush_subnormal`].
 //! - [`generator::Generator`] is the signal generator: sine, white or pink
 //!   noise.
+//! - [`automix::Member`] and [`automix::Sum`] are the gain-sharing
+//!   automixer of a group of channels (`spec/dsp/automix.md`).
 //! - [`loudness::Loudness`], [`true_peak::TruePeak`] and
 //!   [`correlation::Correlation`] are the meters of the metered taps, for the
 //!   control thread (`spec/dsp/meters.md`).
@@ -19,6 +21,7 @@
 //! `spec/dsp/` is the written contract for every kernel. Units, buffers and
 //! real-time rules follow `docs/architecture.md` sections 3 and 4.
 
+pub mod automix;
 pub mod base;
 mod catalog;
 pub mod correlation;
@@ -41,5 +44,5 @@ pub use kernel::{Kernel, KernelConfig, MAX_BLOCK_FRAMES, SampleRate, Unsupported
 pub use math::{SUBNORMAL_FLOOR, db_to_gain, flush_subnormal, gain_to_db};
 pub use meter::{MAX_METERS, MeterDesc, MeterId, MeterRead};
 pub use param::{ParamDesc, ParamGroup, ParamId, ParamKind, Taper, Unit};
-pub use smooth::{PARAM_RAMP_MS, Smoother};
+pub use smooth::{Blend, Crossfade, PARAM_RAMP_MS, Smoother};
 pub use surround::{BusFormat, MAX_BUS_CHANNELS};

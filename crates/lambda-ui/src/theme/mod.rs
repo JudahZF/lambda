@@ -137,6 +137,134 @@ pub const ROW: f32 = 22.0;
 pub const CHIP: f32 = 18.0;
 /// Diameter of status dots.
 pub const DOT: f32 = 6.0;
+/// The least width and height of a touch target in touch mode.
+pub const TOUCH: f32 = 40.0;
+/// Height of buttons and tabs in touch mode.
+pub const TOUCH_CONTROL: f32 = 44.0;
+
+/// How large the controls are: for a mouse, or for a finger
+/// (`docs/ui-design.md` §2, "Touch mode"). The app puts the density of the
+/// frame into the context ([`Density::install`]); the shared widgets and
+/// the mixer read it ([`Density::of`]), so a size follows it with no
+/// argument. The constants [`CONTROL`], [`ROW`] and [`CHIP`] are the mouse
+/// sizes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Density {
+    /// Mouse sizes: the layout of a desktop.
+    #[default]
+    Mouse,
+    /// Every control that acts during a show is at least [`TOUCH`] high,
+    /// and the mixer has fewer, wider columns.
+    Touch,
+}
+
+/// The operator's choice of touch mode, in Setup. The program around the
+/// app keeps it for this client ([`crate::LambdaApp::touch_mode`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TouchMode {
+    /// Touch sizes from the first touch on: the web client on a touch
+    /// device starts with them.
+    #[default]
+    Auto,
+    /// Always touch sizes.
+    On,
+    /// Always mouse sizes.
+    Off,
+}
+
+impl TouchMode {
+    /// Every mode, in the order of the Setup switches.
+    pub const ALL: [Self; 3] = [Self::Auto, Self::On, Self::Off];
+
+    /// The density of this mode, when the client `touched` (it had a touch
+    /// or is a touch device).
+    pub const fn density(self, touched: bool) -> Density {
+        match (self, touched) {
+            (Self::On, _) | (Self::Auto, true) => Density::Touch,
+            (Self::Off, _) | (Self::Auto, false) => Density::Mouse,
+        }
+    }
+
+    /// The word that Setup shows, and the word that a client stores.
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::On => "On",
+            Self::Off => "Off",
+        }
+    }
+
+    /// The mode that `word` names ([`Self::word`]).
+    pub fn from_word(word: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.word() == word)
+    }
+}
+
+impl Density {
+    /// The egui memory key of the density of the frame.
+    fn key() -> egui::Id {
+        egui::Id::new("lambda-density")
+    }
+
+    /// Makes this the density of the frames of `ctx`, from now on.
+    pub fn install(self, ctx: &egui::Context) {
+        ctx.data_mut(|data| data.insert_temp(Self::key(), self));
+    }
+
+    /// The density of the frame; a context with none installed is a mouse.
+    pub fn of(ctx: &egui::Context) -> Self {
+        ctx.data(|data| data.get_temp(Self::key()))
+            .unwrap_or_default()
+    }
+
+    /// The height of buttons and tabs.
+    pub const fn control(self) -> f32 {
+        match self {
+            Self::Mouse => CONTROL,
+            Self::Touch => TOUCH_CONTROL,
+        }
+    }
+
+    /// The height of the name bar: in touch mode taller, so a tile's Mix
+    /// chip takes a finger under the name and not over it.
+    pub const fn name_bar(self) -> f32 {
+        match self {
+            Self::Mouse => NAME_BAR,
+            Self::Touch => NAME_BAR + space::S8,
+        }
+    }
+
+    /// The height of toggles, pickers, list rows and one-row sliders.
+    pub const fn row(self) -> f32 {
+        match self {
+            Self::Mouse => ROW,
+            Self::Touch => TOUCH,
+        }
+    }
+
+    /// The size of a control laid out at `size`: as it is, or in touch
+    /// mode at least [`TOUCH`] in each direction, so a short label such as
+    /// `On` or `‹` still gives a finger-size target.
+    pub fn least(self, size: Vec2) -> Vec2 {
+        match self {
+            Self::Mouse => size,
+            Self::Touch => size.max(Vec2::splat(TOUCH)),
+        }
+    }
+
+    /// The area that takes the pointer for a control drawn in `rect`: the
+    /// rectangle itself, or in touch mode at least [`TOUCH`] in each
+    /// direction, around the same centre. A small chip or an IN button then
+    /// keeps its look and takes a finger.
+    pub fn hit(self, rect: egui::Rect) -> egui::Rect {
+        match self {
+            Self::Mouse => rect,
+            Self::Touch => {
+                egui::Rect::from_center_size(rect.center(), rect.size().max(Vec2::splat(TOUCH)))
+            }
+        }
+    }
+}
 
 /// The spacing scale: a 4 px unit with 2 px half-steps.
 pub mod space {
@@ -290,7 +418,15 @@ fn style(style: &mut egui::Style) {
     style.spacing.item_spacing = Vec2::new(space::S8, 0.0);
     style.spacing.button_padding = Vec2::new(space::S6, 0.0);
     style.spacing.interact_size.y = LINE;
-    style.spacing.scroll = egui::style::ScrollStyle::thin();
+    // The widgets fill with the base colour, so the scroll handle takes
+    // the text colour, dimmed: a list that scrolls shows it at rest.
+    style.spacing.scroll = egui::style::ScrollStyle {
+        foreground_color: true,
+        dormant_handle_opacity: 0.35,
+        active_handle_opacity: 0.5,
+        interact_handle_opacity: 0.7,
+        ..egui::style::ScrollStyle::thin()
+    };
     for (text_style, role) in [
         (egui::TextStyle::Body, Role::Body),
         (egui::TextStyle::Button, Role::Body),
@@ -359,6 +495,12 @@ mod tests {
             (Token::Info, Token::InfoTint),
             (Token::AccentText, Token::Accent),
             (Token::Text, Token::SegmentOff),
+            // Lit toggles: dark text on a solid fill.
+            (Token::Base, Token::Text),
+            (Token::Base, Token::Warn),
+            (Token::Base, Token::Info),
+            (Token::Base, Token::Fault),
+            (Token::Base, Token::Success),
         ];
         for (fg, bg) in text {
             assert!(contrast(fg, bg) >= 4.5, "{fg:?} on {bg:?}");

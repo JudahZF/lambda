@@ -731,9 +731,21 @@ fn parameters(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, data: &PluginFx, ed
 }
 
 /// Shows the refusal notice when the engine did not store the plug-in's
-/// last state.
+/// last state, and the count of values that the engine could not read.
 fn state_refusal(ui: &mut Ui, cx: &Cx<'_>, fx: FxId) {
     let mirror = cx.mirror;
+    if let Some(live) = mirror.plugin(fx).filter(|live| !live.unread.is_empty()) {
+        let name = (mirror.show())
+            .and_then(|show| show.fx(fx).ok())
+            .map_or("the plug-in", |instance| instance.name());
+        let count = live.unread.len();
+        let values = if count == 1 { "value" } else { "values" };
+        note(
+            ui,
+            &format!("{count} {values} of {name} could not be read; a scene will not store them."),
+            Token::Warn,
+        );
+    }
     let Some(refused) = mirror.plugin(fx).and_then(|live| live.refused.as_ref()) else {
         return;
     };

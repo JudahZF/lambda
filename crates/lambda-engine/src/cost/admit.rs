@@ -3,17 +3,40 @@
 use std::time::Duration;
 
 use lambda_model::{
-    BusFormat, BusProfile, ClockSource, ObjectRef, OutputSource, Show, channel_count,
+    BusFormat, BusProfile, ClockSource, ObjectRef, OutputSource, Show, VIRTUAL_BASE, channel_count,
     format_channels,
 };
-use lambda_protocol::{DspLoad, Limit, Reason};
+use lambda_protocol::{Backend, BackendKind, DspLoad, Limit, Reason};
 
 use super::{BUS_FORMATS, BUS_PROFILES, CostModel, Policy, TaskCost, WorkerChoice};
-use crate::plan::{BlockFrames, Layout, PlanConfig, RackPlan};
+use crate::plan::{BlockFrames, IoChannels, Layout, PlanConfig, RackPlan};
 use crate::rack::{
     COST_MARGIN_PERCENT, MAX_RACK_FRAMES, MAX_RACK_PLUGINS, MAX_RACKS, RackRules, RuntimeKind,
     hop_margin,
 };
+
+/// The clock's own channels for a plan with `io` channels: the counts of
+/// the backend of `clock` in `backends`, at most `io` and below
+/// [`VIRTUAL_BASE`]. Without that backend, `io` below [`VIRTUAL_BASE`].
+/// The plan's channels from [`VIRTUAL_BASE`] are the host's virtual
+/// devices: they have no I/O ring, and admission counts them apart.
+pub fn clock_io(backends: &[Backend], clock: &ClockSource, io: IoChannels) -> IoChannels {
+    let backend = backends.iter().find(|backend| match clock {
+        ClockSource::Tunnel => backend.kind == BackendKind::Tunnel,
+        ClockSource::Aes67 { .. } => backend.kind == BackendKind::Aes67,
+        ClockSource::Local(name) => {
+            !matches!(backend.kind, BackendKind::Tunnel | BackendKind::Aes67)
+                && backend.name == *name
+        }
+    });
+    let (inputs, outputs) = backend.map_or((io.inputs, io.outputs), |backend| {
+        (backend.inputs, backend.outputs)
+    });
+    IoChannels {
+        inputs: inputs.min(io.inputs).min(VIRTUAL_BASE),
+        outputs: outputs.min(io.outputs).min(VIRTUAL_BASE),
+    }
+}
 
 /// An admitted plan: its worker count and schedule bound.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,10 +82,11 @@ pub fn admit(
     costs: &[Vec<TaskCost>],
     model: &CostModel,
     plan: &PlanConfig,
+    clock: IoChannels,
     policy: &Policy,
     aes67: bool,
 ) -> Result<Admission, Vec<Reason>> {
-    let mut reasons = check_caps(show, *plan, BUS_PROFILES, BUS_FORMATS, aes67);
+    let mut reasons = check_caps(show, *plan, clock, BUS_PROFILES, BUS_FORMATS, aes67);
     let budget_ns = u64::try_from(plan.period().as_nanos() * u128::from(policy.budget.get()) / 100)
         .unwrap_or(u64::MAX);
     let layers = layer_costs(costs, model);
@@ -179,12 +203,13 @@ pub(crate) fn admit_layout(
     show: &Show,
     layout: &mut Layout,
     model: &CostModel,
+    clock: IoChannels,
     policy: Policy,
     aes67: bool,
     rules: Option<&RackRules>,
 ) -> Result<Admission, Vec<Reason>> {
     let plan = layout.config();
-    let admitted = admit(show, layout.costs(), model, plan, &policy, aes67);
+    let admitted = admit(show, layout.costs(), model, plan, clock, &policy, aes67);
     let Some(rules) = rules.filter(|_| !layout.racks.is_empty()) else {
         return admitted;
     };
@@ -406,6 +431,7 @@ fn rack_floor(rack: &RackPlan, rules: &RackRules, block: BlockFrames) -> Option<
 fn check_caps(
     show: &Show,
     plan: PlanConfig,
+    clock: IoChannels,
     bus_profiles: &[BusProfile],
     bus_formats: &[BusFormat],
     aes67: bool,
@@ -427,7 +453,7 @@ fn check_caps(
             objects: Vec::new(),
         });
     }
-    check_patch(show, plan, &mut reasons);
+    check_patch(show, plan, clock, &mut reasons);
     // A format that the engine does not run is refused, never folded.
     let largest = bus_formats
         .iter()
@@ -478,14 +504,30 @@ fn check_caps(
     reasons
 }
 
-fn check_patch(show: &Show, plan: PlanConfig, reasons: &mut Vec<Reason>) {
+/// The I/O channels that a patch needs. A patch from [`VIRTUAL_BASE`]
+/// takes the plan's virtual channels; one below it, the clock's own.
+fn check_patch(show: &Show, plan: PlanConfig, clock: IoChannels, reasons: &mut Vec<Reason>) {
+    let inputs = |first: u16| {
+        if first >= VIRTUAL_BASE {
+            plan.io.inputs
+        } else {
+            clock.inputs
+        }
+    };
+    let outputs = |first: u16| {
+        if first >= VIRTUAL_BASE {
+            plan.io.outputs
+        } else {
+            clock.outputs
+        }
+    };
     for patch in &show.patch.inputs {
         if let Ok(channel) = show.channel(patch.channel) {
             check_io(
                 reasons,
                 patch.input.0,
                 channel_count(channel.width),
-                plan.io.inputs,
+                inputs(patch.input.0),
                 Some(ObjectRef::Channel(channel.id)),
             );
         }
@@ -498,19 +540,25 @@ fn check_patch(show: &Show, plan: PlanConfig, reasons: &mut Vec<Reason>) {
                         reasons,
                         patch.output.0,
                         format_channels(bus.format),
-                        plan.io.outputs,
+                        outputs(patch.output.0),
                         Some(ObjectRef::Bus(id)),
                     );
                 }
             }
-            OutputSource::Cue => check_io(reasons, patch.output.0, 2, plan.io.outputs, None),
+            OutputSource::Cue(_) => {
+                check_io(reasons, patch.output.0, 2, outputs(patch.output.0), None);
+            }
+            OutputSource::Tie(input) => {
+                check_io(reasons, input.0, 1, inputs(input.0), None);
+                check_io(reasons, patch.output.0, 1, outputs(patch.output.0), None);
+            }
             OutputSource::Direct { channel, .. } => {
                 if let Ok(channel) = show.channel(channel) {
                     check_io(
                         reasons,
                         patch.output.0,
                         channel_count(channel.width),
-                        plan.io.outputs,
+                        outputs(patch.output.0),
                         Some(ObjectRef::Channel(channel.id)),
                     );
                 }
@@ -544,8 +592,8 @@ mod tests {
 
     use lambda_dsp::{SampleRate, Width};
     use lambda_model::{
-        Bus, BusId, BusPreset, BusSend, Channel, ChannelId, ClockSource, InputPatch, IoChannel,
-        OutputPatch, ShowId, SourceSide, Tap,
+        Bus, BusId, BusPreset, BusSend, Channel, ChannelId, ClockSource, CueId, InputPatch,
+        IoChannel, OutputPatch, ShowId, SourceSide, Tap,
     };
 
     use super::*;
@@ -575,6 +623,44 @@ mod tests {
         (show, plan, policy)
     }
 
+    /// Review finding: with the host's virtual channels in the plan, a
+    /// patch to a clock channel that the device does not have was silent,
+    /// not refused. It is refused with the clock's count; a patch to a
+    /// virtual channel is not.
+    #[test]
+    fn a_patch_past_the_clock_is_refused_and_a_virtual_one_is_not() {
+        let (mut show, mut plan, _) = setup();
+        plan.io = IoChannels {
+            inputs: VIRTUAL_BASE + 64,
+            outputs: VIRTUAL_BASE + 64,
+        };
+        let clock = IoChannels {
+            inputs: 2,
+            outputs: 2,
+        };
+        let missing = Channel::new(ChannelId::generate(), "Missing", Width::Mono);
+        let played = Channel::new(ChannelId::generate(), "Played", Width::Stereo);
+        for (channel, input) in [(&missing, 4), (&played, VIRTUAL_BASE)] {
+            show.patch.inputs.push(InputPatch {
+                channel: channel.id,
+                side: SourceSide::A,
+                input: IoChannel(input),
+            });
+        }
+        let missing_id = missing.id;
+        show.channels.extend([missing, played]);
+        let reasons = check_caps(&show, plan, clock, BUS_PROFILES, BUS_FORMATS, true);
+        assert_eq!(
+            reasons,
+            [Reason {
+                limit: Limit::IoChannels,
+                needed: 5,
+                available: 2,
+                objects: vec![ObjectRef::Channel(missing_id)],
+            }]
+        );
+    }
+
     fn tasks(count: usize) -> Vec<Vec<TaskCost>> {
         vec![vec![
             TaskCost {
@@ -601,6 +687,7 @@ mod tests {
                 &costs,
                 &CostModel::estimate(plan.rate, plan.block),
                 &plan,
+                plan.io,
                 &policy,
                 true
             )
@@ -612,7 +699,7 @@ mod tests {
             HashMap::from([(Op::Strip(Width::Mono), 100_000)]),
             vec![0, 10_000, 10_000, 10_000],
         );
-        let reasons = admit(&show, &tasks(32), &model, &plan, &policy, true).unwrap_err();
+        let reasons = admit(&show, &tasks(32), &model, &plan, plan.io, &policy, true).unwrap_err();
         assert_eq!(
             reasons,
             vec![Reason {
@@ -637,7 +724,7 @@ mod tests {
         assert_eq!(bound(&layers, &model, 1), 800_000);
         assert_eq!(bound(&layers, &model, 2), 460_000);
         assert_eq!(bound(&layers, &model, 4), 285_000);
-        let admitted = admit(&show, &tasks(8), &model, &plan, &policy, true).unwrap();
+        let admitted = admit(&show, &tasks(8), &model, &plan, plan.io, &policy, true).unwrap();
         assert_eq!(admitted.workers, 2);
         assert_eq!(
             admitted.load(),
@@ -648,7 +735,7 @@ mod tests {
         );
         policy.workers = WorkerChoice::All;
         assert_eq!(
-            admit(&show, &tasks(8), &model, &plan, &policy, true)
+            admit(&show, &tasks(8), &model, &plan, plan.io, &policy, true)
                 .unwrap()
                 .workers,
             4
@@ -662,13 +749,13 @@ mod tests {
         );
         policy.workers = WorkerChoice::Fewest;
         assert_eq!(
-            admit(&show, &tasks(8), &model, &plan, &policy, true)
+            admit(&show, &tasks(8), &model, &plan, plan.io, &policy, true)
                 .unwrap()
                 .workers,
             3
         );
         policy.workers = WorkerChoice::All;
-        assert!(admit(&show, &tasks(8), &model, &plan, &policy, true).is_err());
+        assert!(admit(&show, &tasks(8), &model, &plan, plan.io, &policy, true).is_err());
     }
 
     #[test]
@@ -711,7 +798,7 @@ mod tests {
         });
         let bus_id = bus.id;
         show.buses.push(bus);
-        let reasons = check_caps(&show, plan, BUS_PROFILES, BUS_FORMATS, true);
+        let reasons = check_caps(&show, plan, plan.io, BUS_PROFILES, BUS_FORMATS, true);
         assert_eq!(
             reasons
                 .iter()
@@ -732,7 +819,7 @@ mod tests {
         assert_eq!(reasons[3].available, 32);
         assert_eq!(reasons[3].objects, [ObjectRef::Bus(bus_id)]);
         let free = CostModel::free(plan.rate, plan.block);
-        let live = admit(&show, &[], &free, &plan, &policy, true).unwrap_err();
+        let live = admit(&show, &[], &free, &plan, plan.io, &policy, true).unwrap_err();
         assert_eq!(live, reasons);
     }
 
@@ -751,7 +838,7 @@ mod tests {
         let bus_id = bus.id;
         show.buses.push(bus);
         let stereo_only = [lambda_dsp::BusFormat::Mono, lambda_dsp::BusFormat::Stereo];
-        let reasons = check_caps(&show, plan, BUS_PROFILES, &stereo_only, true);
+        let reasons = check_caps(&show, plan, plan.io, BUS_PROFILES, &stereo_only, true);
         assert_eq!(
             reasons,
             [Reason {
@@ -762,7 +849,7 @@ mod tests {
             }]
         );
         let every = lambda_dsp::BusFormat::ALL;
-        assert!(check_caps(&show, plan, BUS_PROFILES, &every, true).is_empty());
+        assert!(check_caps(&show, plan, plan.io, BUS_PROFILES, &every, true).is_empty());
     }
 
     #[test]
@@ -782,7 +869,7 @@ mod tests {
             input: IoChannel(0),
         });
         show.patch.outputs.push(OutputPatch {
-            source: OutputSource::Cue,
+            source: OutputSource::Cue(CueId::A),
             output: IoChannel(0),
             group: None,
         });
@@ -794,9 +881,9 @@ mod tests {
         show.patch.inputs[0].channel = show.channels[0].id;
         show.buses.push(bus);
         let free = CostModel::free(plan.rate, plan.block);
-        assert!(admit(&show, &[], &free, &plan, &policy, true).is_ok());
+        assert!(admit(&show, &[], &free, &plan, plan.io, &policy, true).is_ok());
         show.patch.outputs[0].output = IoChannel(1);
-        let reasons = admit(&show, &[], &free, &plan, &policy, true).unwrap_err();
+        let reasons = admit(&show, &[], &free, &plan, plan.io, &policy, true).unwrap_err();
         assert_eq!(
             reasons[0],
             Reason {
@@ -806,6 +893,27 @@ mod tests {
                 objects: vec![]
             }
         );
+    }
+
+    /// A tie line is admitted while its input and its output exist, and
+    /// refused with the missing side's count when one does not.
+    #[test]
+    fn a_tie_line_needs_its_input_and_its_output() {
+        let (mut show, plan, policy) = setup();
+        show.patch.outputs.push(OutputPatch::new(
+            OutputSource::Tie(IoChannel(1)),
+            IoChannel(1),
+        ));
+        let free = CostModel::free(plan.rate, plan.block);
+        assert!(admit(&show, &[], &free, &plan, plan.io, &policy, true).is_ok());
+        let refused = |show: &Show| {
+            let reasons = admit(show, &[], &free, &plan, plan.io, &policy, true).unwrap_err();
+            (reasons[0].limit, reasons[0].needed, reasons[0].available)
+        };
+        show.patch.outputs[0].source = OutputSource::Tie(IoChannel(2));
+        assert_eq!(refused(&show), (Limit::IoChannels, 3, 2));
+        show.patch.outputs[0] = OutputPatch::new(OutputSource::Tie(IoChannel(0)), IoChannel(5));
+        assert_eq!(refused(&show), (Limit::IoChannels, 6, 2));
     }
 
     /// The input stages of a bus and the stereo image of a stereo channel
@@ -838,10 +946,21 @@ mod tests {
                 vec![0, 10_000, 10_000, 10_000],
             )
         };
-        assert!(admit(&show, &costs, &model(1_000, 1_000), &plan, &policy, true).is_ok());
+        assert!(
+            admit(
+                &show,
+                &costs,
+                &model(1_000, 1_000),
+                &plan,
+                plan.io,
+                &policy,
+                true
+            )
+            .is_ok()
+        );
         for (bus_input_ns, image_ns) in [(800_000, 1_000), (1_000, 800_000)] {
             let model = model(bus_input_ns, image_ns);
-            let reasons = admit(&show, &costs, &model, &plan, &policy, true).unwrap_err();
+            let reasons = admit(&show, &costs, &model, &plan, plan.io, &policy, true).unwrap_err();
             assert_eq!(
                 reasons,
                 vec![Reason {
@@ -861,7 +980,7 @@ mod tests {
             CostModel::free(SampleRate::Hz96000, plan.block),
             CostModel::free(plan.rate, BlockFrames::new(96).unwrap()),
         ] {
-            let reasons = admit(&show, &[], &model, &plan, &policy, true).unwrap_err();
+            let reasons = admit(&show, &[], &model, &plan, plan.io, &policy, true).unwrap_err();
             assert_eq!(reasons[0].limit, Limit::DspBudget);
             assert_eq!(reasons[0].needed, u64::MAX);
         }

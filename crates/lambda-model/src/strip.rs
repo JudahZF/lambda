@@ -221,8 +221,9 @@ pub enum PreFaderPoint {
     BeforeInserts,
 }
 
-/// The solo state of a strip. A soloed strip feeds the cue bus; solo never
-/// changes the main mix. CDDL `solo`.
+/// The solo state of a strip on one cue bus. A soloed strip feeds that cue
+/// bus; solo changes the main mix only through solo in place
+/// ([`crate::CueBus::solo_in_place`]). CDDL `solo`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Encode, Decode)]
 #[cbor(index_only)]
 pub enum Solo {
@@ -376,7 +377,7 @@ pub struct Channel {
     /// Key 12: the sends, at most one per bus.
     #[n(12)]
     pub sends: Vec<BusSend>,
-    /// Key 13: the solo state.
+    /// Key 13: the solo state on Cue A.
     #[n(13)]
     pub solo: Solo,
     /// Key 14: how a stereo channel reads its two input sides. A mono
@@ -396,6 +397,13 @@ pub struct Channel {
     /// default.
     #[cbor(n(16), skip_if = "crate::cbor::is_default")]
     pub position: Position,
+    /// Key 17: the solo state on Cue B. Absent in the document while off.
+    #[cbor(n(17), skip_if = "crate::cbor::is_default")]
+    pub solo_b: Solo,
+    /// Key 18: true if solo in place never mutes the channel (an FX
+    /// return or an ambience channel). Absent in the document while false.
+    #[cbor(n(18), skip_if = "crate::cbor::is_default")]
+    pub solo_safe: bool,
     /// Key 37: the renderer object that the channel's position goes to.
     /// Absent: none.
     #[n(37)]
@@ -429,6 +437,8 @@ impl Channel {
             pan: 0.0,
             sends: Vec::new(),
             solo: Solo::Off,
+            solo_b: Solo::Off,
+            solo_safe: false,
             stereo_mode: StereoMode::LeftRight,
             stereo_width: 100.0,
             position: Position::DEFAULT,
@@ -491,7 +501,7 @@ pub struct Bus {
     /// Key 10: the sends to other buses, at most one per bus.
     #[n(10)]
     pub sends: Vec<BusSend>,
-    /// Key 11: the solo state.
+    /// Key 11: the solo state on Cue A.
     #[n(11)]
     pub solo: Solo,
     /// Key 12: where the pre-fader sources of this bus are taken. Absent
@@ -526,6 +536,9 @@ pub struct Bus {
         skip_if = "crate::cbor::is_default"
     )]
     pub delay_ms: f32,
+    /// Key 17: the solo state on Cue B. Absent in the document while off.
+    #[cbor(n(17), skip_if = "crate::cbor::is_default")]
+    pub solo_b: Solo,
 }
 
 impl Bus {
@@ -566,6 +579,7 @@ impl Bus {
             trim_db: 0.0,
             invert: [false; 2],
             delay_ms: 0.0,
+            solo_b: Solo::Off,
         }
     }
 }

@@ -90,6 +90,103 @@ impl Smoother {
     }
 }
 
+/// A switch between discrete states (an input side, a polarity) that
+/// crossfades over the 5 ms tap crossfade of the alignment delay
+/// (`spec/dsp/base.md`, "Engine switches"), with its queue rule: a request
+/// during a fade waits, and the next fade starts on the frame after the
+/// current one ends. No allocation.
+#[derive(Clone, Copy, Debug)]
+pub struct Crossfade<T> {
+    current: T,
+    destination: T,
+    requested: T,
+    elapsed: u32,
+    frames: u32,
+}
+
+/// One frame of a [`Crossfade`]: the state that plays, or two states and
+/// the share `alpha` of the second.
+#[derive(Clone, Copy, Debug)]
+pub enum Blend<T> {
+    /// No fade runs.
+    Settled(T),
+    /// A fade between two states.
+    Fade {
+        /// The state that fades out.
+        from: T,
+        /// The state that fades in.
+        to: T,
+        /// The share of `to`, in `(0, 1)`.
+        alpha: f64,
+    },
+}
+
+impl<T: Copy + PartialEq> Crossfade<T> {
+    /// A switch settled at `value`.
+    pub fn new(value: T, rate: SampleRate) -> Self {
+        let frames = crate::base::ramp_frames(rate, crate::base::DELAY_CROSSFADE_MS);
+        Self {
+            current: value,
+            destination: value,
+            requested: value,
+            elapsed: frames,
+            frames,
+        }
+    }
+
+    /// Requests a state. A fade to it starts on the next frame, or after
+    /// the fade that runs.
+    pub fn set(&mut self, value: T) {
+        self.requested = value;
+    }
+
+    /// The state of every next frame while no request comes. `None` while
+    /// a fade runs or waits.
+    pub fn settled(&self) -> Option<T> {
+        (self.elapsed == self.frames && self.requested == self.current).then_some(self.current)
+    }
+
+    /// Advances one frame.
+    pub fn advance(&mut self) -> Blend<T> {
+        if self.elapsed == self.frames && self.requested != self.current {
+            self.destination = self.requested;
+            self.elapsed = 0;
+        }
+        if self.elapsed == self.frames {
+            return Blend::Settled(self.current);
+        }
+        self.elapsed += 1;
+        if self.elapsed == self.frames {
+            self.current = self.destination;
+            return Blend::Settled(self.current);
+        }
+        Blend::Fade {
+            from: self.current,
+            to: self.destination,
+            alpha: f64::from(self.elapsed) / f64::from(self.frames),
+        }
+    }
+}
+
+impl<T: Copy> Blend<T> {
+    /// The sample of this frame: `read` of the settled state, unchanged, or
+    /// `F(round_f32(u + (v - u) * alpha))` of the two states, in `f64`.
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "audio samples use f32 precision"
+    )]
+    pub fn mix(self, mut read: impl FnMut(T) -> f32) -> f32 {
+        match self {
+            Self::Settled(state) => read(state),
+            Self::Fade { from, to, alpha } => {
+                let old = f64::from(read(from));
+                let new = f64::from(read(to));
+                crate::flush_subnormal((old + (new - old) * alpha) as f32)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::float_cmp, reason = "these tests check exact values")]
 mod tests {

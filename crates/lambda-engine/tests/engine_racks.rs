@@ -1194,14 +1194,15 @@ fn a_recall_sets_a_disabled_plugin_and_enabling_plays_the_recalled_value() {
     }]);
     show.fx[0].disabled = true;
     let scene = lambda_model::SceneId::generate();
-    let stored = lambda_model::Scene::capture(
-        &show,
-        scene,
-        1,
-        "Half",
-        lambda_model::Ramp::ZERO,
-        lambda_model::RecallScope::everything(),
-    );
+    let stored = show
+        .capture_scene(
+            scene,
+            1,
+            "Half",
+            lambda_model::Ramp::ZERO,
+            lambda_model::RecallScope::everything(),
+        )
+        .unwrap();
     show.scenes.push(stored);
     let (offline, fake) = start(show, 2, rules(BLOCK));
     let mut rig = Rig { offline, frame: 0 };
@@ -1230,5 +1231,42 @@ fn a_recall_sets_a_disabled_plugin_and_enabling_plays_the_recalled_value() {
     assert!(
         all(&rig.render(20, dc)[19][0], 0.5),
         "the recalled gain plays"
+    );
+}
+
+/// Review finding E4: an engine that follows committed what its own
+/// plug-ins reported (a window's value, a saved state), so its show moved
+/// apart from the engine in control's. While it follows, its show stays,
+/// and the plug-in gets the show's value and state back.
+#[test]
+fn a_following_engine_keeps_its_show_when_its_plugin_reports_a_value() {
+    let (mut show, ids) = show(&[Plug {
+        gain: Some(0.5),
+        ..NATIVE
+    }]);
+    show.fx[0].plugin.as_mut().unwrap().state = PluginState::from(&b"stored"[..]);
+    let (offline, fake) = start(show, 2, rules(BLOCK));
+    let mut rig = Rig { offline, frame: 0 };
+    rig.render(4, dc);
+    rig.offline.control_mut().set_following(true);
+    let before = rig.offline.control().show().clone();
+    let revision = rig.offline.control().revision();
+    let sent = fake.values().len();
+
+    fake_rack(&fake, &ids).window_edit(ids[0], 0.25);
+    fake_rack(&fake, &ids).edit_state(ids[0], b"edited");
+    let saved = rig
+        .offline
+        .request(Request::Plugin(PluginRequest::State(ids[0])));
+    assert_eq!(
+        saved,
+        Response::PluginState(PluginState::from(&b"stored"[..]))
+    );
+    rig.render(110, dc);
+    assert_eq!(rig.offline.control().show(), &before);
+    assert_eq!(rig.offline.control().revision(), revision);
+    assert!(
+        fake.values()[sent..].contains(&(ids[0], FAKE_GAIN, 0.5)),
+        "the show's value goes back to the plug-in"
     );
 }

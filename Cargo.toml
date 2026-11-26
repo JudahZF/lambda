@@ -13,6 +13,7 @@ members = [
     "apps/lambda-engine",
     "apps/lambda-web",
     "tools/lambda-vectors",
+    "tools/lambda-screens",
     "tools/preamp-driver-example",
 ]
 default-members = ["apps/lambda"]

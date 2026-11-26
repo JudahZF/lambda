@@ -171,7 +171,7 @@ call. They match Tunnel `docs/architecture.md` section 10.
   larger of the measured mono op and half the measured stereo op; a
   source into a surround bus counts source channels times bus channels, a
   fold one source per bus channel, an FX one measured kernel per group.
-  The calibration table keeps format 5. The source price holds while
+  The bus formats need no new calibration op. The source price holds while
   positions move: a position panner computes its gains once per 16-frame
   segment and ramps them linearly between (`spec/dsp/base.md`, "Moving
   positions"), and the panner that a send does not use only advances its
@@ -236,18 +236,20 @@ call. They match Tunnel `docs/architecture.md` section 10.
   - **Key listen.** The listen of an instance follows its strip's fade
     and, through the key tap, the key strip's fade. An instance with no
     latency that goes crosses to dry, and its listen fades with that
-    crossfade. When the listen ends, the solos and the idle source fade
-    back over 5 ms (a ramp that carries over a recompile); so a listen
+    crossfade. When the listen ends, it fades out and the solos and the
+    idle source fade back over 5 ms (ramps that carry over a recompile);
+    so a listen
     that ends because its instance or strip goes fades out and back, and
     does not cut.
   - **Installed revision.** The control side commits an edit when it
     accepts it, but a held plan reaches the audio 5 to 10 ms later (more
     with long new delays). `EngineControl::installed_revision` gives the
-    newest revision that the audio side runs: the revision before the
-    oldest plan that the lead has not installed, or the show revision if
+    newest revision that the audio side runs: the revision at the compile
+    of the oldest plan that the lead has not installed (a rack recompile
+    commits no revision, so its plan keeps the revision), or the show revision if
     the lead runs the newest plan (a parameter record reaches the audio
-    at the next block). The control side maps plan IDs to the revisions
-    that they commit and reads the lead's installed plan ID (an atomic in
+    at the next block). The control side maps plan IDs to those
+    revisions and reads the lead's installed plan ID (an atomic in
     the runtime's shared state, `RuntimeLink::installed`), so the audio
     path takes no lock. Redundancy can use it to count a backup ready
     only when its audio runs the main's revision (section 8.8).
@@ -268,9 +270,10 @@ call. They match Tunnel `docs/architecture.md` section 10.
   before; only the last step, `compensate_outputs`, works per group: each
   output is delayed to the longest path of its group, not of the show.
   The paths of a group are those of the taps that its outputs play and,
-  if an output of the group plays the cue bus, those of every strip (any
-  strip can be soloed). The cue bus has one alignment, so every group
-  with a cue output plays at the largest latency of those groups. A show
+  if an output of the group plays a cue bus, those of every strip (any
+  strip can be soloed). The two cue buses have one alignment, so every
+  group with an output of Cue A or Cue B plays at the largest latency of
+  those groups. A show
   with no group compiles to the plan before groups, bit for bit.
   - **Re-patch.** The group belongs to the output. A `PatchOutput` that
     names no group and replaces the entry at the same first output keeps
@@ -315,6 +318,34 @@ call. They match Tunnel `docs/architecture.md` section 10.
   and the width ramps, so neither recompiles or clicks. A mono channel has
   neither. Admission prices them as one `Op::StereoImage` per stereo
   channel, whatever the values, so a change needs no admission.
+- **Click-free switches** (`spec/dsp/base.md`, "Engine switches"). No
+  parameter steps the audio. Trim, fader, mute, pan, send level, pan,
+  on/off and LFE level, positions, width, delays, bypass, cue level, dim,
+  cue mono and PFL trim ramp; the stereo mode crossfades. The switches
+  that have no ramp of their own fade over 5 ms, the length of the mute
+  ramp and the tap crossfade, with no allocation in the run path:
+  - the source side (A/B) of a channel crossfades the old input into the
+    new one, also to or from a side with no patch (silence);
+  - polarity crossfades the old sign into the new one, through zero;
+  - a change of send tap or follow pan dips the send: its route gate
+    closes, the send takes the new route with an empty delay, and the gate
+    opens when the delay is full;
+  - a solo that starts fades in at the input of its cue delay (which starts
+    empty), one that ends fades out and runs until its delay is silent, a
+    change between PFL and AFL fades out and in, and the idle source
+    crossfades with the solos; a change of the idle source (an edit, so a
+    new plan) closes the old source's gate in the handover, and the new
+    source's gate opens from zero when its delay is full;
+  - key listen crossfades with the solos and the idle source, in and out;
+    the instance's strip writes its key until the fade-out ends;
+  - the external input of a cue bus opens and closes over 5 ms, and solo
+    in place mutes and releases through the strips' mute ramps; the cue
+    output delay crossfades its taps over 5 ms.
+
+
+  A preamp pad is not a plan parameter (section 8.10). A direct output tap,
+  a pre-fader point and an input patch are structure: they go through a
+  new plan and its fades ("Recompile").
 - A channel **direct output** (`OutputSource::Direct`) sends one channel to
   outputs at the channel's width. It is never panned. Its tap
   (`DirectTap`) is one of:
@@ -331,6 +362,27 @@ call. They match Tunnel `docs/architecture.md` section 10.
   pre-insert output, or with a send to a bus that takes its pre-fader
   sources before the inserts, keeps an extra tap buffer. Removing a channel
   removes its direct outputs.
+- A **tie line** (`OutputSource::Tie`, 25 November 2026) feeds one engine
+  input straight to an output: no channel, no gain, no processing, as the
+  tie lines of a console with stage boxes (a split to a recorder, a second
+  console or a broadcast truck). The input is any engine input: a device,
+  AES67 or Tunnel channel, or a player track from `VIRTUAL_BASE`; the
+  output any engine output, also a recorder track, so `In 1 → Rec 1`
+  records a raw multitrack with no channel. A tie line is mono; a pair is
+  two tie lines. It is bit-exact: the output task copies the input
+  samples into the output entry, with no delay and no gain while its
+  fade is settled. It is **outside output compensation**: it neither
+  sets nor follows the latency of its alignment group, so it plays at
+  the minimum latency, the one block of the engine; the group of its
+  entry is kept (the group belongs to the output) but has no effect. An
+  AES67 send that carries tie lines and outputs of a group plays two
+  latencies, so the host refuses it as for two groups. Patch and unpatch
+  are output patch entries as any other: a new tie line fades in over
+  5 ms and a removed one fades out, so neither clicks ("New and removed
+  paths" above). Admission refuses a tie line whose input or output is
+  past the engine's I/O (`Limit::IoChannels`); the plan leaves out one
+  that does not fit, as any patch entry. It costs one mono source op in
+  its output task and one I/O copy in the assembly.
 - Each bus sets its **pre-fader point** (`Bus::pre_point`,
   `Edit::SetPreFaderPoint`): its pre-fader sources come from after the
   inserts (the default) or from the sending strip's pre-insert tap. The
@@ -340,20 +392,23 @@ call. They match Tunnel `docs/architecture.md` section 10.
   latency, with no insert latency, so a monitor mix of such sends is not
   padded for inserts that it does not hear. The arrival latency of the bus
   is that of its latest source at its tap. Each source keeps the delay of
-  both of its taps (a tap later than the arrival gets none) and crossfades
-  between them. The tap of a send is a parameter (in scenes): where the
+  both of its taps (a tap later than the arrival gets none); a tap change
+  dips the send ("Click-free switches") and starts the new tap's delay
+  empty. The tap of a send is a parameter (in scenes): where the
   bus takes its pre-fader sources before the inserts and the sending
   strip's inserts have latency, also latency that alignment leaves out
   (`Plan::tap_moves_alignment`), the control thread sends the new tap to a
   new plan, not to the old one, and the strip fade covers the change of
   tap (the send moves in time, also when its delay keeps its stage
-  count); if that plan cannot build, the old plan takes the tap. Any
+  count); the plan builds and is admitted before the set commits, and if
+  it cannot build, the set is refused with the reasons and nothing
+  changes (also in a scene recall that holds the set). Any
   other tap change keeps the time of the send and needs no new plan. Each stereo
   bus has **follow
   pan** (`BusParam::FollowPan`, a parameter in the Sends scene group): off,
   its post-fader sources arrive from before the sending strip's pan, with
-  only the send's pan. `spec/dsp/base.md` ("Engine signal widths") has the
-  rules. The PC engine runs all three taps
+  only the send's pan. A change dips each post-fader send to the bus.
+  `spec/dsp/base.md` ("Engine signal widths") has the rules. The PC engine runs all three taps
   (`Capabilities::direct_taps`).
 - A strip's **mute stops every send** of the strip, pre-fader and
   post-fader, with the 5 ms mute ramp (`spec/dsp/base.md`, "Engine signal
@@ -378,20 +433,140 @@ call. They match Tunnel `docs/architecture.md` section 10.
   ramps smooth them. A new plan reads the acting values for its install
   targets and its new strip state. So a group costs no DSP work and no
   admission; nothing in a plan grows with the groups.
-- The **cue bus monitor** (`CueBus` keys 2 to 6, `ParamRef::Cue`): the
-  PFL trim acts on each PFL source as it enters the cue bus; then mono,
-  the cue level and dim act on the bus, in that order. Each is a ramped
-  primitive (`GainStage`, `StereoImage`) that does nothing while settled
-  at its default, so a show at the defaults renders as before, bit for
-  bit. The cue task keeps one block of PFL trim gains (no allocation).
-  Admission prices the monitor as one `Op::StereoImage` and one
-  `Op::Strip(Stereo)` in the cue task; a PFL source with its trim stays
-  within its `Op::Source` (the cue path has no send gain, pan or on/off
-  ramp). The solo mode is the engine's rule: in exclusive mode a set that
-  turns a solo on also turns every other solo off in the same commit
-  (`Show::solo_rule`), for every sender. `Request::ClearSolo` turns every
-  solo off in one commit; an engine that follows in a protected group
+- **Automix groups** (`AutomixGroup`, show key 23, `spec/dsp/automix.md`,
+  25 November 2026; NOM, the chair and the monitor rule 26 November
+  2026). A show holds up to 4 groups of up to 64 channels; a channel is in
+  at most one group. A group has a mode: gain sharing (each member's gain
+  is its share of the group's summed level, the Dugan principle, so the
+  gains add up to 1) or NOM (a gate per member near the loudest member and
+  clear of its noise floor, 0.5 s hold, −15 dB closed, the last microphone
+  stays open, a chair closes the others, and every member down by the NOM
+  step for each doubling of open members). Membership, the mode and the
+  monitor switch are structure (edits 149 to 152 and 159, a new plan); the
+  group's On, threshold and step and each member's weight, bypass and
+  chair are parameters (`ParamRef::AutomixGroup`, `ParamRef::AutomixMember`):
+  scenes hold the group's values in the Groups scene group and the
+  member's in Inserts of its channel.
+  - **Where it acts.** On a member channel, after the inserts, before the
+    mute and fader, so the fader still sets the mix level. By default the
+    gain comes after the pre-fader tap (as an Avantis keeps its monitor
+    sends outside its automixer): the pre-fader meter, PFL, pre-fader sends
+    and monitor mixes, pre-fader direct outputs and keys take the signal
+    before it, so a monitor mix does not pump with the other microphones;
+    the post-fader taps and the mix have it. With the group's "Automix the
+    monitor sends too" (`AutomixGroup::monitors`) the gain comes before the
+    strip fade and the pre-fader tap, and the pre-fader taps have it too.
+    The pre-insert tap never does. A muted member (the acting mute) or a
+    bypassed one, and every member of a group that is off, leaves the
+    group and passes at unity over a 5 ms ramp. A change of mode or of the
+    monitor switch fades every member's strip down and up (5 ms each way,
+    Recompile), so neither the mix nor a monitor send steps.
+  - **Alignment.** The detectors of a group read every member at the same
+    moment of the input. The compiler delays each member after its inserts
+    by the longest real insert latency of the group's members less its own
+    (the alignment pad, a `Compensation` delay per channel); the pad adds
+    to the member strip's latency, as an insert does, so compensation
+    counts it, and a bus that sums the members pads them no further. A
+    membership change that changes a pad changes the strip's insert
+    latency, so the strip fades (Recompile).
+  - **Scheduling.** The gain of each frame needs every member's detector at
+    that frame. A group's members run in one task of their level
+    (`Job::Automix`), not in channel batches: each member's input, inserts,
+    pad and detector, then the group's pass (in member order: the sum, or
+    the NOM gates and open count), then each member's gain and the rest of
+    its strip. So the result is exact frame
+    by frame, with no lag, and bit-identical for any worker count; the cost
+    is that a group's members run on one worker. Every member of a group
+    has the same level: the level of a member counts every strip that any
+    member comes after. The model refuses a key between two members of a
+    group (`ModelError::KeyCycle`): the gain of each member depends on the
+    inserts of all.
+  - **Recompile.** A member's detector carries over by group, channel and
+    format; its pad by channel and format, in any group, when its stage
+    count stays (so a move to another group with the same pad does not
+    empty it). A member that the new
+    plan leaves out (removed, moved to another group, its group removed)
+    ramps to unity in the plan before (5 ms, `Handover`) before the plan
+    installs; a new member rises from unity into the group over 5 ms. A
+    group that keeps its mode keeps its NOM gain. No state that moves
+    between plans holds an index of the old plan's member list: the last
+    microphone is a flag of each member's kernel, so it moves with its
+    member or leaves with it (review round 3: an index of the old list
+    could point past the new one and panic the DSP task).
+  - **Cost and placeholders.** Admission prices a member as a channel plus
+    one `Op::Automix` at its width (its detector, gain and the group's
+    pass over two members, in the costlier mode) and, with a pad, one `Op::Source` with its
+    stages. The calibration measures `Op::Automix` in its costlier mode; the table
+    format is 7.
+    An engine that does not run the automix (`FxKinds::with_automix`,
+    `Capabilities::automix` key 17 absent; the Qubit role for now) keeps
+    the groups in the show and passes every member at unity, with no pad
+    and no cost.
+  - **Meters.** A member's strip meters carry its automix gain reduction
+    (`StripMeters::automix`, key 5), the largest since the last frame, as
+    an FX gain reduction is, and whether it was open
+    (`StripMeters::automix_open`, key 6: its NOM gate, or in gain sharing a
+    gain of −10 dB or more).
+- **Cue buses** (`lambda_model::cue`). A show has Cue A (`Show` key 8)
+  and Cue B (key 25, absent at its default, so an older show loads with
+  what it had as Cue A and an empty Cue B). Each has its own output patch
+  (`OutputSource::Cue(CueId)`, `[1]` for Cue A as before), monitor values,
+  idle source, solo mode, external input and solo state per strip
+  (`Channel` and `Bus` key 13 for A, key 17 for B; `ParamRef::Solo` and
+  `ParamRef::SoloB`, `CueLevel` and `CueLevelB`, `Cue` and `CueB`). A
+  client chooses its cue bus (`Subscribe::cue_bus`, key 14; the local UI
+  starts on Cue A): its PFL and AFL buttons set the solos of that bus, and
+  the engine plays its key listen, sends its cue meter, clears its solos
+  (`Request::ClearSolo`) and dims for its talkback on that bus. So two
+  operators solo with no conflict. A plan builds a cue bus (its state, its
+  last-layer task, its slots and its cost) only while an output plays it:
+  an unused Cue B costs nothing. Both cue buses share one alignment
+  ("Alignment groups").
+- The **cue bus monitor** (`CueBus` keys 2 to 12, `CueParam`): the PFL
+  trim acts on each PFL source before its solo gate and cue delay; then
+  the external input joins, and mono, the cue level, dim and the output
+  delay act on the bus, in that order. Each is a ramped primitive
+  (`GainStage`, `StereoImage`, `Mute`, `AlignmentDelay`) that does nothing
+  while settled at its default, so a show at the defaults renders as
+  before, bit for bit. The cue task keeps one block of PFL trim gains and
+  every cue bus the memory of a full 680 ms output delay per side (no
+  allocation). Admission prices the monitor as one `Op::StereoImage`, one
+  `Op::Strip(Stereo)` and one `Op::BusInput(Stereo)` (the output delay)
+  in the cue task, and an external input as two `Op::IoChannel` and one
+  `Op::Source(Stereo)`; a PFL source with its trim stays within its
+  `Op::Source` (the cue path has no send gain, pan or on/off ramp). The
+  external input is an edit with a new plan (`Edit::SetCueExternal`); its
+  level and on switch are parameters. The solo mode is the engine's rule:
+  in exclusive mode a set that turns a solo on also turns every other
+  solo of that cue bus off in the same commit (`Show::solo_rule`), for
+  every sender. `Request::ClearSolo` turns every solo of the sender's cue
+  bus off in one commit; an engine that follows in a protected group
   refuses it, as it refuses parameter sets.
+- **Solo in place and input priority** (`CueParam::SoloInPlace` and
+  `CueParam::InputPriority`, `spec/dsp/base.md`, "Solo in place and input
+  priority") live on the control side, as the groups do: no plan slot and
+  no DSP cost. While solo in place is armed on a cue bus and a channel is
+  soloed on it, `Show::sip_mutes` folds into the acting mute of every other
+  channel that is not solo-safe (`Channel` key 18, `Edit::SetSoloSafe`),
+  and `Show::acting_solo` holds the bus solos while input priority acts.
+  After a set that touches a solo, a cue value or talkback, the control
+  thread sends every acting mute, acting solo and dim that changed
+  (`groups::changed_gains`), so the mutes use the 5 ms mute ramp. A
+  scene never stores either switch or a solo; a recall during solo in
+  place sets the channels' own mutes, which act when it ends. The engine
+  clears solo in place in a show that it starts with or loads. One cue bus
+  at a time holds solo in place (`Show::sip_holder`): a set that arms the
+  other one is refused with `ModelError::SoloInPlaceHeld`, which names the
+  holder. A batch of sets is checked on its final state
+  (`Show::check_sets`, which `apply_sets` and a combined change use), so
+  one batch cannot arm both, and one batch can hand it over. Only the holder's solos count, so two operators cannot mute
+  the whole mix between them. The client that turns a solo on holds it:
+  if it goes while solo in place is armed on that cue bus, the next tick
+  turns its solos off, as for talkback. A show that installs starts with
+  no holders. Every reason for a mute (own, a group, solo in place on a
+  named cue bus) comes from one model answer, `Show::mutes`, which the
+  engine's mute target and the UI's "Why is it silent?" both read.
+
 - The **signal generator** and **talkback** (`Show` keys 21 and 22,
   `spec/dsp/generator.md`) are sources of their destination buses, summed
   after the strip sources and before the bus trim, at unity into every
@@ -422,8 +597,11 @@ call. They match Tunnel `docs/architecture.md` section 10.
     that it follows from its main keeps them). The client whose set turned
     talkback on holds it; its disconnect makes the next tick turn talkback
     off in one commit. Dim on talkback folds into the cue dim target as a
-    group folds into a fader: the dim acts while Dim is on or talkback is
-    on with its option.
+    group folds into a fader: the dim of a cue bus acts while its Dim is on
+    or talkback is on with its option and the holder uses that cue bus
+    (the host's own MIDI and OSC: Cue A; `Layout::set_talker` folds it into
+    a new plan).
+
   - **Cost.** `Op::Generator` (its costliest kind) and `Op::Talkback` in
     the signals task, and one `Op::Source(Mono)` per destination bus of
     each. The calibration measures both; the table format is 4.
@@ -556,20 +734,26 @@ call. They match Tunnel `docs/architecture.md` section 10.
     on its own input.
   - **Key listen** (`Subscribe::listen`, key 8): a client asks to hear the
     key of one instance after its key filter, while its effect view is
-    open. The engine takes the listen of the first client in client order
-    that asks. The cue bus then plays that key in place of the solos and
-    its idle source (a mono key on both sides), with no compensation
-    delay, then mono, the cue level and dim. A new subscription without
-    it, or the client's disconnect, ends it. It never changes another
-    output. The lead latches the request before each block (as the
-    analyser taps); the instance's strip task writes the filtered key into
-    the plan's listen buffer, and the cue task reads it in the last layer.
-    Off, it costs one relaxed load per keyed-kind insert and one in the cue
-    task. It is not in admission: one instance at a time listens. An
+    open. Each cue bus has its own listen: the client's cue bus
+    (`Subscribe::cue_bus`) plays that key in place of its solos and its
+    idle source (a mono key on both sides), with no compensation delay,
+    then mono, the cue level and dim. So two clients on two cue buses
+    listen at the same time and do not disturb each other. When two
+    clients on the same cue bus ask, the first in client order has the
+    listen; the other's request waits and takes over when the first one
+    ends. A new subscription without it, or the client's disconnect, ends
+    it. It never changes another output. The lead latches the requests
+    before each block (as the analyser taps); the instance's strip task
+    writes the filtered key into that cue bus's listen buffer (and copies
+    it into the other one when both cue buses listen to the instance), and
+    the cue task reads it in the last layer. Off, it costs two relaxed
+    loads per keyed-kind insert and one in each cue task. It is not in
+    admission: one instance per cue bus at a time listens. An
     instance that the plan does not run, or a plan with no cue task,
-    leaves the cue bus as it was. Listen starts at once; when it ends, the
-    solos and the idle source fade back over 5 ms ("Recompile", "Key
-    listen").
+    leaves the cue bus as it was. A listen crossfades with the solos and
+    the idle source over 5 ms when it starts and when it ends; a move to
+    another instance fades the first one out before the second one starts
+    ("Click-free switches", and "Recompile", "Key listen").
 - Shared buffers and FX state are borrowed through `AtomicRefCell`. The
   layer schedule guarantees that a borrow never conflicts; a conflict is a
   bug and panics in tests.
@@ -624,7 +808,17 @@ code.
   the texts that changed. At each meter interval it takes what the
   plug-ins did on their own (`RackHost::take_news`): a value changed in a
   plug-in's window is a parameter set with no client, like a MIDI set, so
-  sliders, scenes and every client see it; the state saved when a window
+  sliders, scenes and every client see it. When the host has read every
+  parameter of a started plug-in, the values of its writable, visible
+  parameters that the show does not hold come the same way, once, so the
+  show knows the real value of each parameter that a scene stores. A read
+  that the worker refuses is asked again at the next pass, up to 3 times
+  (`READ_TRIES`); the values come once every parameter was read or failed
+  its tries, and the parameters that failed are listed in the live state
+  (`PluginLive::unread`), so the UI says how many values it could not read
+  and that a scene does not store them (a scene stores only values that
+  the show holds). A new worker reads them again. The
+  state saved when a window
   closed replaces the show's state, if the show holds one, as
   `SetPluginState` with no sync back to the plug-in. Editor requests
   (`PluginRequest::OpenEditor`, `CloseEditor`) go to `RackHost::editor`
@@ -977,7 +1171,8 @@ are atomics in the plan; the control thread reads them about every 33 ms
   changes a channel or a bus between mono and stereo, and the strip and
   its FX instances keep their IDs, values and places in scenes, safes, the
   MIDI map and the layers. To mono, a channel's stereo-only values go back
-  to their defaults and every reference to them goes. The patch does not
+  to their defaults and every reference to them goes (scene bodies keep
+  theirs, and a recall skips them). The patch does not
   move: the show must validate at the new width.
 - Layers (`Layers`, key 16) are the operator's pages of strips for
   surfaces, as on a console: each layer is a row of columns that hold a
@@ -991,7 +1186,8 @@ are atomics in the plan; the control thread reads them about every 33 ms
   are the operator's own keys for a show: a stable ID (`SoftKeyId`), a
   label, an optional colour and one `SoftKeyAction`: a MIDI map action as
   one trigger (toggle, set to, recall, scene step; not `SetParam`), clear
-  solo, all channels to source A or B, or the surface actions Mix and Spill.
+  solo, all channels to source A or those with a B patch to B, or the
+  surface actions Mix, Spill and Lock (the surface lock of the UI).
   As for layers, no engine runs them; every engine keeps them with the
   show, and a UI turns a press into a request or a change of its own state.
   `PutSoftKey`, `RemoveSoftKey` and `MoveSoftKey` need no new DSP plan. A
@@ -1000,14 +1196,65 @@ are atomics in the plan; the control thread reads them about every 33 ms
 - DCA groups (key 17, at most 24) and mute groups (key 18, at most 16)
   have stable IDs (`DcaId`, `MuteGroupId`; `GroupRef` names either). A
   group's members are strips, each at most once; a strip may be in several
-  groups. Membership is structure: edits change it (`SetMember`), scenes
-  never do. The DCA fader and mute and the mute group switch are
+  groups. Membership is structure: edits change it (`SetMember`), and so
+  does a recall of a scene whose scope holds the Membership group (see
+  "Names and membership in scenes" below). The DCA fader and mute and the mute group switch are
   parameters in the Groups scene group (`ParamGroup::Groups`). They belong
   to no strip, so only a scope rule for every strip holds them, in a
   scene's scope and in the recall safes. A removed strip leaves every
-  group; a removed group takes its scene values, its MIDI bindings and its
-  layer columns with it. `Show::muted_by` lists the groups that mute a
+  group; a removed group takes its MIDI bindings and its layer columns
+  with it (scene bodies keep its values; a recall skips them, see
+  "Scenes by reference"). `Show::muted_by` lists the groups that mute a
   strip, for clients.
+- Gangs (`Gang`, show key 26, at most 16, `lambda_model::gang`) link
+  chosen controls of channels, as the gangs of a console: a stable ID
+  (`GangId`), a name, a colour, the member channels, the links
+  (`LinkSet`: Fader, Mute, Pan, Sends, Processing, Input; a new gang links fader
+  and mute) and a suspend switch. A channel is in at most one gang
+  (`ModelError::GangMember`). Gangs hold channels only: a bus gang would
+  let a mix client's set of its own bus fan out to buses it may not
+  change, and the engine cannot refuse that, because the server checks a
+  client's access on its own side and the hub passes the engine no access
+  (a bus gang needs the access, or a full-access flag, on each request
+  that the hub carries). Gangs are structure (`PutGang`, `RemoveGang`, no plan); scenes
+  never store them, since a scene recall does not link (below), and a
+  gang that a scene could change under a running ramp would make the
+  next move link other strips than the operator sees. A removed channel
+  leaves its gang.
+  - Where the link applies: on the engine, in one place. The sets of a
+    `Set` or `Changes` request take the sets that they fan out
+    (`Show::gang_sets`) before the solo rule, and commit with them in one
+    delta (`Change::Sets`, or `Change::Combined` for `Changes`), so every client, MIDI, OSC and the Mackie surface
+    get the same link, and a client replays the committed sets as they
+    are. Only a request fans out: a scene recall, its undo, a recall's
+    end switches, a followed change and the engine's own sets commit as
+    they are, so a recalled value never fans out a second time. A set
+    that fanned out does not fan out again, and a member that the request
+    sets itself keeps that value, so there is no loop.
+  - The rules: the fader and each send level move by the same change in
+    dB (`linked_level`): each member keeps its offset, stops at +10 dB
+    (where it loses its offset) and goes to Off under -80 dB
+    (`LINK_FLOOR_DB`); a move to Off takes every member to Off, and a
+    move from Off moves only the members at Off, to the new level. This
+    is also the rule of a multi-selection move in the UI. Pan, trim and
+    alignment delay move by the same change and stop at each end of their
+    range; a relative move needs the known values of both channels, and a
+    set that does not change its value moves no member. Mute,
+    polarity and send on copy the new state. Processing copies an FX
+    parameter, an FX bypass or a plug-in value to the FX at the same
+    insert position of each member that has the same kind (and, for a
+    plug-in, the same plug-in) there, also a plug-in value that the show
+    does not hold yet on the member. Input links trim, delay and
+    polarity. A send
+    links to the member's send into the same bus; a member with no such
+    send gets none. A value that is already current is left out, and a
+    member's set takes the ramp of the moved set.
+  - Access: a fanned set names the same bus as the moved set (a send) or
+    a channel control (which only full access sets), so a client may make
+    every set of a fan-out when it may make the moved set; the bridge's
+    check of the request (`Access::allows`) holds for every member.
+  - To move one member alone, the operator suspends the gang (one switch,
+    shared by every client and surface) and turns it on again after.
 - A scope rule (`ScopeRule`) selects every strip, listed strips, or one FX
   instance (`StripSet::Fx`, `[2, fx-id]`). An FX rule decides for its
   instance before the strip rules: with the Inserts group the scope holds
@@ -1021,35 +1268,349 @@ are atomics in the plan; the control thread reads them about every 33 ms
   edits are the usual ones: `SetSafes` and the scene's scope.
 - `Edit::UpdateFxInScenes { fx, scenes }` copies the current values of one
   instance (the set that an FX rule holds) into the listed scenes, or into
-  every scene that is not locked when the list is empty. A named scene
-  that is locked refuses the whole edit (`SceneLocked`); with the empty
-  list a locked scene is skipped, and a client counts the skipped scenes
-  from its own show. In each scene the values replace the instance's old
-  values; a scene that did not hold them gets them at their place in
+  every scene that is not locked when the list is empty: a capture of that
+  FX rule (below, "Capture"), on the control thread, as part of a
+  transaction. The engine commits it as the `PutScene` edits of its result
+  (`Show::update_fx_edits`, computed from the show before the change), so
+  no client and no follower needs a body to apply the delta. A named
+  locked scene refuses the whole edit (`SceneLocked`); with the empty list
+  a locked scene is skipped. The edit stays for clients that send it; the
+  UI's Update in scenes… sends `SceneRequest::Capture` with the FX rule,
+  which runs on the storage thread.
+- **What a scene stores** (B1, 25 November 2026). Store, Update and
+  Capture store only the groups that their scope (or part) holds, so a
+  group that a scope gains later holds no values: the scene recalls
+  nothing there until a capture stores them. The head says, with no body,
+  which groups of which strips the body holds (`Scene::stored`, key 13,
+  `Stored`): the union of the scopes of its captures. A rule for every
+  strip covers the strips of the show at the capture; `AddChannel` and
+  `AddBus` add the new strip to `Stored::added` of each scene with such a
+  rule, so a strip added later holds none of those groups. A strip removal
+  prunes the record as it prunes scopes. A scene from before the record
+  has none (the key is absent), and its scope stands in; the first scope
+  change keeps the old scope as the record. So the scope editor shows, for
+  each group of each strip, one of three states: in scope with stored
+  values (it recalls them), in scope with nothing stored (it recalls
+  nothing), and stored but not in scope (kept, not recalled). Update keeps
+  its meaning: it stores every group of the scope again, and the record
+  becomes the scope.
+- **Capture** (`SceneRequest::Capture`, a `SceneCapture`: a part of the
+  mix as a `RecallScope`, a `SceneSet` and an optional reference scene)
+  stores the current values of the part into the scenes of the set and
+  keeps every value that the part does not name (`lambda_model::Capture`).
+  In each body the part's values, names, groups and preamps replace the
+  old ones, and a body that did not hold them gets them at their place in
   capture order, so each parameter stays at most once and in order. The
-  edit does not change a scope: a scene whose scope does not hold the
-  instance keeps the values and does not recall them. It needs no new
-  plan.
-- Scenes (show key 11) store values, never structure. A scene has notes
+  record of what the scene stores gains the part. With a reference scene
+  it is *relative* (the Avantis relative update): each level of the part
+  (fader, send level, DCA fader) that a body holds moves by its change
+  since the reference scene's value, in dB, within its range; a level that
+  is off (-inf) now or in the reference, or that the reference does not
+  hold, changes nowhere, an off level stays off, a body that does not hold
+  a level does not get it, and nothing else changes. A set that lists
+  scenes refuses a locked one (`SceneLocked`); a range of numbers or every
+  scene skips them. A capture does not change a scope. The Scenes screen
+  uses it for Capture of a column or a row (one scene), Update across
+  scenes (a range) and Update FX in scenes (an FX rule).
+- A capture reads and writes one body per scene, which across 500 full
+  scenes took 0.5 s on the control thread. So the control thread takes
+  what it needs from the show (`Capture::new`: the current values of the
+  part, and the bodies and tables of the scenes by reference, no copy) and
+  gives it to the storage thread as a job (`control/scene_jobs.rs`, the
+  pattern of Save in `show_jobs.rs`). In a later tick it keeps the new
+  bodies and commits the new heads as one change; then it answers. A
+  scene whose body, record or lock changed meanwhile, or that went, makes
+  the whole capture `Stale`: nothing changes. Each head keeps every other
+  change of its scene meanwhile (a rename, notes). A capture has no undo:
+  the UI asks for a second click that names how many scenes change. With
+  no storage thread, or for a request with no request ID, it runs at once.
+- **Copy scope** (`SceneRequest::CopyScope { from, to }`) gives each scene
+  of the set the scope of `from`, as `PutScene` edits; `from` and every
+  locked scene are skipped. Bodies do not change, so each scene keeps its
+  record of what it stores, and a group that it gains shows as in scope
+  with nothing stored.
+- **Cue lists** (show key 29, `CueList`, at most 16 lists of 1000 cues)
+  are named, ordered lists of cues; a cue (`ListCue`, with a stable ID
+  unique in the show) names a scene, with an optional cue number as the
+  operator writes it (`12.5`) and name. A scene can be in several lists
+  and more than once in one. `Edit::PutCueList` and `Edit::RemoveCueList`
+  change them, with no plan; removing a scene removes its cues. One list
+  can be active (`ScenePointers::list`, key 3), with the next cue (key 4)
+  and the last recalled cue (key 5). `ScenePointers::next` is always the
+  scene of the next cue, so every surface that shows or sends the next
+  scene (the top bar, soft keys, MIDI, OSC, the Mackie surface) needs no
+  list and keeps its meaning. What Go will do has one identity that every
+  surface shows and sends (`lambda_protocol::guarded_go`): with a list
+  active, the list, its next cue and that cue's scene
+  (`SceneRequest::GoCue`); with none, the next scene (`Go` with its ID).
+  With a list active the next scene is the next cue's scene, in one place
+  (`Show::next_scene`): validation refuses pointers whose `next` differs
+  (`CuePointers`), and a document whose pointers differ loads with them
+  made true (`decode_show`). The engine refuses a guarded Go that names
+  anything else (`NotNext`), also a scene ID while a list is active, so a
+  stale Go cannot pass for the other cue of a scene that a list holds
+  twice, nor for a cue that a list edit pointed at another scene since the
+  operator saw it (a cue keeps its ID when its scene changes; the guard's
+  scene catches it, and the UI changes a cue's scene only by Remove and
+  Add) (`lambda_protocol::go_scene`, the one check of the
+  engine and the fake). MIDI, OSC and a soft key or Mackie key with no
+  display send `Go` with no guard and recall what is next. With a list
+  active, Go recalls the next cue and makes the cue after it next; Next and Previous move along the list
+  (as along numbers: from none to the first or the last, past the last to
+  none, Previous stays on the first); `SetNext(scene)` takes the first cue
+  of the scene after the last cue, else its first cue, and fails
+  `NotInList` when the list does not hold it; `SetNextCue` names a cue. A
+  `Recall` of a scene in the list moves there the same way; a recall of a
+  scene that the list does not hold leaves the next cue, so a fix-up
+  scene does not break the order. `ActivateList(Some)` starts at the
+  first cue; `ActivateList(None)` makes the scene after the last scene
+  next, and Go follows numbers again. An edit of the active list keeps the
+  pointers true (`Show::fix_cue_pointers`): when the next cue goes, the
+  cue that followed it (the first one that is still there) is next; after
+  the last cue there is none; a list that becomes empty stays active with
+  nothing next, so Go recalls nothing; a last cue that goes is none; a
+  moved cue stays next; and when the active list goes, scene numbers lead
+  again from the last scene. With a list active, `pointers.next` is always
+  the scene of the next cue, or none. The undo record keeps the pointers
+  with their cues. A show without key 29 and
+  without pointer keys 3 to 5 loads unchanged.
+- **Scene actions** (`Scene::actions`, key 14): soft key actions
+  that run with a recall of the scene and commit in the recall's own
+  change, at its start. Each action's target first leaves the scene's own
+  start and end values (and the undo record); then the actions run in
+  order (`Show::scene_action_sets`) on the show before the recall with the
+  scene's start values, so one changes the commit where it differs from
+  the show before, and get the gang fan-out and the solo rule that a
+  client's set gets. So an action's value takes the place of the scene's
+  value for its target, at the start, and a cut scene stored with a
+  microphone open and the action "mute it" never sounds the microphone,
+  and a recall stays one revision. They are a small
+  program with one meaning. Each sets a state (`lambda_model::scene_can_run`):
+  a set to a value that is not a number (a switch or a mute on or off, a
+  source side, a tap, a solo; the rules of the MIDI map), clear every
+  solo, or every channel to source A or B
+  (`Show::all_to`, the function of every surface; no source while the
+  virtual soundcheck is on, as for a recall). An action never sets a
+  level: a scene stores levels itself, in its scope and with its ramp, so
+  validation refuses a number action and a show of an earlier build loads
+  without it. Nor does an action turn on a live switch that only a holder
+  may keep on (`lambda_model::needs_holder`: talkback, which opens a
+  microphone; the signal generator, which plays a tone; arming solo in
+  place, which mutes the mix); a cue bus's Dim and Mono are actions. An action changes no
+  recall-safe control: its set, its gang fan-out and its solo rule skip a
+  safe target, as the scene's own values do. What an action sets is the
+  scene's: no client holds that solo after the recall, so a disconnect
+  does not release it. They run in order against
+  the show as the earlier ones left it (a staged copy), so "all to A" after
+  "Vox to B" puts Vox on A, and a later set of a target takes the place of
+  an earlier one. A scene holds at most one action for each target
+  (`lambda_model::action_target`: a parameter, every solo, every source):
+  validation refuses a second, and the editor replaces the first. An
+  action whose value holds already changes nothing, so a second recall of
+  the scene gives the same show (a property test over every order of the
+  kinds). A toggle flips on each recall, so validation refuses it. A show
+  of an earlier build loads without a toggle (it names no state to set)
+  and with the last action of each target, as a recall ran them
+  (`decode_show`). A scene recall or step cannot be an action (no loop),
+  nor a key of a surface (mix, spill, lock: the engine has no surface),
+  nor soundcheck. Undo neither runs nor takes back actions: they are not
+  in its record. An engine that follows applies the recall's change as it
+  came, so each runs once. When the engine refuses the change, the recall
+  and its actions are refused together.
+- **MIDI and OSC after recall** (`Scene::sends`, key 15; with the actions
+  at most 8): a MIDI program change, control change or note on, on a MIDI
+  output of the host settings by name, or an OSC message (an address and
+  integer, float or string arguments) to an OSC target of the show by name
+  (`Show::osc_targets`, show key 30, `Edit::SetOscTargets`: a name, an IP
+  address and a UDP port; at most 16). After the commit of a recall, the
+  engine in control queues the scene's sends, each complete at the
+  commit: a MIDI message with its output name, an OSC message with its
+  target's address and port as the show had them then
+  (`EngineControl::take_scene_sends`, `QueuedSend`), so an edit after the
+  commit cannot redirect it. The host's control thread sends each once in
+  its pass, after the redundancy role's pass and only while this engine is
+  in control (`crates/lambda-host/src/scene_sends.rs`: MIDI through the
+  MIDI worker that holds the output ports, OSC on one UDP socket). An Undo
+  and an engine that follows queue none, so after a takeover only the new
+  engine in control sends; what a hand-over or a takeover in the same pass
+  left in the queue is dropped, and the recall fault says so ("2 messages
+  of scene 12 were not sent: this engine gave up control"). The queue
+  holds the sends of 64 recalls; a 65th drops the oldest, and the recall
+  fault names it the same way ("2 messages of scene 12 were not sent: too
+  many recalls waited", with the scene's number at its recall, also when
+  the scene is gone since, counted by scene and number). One rule holds
+  for every writer of the recall fault (the drops, each scene's failed
+  sends "scene 13: MIDI to Lights: ...", a ramp end that did not apply):
+  it joins the fault that the host has not reported yet, and replaces one
+  that the host report already holds (`EngineControl::publish_recall_fault`,
+  at the host's status check). A show load or a new show keeps the queue: each send is
+  complete, and its recall committed. An engine that follows queues
+  nothing, so a snapshot install loses none. A session restart starts a
+  new engine without the queue and without the recall fault: what the old
+  engine queued in its last pass is not sent. A port that
+  the settings do not name or that is not open, or a target that was gone
+  at the commit, does not stop the recall: the host gives the engine its
+  words (`EngineControl::note_unsent`), and the recall fault holds them
+  (key 2) until the next recall. `HostRequest::SendNow` sends one message
+  at once, for the editor's "Send now", resolved against the show then;
+  full access only, and only on the engine in control
+  (`Failed(NotInControl)` on one that follows).
+- Scenes (show key 11) store values, never structure that needs a plan
+  (the names and the membership below are structure that needs none), in
+  their bodies (see "Scenes by reference"). A scene has notes
   (key 6) and a lock (key 7), each left out of the document at its
-  default. A locked scene keeps its scope and its stored values and cannot
-  be removed (`ModelError::SceneLocked`); its name, number, ramp, notes and
+  default. A locked scene keeps its scope and its body and cannot be
+  removed (`ModelError::SceneLocked`); its name, number, ramp, notes and
   lock still change, and it recalls as usual.
+- For a plug-in, a scene stores the bypass and each parameter value that
+  the show holds (`PluginFx::values`): every value that Lambda or the
+  plug-in's window set, and, once the plug-in ran, the value of each
+  writable, visible parameter (section 5.1, "Live state"). It never
+  stores the plug-in's state blob, the latency reserve, read-only or
+  hidden parameters, or a value that the show did not know at capture (a
+  plug-in that never ran in this show, or a scene stored before this
+  rule): such a scene leaves that parameter alone, and
+  `UpdateFxInScenes` adds the current values. A value that the show does
+  not hold is unknown (`Show::known_value`), never 0.0: a recall sets a
+  stored value with no ramp from it, and the undo record leaves it out.
+- Recall timing. Continuous values ramp over the scene's ramp time from
+  the start. A switch that closes a path (a strip or DCA mute or a mute
+  group that turns on, a send that turns off) changes at the start, and
+  one that opens a path changes at the end, so no path sounds during the
+  ramp that neither scene has open. The one exception is a fade: when a
+  ramped recall moves the acting level of the path (in dB) toward the
+  switch's side, up for a path that opens and down for one that closes,
+  the switch changes at the other end, so the ramp is heard: a fade-in
+  unmutes at the start and a fade-out mutes at the end. The acting level
+  of a strip mute is the strip's fader plus the faders of the DCAs that
+  hold the strip, of a DCA mute its fader, and of a send its level plus
+  the fader of its bus; a mute group has no level. The rule
+  (`Show::plan_recall`) compares the level before the recall with the
+  level after it, with the membership after it: so an unmute whose DCA
+  fades up opens at the start, and a strip whose own fader goes up while
+  its DCA goes down further fades down. Every other discrete value (send
+  tap, source A/B, polarity, insert bypass) changes at the end.
+- A recall is one change. The engine plans it (the values against the
+  show with each running ramp at its value now), then checks, admits and
+  commits its preamp, name and membership edits, its pointers and the
+  sets of its start as one revision (`Change::Combined`, the path of
+  `Request::Changes`); then it keeps the undo record. A tap change that
+  moves the alignment needs a new plan (section 5, "Pre-fader point");
+  a ramped recall whose end holds one admits the show after its end at
+  the start. A recall that the engine refuses (the message guard, or a
+  plan that does not fit) changes nothing: no value, pointer, ramp, glide
+  or waiting switch, and no undo record.
+- The end of a ramped recall applies what still holds, in a `Change::Sets`
+  delta. A value whose object is gone is dropped. The values that need no
+  new plan go apart from the tap changes that need one, so a refused plan
+  keeps the others. A value that the show no longer accepts, or a tap
+  change whose plan no longer fits (the show changed during the ramp),
+  stays as it is, and the host report names the scene and those values
+  (`HostReport::recall`, key 81) until a recall after the host showed it,
+  its undo or a show load (a fault that the host has not shown yet stays,
+  and a new one joins it); the UI shows it as a notice. Such a scene is still *recalled*: the
+  pointers name it as the last scene, its undo record holds, and Go goes
+  on after it. Only the values that the notice names did not change.
+- Names and membership in scenes. Two scope groups are of each strip:
+  Names (`ParamGroup::Names`, code 7: the strip's name and colour, body
+  key 3, `NameSetting`) and Membership (`ParamGroup::Membership`, code 8:
+  every DCA and mute group that holds the strip, body key 4,
+  `MemberSetting`). The `group-set` mask grew from 7 to 9 bits; an old
+  mask has neither bit and decodes unchanged, so every scene and every
+  safes rule from before them holds neither, and recalls as before. A new
+  scene's scope (`RecallScope::everything`, `GroupSet::VALUES`) holds
+  neither either; the operator turns them on in the scope editor. Capture,
+  Update and the lock treat them as `values`. A recall plans them as edits
+  (`Show::plan_name_recall`: `RenameStrip` and `SetColour`;
+  `Show::plan_member_recall`: `SetMember`, which also takes the strip out
+  of each group of the show that the scene does not name; a group that is
+  gone is skipped) and commits them with the preamp edits, the pointers
+  and the values of the start, as one change. None of them needs a new
+  plan (section 8.2, "Groups"). A recall safe of
+  Names or Membership keeps that strip's name, colour or groups. The undo
+  record keeps each changed strip's name and colour and its groups as
+  they were, and Undo recalls them with a scope of every group
+  (`RecallScope::whole`). A recalled rename reaches clients as a remote
+  rename does: a name field that an operator types in keeps its draft,
+  and the operator's commit after it goes as after any other remote edit.
+- Membership timing. A recall commits the membership edits at the start,
+  in its one change, so the show and every client have the new groups at
+  once, and its values act on the new groups: a strip that leaves a mute
+  group that the recall turns on stays open. On the engine
+  each strip whose groups change *glides*: its fader target moves from its
+  acting fader just before the recall (its own fader and its old DCA
+  faders) to its new acting fader (its own fader and its new DCA faders,
+  each as it ramps) over the scene's ramp time. So a strip that leaves a
+  DCA at -10 dB, or joins one, does not jump. A cut (ramp 0) changes at
+  once, and ends the glide and hold of each strip that it sets. The
+  operator's hand wins: a client's committed set (after gang fan-out; a
+  typed value, a surface, MIDI or OSC) of a strip's fader, or of the fader
+  of a DCA that holds it, ends that strip's glide at once on both engines
+  (`Glides::end_faders`, in the commit beside the hold rule); its mute hold
+  stays, and an operator's DCA membership edit of the strip ends its glide
+  the same way. A glide belongs to the recall that started it: a later
+  ramped recall that sets the strip's level starts it again from where it
+  is, over its own ramp, so it ends with that ramp and steps nothing. A
+  new glide of the strip starts from where the old one is; a show load
+  ends every glide.
+- Mute holds. The membership edits apply at the start, but a group or DCA
+  mute that turns off waits for the end, so the show during a ramp can
+  mute a strip that is open before and after (it joins a group that turns
+  off) or open one that is muted before and after. The invariant: for
+  every strip, if its acting mute (`Show::mutes`) is the same before and
+  after the recall, it keeps that mute at every moment of the ramp,
+  whatever the order of its membership edits and its own, group and DCA
+  switches, with or without a fade. `Show::mute_holds` gives the strips
+  that need it, from the show before, the membership edits and the start
+  and end sets, and the engine holds their mute target for the ramp
+  (`groups::Glides`). A strip that opens stays muted to the end when only
+  its new membership opens it, as a switch that opens a path, and opens at
+  the start when a fade opens it; a strip that closes follows the timing
+  rule. A new recall ends the holds of an earlier one and starts from what
+  they kept. One rule ends a hold, after each commit on every engine
+  (`Glides::end_changed`, in `EngineControl::commit`): the hold ends when
+  the committed change, as it committed (after gang fan-out, from any
+  sender: a client, the engine itself, a scene action, the engine in
+  control), altered what mutes the strip (`Show::mutes`: its own mute, a
+  muting DCA or mute group, solo in place), compared with what muted it
+  at the commit that started the hold. So a request that does not commit
+  (invalid, stale, refused) ends no hold, a ganged mate's mute, a removed
+  group, a solo-safe change or a scene action's mute acts at once, and a
+  Cue level or a fader does not end a hold. Both engines of a pair run the
+  same rule on the same commits, so they hold the same strips.
+- The acting state of a recall (the running ramps, the glides and the
+  holds) has one writer (`EngineControl::write_acting`): it puts the ramps'
+  values on the show that a new plan starts from and gives the plan values
+  of each ramping target and of each gliding or holding strip. Every plan
+  that installs starts from them (`admit`): for each structural edit during
+  a ramp, and for a whole show. A whole show (a load, a new show, a
+  follower's snapshot, a `Change::Show` such as Save as) installs with its
+  acting state as one value (`install_show`): the ramps, glides, holds,
+  recall ends, undo record and talkback holder of the show before go out
+  before the plan is built, the incoming ones come in (the engine in
+  control's recall state for a follower, none for a load or a new show),
+  and a refusal puts the outgoing ones back. So the plan plays the incoming
+  show's held and gliding values from its first block, and nothing of the
+  show before reaches it.
 - Scene pointers (`ScenePointers`, show key 19) name the last recalled
-  scene and the next scene. Scenes are in the order of their numbers.
-  `Recall` and `Go` (a recall of the next scene) make the scene the last
-  scene and the scene after it the next scene; past the last scene there
-  is none. Next, Previous and SetNext move only the next scene. The engine
-  commits each pointer change as one `Edit::SetScenePointers` with no new
-  plan, so every client sees it and autosave keeps it. As every
+  scene and the next scene. With no active cue list (above), scenes are in
+  the order of their numbers: `Recall` and `Go` (a recall of the next
+  scene) make the scene the last scene and the scene after it the next
+  scene; past the last scene there is none. Next, Previous and SetNext
+  move only the next scene. The engine commits each pointer change as one
+  `Edit::SetScenePointers` with no new plan, so every client sees it and
+  autosave keeps it. Every recall commits its pointers, also when they
+  stay, so a client sees each recall and when its ramp starts. As every
   `Change::Edits`, it makes a transaction with an older base stale. A
   removed scene leaves no pointer to it.
 - Undo of a recall: the engine keeps one undo record in memory: the show's
   value of each parameter that the last recall set, as it was just before
-  it (a running ramp counts as its target), the pointers before it and the
+  it (a running ramp counts as its target), the preamp values, names and
+  groups that it changed, the pointers before it and the
   scene's ramp time. `SceneRequest::Undo` recalls those values over that
-  ramp time (the recall safes apply, as to every recall), puts the
-  pointers back and drops the record. Values that the operator changed
+  ramp time (the recall safes apply, as to every recall) and puts the
+  pointers back, as one change on the path of a recall, then drops the
+  record. A refused Undo keeps it. Values that the operator changed
   after the recall go back too. A new recall replaces the record. A show
   load, a new show, an engine restart and an edit that removes an object
   that the record names (the object of a stored value, or a scene of its
@@ -1057,10 +1618,88 @@ are atomics in the plan; the control thread reads them about every 33 ms
   exists: the engine clears it in a show that it loads or starts with, and
   in the same commit as an edit that drops the record. MIDI and OSC
   recalls are scene requests to the engine, so they set the pointers and
-  the record too. An engine that follows in a protected group gets the
-  pointers with the main's edits, but no record.
+  the record too. The record is not in the show; an engine that follows in
+  a protected group gets it with the recall's delta (section 8.8,
+  "Recalls"), so Undo works after a takeover.
 - The show document and every protocol message are CBOR (`minicbor`, integer
   map keys, deterministic encoding). `spec/protocol.cddl` is the schema.
+- **Scenes by reference** (25 November 2026). A scene is a head (`Scene`:
+  ID, number, name, ramp, scope, notes, lock, and `SceneCounts`: how many
+  values, preamps, names and members its body holds) and a body
+  (`SceneContent`) by reference (`Scene::body`, a `StateRef`: SHA-256 and
+  size). Before, a scene held its values inline, and the snapshot rule of
+  the message guard (one message, 1 MiB) let a show of 128 channels and
+  48 buses hold no full scene at all, and one of 48 channels and 16 buses
+  four. Snapshots and deltas hold heads only; the engine keeps the bodies
+  in its store by hash (`store::States`, the store of plug-in states).
+  The other design, a chunked snapshot, would send every body to every
+  client at each connect, and a show that does not fit one message would
+  still not fit the history of deltas; a list needs only the heads.
+  - A body (CBOR `scene-body`) holds one value for each target of a
+    *target table* (`scene-targets`, `[* param-ref]`), a second item by
+    reference, and the preamps, names and members. Scenes of the same
+    scope and structure share one table, so a full body of that show is
+    about 130 KiB and its table, 1.1 MiB, is stored once.
+  - Who reads a body: a recall, a capture (Capture, Update across scenes,
+    Update FX in scenes), the check of a body
+    that a client names, Save, the autosave and the engine that follows.
+    A UI list needs only the head: the Scenes screen shows the counts; the
+    scope editor reads the head's record of what the body stores, and the
+    scene pickers read the head. A client
+    that needs a body fetches it, then its table, by hash in 64 KiB chunks
+    (`GetState`, `Response::StateChunk`, the path of every state by
+    reference), and reads it with `SceneReader` (docs/remote-control.md).
+  - Bodies are made only by the engine (Store, Update, a capture) or come in a show document. A client's `PutScene` (rename,
+    notes, lock, Duplicate) names a body that the engine has, with its
+    counts; the engine checks such a body (`SceneReader::checked`: it
+    decodes, the counts match, each target once and with a scene group,
+    each strip's name and groups once, each preamp once with its gain in
+    range), else the edit fails (`SceneData`, or `StateNotFound`).
+  - Edits that remove an object (a strip, an FX instance, a group, a
+    preamp, a channel's position values, a stereo value at mono) do not
+    rewrite bodies: a body may name objects that the show no longer has,
+    and a recall skips such a value, as it skips a value whose range
+    changed (`Show::plan_recall` checks each target against the show).
+    The scope of a scene is in its head and is pruned as before. So such
+    an edit costs no body on the wire and no long stall: a strip removal
+    on a show of 128 channels, 48 buses and 500 full scenes takes about
+    30 ms on the control thread, mostly its new plan. A body validates
+    when it comes, not against later edits; Store and Update capture a new
+    body. IDs are never used again, so a stale value never names a new
+    object.
+  - The *document form* (show files, uploads, downloads, exports) holds
+    every body and table once in the show's scene data (`Show::scene_data`,
+    show key 27, `[* bstr]`); the *wire form* holds none. `load_show`
+    checks the scene data (`Show::check_scene_data`: each scene's body and
+    table, at most 128 MiB together) and drops items that no scene names.
+  - Format 1 documents held each scene's body inline (scene keys 5 and 8
+    to 10). They load unchanged: they decode as the current show, whose
+    scene decoder skips those keys, and `decode_show` reads the inline
+    bodies and writes them to the scene data. The format version is 2.
+  - The engine that follows fetches each body and its table before it
+    applies the change that names them, as it fetches states
+    (`EngineControl::missing_states`; the table is known once the body is
+    there, so it asks again): a missing body is `NotReady::States`.
+  - One function counts the scene data (`lambda_model::scene_data_names`):
+    each body and each table once, so scenes that share a table count it
+    once. A show document, the engine in control and the engine that
+    follows use it, so a show that one admits never passes the budget on
+    another.
+  - Limits: at most 1000 scenes (`MAX_SCENES`, `TooManyScenes`); one body
+    or table at most 16 MiB (`MAX_SCENE_DATA_BYTES`); the scene data of a
+    show at most 128 MiB, each item once (`MAX_SHOW_SCENE_BYTES`,
+    `SceneDataSize`): about 900 full scenes of 128 channels and 48 buses,
+    and 1000 of any smaller show. The snapshot of that show with 500
+    scenes is 298 KB (539 KB at its wide length), so the message guard
+    has room for every head. The UI says which limit a Store reached.
+  - Measured (release build, a show of 128 mono channels with the
+    Standard template and 48 buses, every channel sending to every bus,
+    500 full-scope scenes): a store 11 ms, an update 11 ms, a recall
+    25 ms, an undo of a recall 5 ms, a duplicate (client `PutScene`)
+    9 ms, a strip removal 29 ms, Update FX in all 500 scenes 0.5 s (on
+    the storage thread since 25 November 2026: a capture), a subscribe with
+    its snapshot under 1 ms; a whole document is 68 MB and loads in
+    0.26 s.
 - **Plug-in states by reference.** A plug-in's state (`PluginFx::state`,
   a `PluginState`) is identified by the SHA-256 of its bytes and its size
   (`StateRef`). It has two encodings, and only states differ between them:
@@ -1110,32 +1749,36 @@ are atomics in the plan; the control thread reads them about every 33 ms
 - Limits: one state at most 16 MiB (`MAX_PLUGIN_STATE_BYTES`); the
   states of one show at most 120 MiB together, each counted once for each
   instance that holds it, as the document holds it (`MAX_SHOW_STATE_BYTES`,
-  `ModelError::ShowStateSize`); a show document at most 128 MiB
-  (`MAX_SHOW_BYTES`: the states plus a wire form that fits one message),
+  `ModelError::ShowStateSize`); the scene data at most 128 MiB (above); a
+  show document at most 256 MiB (`MAX_SHOW_BYTES`: the states, the scene
+  data and a wire form that fits one message),
   for a file, an upload and a download, so a show that validates always
   fits its file. Every free text (the show's name, strip, scene, template,
   group and stream names, scene notes, soft key labels, the local clock
   device, a plug-in's name, vendor and version) is at most 4 KiB
   (`MAX_TEXT_BYTES`, `ModelError::TextSize`). Partial uploads of all
-  clients hold at most 160 MiB together by their declared totals
+  clients hold at most 288 MiB together by their declared totals
   (`UPLOAD_BYTES`, `Failure::UploadBusy`), one show and one state upload
   per client, and an upload with no chunk for 30 s expires
   (`UPLOAD_EXPIRY`, `Failure::UploadExpired`). Why these figures: large
   plug-ins (samplers, convolution, multi-instrument hosts) save states of a
-  few MiB, and a live show holds a few of them; the bounds keep the
-  engine's memory for states under about 470 MiB at worst (the show's
-  120, a show on its way 120, the recent 64 and the partial uploads 160),
-  plus the copy that a load or an autosave encodes. The
-  autosave encodes the document on its storage thread, not on the control
-  thread; it holds one waiting document at most (a newer one replaces it),
-  and still writes the whole document, states included, at most once a
-  second while the show changes.
+  few MiB, and a live show holds a few of them; a theatre show holds a
+  few hundred scenes. The bounds keep the engine's memory for states and
+  scene data under about 1 GiB at worst (the show's 248, a show on its
+  way 248, the recent 64 and the partial uploads 288), plus the copy that
+  a load or an autosave encodes. The autosave encodes the document on its
+  storage thread, not on the control thread; it holds one waiting document
+  at most (a newer one replaces it), and writes the whole document, states
+  included, at most once a second while the show changes; scene bodies
+  and tables go beside it once by hash (below).
 - **The message guard** (section 8.2): every change that commits passes
   one check, and the commit takes its proof (`Fits`), so no path commits
   around it: transactions, show loads, new shows, Save As, renames, scene
   recalls and their undo, plug-in saves and the changes of a followed
-  engine. A structural change (`Change::Edits`, `Change::Show`) measures
-  the show after it at its *wide length* (`cbor::wide_len`): every float
+  engine. It measures the wire form: scene heads, no bodies. A structural
+  change (`Change::Edits`, `Change::Combined`, `Change::Show`; the delta
+  of a combined change counts its edits and its sets) measures the show after it at
+  its *wide length* (`cbor::wide_len`): every float
   in single precision and every key that a default leaves out present.
   The engine keeps that bound. A parameter set changes only values, so it
   cannot make the show encode longer than the bound, and it needs no
@@ -1144,13 +1787,26 @@ are atomics in the plan; the control thread reads them about every 33 ms
   each key to the bound (`NEW_VALUE_BYTES`) and is refused when the bound
   would pass one message. So the snapshot always fits once a change
   commits. A show from before this rule may start above the bound; a set
-  that adds no key still commits there.
-- The show format version is 1. A show section that holds only defaults is
+  that adds no key still commits there. The recall state never counts
+  against a message: it goes by reference (section 8.8, "Recalls"), and
+  each message budgets the 48 bytes of its reference
+  (`RECALL_REF_BYTES`). So the guard measures the whole delta and the whole
+  subscription answer, and a recall of any size passes it as its change
+  does. A full recall of the 128-channel, 48-bus test show (every fader,
+  send level and mute changed, with a ramp) makes a change of 327 KB and a recall state of 289 KB (its undo
+  record and its waiting ends), which a follower fetches in 64 KiB chunks;
+  the recall needs 494 KB of one message, the show's wide length, where it
+  would need 616 KB with the state inline
+  (`a_full_recall_at_the_message_limit_still_syncs_a_follower`).
+- The show format version is 2 (format 1 loads, see "Scenes by
+  reference"). A show section that holds only defaults is
   left out of the document (the AES67 section, key 15, the layers,
   key 16, the DCA and mute groups, keys 17 and 18, the scene pointers,
   key 19, the soft keys, key 20, the generator and talkback, keys 21 and
-  22, the preamps, key 43, a scene's preamp values, scene key 8, and the
-  cue bus monitor keys 2 to 6), so a document written
+  22, the preamps, key 43, the scene data, key 27, a body's preamp
+  values, names and groups, body keys 2 to 4, Cue B, key 25, the Cue B solo of a channel and a
+  bus and the solo-safe switch, strip keys 17 and 18, and the
+  cue bus monitor keys 2 to 12), so a document written
   before the section existed loads unchanged. A change that an
   older document cannot express gets a new format version and a migration
   in `migrate.rs`.
@@ -1180,6 +1836,82 @@ are atomics in the plan; the control thread reads them about every 33 ms
   fsync, rename, fsync of the directory) on its storage thread, 1 s
   (`AUTOSAVE_DELAY`) after the first commit that is not yet saved. Stopping
   an engine flushes the show.
+- `running.show` and the autosave generations are in the *linked form*:
+  the show document without its scene data. Each body and table goes to
+  `scenes/<hash>-<size>.scene` once (`ShowStore::write_autosave`), before
+  the file that names it, so an autosave of a show with 500 full scenes
+  writes about 300 KB, in about 2 ms on the storage thread (the first of a
+  run writes each item, 68 MB, in about 0.4 s). A load reads each item
+  from there and checks it by hash and size. After its first write of a
+  run the storage thread removes each item that no running show,
+  generation or damaged file names. Library shows, uploads and downloads
+  hold their scene data (the document form).
+- Autosave keeps a short history: the first write of a run, and then one
+  write per 10 min (`GENERATION_INTERVAL`), is also a new generation
+  (`autosave/1.show`, the newest, to `autosave/3.show`, `GENERATIONS`).
+  The new generation goes to a temp file first; only then do the older ones
+  move one down, so a failed write loses none. `ShowRequest::Autosaves`
+  lists them, each with the hash of its file, and `LoadAutosave` names
+  the one to load by that hash, not by its number: a rotation between the
+  list and the load cannot load another show. When no generation has the
+  hash, the load fails with `AutosaveGone` and the client lists them again.
+  The cleanup of `scenes/` (once a run) keeps every item that the running
+  show, a generation or a damaged file names, so each generation loads on
+  its own.
+- A running show that does not load at the host's start (a disk fault, a
+  show from a newer build, a stricter rule, a scene body that is missing
+  or does not match its hash) does not stop the start.
+  `ShowStore::recover_running` follows one rule:
+  1. `running.show` loads whole: it runs.
+  2. No `running.show`, no generation and no damaged file: a new data
+     directory; the host makes a new show (section 8.6), with no recovery.
+     A New show of the operator is written as `running.show`, so it never
+     looks like this.
+  3. Else (it does not load, or it is gone: a start that stopped during a
+     recovery leaves it so) it moves aside to
+     `damaged/running-<Unix seconds>.show`, never deleted, and the newest
+     generation that loads whole runs; each generation that does not load
+     moves aside too.
+  4. When none loads whole, the newest file that decodes (the running
+     show, else the newest damaged running show, else a generation) runs
+     with an empty body for each scene whose body or target table is
+     missing or damaged, and a head that says so (counts 0, `stored`
+     empty, so the scope editor shows no stored values): those scenes
+     recall nothing until the operator updates them.
+  5. When none decodes, the host makes a new show.
+  After a recovery the host writes the show that runs as `running.show`,
+  so the next start is case 1. The host report says what happened
+  (`recovery`: why, the generation that runs, where the files are, the
+  scenes that lost their values) until a client dismisses it
+  (`HostRequest::DismissRecovery`); `lambda-engine serve` also prints it.
+- Save, Save as, a show or autosave load, the last chunk of a show upload
+  and the autosave list read or write a whole show, so their file work
+  runs on the storage thread (`control/show_jobs.rs`, `store::Job`): the
+  control thread hands the job over at the request (Save and Save as take
+  the show document, which shares its states' bytes, so the copy is
+  cheap), and a later tick takes the result, commits what it changes (the
+  new ID and name of Save as, the installed show of a load) and answers
+  the request then (`EngineControl::handle_request`). No control step
+  waits for the disk: a test holds every step under 5 ms while a
+  500-scene show saves to a slow disk. A Save that comes while a Save runs
+  waits; when the running one ends, one more Save stores the show as it is
+  then and answers every Save that waited. Other jobs run in order, before
+  a waiting autosave. A client that left loses only its answer; the job
+  still ends, and a load or Save as still commits. A late completion acts
+  only on the show it was asked for: the running show has an instance
+  (`ShowInstance`), new at every install (a load, a new show, a followed
+  snapshot) and at a change of the follow state. Save is bound to its
+  content (the document taken at the request, stored under its own ID);
+  the Saves that wait for a running one, Save as (its commit), a show or
+  autosave load and a scene capture (`scene_jobs`) are bound to their
+  instance: for an instance that no longer runs they change nothing and
+  fail with `ShowChanged`, and the stored copy of such a Save as is
+  removed again. An upload is bound to its own bytes: it never touches
+  the running show. The autosave list changes nothing. Stopping the engine
+  writes every job and the autosave that wait. A request with no request
+  ID (`EngineControl::handle`: the host itself, the offline runner, tests)
+  runs its job at once. Rename still reads and writes its file on the
+  control thread.
 - The show library (`ShowStore`) holds stored shows by ID. Show requests
   list, save, load, upload and download them, and:
   - `New` makes a show with a new ID from a starter, sized from the
@@ -1220,6 +1952,20 @@ are atomics in the plan; the control thread reads them about every 33 ms
     is not a valid preset under its own ID is left out of the list, as in
     the show library. An engine with no store lists and reads the factory
     presets only, and a save fails with `Storage`.
+  - **Preset files** (`PresetFile`, CDDL `preset-file`, format 1): the
+    export of one user preset or of every one, in document form, so a
+    plug-in preset moves with its state. `PresetRequest::Export` builds
+    the file at offset 0 from the store's files, keeps it for the client
+    until its last chunk (a change of the store during the export does
+    not mix two files), and sends it in 64 KiB chunks; at most 32 MiB.
+    `PresetRequest::Import` takes a file in chunks in the client's
+    document upload slot (a show or a preset file at a time, inside
+    `UPLOAD_BYTES`); after the last chunk `PresetFile::load` reads the
+    format first (a newer one is refused, as a show), then every preset,
+    and refuses a factory preset or one that is not valid, so a bad file
+    stores none. Each preset then saves in place of one with the same ID.
+    An import also takes one bare preset document (a store file).
+    Factory presets do not export: every engine has them.
   - Validation refuses a value outside its catalogue range, as for a
     template, and a name that is blank or over 64 bytes. An encoded preset
     in the wire form (states by reference) is at most 960 KiB, so it fits
@@ -1297,6 +2043,8 @@ loop and its inputs. Both applications use it (section 9).
 | `lambda-midi`, `lambda-osc` | normal | The MIDI and OSC workers: input, and feedback to MIDI outputs and OSC subscribers (section 8.5). Each is a hub client. |
 | `lambda-websocket` | normal | The server's single-thread Tokio runtime (section 8.7). |
 | `lambda-driver-<name>-read`, `-write`, `-errors` | normal | One set for each preamp driver process (section 8.10): reads its output into its mailbox, writes its queue to its input, logs its error output. A `-start` thread makes the run copy of the package, hashes it and starts its program; an `-abandon` thread waits for a start that the host left and stops the process that it gives; a `-stop` thread waits for a stopped driver, kills it and reaps it. |
+| `lambda-recorder`, `lambda-player`, `lambda-recordings` | normal | The recorder's writer of a take, the player's reader of a feed, and the listing of the recordings folder (section 8.11). |
+| `lambda-file-transfer` | normal | Desktop app: writes or reads the operator's file of a recording transfer, part by part (section 8.11). |
 | `lambda-driver-disk` | normal | One for the host: lists the preamp driver packages, reads their manifests and hashes the package of a `DriverOn`, so the control thread does no disk I/O for them (section 8.10). |
 
 The pool size defaults to the performance-core count less one on macOS
@@ -1365,6 +2113,17 @@ hold one `ClientHandle`. The control loop owns the `Inbox`.
   the engine in a state where a client, or the engine that follows, cannot
   subscribe. The server answers a response that is larger anyway with
   `Failed(TooLarge)` and keeps the client.
+- `Request::Changes` holds a transaction and parameter sets that act on
+  the show after its edits: a paste, a preset or template recall, a reset.
+  The engine checks the edits and the sets, builds and admits one plan for
+  the show after both, and then commits the edits and the sets as one
+  revision and one delta (`Change::Combined`: edits, then sets; a
+  structural change). A stale base, a model error or a refused admission
+  refuses the whole change, and nothing reaches the audio. So a client
+  never sends the sets of a change apart from its edits, every listener
+  (a client, MIDI, OSC, the engine that follows) applies the whole action
+  or none of it, and a takeover between two revisions never shows half an
+  action. A scene recall commits its edits, sets and pointers the same way.
 - A request from a client without an accepted hello gets
   `Refused(Unauthorized)`. The transport authenticates a client before it
   forwards the hello; in-process clients need no token.
@@ -1445,6 +2204,11 @@ lead thread and then gives the engine's `IoSide` to the clock.
   is ignored while it is the clock. When a device comes back, Refresh
   shows it and a new session (Restart) uses it; the host does not reopen
   by itself.
+- **Virtual channels.** The plan's I/O is always `ENGINE_IO`: the
+  clock's channels below 128, then the player's and the recorder's
+  tracks from 128 (section 8.11). Admission still refuses a patch to a
+  clock channel that the device does not have, and only the clock's
+  channels have I/O rings.
 - The capabilities name the channels of the open device: for JACK, the
   engine's own ports; on Core Audio with extra devices, `"<device name>
   <n>"` for each channel, n from 1 for each device (`ClockInfo::ports`).
@@ -1461,8 +2225,8 @@ lead thread and then gives the engine's `IoSide` to the clock.
 - The AES67 clock has no rate of its own: it runs at the show's rate, with
   1 ms blocks (48 or 96 frames) and 128 inputs and outputs.
 - If the clock does not open, the session runs **clockless** at the show's
-  rate, with the last live block size and I/O channels (or 64 frames and 128
-  channels each way); an AES67 show uses the AES67 format. Clients can
+  rate, with the last live block size (or 64 frames) and `ENGINE_IO`; an
+  AES67 show uses the AES67 block. Clients can
   still edit the show. Admission checks structural caps only. `HostStatus::clock` is `Waiting` with the reason,
   and the host tries the clock again at every check. The parked lead still
   installs plans and applies parameters: control hand-offs wake it without
@@ -1644,7 +2408,8 @@ to the ports that the settings name. A re-plugged device (new port ID) is
 opened again. A missing port shows as `InputStatus::Failed(MissingPort)`
 while the host retries; the one MIDI state of the host report covers the
 inputs and the outputs. The show's MIDI map turns messages into requests:
-`SetParam` sets a number across a range (data 0 to 127, linear; on an FX
+`SetParam` sets a number across a range (data 0 to 127, or 0 to 16383 for
+a 14-bit pitch bend, the fader of a motor fader controller; linear; on an FX
 toggle or choice it rounds to the nearest whole number, so a knob steps
 through the choices), `ToggleMute` and `Toggle` flip a switch, `SetTo`
 sets one value (a switch state, a source side, a tap, a solo state or a
@@ -1653,7 +2418,8 @@ the scenes (`SceneStep`: Go, Next, Previous or Undo, sent as the
 `SceneRequest` of the same name), and `ClearSolo` sends
 `Request::ClearSolo`. The targets include the DCA fader and mute, the mute
 group switch and the cue monitor values. A note on, a control change at 64
-or above and any program change trigger a toggle, a fixed value, a recall,
+or above, a pitch bend at 8192 or above and any program change trigger a
+toggle, a fixed value, a recall,
 a scene step and a clear solo (`MidiMessage::triggers`); a release does
 nothing. The first
 binding of a pattern wins. Go with no next scene and Undo with no recall to
@@ -1669,8 +2435,8 @@ engine. Sending happens on the worker's thread, never on the control
 thread.
 
 - What a binding shows: `SetParam` on a control change or note sends the
-  value scaled back to 0 to 127 (`MidiAction::data`, the inverse of the
-  input scaling); a toggle or a fixed value sends 127 (a note on with
+  value scaled back to 0 to 127, and on a pitch bend to 0 to 16383
+  (`MidiAction::data`, the inverse of the input scaling); a toggle or a fixed value sends 127 (a note on with
   velocity 127) when the parameter has the bound state and 0 (a note off)
   when not. A recall, a scene step, a clear solo, a program change
   pattern and a binding that an earlier binding of the same pattern hides
@@ -1688,10 +2454,81 @@ thread.
 - The worker sends at most one message per binding each 20 ms
   (`feedback::INTERVAL`), always the latest value.
 - A scene recall with a ramp commits the target value of each number (and
-  each mute that turns on) in one delta at the start, with its ramp, and
-  the other switches in a delta when the ramp ends; the steps of the ramp
+  each switch that the recall timing puts at the start, section 6
+  "Recall timing") in one delta at the start, with its ramp, and the
+  other switches in a delta when the ramp ends; the steps of the ramp
   go to the DSP only. So feedback sends the target value at once, and a
   motor fader moves to it at its own speed while the audio ramps.
+
+**Mackie Control surface.** The settings may name one Mackie Control (MCU)
+surface (`SurfaceSettings`, the `surface` file of the data directory): a
+motor fader surface such as a Mackie MCU, a Behringer X-Touch or an iCON in
+Mackie Control mode. It has one main unit and up to 3 extenders (Mackie
+Control XT: 8 strips each, no master section), in their order from left to
+right, so up to 32 faders; each unit has its own MIDI port pair. HUI is not
+supported. Each port belongs to one unit and is not a MIDI map port (the
+settings change refuses that), gets no MIDI learn, and reconnects as the
+other ports do. The MIDI worker runs the
+surface: the input callback copies each message into a fixed packet and
+queues it without waiting (a full queue drops it), and the worker feeds a
+pure state machine (`midi::mackie::Surface`: bytes, the show and the time
+in; requests and bytes out). Its meters come from a second hub client of
+the worker that subscribes to the meters of the strips on the surface, so a
+bank change changes only that subscription.
+
+- Faders: 8 channel faders on each unit and the master (the first main
+  bus, main unit only) on 14-bit
+  pitch bend, on the console taper of the UI (`fader_position`). A move
+  sets the level; the requests of every waiting fader and V-Pot go in one
+  `Request::Set` when the show link is ready. The motor follows the
+  show's deltas (any client, a scene recall, OSC, MIDI), at most once per
+  20 ms per fader. A touched fader gets nothing; after its release, or
+  250 ms after the last move of a fader without touch, it gets the
+  engine's level only if that differs from where the hand left it.
+- Bank: the surface has its own layer and the column on its leftmost
+  strip, apart from every UI; one bank runs across the units, left to
+  right. Its layers are the show's layers at the layer size; a show
+  without layers has three: the channels, the buses that are not main
+  buses and the groups (when it has any). Bank and Channel left and right
+  move 8 and 1 columns, never past the last full bank of all the strips;
+  the eight view buttons pick layers A to H and cursor up and down step
+  through every layer; the two-digit display shows the layer letter. Only
+  the main unit has these buttons, the transport, the soft keys and the
+  displays.
+- Strips: the LCD shows the name, and under it the V-Pot value, the fader
+  level while the fader moves or Flip is on, or (Name/Value) the V-Pot
+  parameter. Mute switches the strip's own mute; its lamp is lit for its
+  own mute and blinks while only a group or solo in place mutes it. Solo
+  switches PFL on Cue A (the cue bus of MIDI and surfaces); Rude Solo is
+  lit while a strip is soloed on Cue A and blinks while solo in place acts
+  on it. Rec does nothing and stays dark by default, because operators
+  expect record arm; the surface setting "Source A/B" (`RecButton`) makes
+  it switch a channel that has a source B patch between A and B (lit on
+  B), and a channel without one does nothing. Select picks the strip as the
+  selected mix. A DCA column has its fader and mute, a mute group column
+  its switch on Mute.
+  Meters: the post-fader peak, as channel pressure (0 dBFS at the top
+  level).
+- V-Pots: pan (Pan/Surround), trim (Track), or the level of each strip's
+  send to the selected mix (Send); a push centres the pan, sets 0 dB trim
+  or switches the send. Flip puts the sends of the selected mix on the
+  faders, as the UI's mix mode: a bus's sends from each strip, or a
+  channel's sends to each bus column; a column without the send reads
+  `no snd`.
+- Scenes and soft keys: Rewind and Fast forward are Previous and Next, Play
+  is Go naming the next scene (whose number the timecode display shows),
+  Undo is Undo. A second Play while a Go waits does nothing, and a Go that
+  the engine answers `NotNext` (another Go moved the next scene) is a press
+  that does nothing, so a double press never recalls two scenes. F1 to F8 press soft keys 1 to 8 (9 to 16 with Shift) as
+  the soft key bar does; a Mix key selects its strip and turns Flip on.
+- Link: the host sends the device query to each unit every 2 s (the XT
+  device IDs for an extender) and answers a Logic Control unit's
+  challenge. The host report's `surface` has the state of each unit, left
+  to right: `Connected` while the unit answers within 6 s (or, if it never
+  answered, once it sent anything), `NoAnswer`, or `PortLost` with the
+  port name. When a
+  port opens again, or the unit answers after a silence, the host sends
+  every fader, lamp, ring and display again.
 
 **MIDI learn.** The inputs also feed a learn queue of at most 64 messages
 (`LEARN_CAPACITY`); newer messages are dropped while the queue is full.
@@ -1773,6 +2610,8 @@ directory for Quanta Systems / Lambda (from the `directories` crate:
 | --- | --- | --- |
 | `settings` | Host settings, CBOR, version 9 | `Settings`, `HostRequest::Change` |
 | `shows/running.show` | The running show | autosave |
+| `shows/autosave/<n>.show` | The last 3 autosave generations, 1 the newest (section 6) | autosave |
+| `shows/damaged/<name>-<seconds>.show` | Running show files and generations that did not load at a start; never deleted | host |
 | `shows/shows/<show-id>.show` | The show library | `ShowStore` |
 | `shows/presets/<preset-id>.preset` | User presets, one preset document each (section 6). Factory presets are not files. | `PresetStore` |
 | `calibration/<rate>-<block>-<workers>.cbor` | Measured cost tables. A table from another machine is ignored. | host |
@@ -1785,6 +2624,8 @@ directory for Quanta Systems / Lambda (from the `directories` crate:
 | `tunnel/` | Tunnel device state and the `endpoints` ID file | Tunnel |
 | `preamps` | The preamp targets that this engine owns, CBOR, version 1 (section 8.10) | `Settings`, `HostRequest::Change` |
 | `drivers` | The preamp drivers that are on (with the package hash) or have setting values, CBOR `[1, [* driver-setting]]` (section 8.10) | `Settings`, `HostRequest::Change` |
+| `surface` | The Mackie Control surface: its units and what Rec does, CBOR `[2, ? surface-settings]`; version 1 (one port pair) loads as a main unit with Rec off (section 8.5) | `Settings`, `HostRequest::Change` |
+| `recordings/` | The recorder's takes (`take-NNN.wav`) and the files that the player plays; `.<name>.<id>.part` while an upload runs (section 8.11) | recorder, uploads, the operator |
 | `preamp-drivers/<name>/` | One preamp driver package: `driver.json` and its program (section 8.10) | the operator |
 | `preamp-driver-state/<name>/` | A preamp driver's own files, outside its package | the driver |
 | `preamp-driver-run/<name>/` | A preamp driver's run copy of its package, made and hashed at each start; the driver runs from it | the host |
@@ -1825,6 +2666,15 @@ engine operator reads; after that it uses a stored bearer token and pins
 the certificate. The server advertises `_lambda._tcp.local.` over DNS-SD.
 Each authenticated session is one hub client. The server does not touch
 audio. [remote-control.md](remote-control.md) is the full contract.
+
+Each paired client has an access, stored with its token: full, the mix of
+some buses, or view only. The server checks every request of a session
+against it (`Access::allows`, one exhaustive classification of every
+request, edit and parameter) before the request reaches the hub, and
+answers a refused one itself. The local UI, MIDI and OSC have full access.
+The control loop answers requests about the paired clients
+(`HostRequest::Clients`) through the server's client list, which the hub
+holds while the server runs.
 
 `ServerConfig::pairing` lets remote requests make a code. A service has no
 operator who reads a prompt, so `Server::listen_local` also listens on the
@@ -1873,15 +2723,23 @@ switch.
 
 **Follow.** The engine that follows is a paired remote client of the engine
 in control: a `lambda-client` `Connection` with the credentials in
-`peer-client/`. On each new link it says hello. It subscribes with a
+`peer-client/`. On each new link it says hello. Two engines of different
+pre-release builds refuse each other at the hello (`docs/remote-control.md`,
+"Versions"): the follower reports `Link` with "the two engines are different
+versions; update both to the same version" until a hello passes. It subscribes with a
 snapshot (no meters, no telemetry) only while the other engine's host
 report says that it is in control, and it stops applying changes when a
 report says otherwise. So two engines never follow each other. It applies
 the snapshot and each delta to its own engine with `EngineControl::follow`,
-with admission as for a client's edit. The snapshot and the deltas name
+with admission as for a client's edit, as it came: no gang fan-out, no solo
+rule and no undo-record edit of its own (the engine in control put them in
+the delta), and each delta as one revision of its own, so a
+`Change::Combined` is one admission and one commit here too. The snapshot and the deltas name
 plug-in states by reference (section 6). Before it applies a change, the
 follower fetches each state that the change names and its engine does not
-have (`EngineControl::missing_states`), by hash in 64 KiB chunks
+have (`EngineControl::missing_states`: plug-in states, scene bodies,
+and the target table of each body once the body is there), by hash in
+64 KiB chunks
 (`GetState`, one request at a time), checks the hash and size and puts it
 in its engine's store (`put_state`), which keeps it until the change
 commits (section 6): a snapshot may name more states than the recent
@@ -1902,20 +2760,97 @@ After each change of its state, it sends `PeerRequest::Status` on the same
 link: the run and revision that its show is at, and why it is not ready.
 The host sends its report at once when the role's report changes.
 
+**What a follower changes.** Nothing in its show: only the deltas and
+snapshots of the engine in control change it. The role tells the engine at
+each pass (`EngineControl::set_following`), before its next tick. At the
+start of a follow the engine drops the work of its own changes (the recall
+ends that wait, the undo record, the holders of talkback and solos; the
+snapshot's recall state replaces them, see "Recalls"), and a
+show load or Save as that ends after it changes nothing
+(`Failed(NotInControl)`; the copy that the Save as stored goes, as for a
+Save as whose show no longer runs). While it follows, a tick commits no set of its
+own, and a plug-in's own news does not become a change: a value that the
+plug-in instance here reports (its window, or a read after a start) and
+that differs from the show's goes back to the plug-in as the show has it;
+one that the show does not hold yet is dropped, as the delta of the engine
+in control brings that engine's value; a state saved when a window closes
+here goes back to the show's state, and `PluginRequest::State` answers the
+show's state. So the two shows stay equal and the audio here plays the
+show of the engine in control.
+
+**Recalls.** A ramped recall keeps state outside the show: the end of its
+ramp (the sets that change when it ends, its scene, when it is due), the
+strips that glide to a new membership or hold their mute, and the undo
+record. The engine in control is the one source of truth for it. One
+place makes its wire form (`EngineControl::recall_state`, in `commit`),
+from the queue as it is after the change: the recall updates its ends,
+glides, holds and undo record before its commit and puts them back if
+the commit is refused, and two ends due in one tick commit one at a time,
+each naming the ends still to come. The whole recall state
+(`RecallState`, CDDL `recall-state`) goes by reference: its bytes go into
+the engine's state store, and a delta (key 2) or a subscription's answer
+(key 2) names them, as a scene body is named; the follower fetches them
+before the change applies (`missing_states`), so a follower that is
+synced has them and "the follower has the recall state" is part of being
+synced (`NotReady::States` while it waits). A delta names it after each
+change that starts or ends a recall, also an end that set nothing (a
+`Change::Sets` with no set), and after each whole show (a Save as keeps a
+running recall: the follower takes the show, then the state); a whole
+show's state and a subscription's answer also hold the values that ramp
+now, as the show holds only their targets. The engine that follows takes
+it in place of its own, with the change: a whole show installs with it
+(section 6, "acting state"); another change meets it before it applies,
+so the change's gains meet its holds, and a refused change puts the
+follower's own state back. After a commit, each strip that held or glided
+before and no longer holds as it did gets its acting fader and mute, as the
+engine in control sent them when it ended those holds. It does not rebuild the state from the change: the
+end sets come from the scene body and the ramps at the time of the recall,
+which the delta does not hold. The clock: each time in the state counts
+from when the engine in control made the message (its commit, or the
+answer), and the follower counts it from when the message came, on its own
+monotonic clock. So the follower runs at most the link delay behind: an end
+6 s into a 10 s ramp is due 4 s after the follower got the state. While it
+follows, the engine runs the glides and holds on its own audio but applies
+no due end: the delta of the end from the engine in control ends it (its
+sets end the waiting ones, and its state replaces the rest). When it takes
+over, at a takeover or a hand-over, a due end applies at its next tick and
+the others at their time, and Undo takes back the last recall of the other
+engine. The hold rule and the acting-state writer (section 6, "Mute
+holds") run the same way on both engines. A client other than a follower
+may ignore the state; a delta that replays from the history names the
+state as it was at its commit, if the store still has it.
+
 **Ready.** An engine that follows is ready when all of these are true. The
 host report gives each one that is false (`not-ready`):
 
 1. The link is open and the show is that of the engine in control: a
-   snapshot, every plug-in state that it names (checked by hash), then
+   snapshot, every plug-in state and scene body (and its table) that it
+   names (checked by hash), then
    contiguous deltas, each applied after the states that it names. A
    change that waits for a state does not count (`NotReady::States`): the
    follower's status names only the revision up to which it applied every
    change, so the engine in control releases control only after the
    follower has the states of every edit.
 2. The same inventory: the capabilities of the engine in control give the
-   same FX kinds that run (not placeholders). Plugin FX adds the plug-in
-   inventory to `same_inventory`. The plug-in states are in the follower's
-   store (1), so a takeover loses none.
+   same FX kinds that run (not placeholders; `not-ready` 3). Each plug-in
+   of the show loads here as there: every 2 s (`PLUGIN_CHECK`) the
+   follower reads its own catalogue and, over its link, that of the engine
+   in control (`PluginRequest::Catalog`, so no new message carries it). By
+   the catalogue rule (the same reference, else the same class and
+   platform), for each plug-in in an insert of the show: one that neither
+   engine has is no reason (both pass dry audio); one that only the
+   engine in control has is `PluginMissing`; one that only this engine
+   has is `PluginOnlyHere` (a takeover would make that insert wet); one
+   at another version is `PluginVersion`; and one on both whose rack here
+   is not `Running` (it starts or recovers, or plays its fallback:
+   quarantine, a failed worker, no runtime) is `PluginFallback`, each by
+   the plug-in's name, as the Setup screen shows it. Until the other
+   catalogue came, a show with plug-ins is `Syncing`. The rack state of
+   the engine in control is no reason: when it passes dry audio and this
+   engine would not, a takeover is the repair, and that engine's own host
+   report shows its rack in fallback to its operator. Its declared
+   latency is the show's reserve, the same on both. The plug-in states are
+   in the follower's store (1), so a takeover loses none.
 3. The same latency for every alignment group: the declared latency
    (`not-ready` 4), then each group's latency in the capabilities
    (`not-ready` 16, the first group that differs).
@@ -2015,9 +2950,59 @@ to select the other side (`ProtectSelect`, Tunnel ROUTE-92) and answers
 `ProtectSwitch`, as above. A `ProtectSelect` from elsewhere (for example,
 another master client) is a forced switch and follows the same rules.
 
+**Promotion.** At a takeover or a hand-over, every client of the engine
+that was in control is gone for the engine that takes control: it never
+saw their links, and cannot tell whose talkback or solo a switch was. So
+what only a client could release goes to a safe state, as for a client
+that detached (`EngineControl::set_following(false)`): at its next tick the
+engine commits talkback off and every solo off on a cue bus whose solo in
+place is armed (such a solo mutes the mix); solo in place stays armed. The
+engine that gave up control does the same for its own clients when it
+starts to follow (it drops their holds; its next delta from the new engine
+in control turns them off). A client that connects to the new engine sees
+that state: its Talk button shows off. The rest, decided one by one:
+
+| Held in memory | At promotion |
+| --- | --- |
+| Talkback that a client or a surface turned on | off (above) |
+| Solos on a cue bus with solo in place armed | off (above) |
+| Solos on any other cue bus | stay: they only feed that cue output; a client sees and clears them |
+| The generator | stays as the show has it: it is show state that any client may turn off, and the audience heard it on the engine before; the top bar shows it |
+| Solo in place armed, the cue dim, the cue idle source, the virtual soundcheck | show state: they stay, replicated; the top bar shows the armed ones |
+| Dim on talkback | follows talkback: off |
+| Key listen | each client's subscription: off until a client of the new engine asks for it |
+| A surface lock, the personal mix view, the cue bus choice | each client's own state, on the client: no change |
+| A recall that runs | the replicated recall state ends it here ("Recalls") |
+| The recall fault notice | only on the engine where the recall ran: it does not move |
+| Uploads in progress | on the engine they went to: a client starts again at offset 0 on the new engine |
+| Storage jobs | bound to their show instance: promotion starts a new one, so a late job changes nothing and fails (`ShowChanged`, or `NotInControl` on the engine that follows; a stored Save as copy goes) |
+| The Mackie surface, MIDI learn, OSC feedback | each host's own: the surface of the new host shows its show from its own state; a learn that ran on the old host ends |
+| The player and a running recording | each host's own: see "Protection limits" |
+
+**Protection limits.** The player and the recorder are each host's own: a
+follower does not play the file of the leader's player and does not record
+its take. So while the running show reads player tracks now (a channel whose
+active source is patched to a Play track: a source B patch of a channel
+on source A does not count until virtual soundcheck or the operator
+switches it to B; a cue bus's external input that is on; talkback with a
+bus to open into; a tie line) and
+the player of the engine in control holds a file, its redundancy report
+carries `ProtectionLimit::Playback` with the first use by name ("Playback
+is not protected: Play 1-2 feeds Walk-in"), and while a recording runs
+there, `ProtectionLimit::Recording` ("Recording is not protected:
+take-007.wav stops at a takeover"; redundancy-report key 6). The engine
+that follows repeats the limits of the engine in control in its own
+report. The UI shows each limit in the redundancy notice next to the
+readiness, so the hand-over action names it before the operator uses it,
+and in the top bar's safety states while it holds. A limit is a warning
+beside "ready", never a not-ready reason: a follower that is not ready
+withholds its flows and refuses a deliberate claim, and a takeover on a
+fault must still happen, also for a show that plays a file. A shared or
+synchronised player is out of scope.
+
 **Edits.** While the engine follows, the control loop answers each
-transaction, parameter set, scene request, show load, new show, save as and
-library rename (a rename renames the running show when it has the ID) with
+transaction, parameter set, combined change, scene request, show load, new
+show, save as and library rename (a rename renames the running show when it has the ID) with
 `Failure::NotInControl`. Subscriptions, the other show requests (list,
 save, upload, download, delete) and preset requests work, so a client can
 watch it. Preset requests never change the running show. The MIDI and OSC inputs are hub clients, so they get
@@ -3123,6 +4108,226 @@ clock; the other backends stay as they are. The tests run it
 against a simulated Phonon on `tunnel-device`'s simulated product channel
 (`tests/phonon_draft_sim.rs`).
 
+### 8.11 Recorder and player
+
+The host has a recorder and a player (`lambda_host::recorder`), so walk-in
+music, a board mix and a virtual soundcheck need no other machine. They
+are **virtual devices in the patch**, not a new kind of patch entry:
+
+- **Channel numbers.** Every session's plan has `ENGINE_IO`: the
+  clock's channels below `VIRTUAL_BASE` (128, the model constant; a clock
+  has at most 128 each way), then 64 player tracks as inputs 128 to 191
+  and 64 recorder tracks as outputs 128 to 191. The numbers are fixed, so
+  a patch to "Rec 1" (output 128) never moves to a device output when the
+  device changes.
+- **Admission and copies.** The engine takes the clock's own channels
+  from the backend of the show's clock (`cost::clock_io`; without it, the
+  plan's channels below 128). Admission refuses a patch below 128 outside
+  them with `Limit::IoChannels`, the clock's count as `available`, as
+  without virtual devices; a patch from 128 counts against 191. The
+  runtime has I/O rings for the clock's channels only, so the I/O side
+  and the lead copy no channel that the device does not have. The virtual
+  channels have no ring: the lead copies them in and out of the plan
+  itself (`Lead::set_virtual`), and only those in use: the player tracks
+  that the loaded file has and the patch reads (the control thread gives
+  the highest one to the real-time side at each pass), and the recorder
+  tracks of the take that runs. A player track that stops being in use
+  goes silent in the plan once. A new show's starter (`NewShow`) is sized
+  from the clock's channels.
+- **Patch.** The operator patches a bus, the cue bus, a direct output
+  at any tap or a tie line (an input straight, section 5) to recorder
+  tracks with `PatchOutput`, and recorder tracks
+  to channel sources A or B with `PatchInput`. A multitrack virtual
+  soundcheck is: tie lines from the channels' A inputs to Rec 1 to N for
+  the take, the take in the player, source B of each channel on its Play
+  track, then Start of the virtual soundcheck (below). A tie line, a cue bus's external input and
+  the talkback input can take Play tracks too; the player feeds the
+  highest Play track that any of them reads.
+- **The DSP lead.** `Lead::set_virtual` gives the lead a `VirtualIo`
+  (lambda-engine `runtime`). In each block the lead takes the virtual
+  inputs that are in use into the plan after the ring inputs, and gives
+  the virtual outputs that are in use to it after the block, also a block
+  that full output rings drop. It is real-time code (section 4). The
+  host's `Virtual` copies the player's block from a ring of interleaved
+  frames into its planar inputs, and its planar outputs into the
+  recorder's ring. A full recorder ring drops the block and counts its
+  frames (`Recording::dropped`); an empty player ring plays silence and
+  counts an underrun. Neither waits. A take (a recording) and a feed (a
+  file from a frame) come to the real-time side through a hand-off ring
+  and go back through another when they end, so it frees nothing. The
+  player fades over 5 ms at a play, a pause, a locate and an unload.
+- **Disk threads.** `lambda-recorder` (one per take) empties the ring
+  every 20 ms and writes the file; `lambda-player` (one per feed) fills
+  its ring (1 s) from the file; `lambda-recordings` lists the folder and
+  the free space at the host's start, after each take, every 2 s while a
+  take runs, and at a `Refresh` request; so an idle recorder sends no
+  state; `lambda-recordings-io` does the file jobs in order: the parts of
+  downloads and uploads, the check and the move of a finished upload,
+  deletes and renames, and answers each through the control loop. A
+  recording's ring holds 2 s of its tracks. The control thread does no
+  file I/O for the recorder.
+- **Names.** The control thread hands out every new name of the folder,
+  from one list of the names in use (`Recorder::names`): the files of the
+  folder, the take that runs and the bases of the running and the waiting
+  recording, the uploads, both names of each queued delete or rename, and
+  the names just written (a take that closed, an upload that joined the
+  folder, both names of a delete or rename that answered), each until a
+  listing read after it was written comes: the listing requests are
+  numbered, and a listing that was already running does not free a name.
+  A recording takes `take-NNN`, one past the highest take number of that
+  list; a new file, an upload or a rename may not take a name of the
+  list, nor the take number of the running or waiting recording, except
+  that recording's own next part. A file joins the folder
+  only by a move that never replaces a file (`renameat2` with
+  `RENAME_NOREPLACE` on Linux, `renamex_np` on macOS), and a take file
+  opens with `create_new`, so neither path replaces the other.
+- **Files.** `recordings/take-NNN.wav` in the data directory, the next
+  free number. 24-bit integer or 32-bit float, at the engine rate,
+  `WAVE_FORMAT_EXTENSIBLE` for more than two tracks. The header has a
+  fixed length with a 28-byte `JUNK` chunk; the writer writes it again
+  with the sizes and syncs the data every second, so a file that loses
+  power reads to its last second. Past 4 GiB the header becomes RF64
+  (`ds64`, EBU Tech 3306) in place; the file is not split. At its end a
+  take that lost frames gets a `lost` chunk with their count, which the
+  listing reads, so a finished file keeps its loss. The player reads 16,
+  24 and 32-bit integer and 32-bit float WAV and RF64, and FLAC
+  (`claxon`). The WAV reader takes any bytes: it reads fixed fields only,
+  checks each chunk against the file length, skips other chunks by a
+  seek and the pad byte of an odd size, and cuts a data size to what the
+  file holds; so a hostile file costs no memory and the scan ends. A
+  float sample that is not finite plays as 0. FLAC has no seek here: a
+  locate decodes from the start. A file may change between the listing
+  and its use: the reader takes the facts of the file that it opens
+  (another format is refused; a shorter file starts at most at its new
+  end and ends early), and every length and position from a file is
+  computed with checked or saturating arithmetic.
+- **Disk space.** A take does not start with less than 1 GiB free
+  (`RECORDER_RESERVE_BYTES`), and the writer stops it there; the state
+  gives the free bytes, and clients show the time left for the chosen
+  track count and format.
+- **Rates.** A file at another rate than the engine (8 to 384 kHz) plays
+  resampled on its reader thread, never in the real-time path: `rubato`'s
+  asynchronous sinc resampler with its default filter (256 taps, a
+  Blackman-Harris window, an automatic cutoff, cubic interpolation of 128
+  phases). The reader drops the resampler's delay at the start and
+  flushes it at the end, so a file starts at its start. A feed is one
+  pass of the file: its reader stops at the end, and only the loop's
+  hand-over makes a file repeat, so Loop off lets the pass that plays
+  finish, nothing after it plays, and the position follows the audio.
+  When the reader of a feed read the whole file with Loop on, the control
+  thread hands over a next pass by one rule over named states
+  (`LoopState`: reading, read done, ended, staged, ready, handed over,
+  took over; `loop_action`). It stages a next pass from the start, gives
+  it to the real-time side only when its reader filled it, and the
+  real-time side takes it over in the block where the feed plays its last
+  frame, at the next frame, with no silent frame. Loop off withdraws a
+  staged or handed-over pass; a locate, an unload or a session restart
+  withdraws it in any state. The start and the withdraw of a handed-over
+  pass are one atomic decision (`FeedStats::pass`: waiting, then started
+  or withdrawn, whichever comes first). Every request first adopts a pass
+  that the real-time side started, so it acts on the pass that plays;
+  a withdraw that comes after the start fails and adopts the pass, which
+  plays to its own end. When Loop comes on after the feed's last
+  block, the file plays again from its start with the 5 ms fade. The player counts
+  its length and position at the engine rate; a new session at another
+  rate rescales them. A take is always at the engine rate.
+- **Sessions.** The recorder lives as long as the host. A session with a
+  clock attaches a new real-time side; the end of a session ends the take
+  that runs (its writer closes the file) and pauses the player at its
+  position. A recording that the operator did not stop goes on: the next
+  session with a clock at the same rate starts its next part at once,
+  `take-NNN-2.wav` and on, and the state names the gap
+  (`RecorderState::gaps`: the file that stopped, the file that goes on,
+  and the time between their last and first frames, about). At another
+  rate the recording stops, and the notice says both rates. Clients show
+  each gap in a banner on every screen until the next Record. Without a
+  clock nothing records or plays, and Record is refused; a recording
+  that waits goes on when the clock comes back.
+- **Protocol.** `HostRequest::Recorder` (record, stop, load, play, pause,
+  locate, loop, refresh) answers `Done` or `HostRefused`; the host sends
+  `EngineMessage::Recorder` with the `RecorderState` (the take with its
+  time, levels and lost frames, the player with its position, the files,
+  the free bytes and the last failure) to every client after its host
+  report, at each change, and five times a second while something runs.
+  So every client sees the same state (`docs/remote-control.md`,
+  "Recorder and player").
+- **File transfer.** `Download` gives a file of the folder in parts of
+  at most 64 KiB, one per request (refused while it records). `Upload`
+  takes a WAV or FLAC file in parts in order into `.<name>.<id>.part` beside
+  the files; after its last part the file worker checks that the player
+  plays it and moves it into the folder, never over a file. Each upload
+  belongs to its client and has its own ID and part file
+  (`.<name>.<id>.part`): another client's upload of the same name is
+  refused, one client may start its own again at offset 0 (the answers of
+  the earlier upload's queued parts do not touch the new one), the offset
+  arithmetic is checked, and an upload with no part for 60 s ends and its
+  part file goes. Every check of a restart's first part (its length
+  against its declared size, the name and its kind, the free space) comes
+  before anything changes: a refused restart leaves the earlier upload
+  and every record as they were, and no record stays for a refused part;
+  an accepted one removes the earlier part file through the ordered file
+  worker, after its queued parts; while its
+  last part is with the worker, a restart is refused until it answers. A
+  part file goes once, with the upload's record: at a restart, an expiry
+  (also of a client that went or gave up), a failed part or final check
+  (the worker leaves the file, the control thread removes it), and at the
+  next start after a stop of the host. A name that a queued delete or rename changes takes no
+  other request (load, download, delete, rename, upload, take) until the
+  worker answers. A plain `.wav` or `.flac` name only, and not with less
+  than 1 GiB free after it. Part files that a stop of the host cut short
+  go at the next start. `Delete` and
+  `Rename` refuse the file in the player and the file that records. On
+  the client, `FileLink` moves a file in parts (`create`, `append`,
+  `choose`, `read`): the desktop app writes each part to the chosen file
+  and reads each part from it on a thread, so no file sits in memory. A
+  browser reads an upload in parts (`Blob.slice`), but has no common way
+  to stream a download to a file: it holds the download in memory and
+  saves it at the end, so it takes files up to 512 MiB and says so. A
+  view-only client may download.
+
+- **Virtual soundcheck.** A mode of the show (`Show::soundcheck`, show
+  key 28), so every client sees it in the snapshot and the deltas, also
+  after a reconnect. `Request::Soundcheck(true, patches)` starts it with
+  the B patch of each channel that the panel showed and the number of
+  inputs that the channel takes (`Show::soundcheck_preview`); when the
+  engine's own list differs (another client patched a B source, to another
+  input too, made the channel stereo or mono, or changed Stay live since), it answers `Failed(PatchChanged)` and changes
+  nothing. Else the engine makes one `Change::Combined` from the running show
+  (`Show::soundcheck_start`) with `Edit::SetSoundcheck` holding every
+  channel's source from just before, and the sets that put each channel
+  with a B patch that does not stay live (`Edit::SetStaysLive`, kept in
+  the show) on source B. `Request::Soundcheck(false, [])` returns to live in
+  the same way (`Show::soundcheck_return`): each kept source back, also
+  over a change by hand, so a channel that was on B stays on B; a channel
+  added during the mode keeps its source. The source switches crossfade
+  as every source switch does. Both answer `Committed`, and need full
+  access. While the mode is on, a scene recall leaves every channel's
+  source as it is (`Show::plan_recall`), so no recall brings a live
+  microphone back to playback or playback over a microphone; a scene
+  stored in the mode stores the kept source (`Show::capture`). The hold
+  covers every path but the operator's own switch of a channel (also a
+  Mackie Rec button in Source mode, which is that switch) and Return to
+  live: the start and end sets of a recall and its Undo
+  (`Show::plan_recall`), a cue list Go (a recall), the scene actions
+  (`Show::scene_action_sets`), and the end of a ramped recall that started
+  before the mode: Start drops its waiting source switches, the end holds
+  them again (`Show::soundcheck_holds`), and the host report's recall
+  fault names them, so the notice says what did not switch. A gang links
+  no source. An engine that follows applies the leader's changes as they
+  came, so it holds what the leader held. "All channels to A or B" is one
+  request, `Request::AllSources(side)`, that the UI soft key and the
+  Mackie soft key send and that a scene action runs: the engine resolves
+  it when it commits with `Show::all_to`, so a client's older copy of the
+  show cannot decide it. It skips a channel with no patch on that side and
+  a channel that stays live, and answers `Failed(Soundcheck)` during the
+  mode. An engine
+  start (also a new session of the host) and a show load end the mode
+  with no commit (`Show::end_soundcheck`): a restart may come with nobody
+  at the console, and live inputs are the safe state. A show that the
+  engine in control sends to a follower keeps the mode, so the follower
+  stays equal. A Mackie surface key for it only returns to live: a
+  surface has no panel to start from.
+
 ## 9. Applications
 
 **Desktop (`apps/lambda`).** One process runs the `Host`, the `Server` and
@@ -3236,8 +4441,9 @@ a unit file and a README; it needs the glibc version that the README names.
   its own only while its bus is one, so old shows keep their parameter
   lists and scenes. An edit that takes a channel's position values away
   (its last surround send, the bus, the bus format, the object or the
-  renderer) also removes their scene values, MIDI bindings and soft keys
-  in the same transaction (`Show::apply`); the channel keeps the values.
+  renderer) also removes their MIDI bindings and soft keys in the same
+  transaction (`Show::apply`; scene bodies keep the values and a recall
+  skips them, section 6); the channel keeps the values.
   Before 16 November 2026 such an edit failed validation when a scene or
   a binding held one (review of E1). Presets and templates hold no
   position values, and OSC stores no map (an address resolves when it
@@ -3398,7 +4604,8 @@ a unit file and a README; it needs the glibc version that the README names.
   adds a solo mode (additive or exclusive, show state, not in scenes),
   dim with its level, mono and a PFL trim (parameters, not in scenes).
   Not done: DCA spill, soft keys, solo in place (decided against on
-  3 October), a second cue bus, talkback, listen points.
+  3 October; reversed and done on 25 November, below), a second cue bus
+  (done 25 November), talkback, listen points.
 - The signal generator and talkback (10 November 2026, plan P7 "Signals",
   section 5). The generator's top level is −18 dBFS for every kind,
   because pink noise peaks 15.1 dB over its RMS (measured over the noise
@@ -3452,9 +4659,11 @@ a unit file and a README; it needs the glibc version that the README names.
   section 6): a state is at most 16 MiB, the snapshot stays one message of
   at most 1 MiB, and the engine refuses a change after which it would not
   (`Limit::Message`, section 8.2). The other choice, a chunked snapshot,
-  sends every state to every client at each connect. Not done: the
-  running show's file is written whole at each autosave (a store of states
-  by hash beside it would write each state once); a preset list reads each
+  sends every state to every client at each connect. Scenes use the same
+  design (25 November 2026, section 6, "Scenes by reference"), and their
+  bodies are written once by hash beside the running show's file. Not
+  done: plug-in states are still written whole at each autosave (the same
+  store beside the file would write each once); a preset list reads each
   preset file whole. A show list reads only the start of each file
   (14 November 2026). On Linux the host runs racks through the plug-in
   supervisor (section 8.9) and gives them to each session.
@@ -3763,7 +4972,21 @@ a unit file and a README; it needs the glibc version that the README names.
   on the DT come from disassembly and were never tried on a box); and any
   run on macOS (the code uses the standard library only, but nothing of
   it was built or run there).
+- Monitoring (25 November 2026, the council review against Avantis and
+  eMotion LV1): two cue buses, solo in place, a cue output delay, an
+  external cue input and input priority (section 5, "Cue buses"). The
+  review found that one shared cue made two operators fight over solo.
+  Solo in place reverses the decision of 3 October: it is a switch that
+  the operator arms, it shows a warning on every screen, and it never
+  stores in scenes. Kept out: more than two cue buses, cue tap selection
+  (PFL and AFL stay the taps), talkback routing presets, a separate
+  alignment per cue bus, solo in place on a bus solo, and a cue bus that
+  runs with a solo but no output (an engine computes a cue bus only while
+  an output plays it, so its meter reads silence until then). Access: a
+  Mix client still has no solo, also not on Cue B; a monitor engineer who
+  solos needs full access.
 - Presets (9 November 2026, plan P3 item 3f): presets live in the engine's
+
   data directory, not in the show, so every show on that engine has them,
   with export (`Get`) and import (`Save`) of one CBOR document. A recall
   copies values into the show, so a show is complete without them. Factory

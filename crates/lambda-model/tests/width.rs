@@ -9,8 +9,8 @@ mod example;
 use lambda_model::{
     Bus, BusId, BusParam, BusPreset, BusProfile, BusSend, Channel, ChannelId, ChannelParam,
     DirectTap, Edit, IoChannel, MidiAction, MidiBinding, MidiChannel, MidiMessage, MidiPattern,
-    ModelError, ObjectRef, OutputPatch, OutputSource, ParamRef, Ramp, RecallScope, Scene, SceneId,
-    Setting, StereoMode, StripRef, Tap, U7, Width,
+    ModelError, ObjectRef, OutputPatch, OutputSource, ParamRef, Ramp, RecallScope, SceneId,
+    StereoMode, StripRef, Tap, U7, Width,
 };
 use uuid::Uuid;
 
@@ -92,25 +92,27 @@ fn a_width_change_keeps_the_strip_and_every_reference_to_it() {
     assert_eq!(show, original);
 }
 
-/// To mono, the right polarity goes back to off, and scene values that
-/// store it go; every other stored value stays. (The MIDI map cannot bind
-/// a switch, so no binding names the right polarity.)
+/// To mono, the right polarity goes back to off. A scene body keeps the
+/// values that store it, and a recall skips them. (The MIDI map cannot
+/// bind a switch, so no binding names the right polarity.)
 #[test]
 fn going_to_mono_removes_the_stereo_only_values() {
     let mut show = example_show();
     let strip = StripRef::Channel(KICK);
     show.apply(&[set_width(strip, Width::Stereo)]).unwrap();
     show.channels[0].invert[1] = true;
-    let scene = Scene::capture(
-        &show,
-        SceneId(Uuid::from_u128(0x42)),
-        2,
-        "Stereo kick",
-        Ramp::ZERO,
-        RecallScope::everything(),
-    );
+    let scene = show
+        .capture_scene(
+            SceneId(Uuid::from_u128(0x42)),
+            2,
+            "Stereo kick",
+            Ramp::ZERO,
+            RecallScope::everything(),
+        )
+        .unwrap();
     let right = ParamRef::Channel(KICK, ChannelParam::InvertRight);
-    assert!(scene.values.iter().any(|setting| setting.target == right));
+    let body = show.scene_content(&scene).unwrap();
+    assert!(body.values.iter().any(|setting| setting.target == right));
     show.apply(&[Edit::PutScene(scene.clone())]).unwrap();
 
     show.apply(&[set_width(strip, Width::Mono)]).unwrap();
@@ -120,11 +122,12 @@ fn going_to_mono_removes_the_stereo_only_values() {
         ParamRef::Channel(KICK, ChannelParam::StereoMode),
         ParamRef::Channel(KICK, ChannelParam::StereoWidth),
     ];
-    let kept: Vec<Setting> = (scene.values.iter())
-        .filter(|setting| !stereo_only.contains(&setting.target))
-        .copied()
-        .collect();
-    assert_eq!(show.scene(scene.id).unwrap().values, kept);
+    let plan = show.plan_recall(&scene, &body);
+    assert!(
+        (plan.start.iter().chain(&plan.end)).all(|set| !stereo_only.contains(&set.target)),
+        "a recall skips the stereo-only values"
+    );
+    assert_eq!(show.scene(scene.id).unwrap().body, scene.body);
     assert_eq!(
         show.param(&right),
         Err(ModelError::NoSuchParam(right)),
@@ -134,8 +137,8 @@ fn going_to_mono_removes_the_stereo_only_values() {
 
 /// The stereo mode and width of a channel, and the right polarity and
 /// follow pan of a bus, exist only at stereo. Going to mono sets each back
-/// to its default and removes the scene values and the MIDI binding that
-/// name them, so the show stays valid.
+/// to its default and removes the MIDI binding that names them, so the
+/// show stays valid. A scene body keeps them; a recall skips them.
 #[test]
 fn going_to_mono_resets_the_stereo_image_and_the_bus_stereo_values() {
     let mut show = example_show();
@@ -169,16 +172,18 @@ fn going_to_mono_resets_the_stereo_image_and_the_bus_stereo_values() {
             max: 100.0,
         },
     });
-    let scene = Scene::capture(
-        &show,
-        SceneId(Uuid::from_u128(0x43)),
-        3,
-        "Stereo image",
-        Ramp::ZERO,
-        RecallScope::everything(),
-    );
+    let scene = show
+        .capture_scene(
+            SceneId(Uuid::from_u128(0x43)),
+            3,
+            "Stereo image",
+            Ramp::ZERO,
+            RecallScope::everything(),
+        )
+        .unwrap();
+    let body = show.scene_content(&scene).unwrap();
     for target in stereo_only {
-        assert!(scene.values.iter().any(|setting| setting.target == target));
+        assert!(body.values.iter().any(|setting| setting.target == target));
     }
     show.apply(&[Edit::PutScene(scene.clone())]).unwrap();
     show.validate().unwrap();
@@ -193,9 +198,9 @@ fn going_to_mono_resets_the_stereo_image_and_the_bus_stereo_values() {
     let bus = show.bus(MAIN).unwrap();
     assert_eq!(bus.invert, [false, false]);
     assert!(bus.follow_pan);
-    let stored = &show.scene(scene.id).unwrap().values;
+    let plan = show.plan_recall(&scene, &body);
     for target in stereo_only {
-        assert!(!stored.iter().any(|setting| setting.target == target));
+        assert!(!(plan.start.iter().chain(&plan.end)).any(|set| set.target == target));
         assert_eq!(show.param(&target), Err(ModelError::NoSuchParam(target)));
     }
     assert_eq!(show.midi.0.len(), bindings - 1, "the width binding went");

@@ -33,7 +33,8 @@ fn under(painted: &[Painted], anchor: &str, text: &str) -> Rect {
         .unwrap_or_else(|| panic!("no {text:?} under {anchor:?}"))
 }
 
-/// Holding Talk turns talkback on; the release turns it off.
+/// Holding Talk turns talkback on; a release after half a second or more
+/// turns it off.
 #[test]
 fn holding_talk_talks_until_the_release() {
     let fake = FakeLink::new(show());
@@ -41,26 +42,26 @@ fn holding_talk_talks_until_the_release() {
     let painted = ui.open(Screen::Mixer);
     let talk = find(&painted, "Talk").center();
     ui.drag(talk, talk, 1, true);
-    ui.frames(2);
+    ui.frames(40);
     assert!(fake.show().talkback.on, "on while held");
     ui.release(talk);
     ui.frames(2);
     assert!(!fake.show().talkback.on, "off at the release");
 }
 
-/// A Shift-click latches Talk, and the top bar says "Talkback on"; a click
-/// on the latched Talk releases it.
+/// A tap (a short click, no modifier) latches Talk: it reads "Talk
+/// (latched)" and the top bar says "Talkback on"; a tap on the latched
+/// Talk releases it.
 #[test]
-fn a_shift_click_latches_talk_and_the_top_bar_says_so() {
+fn a_tap_latches_talk_and_says_so() {
     let fake = FakeLink::new(show());
     let mut ui = Harness::new(&fake);
     let painted = ui.open(Screen::Mixer);
     let talk = find(&painted, "Talk").center();
-    ui.modifiers = egui::Modifiers::SHIFT;
     ui.click(talk);
-    ui.modifiers = egui::Modifiers::NONE;
     let painted = ui.frames(2);
     assert!(fake.show().talkback.on, "latched after the release");
+    assert!(contains(&painted, "Talk (latched)"));
     assert!(contains(&painted, "Talkback on"));
     ui.click(talk);
     let painted = ui.frames(2);
@@ -100,4 +101,67 @@ fn the_generator_popover_turns_it_on_and_every_screen_says_so() {
     let painted = ui.frames(2);
     assert!(!fake.show().generator.on);
     assert!(!contains(&painted, "Generator on"));
+}
+
+/// "Cue B" on the cue column makes Cue B this screen's cue bus: the
+/// subscription says so, and a PFL press sets the strip's Cue B solo, not
+/// its Cue A solo. Armed solo in place on Cue B renames the channel's
+/// buttons and says so in the top bar on every screen.
+#[test]
+fn the_cue_choice_moves_the_solo_buttons_and_solo_in_place_says_so() {
+    use lambda_model::{CueId, Solo};
+    let mut show = show();
+    show.cue_b.solo_in_place = true;
+    let fake = FakeLink::new(show);
+    let mut ui = Harness::new(&fake);
+    ui.open(Screen::Mixer);
+    assert!(
+        !contains(&ui.frames(2), "PFL SIP"),
+        "Cue A has no solo in place"
+    );
+    ui.click_text("Cue B");
+    let painted = ui.frames(3);
+    assert_eq!(
+        fake.subscription().map(|subscribe| subscribe.cue_bus),
+        Some(CueId::B)
+    );
+    assert!(contains(&painted, "Cue B: solo in place armed"));
+    let pfl = find(&painted, "PFL SIP");
+    ui.click(pfl.center());
+    ui.frames(3);
+    let kick = &fake.show().channels[0];
+    assert_eq!((kick.solo, kick.solo_b), (Solo::Off, Solo::Pfl));
+    let painted = ui.open(Screen::Patch);
+    assert!(
+        contains(&painted, "Cue B: solo in place · "),
+        "on every screen"
+    );
+}
+
+/// The Monitor popover names every control, and while the other cue bus
+/// holds solo in place it says who holds it and does not offer to arm.
+#[test]
+fn the_monitor_popover_names_its_controls_and_who_holds_solo_in_place() {
+    let mut show = show();
+    show.cue.solo_in_place = true;
+    let fake = FakeLink::new(show);
+    let mut ui = Harness::new(&fake);
+    ui.open(Screen::Mixer);
+    ui.click_text("Cue B");
+    ui.frames(2);
+    ui.click_text("Monitor…");
+    let painted = ui.frames(2);
+    for label in [
+        "Dim level",
+        "PFL trim",
+        "Delay",
+        "External input level",
+        "Arm solo in place",
+    ] {
+        assert!(contains(&painted, label), "{label}");
+    }
+    assert!(contains(&painted, "Cue A holds solo in place"));
+    ui.click_text("Arm solo in place");
+    ui.frames(2);
+    assert!(!fake.show().cue_b.solo_in_place, "the arm is disabled");
 }

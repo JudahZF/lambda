@@ -8,7 +8,7 @@ use std::num::NonZeroU8;
 use egui::{Event, Pos2};
 use lambda_model::{
     Aes67Receive, Aes67Send, BusPreset, Change, Channel, ChannelId, ChannelParam, ClockSource,
-    CueSource, DirectTap, Edit, FxKind, InputPatch, InsertSlot, IoChannel, Layer, LayerId,
+    CueId, CueSource, DirectTap, Edit, FxKind, InputPatch, InsertSlot, IoChannel, Layer, LayerId,
     LayerItem, MidiAction, MidiChannel, MidiMessage, MidiPattern, ObjectRef, OutputPatch,
     OutputSource, PacketTime, ParamGroup, ParamRef, ParamSet, ParamValue, PtpDomain, SendParam,
     Show, SourceSide, StreamId, StripRef, U7, Width,
@@ -51,6 +51,8 @@ fn every_screen_and_overlay_draws() {
                     fx: support::COMP,
                     db: 6.0,
                 }],
+                automix: None,
+                automix_open: false,
             }],
             ..MeterFrame::default()
         });
@@ -58,15 +60,7 @@ fn every_screen_and_overlay_draws() {
     }
     let mixer = ui.frames(2);
     for text in [
-        "Lambda",
-        "Kick",
-        "Vox",
-        "Keys",
-        "Main",
-        "Cue",
-        "Compressor",
-        "Mute",
-        "PFL",
+        "Lambda", "Kick", "Vox", "Keys", "Main", "Cue A", "Comp", "Mute", "PFL",
     ] {
         assert!(contains(&mixer, text), "the mixer lacks {text:?}");
     }
@@ -102,7 +96,10 @@ fn every_screen_and_overlay_draws() {
             "Remove Kick?",
         ),
         (Overlay::InputPicker(KEYS, SourceSide::B), "In 15–16"),
-        (Overlay::OutputPicker(OutputSource::Cue, None), "Out 1–2"),
+        (
+            Overlay::OutputPicker(OutputSource::Cue(CueId::A), None),
+            "Out 1–2",
+        ),
         (Overlay::AddDirect(DirectTap::PreInsert), "Pre-insert"),
         (Overlay::CueSource, "Silent"),
     ];
@@ -134,19 +131,14 @@ fn every_screen_and_overlay_draws() {
                 "Tunnel endpoints: 16 inputs, 16 outputs",
                 "Source A",
                 "Add output",
-                "Cue",
+                "Cue A",
                 "Direct outputs",
                 "Add direct output",
             ],
         ),
         (
             Screen::Scenes,
-            &[
-                "Store",
-                "No scenes yet.",
-                "Recall safes",
-                "Store a scene to edit its scope.",
-            ],
+            &["Store", "No scenes yet.", "Scope", "Cue lists"],
         ),
         (
             Screen::Setup,
@@ -261,7 +253,7 @@ fn patch_editor_patches_inputs_and_outputs() {
     };
     assert_eq!(fake.show().patch.outputs, vec![main]);
     // The cue bus takes the same pair: it replaces Main there.
-    ui.click_in_row("Cue", "Add output");
+    ui.click_in_row("Cue A", "Add output");
     let picker = ui.frames(1);
     assert!(contains(&picker, "replaces Main"));
     ui.click(in_row(&picker, "replaces Main", "Out 1–2"));
@@ -269,7 +261,7 @@ fn patch_editor_patches_inputs_and_outputs() {
     assert_eq!(
         fake.show().patch.outputs,
         vec![OutputPatch {
-            source: OutputSource::Cue,
+            source: OutputSource::Cue(CueId::A),
             output: IoChannel(0),
             group: None,
         }]
@@ -278,7 +270,7 @@ fn patch_editor_patches_inputs_and_outputs() {
     // a misclick must not take a feed off its output.
     let patched = fake.show().patch.outputs;
     let painted = ui.frames(1);
-    ui.click(in_row(&painted, "Cue", "Out 1–2"));
+    ui.click(in_row(&painted, "Cue A", "Out 1–2"));
     assert_eq!(fake.show().patch.outputs, patched);
     let picker = ui.frames(1);
     ui.click(in_row(&picker, "remove this output", "None"));
@@ -299,10 +291,10 @@ fn scene_editor_stores_scopes_and_recalls() {
     let scenes = fake.show().scenes;
     assert_eq!(scenes.len(), 1);
     assert_eq!((scenes[0].number, scenes[0].name.as_str()), (1, "Scene 1"));
-    assert!(!scenes[0].values.is_empty(), "the scene captured the mix");
+    assert!(scenes[0].counts.values > 0, "the scene captured the mix");
 
     // Pan leaves every strip, then comes back for Kick alone.
-    let painted = ui.frames(1);
+    let painted = ui.click_text("Scope");
     let pan = find(&painted, "Pan");
     let cell = |painted: &[Painted], row: &str| {
         Pos2::new(pan.left() + 32.0, find(painted, row).center().y)
@@ -316,24 +308,30 @@ fn scene_editor_stores_scopes_and_recalls() {
     assert!(!scope.contains(StripRef::Channel(VOX), ParamGroup::Pan));
     assert!(scope.contains(StripRef::Channel(VOX), ParamGroup::FaderMute));
 
+    ui.click_text("Scene");
     ui.click_text("2.0 s");
     assert_eq!(fake.show().scenes[0].ramp.ms(), 2_000);
 
     // Update replaces the stored values, so it needs a second click.
-    let stored = fake.show().scenes[0].values.clone();
+    let stored = fake.show().scenes[0].body;
     fake.commit(Change::Sets(vec![ParamSet {
         target: ParamRef::Channel(KICK, ChannelParam::Fader),
         value: ParamValue::Number(-12.0),
         ramp: None,
     }]));
     ui.click_text("Update");
-    assert_eq!(fake.show().scenes[0].values, stored, "one click updates");
+    assert_eq!(fake.show().scenes[0].body, stored, "one click updates");
     ui.click_text("Confirm update");
-    assert_ne!(fake.show().scenes[0].values, stored);
+    assert_ne!(fake.show().scenes[0].body, stored);
 
     // Vox's fader becomes a recall safe.
+    ui.click_text("Scope");
     ui.click_text("Recall safes");
     let painted = ui.frames(1);
+    assert!(
+        contains(&painted, "A recall-safe member of a gang stays out"),
+        "the Safes say what a safe does to a gang"
+    );
     let fader = find(&painted, "Fader");
     ui.click(Pos2::new(
         fader.left() + 32.0,
@@ -356,7 +354,10 @@ fn scene_editor_stores_scopes_and_recalls() {
         fader_set(KICK, -20.0),
         fader_set(VOX, -20.0),
     ]));
+    ui.click_text("Scene");
+    // A remote client confirms a recall by default (finding U14).
     ui.click_text("Recall");
+    ui.click_text("Confirm recall");
     let show = fake.show();
     assert_eq!(show.channels[0].fader_db, stored, "Kick is recalled");
     assert_eq!(show.channels[1].fader_db, -20.0, "Vox's fader is safe");
@@ -427,7 +428,12 @@ fn the_host_report_shows_as_notices() {
         compensation: None,
         renderers: Vec::new(),
         drivers: Vec::new(),
+        recovery: None,
+        recall: None,
+        surface: Vec::new(),
     });
+    // The Mixer keeps one notice row; Meters shows every banner.
+    ui.app.view_mut().screen = Screen::Meters;
     let painted = ui.frames(2);
     assert!(ui.app.shows_local_report());
     assert!(contains(&painted, "stays down until a restart"));
@@ -472,6 +478,9 @@ fn a_start_fault_says_once_what_did_not_start() {
         compensation: None,
         renderers: Vec::new(),
         drivers: Vec::new(),
+        recovery: None,
+        recall: None,
+        surface: Vec::new(),
     };
     let notices = lambda_ui::screens::notice::report_notices(&report, 0.0, None, true);
     assert_eq!(
@@ -501,6 +510,7 @@ fn redundancy(
             side,
             peer,
             lost: None,
+            limits: Vec::new(),
         }),
         devices: None,
         vm: None,
@@ -508,6 +518,9 @@ fn redundancy(
         compensation: None,
         renderers: Vec::new(),
         drivers: Vec::new(),
+        recovery: None,
+        recall: None,
+        surface: Vec::new(),
     }
 }
 
@@ -664,9 +677,7 @@ fn a_placeholder_fx_shows_as_not_running() {
     let mut ui = Harness::new(&fake);
     let mixer = ui.frames(4);
     // A mixer slot is too narrow for the words: they show on hover.
-    ui.frame(vec![Event::PointerMoved(
-        find(&mixer, "Compressor").center(),
-    )]);
+    ui.frame(vec![Event::PointerMoved(find(&mixer, "Comp").center())]);
     let hovered = ui.frames(60);
     assert!(
         contains(&hovered, "This engine does not run Compressor"),
@@ -774,19 +785,19 @@ fn a_rejected_transaction_shows_its_reasons() {
 fn kick_fader(painted: &[Painted]) -> Pos2 {
     let bottom = painted
         .iter()
-        .filter(|line| line.text == "60")
+        .filter(|line| line.text == "-60")
         .map(|line| line.rect)
         .min_by(|a, b| a.left().total_cmp(&b.left()))
         .expect("the mixer draws fader marks");
     Pos2::new(bottom.right() + 12.0, bottom.center().y - 20.0)
 }
 
-/// A fader resets to 0 dB on a double-click, or on Ctrl-click (Cmd-click
-/// on macOS); one click does nothing. A send level slider resets only on
-/// the modifier click: it must not jump to a click or a double-click.
+/// A fader resets to 0 dB on Ctrl-click (Cmd-click on macOS); one click
+/// and a double-click do nothing. A send level slider resets only on the
+/// modifier click too: it must not jump to a click or a double-click.
 #[test]
 #[allow(clippy::float_cmp, reason = "-30 and 0 dB are exact in f32")]
-fn a_double_click_or_a_modifier_click_resets_a_fader() {
+fn only_a_modifier_click_resets_a_fader() {
     let fake = FakeLink::new(demo_show());
     let mut ui = Harness::new(&fake);
     ui.frames(4);
@@ -801,25 +812,12 @@ fn a_double_click_or_a_modifier_click_resets_a_fader() {
     let painted = ui.frames(2);
     let pos = kick_fader(&painted);
     let fader = || fake.show().channels[0].fader_db;
-    let pull_down = |ui: &mut Harness| {
-        ui.app
-            .session_mut()
-            .request(Request::Set(vec![ParamSet {
-                target: ParamRef::Channel(KICK, ChannelParam::Fader),
-                value: ParamValue::Number(-30.0),
-                ramp: None,
-            }]))
-            .expect("the link is open");
-        ui.frames(2);
-    };
     ui.click(pos);
     ui.frames(2);
     assert_eq!(fader(), -30.0, "one click does nothing");
     ui.double_click(pos);
     ui.frames(2);
-    assert_eq!(fader(), 0.0, "a double-click resets");
-    pull_down(&mut ui);
-    assert_eq!(fader(), -30.0);
+    assert_eq!(fader(), -30.0, "a double-click does nothing");
     ui.modifiers = egui::Modifiers::COMMAND;
     ui.click(pos);
     ui.frames(2);
@@ -885,8 +883,9 @@ fn changes_that_cannot_be_undone_need_a_second_click() {
     ui.click_text("Confirm remove");
     assert!(fake.show().fx(support::COMP).is_err());
 
-    // Kick's send to Main: the first send row.
-    ui.click_in_row("Pre fader", "Remove");
+    // Kick's send to Main: the first send row (post fader: its switch
+    // names its state, "Post").
+    ui.click_in_row("Post", "Remove");
     assert_eq!(fake.show().channels[0].sends.len(), 2, "one click removes");
     ui.click_text("Confirm");
     assert_eq!(fake.show().channels[0].sends.len(), 1);
@@ -991,8 +990,11 @@ fn host_notices_and_pairing_draw_through_the_app() {
             name: "Laptop".to_owned(),
             code: "123456".to_owned(),
             expires_in: Duration::from_secs(252),
+            access: lambda_protocol::Access::View,
         }),
     };
+    // The Mixer keeps one notice row; Meters shows every banner.
+    ui.app.view_mut().screen = Screen::Meters;
     let painted = ui.frames(4);
     for text in [
         "MIDI input",
@@ -1003,6 +1005,15 @@ fn host_notices_and_pairing_draw_through_the_app() {
         assert!(contains(&painted, text), "the app lacks {text:?}");
     }
     find(&painted, "123456");
+    assert!(contains(&painted, "The client gets view only."));
+    ui.click_text("Full");
+    assert_eq!(
+        ui.action,
+        Some(HostAction::Pairing(PairingAction::Access(
+            lambda_protocol::Access::Full
+        ))),
+        "the operator gives the code full access before the client enters it"
+    );
     ui.click_text("Reset pairing");
     assert_eq!(ui.action, Some(HostAction::Pairing(PairingAction::Reset)));
     ui.action = None;
@@ -1392,6 +1403,9 @@ fn the_runtime_badge_and_the_vm_section_follow_the_host_report() {
         compensation: None,
         renderers: Vec::new(),
         drivers: Vec::new(),
+        recovery: None,
+        recall: None,
+        surface: Vec::new(),
     });
     ui.app.view_mut().select(StripRef::Channel(VOX));
     ui.app.view_mut().insert = Some(1);
@@ -1539,10 +1553,7 @@ fn an_empty_show_says_it_has_no_main_bus() {
     let mut ui = Harness::new(&fake);
     let painted = ui.frames(4);
     assert!(contains(&painted, "No main bus"));
-    assert!(
-        contains(&painted, "+ Add bus"),
-        "the main section offers it"
-    );
+    assert!(contains(&painted, "+ Add…"), "the rail offers it");
     ui.click_text("Add main bus…");
     match &ui.app.view_mut().overlay {
         Some((Overlay::AddBus(form), _)) => assert_eq!(form.preset, BusPreset::Main),
@@ -1563,6 +1574,8 @@ fn a_new_main_bus_gets_the_sends_and_the_outputs_in_one_transaction() {
     let mut ui = Harness::new(&fake);
     ui.frames(4);
     let before = fake.history().len();
+    // "+ Add…" in the rail holds "+ Add bus".
+    ui.click_text("+ Add…");
     ui.click_text("+ Add bus");
     let painted = ui.frames(1);
     assert!(
@@ -1653,4 +1666,94 @@ fn new_channels_patch_the_next_free_inputs() {
             && edits.iter().any(|edit| matches!(edit, Edit::PatchInput(_))),
         "the channels and their patch are one transaction"
     );
+}
+
+/// On the Mixer a closed link takes the one notice row; the other notices
+/// wait under its "N more", so the faders keep their room.
+#[test]
+fn a_lost_link_shares_the_one_notice_row_on_the_mixer() {
+    let fake = FakeLink::new(demo_show());
+    let mut ui = Harness::new(&fake);
+    ui.host.notices.push(HostNotice {
+        level: NoticeLevel::Warn,
+        title: "Network",
+        message: "The secondary link is down.".to_owned(),
+        action: None,
+    });
+    ui.frames(4);
+    // A refusal before the link drops goes into the list too.
+    fake.set_budget(Some(cost(&fake.show())));
+    // Five gates: more objects than the one line of a banner names.
+    let strips = [
+        StripRef::Channel(KEYS),
+        StripRef::Channel(VOX),
+        StripRef::Channel(KICK),
+        StripRef::Bus(MAIN),
+        StripRef::Bus(support::MON),
+    ];
+    let edits: Vec<_> = strips
+        .map(|strip| {
+            let slot = InsertSlot { strip, index: 0 };
+            create_fx(&fake.show(), slot, FxKind::Gate).expect("the channel exists")
+        })
+        .into();
+    ui.app
+        .session_mut()
+        .transact(edits)
+        .expect("the link is open");
+    ui.frames(2);
+    fake.set_state(lambda_ui::LinkState::Disconnected);
+    let painted = ui.frames(4);
+    assert!(shows(&painted, "Link lost"));
+    assert!(
+        shows(&painted, "2 more"),
+        "the refusal and the Network notice wait in the list"
+    );
+    assert!(!shows(&painted, "Network"), "no row of its own");
+    // The list holds the refusal in full: every object it names.
+    let listed = ui.click_text("2 more");
+    let refusal = (listed.iter())
+        .map(|line| line.text.as_str())
+        .find(|text| text.starts_with("DSP budget"))
+        .unwrap_or_default();
+    assert_eq!(refusal.matches("Gate on ").count(), 5, "{refusal}");
+}
+
+/// A warning that the operator put away leaves "1 hidden" in the notice
+/// row, which lists it with its action and Show; Show brings its row back.
+#[test]
+fn hidden_warnings_stay_in_reach() {
+    let fake = FakeLink::new(demo_show());
+    let mut ui = Harness::new(&fake);
+    ui.host.notices.push(HostNotice {
+        level: NoticeLevel::Warn,
+        title: "Network",
+        message: "The secondary link is down.".to_owned(),
+        action: None,
+    });
+    ui.open(Screen::Mixer);
+    let painted = ui.click_in_row("Network", "Hide");
+    assert!(!shows(&painted, "Network"), "the row is put away");
+    let listed = ui.click_text("1 hidden");
+    assert!(shows(&listed, "Network"), "the list holds it");
+    let painted = ui.click_text("Show");
+    assert!(shows(&painted, "Network"), "its row is back");
+    assert!(!shows(&painted, "1 hidden"));
+}
+
+/// A prompt ends when the link drops, also when it opens again to the same
+/// engine run: what it showed may have changed meanwhile.
+#[test]
+fn a_dropped_link_ends_the_prompts() {
+    let fake = FakeLink::new(demo_show());
+    let mut ui = Harness::new(&fake);
+    ui.frames(4);
+    ui.app.view_mut().patch.soundcheck = true;
+    ui.frames(2);
+    assert!(ui.app.view_mut().patch.soundcheck);
+    fake.set_state(lambda_ui::LinkState::Disconnected);
+    ui.frames(2);
+    fake.set_state(lambda_ui::LinkState::Connected);
+    ui.frames(4);
+    assert!(!ui.app.view_mut().patch.soundcheck, "the prompt ended");
 }

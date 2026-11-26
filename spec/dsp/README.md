@@ -36,6 +36,7 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as in RFC 2119
 | [limiter.md](limiter.md) | Look-ahead peak limiter (PC only) | `Limiter` (27) |
 | [meters.md](meters.md) | Loudness (BS.1770-4, EBU R 128, Tech 3342), true peak (annex 2) and correlation meters of metered taps; not kernels, control thread (PC only) | none |
 | [generator.md](generator.md) | Signal generator (sine, white and pink noise) and talkback, sources of buses | none |
+| [automix.md](automix.md) | Gain-sharing automatic microphone mixer of a group of channels, a stage of the channel strip (PC only) | none |
 
 ## Document format
 

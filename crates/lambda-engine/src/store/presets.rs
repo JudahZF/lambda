@@ -5,8 +5,10 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use lambda_model::{Preset, PresetId, cbor, factory_preset, factory_presets};
-use lambda_protocol::{MAX_PRESET_PAGE, PresetEntry, PresetFilter, PresetPage};
+use lambda_model::{Preset, PresetFile, PresetId, cbor, factory_preset, factory_presets};
+use lambda_protocol::{
+    MAX_PRESET_FILE_BYTES, MAX_PRESET_PAGE, PresetEntry, PresetFilter, PresetPage,
+};
 
 use super::StoreError;
 use super::library::write_atomic;
@@ -35,6 +37,27 @@ impl PresetStore {
     ///
     /// [`StoreError::Io`] if the directory or a file cannot be read.
     pub fn list(&self, filter: PresetFilter, offset: u32) -> Result<PresetPage, StoreError> {
+        let user = self.user()?;
+        let all: Vec<PresetEntry> = factory_presets()
+            .chain(user)
+            .map(|preset| PresetEntry::of(&preset))
+            .filter(|entry| filter.matches(entry.kind))
+            .collect();
+        Ok(PresetPage {
+            offset,
+            total: u32::try_from(all.len()).unwrap_or(u32::MAX),
+            entries: all
+                .into_iter()
+                .skip(usize::try_from(offset).unwrap_or(usize::MAX))
+                .take(MAX_PRESET_PAGE)
+                .collect(),
+        })
+    }
+
+    /// The user presets by name, then ID. A file that is not a valid
+    /// preset under its own ID is left out, as in the show library; so are
+    /// temporary files.
+    fn user(&self) -> Result<Vec<Preset>, StoreError> {
         let mut user = Vec::new();
         if let Some(dir) = &self.dir {
             for entry in fs::read_dir(dir)? {
@@ -51,25 +74,12 @@ impl PresetStore {
                     && path == file(dir, preset.id)
                     && !preset.id.is_factory()
                 {
-                    user.push(PresetEntry::of(&preset));
+                    user.push(preset);
                 }
             }
         }
         user.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
-        let all: Vec<PresetEntry> = factory_presets()
-            .map(|preset| PresetEntry::of(&preset))
-            .chain(user)
-            .filter(|entry| filter.matches(entry.kind))
-            .collect();
-        Ok(PresetPage {
-            offset,
-            total: u32::try_from(all.len()).unwrap_or(u32::MAX),
-            entries: all
-                .into_iter()
-                .skip(usize::try_from(offset).unwrap_or(usize::MAX))
-                .take(MAX_PRESET_PAGE)
-                .collect(),
-        })
+        Ok(user)
     }
 
     /// The preset with `id`, factory or user.
@@ -116,6 +126,42 @@ impl PresetStore {
         let dir = self.dir.as_ref().ok_or(StoreError::NoStore)?;
         write_atomic(dir, &file(dir, preset.id), &cbor::encode(preset))?;
         Ok(())
+    }
+
+    /// The preset file of user preset `id`, or with `None` of every user
+    /// preset by name: each with its plug-in states' bytes, as the store
+    /// keeps them.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::ReadOnly`] for a factory ID, [`StoreError::TooLarge`]
+    /// past [`MAX_PRESET_FILE_BYTES`], or the errors of [`Self::get`].
+    pub fn export(&self, id: Option<PresetId>) -> Result<Vec<u8>, StoreError> {
+        let presets = match id {
+            Some(id) if id.is_factory() => return Err(StoreError::ReadOnly(id)),
+            Some(id) => vec![self.get(id)?],
+            None => self.user()?,
+        };
+        let bytes = cbor::encode(&PresetFile::new(presets));
+        if bytes.len() as u64 > MAX_PRESET_FILE_BYTES {
+            return Err(StoreError::TooLarge(bytes.len()));
+        }
+        Ok(bytes)
+    }
+
+    /// Stores every preset of the preset file `bytes`, each in place of one
+    /// with the same ID, and returns how many. A file that does not load
+    /// stores none.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::PresetFile`], or the errors of [`Self::save`].
+    pub fn import(&self, bytes: &[u8]) -> Result<usize, StoreError> {
+        let presets = PresetFile::load(bytes)?;
+        for preset in &presets {
+            self.save(preset)?;
+        }
+        Ok(presets.len())
     }
 
     /// Renames the user preset with `id`, atomically.
@@ -404,5 +450,64 @@ mod tests {
         assert_eq!(reopened.get(old.id).unwrap(), new);
         drop(temporary);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    /// A user preset and the whole user library go out as preset files,
+    /// a plug-in state with its bytes, and come back whole into another
+    /// engine's store. A file of a newer format stores nothing.
+    #[test]
+    fn presets_export_and_import_as_files() {
+        let plugin = lambda_model::PluginFx {
+            plugin: lambda_model::PluginRef {
+                class_id: "565354416D7031746F6E650000000000".into(),
+                name: "Tone".into(),
+                ..lambda_model::PluginRef::default()
+            },
+            state: lambda_model::PluginState::new(vec![7; 3000]),
+            ..lambda_model::PluginFx::default()
+        };
+        let tone = preset(
+            "Tone",
+            PresetBody::Fx(PresetFx {
+                kind: FxKind::Plugin,
+                params: ParamValues::default(),
+                bypass: false,
+                plugin: Some(Box::new(plugin)),
+                disabled: false,
+                uncompensated: false,
+            }),
+        );
+        let vocal = preset("Vocal comp", fx(FxKind::Compressor));
+        let from = TestStore::new();
+        let presets = from.store.presets();
+        presets.save(&tone).unwrap();
+        presets.save(&vocal).unwrap();
+        let to = TestStore::new();
+        let other = to.store.presets();
+        assert_eq!(
+            other
+                .import(&presets.export(Some(tone.id)).unwrap())
+                .unwrap(),
+            1
+        );
+        assert_eq!(other.get(tone.id).unwrap(), tone);
+        assert_eq!(other.import(&presets.export(None).unwrap()).unwrap(), 2);
+        assert_eq!(other.get(vocal.id).unwrap(), vocal);
+        assert_eq!(
+            user(&other.list(PresetFilter::All, 0).unwrap()),
+            ["Tone", "Vocal comp"]
+        );
+        let mut newer = PresetFile::new(vec![preset("Later", fx(FxKind::Gate))]);
+        newer.format += 1;
+        assert!(matches!(
+            other.import(&cbor::encode(&newer)),
+            Err(StoreError::PresetFile(
+                lambda_model::PresetFileError::Newer(_)
+            ))
+        ));
+        assert_eq!(
+            other.list(PresetFilter::All, 0).unwrap().total,
+            presets.list(PresetFilter::All, 0).unwrap().total
+        );
     }
 }

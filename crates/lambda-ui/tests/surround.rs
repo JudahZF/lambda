@@ -54,6 +54,8 @@ fn a_714_bus_meters_each_channel_with_its_label() {
             pre_fader: peaks.clone(),
             post_fader: peaks,
             reduction: Vec::new(),
+            automix: None,
+            automix_open: false,
         }],
         ..MeterFrame::default()
     });

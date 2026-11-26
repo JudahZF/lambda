@@ -112,6 +112,7 @@ fn mirror_resyncs_after_a_gap_a_reconnect_and_a_restart() {
     let skipped = Delta {
         revision: Revision(fake.revision().0 + 5),
         change: Change::Edits(vec![Edit::RenameShow("Never committed".into())]),
+        recall: None,
     };
     fake.push(EngineMessage::Delta(skipped));
     settle(&mut session);
@@ -236,4 +237,117 @@ fn host_outcome_tracks_request_id_and_failures() {
         mirror.host_outcome_for(id2),
         Some(&HostOutcome::Failed(Failure::Unsupported))
     );
+}
+
+/// Review finding E5: a client and an engine of different pre-release
+/// builds failed later with a decode error. An engine hello of another
+/// build (from an engine before the check, which accepts the client) stops
+/// the client at once, and the Connect screen says why in words.
+#[test]
+fn an_engine_of_another_build_is_a_version_failure() {
+    use lambda_protocol::{EngineHello, EngineId, PROTOCOL_VERSION, ProtocolVersion, RunId};
+    use lambda_ui::ConnectError;
+
+    let fake = FakeLink::new(demo_show());
+    let mut session = Session::new(Box::new(fake.clone()), None);
+    settle(&mut session);
+    fake.push(EngineMessage::Hello(EngineHello {
+        version: ProtocolVersion {
+            build: 0,
+            ..PROTOCOL_VERSION
+        },
+        engine: EngineId(uuid::Uuid::nil()),
+        run: RunId::generate(),
+    }));
+    settle(&mut session);
+    assert!(!session.mirror().is_live());
+    assert_eq!(session.link_failure(), Some(ConnectError::Version));
+    assert_eq!(
+        ConnectError::Version.text(),
+        "This client and the engine are different versions. Update both to the same version."
+    );
+}
+
+/// "Send now" on an engine that follows fails as not in control: the
+/// notice says so in words and where to send from.
+#[test]
+fn send_now_on_a_follower_says_to_send_from_the_engine_in_control() {
+    use lambda_protocol::{
+        EngineHello, EngineId, Failure, HostRequest, PROTOCOL_VERSION, RequestId, Response, RunId,
+    };
+    use lambda_ui::Pending;
+    let mut mirror = lambda_ui::Mirror::default();
+    let hello = EngineHello {
+        version: PROTOCOL_VERSION,
+        engine: EngineId(uuid::Uuid::from_u128(9)),
+        run: RunId::generate(),
+    };
+    mirror.receive(EngineMessage::Hello(hello), 0.0);
+    let send = lambda_model::SceneSend::Osc {
+        target: "Lights".into(),
+        address: "/go".into(),
+        args: Vec::new(),
+    };
+    mirror.sent(RequestId(1), Pending::Host(HostRequest::SendNow(send)));
+    mirror.receive(
+        EngineMessage::Response(
+            RequestId(1),
+            Box::new(Response::Failed(Failure::NotInControl)),
+        ),
+        0.0,
+    );
+    let Some(Notice::Note { line, .. }) = mirror.notice() else {
+        panic!("a note: {:?}", mirror.notice());
+    };
+    assert_eq!(
+        line,
+        "This engine is not in control. Send from the engine in control."
+    );
+}
+
+/// A link that the connection opened again between two pumps, so the
+/// session never saw it closed: the session says hello on the new link.
+#[test]
+fn a_reopened_link_gets_a_new_hello() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use lambda_protocol::ClientMessage;
+    use lambda_ui::{EngineLink, LinkClosed};
+
+    /// The fake engine, with a count of opens and of hellos.
+    struct Reopening {
+        fake: FakeLink,
+        opens: Rc<Cell<u32>>,
+        hellos: Rc<Cell<u32>>,
+    }
+    impl EngineLink for Reopening {
+        fn send(&mut self, message: ClientMessage) -> Result<(), LinkClosed> {
+            if matches!(message, ClientMessage::Hello(_)) {
+                self.hellos.set(self.hellos.get() + 1);
+            }
+            self.fake.send(message)
+        }
+        fn poll(&mut self) -> Option<EngineMessage> {
+            self.fake.poll()
+        }
+        fn state(&self) -> LinkState {
+            self.fake.state()
+        }
+        fn opens(&self) -> u32 {
+            self.opens.get()
+        }
+    }
+    let (opens, hellos) = (Rc::new(Cell::new(1)), Rc::new(Cell::new(0)));
+    let link = Reopening {
+        fake: FakeLink::new(demo_show()),
+        opens: Rc::clone(&opens),
+        hellos: Rc::clone(&hellos),
+    };
+    let mut session = Session::new(Box::new(link), None);
+    settle(&mut session);
+    assert_eq!(hellos.get(), 1);
+    opens.set(2);
+    settle(&mut session);
+    assert_eq!(hellos.get(), 2, "a hello on the new link");
 }

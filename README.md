@@ -90,6 +90,7 @@ through the control protocol. The repository was spelled `lamda` until
 | `apps/lambda-engine` | The headless engine (`lambda-engine`) |
 | `apps/lambda-web` | The web client: `lambda-ui` in a browser, served by the engine |
 | `tools/lambda-vectors` | Generates and checks `spec/vectors/` |
+| `tools/lambda-screens` | Renders the operator UI to PNG files for design review |
 | `tools/preamp-driver-example` | An example preamp driver with a simulated box in the shape of an Allen & Heath DT |
 | `tools/vm-v0` | The hand-built Windows VM of phase V0 of the plug-in VM plan: the probe and the VM tests use it |
 
@@ -288,11 +289,29 @@ nix develop -c cargo run -p lambda-engine-bin -- serve --web result-web
 Open `https://HOST:5190/`, accept the engine's self-signed certificate, and
 pair on the Connect screen as in the desktop: connect without a code, read
 the code at the engine (`lambda-engine pair` on a service), enter it and
-connect again. The browser keeps its token in `localStorage`. To work on the
+connect again. Such a code pairs a client that only views; for more, make
+the code first with `lambda-engine pair --mix BUS` (a monitor mix) or
+`pair` (full control), or in Setup, Remote clients
+([docs/remote-control.md](docs/remote-control.md), "Client access"). The
+browser keeps its token in `localStorage`. To work on the
 client on loopback only (no DNS-SD, no other interface), use the
 `web_serve` example in `lambda-host`. A dev build: `env -u RUSTFLAGS cargo
 build -p lambda-web --target wasm32-unknown-unknown --release`, then
 `wasm-bindgen --target web --out-name lambda_web` (both in the dev shell).
+
+### Screenshots of the UI
+
+`tools/lambda-screens` renders the real operator UI to PNG files with no
+window, display server or GPU: it runs `LambdaApp` on the fake engine with a
+realistic show (40 channels, 8 mixes, DCAs, an automix group, 30 scenes, a
+recorder that records) and rasterises egui's triangles itself. It writes
+each picture (the mixer, a mix, a spill, the strip page, the meters, Patch,
+Routing, Scenes, the Recorder, Setup, every popover, pairing, Connect, the
+lock, a refused typed value and the recovery banner) for a mouse at
+1600 × 1000 and 1280 × 800, a touch tablet at 1024 × 768 and a phone at
+390 × 844: `nix develop -c cargo run --release -p lambda-screens -- [OUT_DIR]
+[FILTER]` (default `target/screens`; FILTER keeps the pictures or variants
+whose name holds it). Do not commit the pictures.
 
 ### Headless engine
 
@@ -368,7 +387,8 @@ nix develop -c cargo run -p lambda-engine-bin -- plugins check DIR --report repo
 - Under systemd, `serve` reports readiness and sends watchdog keep-alives
   while its control loop runs (`Type=notify`, `WatchdogSec`).
 - `pair` prints a pairing code of the `serve` that runs with the same data
-  directory (see Pairing).
+  directory (see Pairing): for full control, or with `--view` or `--mix
+  BUS` for a client that only views or sets one monitor mix.
 - `pair-peer` pairs an engine with the other engine of its protected group,
   with a code from `pair` on that engine. Run it on both engines, as each
   engine's user. `hand-over`, on the engine in control, asks the Tunnel
@@ -558,10 +578,14 @@ Both apps use the platform data directory for Quanta Systems / Lambda
 (`~/.local/share/lambda` on Linux,
 `~/Library/Application Support/uk.co.Quanta-Systems.Lambda` on macOS).
 `LAMBDA_DATA_DIR` or `--data-dir` overrides it. It holds the settings, the
-running show, the show library and the user presets, calibration tables, the TLS identity,
+running show with its last three autosaves, the show library and the user presets, calibration tables, the TLS identity,
 paired client tokens, the desktop's remote engine credentials and the Tunnel
 state. Back it up with care: it contains credentials. Two engines on one
-machine need separate data directories and separate ports.
+machine need separate data directories and separate ports. A running show
+that does not load at a start does not stop the engine: it moves to
+`shows/damaged/`, the newest autosave that loads runs (else a new show),
+and the UI says so until an operator dismisses it. Setup → Show library
+exports a stored show to a file and imports one, also in the web client.
 [Architecture section 8.6](docs/architecture.md#86-data-directory) lists the
 layout.
 
@@ -580,7 +604,34 @@ Verified by tests on Linux (x86_64):
   messages for MIDI learn.
 - Channel direct outputs at the pre-insert, pre-fader and post-fader taps
   play their signal at the declared latency, never panned. The Patch
-  screen patches them ("Direct outputs").
+  screen patches them ("Direct outputs"). Tie lines feed an input
+  straight to an output, bit-exact and outside compensation ("Tie
+  lines"), so a stage box input records with no channel.
+- A recorder and a player in the host (architecture section 8.11): 64
+  recorder tracks ("Rec 1" up) and 64 player tracks ("Play 1" up) are
+  virtual devices in the patch, so a bus, a direct output at any tap or
+  the inputs record, and a file plays to source A or B (walk-in music,
+  a multitrack virtual soundcheck: a mode with a panel, a mark on every
+  screen and one Return to live, plus shortcuts that tie the inputs to Rec
+  and patch Play to source B). Takes are 24-bit or
+  32-bit float WAV (RF64 past 4 GiB) in the data directory's
+  `recordings` folder; the header is rewritten each second, a take stops
+  at 1 GiB free, and lost frames and player underruns are counted. The
+  Recorder screen arms Record and Stop in two steps; the top bar shows
+  `Recording` and its time on every screen. Tests: a take reads back
+  sample for sample, a full ring drops and counts without waiting, an
+  empty feed plays silence and counts an underrun, a file at another rate
+  is refused. Admission still refuses a patch to a device channel that the
+  clock does not have, and the engine copies only the device's channels
+  and the virtual tracks in use. The Recorder screen downloads, uploads,
+  renames and deletes files: the desktop app streams a download of any
+  size to its file; a browser holds a download in memory, up to 512 MiB.
+  The player plays WAV and FLAC files at any rate from 8 to 384 kHz,
+  resampled on its reader thread (`rubato`, 256-tap sinc). A recording
+  goes on in a new part after an engine session restart at the same
+  rate, and a banner names the gap; a finished take keeps its count of
+  lost frames. The WAV reader takes hostile files without large
+  allocations. Not built: MP3. No real device has recorded yet.
 - A change of structure in a running show does not click: an FX with no
   latency crosses from or to dry over 10 ms (also bypass), and other
   changes (an FX with latency, a plug-in, a removed channel, a width
@@ -599,7 +650,74 @@ Verified by tests on Linux (x86_64):
   a placeholder. Not built: dynamics kinds without a key input run their
   groups unlinked; nobody has listened. An edit that takes a channel's
   position values away (its last surround send, the bus, the format)
-  also takes their scene values and MIDI bindings.
+  also takes their MIDI bindings; scenes keep the values and a recall
+  skips them.
+- An automatic microphone mixer (`spec/dsp/automix.md`), in two modes as on
+  an Avantis: gain sharing (the Dugan principle: each member's gain is its
+  share of the group's summed level, so the gains add up to one open
+  microphone) and NOM (a gate per member near the loudest member and clear
+  of its noise floor, 0.5 s hold, −15 dB closed, the last microphone stays
+  open, a chair member closes the others, and −3 dB for each doubling of
+  open microphones). Up to 4 groups of up to 64 channels. Per member a
+  weight (−12 to +12 dB, the chair's priority in gain sharing), a bypass
+  and a chair (NOM); per group On, the NOM threshold and step; all are
+  scene values. The gain acts after the inserts and, by default, after the
+  pre-fader tap, so monitor sends and PFL do not pump ("Automix the monitor
+  sends too" puts them inside). Members with different insert latency get
+  an alignment pad, and a group runs in one task, frame-exact for any
+  worker count. The Automix popover (strip settings, "Automix…", or the
+  `Auto` mark on a member's column) has a one-touch group switch, the mode,
+  and the members as columns: Open or Closed, the gain reduction in dB and
+  as a bar, weight, Chair, In or Bypass. Tests: the kernel against its
+  reference vectors (`spec/vectors/automix.cbor`, both modes), two equal
+  members at −6.02 dB with the monitor taps at unity and a talker that
+  takes the gain with the gains summing to 1 (`plan` tests), and an old
+  show that loads unchanged. Not built: OSC addresses for the automix
+  values; nobody has listened, and the Qubit role does not run it (a
+  placeholder).
+- Gangs (link groups): up to 16 gangs of channels, each with a name, a
+  colour and its links (fader and send levels relative in dB, pan, trim
+  and delay relative, mute, polarity and send on copied, insert values
+  copied position by position to the same FX kind). The engine links them for every client,
+  MIDI, OSC and the Mackie surface in one commit; a scene recall does not
+  link. "Link as gang…" makes one from a selection of many; a mark on each
+  member's column opens it, and Suspend lets one member move alone. Not
+  built: bus gangs, and a held modifier to move one member alone.
+- Names and membership in scenes: the scope groups Names (strip name and
+  colour) and Members (DCA and mute groups), off in every old scene and in
+  a new one. A recall of membership moves a strip to its new DCA level
+  over the ramp, with no jump; Undo, safes and the lock handle both.
+- Scenes by reference (format 2): snapshots and deltas hold scene heads;
+  the engine keeps each body by hash, as plug-in states, and the engine
+  that follows fetches every body before it is ready. A show holds up to
+  1000 scenes and 128 MiB of scene data: about 900 full scenes of 128
+  channels and 48 buses (before: none of that show, four of 48 channels
+  and 16 buses). Measured in a release build with 500 full scenes on that
+  show: store 11 ms, recall 25 ms, strip removal 29 ms, a 298 KB
+  snapshot, an autosave pass of about 2 ms (bodies are written once by
+  hash beside `running.show`), Update FX in all 500 scenes 0.5 s (now on
+  the storage thread). Format 1 shows load unchanged. Not built: a view of
+  a scene's stored values in the UI (no screen needs a body), plug-in
+  states written once by hash in the same way.
+- Scene workflow: each scene head says which groups of which strips it
+  stores, and the scope editor shows recalls, in scope with nothing
+  stored, and stored but not recalled, by shape; Capture stores one group
+  column or strip row and keeps the rest. Tools: Copy scope and Update
+  across scenes (chosen groups and strips into all scenes, a range or
+  picked scenes, absolute or relative in dB to a reference scene), run on
+  the storage thread with a confirm step that names the scenes. Named cue
+  lists (scenes in any order, a scene more than once, cue numbers such as
+  12.5) that Go, Next and Previous follow on every surface while one is
+  active; Go names the next cue, so a stale press cannot recall another
+  cue of the same scene. Scene actions set a state, never a level (mute or unmute,
+  a switch on or off, clear solo, all sources; one per target, so a second
+  recall changes nothing), and MIDI (program change, control change, note
+  on) and OSC messages after recall go from the host of the engine in
+  control to a MIDI output or a named OSC target; both run once and are
+  not undone.
+  The Scenes screen works with a mouse and in touch mode on a tablet and a
+  phone. Not built: a drag to reorder cues (Up, Down and Move to… do it),
+  an undo of a capture.
 - Object positions to a renderer (package E2): the show names object
   renderers (ADM-OSC v1.0, an IP address and port; Setup, "Object
   renderers"), and a channel names one object of one renderer (its strip
@@ -731,7 +849,20 @@ Verified by tests on Linux (x86_64):
   (fixed: the host keeps every thread off the plug-in cores). The gate is
   still to pass.
 - MIDI from an ALSA virtual port, including reconnect, and feedback to a
-  second virtual port; OSC over UDP, with feedback to subscribers.
+  second virtual port; OSC over UDP, with feedback to subscribers. A MIDI
+  map binding takes a 14-bit pitch bend as a fader, with feedback.
+- Mackie Control (MCU) surfaces (unit tests of the surface state machine,
+  no hardware run yet): a main unit and up to 3 XT extenders (32 motor
+  faders) on their own port pairs, one bank across them; the master on
+  the main unit; 14-bit pitch bend with touch, V-Pots (pan, trim, send to
+  the selected mix), Mute (blinks under a group or solo in place), Solo
+  on Cue A with Rude Solo, Select, Rec (off by default; optional source
+  A/B for a channel with a B patch), Flip (the sends of the selected mix
+  on the faders), banks and layers, the LCD, the two-digit and timecode
+  displays, meters, scenes on the transport keys, soft keys on F1 to F8,
+  the device query and the Logic Control handshake. Setup → "Mackie
+  Control surface" sets the units, their order and ports, and Rec. HUI is
+  not supported.
 - All 128 Tunnel inputs and outputs in a simulated system at 96 kHz, at
   the declared latency, with receive counters in telemetry.
 - Redundancy with Tunnel protected flows in a simulated system
@@ -776,7 +907,8 @@ Verified by tests on Linux (x86_64):
   offline). Every starter validates for 0 to 64 inputs and outputs.
 - The show library requests (list, save, save as, load, new, rename,
   delete) on the engine's store, and the refusals of the engine that
-  follows.
+  follows. A running show that does not load moves aside and the newest
+  autosave generation that loads runs in its place.
 - The UI draws every screen and overlay without a window. On an empty show
   the mixer says "No main bus" and opens the add-bus form on Main. A new
   main bus gets the sends and the output patch, and new channels the next
@@ -949,9 +1081,10 @@ Not done:
 - AES67 with real devices (plan phase A6): a third-party AES67 device and
   a Dante device in AES67 mode, on a real switch, with an 8-hour run. Not
   on macOS. Hardware timestamps for PTP.
-- AES67 settings in the UI: the AES67 interface and the PTP master mode
-  and priority1 are command-line options only.
 - A Reset pairing control outside the pairing prompt.
+- Control surfaces: a run on real Mackie Control hardware (X-Touch, MCU,
+  iCON, an XT extender), HUI, and (N)RPN or 14-bit controller pairs in the
+  MIDI map.
 - Redundancy on a real Tunnel system (plan phase P5): two appliances on a
   real switch, a real kill -9 and power loss, Phonon and Observer firmware
   as receivers (the group rule runs only on the host-class CPU receiver

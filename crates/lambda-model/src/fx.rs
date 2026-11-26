@@ -119,8 +119,10 @@ impl<'b, C> Decode<'b, C> for StateHash {
     }
 }
 
-/// A plug-in state by its hash and size: the wire form. CDDL `state-ref`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Encode, Decode)]
+/// Bytes by their hash and size: a plug-in state in the wire form, or a
+/// scene's body or target table (architecture section 6). The default
+/// names no bytes. CDDL `state-ref`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Encode, Decode)]
 #[cbor(map)]
 pub struct StateRef {
     /// Key 0: the SHA-256 of the bytes.

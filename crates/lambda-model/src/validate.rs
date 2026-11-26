@@ -13,10 +13,10 @@ use crate::fx::{MAX_LATENCY_RESERVE, MAX_PLUGIN_STATE_BYTES, MAX_SHOW_STATE_BYTE
 use crate::id::{BusId, FxId, ObjectRef, StripRef};
 use crate::layer::{MAX_LAYER_COLUMNS, MAX_LAYERS};
 use crate::loudness::{LOUDNESS_TARGET_LUFS, MAX_LOUDNESS_TAPS, TRUE_PEAK_LIMIT_DB};
-use crate::param::{BusParam, ChannelParam, CueParam, ParamRef, ParamValue, ValueSpec};
+use crate::param::{BusParam, ChannelParam, ParamRef, ParamValue, ValueSpec};
 use crate::patch::{DirectTap, MAX_ALIGNMENT_GROUPS, MAX_FIXED_LATENCY_US};
-use crate::scene::{GroupSet, RecallScope, StripSet};
-use crate::show::{CueSource, Show};
+use crate::scene::{GroupSet, MAX_SCENES, RecallScope, StripSet};
+use crate::show::Show;
 use crate::softkey::{MAX_SOFT_KEYS, SoftKeyAction};
 use crate::strip::{Bus, STRIP_INSERTS};
 use crate::template::MAX_TEMPLATE_INSERTS;
@@ -77,13 +77,16 @@ impl Show {
         self.check_patch()?;
         self.check_aes67()?;
         self.check_groups()?;
+        self.check_gangs()?;
+        self.check_soundcheck()?;
+        self.check_automix()?;
         self.check_signals()?;
         self.check_layers()?;
-        if let CueSource::Bus(id) = self.cue.idle {
-            self.bus(id)?;
-        }
+        self.check_cues()?;
         self.check_templates()?;
         self.check_scenes()?;
+        self.check_cue_lists()?;
+        self.check_osc_targets()?;
         for scene in [self.pointers.last, self.pointers.next]
             .into_iter()
             .flatten()
@@ -148,6 +151,8 @@ impl Show {
             .chain(self.templates.iter().map(|template| template.name.as_str()))
             .chain(self.dcas.iter().map(|dca| dca.name.as_str()))
             .chain(self.mute_groups.iter().map(|group| group.name.as_str()))
+            .chain(self.automix.iter().map(|group| group.name.as_str()))
+            .chain(self.gangs.iter().map(|gang| gang.name.as_str()))
             .chain(self.patch.groups.iter().map(|group| group.name.as_str()))
             .chain(
                 self.preamps
@@ -201,6 +206,9 @@ impl Show {
             .chain(self.dcas.iter().map(|dca| ObjectRef::Dca(dca.id)))
             .chain(self.mute_groups.iter().map(|g| ObjectRef::MuteGroup(g.id)))
             .chain(self.soft_keys.iter().map(|key| ObjectRef::SoftKey(key.id)))
+            .chain(self.automix.iter().map(|g| ObjectRef::AutomixGroup(g.id)))
+            .chain(self.gangs.iter().map(|g| ObjectRef::Gang(g.id)))
+            .chain(self.cue_lists.iter().map(|l| ObjectRef::CueList(l.id)))
             .chain(self.preamps.iter().map(|p| ObjectRef::Preamp(p.id)))
             .chain(self.renderers.iter().map(|r| ObjectRef::Renderer(r.id)))
             .chain(
@@ -308,15 +316,6 @@ impl Show {
                 return Err(ModelError::NoSuchParam(ParamRef::Bus(bus.id, param)));
             }
         }
-        let cue = [
-            ParamRef::CueLevel,
-            ParamRef::Cue(CueParam::DimLevel),
-            ParamRef::Cue(CueParam::PflTrim),
-        ];
-        for target in cue {
-            let (value, spec) = self.param(&target)?;
-            spec.check(target, value)?;
-        }
         Ok(())
     }
 
@@ -404,6 +403,17 @@ impl Show {
                 after.entry(from).or_default().push(StripRef::Bus(send.bus));
             }
         }
+        // The automix gain of each member comes from the inserts of every
+        // member of its group, so a key between two members makes a cycle
+        // (`spec/dsp/automix.md`, "Engine placement").
+        for group in &self.automix {
+            for member in &group.members {
+                let others = (group.members.iter())
+                    .filter(|other| other.channel != member.channel)
+                    .map(|other| StripRef::Channel(other.channel));
+                (after.entry(StripRef::Channel(member.channel)).or_default()).extend(others);
+            }
+        }
         let mut keys = Vec::new();
         for fx in &self.fx {
             let Some(key) = fx.key else { continue };
@@ -466,7 +476,8 @@ impl Show {
                 crate::patch::OutputSource::Direct { channel, .. } => {
                     self.channel(channel)?;
                 }
-                crate::patch::OutputSource::Cue => {}
+                // The engine's admission checks that the input exists.
+                crate::patch::OutputSource::Cue(_) | crate::patch::OutputSource::Tie(_) => {}
             }
             for offset in 0..self.output_width(output.source) {
                 let channel = output
@@ -615,7 +626,15 @@ impl Show {
         Ok(())
     }
 
+    /// The scene heads: at most [`MAX_SCENES`], unique numbers, valid
+    /// scopes, and a body each. The bodies are checked as they come
+    /// ([`crate::SceneReader::checked`]).
     fn check_scenes(&self) -> Result<(), ModelError> {
+        if self.scenes.len() > MAX_SCENES {
+            return Err(ModelError::TooManyScenes(
+                u32::try_from(self.scenes.len()).unwrap_or(u32::MAX),
+            ));
+        }
         let mut numbers = HashSet::new();
         for scene in &self.scenes {
             if !numbers.insert(scene.number) {
@@ -630,22 +649,9 @@ impl Show {
                 other => other,
             };
             self.check_scope(&scene.scope).map_err(dangling)?;
-            let mut targets = HashSet::new();
-            for setting in &scene.values {
-                if !targets.insert(setting.target) {
-                    return Err(ModelError::DuplicateSetting {
-                        scene: scene.id,
-                        target: setting.target,
-                    });
-                }
-                if setting.target.group().is_none() {
-                    return Err(ModelError::NotSceneParam {
-                        scene: scene.id,
-                        target: setting.target,
-                    });
-                }
-                let (_, spec) = self.param(&setting.target).map_err(dangling)?;
-                spec.check(setting.target, setting.value)?;
+            self.check_scene_actions(scene)?;
+            if scene.body.size == 0 {
+                return Err(ModelError::SceneData(scene.id));
             }
         }
         Ok(())
@@ -685,7 +691,7 @@ impl Show {
         Ok(())
     }
 
-    fn check_midi_action(&self, action: &MidiAction) -> Result<(), ModelError> {
+    pub(crate) fn check_midi_action(&self, action: &MidiAction) -> Result<(), ModelError> {
         match *action {
             MidiAction::SetParam { target, min, max } => {
                 let (_, spec) = self.param(&target)?;
@@ -744,7 +750,10 @@ impl Show {
                     (None, None) => Ok(()),
                 },
                 SoftKeyAction::Spill(dca) => self.dca(dca).map(|_| ()),
-                SoftKeyAction::ClearSolo | SoftKeyAction::AllSources(_) => Ok(()),
+                SoftKeyAction::ClearSolo
+                | SoftKeyAction::AllSources(_)
+                | SoftKeyAction::Lock
+                | SoftKeyAction::Soundcheck => Ok(()),
             };
             result.map_err(|error| match error {
                 ModelError::NotFound(to) => ModelError::Dangling { from, to },

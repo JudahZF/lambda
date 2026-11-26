@@ -10,36 +10,34 @@ use egui::{Align2, Id, Pos2, Sense, Ui};
 use lambda_dsp::FxFamily;
 use lambda_model::{
     AES67_CHANNELS, Aes67Receive, BusFormat, BusId, BusPreset, BusProfile, BusSend, ChannelId,
-    CueParam, CueSource, DirectTap, Edit, FxKind, GroupRef, InputPatch, InsertSlot, IoChannel,
-    LayerItem, MAX_DCAS, MAX_LAYERS, MAX_MUTE_GROUPS, MAX_STREAM_CHANNELS, OutputPatch,
-    OutputSource, PacketTime, ParamRef, ParamValue, Show, SourceSide, StreamId, Strip, StripRef,
-    Width, channel_count, format_channels, range,
+    CueSource, DirectTap, Edit, FxKind, GroupRef, InputPatch, InsertSlot, IoChannel, LayerItem,
+    MAX_DCAS, MAX_LAYERS, MAX_MUTE_GROUPS, MAX_STREAM_CHANNELS, OutputPatch, OutputSource,
+    PacketTime, Show, SourceSide, StreamId, Strip, StripRef, Width, channel_count, format_channels,
 };
 use lambda_protocol::{PluginRequest, PresetFilter};
 
 use crate::app::{Armed, Command, Cx, Overlay, PairingAction, PairingRequest, Screen};
 use crate::edits;
 use crate::edits::{
-    NewBus, NewChannels, SendForm, add_bus, add_channels, can_send, create_fx, create_plugin,
-    main_sends_note, remove_strip, return_effects,
+    NewBus, NewChannels, SendForm, add_bus, add_channels, create_fx, create_plugin,
+    main_sends_note, remove_strip, return_effects, send_refusal,
 };
-use crate::scale::{Curve, Format, Scale};
 use crate::screens::editor::{PALETTE, kind_text};
 use crate::screens::library;
 use crate::screens::mixer;
 use crate::screens::notice::{NoticeText, object_name};
 use crate::screens::patch::{
-    active_backend, covers, io_label, offered_taps, packet_time_name, source_format, source_name,
-    starts, tap_name,
+    active_backend, covers, io_label, offered_taps, packet_time_name, pick_starts, source_format,
+    source_name, tap_name,
 };
 use crate::screens::plugin::plugin_detail;
 use crate::screens::strip::{rail_colour, width_name};
 use crate::screens::{inserts, signals, softkeys};
 use crate::theme::widgets::{
-    action, inline_slider, list_row, modal, note, number, popover, popover_title, text, text_field,
-    toggle, two_step,
+    action, list_row, modal, note, number, popover, popover_title, text, text_field, toggle,
+    two_step,
 };
-use crate::theme::{LINE, ROW, Role, Token, radius, space};
+use crate::theme::{LINE, Role, Token, radius, space};
 
 /// The width of a form popover.
 const WIDTH: f32 = 320.0;
@@ -59,6 +57,7 @@ enum Outcome {
 }
 
 /// Draws the open overlay, if any.
+#[allow(clippy::too_many_lines, reason = "one short arm per overlay kind")]
 pub fn show(ctx: &egui::Context, cx: &mut Cx<'_>) {
     let Some((mut overlay, pos)) = cx.view.overlay.clone() else {
         return;
@@ -73,13 +72,18 @@ pub fn show(ctx: &egui::Context, cx: &mut Cx<'_>) {
         cx.view.overlay = None;
         return;
     }
+    let width = match overlay {
+        Overlay::Automix(_) => super::automix::POPOVER,
+        Overlay::FxPicker(_) => WIDTH * 2.0,
+        _ => WIDTH,
+    };
     let outcome = popover(
         ctx,
         // One area per kind: a new kind sizes itself before it shows.
         Id::new(("overlay", std::mem::discriminant(&overlay))),
         pos,
         Align2::LEFT_TOP,
-        WIDTH,
+        width,
         |ui| match (&mut overlay, show) {
             (Overlay::Reasons, _) => reasons(ui, cx),
             (_, None) => Outcome::Close,
@@ -97,6 +101,7 @@ pub fn show(ctx: &egui::Context, cx: &mut Cx<'_>) {
                 output_picker(ui, cx, show, *source, *current)
             }
             (Overlay::AddDirect(tap), Some(show)) => direct_form(ui, cx, show, tap),
+            (Overlay::AddTie, Some(show)) => tie_form(ui, cx, show),
             (Overlay::CueSource, Some(show)) => cue_source_picker(ui, cx, show),
             (Overlay::OutputGroup(output), Some(show)) => {
                 output_group_picker(ui, cx, show, *output)
@@ -107,7 +112,7 @@ pub fn show(ctx: &egui::Context, cx: &mut Cx<'_>) {
             (Overlay::SendForm(form), Some(show)) => send_form(ui, cx, show, form),
             (Overlay::StripSettings(strip), Some(show)) => strip_settings(ui, cx, show, *strip),
             (Overlay::GroupSettings(group), Some(show)) => group_settings(ui, cx, show, *group),
-            (Overlay::Monitor, Some(show)) => monitor(ui, cx, show),
+            (Overlay::Monitor, Some(show)) => kept(signals::monitor(ui, cx, show)),
             (Overlay::NameStrips(form), Some(show)) => name_strips_form(ui, cx, show, form),
             (Overlay::SaveTemplate(channel, name), Some(show)) => {
                 save_template(ui, cx, show, *channel, name)
@@ -132,6 +137,16 @@ pub fn show(ctx: &egui::Context, cx: &mut Cx<'_>) {
             }
             (Overlay::UpdateInScenes(pick), Some(show)) => {
                 kept(inserts::update_in_scenes(ui, cx, show, pick))
+            }
+            (Overlay::Preamp(channel), Some(show)) => {
+                kept(super::preamp::popover(ui, cx, show, *channel))
+            }
+            (Overlay::Automix(group), Some(show)) => {
+                kept(super::automix::popover(ui, cx, show, group))
+            }
+            (Overlay::Gang(gang), Some(show)) => kept(super::gang::popover(ui, cx, show, *gang)),
+            (Overlay::SendGroups, Some(show)) => {
+                kept(super::personal::groups_popover(ui, cx, show))
             }
         },
     )
@@ -214,10 +229,9 @@ fn buttons(
 
 fn width_choice(ui: &mut Ui, width: &mut Width) {
     choice_row(ui, "Width", |ui| {
-        for (label, choice) in [("Mono", Width::Mono), ("Stereo", Width::Stereo)] {
-            if toggle(ui, label, true, *width == choice, Token::Text, None).clicked() {
-                *width = choice;
-            }
+        let at = Some(usize::from(*width == Width::Stereo));
+        if let Some(index) = crate::theme::widgets::choice(ui, &["Mono", "Stereo"], at, true) {
+            *width = [Width::Mono, Width::Stereo][index];
         }
     });
 }
@@ -230,19 +244,10 @@ fn format_choice(ui: &mut Ui, cx: &Cx<'_>, format: &mut BusFormat) {
         .capabilities()
         .map_or_else(|| BusFormat::ALL.to_vec(), |caps| caps.bus_formats.clone());
     choice_row(ui, "Format", |ui| {
-        for choice in formats {
-            if toggle(
-                ui,
-                choice.name(),
-                true,
-                *format == choice,
-                Token::Text,
-                None,
-            )
-            .clicked()
-            {
-                *format = choice;
-            }
+        let labels: Vec<&str> = formats.iter().map(|choice| choice.name()).collect();
+        let at = formats.iter().position(|choice| choice == format);
+        if let Some(index) = crate::theme::widgets::choice(ui, &labels, at, true) {
+            *format = formats[index];
         }
     });
 }
@@ -327,7 +332,10 @@ fn templates(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, form: &mut NewChannels) 
             idle => format!("{filled} FX, {idle} not running"),
         };
         let current = form.template == Some(template.id);
-        let size = egui::vec2(ui.available_width(), ROW);
+        let size = egui::vec2(
+            ui.available_width(),
+            crate::theme::Density::of(ui.ctx()).row(),
+        );
         let layout = egui::Layout::right_to_left(egui::Align::Center);
         ui.allocate_ui_with_layout(size, layout, |ui| {
             ui.spacing_mut().item_spacing.x = space::S4;
@@ -355,17 +363,17 @@ fn templates(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, form: &mut NewChannels) 
 fn bus_form(ui: &mut Ui, cx: &Cx<'_>, show: &Show, form: &mut NewBus) -> Outcome {
     popover_title(ui, "Add bus", &format!("after {}", show.buses.len()));
     choice_row(ui, "Preset", |ui| {
-        for preset in [
+        let presets = [
             BusPreset::Main,
             BusPreset::Aux,
             BusPreset::Group,
             BusPreset::FxReturn,
             BusPreset::Matrix,
-        ] {
-            let on = form.preset == preset;
-            if toggle(ui, preset.default_name(), true, on, Token::Text, None).clicked() {
-                form.preset = preset;
-            }
+        ];
+        let labels = presets.map(BusPreset::default_name);
+        let at = presets.iter().position(|preset| *preset == form.preset);
+        if let Some(index) = crate::theme::widgets::choice(ui, &labels, at, true) {
+            form.preset = presets[index];
         }
     });
     format_choice(ui, cx, &mut form.format);
@@ -374,11 +382,14 @@ fn bus_form(ui: &mut Ui, cx: &Cx<'_>, show: &Show, form: &mut NewBus) -> Outcome
         |caps| caps.bus_profiles.clone(),
     );
     choice_row(ui, "Input connections", |ui| {
-        for profile in profiles {
-            let label = profile.get().to_string();
-            if toggle(ui, &label, true, form.profile == profile, Token::Text, None).clicked() {
-                form.profile = profile;
-            }
+        let labels: Vec<String> = profiles
+            .iter()
+            .map(|profile| profile.get().to_string())
+            .collect();
+        let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let at = profiles.iter().position(|profile| *profile == form.profile);
+        if let Some(index) = crate::theme::widgets::choice(ui, &labels, at, true) {
+            form.profile = profiles[index];
         }
     });
     if form.preset == BusPreset::Main {
@@ -434,8 +445,9 @@ fn bus_form(ui: &mut Ui, cx: &Cx<'_>, show: &Show, form: &mut NewBus) -> Outcome
 
 fn fx_picker(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -> Outcome {
     let strip = object_name(Some(show), &[], slot.strip.into());
-    // Two columns of families.
-    ui.set_width(WIDTH * 2.0);
+    // Two columns of families where the popover has their room (the
+    // window bounds it), one on a phone.
+    let two = ui.available_width() >= WIDTH * 2.0 - 1.0;
     popover_title(ui, "Add FX", &format!("{strip}, insert {}", slot.index + 1));
     ui.spacing_mut().item_spacing.y = 0.0;
     // Only kinds that the engine runs: others would be placeholders.
@@ -454,12 +466,16 @@ fn fx_picker(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -> Out
     let rows: usize = families.iter().map(|(_, kinds)| kinds.len() + 1).sum();
     let mut split = 0;
     let mut first = 0;
-    while split < families.len() && first * 2 < rows {
+    while two && split < families.len() && first * 2 < rows {
         first += families[split].1.len() + 1;
         split += 1;
     }
+    if !two {
+        split = families.len();
+    }
     let mut outcome = Outcome::Open;
-    ui.columns(2, |columns| {
+    let count = if two { 2 } else { 1 };
+    ui.columns(count, |columns| {
         for (ui, part) in columns
             .iter_mut()
             .zip([&families[..split], &families[split..]])
@@ -568,6 +584,9 @@ fn plugin_browser(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -
     outcome
 }
 
+/// The buses that `strip` does not send to yet. A click adds the send at
+/// the bus's default tap. A bus that cannot take the send ([`send_refusal`])
+/// shows disabled, with the reason.
 fn send_picker(ui: &mut Ui, show: &Show, strip: StripRef) -> Outcome {
     let name = object_name(Some(show), &[], strip.into());
     popover_title(ui, "Add send", &format!("from {name}"));
@@ -584,7 +603,12 @@ fn send_picker(ui: &mut Ui, show: &Show, strip: StripRef) -> Outcome {
     let mut any = false;
     for bus in targets {
         any = true;
-        if list_row(ui, &bus.name, bus.preset.default_name(), false, true).clicked() {
+        let refusal = send_refusal(show, strip, bus.id);
+        let detail = refusal.as_deref().unwrap_or(bus.preset.default_name());
+        let row = list_row(ui, &bus.name, detail, false, refusal.is_none());
+        if let Some(refusal) = &refusal {
+            row.on_hover_text(refusal);
+        } else if row.clicked() {
             outcome = Outcome::Commit(vec![Edit::AddSend {
                 from: strip,
                 send: BusSend::new(bus.id, bus.preset.default_tap()),
@@ -601,8 +625,9 @@ fn send_picker(ui: &mut Ui, show: &Show, strip: StripRef) -> Outcome {
     outcome
 }
 
-/// The strips that can send to `bus` and do not: channels, then buses that
-/// the bus does not feed. A click adds the send at the bus's default tap.
+/// The strips that do not send to `bus` yet: channels, then the other
+/// buses. A click adds the send at the bus's default tap. A strip that
+/// cannot send to it ([`send_refusal`]) shows disabled, with the reason.
 fn source_picker(ui: &mut Ui, show: &Show, bus: BusId) -> Outcome {
     let Ok(target) = show.bus(bus) else {
         return Outcome::Close;
@@ -612,14 +637,18 @@ fn source_picker(ui: &mut Ui, show: &Show, bus: BusId) -> Outcome {
     let mut outcome = Outcome::Open;
     let mut any = false;
     let candidates = show.strips().filter(|strip| {
-        let from = strip.strip_ref();
-        can_send(show, from, bus) && !strip.sends().iter().any(|send| send.bus == bus)
+        strip.strip_ref() != StripRef::Bus(bus) && !strip.sends().iter().any(|send| send.bus == bus)
     });
     for strip in candidates {
         any = true;
         let from = strip.strip_ref();
         let label = format!("{}  {}", mixer::strip_label(show, from), strip.name());
-        if list_row(ui, &label, &kind_text(show, from), false, true).clicked() {
+        let refusal = send_refusal(show, from, bus);
+        let detail = refusal.clone().unwrap_or_else(|| kind_text(show, from));
+        let row = list_row(ui, &label, &detail, false, refusal.is_none());
+        if let Some(refusal) = &refusal {
+            row.on_hover_text(refusal);
+        } else if row.clicked() {
             outcome = Outcome::Commit(vec![Edit::AddSend {
                 from,
                 send: BusSend::new(bus, target.preset.default_tap()),
@@ -629,7 +658,7 @@ fn source_picker(ui: &mut Ui, show: &Show, bus: BusId) -> Outcome {
     if !any {
         text(
             ui,
-            "Every strip that can sends to it.",
+            "Every strip already sends to it.",
             Role::Body,
             Token::Dim,
         );
@@ -885,49 +914,6 @@ fn group_settings(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, group: GroupRef) ->
     outcome
 }
 
-/// The cue bus's dim level and PFL trim. A move sets the value at once.
-fn monitor(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) -> Outcome {
-    popover_title(ui, "Monitor", "Cue bus");
-    let db = |range: std::ops::RangeInclusive<f32>| Scale {
-        min: *range.start(),
-        max: *range.end(),
-        curve: Curve::Linear,
-        format: Format::Db,
-    };
-    let sliders = [
-        (
-            "Dim level",
-            CueParam::DimLevel,
-            show.cue.dim_db,
-            db(range::DIM_DB),
-            range::DIM_DEFAULT_DB,
-        ),
-        (
-            "PFL trim",
-            CueParam::PflTrim,
-            show.cue.pfl_trim_db,
-            db(range::PFL_TRIM_DB),
-            0.0,
-        ),
-    ];
-    for (label, param, value, scale, reset) in sliders {
-        let id = Id::new(("monitor", label));
-        if let Some(value) = inline_slider(ui, id, label, value, scale, reset, cx.online) {
-            cx.set(ParamRef::Cue(param), ParamValue::Number(value));
-        }
-    }
-    note(
-        ui,
-        "Dim lowers the cue bus while Dim is on. The PFL trim lowers each PFL source \
-         against the AFL sources.",
-        Token::Dim,
-    );
-    if action(ui, "Close  Esc", true, false).clicked() {
-        return Outcome::Close;
-    }
-    Outcome::Open
-}
-
 /// The shown layer's settings: its place, New layer and Remove, which asks
 /// first. For automatic layers, a note that a change makes them the show's
 /// own.
@@ -1047,6 +1033,11 @@ fn strip_settings(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) ->
     place_row(ui, cx, show, strip);
     width_row(ui, cx, show, strip, view.width());
     if let StripRef::Channel(channel) = strip
+        && let Some(next) = super::automix::strip_row(ui, cx, show, channel)
+    {
+        outcome = Outcome::Next(next);
+    }
+    if let StripRef::Channel(channel) = strip
         && action(ui, "Save inserts as template…", online, false)
             .on_hover_text("A template that new channels can start from")
             .clicked()
@@ -1102,11 +1093,9 @@ fn library_row(ui: &mut Ui, cx: &mut Cx<'_>, strip: StripRef, name: &str) -> boo
 fn width_row(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, width: Width) {
     let online = cx.online;
     choice_row(ui, "Width", |ui| {
-        for (label, choice) in [("Mono", Width::Mono), ("Stereo", Width::Stereo)] {
-            let current = width == choice;
-            if toggle(ui, label, online, current, Token::Text, None).clicked() && !current {
-                cx.view.armed = Some(Armed::SetWidth(strip));
-            }
+        let at = Some(usize::from(width == Width::Stereo));
+        if crate::theme::widgets::choice(ui, &["Mono", "Stereo"], at, online).is_some() {
+            cx.view.armed = Some(Armed::SetWidth(strip));
         }
     });
     if cx.view.armed != Some(Armed::SetWidth(strip)) {
@@ -1286,10 +1275,16 @@ fn reasons(ui: &mut Ui, cx: &Cx<'_>) -> Outcome {
 }
 
 /// The pairing request, a modal in the middle of the screen: the client's
-/// name, the code alone on its line, the time left, Dismiss and Reset
-/// pairing. Esc dismisses it. Keyboard focus stays in it, on Dismiss
-/// unless the operator moves it. Returns what the operator did.
-pub fn pairing(ctx: &egui::Context, request: &PairingRequest) -> Option<PairingAction> {
+/// name, the code alone on its line, the time left, the access that the
+/// code gives with its picker (the buses of `show`, this machine's show),
+/// Dismiss and Reset pairing. Esc dismisses it. Keyboard focus stays in
+/// it, on Dismiss unless the operator moves it. Returns what the operator
+/// did.
+pub fn pairing(
+    ctx: &egui::Context,
+    request: &PairingRequest,
+    show: Option<&lambda_model::Show>,
+) -> Option<PairingAction> {
     let seconds = request.expires_in.as_secs();
     let (chosen, escape) = modal(ctx, Id::new("pairing"), WIDTH, |ui| {
         popover_title(ui, &format!("Pair {}?", request.name), "");
@@ -1307,24 +1302,42 @@ pub fn pairing(ctx: &egui::Context, request: &PairingRequest) -> Option<PairingA
             Token::Dim,
         );
         ui.add_space(space::S8);
-        ui.horizontal(|ui| {
-            let dismiss = action(ui, "Dismiss  Esc", true, false);
-            let reset = action(ui, "Reset pairing", true, false).on_hover_text(
-                "Cancel this code and clear the wrong-code lock. \
-                 The next request gets a new code. Paired clients stay paired.",
+        let access = crate::screens::access::words(&request.access, show);
+        text(
+            ui,
+            format!("The client gets {access}."),
+            Role::Body,
+            Token::Text,
+        );
+        let picked = crate::screens::access::pick_access(ui, &request.access, show, true);
+        if show.is_none() {
+            note(
+                ui,
+                "To give the code a mix, show this machine's engine (Connect, Use this machine).",
+                Token::Dim,
             );
-            if !dismiss.has_focus() && !reset.has_focus() {
-                dismiss.request_focus();
-            }
-            if dismiss.clicked() {
-                Some(PairingAction::Dismiss)
-            } else if reset.clicked() {
-                Some(PairingAction::Reset)
-            } else {
-                None
-            }
-        })
-        .inner
+        }
+        ui.add_space(space::S8);
+        let answer = ui
+            .horizontal(|ui| {
+                let dismiss = action(ui, "Dismiss  Esc", true, false);
+                let reset = action(ui, "Reset pairing", true, false).on_hover_text(
+                    "Cancel this code and clear the wrong-code lock. \
+                 The next request gets a new code. Paired clients stay paired.",
+                );
+                if ui.ctx().memory(egui::Memory::focused).is_none() {
+                    dismiss.request_focus();
+                }
+                if dismiss.clicked() {
+                    Some(PairingAction::Dismiss)
+                } else if reset.clicked() {
+                    Some(PairingAction::Reset)
+                } else {
+                    None
+                }
+            })
+            .inner;
+        picked.map(PairingAction::Access).or(answer)
     });
     if escape {
         Some(PairingAction::Dismiss)
@@ -1386,7 +1399,8 @@ fn input_picker(
     egui::ScrollArea::vertical()
         .max_height(LIST_HEIGHT)
         .show(ui, |ui| {
-            for first in starts(count, target.width) {
+            let players = cx.mirror.recorder().map_or(0, |state| state.players);
+            for first in pick_starts(count, players, target.width) {
                 // The channel sources that already take one of these inputs.
                 let users: Vec<String> = show
                     .patch
@@ -1405,7 +1419,7 @@ fn input_picker(
                     })
                     .collect();
                 let label = crate::screens::patch::port_label(
-                    "In",
+                    crate::screens::patch::Port::In,
                     first,
                     channel_count(target.width),
                     crate::screens::patch::port_names(show, cx.mirror.capabilities()).0,
@@ -1437,7 +1451,11 @@ fn output_picker(
     let title = match current {
         Some(output) => format!(
             "{name} on {}",
-            io_label("Out", output, format_channels(width))
+            io_label(
+                crate::screens::patch::Port::Out,
+                output,
+                format_channels(width)
+            )
         ),
         None => format!("{name} to output"),
     };
@@ -1477,7 +1495,8 @@ fn output_picker(
     egui::ScrollArea::vertical()
         .max_height(LIST_HEIGHT)
         .show(ui, |ui| {
-            for first in starts(count, width) {
+            let tracks = cx.mirror.recorder().map_or(0, |state| state.tracks);
+            for first in pick_starts(count, tracks, width) {
                 let mut feeds_here = false;
                 let users: Vec<String> = patched
                     .iter()
@@ -1499,7 +1518,7 @@ fn output_picker(
                     format!("replaces {}", users.join(", "))
                 };
                 let label = crate::screens::patch::port_label(
-                    "Out",
+                    crate::screens::patch::Port::Out,
                     first,
                     format_channels(width),
                     crate::screens::patch::port_names(show, cx.mirror.capabilities()).1,
@@ -1578,9 +1597,53 @@ fn direct_form(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, tap: &mut DirectTap) -
     cancel(ui, outcome)
 }
 
-/// The source of the cue bus when no strip is soloed: silence or a bus.
+/// The add-tie-line form: an input of the clock or a player track, which
+/// opens the output picker of that tie line. A row names the outputs that
+/// the input already ties to.
+fn tie_form(ui: &mut Ui, cx: &Cx<'_>, show: &Show) -> Outcome {
+    popover_title(ui, "Add tie line", "an input straight to outputs");
+    let count = active_backend(show, cx.mirror.capabilities()).map_or(0, |b| b.inputs);
+    let players = cx.mirror.recorder().map_or(0, |state| state.players);
+    if count == 0 && players == 0 {
+        note(ui, "The clock source has no inputs.", Token::Dim);
+    }
+    let names = crate::screens::patch::port_names(show, cx.mirror.capabilities()).0;
+    let mut outcome = Outcome::Open;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    egui::ScrollArea::vertical()
+        .max_height(LIST_HEIGHT)
+        .show(ui, |ui| {
+            for input in pick_starts(count, players, BusFormat::Mono) {
+                let source = OutputSource::Tie(input);
+                let tied: Vec<String> = (show.patch.outputs.iter())
+                    .filter(|output| output.source == source)
+                    .map(|output| io_label(crate::screens::patch::Port::Out, output.output, 1))
+                    .collect();
+                let detail = if tied.is_empty() {
+                    String::new()
+                } else {
+                    format!("to {}", tied.join(", "))
+                };
+                let label = crate::screens::patch::port_label(
+                    crate::screens::patch::Port::In,
+                    input,
+                    1,
+                    names,
+                );
+                if list_row(ui, &label, &detail, false, cx.online).clicked() {
+                    outcome = Outcome::Next(Overlay::OutputPicker(source, None));
+                }
+            }
+        });
+    cancel(ui, outcome)
+}
+
+/// The source of this client's cue bus when no strip is soloed: silence or
+/// a bus.
 fn cue_source_picker(ui: &mut Ui, cx: &Cx<'_>, show: &Show) -> Outcome {
-    popover_title(ui, "Cue source", "when no strip is soloed");
+    let cue = cx.view.cue;
+    let detail = format!("{}, when no strip is soloed", cue.name());
+    popover_title(ui, "Cue source", &detail);
     ui.spacing_mut().item_spacing.y = 0.0;
     let choices = std::iter::once((CueSource::Silent, "Silent".to_owned(), "")).chain(
         show.buses.iter().map(|bus| {
@@ -1593,9 +1656,9 @@ fn cue_source_picker(ui: &mut Ui, cx: &Cx<'_>, show: &Show) -> Outcome {
     );
     let mut outcome = Outcome::Open;
     for (source, label, detail) in choices {
-        let current = show.cue.idle == source;
+        let current = show.cue_bus(cue).idle == source;
         if list_row(ui, &label, detail, current, cx.online).clicked() && !current {
-            outcome = Outcome::Commit(vec![Edit::SetCueSource(source)]);
+            outcome = Outcome::Commit(vec![Edit::SetCueSource(source, cue)]);
         }
     }
     cancel(ui, outcome)
@@ -1604,7 +1667,7 @@ fn cue_source_picker(ui: &mut Ui, cx: &Cx<'_>, show: &Show) -> Outcome {
 /// The alignment group of the output that starts at `output`: the default
 /// group or one of the show's groups.
 fn output_group_picker(ui: &mut Ui, cx: &Cx<'_>, show: &Show, output: IoChannel) -> Outcome {
-    let label = crate::screens::patch::io_label("Out", output, 1);
+    let label = crate::screens::patch::io_label(crate::screens::patch::Port::Out, output, 1);
     popover_title(ui, "Alignment group", &label);
     ui.spacing_mut().item_spacing.y = 0.0;
     let current = (show.patch.outputs.iter())
@@ -1682,7 +1745,7 @@ fn receive_input_picker(
                 };
                 let input = IoChannel(first);
                 let picked = current == Some(input);
-                let label = io_label("In", input, channels);
+                let label = io_label(crate::screens::patch::Port::In, input, channels);
                 let enabled = cx.online && users.is_empty() && !picked;
                 if list_row(ui, &label, &detail, picked, enabled).clicked() {
                     outcome = Outcome::Commit(vec![Edit::PutReceive(Aes67Receive {
@@ -1747,7 +1810,11 @@ fn send_form(ui: &mut Ui, cx: &Cx<'_>, show: &Show, form: &mut SendForm) -> Outc
         let mut first = form.output + 1;
         number(ui, &mut first, 1..=last + 1, 56.0);
         form.output = first - 1;
-        let outputs = io_label("Out", IoChannel(form.output), u16::from(form.channels));
+        let outputs = io_label(
+            crate::screens::patch::Port::Out,
+            IoChannel(form.output),
+            u16::from(form.channels),
+        );
         text(ui, outputs, Role::Body, Token::Dim);
     });
     text(ui, "Multicast group", Role::Label, Token::Dim);

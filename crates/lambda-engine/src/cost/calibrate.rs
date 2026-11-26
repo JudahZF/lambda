@@ -5,6 +5,7 @@ use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Instant;
 
+use lambda_dsp::automix::{Group, Member, Mode};
 use lambda_dsp::base::{
     AlignmentDelay, COMPENSATION_STAGE_MS, GainStage, MAX_ALIGNMENT_MS, MAX_BUS_DELAY_MS, Mute,
     Pan, PeakMeter, Polarity, Send, StereoImage, StereoMode, sum_into,
@@ -27,7 +28,8 @@ const SAMPLE_BLOCKS: usize = 1_024;
 /// A source covers sends, bus inputs and cue sums. A bus input covers the
 /// trim, polarity and delay of a bus; a stereo image the mode and width of
 /// a stereo channel. An I/O op covers patch copies. The generator keeps its
-/// costliest kind; talkback is its two gain stages. Barrier samples include pool wake and completion costs; this is
+/// costliest kind; talkback is its two gain stages; an automix member is
+/// one member of a two-member group, in its costlier mode. Barrier samples include pool wake and completion costs; this is
 /// conservative for a layer barrier. One worker needs no barrier.
 ///
 /// Run only when the live engine is stopped. This takes seconds. Use a
@@ -78,6 +80,14 @@ fn measure_table(
             samples,
         );
         ops.insert(Op::Source(width), send.max(sum));
+        let automix = [Mode::GainSharing, Mode::Nom].map(|mode| {
+            measure(
+                &mut AutomixWorkload::new(rate, block, width, mode),
+                warmup,
+                samples,
+            )
+        });
+        ops.insert(Op::Automix(width), automix.into_iter().max().unwrap_or(0));
         for kind in FxKind::KERNELS {
             let Some(kernel) = KernelConfig::new(rate, width, block.frames()) else {
                 unreachable!("BlockFrames guarantees a valid KernelConfig");
@@ -692,6 +702,55 @@ impl Workload for TalkbackWorkload {
     }
 }
 
+/// One member of a two-member automix group in `mode`: its detector, the
+/// group's pass over both members and its gain. The other member's
+/// detector runs outside the timed call. Moving: the weight, the chair and
+/// the participation change every other block.
+struct AutomixWorkload {
+    width: Width,
+    signal: Vec<f32>,
+    audio: Audio,
+    members: [Member; 2],
+    group: Group,
+}
+
+impl AutomixWorkload {
+    fn new(rate: SampleRate, block: BlockFrames, width: Width, mode: Mode) -> Self {
+        Self {
+            width,
+            signal: signal(block),
+            audio: Audio::new(block),
+            members: [Member::new(rate, 0.0, true), Member::new(rate, 0.0, true)],
+            group: Group::new(rate, mode),
+        }
+    }
+}
+
+impl Workload for AutomixWorkload {
+    fn prepare(&mut self, index: usize, moving: bool) {
+        self.audio.refill(&self.signal);
+        let alternate = moving && index.is_multiple_of(2);
+        let [member, other] = &mut self.members;
+        member.set_weight_db(if alternate { 6.0 } else { 0.0 });
+        member.set_active(!alternate);
+        other.set_chair(alternate);
+        other.detect(&[&self.signal], self.signal.len());
+    }
+
+    fn run(&mut self) {
+        let frames = self.signal.len();
+        let sides = [self.audio.left.as_slice(), self.audio.right.as_slice()];
+        self.members[0].detect(black_box(&sides[..self.width.channels()]), frames);
+        self.group.mix(&mut self.members, frames);
+        let mut sides = [
+            self.audio.left.as_mut_slice(),
+            self.audio.right.as_mut_slice(),
+        ];
+        self.members[0].apply(&mut sides[..self.width.channels()], frames);
+        black_box((&self.audio.left, &self.audio.right));
+    }
+}
+
 struct IoWorkload {
     signal: Vec<f32>,
     output: Vec<f32>,
@@ -743,6 +802,7 @@ mod tests {
             assert!(model.op_ns(Op::Strip(width)) > 0);
             assert!(model.op_ns(Op::BusInput(width)) > 0);
             assert!(model.op_ns(Op::Source(width)) > 0);
+            assert!(model.op_ns(Op::Automix(width)) > 0);
             for kind in FxKind::KERNELS {
                 assert!(model.op_ns(Op::Fx(kind, width)) > 0);
             }
@@ -758,7 +818,7 @@ mod tests {
         let stored: StoredOps = minicbor::decode(&bytes).unwrap();
         assert_eq!(
             stored.ops.len(),
-            Width::ALL.len() * (FxKind::KERNELS.len() + 3) + 4
+            Width::ALL.len() * (FxKind::KERNELS.len() + 4) + 4
         );
         assert_eq!(CostModel::decode(&bytes).unwrap(), model);
     }

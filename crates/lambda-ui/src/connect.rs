@@ -92,6 +92,9 @@ pub enum ConnectError {
     Tls,
     /// The engine sent something that this client does not read.
     Protocol,
+    /// The client and the engine are of different builds: one refused
+    /// the other's hello.
+    Version,
     /// The saved pairing data cannot be read or written.
     Storage,
     /// The connection closed.
@@ -123,6 +126,9 @@ impl ConnectError {
             Self::Tls => "The secure connection failed.",
             Self::Protocol => {
                 "The engine sent a message that this version cannot read. Update Lambda."
+            }
+            Self::Version => {
+                "This client and the engine are different versions. Update both to the same version."
             }
             Self::Storage => "The saved pairing data cannot be read or written on this computer.",
             Self::Closed => "The connection closed.",

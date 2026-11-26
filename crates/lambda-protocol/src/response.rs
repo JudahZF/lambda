@@ -164,6 +164,11 @@ pub struct Subscribed {
     /// the bytes fetches them ([`crate::PluginRequest::GetState`]).
     #[n(1)]
     pub snapshot: Option<Box<Show>>,
+    /// Key 2: the engine's recall state now ([`crate::RecallState`]), by
+    /// reference, its times counted from this answer. Absent: it holds
+    /// nothing.
+    #[n(2)]
+    pub recall: Option<lambda_model::StateRef>,
 }
 
 /// A stored show. CDDL `show-entry`.
@@ -176,6 +181,25 @@ pub struct ShowEntry {
     /// Key 1: the name.
     #[n(1)]
     pub name: String,
+}
+
+/// One autosave generation of the running show. CDDL `autosave-entry`.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct AutosaveEntry {
+    /// Key 0: the generation, from 1 (the newest).
+    #[n(0)]
+    pub generation: u8,
+    /// Key 1: the show name in it.
+    #[n(1)]
+    pub name: String,
+    /// Key 2: when the engine wrote it, in seconds since the Unix epoch.
+    #[n(2)]
+    pub saved: u64,
+    /// Key 3: the hash of its file: its identity, for
+    /// [`crate::ShowRequest::LoadAutosave`].
+    #[n(3)]
+    pub hash: lambda_model::StateHash,
 }
 
 /// Why a request failed for a reason outside the model. CDDL `failure`.
@@ -239,6 +263,10 @@ pub enum Failure {
     /// edit names by hash. Upload it first ([`crate::PluginRequest::PutState`]).
     #[n(15)]
     StateNotFound,
+    /// Go named a scene that is not the next scene: the next scene moved
+    /// before the request came. Nothing changed.
+    #[n(16)]
+    NotNext,
     /// The engine holds as many partial uploads of all clients as it takes
     /// (`UPLOAD_BYTES` by their declared totals). Nothing started; try
     /// again later.
@@ -248,6 +276,36 @@ pub enum Failure {
     /// at offset 0.
     #[n(45)]
     UploadExpired,
+    /// This client may only view ([`crate::Access::View`]). Nothing changed.
+    #[n(17)]
+    ViewOnly,
+    /// This client may change only the mixes of its buses
+    /// ([`crate::Access::Mix`]). Nothing changed.
+    #[n(18)]
+    MixOnly,
+    /// No autosave generation has the content that a load named: the
+    /// engine wrote newer ones since the client listed them. Nothing
+    /// changed; list them again.
+    #[n(19)]
+    AutosaveGone,
+    /// The active cue list does not hold the scene or cue that the
+    /// request names, or no cue list is active. Nothing changed.
+    #[n(20)]
+    NotInList,
+    /// The running show changed (a load, a new show, a takeover) while a
+    /// job for the show before ran: a Save as, a load or a scene capture.
+    /// Nothing changed.
+    #[n(21)]
+    ShowChanged,
+    /// The virtual soundcheck is on: only a channel's own switch and
+    /// Return to live change a source then. Nothing changed.
+    #[n(22)]
+    Soundcheck,
+    /// The channels that a soundcheck Start would switch differ from those
+    /// that the request names: the patch or a Stay live choice changed
+    /// since the panel showed them. Nothing changed.
+    #[n(23)]
+    PatchChanged,
 }
 
 /// The engine's response to a request. CDDL `response`.
@@ -280,10 +338,10 @@ pub enum Response {
         #[n(1)]
         error: ModelError,
     },
-    /// A structural change (`Change::Edits` or `Change::Show`) was committed
-    /// after the transaction's `base`. The engine records the revision of
-    /// the last structural commit. Parameter commits alone do not make a
-    /// transaction stale. Carries the current revision. Nothing changed.
+    /// A structural change (`Change::Edits`, `Change::Combined` or
+    /// `Change::Show`) was committed after the transaction's `base`. The
+    /// engine records the revision of the last structural commit. Parameter
+    /// commits alone do not make a transaction stale. Carries the current revision. Nothing changed.
     #[n(5)]
     Stale(#[n(0)] Revision),
     /// The subscription is in place.
@@ -347,4 +405,20 @@ pub enum Response {
     /// A chunk of a plug-in state ([`crate::PluginRequest::GetState`]).
     #[n(20)]
     StateChunk(#[n(0)] Chunk),
+    /// The autosave generations of the running show, newest first.
+    #[n(80)]
+    Autosaves(#[n(0)] Vec<AutosaveEntry>),
+    /// The paired clients, after a list or a change.
+    #[n(21)]
+    Clients(#[n(0)] Vec<crate::PairedClient>),
+    /// A new pairing code ([`crate::ClientsRequest::Pair`]).
+    #[n(22)]
+    PairingCode(#[n(0)] crate::PairingOffer),
+    /// Part of a file of the host's recordings folder
+    /// ([`crate::RecorderRequest::Download`]).
+    #[n(23)]
+    RecordingChunk(#[n(0)] Chunk),
+    /// Part of a preset file ([`crate::PresetRequest::Export`]).
+    #[n(24)]
+    PresetChunk(#[n(0)] Chunk),
 }

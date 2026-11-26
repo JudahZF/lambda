@@ -17,11 +17,11 @@ use std::net::Ipv4Addr;
 use std::num::NonZeroU16;
 
 use lambda_model::{
-    BusProfile, Change, ChannelParam, ClockSource, Colour, DirectTap, Edit, FxKind, InsertSlot,
-    IoChannel, LayerSize, MAX_PAYLOAD_BYTES, MAX_STREAM_CHANNELS, MidiChannel, MidiMessage,
-    MidiPattern, ModelError, ObjectRef, PacketTime, ParamId, ParamRef, ParamSet, ParamValue,
-    PluginParamId, PluginState, PtpDomain, Ramp, RecallScope, ReceiveDelay, SampleRate, ShowId,
-    SourceSide, Starter, StateHash, StateRef, StripRef, U7,
+    BusProfile, Change, ChannelParam, ClockSource, Colour, CueId, CueParam, DirectTap, Edit,
+    FxKind, InsertSlot, IoChannel, LayerSize, MAX_PAYLOAD_BYTES, MAX_STREAM_CHANNELS, MidiChannel,
+    MidiMessage, MidiPattern, ModelError, ObjectRef, PacketTime, ParamId, ParamRef, ParamSet,
+    ParamValue, PluginParamId, PluginState, PtpDomain, Ramp, RecallScope, ReceiveDelay, SampleRate,
+    ShowId, SourceSide, Starter, StateHash, StateRef, StripRef, U7,
 };
 use lambda_protocol::{
     Accepted, Aes67Report, Aes67Support, Aes67Telemetry, Backend, BackendKind, Budget, BudgetBasis,
@@ -47,7 +47,8 @@ use uuid::Uuid;
 
 use deterministic::assert_deterministic;
 use example::{
-    COMP, FRONT, KICK, MAIN, MIX, MULTITRACK, PLUGIN, STAGE, VERSE, VOCAL, VOX, example_show,
+    COMP, FRONT, KICK, MAIN, MIX, MULTITRACK, PLUGIN, STAGE, VERSE, VOCAL, VOX, change_body,
+    example_show,
 };
 
 const SCHEMA: &str = include_str!("../../../spec/protocol.cddl");
@@ -292,6 +293,12 @@ fn engine_messages() -> Vec<EngineMessage> {
             compensation: None,
             renderers: Vec::new(),
             drivers: Vec::new(),
+            recovery: None,
+            recall: None,
+            surface: vec![
+                lambda_protocol::SurfaceState::Connected,
+                lambda_protocol::SurfaceState::PortLost("X-Touch Ext".into()),
+            ],
         }))
     };
     let load = DspLoad {
@@ -369,6 +376,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                 over: false,
             }],
             renderers: vec![lambda_model::RendererProtocol::AdmOsc],
+            automix: false,
         })),
         EngineMessage::Capabilities(Box::new(Capabilities {
             kind: EngineKind::Qubit,
@@ -393,6 +401,7 @@ fn engine_messages() -> Vec<EngineMessage> {
             loudness: None,
             groups: Vec::new(),
             renderers: Vec::new(),
+            automix: false,
         })),
         response(1, Response::Done),
         response(2, Response::Committed(Revision(43))),
@@ -432,6 +441,7 @@ fn engine_messages() -> Vec<EngineMessage> {
             Response::Subscribed(Subscribed {
                 revision: Revision(44),
                 snapshot: Some(Box::new(wire_show())),
+                recall: None,
             }),
         ),
         response(
@@ -439,6 +449,7 @@ fn engine_messages() -> Vec<EngineMessage> {
             Response::Subscribed(Subscribed {
                 revision: Revision(44),
                 snapshot: None,
+                recall: None,
             }),
         ),
         response(
@@ -580,6 +591,21 @@ fn engine_messages() -> Vec<EngineMessage> {
                     }),
                     preamp_owner: vec![],
                     drivers: Vec::new(),
+                    surface: Some(lambda_protocol::SurfaceSettings {
+                        units: vec![
+                            lambda_protocol::SurfaceUnit {
+                                input: "X-Touch".into(),
+                                output: "X-Touch".into(),
+                                extender: false,
+                            },
+                            lambda_protocol::SurfaceUnit {
+                                input: "X-Touch Ext In".into(),
+                                output: "X-Touch Ext Out".into(),
+                                extender: true,
+                            },
+                        ],
+                        rec: lambda_protocol::RecButton::Source,
+                    }),
                 }),
                 effects: vec![
                     HostEffect::Now,
@@ -608,6 +634,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                     plugins: None,
                     preamp_owner: vec![],
                     drivers: Vec::new(),
+                    surface: None,
                 }),
                 effects: vec![],
             },
@@ -619,6 +646,7 @@ fn engine_messages() -> Vec<EngineMessage> {
         EngineMessage::Delta(Delta {
             revision: Revision(45),
             change: Change::Edits(edits),
+            recall: None,
         }),
         EngineMessage::Delta(Delta {
             revision: Revision(46),
@@ -627,10 +655,24 @@ fn engine_messages() -> Vec<EngineMessage> {
                 value: ParamValue::Switch(true),
                 ramp: None,
             }]),
+            recall: None,
         }),
         EngineMessage::Delta(Delta {
             revision: Revision(47),
             change: Change::Show(Box::new(wire_show())),
+            recall: None,
+        }),
+        EngineMessage::Delta(Delta {
+            revision: Revision(48),
+            change: Change::Combined {
+                edits: vec![Edit::RenameShow("Pasted".into())],
+                sets: vec![ParamSet {
+                    target: ParamRef::FxBypass(COMP),
+                    value: ParamValue::Switch(false),
+                    ramp: None,
+                }],
+            },
+            recall: Some(lambda_model::StateRef::of(&cbor::encode(&recall_state()))),
         }),
         EngineMessage::Meters(MeterFrame {
             strips: vec![StripMeters {
@@ -639,6 +681,8 @@ fn engine_messages() -> Vec<EngineMessage> {
                 pre_fader: vec![-9.0],
                 post_fader: vec![f32::NEG_INFINITY],
                 reduction: vec![FxReduction { fx: COMP, db: 3.2 }],
+                automix: None,
+                automix_open: false,
             }],
             ..MeterFrame::default()
         }),
@@ -727,6 +771,7 @@ fn engine_messages() -> Vec<EngineMessage> {
                 side: ProtectSide::Main,
                 peer: None,
                 lost: None,
+                limits: Vec::new(),
                 not_ready: vec![
                     NotReady::Link("the main engine disconnected".into()),
                     NotReady::Syncing,
@@ -756,6 +801,9 @@ fn engine_messages() -> Vec<EngineMessage> {
                 last_error: Some("Connection refused (os error 111)".into()),
             }],
             drivers: Vec::new(),
+            recovery: None,
+            recall: None,
+            surface: Vec::new(),
         })),
         EngineMessage::Host(Box::new(HostReport {
             clock: ClockReport::Running,
@@ -881,6 +929,15 @@ fn engine_messages() -> Vec<EngineMessage> {
                 side: ProtectSide::Backup,
                 peer: Some(vec![NotReady::Syncing]),
                 lost: Some(2),
+                limits: vec![
+                    lambda_protocol::ProtectionLimit::Playback {
+                        first: 1,
+                        last: 2,
+                        feeds: "Walk-in".into(),
+                        others: 0,
+                    },
+                    lambda_protocol::ProtectionLimit::Recording(None),
+                ],
             }),
             devices: None,
             vm: Some(VmReport {
@@ -894,6 +951,9 @@ fn engine_messages() -> Vec<EngineMessage> {
             compensation: None,
             renderers: Vec::new(),
             drivers: Vec::new(),
+            recovery: None,
+            recall: None,
+            surface: Vec::new(),
         })),
         EngineMessage::Host(Box::new(HostReport {
             clock: ClockReport::Running,
@@ -930,6 +990,9 @@ fn engine_messages() -> Vec<EngineMessage> {
             compensation: None,
             renderers: Vec::new(),
             drivers: Vec::new(),
+            recovery: None,
+            recall: None,
+            surface: Vec::new(),
         })),
         vm_report(VmState::Off),
         vm_report(VmState::Starting),
@@ -999,7 +1062,7 @@ fn all_edits() -> Vec<Edit> {
         Edit::PatchOutput(show.patch.outputs[0]),
         Edit::PatchOutput(show.patch.outputs[3]),
         Edit::UnpatchOutput(IoChannel(0)),
-        Edit::SetCueSource(show.cue.idle),
+        Edit::SetCueSource(show.cue.idle, CueId::A),
         Edit::SetRate(SampleRate::Hz48000),
         Edit::SetClock(show.clock),
         Edit::PutTemplate(show.templates[0].clone()),
@@ -1282,17 +1345,28 @@ fn minor_extensions_preserve_known_messages() {
 }
 
 #[test]
-fn major_version_decides_compatibility() {
+fn major_version_and_build_decide_compatibility() {
     let next_minor = ProtocolVersion {
         minor: PROTOCOL_VERSION.minor + 1,
         ..PROTOCOL_VERSION
     };
     let next_major = ProtocolVersion {
         major: PROTOCOL_VERSION.major + 1,
-        minor: 0,
+        ..PROTOCOL_VERSION
     };
     assert!(PROTOCOL_VERSION.is_compatible(next_minor));
     assert!(!PROTOCOL_VERSION.is_compatible(next_major));
+    // A peer from before pre-release builds sends `[1, 0]`: build 0.
+    let old: ProtocolVersion = cbor::decode(&[0x82, 0x01, 0x00]).unwrap();
+    assert_eq!(old.build, 0);
+    assert!(!PROTOCOL_VERSION.is_compatible(old));
+    // Build 1 had the soundcheck request without its channel list (and
+    // the other messages that changed since): it must not pass the hello.
+    let build_1 = ProtocolVersion {
+        build: 1,
+        ..PROTOCOL_VERSION
+    };
+    assert!(!PROTOCOL_VERSION.is_compatible(build_1));
 }
 
 #[test]
@@ -1423,6 +1497,7 @@ fn meter_views_round_trip_and_match_the_schema() {
             loudness: None,
             groups: Vec::new(),
             renderers: Vec::new(),
+            automix: false,
         })),
     ];
     for message in &clients {
@@ -1515,6 +1590,7 @@ fn plugin_live_state_round_trips_and_matches_the_schema() {
                         ],
                         params: true,
                         touched: Some(PluginParamId(7)),
+                        unread: vec![PluginParamId(9)],
                         refused: None,
                     }),
                 }],
@@ -1533,6 +1609,7 @@ fn plugin_live_state_round_trips_and_matches_the_schema() {
                 texts: vec![],
                 params: false,
                 touched: None,
+                unread: Vec::new(),
                 refused: None,
             }),
         }],
@@ -1562,6 +1639,7 @@ fn plugin_live_state_round_trips_and_matches_the_schema() {
                     texts: vec![],
                     params: true,
                     touched: None,
+                    unread: Vec::new(),
                     refused: Some(refused),
                 }),
             }],
@@ -1981,6 +2059,9 @@ mod presets {
             round_trip(preset);
             assert_matches_schema("lambda", &cbor::encode(preset), &preset.name);
         }
+        let file = lambda_model::PresetFile::new(presets.clone());
+        round_trip(&file);
+        assert_matches_schema("lambda", &cbor::encode(&file), "preset file");
         let filters = [
             PresetFilter::All,
             PresetFilter::Fx,
@@ -2001,6 +2082,19 @@ mod presets {
                 name: "Lead comp".into(),
             },
             PresetRequest::Delete(MINE),
+            PresetRequest::Export {
+                preset: Some(MINE),
+                offset: 0,
+            },
+            PresetRequest::Export {
+                preset: None,
+                offset: 65_536,
+            },
+            PresetRequest::Import(lambda_protocol::Chunk {
+                offset: 0,
+                total: 3,
+                data: vec![1, 2, 3],
+            }),
         ]);
         requests.extend(
             presets
@@ -2029,6 +2123,11 @@ mod presets {
             Response::PresetList(PresetPage::default()),
             Response::Failed(Failure::PresetNotFound),
             Response::Failed(Failure::ReadOnly),
+            Response::PresetChunk(lambda_protocol::Chunk {
+                offset: 0,
+                total: 3,
+                data: vec![1, 2, 3],
+            }),
         ];
         responses.extend(
             presets
@@ -2138,8 +2237,9 @@ mod presets {
 
 // ------------------------------------------------- scene pointers and undo
 
-/// The scene requests Go, Next, Previous, `SetNext` and Undo (indices 5 to
-/// 9), the failure `nothing-to-recall` (11), the edit `SetScenePointers`
+/// The scene requests Go (with and without the expected scene), Next,
+/// Previous, `SetNext` and Undo (indices 5 to 9), the failures
+/// `nothing-to-recall` (11) and `not-next` (16), the edit `SetScenePointers`
 /// (45), the error `SceneLocked` (45), scene notes and lock (keys 6 and 7)
 /// and the show's pointers (key 19) round-trip and match the schema.
 #[test]
@@ -2147,7 +2247,8 @@ fn scene_pointers_and_undo_round_trip_and_match_the_schema() {
     use lambda_model::{SceneId, ScenePointers};
     let next = SceneId(Uuid::from_u128(0x42));
     let requests: Vec<ClientMessage> = [
-        SceneRequest::Go,
+        SceneRequest::Go(None),
+        SceneRequest::Go(Some(next)),
         SceneRequest::Next,
         SceneRequest::Previous,
         SceneRequest::SetNext(Some(next)),
@@ -2167,7 +2268,7 @@ fn scene_pointers_and_undo_round_trip_and_match_the_schema() {
         "scene requests",
     );
     // array(1), then the index.
-    assert_eq!(cbor::encode(&SceneRequest::Go), [0x81, 5]);
+    assert_eq!(cbor::encode(&SceneRequest::Go(None)), [0x81, 5]);
     assert_eq!(cbor::encode(&SceneRequest::Undo), [0x81, 9]);
 
     let failed = EngineMessage::Response(
@@ -2181,6 +2282,10 @@ fn scene_pointers_and_undo_round_trip_and_match_the_schema() {
         "nothing-to-recall",
     );
     assert_eq!(cbor::encode(&Failure::NothingToRecall), [11]);
+    let not_next =
+        EngineMessage::Response(RequestId(9), Box::new(Response::Failed(Failure::NotNext)));
+    round_trip(&not_next);
+    assert_matches_schema("engine-message", &cbor::encode(&not_next), "not-next");
     let too_large =
         EngineMessage::Response(RequestId(8), Box::new(Response::Failed(Failure::TooLarge)));
     round_trip(&too_large);
@@ -2190,6 +2295,7 @@ fn scene_pointers_and_undo_round_trip_and_match_the_schema() {
         last: Some(VERSE),
         next: Some(next),
         undo: true,
+        ..ScenePointers::default()
     };
     let edits = vec![
         Edit::SetScenePointers(pointers),
@@ -2213,13 +2319,157 @@ fn scene_pointers_and_undo_round_trip_and_match_the_schema() {
         last: Some(VERSE),
         next: None,
         undo: false,
+        ..ScenePointers::default()
     };
     round_trip(&show);
     assert_matches_schema("show", &cbor::encode(&show), "a show with scene pointers");
 }
 
-/// The MIDI actions of feedback work (`Toggle`, `SetTo`) in a show document,
-/// and the MIDI outputs host change, round-trip and match the schema.
+/// The scene tools (`CopyScope`, `Capture`, `ActivateList`, `SetNextCue`,
+/// `GoCue`, indices 10 to 14), the failure `not-in-list` (20), the edits
+/// `PutCueList`, `RemoveCueList` and `SetOscTargets` (160 to 162), the cue
+/// list and OSC target errors (157 to 161), a scene head with what it
+/// stores, its actions and its MIDI and OSC sends (keys 13 to 15), cue
+/// pointers (keys 3 to 5), the show's cue lists and OSC targets (keys 29
+/// and 30), `SendNow` (host request 10) and a recall fault with unsent
+/// messages (key 2) round-trip and match the schema.
+#[test]
+fn scene_tools_and_cue_lists_round_trip_and_match_the_schema() {
+    use lambda_model::{
+        CueList, CueListId, GroupSet, ListCue, ListCueId, ParamGroup, SceneSet, ScopeRule,
+        SoftKeyAction, Stored, StripSet,
+    };
+    use lambda_protocol::SceneCapture;
+    let list = CueListId(Uuid::from_u128(0x91));
+    let cue = ListCueId(Uuid::from_u128(0x92));
+    let part = RecallScope(vec![ScopeRule {
+        strips: StripSet::Only(vec![StripRef::Channel(KICK)]),
+        groups: GroupSet::EMPTY.with(ParamGroup::Names),
+    }]);
+    let requests: Vec<ClientMessage> = [
+        SceneRequest::CopyScope {
+            from: VERSE,
+            to: SceneSet::Numbers { first: 2, last: 9 },
+        },
+        SceneRequest::Capture(SceneCapture {
+            part: part.clone(),
+            scenes: SceneSet::Only(vec![VERSE]),
+            reference: None,
+        }),
+        SceneRequest::Capture(SceneCapture {
+            part: part.clone(),
+            scenes: SceneSet::All,
+            reference: Some(VERSE),
+        }),
+        SceneRequest::ActivateList(Some(list)),
+        SceneRequest::ActivateList(None),
+        SceneRequest::SetNextCue(cue),
+        SceneRequest::GoCue {
+            list,
+            cue,
+            scene: VERSE,
+        },
+    ]
+    .into_iter()
+    .zip(1..)
+    .map(|(scene, n)| ClientMessage::Request(RequestId(n), Request::Scene(scene)))
+    .collect();
+    for message in &requests {
+        round_trip(message);
+    }
+    assert_matches_schema(
+        "[* client-message]",
+        &cbor::encode(&requests),
+        "scene tools",
+    );
+    let failed =
+        EngineMessage::Response(RequestId(3), Box::new(Response::Failed(Failure::NotInList)));
+    round_trip(&failed);
+    assert_matches_schema("engine-message", &cbor::encode(&failed), "not-in-list");
+
+    let mut show = example_show();
+    let cue_list = CueList {
+        id: list,
+        name: "Act 1".into(),
+        cues: vec![ListCue {
+            id: cue,
+            scene: VERSE,
+            number: "12.5".into(),
+            name: "Band in".into(),
+        }],
+    };
+    show.cue_lists.push(cue_list.clone());
+    show.pointers = show.activate_pointers(Some(list)).unwrap();
+    show.scenes[0].stored = Some(Stored {
+        scope: part,
+        added: vec![StripRef::Channel(VOX)],
+    });
+    show.scenes[0].actions = vec![SoftKeyAction::ClearSolo];
+    let target = lambda_model::OscTarget {
+        name: "Video".into(),
+        address: Ipv4Addr::new(10, 0, 0, 9).into(),
+        port: NonZeroU16::new(53000).unwrap(),
+    };
+    show.osc_targets.push(target.clone());
+    let sends = vec![
+        lambda_model::SceneSend::Midi {
+            port: "Lights".into(),
+            channel: MidiChannel::new(0).unwrap(),
+            message: lambda_model::MidiSend::ControlChange(
+                U7::new(7).unwrap(),
+                U7::new(100).unwrap(),
+            ),
+        },
+        lambda_model::SceneSend::Osc {
+            target: "Video".into(),
+            address: "/cue/12/go".into(),
+            args: vec![
+                lambda_model::OscArg::Int(-3),
+                lambda_model::OscArg::Float(0.5),
+                lambda_model::OscArg::Text("go".into()),
+            ],
+        },
+    ];
+    show.scenes[0].sends.clone_from(&sends);
+    show.validate().unwrap();
+    round_trip(&show);
+    assert_matches_schema("show", &cbor::encode(&show), "a show with a cue list");
+    let send_now = ClientMessage::Request(
+        RequestId(9),
+        Request::Host(lambda_protocol::HostRequest::SendNow(sends[1].clone())),
+    );
+    round_trip(&send_now);
+    assert_matches_schema("client-message", &cbor::encode(&send_now), "SendNow");
+    let fault = lambda_protocol::RecallFault {
+        scene: Some(VERSE),
+        sets: Vec::new(),
+        unsent: vec!["MIDI to Lights: the port is not open".into()],
+    };
+    round_trip(&fault);
+    assert_matches_schema("recall-fault", &cbor::encode(&fault), "unsent");
+    let edits = vec![
+        Edit::PutCueList(cue_list),
+        Edit::RemoveCueList(list),
+        Edit::SetOscTargets(vec![target]),
+    ];
+    round_trip(&edits);
+    assert_matches_schema("[* edit]", &cbor::encode(&edits), "cue list edits");
+    for error in [
+        ModelError::TooManyCueLists(17),
+        ModelError::CueList(list),
+        ModelError::CuePointers,
+        ModelError::SceneAction(VERSE),
+        ModelError::NotFound(ObjectRef::CueList(list)),
+        ModelError::OscTargets,
+    ] {
+        round_trip(&error);
+        assert_matches_schema("model-error", &cbor::encode(&error), "cue list errors");
+    }
+}
+
+/// The MIDI actions of feedback work (`Toggle`, `SetTo`) and a pitch bend
+/// fader in a show document, and the MIDI outputs and surface host changes,
+/// round-trip and match the schema.
 #[test]
 fn midi_actions_and_outputs_round_trip_and_match_the_schema() {
     use lambda_model::{MidiAction, MidiBinding, Solo};
@@ -2247,6 +2497,17 @@ fn midi_actions_and_outputs_round_trip_and_match_the_schema() {
                 value: ParamValue::Solo(Solo::Pfl),
             },
         },
+        MidiBinding {
+            pattern: MidiPattern {
+                channel: MidiChannel::new(4).unwrap(),
+                message: MidiMessage::PitchBend,
+            },
+            action: MidiAction::SetParam {
+                target: ParamRef::Channel(VOX, ChannelParam::Fader),
+                min: -80.0,
+                max: 10.0,
+            },
+        },
     ]);
     show.validate().unwrap();
     round_trip(&show);
@@ -2263,6 +2524,15 @@ fn midi_actions_and_outputs_round_trip_and_match_the_schema() {
         Request::Host(HostRequest::Change(vec![
             change,
             HostChange::MidiOutputs(vec![]),
+            HostChange::Surface(Some(lambda_protocol::SurfaceSettings {
+                units: vec![lambda_protocol::SurfaceUnit {
+                    input: "X-Touch In".into(),
+                    output: "X-Touch Out".into(),
+                    extender: false,
+                }],
+                rec: lambda_protocol::RecButton::Off,
+            })),
+            HostChange::Surface(None),
         ])),
     );
     round_trip(&request);
@@ -2297,8 +2567,9 @@ fn scene_step_actions_round_trip_and_match_the_schema() {
 // ------------------------------------------- DCA and mute groups, monitor
 
 /// Every edit, parameter, error, document key and request of the DCA and
-/// mute groups and of the cue bus monitor round-trips and matches the
-/// schema. `ClearSolo` is request 10.
+/// mute groups, of the gangs, of names and membership in scenes and of the
+/// cue bus monitor round-trips and matches the schema. `ClearSolo` is
+/// request 10.
 #[test]
 fn groups_and_monitor_round_trip_and_match_the_schema() {
     use lambda_model::{
@@ -2316,7 +2587,17 @@ fn groups_and_monitor_round_trip_and_match_the_schema() {
     mute.members = vec![StripRef::Channel(VOX)];
     mute.on = true;
     let (dca_ref, mute_ref) = (GroupRef::Dca(drums), GroupRef::Mute(band));
+    let gang = lambda_model::Gang {
+        id: lambda_model::GangId(Uuid::from_u128(0x95)),
+        name: "Kit".into(),
+        colour: Colour { r: 4, g: 5, b: 6 },
+        members: vec![KICK, VOX],
+        links: lambda_model::LinkSet::FADER_MUTE.with(lambda_model::Link::Processing),
+        suspended: true,
+    };
     let edits = vec![
+        Edit::PutGang(gang.clone()),
+        Edit::RemoveGang(gang.id),
         Edit::AddDca {
             dca: dca.clone(),
             at: 0,
@@ -2349,8 +2630,8 @@ fn groups_and_monitor_round_trip_and_match_the_schema() {
             dca: drums,
             colour: Colour { r: 1, g: 2, b: 3 },
         },
-        Edit::SetSoloMode(SoloMode::Exclusive),
-        Edit::SetSoloMode(SoloMode::Additive),
+        Edit::SetSoloMode(SoloMode::Exclusive, CueId::A),
+        Edit::SetSoloMode(SoloMode::Additive, CueId::A),
     ];
     let set = |target, value, ramp| ParamSet {
         target,
@@ -2403,6 +2684,13 @@ fn groups_and_monitor_round_trip_and_match_the_schema() {
             from: ObjectRef::Layer(FRONT),
             to: ObjectRef::MuteGroup(band),
         },
+        ModelError::TooManyGangs(17),
+        ModelError::GangMember(KICK),
+        ModelError::NotFound(ObjectRef::Gang(gang.id)),
+        ModelError::DuplicateStripSetting {
+            scene: lambda_model::SceneId(Uuid::from_u128(0x96)),
+            strip: StripRef::Channel(KICK),
+        },
     ];
     for error in &errors {
         round_trip(error);
@@ -2414,6 +2702,22 @@ fn groups_and_monitor_round_trip_and_match_the_schema() {
     // array(3), 1 (Request), the ID 7, then array(1) with the index 10.
     assert_eq!(cbor::encode(&clear), [0x83, 0x01, 0x07, 0x81, 0x0a]);
     assert_matches_schema("client-message", &cbor::encode(&clear), "ClearSolo");
+    let changes = ClientMessage::Request(
+        RequestId(8),
+        Request::Changes {
+            transaction: Transaction {
+                base: Revision(3),
+                edits: vec![Edit::RemoveGroup(dca_ref)],
+            },
+            sets: vec![ParamSet {
+                target: ParamRef::Talkback(lambda_model::TalkbackParam::On),
+                value: ParamValue::Switch(false),
+                ramp: None,
+            }],
+        },
+    );
+    round_trip(&changes);
+    assert_matches_schema("client-message", &cbor::encode(&changes), "Changes");
 
     let mut show = example_show();
     show.dcas.push(dca);
@@ -2426,12 +2730,32 @@ fn groups_and_monitor_round_trip_and_match_the_schema() {
     let columns = &mut show.layers.layers[0].columns;
     columns.push(Some(LayerItem::Dca(drums)));
     columns.push(Some(LayerItem::MuteGroup(band)));
-    show.scenes[0].scope = RecallScope::everything();
-    show.scenes[0].values.push(Setting {
-        target: ParamRef::DcaFader(drums),
-        value: ParamValue::Number(-10.0),
+    show.gangs.push(gang);
+    // Names and membership: group-set bits 7 and 8, body keys 3 and 4.
+    show.scenes[0].scope = RecallScope::whole();
+    change_body(&mut show, 0, |body| {
+        body.values.push(Setting {
+            target: ParamRef::DcaFader(drums),
+            value: ParamValue::Number(-10.0),
+        });
+        body.names.push(lambda_model::NameSetting {
+            strip: StripRef::Channel(KICK),
+            name: "Kick in".into(),
+            colour: Colour { r: 1, g: 2, b: 3 },
+        });
+        body.members.push(lambda_model::MemberSetting {
+            strip: StripRef::Channel(VOX),
+            dcas: vec![drums],
+            mute_groups: vec![band],
+        });
     });
+    show.check_scene_data().expect("the scene data is valid");
     show.validate().expect("the show with groups is valid");
+    let body = (show.scene_data.iter())
+        .find(|(reference, _)| **reference == show.scenes[0].body)
+        .map(|(_, bytes)| bytes.to_vec())
+        .unwrap();
+    assert_matches_schema("scene-body", &body, "a body with names and groups");
     let bytes = cbor::encode(&show);
     assert_deterministic(&bytes);
     assert_eq!(lambda_model::load_show(&bytes), Ok(show));
@@ -2468,6 +2792,7 @@ fn soft_key_messages_round_trip_and_match_the_schema() {
         SoftKeyAction::Mix(LayerItem::Bus(MAIN)),
         SoftKeyAction::Spill(DcaId(Uuid::from_u128(0x91))),
         SoftKeyAction::AllSources(SourceSide::A),
+        SoftKeyAction::Lock,
     ];
     let keys: Vec<SoftKey> = (0..)
         .zip(actions)
@@ -2718,7 +3043,7 @@ fn generator_and_talkback_round_trip_and_match_the_schema() {
     };
     show.validate().expect("the show with signals is valid");
     let bytes = cbor::encode(&show);
-    assert!(keys(&bytes).ends_with(&[21, 22]));
+    assert!(keys(&bytes).contains(&21) && keys(&bytes).contains(&22));
     assert_deterministic(&bytes);
     assert_eq!(lambda_model::load_show(&bytes), Ok(show.clone()));
     assert_matches_schema("show", &bytes, "the show with signals");
@@ -2984,16 +3309,24 @@ fn preamp_messages_round_trip_and_match_the_schema() {
         link: vec![IoChannel(4), IoChannel(5)],
     })])
     .unwrap();
-    show.scenes[0].preamps.push(PreampSetting {
-        preamp: id,
-        gain_db: 39.6,
-        pad: false,
+    change_body(&mut show, 0, |body| {
+        body.preamps.push(PreampSetting {
+            preamp: id,
+            gain_db: 39.6,
+            pad: false,
+        });
     });
+    show.check_scene_data().unwrap();
     show.validate().unwrap();
     round_trip(&show);
     assert_matches_schema("show", &cbor::encode(&show), "a show with a preamp");
     let scene: &Scene = &show.scenes[0];
-    assert_matches_schema("scene", &cbor::encode(scene), "a scene with preamps");
+    assert_matches_schema("scene", &cbor::encode(scene), "a scene head");
+    let body = (show.scene_data.iter())
+        .find(|(reference, _)| **reference == scene.body)
+        .map(|(_, bytes)| bytes.to_vec())
+        .unwrap();
+    assert_matches_schema("scene-body", &body, "a body with preamps");
 
     let edits = vec![
         Edit::AddPreamp(Preamp {
@@ -3128,6 +3461,7 @@ fn preamp_messages_round_trip_and_match_the_schema() {
                     values: vec![],
                 },
             ],
+            surface: None,
         }),
         effects: vec![HostEffect::Now],
     };
@@ -3240,6 +3574,9 @@ fn preamp_messages_round_trip_and_match_the_schema() {
             }],
         })
         .collect(),
+        recovery: None,
+        recall: None,
+        surface: Vec::new(),
     }));
     round_trip(&report);
     assert_matches_schema(
@@ -3580,4 +3917,406 @@ fn renderer_messages_round_trip_and_match_the_schema() {
     };
     round_trip(&distance);
     assert_matches_schema("param-set", &cbor::encode(&distance), "a distance set");
+}
+
+/// The link ping, the autosave requests and answer, the show recovery of
+/// the host report with its dismissal, and the plug-in reasons of a
+/// follower round-trip and match the schema.
+#[test]
+fn recovery_autosaves_ping_and_plugin_reasons_match_the_schema() {
+    use lambda_protocol::{AutosaveEntry, ShowRecovery};
+    round_trip(&ClientMessage::Ping);
+    assert_matches_schema(
+        "client-message",
+        &cbor::encode(&ClientMessage::Ping),
+        "Ping",
+    );
+    round_trip(&EngineMessage::Pong);
+    assert_matches_schema(
+        "engine-message",
+        &cbor::encode(&EngineMessage::Pong),
+        "Pong",
+    );
+    for request in [
+        Request::Show(ShowRequest::Autosaves),
+        Request::Show(ShowRequest::LoadAutosave(StateHash([7; 32]))),
+        Request::Host(HostRequest::DismissRecovery),
+    ] {
+        let message = ClientMessage::Request(RequestId(5), request);
+        round_trip(&message);
+        assert_matches_schema(
+            "client-message",
+            &cbor::encode(&message),
+            "autosave request",
+        );
+    }
+    let autosaves = EngineMessage::Response(
+        RequestId(5),
+        Box::new(Response::Autosaves(vec![AutosaveEntry {
+            generation: 1,
+            name: "Main".into(),
+            saved: 1_764_000_000,
+            hash: StateHash([7; 32]),
+        }])),
+    );
+    round_trip(&autosaves);
+    assert_matches_schema("engine-message", &cbor::encode(&autosaves), "Autosaves");
+    let gone = EngineMessage::Response(
+        RequestId(6),
+        Box::new(Response::Failed(Failure::AutosaveGone)),
+    );
+    assert_matches_schema("engine-message", &cbor::encode(&gone), "AutosaveGone");
+    for (generation, lost_scenes) in [
+        (Some(1), Vec::new()),
+        (None, vec![lambda_model::SceneId(Uuid::from_u128(5))]),
+    ] {
+        let recovery = ShowRecovery {
+            reason: "not a show document: unknown value".into(),
+            moved: vec!["/data/shows/damaged/running-1764000000.show".into()],
+            generation,
+            lost_scenes,
+        };
+        round_trip(&recovery);
+        assert_matches_schema("show-recovery", &cbor::encode(&recovery), "show recovery");
+    }
+    let reasons = vec![
+        NotReady::PluginMissing("Verb".into()),
+        NotReady::PluginFallback("Eq".into()),
+        NotReady::PluginVersion {
+            name: "Comp".into(),
+            control: "2.0".into(),
+            own: "2.1".into(),
+        },
+        NotReady::PluginOnlyHere("Gate".into()),
+    ];
+    for reason in &reasons {
+        round_trip(reason);
+    }
+    assert_matches_schema("[* not-ready]", &cbor::encode(&reasons), "plug-in reasons");
+}
+
+/// Client access, the paired-client requests and their answers round-trip
+/// and match the schema.
+#[test]
+fn client_access_messages_match_the_schema() {
+    use lambda_protocol::{Access, ClientsRequest, PairedClient, PairedId, PairingOffer};
+    let mix = Access::Mix(vec![MAIN]);
+    let mut messages = vec![EngineMessage::Access(mix.clone())];
+    for access in [Access::Full, Access::View] {
+        messages.push(EngineMessage::Access(access));
+    }
+    let answers = [
+        Response::Clients(vec![PairedClient {
+            id: PairedId(7),
+            name: "Drum IEM".into(),
+            access: mix.clone(),
+            sessions: 1,
+            seen: Some(30),
+        }]),
+        Response::PairingCode(PairingOffer {
+            code: "123456".into(),
+            seconds: 300,
+            access: Access::View,
+        }),
+        Response::Failed(Failure::ViewOnly),
+        Response::Failed(Failure::MixOnly),
+    ];
+    messages.extend(
+        answers
+            .into_iter()
+            .map(|answer| EngineMessage::Response(RequestId(3), Box::new(answer))),
+    );
+    for message in &messages {
+        round_trip(message);
+    }
+    assert_matches_schema(
+        "[* engine-message]",
+        &cbor::encode(&messages),
+        "access answers",
+    );
+    let requests: Vec<ClientMessage> = [
+        ClientsRequest::List,
+        ClientsRequest::Pair(mix.clone()),
+        ClientsRequest::SetAccess {
+            client: PairedId(7),
+            access: Access::View,
+        },
+        ClientsRequest::Revoke(PairedId(7)),
+    ]
+    .into_iter()
+    .map(|request| {
+        ClientMessage::Request(RequestId(3), Request::Host(HostRequest::Clients(request)))
+    })
+    .collect();
+    for request in &requests {
+        round_trip(request);
+    }
+    assert_matches_schema(
+        "[* client-message]",
+        &cbor::encode(&requests),
+        "clients requests",
+    );
+}
+
+/// Every recorder request and a full recorder state round-trip and match
+/// the schema.
+#[test]
+fn recorder_requests_and_state_match_the_schema() {
+    use lambda_protocol::{
+        Player, RecorderRequest, RecorderState, Recording, RecordingFile, SampleFormat,
+    };
+    for request in [
+        RecorderRequest::Record {
+            tracks: 2,
+            format: SampleFormat::Int24,
+        },
+        RecorderRequest::Stop,
+        RecorderRequest::Load(Some("take-001.wav".into())),
+        RecorderRequest::Load(None),
+        RecorderRequest::Play,
+        RecorderRequest::Pause,
+        RecorderRequest::Locate(48_000),
+        RecorderRequest::Loop(true),
+        RecorderRequest::Refresh,
+        RecorderRequest::Download {
+            name: "take-001.wav".into(),
+            offset: 65_536,
+        },
+        RecorderRequest::Upload {
+            name: "walk-in.wav".into(),
+            chunk: lambda_protocol::Chunk {
+                offset: 0,
+                total: 4,
+                data: vec![1, 2, 3, 4],
+            },
+        },
+        RecorderRequest::Delete("take-001.wav".into()),
+        RecorderRequest::Rename {
+            from: "take-001.wav".into(),
+            to: "soundcheck.wav".into(),
+        },
+    ] {
+        let message =
+            ClientMessage::Request(RequestId(6), Request::Host(HostRequest::Recorder(request)));
+        round_trip(&message);
+        assert_matches_schema(
+            "client-message",
+            &cbor::encode(&message),
+            "recorder request",
+        );
+    }
+    let file = RecordingFile {
+        name: "take-001.wav".into(),
+        tracks: 2,
+        rate: 48_000,
+        format: SampleFormat::Float32,
+        frames: 96_000,
+        bytes: 768_080,
+        lost: 480,
+        kind: lambda_protocol::FileKind::Flac,
+    };
+    let full = RecorderState {
+        tracks: 64,
+        players: 64,
+        recording: Some(Recording {
+            file: Some("take-002.wav".into()),
+            tracks: 2,
+            format: SampleFormat::Int24,
+            frames: 4800,
+            dropped: 0,
+            levels: vec![0.5, 0.25],
+        }),
+        player: Some(Player {
+            file: file.name.clone(),
+            tracks: 2,
+            frames: file.frames,
+            position: 1200,
+            playing: true,
+            looping: false,
+            underruns: 0,
+            levels: vec![0.1, 0.0],
+        }),
+        files: vec![file],
+        free_bytes: Some(1 << 40),
+        notice: Some("The disk has less than 1 GiB free".into()),
+        gaps: vec![lambda_protocol::RecordingGap {
+            stopped: "take-002.wav".into(),
+            resumed: Some("take-002-2.wav".into()),
+            millis: 2_400,
+        }],
+    };
+    let chunk = EngineMessage::Response(
+        RequestId(6),
+        Box::new(Response::RecordingChunk(lambda_protocol::Chunk {
+            offset: 0,
+            total: 768_080,
+            data: vec![0; 16],
+        })),
+    );
+    round_trip(&chunk);
+    assert_matches_schema("engine-message", &cbor::encode(&chunk), "recording chunk");
+    for state in [full, RecorderState::default()] {
+        let message = EngineMessage::Recorder(Box::new(state));
+        round_trip(&message);
+        assert_matches_schema("engine-message", &cbor::encode(&message), "recorder state");
+    }
+}
+
+/// Cue B, solo in place, the cue output delay, the external input and
+/// input priority match the schema, and Cue A keeps the encoding of a
+/// show before Cue B: `[1]` for its output and `[19, source]` for its idle
+/// source, with no new key.
+#[test]
+fn the_second_cue_bus_matches_the_schema_and_cue_a_keeps_its_encoding() {
+    let mut show = example_show();
+    let before = cbor::encode(&show);
+    assert_eq!(
+        cbor::encode(&lambda_model::OutputSource::Cue(CueId::A)),
+        [0x81, 0x01]
+    );
+    let idle = Edit::SetCueSource(lambda_model::CueSource::Silent, CueId::A);
+    assert_eq!(cbor::encode(&idle), [0x82, 0x13, 0x81, 0x00]);
+    assert_eq!(
+        cbor::decode::<lambda_model::Show>(&before),
+        Ok(show.clone())
+    );
+    show.cue_b = lambda_model::CueBus {
+        idle: lambda_model::CueSource::Bus(MAIN),
+        delay_ms: 120.0,
+        external: Some(IoChannel(4)),
+        external_db: -6.0,
+        external_on: true,
+        solo_in_place: true,
+        input_priority: true,
+        ..lambda_model::CueBus::default()
+    };
+    show.channels[0].solo_b = lambda_model::Solo::Pfl;
+    show.channels[0].solo_safe = true;
+    show.buses[0].solo_b = lambda_model::Solo::Afl;
+    show.patch.outputs.push(lambda_model::OutputPatch::new(
+        lambda_model::OutputSource::Cue(CueId::B),
+        IoChannel(30),
+    ));
+    show.validate().expect("a valid show with Cue B");
+    round_trip(&show);
+    assert_matches_schema("show", &cbor::encode(&show), "a show with Cue B");
+
+    let strip = StripRef::Channel(KICK);
+    let sets: Vec<ParamSet> = [
+        (
+            ParamRef::SoloB(strip),
+            ParamValue::Solo(lambda_model::Solo::Pfl),
+        ),
+        (ParamRef::CueLevelB, ParamValue::Number(-3.0)),
+        (ParamRef::CueB(CueParam::Delay), ParamValue::Number(500.0)),
+        (
+            ParamRef::Cue(CueParam::ExternalLevel),
+            ParamValue::Number(-10.0),
+        ),
+        (
+            ParamRef::CueB(CueParam::ExternalOn),
+            ParamValue::Switch(true),
+        ),
+        (
+            ParamRef::CueB(CueParam::SoloInPlace),
+            ParamValue::Switch(true),
+        ),
+        (
+            ParamRef::Cue(CueParam::InputPriority),
+            ParamValue::Switch(true),
+        ),
+    ]
+    .map(|(target, value)| ParamSet {
+        target,
+        value,
+        ramp: None,
+    })
+    .into();
+    let edits = vec![
+        Edit::SetCueSource(lambda_model::CueSource::Bus(MAIN), CueId::B),
+        Edit::SetSoloMode(lambda_model::SoloMode::Exclusive, CueId::B),
+        Edit::SetCueExternal {
+            cue: CueId::B,
+            input: Some(IoChannel(2)),
+        },
+        Edit::SetCueExternal {
+            cue: CueId::A,
+            input: None,
+        },
+        Edit::SetSoloSafe {
+            channel: KICK,
+            safe: true,
+        },
+    ];
+    let changes = vec![Change::Edits(edits), Change::Sets(sets)];
+    round_trip(&changes);
+    assert_matches_schema("[* change]", &cbor::encode(&changes), "cue changes");
+    let subscribe = ClientMessage::Request(
+        RequestId(9),
+        Request::Subscribe(Subscribe {
+            cue: true,
+            cue_bus: CueId::B,
+            ..Subscribe::default()
+        }),
+    );
+    round_trip(&subscribe);
+    assert_matches_schema(
+        "client-message",
+        &cbor::encode(&subscribe),
+        "Subscribe Cue B",
+    );
+    let held = ModelError::SoloInPlaceHeld(CueId::B);
+    round_trip(&held);
+    assert_matches_schema("model-error", &cbor::encode(&held), "SoloInPlaceHeld");
+}
+
+/// A recall state with one of each part, as an engine stores it.
+fn recall_state() -> lambda_protocol::RecallState {
+    lambda_protocol::RecallState {
+        ends: vec![lambda_protocol::PendingEnd {
+            scene: Some(lambda_model::SceneId(uuid::Uuid::from_u128(0x5c))),
+            left_ms: 4_000,
+            sets: vec![ParamSet {
+                target: ParamRef::FxBypass(COMP),
+                value: ParamValue::Switch(true),
+                ramp: None,
+            }],
+        }],
+        glides: vec![lambda_protocol::GlideState {
+            strip: StripRef::Channel(KICK),
+            from_db: Some(-10.0),
+            hold: Some(false),
+            elapsed_ms: 6_000,
+            length_ms: 10_000,
+        }],
+        undo: Some(lambda_protocol::UndoRecord {
+            values: vec![lambda_model::Setting {
+                target: ParamRef::FxBypass(COMP),
+                value: ParamValue::Switch(true),
+            }],
+            preamps: vec![],
+            names: vec![],
+            members: vec![],
+            pointers: lambda_model::ScenePointers::default(),
+            ramp: lambda_model::Ramp::from_ms(10_000).unwrap(),
+        }),
+        ramps: vec![lambda_protocol::RampState {
+            target: ParamRef::Channel(KICK, ChannelParam::Fader),
+            from: f32::NEG_INFINITY,
+            to: -10.0,
+            elapsed_ms: 6_000,
+            length_ms: 10_000,
+        }],
+    }
+}
+
+/// The bytes of a recall state, which a delta names by reference, match
+/// `recall-state`.
+#[test]
+fn a_recall_state_matches_the_schema() {
+    assert_matches_schema(
+        "recall-state",
+        &cbor::encode(&recall_state()),
+        "recall state",
+    );
 }

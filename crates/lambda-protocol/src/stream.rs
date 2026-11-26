@@ -1,6 +1,9 @@
 //! Messages that the engine pushes: deltas, meters and telemetry.
 
-use lambda_model::{Change, FxId, MeterTap, StripRef};
+use lambda_model::{
+    Change, FxId, MemberSetting, MeterTap, NameSetting, ParamRef, ParamSet, PreampSetting, Ramp,
+    SceneId, ScenePointers, Setting, StripRef,
+};
 use minicbor::{Decode, Encode};
 
 use crate::Revision;
@@ -20,6 +23,137 @@ pub struct Delta {
     /// Key 1: the change.
     #[n(1)]
     pub change: Change,
+    /// Key 2: the engine's recall state after the change ([`RecallState`]),
+    /// by reference: a state in the engine's store that a client fetches
+    /// as it fetches a scene body. Present when the change started or
+    /// ended a recall, and for a whole show. Absent: it stayed as it was.
+    #[n(2)]
+    pub recall: Option<lambda_model::StateRef>,
+}
+
+/// What an engine keeps of its recalls outside the show: the ends of the
+/// ramps that still run, the strips that glide or hold their mute, the
+/// undo record and the values that ramp. The engine in control names it,
+/// by reference, in the delta of each change that starts or ends a recall
+/// and in a subscription's answer, so an engine that follows can finish a
+/// running recall and undo the last one when it takes over (architecture
+/// section 8.8, "Recalls"). Each time counts from when the engine made the
+/// message that names it: its commit, or the answer. CDDL `recall-state`:
+/// the bytes of the state.
+#[derive(Clone, Debug, Default, PartialEq, Encode, Decode)]
+#[cbor(map)]
+pub struct RecallState {
+    /// Key 0: the end of each ramp that still runs, in order.
+    #[cbor(n(0), default, skip_if = "Vec::is_empty")]
+    pub ends: Vec<PendingEnd>,
+    /// Key 1: each strip that glides or holds its mute.
+    #[cbor(n(1), default, skip_if = "Vec::is_empty")]
+    pub glides: Vec<GlideState>,
+    /// Key 2: the undo record. Absent: nothing to undo.
+    #[n(2)]
+    pub undo: Option<UndoRecord>,
+    /// Key 3: each value that ramps now, a recall's or a set's, with a
+    /// whole show only (a snapshot or a show change holds the targets): a
+    /// delta's sets bring their own ramps.
+    #[cbor(n(3), default, skip_if = "Vec::is_empty")]
+    pub ramps: Vec<RampState>,
+}
+
+/// One value that ramps to its target. CDDL `ramp-state`.
+#[derive(Clone, Copy, Debug, PartialEq, Encode, Decode)]
+#[cbor(map)]
+pub struct RampState {
+    /// Key 0: the parameter.
+    #[n(0)]
+    pub target: ParamRef,
+    /// Key 1: the value that the ramp starts from.
+    #[cbor(n(1), with = "lambda_model::cbor::float")]
+    pub from: f32,
+    /// Key 2: the target.
+    #[cbor(n(2), with = "lambda_model::cbor::float")]
+    pub to: f32,
+    /// Key 3: the milliseconds since the ramp started.
+    #[n(3)]
+    pub elapsed_ms: u32,
+    /// Key 4: the length of the ramp in milliseconds.
+    #[n(4)]
+    pub length_ms: u32,
+}
+
+impl RecallState {
+    /// True if it holds nothing.
+    pub fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+            && self.glides.is_empty()
+            && self.undo.is_none()
+            && self.ramps.is_empty()
+    }
+}
+
+/// The sets that change at the end of a ramp. CDDL `pending-end`.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+#[cbor(map)]
+pub struct PendingEnd {
+    /// Key 0: the recalled scene. Absent: the undo of a recall.
+    #[n(0)]
+    pub scene: Option<SceneId>,
+    /// Key 1: the milliseconds until the end.
+    #[n(1)]
+    pub left_ms: u32,
+    /// Key 2: the sets.
+    #[n(2)]
+    pub sets: Vec<ParamSet>,
+}
+
+/// One strip whose fader glides to a new membership, or whose mute holds,
+/// for the ramp of a recall. CDDL `glide-state`.
+#[derive(Clone, Copy, Debug, PartialEq, Encode, Decode)]
+#[cbor(map)]
+pub struct GlideState {
+    /// Key 0: the strip.
+    #[n(0)]
+    pub strip: StripRef,
+    /// Key 1: the acting fader dB that the glide starts from. Absent: the
+    /// fader does not glide.
+    #[cbor(n(1), with = "lambda_model::cbor::opt_float", has_nil)]
+    pub from_db: Option<f32>,
+    /// Key 2: the mute that holds for the ramp. Absent: none holds.
+    #[n(2)]
+    pub hold: Option<bool>,
+    /// Key 3: the milliseconds since the glide started.
+    #[n(3)]
+    pub elapsed_ms: u32,
+    /// Key 4: the length of the glide in milliseconds.
+    #[n(4)]
+    pub length_ms: u32,
+}
+
+/// What the last recall changed, as it was just before it: Undo recalls
+/// it. CDDL `undo-record`.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+#[cbor(map)]
+pub struct UndoRecord {
+    /// Key 0: one value per parameter that the recall set, from the show
+    /// (a running ramp counts as its target).
+    #[n(0)]
+    pub values: Vec<Setting>,
+    /// Key 1: the gain and pad of each preamp that the recall changed.
+    #[n(1)]
+    pub preamps: Vec<PreampSetting>,
+    /// Key 2: the name and colour of each strip that the recall renamed
+    /// or coloured.
+    #[n(2)]
+    pub names: Vec<NameSetting>,
+    /// Key 3: the groups of each strip whose membership the recall
+    /// changed.
+    #[n(3)]
+    pub members: Vec<MemberSetting>,
+    /// Key 4: the pointers before the recall.
+    #[n(4)]
+    pub pointers: ScenePointers,
+    /// Key 5: the ramp time of the recalled scene.
+    #[n(5)]
+    pub ramp: Ramp,
 }
 
 /// The gain reduction of one FX instance. CDDL `fx-reduction`:
@@ -55,6 +189,16 @@ pub struct StripMeters {
     /// Key 4: the gain reduction of the strip's FX that report it.
     #[n(4)]
     pub reduction: Vec<FxReduction>,
+    /// Key 5: the largest automix gain reduction since the last frame, in
+    /// positive dB, while the strip is a member of an automix group that
+    /// the engine runs (`spec/dsp/automix.md`). Absent otherwise.
+    #[cbor(n(5), with = "lambda_model::cbor::opt_float", has_nil)]
+    pub automix: Option<f32>,
+    /// Key 6: true if the strip, a member of an automix group that the
+    /// engine runs, was open since the last frame: its NOM gate, or in gain
+    /// sharing a gain of −10 dB or more. Absent while false.
+    #[cbor(n(6), default, skip_if = "std::ops::Not::not")]
+    pub automix_open: bool,
 }
 
 /// One meter value of an FX kind (`lambda_dsp::MeterDesc`). CDDL

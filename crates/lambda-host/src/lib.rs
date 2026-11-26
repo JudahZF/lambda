@@ -19,6 +19,7 @@
 //! | `plugins` | The plug-in supervisor: VST3 racks in Superposition's workers (Linux and macOS) |
 //! | [`plugin_settings`] | Plug-in cores (Linux), the worker cap and the qualification table |
 //! | [`renderers`] | Object positions to outside renderers (ADM-OSC) |
+//! | [`recorder`] | The recorder and the player: virtual devices in the patch, WAV files in the data directory |
 //! | [`preamp`] | Remote preamps: the backend trait, the fake device, the draft Phonon backend, the owner's push and gain compensation |
 
 mod discovery;
@@ -42,8 +43,10 @@ pub mod plugin_settings;
 pub mod plugins;
 pub mod preamp;
 mod racks;
+pub mod recorder;
 pub mod redundancy;
 pub mod renderers;
+mod scene_sends;
 pub mod server;
 pub mod tunnel;
 

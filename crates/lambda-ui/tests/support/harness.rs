@@ -26,12 +26,34 @@ pub struct Harness {
     pub textures: HashMap<egui::TextureId, [u8; 3]>,
     /// Files that the operator drops on the window in the next frame.
     pub dropped: Vec<egui::DroppedFile>,
+    /// The window size, in points.
+    pub size: Vec2,
+    /// The enabled widgets of the last frame, while the context has
+    /// AccessKit on (`ctx.enable_accesskit()`): their role, label and
+    /// rectangle (for a control that takes a finger around it, that area).
+    pub widgets: Vec<(egui::accesskit::Role, String, Rect)>,
+    /// The part of each shape of the last frame that its clip lets show:
+    /// what the operator sees, not what a scroll area or a panel hides.
+    pub shown: Vec<Rect>,
+    /// Each small filled or outlined box of the last frame that shows whole (a chip, a
+    /// button, a toggle: at most 48 × 320); a box that a scroll area cuts
+    /// is left out.
+    pub boxes: Vec<Rect>,
+    /// Each small box of the last frame that its clip cuts: part shows,
+    /// part does not (a button half under another block).
+    pub cut: Vec<Rect>,
 }
 
 /// One painted line of text and where it is.
 pub struct Painted {
     pub text: String,
     pub rect: Rect,
+    /// True when the text did not fit and ends in an ellipsis.
+    pub cut: bool,
+    /// True when its clip shows it: no scroll area or panel hides it.
+    pub shown: bool,
+    /// The clip of its shape.
+    pub clip: Rect,
 }
 
 impl Harness {
@@ -48,6 +70,11 @@ impl Harness {
             images: Vec::new(),
             textures: HashMap::new(),
             dropped: Vec::new(),
+            size: Vec2::new(1600.0, 920.0),
+            widgets: Vec::new(),
+            shown: Vec::new(),
+            boxes: Vec::new(),
+            cut: Vec::new(),
         }
     }
 
@@ -89,7 +116,7 @@ impl Harness {
     pub fn frame(&mut self, events: Vec<Event>) -> Vec<Painted> {
         self.time += 1.0 / 60.0;
         let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 920.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
             time: Some(self.time),
             modifiers: self.modifiers,
             events,
@@ -109,13 +136,49 @@ impl Harness {
                 self.textures.insert(*id, [pixel.r(), pixel.g(), pixel.b()]);
             }
         }
+        if let Some(update) = &output.platform_output.accesskit_update {
+            self.widgets = (update.nodes.iter())
+                .filter(|(_, node)| !node.is_disabled())
+                .filter_map(|(_, node)| {
+                    let bounds = node.bounds()?;
+                    #[allow(clippy::cast_possible_truncation, reason = "points on a screen")]
+                    let rect = Rect::from_min_max(
+                        Pos2::new(bounds.x0 as f32, bounds.y0 as f32),
+                        Pos2::new(bounds.x1 as f32, bounds.y1 as f32),
+                    );
+                    let label = node.label().unwrap_or_default().to_owned();
+                    Some((node.role(), label, rect))
+                })
+                .collect();
+        }
         for id in &output.textures_delta.free {
             self.textures.remove(id);
         }
         let mut painted = Vec::new();
         self.images.clear();
+        self.shown.clear();
+        self.boxes.clear();
+        self.cut.clear();
         for clipped in output.shapes {
+            let before = painted.len();
             collect(&clipped.shape, &mut painted);
+            for line in &mut painted[before..] {
+                line.shown = clipped.clip_rect.contains(line.rect.center());
+                line.clip = clipped.clip_rect;
+            }
+            let seen = clipped
+                .shape
+                .visual_bounding_rect()
+                .intersect(clipped.clip_rect);
+            if seen.is_positive() {
+                self.shown.push(seen);
+            }
+            boxes(
+                &clipped.shape,
+                clipped.clip_rect,
+                &mut self.boxes,
+                &mut self.cut,
+            );
             if let Shape::Mesh(mesh) = &clipped.shape
                 && mesh.texture_id != egui::TextureId::default()
             {
@@ -224,11 +287,34 @@ impl Harness {
     }
 }
 
+/// Each small filled or outlined box in `shape`: into `whole` when its
+/// clip shows it whole, into `cut` when the clip shows only part of it.
+fn boxes(shape: &Shape, clip: Rect, whole: &mut Vec<Rect>, cut: &mut Vec<Rect>) {
+    match shape {
+        Shape::Rect(rect) if rect.fill.a() > 0 || !rect.stroke.is_empty() => {
+            let size = rect.rect.size();
+            let seen = rect.rect.intersect(clip);
+            if size.y >= 12.0 && size.y <= 48.0 && size.x <= 320.0 && seen.is_positive() {
+                if seen == rect.rect {
+                    whole.push(seen);
+                } else {
+                    cut.push(rect.rect);
+                }
+            }
+        }
+        Shape::Vec(shapes) => (shapes.iter()).for_each(|shape| boxes(shape, clip, whole, cut)),
+        _ => {}
+    }
+}
+
 pub fn collect(shape: &Shape, out: &mut Vec<Painted>) {
     match shape {
         Shape::Text(text) => out.push(Painted {
             text: text.galley.job.text.clone(),
             rect: text.galley.rect.translate(text.pos.to_vec2()),
+            cut: text.galley.elided,
+            shown: true,
+            clip: Rect::EVERYTHING,
         }),
         Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, out)),
         _ => {}

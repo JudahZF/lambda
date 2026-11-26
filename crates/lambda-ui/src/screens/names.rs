@@ -20,7 +20,7 @@
 //!
 //! A tile's Mix chip makes the strip the active mix. While a mix is
 //! active, its tile has a ring in its colour, and the other tiles show
-//! their send in the mix (the tap and the level, or `No send`) in place of
+//! their send in the mix (the level, with the tap where it fits, or `No send`) in place of
 //! the level meter.
 //!
 //! In layer edit mode, a click on a column picks its strip, and a strip's
@@ -29,22 +29,23 @@
 //! chip of its sends.
 
 use egui::{Align2, Id, Pos2, Rect, Sense, Ui, Vec2};
-use lambda_model::{GroupRef, Show, Solo, StripRef, Tap};
+use lambda_model::{CueId, GroupRef, Show, Solo, StripRef, Tap};
 
 use crate::app::{Cx, Overlay, Screen, Target};
 use crate::edits::move_column;
 use crate::meters::MeterId;
 use crate::scale::fader_label;
 use crate::screens::meters;
-use crate::screens::mixer::{self, Slot, solo_of};
+use crate::screens::mixer::{self, Place, Slot};
+
 use crate::screens::strip::{
-    MixRole, NARROW, STRIP_WIDTH, find_send, group_mute_text, peaks, rail_colour, rejected,
-    verb_target,
+    MixRole, NARROW, find_send, mute_cause_words, peaks, rail_colour, rejected, verb_target,
 };
 use crate::theme::widgets::{
-    ChipTone, chip_at, chip_width, dashed_rect, dot, drop_target, horizontal_meter, paint_text,
+    ChipTone, chip_at, chip_width, dashed_rect, dot, drop_target, galley, horizontal_meter,
+    paint_text,
 };
-use crate::theme::{CHIP, DOT, HAIRLINE, Role, Token, radius, space};
+use crate::theme::{CHIP, DOT, Density, HAIRLINE, Role, Token, radius, space};
 
 /// Draws the name bar into the bottom panel.
 pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
@@ -61,32 +62,72 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
         Pos2::new(full.left() + space::S12, full.top() + space::S6),
         Pos2::new(full.right() - space::S12, full.bottom() - space::S10),
     );
-    let (rail, strips, main) = mixer::split(row, show);
-    ui.painter().vline(
-        mixer::divider(main),
-        main.y_range(),
-        Token::Hairline.hairline(),
-    );
-    layer_cell(ui, cx, show, rail);
-    let size = show.layers.size;
+    let mut layout = mixer::layout(row, show, cx.view.page, Density::of(ui.ctx()));
+    // The name bar draws first in the frame: the mixer and the soft key bar
+    // then show the page too.
+    if mixer::follow_selection(show, cx.view, &layout) {
+        layout = mixer::layout(row, show, cx.view.page, Density::of(ui.ctx()));
+    }
+    if let (Some(x), Some(main)) = (layout.divider(), layout.main) {
+        ui.painter()
+            .vline(x, main.y_range(), Token::Hairline.hairline());
+    }
+    if layout.rail.width() > 0.0 {
+        layer_cell(ui, cx, show, layout.rail);
+    }
     let slots = mixer::current(show, cx.view)
         .map(|layer| mixer::layer_slots(show, &layer))
         .unwrap_or_default();
-    for (index, slot) in slots.into_iter().enumerate() {
-        let rect = mixer::column_rect(strips, size, index);
-        match slot {
+    // One rule for the row: the tiles show their numbers only when every
+    // name fits whole beside its number.
+    let numbers = (layout.columns.iter()).all(|(place, rect)| {
+        let (label, name) = match place {
+            Place::Layer(index) => match slots.get(*index) {
+                Some(Slot::Strip(strip, label)) => (
+                    label.clone(),
+                    mixer::strip_view(show, *strip).map(|view| view.name.to_owned()),
+                ),
+                Some(Slot::Group(group, label)) => (
+                    label.clone(),
+                    show.group_name(*group).ok().map(str::to_owned),
+                ),
+                _ => return true,
+            },
+            Place::Main(strip) => (
+                mixer::strip_label(show, *strip),
+                mixer::strip_view(show, *strip).map(|view| view.name.to_owned()),
+            ),
+            Place::Cue => return true,
+        };
+        name.is_none_or(|name| fits_with_number(ui, *rect, &label, &name))
+    });
+    ui.data_mut(|data| data.insert_temp(numbers_key(), numbers));
+    for &(place, rect) in &layout.columns {
+        let index = match place {
+            Place::Layer(index) => index,
+            Place::Main(strip) => {
+                let label = mixer::strip_label(show, strip);
+                tile_at(ui, cx, show, strip, &label, rect, None);
+                continue;
+            }
+            Place::Cue => {
+                cue_tile(ui, show, cx.view.cue, rect);
+                continue;
+            }
+        };
+        match slots.get(index).cloned().unwrap_or(Slot::Empty) {
             Slot::Strip(strip, label) => {
                 tile_at(ui, cx, show, strip, &label, rect, Some(index));
                 if cx.view.layer_edit && !Target::Strip(strip).armed(cx, show) {
                     dashed_rect(ui, rect.expand(space::S2), Token::Accent, radius::TILE);
-                    assign_target(ui, cx, show, strips, rect, index, true);
+                    assign_target(ui, cx, show, &layout, rect, index, true);
                 }
             }
             Slot::Group(group, label) => {
                 group_tile(ui, cx, show, group, &label, rect, index);
                 if cx.view.layer_edit {
                     dashed_rect(ui, rect.expand(space::S2), Token::Accent, radius::TILE);
-                    assign_target(ui, cx, show, strips, rect, index, true);
+                    assign_target(ui, cx, show, &layout, rect, index, true);
                 }
             }
             Slot::Add(_) | Slot::Empty => {
@@ -96,24 +137,10 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
                     Token::HoverFill
                 };
                 dashed_rect(ui, rect, border, radius::TILE);
-                assign_target(ui, cx, show, strips, rect, index, false);
+                assign_target(ui, cx, show, &layout, rect, index, false);
             }
         }
     }
-    let mut left = main.left();
-    for (strip, label) in mixer::mains(show) {
-        let rect = Rect::from_min_size(
-            Pos2::new(left, row.top()),
-            Vec2::new(STRIP_WIDTH, row.height()),
-        );
-        tile_at(ui, cx, show, strip, &label, rect, None);
-        left += STRIP_WIDTH + space::S6;
-    }
-    let rect = Rect::from_min_size(
-        Pos2::new(left, row.top()),
-        Vec2::new(STRIP_WIDTH, row.height()),
-    );
-    cue_tile(ui, show, rect);
 }
 
 /// The layer cell under the rail: "Layer" over the shown layer's letter
@@ -183,6 +210,7 @@ fn layer_cell(ui: &Ui, cx: &mut Cx<'_>, show: &Show, rect: Rect) {
             f32::INFINITY,
         );
         let hint = if left { "Previous layer" } else { "Next layer" };
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, hint));
         if response.on_hover_text(hint).clicked() {
             mixer::step_layer(show, cx.view, !left);
         }
@@ -208,56 +236,92 @@ fn frame(ui: &Ui, rect: Rect, colour: egui::Color32, border: Token, ring: bool) 
         },
         colour,
     );
+    // The selected tile: an accent wash and a 2 px accent border.
     if ring {
-        painter.rect_stroke(
-            rect.expand(space::S2),
+        painter.rect_filled(
+            rect,
             radius::TILE,
-            egui::Stroke::new(space::S2, Token::Accent.color().gamma_multiply(0.3)),
-            egui::StrokeKind::Outside,
+            Token::Accent.color().gamma_multiply(0.3),
+        );
+        painter.rect_stroke(
+            rect,
+            radius::TILE,
+            egui::Stroke::new(space::S2, Token::Accent.color()),
+            egui::StrokeKind::Inside,
+        );
+    } else {
+        painter.rect_stroke(
+            rect,
+            radius::TILE,
+            border.hairline(),
+            egui::StrokeKind::Inside,
         );
     }
-    painter.rect_stroke(
-        rect,
-        radius::TILE,
-        border.hairline(),
-        egui::StrokeKind::Inside,
-    );
 }
 
-/// The number and the name on the tile's first line.
+/// The egui memory key of the row's number rule: true while every tile's
+/// name fits beside its number.
+fn numbers_key() -> Id {
+    Id::new("name-bar-numbers")
+}
+
+/// True when `name` fits whole beside `label` on a tile in `rect`.
+pub fn fits_with_number(ui: &Ui, rect: Rect, label: &str, name: &str) -> bool {
+    let room = rect.width() - space::S8 * 2.0;
+    let number = galley(ui, label, Role::Mono, Token::Dim, f32::INFINITY)
+        .size()
+        .x;
+    let words = galley(ui, name, Role::Strong, Token::Text, f32::INFINITY)
+        .size()
+        .x;
+    number + space::S6 + words <= room
+}
+
+/// The number and the name on the tile's first line. The numbers show only
+/// while every name of the row fits beside its number: the name is what
+/// the operator reads, and the row keeps one rule.
 fn title(ui: &Ui, rect: Rect, label: &str, name: &str) {
     let y = rect.top() + space::S6 + 9.0;
-    let number = paint_text(
-        ui,
-        Pos2::new(rect.left() + space::S8, y),
-        Align2::LEFT_CENTER,
-        label,
-        Role::Mono,
-        Token::Dim,
-        f32::INFINITY,
-    );
+    let left = rect.left() + space::S8;
+    let numbers = ui
+        .data(|data| data.get_temp::<bool>(numbers_key()))
+        .unwrap_or(true);
+    let start = if numbers {
+        paint_text(
+            ui,
+            Pos2::new(left, y),
+            Align2::LEFT_CENTER,
+            label,
+            Role::Mono,
+            Token::Dim,
+            f32::INFINITY,
+        )
+        .right()
+            + space::S6
+    } else {
+        left
+    };
     paint_text(
         ui,
-        Pos2::new(number.right() + space::S6, y),
+        Pos2::new(start, y),
         Align2::LEFT_CENTER,
         name,
         Role::Strong,
         Token::Text,
-        (rect.right() - number.right() - space::S6 * 2.0).max(0.0),
+        (rect.right() - space::S8 - start).max(0.0),
     );
 }
 
 /// In layer edit mode, `rect` picks the strip of column `index`: a click
 /// opens the strip picker. A strip's tile (`movable`) also drags onto
-/// another column of the layer, whose tiles are in `strips`: the two
-/// columns swap, so an empty column takes the strip and leaves this one
-/// empty.
+/// another shown column of the layer, of `layout`: the two columns swap,
+/// so an empty column takes the strip and leaves this one empty.
 #[allow(clippy::too_many_arguments, reason = "one column's place")]
 fn assign_target(
     ui: &Ui,
     cx: &mut Cx<'_>,
     show: &Show,
-    strips: Rect,
+    layout: &mixer::Layout,
     rect: Rect,
     index: usize,
     movable: bool,
@@ -273,30 +337,20 @@ fn assign_target(
     };
     let response = ui.interact(rect, Id::new(("name-assign", index)), sense);
     if movable && (response.dragged() || response.drag_stopped()) {
-        let size = show.layers.size;
         let to = ui
             .ctx()
             .pointer_latest_pos()
-            .and_then(|pos| {
-                (0..size.columns()).find(|column| {
-                    mixer::column_rect(strips, size, *column)
-                        .x_range()
-                        .contains(pos.x)
-                })
-            })
+            .and_then(|pos| layout.layer_at(pos.x))
             .filter(|to| *to != index);
         if response.drag_stopped() {
             let layer = mixer::current_index(show, cx.view);
             if let Some(edits) = to.and_then(|to| move_column(show, layer, index, to)) {
                 cx.transact(edits);
             }
-        } else if let Some(to) = to {
-            drop_target(
-                ui,
-                mixer::column_rect(strips, size, to),
-                radius::TILE,
-                "Move here",
-            );
+        } else if let Some((_, rect)) = to.and_then(|to| {
+            (layout.columns.iter()).find(|(place, _)| *place == mixer::Place::Layer(to))
+        }) {
+            drop_target(ui, *rect, radius::TILE, "Move here");
         }
         return;
     }
@@ -350,36 +404,38 @@ fn tile_at(
             egui::StrokeKind::Outside,
         );
     }
-    let mut title_rect = rect;
-    if rect.width() >= NARROW {
-        let width = chip_width(ui, "Mix");
-        let chip = Rect::from_min_size(
-            Pos2::new(
-                rect.right() - space::S8 - width,
-                rect.top() + space::S6 + 9.0 - CHIP / 2.0,
-            ),
-            Vec2::new(width, CHIP),
-        );
-        let tone = if mixing {
-            ChipTone::Neutral
-        } else {
-            ChipTone::Quiet
-        };
-        let response = chip_at(ui, chip, id.with("mix"), "Mix", tone, true);
-        if !verb_target(ui, cx, show, Target::Sends(strip), &response, radius::SMALL)
-            && response
-                .on_hover_text("Make this strip the active mix")
-                .clicked()
-        {
-            cx.view.toggle_mix(strip);
-        }
-        title_rect.max.x = chip.left() - space::S4;
-    }
-    title(ui, title_rect, label, view.name);
+    // The name has the whole first line: it is what the operator reads
+    // first. The Mix chip sits at the right of the second line.
+    title(ui, rect, label, view.name);
     let y = rect.bottom() - space::S6 - CHIP / 2.0;
     let mut right = rect.right() - space::S8;
-    let flag = |ui: &Ui, right: f32, text: &str, tone: ChipTone| {
-        let width = chip_width(ui, text);
+    if rect.width() >= NARROW {
+        right = mix_chip(ui, cx, show, strip, id, rect, mixing);
+    }
+    let left = rect.left() + space::S8;
+    // In a mix the send level comes first: a flag takes only the room that
+    // the level leaves.
+    let role = MixRole::of(show, cx.view.mix, strip);
+    let reserve = match role {
+        MixRole::Send { from, to } => {
+            let words = find_send(show, from, to)
+                .map_or("No send".to_owned(), |send| fader_label(send.level_db));
+            galley(ui, words, Role::Mono, Token::Text, f32::INFINITY)
+                .size()
+                .x
+                + space::S4
+        }
+        _ => 0.0,
+    };
+    // A flag shows only where it fits whole in the tile: it never runs over
+    // the next tile. The first of `texts` that fits shows.
+    let flag = |ui: &Ui, right: f32, texts: &[&str], tone: ChipTone| {
+        let Some((text, width)) = (texts.iter())
+            .map(|text| (*text, chip_width(ui, text)))
+            .find(|(_, width)| right - width >= left + reserve)
+        else {
+            return right;
+        };
         let chip = Rect::from_min_size(
             Pos2::new(right - width, y - CHIP / 2.0),
             Vec2::new(width, CHIP),
@@ -391,21 +447,20 @@ fn tile_at(
         dot(ui, Pos2::new(right - DOT / 2.0, y), Token::Fault);
         right -= DOT + space::S4;
     }
-    match view.solo {
-        Solo::Pfl => right = flag(ui, right, "PFL", ChipTone::Info),
-        Solo::Afl => right = flag(ui, right, "AFL", ChipTone::Info),
+    // A lit solo and the strip's own Mute fill solid; a mute of a group or
+    // of solo in place is a tinted chip that names it.
+    match show.solo(cx.view.cue, strip) {
+        Solo::Pfl => right = flag(ui, right, &["PFL"], ChipTone::Lit(Token::Info)),
+        Solo::Afl => right = flag(ui, right, &["AFL"], ChipTone::Lit(Token::Info)),
         Solo::Off => {}
     }
     if view.mute {
-        right = flag(ui, right, "M", ChipTone::Warn);
+        right = flag(ui, right, &["Mute", "M"], ChipTone::Lit(Token::Warn));
+    } else if let Some(words) = mute_cause_words(show, strip) {
+        let long = format!("Muted · {words}");
+        right = flag(ui, right, &[&long, &words], ChipTone::Warn);
     }
-    if let Some(text) = group_mute_text(show, strip)
-        && rect.width() >= NARROW
-    {
-        right = flag(ui, right, &text, ChipTone::Warn);
-    }
-    let left = rect.left() + space::S8;
-    match MixRole::of(show, cx.view.mix, strip) {
+    match role {
         MixRole::Own => level(ui, cx, strip, view.channels, id, left..=right, y),
         MixRole::Send { from, to } => send_state(ui, show, from, to, id, left, right, y),
         MixRole::Out => {}
@@ -424,6 +479,48 @@ fn tile_at(
         cx.view.select(strip);
         cx.view.screen = Screen::Strip;
     }
+}
+
+/// The Mix chip of `strip`'s tile in `rect`, at the right of the second
+/// line: a click makes the strip the active mix. In touch mode the chip
+/// takes a finger around it, high enough that the finger's area stays in
+/// the tile. Returns the x where the rest of the line ends.
+fn mix_chip(
+    ui: &Ui,
+    cx: &mut Cx<'_>,
+    show: &Show,
+    strip: StripRef,
+    id: Id,
+    rect: Rect,
+    mixing: bool,
+) -> f32 {
+    let chip = tile_chip(ui, rect, "Mix");
+    let tone = if mixing {
+        ChipTone::Neutral
+    } else {
+        ChipTone::Quiet
+    };
+    let response = chip_at(ui, chip, id.with("mix"), "Mix", tone, true);
+    if !verb_target(ui, cx, show, Target::Sends(strip), &response, radius::SMALL)
+        && response
+            .on_hover_text("Make this strip the active mix")
+            .clicked()
+    {
+        cx.view.toggle_mix(strip);
+    }
+    chip.left() - space::S4
+}
+
+/// Where a tile's clickable chip with `text` sits: at the right of the
+/// tile's second line, its finger area (touch mode) inside the tile.
+fn tile_chip(ui: &Ui, rect: Rect, text: &str) -> Rect {
+    let width = chip_width(ui, text);
+    let lift = (Density::of(ui.ctx()).least(Vec2::splat(CHIP)).y - CHIP) / 2.0;
+    let top = (rect.bottom() - space::S6 - CHIP).min(rect.bottom() - lift - CHIP);
+    Rect::from_min_size(
+        Pos2::new(rect.right() - space::S8 - width, top),
+        Vec2::new(width, CHIP),
+    )
 }
 
 /// The tile of a DCA or mute group in layer column `column`: a Mix chip
@@ -461,16 +558,11 @@ fn group_tile(
             egui::StrokeKind::Outside,
         );
     }
-    let mut title_rect = rect;
+    title(ui, rect, label, name);
+    let y = rect.bottom() - space::S6 - CHIP / 2.0;
+    let mut right = rect.right() - space::S8;
     if rect.width() >= NARROW {
-        let width = chip_width(ui, "Mix");
-        let chip = Rect::from_min_size(
-            Pos2::new(
-                rect.right() - space::S8 - width,
-                rect.top() + space::S6 + 9.0 - CHIP / 2.0,
-            ),
-            Vec2::new(width, CHIP),
-        );
+        let chip = tile_chip(ui, rect, "Mix");
         let tone = if mixing {
             ChipTone::Neutral
         } else {
@@ -482,10 +574,8 @@ fn group_tile(
         {
             cx.view.toggle_group_mix(group);
         }
-        title_rect.max.x = chip.left() - space::S4;
+        right = chip.left() - space::S4;
     }
-    title(ui, title_rect, label, name);
-    let y = rect.bottom() - space::S6 - CHIP / 2.0;
     let (level, flag) = match group {
         GroupRef::Dca(id) => show.dca(id).map_or((String::new(), None), |dca| {
             (fader_label(dca.fader_db), dca.mute.then_some("M"))
@@ -494,7 +584,6 @@ fn group_tile(
             ("Mute group".to_owned(), group.on.then_some("On"))
         }),
     };
-    let mut right = rect.right() - space::S8;
     if let Some(flag) = flag {
         let width = chip_width(ui, flag);
         let chip = Rect::from_min_size(
@@ -589,35 +678,41 @@ fn send_state(
         Tap::PreFader => ("Pre", ChipTone::Info),
         Tap::PostFader => ("Post", ChipTone::Quiet),
     };
-    let width = chip_width(ui, tap);
-    if left + width > right {
-        return;
-    }
-    let chip = Rect::from_min_size(Pos2::new(left, y - CHIP / 2.0), Vec2::new(width, CHIP));
-    chip_at(ui, chip, id.with("tap"), tap, tone, false);
     let level = if send.on {
         fader_label(send.level_db)
     } else {
         "Send off".to_owned()
     };
+    // The level comes first; the tap chip only when both fit whole (the
+    // column shows the tap too).
+    let level_width = galley(ui, level.as_str(), Role::Mono, Token::Text, f32::INFINITY)
+        .size()
+        .x;
+    let width = chip_width(ui, tap);
+    let mut at = left;
+    if left + width + space::S4 + level_width <= right {
+        let chip = Rect::from_min_size(Pos2::new(left, y - CHIP / 2.0), Vec2::new(width, CHIP));
+        chip_at(ui, chip, id.with("tap"), tap, tone, false);
+        at = chip.right() + space::S4;
+    }
     paint_text(
         ui,
-        Pos2::new(chip.right() + space::S4, y),
+        Pos2::new(at, y),
         Align2::LEFT_CENTER,
         level,
         Role::Mono,
         if send.on { Token::Text } else { Token::Dim },
-        (right - chip.right() - space::S4).max(0.0),
+        (right - at).max(0.0),
     );
 }
 
-/// The cue bus's tile: its name and the solo count.
-fn cue_tile(ui: &Ui, show: &Show, rect: Rect) {
+/// The tile of this client's cue bus: its name and the solo count.
+fn cue_tile(ui: &Ui, show: &Show, cue: CueId, rect: Rect) {
     frame(ui, rect, Token::Info.color(), Token::Hairline, false);
-    title(ui, rect, "Q", "Cue");
+    title(ui, rect, "Q", cue.name());
     let soloed = show
         .strips()
-        .filter(|strip| solo_of(show, strip.strip_ref()) != Solo::Off)
+        .filter(|strip| show.solo(cue, strip.strip_ref()) != Solo::Off)
         .count();
     let text = if soloed == 0 {
         "No solo".to_owned()

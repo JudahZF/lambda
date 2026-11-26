@@ -1,12 +1,13 @@
-//! The state link shared by the MIDI and OSC workers.
+//! The state link shared by the MIDI and OSC workers, and the meter link of
+//! a Mackie Control surface.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use lambda_model::{Change, ParamRef, Ramp, Show};
+use lambda_model::{Change, ParamRef, Ramp, Show, StripRef};
 use lambda_protocol::{
-    ClientHello, ClientMessage, EngineMessage, Failure, PROTOCOL_VERSION, Request, RequestId,
-    Response, Revision, StateMode, Subscribe,
+    ClientHello, ClientMessage, EngineMessage, Failure, MeterFrame, PROTOCOL_VERSION, Request,
+    RequestId, Response, Revision, StateMode, Subscribe,
 };
 
 use crate::clients::{ClientHandle, Disconnected, Hub};
@@ -101,17 +102,26 @@ impl ControlLink {
                             self.subscribe()?;
                         } else {
                             self.revision = delta.revision;
-                            match delta.change {
-                                Change::Sets(sets) => {
-                                    self.changes.sets.extend(sets.iter().map(|set| set.target));
-                                    self.changes.ramps.extend(sets.iter().filter_map(|set| {
-                                        let ramp = set.ramp.filter(|ramp| *ramp != Ramp::ZERO)?;
-                                        Some((set.target, ramp))
-                                    }));
+                            let sets = match delta.change {
+                                Change::Sets(sets) => sets,
+                                Change::Combined { sets, .. } => {
+                                    self.changes.edited = true;
+                                    sets
                                 }
-                                Change::Edits(_) => self.changes.edited = true,
-                                Change::Show(_) => self.changes.replaced = true,
-                            }
+                                Change::Edits(_) => {
+                                    self.changes.edited = true;
+                                    Vec::new()
+                                }
+                                Change::Show(_) => {
+                                    self.changes.replaced = true;
+                                    Vec::new()
+                                }
+                            };
+                            self.changes.sets.extend(sets.iter().map(|set| set.target));
+                            self.changes.ramps.extend(sets.iter().filter_map(|set| {
+                                let ramp = set.ramp.filter(|ramp| *ramp != Ramp::ZERO)?;
+                                Some((set.target, ramp))
+                            }));
                         }
                     }
                 }
@@ -119,7 +129,10 @@ impl ControlLink {
                 | EngineMessage::Meters(_)
                 | EngineMessage::Telemetry(_)
                 | EngineMessage::Host(_)
-                | EngineMessage::Midi(_) => {}
+                | EngineMessage::Midi(_)
+                | EngineMessage::Pong
+                | EngineMessage::Access(_)
+                | EngineMessage::Recorder(_) => {}
             }
             if let Some(Pending::Commit(revision)) = self.pending
                 && self.revision >= revision
@@ -188,11 +201,12 @@ impl ControlLink {
             (Some(Pending::Request(expected)), Response::Committed(revision)) if id == expected => {
                 self.pending = Some(Pending::Commit(revision));
             }
-            // Go with no next scene, or Undo with no recall to take back:
-            // a press that does nothing, not a rejected request.
+            // Go with no next scene, a Go for a next scene that another
+            // Go moved, or Undo with no recall to take back: a press that
+            // does nothing, not a rejected request.
             (
                 Some(Pending::Request(expected)),
-                Response::Done | Response::Failed(Failure::NothingToRecall),
+                Response::Done | Response::Failed(Failure::NothingToRecall | Failure::NotNext),
             ) if id == expected => {
                 self.pending = None;
             }
@@ -209,6 +223,76 @@ impl ControlLink {
         let id = RequestId(self.next);
         self.next = self.next.wrapping_add(1);
         id
+    }
+}
+
+/// A client of its own for the meters of the strips that a surface shows,
+/// so that a new bank changes only its subscription, not the show link's.
+pub(crate) struct MeterLink {
+    client: ClientHandle,
+    strips: Vec<StripRef>,
+    /// True once the engine greeted this client.
+    greeted: bool,
+    next: u32,
+}
+
+impl MeterLink {
+    /// Attaches the client and sends its hello.
+    pub(crate) fn new(hub: &Hub) -> Result<Self, ControlError> {
+        let client = hub.attach();
+        client.send(ClientMessage::Hello(ClientHello {
+            version: PROTOCOL_VERSION,
+            token: None,
+        }))?;
+        Ok(Self {
+            client,
+            strips: Vec::new(),
+            greeted: false,
+            next: 1,
+        })
+    }
+
+    /// Takes the queued engine messages and gives the latest meter frame.
+    /// A new engine session gets the subscription again.
+    pub(crate) fn poll(&mut self) -> Result<Option<MeterFrame>, ControlError> {
+        let mut frame = None;
+        for _ in 0..256 {
+            match self.client.try_recv()? {
+                None => break,
+                Some(EngineMessage::Hello(_)) => {
+                    self.greeted = true;
+                    self.subscribe()?;
+                }
+                Some(EngineMessage::Refused(_)) => return Err(ControlError::Refused),
+                Some(EngineMessage::Meters(meters)) => frame = Some(meters),
+                Some(_) => {}
+            }
+        }
+        Ok(frame)
+    }
+
+    /// Meters `strips` from now on.
+    pub(crate) fn watch(&mut self, strips: &[StripRef]) -> Result<(), ControlError> {
+        if self.strips != strips {
+            self.strips = strips.to_vec();
+            if self.greeted {
+                self.subscribe()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn subscribe(&mut self) -> Result<(), ControlError> {
+        let id = RequestId(self.next);
+        self.next = self.next.wrapping_add(1);
+        self.client.send(ClientMessage::Request(
+            id,
+            Request::Subscribe(Subscribe {
+                meters: self.strips.clone(),
+                ..Subscribe::default()
+            }),
+        ))?;
+        Ok(())
     }
 }
 
@@ -250,6 +334,7 @@ mod tests {
                 Box::new(Response::Subscribed(Subscribed {
                     revision,
                     snapshot: Some(Box::new(show.clone())),
+                    recall: None,
                 })),
             ),
         );
@@ -303,6 +388,7 @@ mod tests {
             EngineMessage::Delta(Delta {
                 revision: Revision(1),
                 change: Change::Sets(vec![set]),
+                recall: None,
             }),
         );
         link.poll().unwrap();
@@ -344,7 +430,7 @@ mod tests {
         );
         snapshot(&mut link, &mut inbox, &show, Revision(0));
         for (failure, count) in [(Failure::NothingToRecall, 0), (Failure::NotInControl, 1)] {
-            link.send(Request::Scene(SceneRequest::Go)).unwrap();
+            link.send(Request::Scene(SceneRequest::Go(None))).unwrap();
             let events = inbox.drain();
             let [Inbound::Message(client, ClientMessage::Request(id, _))] = events.as_slice()
             else {

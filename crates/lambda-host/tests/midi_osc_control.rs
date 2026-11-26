@@ -17,8 +17,7 @@ use lambda_host::clients::{Hub, Inbound, Inbox};
 use lambda_host::osc::{MAX_PACKET_BYTES, MAX_SUBSCRIBERS, OscServer, every_value};
 use lambda_model::{
     Bus, BusId, BusPreset, BusProfile, BusSend, Change, Channel, ChannelId, ChannelParam,
-    ClockSource, ParamRef, ParamSet, ParamValue, Ramp, RecallScope, Scene, SceneId, Show, ShowId,
-    Tap,
+    ClockSource, ParamRef, ParamSet, ParamValue, Ramp, RecallScope, SceneId, Show, ShowId, Tap,
 };
 use lambda_protocol::{
     ClientMessage, Delta, EngineHello, EngineId, EngineMessage, PROTOCOL_VERSION, Request,
@@ -69,16 +68,19 @@ impl Control {
                                     Box::new(Response::Subscribed(Subscribed {
                                         revision,
                                         snapshot: Some(Box::new(show.clone())),
+                                        recall: None,
                                     })),
                                 ),
                             );
                         }
+                        Inbound::Message(_, ClientMessage::Ping) => {}
                         Inbound::Message(client, ClientMessage::Request(id, request)) => {
                             let sets = match request {
                                 Request::Set(sets) => sets,
                                 Request::Scene(SceneRequest::Recall(scene)) => {
                                     let scene = show.scene(scene).unwrap();
-                                    let recall = show.plan_recall(scene);
+                                    let content = show.scene_content(scene).unwrap();
+                                    let recall = show.plan_recall(scene, &content);
                                     assert_eq!(scene.ramp, Ramp::ZERO);
                                     recall.start.into_iter().chain(recall.end).collect()
                                 }
@@ -99,6 +101,7 @@ impl Control {
                                     EngineMessage::Delta(Delta {
                                         revision,
                                         change: Change::Sets(sets.clone()),
+                                        recall: None,
                                     }),
                                 );
                             }
@@ -153,17 +156,8 @@ fn show() -> Show {
         .push(BusSend::new(bus.id, Tap::PostFader));
     show.buses.push(bus);
     let scope = RecallScope::everything();
-    show.scenes.push(Scene {
-        id: SceneId::generate(),
-        number: 42,
-        name: "Start".into(),
-        ramp: Ramp::ZERO,
-        values: show.capture(&scope),
-        scope,
-        notes: String::new(),
-        locked: false,
-        preamps: Vec::new(),
-    });
+    let start = (show.capture_scene(SceneId::generate(), 42, "Start", Ramp::ZERO, scope)).unwrap();
+    show.scenes.push(start);
     show
 }
 
@@ -342,7 +336,7 @@ fn disabled_osc_and_empty_midi_do_not_attach_clients() {
             .unwrap()
             .is_none()
     );
-    let midi = lambda_host::midi::MidiPorts::start(&[], &[], &hub, None).unwrap();
+    let midi = lambda_host::midi::MidiPorts::start(&[], &[], None, &hub, None).unwrap();
     assert!(!midi.is_running());
     assert!(inbox.drain().is_empty());
     assert_eq!(inbox.clients().count(), 0);
@@ -429,7 +423,7 @@ fn alsa_virtual_input_scales_cc_preserves_note_toggles_and_reconnects() {
     ];
     let control = Control::new(show);
     let (learn_tx, learn) = mpsc::sync_channel(8);
-    let mut midi = MidiPorts::start(&[name], &[sink], &control.hub, Some(learn_tx)).unwrap();
+    let mut midi = MidiPorts::start(&[name], &[sink], None, &control.hub, Some(learn_tx)).unwrap();
     let (inputs, outputs) = midi.reconnect();
     inputs.unwrap();
     outputs.unwrap();
@@ -446,7 +440,7 @@ fn alsa_virtual_input_scales_cc_preserves_note_toggles_and_reconnects() {
         learned.pattern(),
         pattern(MidiMessage::ControlChange(U7::new(7).unwrap()))
     );
-    assert_eq!(learned.value().get(), 127);
+    assert_eq!(learned.value(), 127);
     output.send(&[0x90, 60, 100]).unwrap();
     output.send(&[0x90, 60, 100]).unwrap();
     assert!(control.committed().channels[0].mute);

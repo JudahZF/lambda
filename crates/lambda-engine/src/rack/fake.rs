@@ -315,6 +315,7 @@ impl RackHost for FakeRacks {
                 params: true,
                 touched: None,
                 refused: None,
+                unread: Vec::new(),
             },
             mark,
         ))

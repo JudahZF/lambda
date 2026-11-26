@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use lambda_dsp::{FxKind, ParamId, SampleRate, Width};
 use lambda_model::{
-    Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ClockSource, DirectTap, FxId,
-    FxInstance, InputPatch, IoChannel, OutputPatch, OutputSource, Show, ShowId, Solo, SourceSide,
-    StripRef, Tap,
+    Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ClockSource, CueId, DirectTap,
+    FxId, FxInstance, InputPatch, IoChannel, OutputPatch, OutputSource, Show, ShowId, Solo,
+    SourceSide, StripRef, Tap,
 };
 
 use super::layout::Job;
@@ -283,7 +283,7 @@ fn compensation_aligns_bus_sources() {
 /// signal before an EQ boost, and it is aligned with a post-fader source
 /// that has 32 frames of insert latency. The sending strips keep the
 /// pre-insert tap buffer that direct outputs use. A tap change to the
-/// post-fader tap crossfades to the shorter delay and stays aligned.
+/// post-fader tap dips to the shorter delay and stays aligned.
 #[test]
 fn a_pre_insert_point_takes_sources_before_the_inserts_aligned() {
     let mut show = new_show();
@@ -478,7 +478,7 @@ fn mixer_show() -> (Show, u16) {
     let main = add_bus(&mut show, Width::Stereo, Some(0));
     let matrix = add_bus(&mut show, Width::Mono, Some(2));
     show.patch.outputs.push(OutputPatch {
-        source: OutputSource::Cue,
+        source: OutputSource::Cue(CueId::A),
         output: IoChannel(3),
         group: None,
     });
@@ -619,7 +619,7 @@ fn every_output_plays_at_the_declared_latency() {
     }
     show.cue.idle = lambda_model::CueSource::Bus(fast);
     show.patch.outputs.push(OutputPatch {
-        source: OutputSource::Cue,
+        source: OutputSource::Cue(CueId::A),
         output: IoChannel(2),
         group: None,
     });
@@ -650,12 +650,16 @@ fn every_output_plays_at_the_declared_latency() {
     assert_eq!(arrivals(&output), [Some(31); 4]);
     assert!(output.iter().all(|side| (side[31] - 0.25).abs() < 1e-6));
 
-    // A solo replaces the idle source and has the same latency.
+    // A solo replaces the idle source (after its 5 ms crossfade) and has
+    // the same latency.
     let solo = rig.plan.param_slot(&lambda_model::ParamRef::Solo(channel));
     rig.plan.apply(
         solo.expect("solo slot"),
         lambda_model::ParamValue::Solo(Solo::Pfl),
     );
+    for _ in 0..5 {
+        rig.block(&silence);
+    }
     impulse.fill(0.0);
     impulse.channel_mut(0)[0] = 0.5;
     let output = rig.block(&impulse);
@@ -710,7 +714,7 @@ fn a_cue_output_makes_latency_cover_every_strip() {
     let config = plan_config(1, 3);
     assert_eq!(Layout::new(&show, config, crate::FxKinds::ALL).latency(), 0);
     show.patch.outputs.push(OutputPatch {
-        source: OutputSource::Cue,
+        source: OutputSource::Cue(CueId::A),
         output: IoChannel(1),
         group: None,
     });
@@ -730,7 +734,7 @@ fn bus_input_meters_and_mono_afl_use_the_bus_signal() {
     show.buses[0].pan = 100.0;
     show.buses[0].fader_db = -6.0;
     show.patch.outputs.push(OutputPatch {
-        source: OutputSource::Cue,
+        source: OutputSource::Cue(CueId::A),
         output: IoChannel(1),
         group: None,
     });
@@ -1409,4 +1413,482 @@ fn a_plugin_on_a_surround_bus_is_a_placeholder() {
         let groups = if format.is_surround() { 4 } else { 1 };
         assert_eq!(eq_ops, groups, "{format:?}");
     }
+}
+
+/// A 100 Hz sine at 0.5 on input 0 and a 150 Hz sine at 0.5 on input 1,
+/// block `block` of them.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    reason = "test frame counts are small; samples are f32"
+)]
+fn sines(block: usize) -> Planar {
+    let frames = usize::from(FRAMES);
+    let mut input = Planar::new(2, frames);
+    for (channel, hz) in [100.0, 150.0].into_iter().enumerate() {
+        for (frame, sample) in input.channel_mut(channel).iter_mut().enumerate() {
+            let n = (block * frames + frame) as f64;
+            *sample = (0.5 * (std::f64::consts::TAU * hz * n / 48_000.0).sin()) as f32;
+        }
+    }
+    input
+}
+
+/// The largest sample-to-sample step of `output` over 60 blocks of
+/// [`sines`], with `change` called before every tenth block from block 10
+/// (0, 1, ...). The sines move at most 0.0099 per frame; a cut at frame
+/// 640 or later steps by up to 0.5.
+fn largest_step(rig: &mut Rig, output: usize, mut change: impl FnMut(&Plan, usize)) -> f32 {
+    let mut last: Option<f32> = None;
+    let mut largest = 0.0_f32;
+    for block in 0..60 {
+        if block >= 10 && block % 10 == 0 {
+            change(&rig.plan, block / 10 - 1);
+        }
+        rig.plan.latch_taps(false);
+        for &sample in rig.block(&sines(block)).channel(output) {
+            if let Some(last) = last {
+                largest = largest.max((sample - last).abs());
+            }
+            last = Some(sample);
+        }
+    }
+    largest
+}
+
+/// A mono channel on input 0 into a mono bus on output 0, with input 1
+/// patched to source B of the channel if `b` is true.
+fn sine_strip(b: bool) -> (Show, StripRef) {
+    let mut show = new_show();
+    let channel = add_channel(&mut show, Width::Mono, 0);
+    if b && let StripRef::Channel(id) = channel {
+        show.patch.inputs.push(InputPatch {
+            channel: id,
+            side: SourceSide::B,
+            input: IoChannel(1),
+        });
+    }
+    let bus = add_bus(&mut show, Width::Mono, Some(0));
+    add_send(&mut show, channel, bus, Tap::PostFader, 0.0, 0.0);
+    (show, channel)
+}
+
+/// Spec ("Engine switches"): a source change crossfades the old input into
+/// the new one over 5 ms, between two patched sides and to and from an
+/// unpatched (silent) side, so no step exceeds the sines' own by more
+/// than the fade's 0.5 / 240.
+#[test]
+fn a_source_change_crossfades_the_inputs() {
+    use lambda_model::{ChannelParam, ParamRef, ParamValue};
+    for b in [true, false] {
+        let (show, channel) = sine_strip(b);
+        let StripRef::Channel(id) = channel else {
+            unreachable!()
+        };
+        let mut rig = Rig::new(compile(1, &show, plan_config(2, 1), 1, None), 1);
+        let slot = (rig
+            .plan
+            .param_slot(&ParamRef::Channel(id, ChannelParam::Source)))
+        .expect("a source slot");
+        let step = largest_step(&mut rig, 0, |plan, change| {
+            let side = [SourceSide::B, SourceSide::A][change % 2];
+            plan.apply(slot, ParamValue::Source(side));
+        });
+        assert!(step < 0.0099 + 0.5 / 240.0 + 1e-4, "B patched {b}: {step}");
+    }
+}
+
+/// Spec ("Engine switches"): a polarity change crossfades through zero
+/// over 5 ms.
+#[test]
+fn a_polarity_change_crossfades_through_zero() {
+    use lambda_model::{ChannelParam, ParamRef, ParamValue};
+    let (show, channel) = sine_strip(false);
+    let StripRef::Channel(id) = channel else {
+        unreachable!()
+    };
+    let mut rig = Rig::new(compile(1, &show, plan_config(2, 1), 1, None), 1);
+    let slot = (rig
+        .plan
+        .param_slot(&ParamRef::Channel(id, ChannelParam::InvertLeft)))
+    .expect("an invert slot");
+    let step = largest_step(&mut rig, 0, |plan, change| {
+        plan.apply(slot, ParamValue::Switch(change % 2 == 0));
+    });
+    assert!(step < 0.0066 + 1.0 / 240.0 + 1e-4, "{step}");
+}
+
+/// A channel with a compressor on input 0, a second channel on input 1
+/// into a bus that is the cue idle source, and the cue bus on output 0.
+fn cue_show() -> (Show, StripRef, FxId) {
+    let mut show = new_show();
+    let soloed = add_channel(&mut show, Width::Mono, 0);
+    let fx = add_fx(&mut show, soloed, FxKind::Compressor, &[]);
+    let idle = add_channel(&mut show, Width::Mono, 1);
+    let bus = add_bus(&mut show, Width::Mono, None);
+    add_send(&mut show, idle, bus, Tap::PostFader, 0.0, 0.0);
+    show.cue.idle = lambda_model::CueSource::Bus(bus);
+    show.patch.outputs.push(OutputPatch {
+        source: OutputSource::Cue(CueId::A),
+        output: IoChannel(0),
+        group: None,
+    });
+    (show, soloed, fx)
+}
+
+/// Spec ("Engine switches"): solo on (from the idle source), PFL to AFL,
+/// AFL to PFL and solo off (back to the idle source) fade on the cue bus.
+#[test]
+fn solo_changes_fade_on_the_cue_bus() {
+    use lambda_model::{ParamRef, ParamValue};
+    let (show, soloed, _) = cue_show();
+    let mut rig = Rig::new(compile(1, &show, plan_config(2, 2), 1, None), 1);
+    let slot = rig
+        .plan
+        .param_slot(&ParamRef::Solo(soloed))
+        .expect("a solo slot");
+    let step = largest_step(&mut rig, 0, |plan, change| {
+        let solo = [Solo::Pfl, Solo::Afl, Solo::Pfl, Solo::Off, Solo::Afl][change];
+        plan.apply(slot, ParamValue::Solo(solo));
+    });
+    assert!(step < 0.0099 + 2.0 * 0.5 / 240.0 + 1e-4, "{step}");
+}
+
+/// Spec ("Engine switches"): key listen crossfades with the idle source
+/// when it starts and when it ends.
+#[test]
+fn key_listen_crossfades_in_and_out() {
+    let (show, _, fx) = cue_show();
+    let mut rig = Rig::new(compile(1, &show, plan_config(2, 2), 1, None), 1);
+    let step = largest_step(&mut rig, 0, |plan, change| {
+        plan.request_listen((change % 2 == 0).then_some(fx), CueId::A);
+    });
+    assert!(step < 0.0099 + 2.0 * 0.5 / 240.0 + 1e-4, "{step}");
+}
+
+/// Spec (`spec/dsp/automix.md`): two members of an automix group with the
+/// same input each get -6 dB; when one talks, it takes the gain and the
+/// gains still add up to 1. The pre-fader taps (monitor sends, PFL,
+/// pre-fader direct outputs) take the signal before the automix gain, so
+/// a monitor mix does not pump. A limiter on one member gives the other an
+/// alignment pad of the limiter's latency, so both reach the automix at
+/// the same latency.
+#[test]
+fn automix_members_share_one_open_microphone() {
+    use lambda_model::{AutomixGroup, AutomixGroupId, AutomixMember};
+    let mut show = new_show();
+    let members = [
+        add_channel(&mut show, Width::Mono, 0),
+        add_channel(&mut show, Width::Mono, 1),
+    ];
+    add_fx(&mut show, members[1], FxKind::Limiter, &[]);
+    let mut group = AutomixGroup::new(AutomixGroupId::generate(), "Panel");
+    for (strip, output) in members.into_iter().zip(0..) {
+        let StripRef::Channel(channel) = strip else {
+            unreachable!("members are channels");
+        };
+        group.members.push(AutomixMember::new(channel));
+        for (tap, output) in [
+            (DirectTap::PostFader, output),
+            (DirectTap::PreFader, output + 2),
+        ] {
+            show.patch.outputs.push(OutputPatch {
+                source: OutputSource::Direct { channel, tap },
+                output: IoChannel(output),
+                group: None,
+            });
+        }
+    }
+    show.automix.push(group);
+    show.validate().expect("valid show");
+    let layout = Layout::new(&show, plan_config(2, 4), crate::FxKinds::ALL);
+    let limiter = FxKind::Limiter.latency(SampleRate::Hz48000);
+    assert!(limiter > 0);
+    assert_eq!(layout.automix[0].pads, [limiter, 0]);
+    assert_eq!(layout.strips[0].latency, limiter);
+
+    let plan = Plan::build(PlanId(1), layout, &show, 2, None, None);
+    let mut rig = Rig::new(plan, 2);
+    let gains = |rig: &mut Rig, levels: [f32; 2], blocks: usize| {
+        let mut input = Planar::new(2, usize::from(FRAMES));
+        for (channel, level) in input.iter_mut().zip(levels) {
+            channel.fill(level);
+        }
+        let mut output = Planar::new(4, usize::from(FRAMES));
+        for _ in 0..blocks {
+            output = rig.block(&input);
+        }
+        [0, 1, 2, 3].map(|out| output.channel(out)[usize::from(FRAMES) - 1] / levels[out % 2])
+    };
+    let equal = gains(&mut rig, [0.1, 0.1], 100);
+    for gain in &equal[..2] {
+        assert!(
+            (lambda_dsp::gain_to_db(*gain) + 6.0206).abs() < 0.01,
+            "{equal:?}"
+        );
+    }
+    assert_eq!(equal[2..], [1.0, 1.0], "the monitor taps are outside");
+    let talk = gains(&mut rig, [0.1, 0.001], 400);
+    assert!((talk[0] + talk[1] - 1.0).abs() < 1e-4, "{talk:?}");
+    assert!(talk[0] > 0.98, "the talker takes the gain: {talk:?}");
+}
+
+/// A tie line copies its input to its output bit for bit, in the same
+/// block: it is outside output compensation, also in a group that plays
+/// at a fixed latency of 5 ms.
+#[test]
+fn a_tie_line_passes_its_input_bit_exact_with_no_delay() {
+    let mut show = new_show();
+    add_bus(&mut show, Width::Mono, Some(0));
+    show.patch.default_fixed_us = Some(5_000);
+    show.patch.outputs.push(OutputPatch::new(
+        OutputSource::Tie(IoChannel(1)),
+        IoChannel(1),
+    ));
+    let plan = compile(1, &show, plan_config(2, 2), 2, None);
+    assert!(plan.group_latencies(0)[0].latency > u32::from(FRAMES));
+    let mut rig = Rig::new(plan, 2);
+    let mut input = Planar::new(2, usize::from(FRAMES));
+    for (n, sample) in (0u32..).zip(input.channel_mut(1).iter_mut()) {
+        // Values with every mantissa bit in use, and a subnormal.
+        *sample = f32::from_bits(0x3f2a_aaab ^ (n * 0x0001_0203));
+    }
+    input.channel_mut(1)[7] = f32::from_bits(1);
+    let output = rig.block(&input);
+    let bits = |samples: &[f32]| samples.iter().map(|s| s.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(output.channel(1)), bits(input.channel(1)));
+}
+
+/// Two channels (inputs 0 and 1) with Cue A on outputs 0 and 1 and Cue B
+/// on outputs 2 and 3.
+fn two_cue_show() -> (Show, [StripRef; 2]) {
+    let mut show = new_show();
+    let strips = [0, 1].map(|input| add_channel(&mut show, Width::Mono, input));
+    for (cue, output) in [(CueId::A, 0), (CueId::B, 2)] {
+        show.patch
+            .outputs
+            .push(OutputPatch::new(OutputSource::Cue(cue), IoChannel(output)));
+    }
+    (show, strips)
+}
+
+/// Spec ("Engine signal widths", cue buses): two operators solo different
+/// strips on Cue A and Cue B; each cue output carries its own solo only.
+#[test]
+fn each_cue_bus_carries_only_its_own_solos() {
+    let (mut show, [kick, vox]) = two_cue_show();
+    show.channels[0].solo = Solo::Pfl;
+    show.channels[1].solo_b = Solo::Pfl;
+    let mut rig = Rig::new(compile(1, &show, plan_config(2, 4), 2, None), 2);
+    let mut input = Planar::new(2, usize::from(FRAMES));
+    input.channel_mut(0).fill(0.25);
+    input.channel_mut(1).fill(-0.5);
+    let output = rig.block(&input);
+    for side in 0..2 {
+        assert!(
+            output
+                .channel(side)
+                .iter()
+                .all(|s| s.to_bits() == 0.25_f32.to_bits()),
+            "Cue A plays {kick:?}"
+        );
+        assert!(
+            output
+                .channel(2 + side)
+                .iter()
+                .all(|s| s.to_bits() == (-0.5_f32).to_bits()),
+            "Cue B plays {vox:?}"
+        );
+    }
+}
+
+/// Architecture ("Cue buses"): a cue bus that no output plays is not in
+/// the plan: Cue B's solos, monitor values and external input add no
+/// task, no slot and no cost.
+#[test]
+fn an_unused_cue_b_costs_nothing() {
+    use lambda_model::ParamRef;
+    let (mut show, [kick, _]) = two_cue_show();
+    show.patch
+        .outputs
+        .retain(|output| output.source != OutputSource::Cue(CueId::B));
+    let before = Layout::new(&show, plan_config(2, 4), crate::FxKinds::ALL);
+    show.cue_b.external = Some(IoChannel(0));
+    show.cue_b.delay_ms = 100.0;
+    show.channels[0].solo_b = Solo::Pfl;
+    let after = Layout::new(&show, plan_config(2, 4), crate::FxKinds::ALL);
+    assert_eq!(after.costs(), before.costs());
+    assert_eq!(after.layers, before.layers);
+    assert!(!after.slots.contains_key(&ParamRef::SoloB(kick)));
+    assert!(after.cues[CueId::B.index()].is_none());
+}
+
+/// Spec ("Engine signal widths", output delay): the cue output delay
+/// delays the cue bus by the set time in whole samples, after a 5 ms
+/// crossfade of its taps.
+#[test]
+fn the_cue_output_delay_delays_by_the_set_time() {
+    use lambda_model::{CueParam, ParamRef, ParamValue};
+    let (mut show, _) = two_cue_show();
+    show.channels[0].solo = Solo::Pfl;
+    let mut rig = Rig::new(compile(1, &show, plan_config(2, 4), 1, None), 1);
+    let slot = (rig.plan)
+        .param_slot(&ParamRef::Cue(CueParam::Delay))
+        .expect("a delay slot");
+    // 10 ms at 48 kHz: 480 frames.
+    rig.plan.apply(slot, ParamValue::Number(10.0));
+    let frames = usize::from(FRAMES);
+    let mut heard = Vec::new();
+    for block in 0..30 {
+        let mut input = Planar::new(2, frames);
+        // One click on the first frame of block 10, after the crossfade.
+        if block == 10 {
+            input.channel_mut(0)[0] = 1.0;
+        }
+        heard.extend_from_slice(rig.block(&input).channel(0));
+    }
+    let at = heard.iter().position(|s| *s != 0.0).expect("the click");
+    assert_eq!(at, 10 * frames + 480);
+}
+
+/// Spec ("Engine switches", idle source): a change of a cue bus's idle
+/// source crossfades: the old source fades out before the new plan
+/// installs (the lead's handover), and the new one fades in.
+#[test]
+fn a_change_of_the_idle_source_crossfades() {
+    let mut show = new_show();
+    let buses = [0, 1].map(|input| {
+        let channel = add_channel(&mut show, Width::Mono, input);
+        let bus = add_bus(&mut show, Width::Mono, None);
+        add_send(&mut show, channel, bus, Tap::PostFader, 0.0, 0.0);
+        bus
+    });
+    show.cue.idle = lambda_model::CueSource::Bus(buses[0]);
+    show.patch
+        .outputs
+        .push(OutputPatch::new(OutputSource::Cue(CueId::A), IoChannel(0)));
+    let config = plan_config(2, 2);
+    let mut rig = Rig::new(compile(1, &show, config, 1, None), 1);
+    let (mut last, mut largest) = (None::<f32>, 0.0_f32);
+    let mut pending: Option<(Plan, u32)> = None;
+    for block in 0..60_usize {
+        if block == 10 {
+            show.cue.idle = lambda_model::CueSource::Bus(buses[1]);
+            let plan = compile(2, &show, config, 1, Some(&rig.plan));
+            let frames = plan
+                .hold_frames(&rig.plan)
+                .expect("the idle change hands over");
+            plan.prepare(&rig.plan);
+            pending = Some((plan, frames));
+        }
+        if let Some((_, frames)) = &pending
+            && *frames == 0
+            && let Some((plan, _)) = pending.take()
+        {
+            rig.switch(plan);
+        }
+        for &sample in rig.block(&sines(block)).channel(0) {
+            if let Some(last) = last {
+                largest = largest.max((sample - last).abs());
+            }
+            last = Some(sample);
+        }
+        if let Some((_, frames)) = &mut pending {
+            *frames = frames.saturating_sub(u32::from(FRAMES));
+        }
+    }
+    assert!(pending.is_none(), "the plan installed");
+    assert!(largest < 0.0099 + 2.0 * 0.5 / 240.0 + 1e-4, "{largest}");
+}
+
+/// Architecture ("Cue buses", key listen): each cue bus has its own key
+/// listen, so two clients on two cue buses listen at the same time, each
+/// on its own output.
+#[test]
+fn each_cue_bus_has_its_own_key_listen() {
+    let (mut show, strips) = two_cue_show();
+    let fx = strips.map(|strip| add_fx(&mut show, strip, FxKind::Compressor, &[]));
+    let mut rig = Rig::new(compile(1, &show, plan_config(2, 4), 2, None), 2);
+    rig.plan.request_listen(Some(fx[0]), CueId::A);
+    rig.plan.request_listen(Some(fx[1]), CueId::B);
+    let mut peaks = [0.0_f32; 2];
+    for block in 0..20 {
+        rig.plan.latch_taps(false);
+        let output = rig.block(&sines(block));
+        for (peak, side) in peaks.iter_mut().zip([0, 2]) {
+            let block_peak = output
+                .channel(side)
+                .iter()
+                .fold(0.0_f32, |a, s| a.max(s.abs()));
+            *peak = peak.max(block_peak);
+        }
+    }
+    assert!(peaks.iter().all(|peak| *peak > 0.1), "{peaks:?}");
+}
+
+/// A NOM group of three mono members on inputs 0 to 2, and its channels.
+fn nom_show() -> (Show, [lambda_model::ChannelId; 3]) {
+    use lambda_model::{AutomixGroup, AutomixGroupId, AutomixMember, AutomixMode};
+    let mut show = new_show();
+    let channels = [0, 1, 2].map(|input| match add_channel(&mut show, Width::Mono, input) {
+        StripRef::Channel(id) => id,
+        StripRef::Bus(_) => unreachable!("a channel"),
+    });
+    let mut group = AutomixGroup::new(AutomixGroupId::generate(), "Panel");
+    group.mode = AutomixMode::Nom;
+    group.members = channels.iter().map(|&ch| AutomixMember::new(ch)).collect();
+    show.automix.push(group);
+    (show, channels)
+}
+
+/// Runs `blocks` blocks with member `talker` at 0.1 and the others silent
+/// (no talker: all silent), then returns the members that the meters read
+/// as open since the last read.
+fn nom_open(rig: &mut Rig, talker: Option<usize>, blocks: usize) -> Vec<StripRef> {
+    let mut input = Planar::new(3, usize::from(FRAMES));
+    if let Some(talker) = talker {
+        input.channel_mut(talker).fill(0.1);
+    }
+    for _ in 0..blocks {
+        rig.block(&input);
+    }
+    (rig.plan.meters().read_all().into_iter())
+        .filter(|meters| meters.automix_open)
+        .map(|meters| meters.strip)
+        .collect()
+}
+
+/// The member that opened last stays open when all go quiet, and the last
+/// microphone moves with its member through a plan change: removing it
+/// (each member in turn) leaves no gate held open, and the audio runs on.
+/// The first version kept the last microphone as an index of the old
+/// member list and indexed out of it.
+#[test]
+fn removing_the_last_nom_microphone_clears_it() {
+    for removed in 0..3 {
+        let (mut show, channels) = nom_show();
+        let mut rig = Rig::new(compile(1, &show, plan_config(3, 0), 1, None), 1);
+        nom_open(&mut rig, Some(removed), 50);
+        // 0.5 s hold and 0.2 s close: only the last microphone stays open.
+        let open = nom_open(&mut rig, None, 600);
+        assert_eq!(open, [StripRef::Channel(channels[removed])], "last mic");
+        show.automix[0].members.remove(removed);
+        let next = compile(2, &show, plan_config(3, 0), 1, Some(&rig.plan));
+        rig.switch(next);
+        assert_eq!(nom_open(&mut rig, None, 20), [], "no member held open");
+    }
+}
+
+/// A reorder of the members keeps the last microphone on its channel.
+#[test]
+fn reordering_nom_members_keeps_the_last_microphone() {
+    let (mut show, channels) = nom_show();
+    let mut rig = Rig::new(compile(1, &show, plan_config(3, 0), 1, None), 1);
+    nom_open(&mut rig, Some(2), 50);
+    nom_open(&mut rig, None, 600);
+    show.automix[0].members.reverse();
+    let next = compile(2, &show, plan_config(3, 0), 1, Some(&rig.plan));
+    rig.switch(next);
+    let open = nom_open(&mut rig, None, 20);
+    assert_eq!(open, [StripRef::Channel(channels[2])]);
 }

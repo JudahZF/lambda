@@ -8,13 +8,18 @@ use lambda_dsp::{BusFormat, SampleRate, Width};
 use minicbor::{Decode, Encode};
 
 use crate::aes67::{Aes67Receive, Aes67Send, ReceiveDelay};
+use crate::automix::{AutomixGroup, AutomixMode};
 use crate::control::{MidiAction, MidiMap, OscSettings};
+use crate::cue::{CueId, CueSource};
+use crate::cues::CueList;
 use crate::error::ModelError;
 use crate::fx::{FxInstance, KeySource, PluginFx, PluginState};
+use crate::gang::Gang;
 use crate::groups::{Dca, MuteGroup, SoloMode};
 use crate::id::{
-    AlignmentGroupId, BusId, ChannelId, DcaId, FxId, GroupRef, LayerId, MuteGroupId, ObjectRef,
-    PreampId, RendererId, SceneId, SoftKeyId, StreamId, StripRef, TemplateId,
+    AlignmentGroupId, AutomixGroupId, BusId, ChannelId, CueListId, DcaId, FxId, GangId, GroupRef,
+    LayerId, MuteGroupId, ObjectRef, PreampId, RendererId, SceneId, SoftKeyId, StreamId, StripRef,
+    TemplateId,
 };
 use crate::layer::{Layer, LayerItem, LayerSize};
 use crate::loudness::{LoudnessMarks, LoudnessTap};
@@ -23,9 +28,11 @@ use crate::patch::{AlignmentGroup, InputPatch, IoChannel, OutputPatch, OutputSou
 use crate::preamp::{Preamp, PreampTarget, PreampValue};
 use crate::renderer::{ChannelObject, Renderer};
 use crate::scene::{RecallScope, Scene, ScenePointers, StripSet};
-use crate::show::{ClockSource, CueSource, Show};
+use crate::scene_actions::OscTarget;
+use crate::show::{ClockSource, Show};
 use crate::signals::Signal;
 use crate::softkey::{SoftKey, SoftKeyAction};
+use crate::soundcheck::KeptSource;
 use crate::strip::{
     Bus, BusProfile, BusSend, Channel, Colour, PreFaderPoint, SourceSide, Strip, channel_count,
     format_channels,
@@ -201,9 +208,13 @@ pub enum Edit {
     /// one.
     #[n(18)]
     UnpatchOutput(#[n(0)] IoChannel),
-    /// Sets what the cue bus carries when no strip is soloed.
+    /// Sets what a cue bus carries when no strip is soloed. Cue A is
+    /// `[19, source]` in the document, as before Cue B.
     #[n(19)]
-    SetCueSource(#[n(0)] CueSource),
+    SetCueSource(
+        #[n(0)] CueSource,
+        #[cbor(n(1), skip_if = "crate::cue::is_cue_a")] CueId,
+    ),
     /// Sets the system rate.
     #[n(20)]
     SetRate(#[cbor(n(0), with = "crate::cbor::rate")] SampleRate),
@@ -405,9 +416,13 @@ pub enum Edit {
         #[n(1)]
         colour: Colour,
     },
-    /// Sets the solo mode of the cue bus.
+    /// Sets the solo mode of a cue bus. Cue A is `[55, mode]`, as before
+    /// Cue B.
     #[n(55)]
-    SetSoloMode(#[n(0)] SoloMode),
+    SetSoloMode(
+        #[n(0)] SoloMode,
+        #[cbor(n(1), skip_if = "crate::cue::is_cue_a")] CueId,
+    ),
     /// Sets the side-chain key of an FX instance, or clears it (`None`:
     /// the instance keys from its own input). A new plan.
     #[n(56)]
@@ -626,6 +641,114 @@ pub enum Edit {
         #[n(1)]
         target: PreampTarget,
     },
+    /// Adds an automix group at the end of the automix order. A new plan.
+    #[n(149)]
+    AddAutomixGroup(#[n(0)] AutomixGroup),
+    /// Removes an automix group, and every reference to it and to its
+    /// members' values in scenes, the MIDI map and the soft keys. Its
+    /// members pass at unity again. A new plan.
+    #[n(150)]
+    RemoveAutomixGroup(#[n(0)] AutomixGroupId),
+    /// Renames an automix group. No new plan.
+    #[n(151)]
+    RenameAutomixGroup {
+        /// The group.
+        #[n(0)]
+        group: AutomixGroupId,
+        /// The new name.
+        #[n(1)]
+        name: String,
+    },
+    /// Makes a channel a member of an automix group, or not. A channel in
+    /// another group moves, with its weight and bypass; one that leaves
+    /// loses them, and the references to them go. A channel that already is
+    /// (or is not) a member stays so. A new plan.
+    #[n(152)]
+    SetAutomixMember {
+        /// The group.
+        #[n(0)]
+        group: AutomixGroupId,
+        /// The channel.
+        #[n(1)]
+        channel: ChannelId,
+        /// True to add, false to remove.
+        #[n(2)]
+        member: bool,
+    },
+    /// Sets the external input of a cue bus: the first of two backend
+    /// inputs, or none. A new plan.
+    #[n(153)]
+    SetCueExternal {
+        /// The cue bus.
+        #[n(0)]
+        cue: CueId,
+        /// The first input, or none.
+        #[n(1)]
+        input: Option<IoChannel>,
+    },
+    /// Makes a channel solo-safe, or not: solo in place never mutes a
+    /// solo-safe channel. No new plan.
+    #[n(154)]
+    SetSoloSafe {
+        /// The channel.
+        #[n(0)]
+        channel: ChannelId,
+        /// True for solo-safe.
+        #[n(1)]
+        safe: bool,
+    },
+    /// Adds a gang at the end, or replaces the gang with its ID: its name,
+    /// colour, members, links and suspension. No new plan.
+    #[n(155)]
+    PutGang(#[n(0)] Gang),
+    /// Removes a gang. Its members stay as they are. No new plan.
+    #[n(156)]
+    RemoveGang(#[n(0)] GangId),
+    /// Marks a channel to stay live in a virtual soundcheck, or not: Start
+    /// leaves a channel that stays live on its source. No new plan.
+    #[n(157)]
+    SetStaysLive {
+        /// The channel.
+        #[n(0)]
+        channel: ChannelId,
+        /// True to stay live.
+        #[n(1)]
+        live: bool,
+    },
+    /// Turns the virtual soundcheck on, with the source of each channel
+    /// from just before, or off. The engine makes it for
+    /// `Request::Soundcheck`, with the source sets of the change. No new
+    /// plan.
+    #[n(158)]
+    SetSoundcheck(#[n(0)] Option<Vec<KeptSource>>),
+    /// Sets the mode of an automix group and its "Automix the monitor
+    /// sends too" switch. A new plan; the members' strips fade for it.
+    #[n(159)]
+    SetAutomixSetup {
+        /// The group.
+        #[n(0)]
+        group: AutomixGroupId,
+        /// The mode.
+        #[n(1)]
+        mode: AutomixMode,
+        /// True if the members' pre-fader taps have the automix gain.
+        #[n(2)]
+        monitors: bool,
+    },
+    /// Adds a cue list, at the end, or replaces the list with its ID. When
+    /// it is the active list, the pointers keep only its cues and the next
+    /// scene is the scene of the next cue. No new plan.
+    #[n(160)]
+    PutCueList(#[n(0)] CueList),
+    /// Removes a cue list. When it is the active list, scene numbers lead
+    /// again. No new plan.
+    #[n(161)]
+    RemoveCueList(#[n(0)] CueListId),
+    /// Sets the OSC targets that scenes send to. A scene that sends to a
+    /// target that is gone fails validation, so remove its send first. No
+    /// new plan.
+    #[n(162)]
+    SetOscTargets(#[n(0)] Vec<OscTarget>),
 }
 
 /// A committed change, as the engine broadcasts it. CDDL `change`.
@@ -641,6 +764,19 @@ pub enum Change {
     /// A new running show, for example after a show load.
     #[n(2)]
     Show(#[n(0)] Box<Show>),
+    /// One operator action that changes structure and values: `edits`,
+    /// then `sets` on the show after them, as one revision (a `Changes`
+    /// request, a scene recall). It is structural, as `Edits`. A listener
+    /// applies both or neither.
+    #[n(3)]
+    Combined {
+        /// The committed edits.
+        #[n(0)]
+        edits: Vec<Edit>,
+        /// The committed sets, after the edits.
+        #[n(1)]
+        sets: Vec<ParamSet>,
+    },
 }
 
 /// An object, a send or a group of parameters that an edit removed.
@@ -659,6 +795,9 @@ enum Gone {
     /// surround bus, or (true) only their LFE level.
     SurroundSends(BusId, bool),
     Group(GroupRef),
+    AutomixGroup(AutomixGroupId),
+    /// The automix values of a channel that left its group.
+    AutomixMember(ChannelId),
 }
 
 /// True for a parameter that only a stereo channel has.
@@ -698,14 +837,16 @@ impl Gone {
                 | ParamRef::Send {
                     from: StripRef::Channel(id),
                     ..
-                },
-            ) => gone == id,
+                }
+                | ParamRef::AutomixMember(id, _),
+            )
+            | (Self::AutomixMember(gone), ParamRef::AutomixMember(id, _)) => gone == id,
             (Self::Strip(StripRef::Bus(gone)), ParamRef::Bus(id, _))
             | (Self::RightPolarity(gone), ParamRef::Bus(id, BusParam::InvertRight)) => gone == id,
             (Self::Strip(StripRef::Bus(gone)), ParamRef::Send { from, to, .. }) => {
                 from == StripRef::Bus(gone) || to == gone
             }
-            (Self::Strip(gone), ParamRef::Solo(strip)) => gone == strip,
+            (Self::Strip(gone), ParamRef::Solo(strip) | ParamRef::SoloB(strip)) => gone == strip,
             (
                 Self::Fx(gone),
                 ParamRef::Fx(id, _) | ParamRef::FxBypass(id) | ParamRef::Plugin(id, _),
@@ -717,6 +858,7 @@ impl Gone {
                 gone == id
             }
             (Self::Group(GroupRef::Mute(gone)), ParamRef::MuteGroup(id)) => gone == id,
+            (Self::AutomixGroup(gone), ParamRef::AutomixGroup(id, _)) => gone == id,
             _ => false,
         }
     }
@@ -777,7 +919,7 @@ impl Show {
 
     /// Applies a committed change. As [`Show::apply`] and
     /// [`Show::apply_sets`]; a new show replaces this one after it
-    /// validates.
+    /// validates. A combined change applies whole or not at all.
     ///
     /// # Errors
     ///
@@ -786,6 +928,13 @@ impl Show {
         match change {
             Change::Edits(edits) => self.apply(edits),
             Change::Sets(sets) => self.apply_sets(sets),
+            Change::Combined { edits, sets } => {
+                let mut next = self.clone();
+                next.apply(edits)?;
+                next.apply_sets(sets)?;
+                *self = next;
+                Ok(())
+            }
             Change::Show(show) => {
                 show.validate()?;
                 self.clone_from(show);
@@ -797,13 +946,21 @@ impl Show {
     #[allow(clippy::too_many_lines, reason = "one short arm per edit kind")]
     fn apply_edit(&mut self, edit: &Edit) -> Result<(), ModelError> {
         match edit {
-            Edit::AddChannel { channel, at } => insert_at(&mut self.channels, *at, channel.clone()),
+            Edit::AddChannel { channel, at } => {
+                insert_at(&mut self.channels, *at, channel.clone())?;
+                self.mark_added(StripRef::Channel(channel.id));
+                Ok(())
+            }
             Edit::RemoveChannel(id) => self.remove_channel(*id),
             Edit::MoveChannel { channel, to } => {
                 let from = self.channel_index(*channel)?;
                 move_to(&mut self.channels, from, *to)
             }
-            Edit::AddBus { bus, at } => insert_at(&mut self.buses, *at, bus.clone()),
+            Edit::AddBus { bus, at } => {
+                insert_at(&mut self.buses, *at, bus.clone())?;
+                self.mark_added(StripRef::Bus(bus.id));
+                Ok(())
+            }
             Edit::RemoveBus(id) => self.remove_bus(*id),
             Edit::MoveBus { bus, to } => {
                 let from = self.bus_index(*bus)?;
@@ -894,8 +1051,8 @@ impl Show {
                 self.unpatch_outputs(*channel, 1);
                 Ok(())
             }
-            Edit::SetCueSource(source) => {
-                self.cue.idle = *source;
+            Edit::SetCueSource(source, cue) => {
+                self.cue_bus_mut(*cue).idle = *source;
                 Ok(())
             }
             Edit::SetRate(rate) => {
@@ -1083,8 +1240,55 @@ impl Show {
                 self.dcas[index].colour = *colour;
                 Ok(())
             }
-            Edit::SetSoloMode(mode) => {
-                self.cue.solo_mode = *mode;
+            Edit::SetSoloMode(mode, cue) => {
+                self.cue_bus_mut(*cue).solo_mode = *mode;
+                Ok(())
+            }
+            Edit::SetCueExternal { cue, input } => {
+                self.cue_bus_mut(*cue).external = *input;
+                Ok(())
+            }
+            Edit::SetSoloSafe { channel, safe } => {
+                let index = self.channel_index(*channel)?;
+                self.channels[index].solo_safe = *safe;
+                Ok(())
+            }
+            Edit::PutGang(gang) => {
+                put(&mut self.gangs, gang.clone(), |g| g.id == gang.id);
+                Ok(())
+            }
+            Edit::SetStaysLive { channel, live } => {
+                self.channel(*channel)?;
+                let list = &mut self.soundcheck.live;
+                list.retain(|id| id != channel);
+                if *live {
+                    list.push(*channel);
+                }
+                Ok(())
+            }
+            Edit::SetSoundcheck(before) => {
+                self.soundcheck.before.clone_from(before);
+                Ok(())
+            }
+            Edit::PutCueList(list) => {
+                let before = self.active_list().cloned();
+                put(&mut self.cue_lists, list.clone(), |l| l.id == list.id);
+                self.fix_cue_pointers(before.as_ref());
+                Ok(())
+            }
+            Edit::SetOscTargets(targets) => {
+                targets.clone_into(&mut self.osc_targets);
+                Ok(())
+            }
+            Edit::RemoveCueList(id) => {
+                self.cue_list(*id)?;
+                self.cue_lists.retain(|list| list.id != *id);
+                self.fix_cue_pointers(None);
+                Ok(())
+            }
+            Edit::RemoveGang(id) => {
+                self.gang(*id)?;
+                self.gangs.retain(|gang| gang.id != *id);
                 Ok(())
             }
             Edit::SetKey { fx, key } => {
@@ -1119,7 +1323,15 @@ impl Show {
                 self.fx[index].disabled = *disabled;
                 Ok(())
             }
-            Edit::UpdateFxInScenes { fx, scenes } => self.update_fx_in_scenes(*fx, scenes),
+            Edit::UpdateFxInScenes { fx, scenes } => {
+                // Only a show that holds its scene data has the bodies: the
+                // engine commits this edit as the `PutScene` edits of its
+                // result.
+                let mut data = std::mem::take(&mut self.scene_data);
+                let edits = self.update_fx_edits(*fx, scenes, &mut data);
+                self.scene_data = data;
+                edits?.iter().try_for_each(|edit| self.apply_edit(edit))
+            }
             Edit::SetLoudnessTap { tap, on } => {
                 let taps = &mut self.loudness.taps;
                 match (taps.contains(tap), *on) {
@@ -1149,6 +1361,51 @@ impl Show {
             Edit::RemoveRenderer(id) => self.remove_renderer(*id),
             Edit::SetChannelObject { channel, object } => {
                 self.set_channel_object(*channel, *object)
+            }
+            Edit::AddAutomixGroup(group) => {
+                self.automix.push(group.clone());
+                Ok(())
+            }
+            Edit::RemoveAutomixGroup(id) => {
+                let group = self.automix_group(*id)?;
+                let gone: Vec<Gone> = (group.members.iter())
+                    .map(|member| Gone::AutomixMember(member.channel))
+                    .chain([Gone::AutomixGroup(*id)])
+                    .collect();
+                self.automix.retain(|group| group.id != *id);
+                self.purge_all(&gone);
+                Ok(())
+            }
+            Edit::RenameAutomixGroup { group, name } => {
+                let index = (self.automix.iter())
+                    .position(|g| g.id == *group)
+                    .ok_or(ModelError::NotFound(ObjectRef::AutomixGroup(*group)))?;
+                name.clone_into(&mut self.automix[index].name);
+                Ok(())
+            }
+            Edit::SetAutomixSetup {
+                group,
+                mode,
+                monitors,
+            } => {
+                let group = (self.automix.iter_mut())
+                    .find(|g| g.id == *group)
+                    .ok_or(ModelError::NotFound(ObjectRef::AutomixGroup(*group)))?;
+                group.mode = *mode;
+                group.monitors = *monitors;
+                Ok(())
+            }
+            Edit::SetAutomixMember {
+                group,
+                channel,
+                member,
+            } => {
+                self.channel(*channel)?;
+                self.set_automix_member(*group, *channel, *member)?;
+                if !*member && self.automix_of(*channel).is_none() {
+                    self.purge_all(&[Gone::AutomixMember(*channel)]);
+                }
+                Ok(())
             }
             Edit::AddAlignmentGroup(group) => {
                 self.patch.groups.push(group.clone());
@@ -1308,6 +1565,10 @@ impl Show {
         self.patch.outputs.retain(
             |output| !matches!(output.source, OutputSource::Direct { channel, .. } if channel == id),
         );
+        self.soundcheck.live.retain(|live| *live != id);
+        if let Some(before) = &mut self.soundcheck.before {
+            before.retain(|kept| kept.channel != id);
+        }
         self.remove_strip_fx(&channel.inserts);
         self.purge(StripRef::Channel(id), &channel.inserts);
         Ok(())
@@ -1323,8 +1584,10 @@ impl Show {
         self.patch
             .outputs
             .retain(|output| output.source != OutputSource::Bus(id));
-        if self.cue.idle == CueSource::Bus(id) {
-            self.cue.idle = CueSource::Silent;
+        for cue in [&mut self.cue, &mut self.cue_b] {
+            if cue.idle == CueSource::Bus(id) {
+                cue.idle = CueSource::Silent;
+            }
         }
         self.remove_signal_bus(id);
         self.remove_strip_fx(&bus.inserts);
@@ -1393,6 +1656,21 @@ impl Show {
         }
     }
 
+    /// After `strip` was added: each scene whose body holds groups of
+    /// every strip of the show at its capture holds none of them for
+    /// `strip` ([`crate::Stored`]).
+    fn mark_added(&mut self, strip: StripRef) {
+        for scene in &mut self.scenes {
+            let mut stored = scene.stored().into_owned();
+            let all = (stored.scope.0.iter())
+                .any(|rule| rule.strips == StripSet::All && rule.groups != crate::GroupSet::EMPTY);
+            if all && !stored.added.contains(&strip) {
+                stored.added.push(strip);
+                scene.stored = Some(stored);
+            }
+        }
+    }
+
     /// Removes the FX instances of a removed strip.
     fn remove_strip_fx(&mut self, inserts: &[Option<FxId>]) {
         self.fx.retain(|fx| !inserts.contains(&Some(fx.id)));
@@ -1415,13 +1693,12 @@ impl Show {
             .ok_or(ModelError::NotFound(ObjectRef::Layer(id)))
     }
 
-    /// Removes every reference to `gone` from scenes, scopes and safes (an
-    /// FX rule goes with its instance), the scene pointers, the MIDI map,
+    /// Removes every reference to `gone` from scene scopes and safes (an
+    /// FX rule goes with its instance; scene bodies stay as they are), the scene pointers, the MIDI map,
     /// the group members, the side-chain keys, the layers and the soft keys. A layer keeps the column of a removed strip
     /// or group, empty; an instance keyed from a removed strip keys from
     /// itself; a soft key that names a removed object goes.
     fn purge_all(&mut self, gone: &[Gone]) {
-        let hit = |target: &ParamRef| gone.iter().any(|g| g.hits(target));
         let strip_gone = |strip: &StripRef| {
             gone.iter()
                 .any(|g| matches!(g, Gone::Strip(s) if s == strip))
@@ -1437,9 +1714,22 @@ impl Show {
                 }
             }
         };
+        let group_gone = |group: GroupRef| {
+            gone.iter()
+                .any(|g| matches!(g, Gone::Group(gone) if *gone == group))
+        };
+        // Scene bodies keep their values: a recall skips a value whose
+        // object went (architecture section 6, "Scenes by reference").
         for scene in &mut self.scenes {
-            scene.values.retain(|setting| !hit(&setting.target));
             prune_scope(&mut scene.scope);
+            if let Some(stored) = &mut scene.stored {
+                prune_scope(&mut stored.scope);
+                stored.added.retain(|strip| !strip_gone(strip));
+            }
+            (scene.actions).retain(|action| match action {
+                SoftKeyAction::Control(action) => !gone.iter().any(|g| g.hits_action(action)),
+                _ => true,
+            });
         }
         prune_scope(&mut self.safes);
         for gone in gone {
@@ -1447,6 +1737,11 @@ impl Show {
                 let pointers = &mut self.pointers;
                 pointers.last = pointers.last.filter(|last| *last != scene);
                 pointers.next = pointers.next.filter(|next| *next != scene);
+                let before = self.active_list().cloned();
+                for list in &mut self.cue_lists {
+                    list.cues.retain(|cue| cue.scene != scene);
+                }
+                self.fix_cue_pointers(before.as_ref());
             }
         }
         self.midi
@@ -1457,16 +1752,18 @@ impl Show {
         for members in members {
             members.retain(|strip| !strip_gone(strip));
         }
+        for group in &mut self.automix {
+            (group.members).retain(|member| !strip_gone(&StripRef::Channel(member.channel)));
+        }
+        for gang in &mut self.gangs {
+            (gang.members).retain(|member| !strip_gone(&StripRef::Channel(*member)));
+        }
         for fx in &mut self.fx {
             if fx.key.is_some_and(|key| strip_gone(&key.strip)) {
                 fx.key = None;
             }
         }
         self.loudness.taps.retain(|tap| !strip_gone(&tap.strip));
-        let group_gone = |group: GroupRef| {
-            gone.iter()
-                .any(|g| matches!(g, Gone::Group(gone) if *gone == group))
-        };
         let item_gone = |item: &LayerItem| {
             item.strip().is_some_and(|strip| strip_gone(&strip))
                 || item.group().is_some_and(group_gone)
@@ -1485,7 +1782,10 @@ impl Show {
             SoftKeyAction::Control(action) => !gone.iter().any(|g| g.hits_action(&action)),
             SoftKeyAction::Mix(item) => !item_gone(&item),
             SoftKeyAction::Spill(dca) => !group_gone(GroupRef::Dca(dca)),
-            SoftKeyAction::ClearSolo | SoftKeyAction::AllSources(_) => true,
+            SoftKeyAction::ClearSolo
+            | SoftKeyAction::AllSources(_)
+            | SoftKeyAction::Lock
+            | SoftKeyAction::Soundcheck => true,
         });
     }
 
@@ -1504,7 +1804,8 @@ impl Show {
     pub(crate) fn output_width(&self, source: OutputSource) -> u16 {
         match source {
             OutputSource::Bus(id) => self.bus(id).map_or(1, |bus| format_channels(bus.format)),
-            OutputSource::Cue => 2,
+            OutputSource::Cue(_) => 2,
+            OutputSource::Tie(_) => 1,
             OutputSource::Direct { channel, .. } => self
                 .channel(channel)
                 .map_or(1, |ch| channel_count(ch.width)),

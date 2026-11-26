@@ -104,6 +104,12 @@ pub struct StripLevels {
     /// The UI time of the latest frame with a peak at or above [`CLIP_DB`]
     /// at any tap.
     pub over_at: Option<f64>,
+    /// The automix gain reduction in positive dB, while the strip is a
+    /// member of an automix group that the engine runs.
+    pub automix: Option<Peak>,
+    /// True if the latest frame says the strip was open in its automix
+    /// group.
+    pub automix_open: bool,
 }
 
 impl StripLevels {
@@ -122,6 +128,11 @@ impl StripLevels {
                 self.over_at = Some(now);
             }
         }
+        match meters.automix {
+            Some(db) => self.automix.get_or_insert_default().update(db, now),
+            None => self.automix = None,
+        }
+        self.automix_open = meters.automix_open;
     }
 }
 
@@ -282,6 +293,8 @@ mod tests {
             pre_fader: vec![-20.0],
             post_fader: vec![post_fader],
             reduction: Vec::new(),
+            automix: None,
+            automix_open: false,
         }
     }
 

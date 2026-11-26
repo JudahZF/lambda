@@ -1,7 +1,7 @@
 //! A remote link that opens off the caller's thread and opens again after
 //! link loss. A UI thread calls it once per frame; no call blocks.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -34,6 +34,8 @@ const CLOSED: u8 = 2;
 
 struct Status {
     state: AtomicU8,
+    /// How many times the link opened ([`Connection::opens`]).
+    opens: AtomicU32,
     failure: Mutex<Option<Arc<RemoteError>>>,
     stop: AtomicBool,
 }
@@ -75,6 +77,7 @@ impl Connection {
         let (incoming, received) = mpsc::sync_channel(QUEUE);
         let status = Arc::new(Status {
             state: AtomicU8::new(CONNECTING),
+            opens: AtomicU32::new(0),
             failure: Mutex::new(None),
             stop: AtomicBool::new(false),
         });
@@ -93,6 +96,7 @@ impl Connection {
                             connected_once = true;
                             wait = RECONNECT_FIRST;
                             while outgoing.try_recv().is_ok() {}
+                            shared.opens.fetch_add(1, Ordering::AcqRel);
                             shared.state.store(CONNECTED, Ordering::Release);
                             match pump(&link, &outgoing, &incoming, &shared.stop) {
                                 Ok(()) => return,
@@ -134,6 +138,13 @@ impl Connection {
             mpsc::TrySendError::Full(_) => RemoteError::Busy,
             mpsc::TrySendError::Disconnected(_) => RemoteError::Disconnected,
         })
+    }
+
+    /// How many times the link opened: a caller that sees it change has a
+    /// new link, also when it never saw the state leave `Connected` (a
+    /// loss and a reopen between two of its calls).
+    pub fn opens(&self) -> u32 {
+        self.status.opens.load(Ordering::Acquire)
     }
 
     /// Takes the next engine message, if one is waiting.

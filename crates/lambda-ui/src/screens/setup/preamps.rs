@@ -183,7 +183,7 @@ fn target_rows(
         // A driver preamp's link row shows what it feeds.
         if !matches!(report.target, PreampTarget::Driver { .. }) {
             let inputs: Vec<String> = (report.inputs.iter())
-                .map(|input| io_label("In", *input, 1))
+                .map(|input| io_label(crate::screens::patch::Port::In, *input, 1))
                 .collect();
             let feeds = if inputs.is_empty() {
                 "no input".to_owned()
@@ -217,6 +217,14 @@ fn target_rows(
         }
         match (preamp, fault) {
             (Some(preamp), _) => {
+                // "Move to…" on the same row, so the row's actions line up.
+                let moving = cx.view.setup.preamps.moving == Some(preamp.id);
+                if action(ui, "Move to…", cx.online, moving)
+                    .on_hover_text("Give this preamp another input, for example of a spare box")
+                    .clicked()
+                {
+                    cx.view.setup.preamps.moving = (!moving).then_some(preamp.id);
+                }
                 if action(ui, "Remove from show", cx.online, false).clicked() {
                     cx.transact(vec![Edit::RemovePreamp(preamp.id)]);
                 }
@@ -251,8 +259,8 @@ fn fault_note(ui: &mut Ui, fault: OfferFault) {
     note(ui, &words, Token::Warn);
 }
 
-/// The rows of a preamp of the show: the link of a driver preamp, and
-/// "Move to…".
+/// The rows of a preamp of the show: the link of a driver preamp, and the
+/// inputs to move it to while "Move to…" is on.
 fn preamp_rows(
     ui: &mut Ui,
     cx: &mut Cx<'_>,
@@ -264,16 +272,6 @@ fn preamp_rows(
         link_rows(ui, cx, show, host, preamp);
     }
     let moving = cx.view.setup.preamps.moving == Some(preamp.id);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = space::S8;
-        cell(ui, "", LABEL, Role::Body, Token::Dim);
-        if action(ui, "Move to…", cx.online, moving)
-            .on_hover_text("Give this preamp another input, for example of a spare box")
-            .clicked()
-        {
-            cx.view.setup.preamps.moving = (!moving).then_some(preamp.id);
-        }
-    });
     if !moving {
         return;
     }
@@ -329,7 +327,7 @@ fn link_rows(
 ) {
     let caps = cx.mirror.capabilities();
     let (names, _) = port_names(show, caps);
-    let label = |input: IoChannel| port_label("In", input, 1, names);
+    let label = |input: IoChannel| port_label(crate::screens::patch::Port::In, input, 1, names);
     let open = cx.view.setup.preamps.link == Some(preamp.id);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S8;

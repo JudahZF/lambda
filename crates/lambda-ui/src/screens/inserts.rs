@@ -439,20 +439,29 @@ pub fn update_in_scenes(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, pick: &mut Sc
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S8;
         if button(ui, "Apply", ButtonKind::Primary, cx.online && count > 0).clicked() {
+            // One request for every scene tool: the engine writes the
+            // bodies on its storage thread (Scenes, Update across scenes).
             let scenes = if pick.all {
-                Vec::new()
+                lambda_model::SceneSet::All
             } else {
-                pick.picked.clone()
+                lambda_model::SceneSet::Only(pick.picked.clone())
             };
-            cx.transact(vec![Edit::UpdateFxInScenes {
-                fx: pick.fx,
-                scenes,
+            let part = lambda_model::RecallScope(vec![lambda_model::ScopeRule {
+                strips: lambda_model::StripSet::Fx(pick.fx),
+                groups: lambda_model::GroupSet::INSERTS,
             }]);
-            cx.commands.push(Command::Note(Notice::Note {
+            let request = Request::Scene(SceneRequest::Capture(lambda_protocol::SceneCapture {
+                part,
+                scenes,
+                reference: None,
+            }));
+            // The banner says what was done once the engine answers.
+            let done = Notice::Note {
                 title: "Update in scenes",
                 line: update_line("Updated", count, skipped),
                 refused: false,
-            }));
+            };
+            cx.commands.push(Command::Noted(request, done));
             open = false;
         }
         if button(ui, "Cancel", ButtonKind::Ghost, true).clicked() {

@@ -1,4 +1,4 @@
-//! DCA groups, mute groups and the solo rules of the cue bus.
+//! DCA groups and mute groups.
 //!
 //! A DCA group and a mute group control the fader and the mute of their
 //! member strips. They have no audio path of their own. Membership is
@@ -10,11 +10,12 @@
 
 use minicbor::{Decode, Encode};
 
+use crate::cue::CueId;
 use crate::error::ModelError;
 use crate::id::{DcaId, GroupRef, MuteGroupId, ObjectRef, StripRef};
-use crate::param::{ParamRef, ParamSet, ParamValue, ValueSpec};
+use crate::param::{ParamRef, ParamValue, ValueSpec};
 use crate::show::Show;
-use crate::strip::{Colour, Solo, Strip};
+use crate::strip::Colour;
 
 /// The most DCA groups in a show.
 pub const MAX_DCAS: usize = 24;
@@ -199,62 +200,24 @@ impl Show {
         ))
     }
 
-    /// True if `strip` is muted: by its own mute or by a group. False if
-    /// the strip does not exist.
-    pub fn acting_mute(&self, strip: StripRef) -> bool {
+    /// What mutes `strip` now: its own mute, its groups and solo in place.
+    /// The engine's mute target and every "why is it muted" text read this
+    /// one answer. All off if the strip does not exist.
+    pub fn mutes(&self, strip: StripRef) -> Mutes {
         let own = match strip {
             StripRef::Channel(id) => self.channel(id).is_ok_and(|ch| ch.mute),
             StripRef::Bus(id) => self.bus(id).is_ok_and(|bus| bus.mute),
         };
-        own || !self.muted_by(strip).is_empty()
-    }
-
-    /// The sets that the solo mode adds to `sets`: in exclusive mode, the
-    /// last set that turns a solo on keeps its strip soloed and turns every
-    /// other solo off. The extra sets come after `sets`, in strip order, so
-    /// they apply in the same commit; a strip that `sets` already turns off
-    /// gets none. Empty in additive mode, and when no set turns a solo on.
-    pub fn solo_rule(&self, sets: &[ParamSet]) -> Vec<ParamSet> {
-        let solo_of = |set: &ParamSet| match (set.target, set.value) {
-            (ParamRef::Solo(strip), ParamValue::Solo(solo)) => Some((strip, solo)),
-            _ => None,
-        };
-        let kept = sets
-            .iter()
-            .rev()
-            .filter_map(solo_of)
-            .find_map(|(strip, solo)| (solo != Solo::Off).then_some(strip));
-        let (SoloMode::Exclusive, Some(kept)) = (self.cue.solo_mode, kept) else {
-            return Vec::new();
-        };
-        let after = |strip: StripRef| {
-            (sets.iter().rev().filter_map(solo_of))
-                .find_map(|(set, solo)| (set == strip).then_some(solo))
-                .unwrap_or_else(|| self.solo(strip))
-        };
-        (self.strips())
-            .map(Strip::strip_ref)
-            .filter(|strip| *strip != kept && after(*strip) != Solo::Off)
-            .map(solo_off)
-            .collect()
-    }
-
-    /// The sets that turn every solo off, in strip order. Empty when no
-    /// strip is soloed.
-    pub fn clear_solo(&self) -> Vec<ParamSet> {
-        (self.strips())
-            .map(Strip::strip_ref)
-            .filter(|strip| self.solo(*strip) != Solo::Off)
-            .map(solo_off)
-            .collect()
-    }
-
-    /// The solo state of `strip`; off for a strip that does not exist.
-    pub fn solo(&self, strip: StripRef) -> Solo {
-        match strip {
-            StripRef::Channel(id) => self.channel(id).map_or(Solo::Off, |ch| ch.solo),
-            StripRef::Bus(id) => self.bus(id).map_or(Solo::Off, |bus| bus.solo),
+        Mutes {
+            own,
+            groups: self.muted_by(strip),
+            solo_in_place: self.sip_mutes(strip),
         }
+    }
+
+    /// True if `strip` is muted ([`Show::mutes`]).
+    pub fn acting_mute(&self, strip: StripRef) -> bool {
+        self.mutes(strip).any()
     }
 
     /// The current value of a group parameter and the values that it
@@ -322,12 +285,21 @@ impl Show {
     }
 }
 
-/// The set that turns the solo of `strip` off.
-const fn solo_off(strip: StripRef) -> ParamSet {
-    ParamSet {
-        target: ParamRef::Solo(strip),
-        value: ParamValue::Solo(Solo::Off),
-        ramp: None,
+/// What mutes a strip ([`Show::mutes`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Mutes {
+    /// Its own Mute is on.
+    pub own: bool,
+    /// The DCA groups and mute groups that mute it ([`Show::muted_by`]).
+    pub groups: Vec<GroupRef>,
+    /// The cue bus whose solo in place mutes it ([`Show::sip_mutes`]).
+    pub solo_in_place: Option<CueId>,
+}
+
+impl Mutes {
+    /// True if anything mutes the strip.
+    pub fn any(&self) -> bool {
+        self.own || !self.groups.is_empty() || self.solo_in_place.is_some()
     }
 }
 

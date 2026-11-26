@@ -440,6 +440,9 @@ impl Node {
             compensation: None,
             renderers: Vec::new(),
             drivers: Vec::new(),
+            recovery: None,
+            recall: None,
+            surface: Vec::new(),
         }
     }
 
@@ -544,6 +547,7 @@ impl Node {
                 self.queue
                     .push_back(EngineMessage::Response(id, Box::new(response)));
             }
+            ClientMessage::Ping => self.queue.push_back(EngineMessage::Pong),
         }
     }
 

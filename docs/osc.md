@@ -35,9 +35,9 @@ and parameter keys are case-sensitive. Wildcards do not match.
 | Address | OSC type | Value | Feedback |
 | --- | --- | --- | --- |
 | `/lambda/scene/recall` | `i` (int32) | The stored scene number, 0 to 65535. This is `Scene.number`, not the scene's list position. | no |
-| `/lambda/scene/go` | none, `i` or `f` | Recalls the next scene (`SceneRequest::Go`). | no |
-| `/lambda/scene/next` | none, `i` or `f` | Moves the next scene one scene up, with no recall (`SceneRequest::Next`). | no |
-| `/lambda/scene/previous` | none, `i` or `f` | Moves the next scene one scene down, with no recall (`SceneRequest::Previous`). | no |
+| `/lambda/scene/go` | none, `i` or `f` | Recalls the next scene, whichever it is (`SceneRequest::Go` with no scene ID): the next cue while a cue list is active. | no |
+| `/lambda/scene/next` | none, `i` or `f` | Moves the next scene one scene up, or one cue down the active cue list, with no recall (`SceneRequest::Next`). | no |
+| `/lambda/scene/previous` | none, `i` or `f` | Moves the next scene one scene down, or one cue up the active cue list, with no recall (`SceneRequest::Previous`). | no |
 | `/lambda/scene/undo` | none, `i` or `f` | Takes back the last recall (`SceneRequest::Undo`). | no |
 | `/lambda/scene/pointer/next` | `i` | Feedback only: the number of the next scene, the one that Go recalls; -1 for none. | yes |
 | `/lambda/scene/pointer/last` | `i` | Feedback only: the number of the scene that was recalled last; -1 for none. | yes |
@@ -134,6 +134,10 @@ their own feedback.
 | `/lambda/subscribe` | none, or `i` | Starts or renews feedback. The optional int32 is the reply port, 1 to 65535. | — |
 | `/lambda/unsubscribe` | none, or `i` | Ends feedback to the sender's IP address and that port. | — |
 
+The `cue` addresses, `/lambda/.../solo` and `/lambda/solo/clear` act on
+Cue A. Cue B, the cue output delay, the external cue input, solo in place
+and input priority have no OSC address yet.
+
 `<instance uuid>` is the stable UUID of an allocated FX instance, not its
 insert position. `<param key>` is the exact `ParamDesc.key` from that FX
 kind's `lambda-dsp` catalogue, for example `threshold_db` for a compressor.
@@ -143,7 +147,8 @@ whole numbers accepted by the catalogue. OSC pan values are converted to the
 model's -100 to +100 scale.
 
 OSC cannot address a send's pan and tap, a send's own surround position
-and LFE level, or plug-in parameters. MIDI and the WebSocket protocol can.
+and LFE level, plug-in parameters, or the automix values (a group's On, a
+member's weight and bypass). MIDI and the WebSocket protocol can.
 
 The strip keys are one table in `lambda-host` (`osc::KEYS`): key, channel
 parameter, bus parameter and argument type. Both the parsing of an address
@@ -167,9 +172,10 @@ source port when it names none.
 - **Changes.** Then the listener sends every change of those values, from
   any cause: an OSC sender, MIDI, a client, a scene recall. A recall, Go,
   Next, Previous or Undo sends the scene pointers that changed. A scene recall
-  with a ramp sends each target value once: the numbers and a mute that
-  turns on when the recall starts, the other switches when the ramp ends
-  (the engine commits them then). After a
+  with a ramp sends each target value once: the numbers and the switches
+  that change at the start when the recall starts (a path that closes, or
+  that opens for a fade-in), the other switches when the ramp ends (the
+  engine commits them then). After a
   structural change or a new show (an engine restart, a show load), it
   sends each value that differs from the last one that it sent to that
   subscriber.
@@ -288,6 +294,17 @@ mixer. The show sets the destinations; nothing subscribes.
 
 No real renderer was used in the tests: they bind a UDP socket on
 127.0.0.1 as the renderer and decode the bundles.
+
+## Scene messages
+
+A scene can send OSC messages after its recall (architecture section 6,
+"MIDI and OSC after recall"): each to an OSC target of the show by name
+(`Show::osc_targets`: an IP address and a UDP port, no name lookup), with
+an address and integer (`i`), float (`f`) or string (`s`) arguments, as
+the operator typed them. The host of the engine in control sends each
+once, in one UDP datagram from an unbound port, after the recall commits;
+not after an Undo and not from an engine that follows. Nothing waits for
+an answer. A target that is gone shows in the recall fault.
 
 ## Execution
 

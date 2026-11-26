@@ -15,7 +15,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicBool, AtomicU32};
 
 use lambda_dsp::{FxKind, MAX_BUS_CHANNELS, MeterDesc, MeterRead, gain_to_db};
-use lambda_model::{FxId, StripRef};
+use lambda_model::{CueId, FxId, StripRef};
 use lambda_protocol::{FxMeter, FxMeters, FxReduction, MeterTap, StripMeters};
 
 /// The meter cells of one strip.
@@ -28,6 +28,9 @@ struct StripCells {
     taps: [[AtomicU32; MAX_BUS_CHANNELS]; 3],
     /// Per FX instance, in insert order.
     fx: Box<[FxCells]>,
+    /// The automix gain reduction in positive dB, and true if the member
+    /// was open, for a member of an automix group that runs.
+    automix: Option<(AtomicU32, AtomicBool)>,
 }
 
 /// The meter cells of one FX instance.
@@ -156,15 +159,15 @@ pub struct MeteredFx {
     pub kernel: bool,
 }
 
-/// The meter cells of every strip of a plan, the cue bus and the outputs.
+/// The meter cells of every strip of a plan, the cue buses and the outputs.
 #[derive(Debug, Default)]
 pub struct Meters {
     strips: Box<[StripCells]>,
     index: HashMap<StripRef, usize>,
     /// The strip index and insert position of each FX instance.
     fx: HashMap<FxId, (usize, usize)>,
-    /// Linear cue bus peaks after the cue level, per side.
-    cue: [AtomicU32; 2],
+    /// Linear peaks of Cue A and Cue B after the cue level, per side.
+    cue: [[AtomicU32; 2]; 2],
     /// Linear peaks per I/O output channel.
     outputs: Box<[AtomicU32]>,
     /// True while a client asks for the output meters.
@@ -172,21 +175,23 @@ pub struct Meters {
 }
 
 impl Meters {
-    /// Makes zeroed cells: one entry per strip, with the FX instances of the
-    /// strip in insert order, and `outputs` output cells. The position in
+    /// Makes zeroed cells: one entry per strip (its channel count, the FX
+    /// instances of the strip in insert order, and true for a member of an
+    /// automix group that runs), and `outputs` output cells. The position in
     /// `strips` is the strip index for [`Meters::peak`] and [`Meters::fx`].
     /// Control thread; allocates.
     pub fn new(
-        strips: impl IntoIterator<Item = (StripRef, usize, Vec<MeteredFx>)>,
+        strips: impl IntoIterator<Item = (StripRef, usize, Vec<MeteredFx>, bool)>,
         outputs: usize,
     ) -> Self {
         let strips: Box<[StripCells]> = strips
             .into_iter()
-            .map(|(strip, channels, fx)| StripCells {
+            .map(|(strip, channels, fx, automix)| StripCells {
                 strip,
                 channels: channels.clamp(1, MAX_BUS_CHANNELS),
                 taps: Default::default(),
                 fx: fx.into_iter().map(FxCells::new).collect(),
+                automix: automix.then(|| (AtomicU32::new(0), AtomicBool::new(false))),
             })
             .collect();
         let index = strips
@@ -226,15 +231,31 @@ impl Meters {
         }
     }
 
+    /// Adds the automix gain reduction (positive dB) of one block of the
+    /// strip at `strip`, and whether it was open. Ignored for a strip that
+    /// is no member. No allocation.
+    pub fn automix(&self, strip: usize, db: f32, open: bool) {
+        if let Some((reduction, opened)) = self
+            .strips
+            .get(strip)
+            .and_then(|cells| cells.automix.as_ref())
+        {
+            accumulate(reduction, db);
+            if open {
+                opened.store(true, Relaxed);
+            }
+        }
+    }
+
     /// The cells of the `position`-th FX instance of the strip at `strip`.
     pub fn fx(&self, strip: usize, position: usize) -> Option<&FxCells> {
         self.strips.get(strip)?.fx.get(position)
     }
 
-    /// Adds the linear cue bus peaks after the cue level. The cue task
-    /// calls it once per block. No allocation.
-    pub fn cue(&self, peaks: [f32; MAX_BUS_CHANNELS]) {
-        for (cell, peak) in self.cue.iter().zip(peaks) {
+    /// Adds the linear peaks of the cue bus `cue` after the cue level. Its
+    /// cue task calls it once per block. No allocation.
+    pub fn cue(&self, cue: CueId, peaks: [f32; MAX_BUS_CHANNELS]) {
+        for (cell, peak) in self.cue[cue.index()].iter().zip(peaks) {
             accumulate(cell, peak);
         }
     }
@@ -301,6 +322,9 @@ impl Meters {
                             db: take(&fx.reduction),
                         })
                         .collect(),
+                    automix: cells.automix.as_ref().map(|(reduction, _)| take(reduction)),
+                    automix_open: (cells.automix.as_ref())
+                        .is_some_and(|(_, opened)| opened.swap(false, Relaxed)),
                 }
             })
             .collect()
@@ -318,10 +342,12 @@ impl Meters {
             .collect()
     }
 
-    /// Reads and resets the cue bus peaks, in dBFS, left and right. Control
-    /// thread; allocates.
-    pub fn read_cue(&self) -> Vec<f32> {
-        self.cue.iter().map(|cell| gain_to_db(take(cell))).collect()
+    /// Reads and resets the peaks of each cue bus, in dBFS, left and right,
+    /// Cue A first. Control thread; allocates.
+    pub fn read_cue(&self) -> [Vec<f32>; 2] {
+        self.cue
+            .each_ref()
+            .map(|cue| cue.iter().map(|cell| gain_to_db(take(cell))).collect())
     }
 
     /// Reads and resets the output peaks, in dBFS, in channel order.
@@ -383,7 +409,7 @@ mod tests {
     #[test]
     fn a_surround_bus_meters_every_channel() {
         let strip = StripRef::Bus(lambda_model::BusId::generate());
-        let meters = Meters::new([(strip, 12, Vec::new())], 0);
+        let meters = Meters::new([(strip, 12, Vec::new(), false)], 0);
         let index = meters.index(strip).expect("metered");
         let peaks: Vec<f32> = (1..=12)
             .map(|k| 1.0 / f32::from(u8::try_from(k).unwrap()))
@@ -409,6 +435,7 @@ mod tests {
                     channels: 1,
                     kernel: true,
                 }],
+                false,
             )],
             0,
         );
@@ -450,6 +477,7 @@ mod tests {
                     channels: 1,
                     kernel: true,
                 }],
+                false,
             )],
             0,
         );

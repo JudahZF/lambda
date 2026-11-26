@@ -629,7 +629,8 @@ fn delay_stages_of_a_fixed_latency_are_priced() {
     };
     // A debug build may not fit one block: then the bound is the budget
     // reason's need, the same schedule bound.
-    let bound = match admit(&show, layout.costs(), &model, &plan, &policy, false) {
+    let costs = layout.costs();
+    let bound = match admit(&show, costs, &model, &plan, plan.io, &policy, false) {
         Ok(admission) => admission.bound_ns,
         Err(reasons) => {
             (reasons.iter())

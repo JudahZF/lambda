@@ -116,6 +116,22 @@ object_id!(
     /// The ID of an object renderer. CDDL `renderer-id`.
     RendererId
 );
+object_id!(
+    /// The ID of an automix group. CDDL `automix-group-id`.
+    AutomixGroupId
+);
+object_id!(
+    /// The ID of a gang. CDDL `gang-id`.
+    GangId
+);
+object_id!(
+    /// The ID of a cue list. CDDL `cue-list-id`.
+    CueListId
+);
+object_id!(
+    /// The ID of a cue in a cue list. CDDL `list-cue-id`.
+    ListCueId
+);
 
 /// A channel or a bus. CDDL `strip-ref`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Encode, Decode)]
@@ -164,6 +180,15 @@ pub enum ObjectRef {
     /// A soft key.
     #[n(9)]
     SoftKey(#[n(0)] SoftKeyId),
+    /// An automix group.
+    #[n(10)]
+    AutomixGroup(#[n(0)] AutomixGroupId),
+    /// A gang.
+    #[n(11)]
+    Gang(#[n(0)] GangId),
+    /// A cue list.
+    #[n(12)]
+    CueList(#[n(0)] CueListId),
     /// A preamp.
     #[n(30)]
     Preamp(#[n(0)] PreampId),
@@ -189,6 +214,9 @@ impl ObjectRef {
             | Self::Dca(DcaId(id))
             | Self::MuteGroup(MuteGroupId(id))
             | Self::SoftKey(SoftKeyId(id))
+            | Self::AutomixGroup(AutomixGroupId(id))
+            | Self::Gang(GangId(id))
+            | Self::CueList(CueListId(id))
             | Self::Preamp(PreampId(id))
             | Self::AlignmentGroup(AlignmentGroupId(id))
             | Self::Renderer(RendererId(id)) => id,

@@ -6,11 +6,11 @@ use std::num::NonZeroU8;
 
 use lambda_model::{
     Aes67, Aes67Receive, Aes67Send, Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId,
-    ChannelParam, ChannelTemplate, ClockSource, CueSource, DirectTap, FxId, FxInstance, FxKind,
-    GroupSet, InputPatch, IoChannel, KeySource, Layer, LayerId, LayerItem, LayerSize, Layers,
-    MidiAction, MidiBinding, MidiChannel, MidiMap, MidiMessage, MidiPattern, MulticastGroup,
-    OutputPatch, OutputSource, PacketTime, ParamGroup, ParamRef, ParamValues, PluginParamId,
-    PluginPlatform, PluginRef, Ramp, RecallScope, ReceiveDelay, SampleRate, Scene, SceneId,
+    ChannelParam, ChannelTemplate, ClockSource, CueId, CueSource, DirectTap, FxId, FxInstance,
+    FxKind, GroupSet, InputPatch, IoChannel, KeySource, Layer, LayerId, LayerItem, LayerSize,
+    Layers, MidiAction, MidiBinding, MidiChannel, MidiMap, MidiMessage, MidiPattern,
+    MulticastGroup, OutputPatch, OutputSource, PacketTime, ParamGroup, ParamRef, ParamValues,
+    PluginParamId, PluginPlatform, PluginRef, Ramp, RecallScope, ReceiveDelay, SampleRate, SceneId,
     ScopeRule, Show, ShowId, Solo, SourceSide, StreamId, StripRef, StripSet, Tap, TemplateFx,
     TemplateId, U7, Width,
 };
@@ -135,7 +135,7 @@ pub fn example_show() -> Show {
     show.patch.outputs = vec![
         output(OutputSource::Bus(MAIN), 0),
         output(OutputSource::Bus(MON), 2),
-        output(OutputSource::Cue, 4),
+        output(OutputSource::Cue(CueId::A), 4),
         output(
             OutputSource::Direct {
                 channel: KICK,
@@ -167,14 +167,15 @@ pub fn example_show() -> Show {
         ],
     }];
 
-    let scene = Scene::capture(
-        &show,
-        VERSE,
-        1,
-        "Verse",
-        Ramp::from_ms(1500).unwrap(),
-        RecallScope::everything(),
-    );
+    let scene = show
+        .capture_scene(
+            VERSE,
+            1,
+            "Verse",
+            Ramp::from_ms(1500).unwrap(),
+            RecallScope::everything(),
+        )
+        .unwrap();
     show.scenes = vec![scene];
     show.safes = RecallScope(vec![ScopeRule {
         strips: StripSet::Only(vec![StripRef::Channel(KICK)]),
@@ -257,4 +258,23 @@ pub fn example_show() -> Show {
         ],
     };
     show
+}
+
+/// Rewrites the body of the scene at `at` with `change`, in the show's own
+/// scene data.
+#[allow(dead_code, reason = "not every test binary changes a body")]
+pub fn change_body(
+    show: &mut Show,
+    at: usize,
+    change: impl FnOnce(&mut lambda_model::SceneContent),
+) {
+    let mut content = show.scene_content(&show.scenes[at]).unwrap();
+    change(&mut content);
+    (show.scenes[at].body, show.scenes[at].counts) = content.write(&mut show.scene_data).unwrap();
+}
+
+/// The stored values of scene `id`, from the show's own scene data.
+#[allow(dead_code, reason = "not every test binary reads a body")]
+pub fn stored(show: &Show, id: SceneId) -> Vec<lambda_model::Setting> {
+    show.scene_content(show.scene(id).unwrap()).unwrap().values
 }

@@ -134,21 +134,6 @@ pub struct Scale {
     pub format: Format,
 }
 
-/// Fader positions of named levels, bottom to top: (dB, position).
-const FADER_POINTS: [(f32, f32); 8] = [
-    (-100.0, 0.0),
-    (-60.0, 0.05),
-    (-40.0, 0.15),
-    (-30.0, 0.25),
-    (-20.0, 0.4),
-    (-10.0, 0.6),
-    (0.0, 0.8),
-    (10.0, 1.0),
-];
-
-/// Fader positions below this are off (`-inf` dB).
-const FADER_OFF: f32 = 0.01;
-
 impl Scale {
     /// Channel and bus faders, send levels and the cue level.
     pub const FADER: Self = Self {
@@ -257,7 +242,7 @@ impl Scale {
         let position = match self.curve {
             Curve::Linear => (value - self.min) / (self.max - self.min),
             Curve::Log => (value / self.min).ln() / (self.max / self.min).ln(),
-            Curve::Fader => interpolate(&FADER_POINTS, value, |(db, pos)| (db, pos)),
+            Curve::Fader => lambda_model::fader_position(value),
         };
         if position.is_nan() {
             0.0
@@ -272,8 +257,7 @@ impl Scale {
         let value = match self.curve {
             Curve::Linear => self.min + position * (self.max - self.min),
             Curve::Log => self.min * (self.max / self.min).powf(position),
-            Curve::Fader if position < FADER_OFF => f32::NEG_INFINITY,
-            Curve::Fader => interpolate(&FADER_POINTS, position, |(db, pos)| (pos, db)),
+            Curve::Fader => lambda_model::fader_db(position),
         };
         value.clamp(self.min, self.max)
     }
@@ -343,33 +327,27 @@ pub fn fader_label(db: f32) -> String {
         "Off".to_owned()
     } else if db >= 0.05 {
         format!("+{db:.1}")
+    } else if db > -0.05 {
+        // Never "-0.0": a level that rounds to unity reads 0.0.
+        "0.0".to_owned()
     } else {
         format!("{db:.1}")
     }
-}
-
-/// Piecewise-linear interpolation through `points`, read as (x, y) by
-/// `pick`. Clamps outside the first and last points.
-fn interpolate(points: &[(f32, f32)], x: f32, pick: impl Fn((f32, f32)) -> (f32, f32)) -> f32 {
-    let mut previous = pick(points[0]);
-    if x <= previous.0 {
-        return previous.1;
-    }
-    for point in &points[1..] {
-        let (x1, y1) = pick(*point);
-        if x <= x1 {
-            let (x0, y0) = previous;
-            return y0 + (x - x0) / (x1 - x0) * (y1 - y0);
-        }
-        previous = (x1, y1);
-    }
-    previous.1
 }
 
 #[cfg(test)]
 #[allow(clippy::float_cmp, reason = "the end points are exact")]
 mod tests {
     use super::*;
+
+    /// A level that rounds to unity reads "0.0", never "-0.0".
+    #[test]
+    fn a_level_at_unity_has_no_minus_sign() {
+        for db in [-0.0, -0.04, 0.0, 0.04] {
+            assert_eq!(fader_label(db), "0.0", "{db}");
+        }
+        assert_eq!(fader_label(-0.06), "-0.1");
+    }
 
     /// The fader taper is monotonic, reaches off at the bottom and +10 dB at
     /// the top, puts 0 dB at 80% of the travel, and round-trips.

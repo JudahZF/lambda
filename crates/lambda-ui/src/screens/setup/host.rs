@@ -90,6 +90,8 @@ pub enum Group {
     Midi,
     /// The MIDI outputs.
     MidiOutputs,
+    /// The Mackie Control surface.
+    Surface,
     /// Tunnel and AES67 interfaces.
     Network,
     /// The plug-in rack limits.
@@ -100,6 +102,8 @@ pub enum Group {
     Drivers,
     /// Windows VM restart and reset.
     Vm,
+    /// The paired clients and pairing codes.
+    Remote,
 }
 
 /// A change that waits for its second click.
@@ -465,9 +469,9 @@ fn block(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     let running = caps.map(|caps| caps.block_frames);
     let kind = active_backend(show, caps).map(|backend| backend.kind);
     let fixed = match (&show.clock, kind) {
-        (ClockSource::Tunnel, _) => Some("the Tunnel system sets it"),
-        (ClockSource::Aes67 { .. }, _) => Some("AES67 runs 1 ms blocks"),
-        (ClockSource::Local(_), Some(BackendKind::Jack)) => Some("the JACK server sets it"),
+        (ClockSource::Tunnel, _) => Some("set by Tunnel"),
+        (ClockSource::Aes67 { .. }, _) => Some("1 ms, set by AES67"),
+        (ClockSource::Local(_), Some(BackendKind::Jack)) => Some("set by JACK"),
         (ClockSource::Local(_), _) => None,
     };
     let settings = cx.mirror.host_settings().cloned();
@@ -493,7 +497,7 @@ fn block(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         (fixed, _) => {
             let frames =
                 running.map_or_else(|| "—".to_owned(), |frames| format!("{frames} frames"));
-            let words = fixed.map_or(frames.clone(), |why| format!("{frames}: {why}"));
+            let words = fixed.map_or(frames.clone(), |why| format!("{frames}, {why}"));
             status(ui, "Block", &words, Token::Text);
         }
     }
@@ -526,9 +530,12 @@ fn channels(ui: &mut Ui, cx: &Cx<'_>, show: &Show) {
                     })
                     .collect::<Vec<_>>()
             };
-            for label in names("In", &backend.input_names)
+            for label in names(crate::screens::patch::Port::In, &backend.input_names)
                 .into_iter()
-                .chain(names("Out", &backend.output_names))
+                .chain(names(
+                    crate::screens::patch::Port::Out,
+                    &backend.output_names,
+                ))
             {
                 cell(ui, &label, COLUMN, Role::Body, Token::Dim);
             }
@@ -721,7 +728,7 @@ fn aes67_fields(ui: &mut Ui, view: &mut HostView, settings: &HostSettings) {
             if on { None } else { Some(DEFAULT_PRIORITY1) }
         } else if let Some(mut priority1) = master {
             number(ui, &mut priority1, 0..=254, FIELD);
-            text(ui, "priority1", Role::Body, Token::Dim);
+            text(ui, "Priority 1", Role::Body, Token::Dim);
             Some(priority1)
         } else {
             None
@@ -864,7 +871,7 @@ fn rack_limits(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, limits: &PluginLimits)
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = space::S8;
             let label = format!("{platform}, {} frames", row.block);
-            cell(ui, &label, LABEL + FIELD, Role::Body, Token::Dim);
+            cell(ui, &label, LABEL, Role::Body, Token::Dim);
             text(ui, "rack time", Role::Body, Token::Dim);
             let mut floor = view.floors.get(&key).copied().unwrap_or(row.floor_us);
             number(ui, &mut floor, 1..=100_000, FIELD);
@@ -884,7 +891,7 @@ fn rack_limits(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, limits: &PluginLimits)
         let mut workers = view.plugin_workers.unwrap_or(limits.max_workers);
         number(ui, &mut workers, 1..=64, FIELD);
         view.plugin_workers = (workers != limits.max_workers).then_some(workers);
-        text(ui, "plug-in processes per show", Role::Body, Token::Dim);
+        text(ui, "processes", Role::Body, Token::Dim);
     });
     let mut changes: Vec<HostChange> = (view.floors.iter())
         .map(|(&(platform, block), &floor_us)| HostChange::RackFloor {

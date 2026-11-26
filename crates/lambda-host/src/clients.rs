@@ -9,13 +9,18 @@
 //! Nothing here runs on a real-time thread, so the channels may allocate.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use lambda_engine::control::{ClientId, Outgoing};
-use lambda_protocol::{ClientMessage, EngineMessage};
+use lambda_protocol::{ClientMessage, ClientsRequest, EngineMessage, Failure, Response};
+
+use crate::server::PairingState;
+
+/// The paired clients of the server that serves this hub, while it runs.
+type Registry = Arc<Mutex<Weak<Mutex<PairingState>>>>;
 
 /// The control loop is gone, so the client can no longer talk to it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -58,9 +63,18 @@ pub struct Hub {
     next: Arc<AtomicU64>,
     inbound: Sender<Inbound>,
     attach: Sender<(ClientId, Outbox)>,
+    registry: Registry,
 }
 
 impl Hub {
+    /// Lets the control loop answer requests about the paired clients of
+    /// `state` ([`Inbox::clients_request`]).
+    pub(crate) fn serve_clients(&self, state: &Arc<Mutex<PairingState>>) {
+        if let Ok(mut registry) = self.registry.lock() {
+            *registry = Arc::downgrade(state);
+        }
+    }
+
     /// Attaches a new client. The control loop learns of it at its next
     /// [`Inbox::drain`], before any message from it.
     pub fn attach(&self) -> ClientHandle {
@@ -168,23 +182,38 @@ pub struct Inbox {
     attach: Receiver<(ClientId, Outbox)>,
     clients: HashMap<ClientId, Outbox>,
     detached: Vec<Inbound>,
+    registry: Registry,
 }
 
 impl Inbox {
+    /// The answer to a request about the paired clients:
+    /// `Failed(Unsupported)` while no server serves this hub. The caller
+    /// checks the sender's access: the server refuses it from a client
+    /// without full access.
+    pub fn clients_request(&self, request: ClientsRequest) -> Response {
+        let state = self.registry.lock().ok().and_then(|weak| weak.upgrade());
+        state.map_or(Response::Failed(Failure::Unsupported), |state| {
+            crate::server::answer_clients(&state, request)
+        })
+    }
+
     /// Makes a hub and its inbox.
     pub fn new() -> (Hub, Self) {
         let (inbound_tx, inbound) = mpsc::channel();
         let (attach_tx, attach) = mpsc::channel();
+        let registry = Registry::default();
         let hub = Hub {
             next: Arc::new(AtomicU64::new(1)),
             inbound: inbound_tx,
             attach: attach_tx,
+            registry: Arc::clone(&registry),
         };
         let inbox = Self {
             inbound,
             attach,
             clients: HashMap::new(),
             detached: Vec::new(),
+            registry,
         };
         (hub, inbox)
     }

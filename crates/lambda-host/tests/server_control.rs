@@ -13,14 +13,15 @@ use lambda_client::{
     SILENCE_LIMIT,
 };
 use lambda_host::clients::{Hub, Inbound, Inbox};
-use lambda_host::server::local::{self, LocalError};
+use lambda_host::server::local::{self, LocalError, PairFor};
 use lambda_host::server::{
     MAX_FRAME_BYTES, MAX_PAIRING_ATTEMPTS, PairingCode, Server, ServerConfig, ServerError,
 };
 use lambda_model::cbor;
 use lambda_protocol::{
-    ClientHello, ClientMessage, ClientToken, EngineHello, EngineId, EngineMessage,
-    PROTOCOL_VERSION, RefusalReason, Request, RequestId, Response, RunId, ShowRequest,
+    Access, ClientHello, ClientMessage, ClientToken, ClientsRequest, EngineHello, EngineId,
+    EngineMessage, Failure, HostRequest, PROTOCOL_VERSION, RefusalReason, Request, RequestId,
+    Response, RunId, ShowRequest,
 };
 use rustls::pki_types::{CertificateDer, ServerName};
 use tokio::net::TcpStream;
@@ -90,6 +91,8 @@ impl Fixture {
                                         pre_fader: vec![0.0; 2],
                                         post_fader: vec![0.0; 2],
                                         reduction: Vec::new(),
+                                        automix: None,
+                                        automix_open: false,
                                     };
                                     128
                                 ],
@@ -100,12 +103,24 @@ impl Fixture {
                                 inbox.send(id, meter.clone());
                             }
                         }
+                        Inbound::Message(
+                            id,
+                            ClientMessage::Request(
+                                request,
+                                Request::Host(HostRequest::Clients(clients)),
+                            ),
+                        ) => {
+                            let answer = inbox.clients_request(clients);
+                            inbox.send(id, EngineMessage::Response(request, Box::new(answer)));
+                        }
                         Inbound::Message(id, ClientMessage::Request(request, _)) => {
                             inbox.send(
                                 id,
                                 EngineMessage::Response(request, Box::new(Response::Done)),
                             );
                         }
+                        // The server answers pings itself.
+                        Inbound::Message(_, ClientMessage::Ping) => {}
                         Inbound::Detached(_) => {
                             detached_client.store(true, Ordering::Release);
                         }
@@ -189,11 +204,17 @@ fn hello() -> ClientMessage {
     })
 }
 
-fn assert_hello(link: &RemoteLink, engine: EngineId) {
+/// Says hello on `link`: the server's access message, then the engine
+/// hello, come. Returns the access.
+fn assert_hello(link: &RemoteLink, engine: EngineId) -> Access {
     link.send(hello()).unwrap();
+    let Some(EngineMessage::Access(access)) = link.recv_timeout(WAIT).unwrap() else {
+        panic!("the access comes first");
+    };
     assert!(
         matches!(link.recv_timeout(WAIT).unwrap(), Some(EngineMessage::Hello(hello)) if hello.engine == engine)
     );
+    access
 }
 
 /// The pin is the actual certificate digest; raw credentials remain only on the client.
@@ -210,7 +231,12 @@ fn first_pairing_saves_pin_and_only_hashed_server_tokens() {
     assert_eq!(&credentials[33..], fixture.server.certificate_fingerprint());
     let hashes: Vec<_> = std::fs::read_dir(fixture.config.data_dir.join("clients"))
         .unwrap()
-        .map(|entry| std::fs::read(entry.unwrap().path()).unwrap())
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "token")
+        })
+        .map(|path| std::fs::read(path).unwrap())
         .collect();
     assert_eq!(hashes.len(), 1);
     assert_eq!(hashes[0].len(), 32);
@@ -351,9 +377,12 @@ fn the_local_socket_opens_pairing_on_a_server_without_pairing() {
     ));
     second.stop().unwrap();
 
-    let opened = local::open_pairing(&data).unwrap();
+    let opened = local::open_pairing(&data, &PairFor::Full).unwrap();
     assert!(opened.valid_for > Duration::from_secs(290));
-    assert_eq!(local::open_pairing(&data).unwrap().code, opened.code);
+    assert_eq!(
+        local::open_pairing(&data, &PairFor::Full).unwrap().code,
+        opened.code
+    );
     let link = RemoteLink::connect(
         fixture.address(),
         Some(opened.code),
@@ -361,12 +390,12 @@ fn the_local_socket_opens_pairing_on_a_server_without_pairing() {
         &FileStore::new(fixture.client_dir()),
     )
     .unwrap();
-    assert_hello(&link, fixture.config.engine_id);
+    assert_eq!(assert_hello(&link, fixture.config.engine_id), Access::Full);
 
     fixture.server.stop().unwrap();
     assert!(!socket.exists());
     assert!(matches!(
-        local::open_pairing(&data),
+        local::open_pairing(&data, &PairFor::Full),
         Err(LocalError::NotRunning(_))
     ));
 }
@@ -377,7 +406,7 @@ fn the_local_socket_keeps_the_pairing_lock() {
     let mut fixture = Fixture::configured(false, false);
     fixture.server.listen_local().unwrap();
     let data = fixture.config.data_dir.clone();
-    let code = local::open_pairing(&data).unwrap().code;
+    let code = local::open_pairing(&data, &PairFor::Full).unwrap().code;
     let wrong = if code.to_string() == "000000" {
         "000001"
     } else {
@@ -397,7 +426,7 @@ fn the_local_socket_keeps_the_pairing_lock() {
         );
     }
     assert!(matches!(
-        local::open_pairing(&data),
+        local::open_pairing(&data, &PairFor::View),
         Err(LocalError::Locked)
     ));
 }
@@ -550,6 +579,18 @@ async fn binary(socket: &mut RawSocket) -> Vec<u8> {
     }
 }
 
+/// Reads the access message, then the engine hello, after a raw hello.
+async fn greeted(socket: &mut RawSocket) -> Access {
+    let EngineMessage::Access(access) = cbor::decode(&binary(socket).await).unwrap() else {
+        panic!("the access comes first");
+    };
+    assert!(matches!(
+        cbor::decode::<EngineMessage>(&binary(socket).await).unwrap(),
+        EngineMessage::Hello(_)
+    ));
+    access
+}
+
 fn stored_token(path: &Path) -> ClientToken {
     let bytes = std::fs::read(path).unwrap();
     ClientToken(bytes[1..33].try_into().unwrap())
@@ -602,10 +643,7 @@ fn authenticated_raw_client_uses_normal_protocol_and_cannot_hello_twice() {
             .send(Message::Binary(hello.clone().into()))
             .await
             .unwrap();
-        assert!(matches!(
-            cbor::decode::<EngineMessage>(&binary(&mut socket).await).unwrap(),
-            EngineMessage::Hello(_)
-        ));
+        greeted(&mut socket).await;
         socket.send(Message::Binary(hello.into())).await.unwrap();
         let result = tokio::time::timeout(WAIT, socket.next()).await.unwrap();
         assert!(matches!(
@@ -679,10 +717,7 @@ fn server_restart_keeps_identity_and_token_authorization() {
             .send(Message::Binary(cbor::encode(&hello).into()))
             .await
             .unwrap();
-        assert!(matches!(
-            cbor::decode::<EngineMessage>(&binary(&mut socket).await).unwrap(),
-            EngineMessage::Hello(_)
-        ));
+        greeted(&mut socket).await;
     });
 }
 
@@ -736,7 +771,7 @@ fn unknown_request_values_receive_an_unsupported_response() {
             .send(Message::Binary(cbor::encode(&hello).into()))
             .await
             .unwrap();
-        binary(&mut socket).await;
+        greeted(&mut socket).await;
         socket
             .send(Message::Binary(vec![0x82, 0x18, 0x63, 0x00].into()))
             .await
@@ -793,7 +828,7 @@ fn a_nonreading_meter_client_is_detached_within_the_write_deadline() {
             .send(Message::Binary(cbor::encode(&hello).into()))
             .await
             .unwrap();
-        binary(&mut socket).await;
+        greeted(&mut socket).await;
         socket
             .send(Message::Binary(
                 cbor::encode(&ClientMessage::Request(
@@ -1042,4 +1077,106 @@ fn discovery_resolves_the_advertised_engine_identity() {
             .iter()
             .all(|address| address.port() == fixture.address().port())
     );
+}
+
+/// Sends `request` to the server's client list through the hub, as the
+/// local UI does, and waits for the answer.
+fn clients_request(hub: &Hub, request: ClientsRequest) -> Response {
+    let local = hub.attach();
+    local
+        .send(ClientMessage::Request(
+            RequestId(1),
+            Request::Host(HostRequest::Clients(request)),
+        ))
+        .unwrap();
+    loop {
+        if let Some(EngineMessage::Response(_, answer)) = local.recv_timeout(WAIT).unwrap() {
+            return *answer;
+        }
+    }
+}
+
+/// Spec (remote-control.md, "Client access"): a mix client changes only
+/// the sends into its bus and its fader; the server answers every other
+/// change with `mix-only` and the hub never sees it. A change of its
+/// access closes its session, and it connects again with the new access.
+#[test]
+fn a_mix_client_changes_only_its_mix() {
+    use lambda_model::{BusId, BusParam, ChannelId, ParamRef, ParamSet, ParamValue, SendParam};
+    let fixture = Fixture::new();
+    let (monitor, other) = (BusId::generate(), BusId::generate());
+    let mix = Access::Mix(vec![monitor]);
+    let Response::PairingCode(offer) =
+        clients_request(&fixture.hub, ClientsRequest::Pair(mix.clone()))
+    else {
+        panic!("a full client gets a code");
+    };
+    assert_eq!(offer.access, mix);
+    let store = FileStore::new(fixture.client_dir());
+    let code = offer.code.parse().unwrap();
+    let link = RemoteLink::connect(fixture.address(), Some(code), "Drum IEM", &store).unwrap();
+    assert_eq!(assert_hello(&link, fixture.config.engine_id), mix);
+    let set = |target| {
+        Request::Set(vec![ParamSet {
+            target,
+            value: ParamValue::Number(-6.0),
+            ramp: None,
+        }])
+    };
+    let channel = lambda_model::StripRef::Channel(ChannelId::generate());
+    let send = |to, param| ParamRef::Send {
+        from: channel,
+        to,
+        param,
+    };
+    let requests = [
+        (set(send(monitor, SendParam::Level)), Response::Done),
+        (set(ParamRef::Bus(monitor, BusParam::Fader)), Response::Done),
+        (
+            set(send(other, SendParam::Level)),
+            Response::Failed(Failure::MixOnly),
+        ),
+        (
+            set(send(monitor, SendParam::Tap)),
+            Response::Failed(Failure::MixOnly),
+        ),
+        (
+            set(ParamRef::Solo(channel)),
+            Response::Failed(Failure::MixOnly),
+        ),
+        (Request::ClearSolo, Response::Failed(Failure::MixOnly)),
+        (
+            Request::Show(ShowRequest::Save),
+            Response::Failed(Failure::MixOnly),
+        ),
+    ];
+    for (number, (request, answer)) in (0..).zip(requests) {
+        link.send(ClientMessage::Request(RequestId(number), request))
+            .unwrap();
+        assert_eq!(
+            link.recv_timeout(WAIT).unwrap(),
+            Some(EngineMessage::Response(RequestId(number), Box::new(answer))),
+        );
+    }
+    let Response::Clients(clients) = clients_request(&fixture.hub, ClientsRequest::List) else {
+        panic!("the list");
+    };
+    let [client] = clients.as_slice() else {
+        panic!("one paired client");
+    };
+    assert_eq!((client.name.as_str(), client.sessions), ("Drum IEM", 1));
+    let view = ClientsRequest::SetAccess {
+        client: client.id,
+        access: Access::View,
+    };
+    assert!(matches!(
+        clients_request(&fixture.hub, view),
+        Response::Clients(_)
+    ));
+    let deadline = std::time::Instant::now() + WAIT;
+    while link.recv_timeout(Duration::from_millis(50)).is_ok() {
+        assert!(std::time::Instant::now() < deadline, "the session closes");
+    }
+    let link = RemoteLink::connect(fixture.address(), None, "Drum IEM", &store).unwrap();
+    assert_eq!(assert_hello(&link, fixture.config.engine_id), Access::View);
 }

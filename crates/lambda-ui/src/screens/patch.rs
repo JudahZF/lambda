@@ -10,6 +10,8 @@
 //!
 //! A show can have 128 channels, so direct outputs list only the channels
 //! and taps that feed outputs; Add direct output picks a tap and a channel.
+//! Tie lines (an input straight to outputs) list in the same way; Add tie
+//! line picks the input.
 //!
 //! The AES67 streams run only with the AES67 clock. A show with another
 //! clock keeps them, so the screen shows them while the show has any.
@@ -29,22 +31,22 @@ pub mod matrix;
 use egui::{Sense, Ui, Vec2};
 use lambda_model::{
     AlignmentGroup, AlignmentGroupId, Bus, BusFormat, Channel, ChannelId, ChannelParam,
-    ClockSource, DirectTap, Edit, IoChannel, MAX_ALIGNMENT_GROUPS, MAX_FIXED_LATENCY_US,
+    ClockSource, CueId, DirectTap, Edit, IoChannel, MAX_ALIGNMENT_GROUPS, MAX_FIXED_LATENCY_US,
     OutputPatch, OutputSource, PacketTime, ParamRef, ParamValue, ReceiveDelay, SampleRate, Show,
-    SourceSide, StreamId, Width, channel_count, format_channels,
+    SourceSide, StreamId, VIRTUAL_BASE, Width, channel_count, format_channels,
 };
 use lambda_protocol::{
     Aes67Report, Backend, BackendKind, Capabilities, ClockIdentity, FoundStream, GroupLatency,
-    PtpState, RefClock, Request, StreamEncoding, StreamState,
+    PtpState, RefClock, StreamEncoding, StreamState,
 };
 
-use crate::app::{Armed, Command, Cx, Overlay};
+use crate::app::{Armed, Cx, Overlay};
 use crate::edits::SendForm;
 use crate::meters::Peak;
 use crate::screens::meters;
 use crate::screens::strip::width_name;
 use crate::theme::widgets::{
-    action, cell, note, number, picker, section, tabs, text, text_field, toggle, two_step,
+    action, cell, note, number, picker, section, segmented, tabs, text, text_field, two_step,
     vertical_meter,
 };
 use crate::theme::{LINE, ROW, Role, Token, space};
@@ -75,6 +77,20 @@ pub struct PatchView {
     /// The fixed latency draft in ms of an alignment group (`None`: the
     /// default group), while it differs from the show.
     pub group_latency: Option<(Option<AlignmentGroupId>, f32)>,
+    /// True while the virtual soundcheck panel is open, before Start
+    /// ([`super::soundcheck`]). While the mode is on it is always open.
+    pub soundcheck: bool,
+    /// A recording patch shortcut of the panel that waits for its second
+    /// click, with what its prompt shows.
+    pub shortcut: Option<(super::soundcheck::Armed, matrix::Confirm)>,
+    /// The shortcut whose prompt ended because its edits changed.
+    pub shortcut_stale: Option<super::soundcheck::Armed>,
+    /// A soundcheck Start whose channels would play silence, after its
+    /// first press: what that press saw.
+    pub start_armed: Option<super::soundcheck::StartPrompt>,
+    /// The UI pass that last drew Start: a gap means the operator left the
+    /// panel, which ends `start_armed`.
+    pub start_shown: u64,
 }
 
 /// A view of the Patch screen, chosen at its top.
@@ -167,10 +183,27 @@ pub const fn packet_time_name(time: PacketTime) -> &'static str {
     }
 }
 
-/// A range of `count` I/O channels as operators count them: `In 3` or
-/// `In 3–4`.
-pub fn io_label(prefix: &str, first: IoChannel, count: u16) -> String {
-    let first = u32::from(first.0) + 1;
+/// The way an I/O channel goes, for its label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Port {
+    /// An engine input: `In`, or a player track `Play`.
+    In,
+    /// An engine output: `Out`, or a recorder track `Rec`.
+    Out,
+}
+
+/// A range of `count` I/O channels of `port` as operators count them:
+/// `In 3` or `In 3–4`. The host's virtual channels from [`VIRTUAL_BASE`]
+/// count from 1 as the player's tracks (`Play 1–2`, inputs) or the
+/// recorder's (`Rec 1–2`, outputs).
+pub fn io_label(port: Port, first: IoChannel, count: u16) -> String {
+    let (prefix, first) = match (port, first.0.checked_sub(VIRTUAL_BASE)) {
+        (Port::In, Some(track)) => ("Play", track),
+        (Port::Out, Some(track)) => ("Rec", track),
+        (Port::In, None) => ("In", first.0),
+        (Port::Out, None) => ("Out", first.0),
+    };
+    let first = u32::from(first) + 1;
     match count {
         0 | 1 => format!("{prefix} {first}"),
         count => format!("{prefix} {first}–{}", first + u32::from(count) - 1),
@@ -179,8 +212,8 @@ pub fn io_label(prefix: &str, first: IoChannel, count: u16) -> String {
 
 /// [`io_label`] with the name of the first channel, where `names` has one:
 /// `In 3 · capture_3`. A long name is cut at its start.
-pub fn port_label(prefix: &str, first: IoChannel, count: u16, names: &[String]) -> String {
-    let label = io_label(prefix, first, count);
+pub fn port_label(port: Port, first: IoChannel, count: u16, names: &[String]) -> String {
+    let label = io_label(port, first, count);
     match names
         .get(usize::from(first.0))
         .filter(|name| !name.is_empty())
@@ -221,6 +254,18 @@ pub fn starts(count: u16, format: impl Into<BusFormat>) -> impl Iterator<Item = 
         .map(IoChannel)
 }
 
+/// [`starts`] of the clock's `count` channels, then of the host's
+/// `tracks` virtual tracks from [`VIRTUAL_BASE`]: what a picker offers.
+pub fn pick_starts(
+    count: u16,
+    tracks: u16,
+    format: impl Into<BusFormat>,
+) -> impl Iterator<Item = IoChannel> {
+    let format = format.into();
+    let tracks = starts(tracks, format).map(|track| IoChannel(track.0 + VIRTUAL_BASE));
+    starts(count, format).chain(tracks)
+}
+
 /// True if the range from `first` of `format` covers `channel`.
 pub fn covers(first: IoChannel, format: impl Into<BusFormat>, channel: IoChannel) -> bool {
     (first.0..first.0.saturating_add(format_channels(format.into()))).contains(&channel.0)
@@ -250,11 +295,12 @@ pub fn offered_taps(caps: Option<&Capabilities>) -> Vec<DirectTap> {
 }
 
 /// The format of an output source: a channel's width, a bus's format, the
-/// stereo cue bus.
+/// stereo cue bus, a mono tie line.
 pub fn source_format(show: &Show, source: OutputSource) -> BusFormat {
     match source {
         OutputSource::Bus(id) => show.bus(id).map_or(BusFormat::Stereo, |bus| bus.format),
-        OutputSource::Cue => BusFormat::Stereo,
+        OutputSource::Cue(_) => BusFormat::Stereo,
+        OutputSource::Tie(_) => BusFormat::Mono,
         OutputSource::Direct { channel, .. } => show
             .channel(channel)
             .map_or(BusFormat::Mono, |ch| ch.width.into()),
@@ -262,13 +308,15 @@ pub fn source_format(show: &Show, source: OutputSource) -> BusFormat {
 }
 
 /// The name of an output source. A direct output names its tap, so a
-/// picker shows which signal it patches: `Vox direct, post-fader`.
+/// picker shows which signal it patches: `Vox direct, post-fader`. A tie
+/// line names its input: `Tie line from In 3`.
 pub fn source_name(show: &Show, source: OutputSource) -> String {
     match source {
+        OutputSource::Tie(input) => format!("Tie line from {}", io_label(Port::In, input, 1)),
         OutputSource::Bus(id) => show
             .bus(id)
             .map_or_else(|_| "A removed bus".to_owned(), |bus| bus.name.clone()),
-        OutputSource::Cue => "Cue".to_owned(),
+        OutputSource::Cue(cue) => cue.name().to_owned(),
         OutputSource::Direct { channel, tap } => {
             let tap = tap_name(tap).to_lowercase();
             show.channel(channel).map_or_else(
@@ -321,27 +369,44 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
                 ui.add_space(space::S24);
                 return;
             }
+            // The inputs beside the outputs where both fit; else one column,
+            // the outputs under the inputs, so the view scrolls only down.
+            let inputs_width = NAME + WIDTH + 80.0 + patch * 2.0 + space::S8 * 4.0;
+            let wide = ui.available_width() >= inputs_width + space::S24 * 2.0 + 480.0;
+            let outputs_part = |ui: &mut Ui, cx: &mut Cx<'_>| {
+                if streams {
+                    sends(ui, cx, show);
+                }
+                outputs(ui, cx, show);
+                direct_outputs(ui, cx, show);
+                tie_lines(ui, cx, show);
+                alignment_groups(ui, cx, show);
+            };
             ui.horizontal_top(|ui| {
                 ui.add_space(space::S16);
                 ui.spacing_mut().item_spacing.x = space::S24 * 2.0;
                 ui.vertical(|ui| {
-                    ui.set_width(NAME + WIDTH + 80.0 + patch * 2.0 + space::S8 * 4.0);
+                    if wide {
+                        ui.set_width(inputs_width);
+                    } else {
+                        ui.set_width(ui.available_width() - space::S16);
+                    }
                     backend_line(ui, cx, show);
                     if streams {
                         receives(ui, cx, show);
                     }
-                    inputs(ui, cx, show);
-                });
-                ui.vertical(|ui| {
-                    ui.set_width(ui.available_width().max(NAME) - space::S16);
-                    ui.add_space(space::S16 + LINE * lines);
-                    if streams {
-                        sends(ui, cx, show);
+                    inputs(ui, cx, show, wide);
+                    if !wide {
+                        outputs_part(ui, cx);
                     }
-                    outputs(ui, cx, show);
-                    direct_outputs(ui, cx, show);
-                    alignment_groups(ui, cx, show);
                 });
+                if wide {
+                    ui.vertical(|ui| {
+                        ui.set_width(ui.available_width().max(NAME) - space::S16);
+                        ui.add_space(space::S16 + LINE * lines);
+                        outputs_part(ui, cx);
+                    });
+                }
             });
             ui.add_space(space::S24);
         });
@@ -400,46 +465,36 @@ fn table_row(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
     ui.add_space(space::S4);
 }
 
-fn inputs(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
+/// The inputs: the virtual soundcheck, then a row per channel. `wide`: a
+/// table with a header; else each row wraps its source pickers under its
+/// name, each with its side in words.
+fn inputs(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, wide: bool) {
+    if !show.channels.is_empty() {
+        super::soundcheck::section(ui, cx, show);
+    }
     section(ui, "Inputs");
     if show.channels.is_empty() {
         text(ui, "No channels yet.", Role::Body, Token::Dim);
         return;
     }
-    all_sources(ui, cx, show);
     let (names, _) = port_names(show, cx.mirror.capabilities());
     let patch = if names.is_empty() { PATCH } else { NAMED_PATCH };
-    table_row(ui, |ui| {
-        for (label, width) in [
-            ("Channel", NAME),
-            ("Width", WIDTH),
-            ("Active", 80.0),
-            ("Source A", patch),
-            ("Source B", patch),
-        ] {
-            cell(ui, label, width, Role::Label, Token::Dim);
-        }
-    });
-    for channel in &show.channels {
-        input_row(ui, cx, show, channel, (names, patch));
-    }
-}
-
-/// Every channel to source A or to source B in one batch of parameter
-/// sets: a virtual soundcheck plays the recording on source B.
-fn all_sources(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = space::S4;
-        text(ui, "All channels", Role::Label, Token::Dim);
-        for (label, side) in [("All to A", SourceSide::A), ("All to B", SourceSide::B)] {
-            let on = show.channels.iter().all(|channel| channel.source == side);
-            if toggle(ui, label, cx.online, on, Token::Text, None).clicked() && !on {
-                let sets = crate::edits::all_sources(show, side);
-                cx.commands.push(Command::Request(Request::Set(sets)));
+    if wide {
+        table_row(ui, |ui| {
+            for (label, width) in [
+                ("Channel", NAME),
+                ("Width", WIDTH),
+                ("Active", 80.0),
+                ("Source A", patch),
+                ("Source B", patch),
+            ] {
+                cell(ui, label, width, Role::Label, Token::Dim);
             }
-        }
-    });
-    ui.add_space(space::S4);
+        });
+    }
+    for channel in &show.channels {
+        input_row(ui, cx, show, channel, (names, patch, wide));
+    }
 }
 
 fn input_row(
@@ -447,24 +502,36 @@ fn input_row(
     cx: &mut Cx<'_>,
     show: &Show,
     channel: &Channel,
-    (names, patch): (&[String], f32),
+    (names, patch, wide): (&[String], f32, bool),
 ) {
-    table_row(ui, |ui| {
+    let row = |ui: &mut Ui, add_contents: &mut dyn FnMut(&mut Ui)| {
+        if wide {
+            table_row(ui, add_contents);
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(space::S8, space::S4);
+                add_contents(ui);
+            });
+            ui.add_space(space::S8);
+        }
+    };
+    row(ui, &mut |ui| {
         cell(ui, &channel.name, NAME, Role::Title, Token::Text);
         cell(ui, width_name(channel.width), WIDTH, Role::Body, Token::Dim);
-        ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.x = space::S4;
-            ui.set_width(80.0);
-            for (label, side) in [("A", SourceSide::A), ("B", SourceSide::B)] {
-                let on = channel.source == side;
-                if toggle(ui, label, cx.online, on, Token::Text, Some(32.0)).clicked() && !on {
-                    cx.set(
-                        ParamRef::Channel(channel.id, ChannelParam::Source),
-                        ParamValue::Source(side),
-                    );
-                }
-            }
-        });
+        // The active source: a choice of two, `A | B`.
+        let picked = usize::from(channel.source == SourceSide::B);
+        if let Some(pick) = segmented(ui, ["A", "B"], picked, cx.online, Token::Accent, Some(80.0))
+        {
+            let side = if pick == 0 {
+                SourceSide::A
+            } else {
+                SourceSide::B
+            };
+            cx.set(
+                ParamRef::Channel(channel.id, ChannelParam::Source),
+                ParamValue::Source(side),
+            );
+        }
         for side in [SourceSide::A, SourceSide::B] {
             let patched = show
                 .patch
@@ -472,12 +539,20 @@ fn input_row(
                 .iter()
                 .find(|input| input.channel == channel.id && input.side == side);
             let label =
-                |input: IoChannel| port_label("In", input, channel_count(channel.width), names);
+                |input: IoChannel| port_label(Port::In, input, channel_count(channel.width), names);
             let (label, token) = match patched {
                 Some(input) if channel.source == side => (label(input.input), Token::Text),
                 Some(input) => (label(input.input), Token::Dim),
                 None => ("None".to_owned(), Token::Faint),
             };
+            if !wide {
+                let word = if side == SourceSide::A {
+                    "Source A"
+                } else {
+                    "Source B"
+                };
+                text(ui, word, Role::Label, Token::Dim);
+            }
             let response = picker(ui, &label, token, patch).on_hover_text(&label);
             if response.clicked() && cx.online {
                 cx.view.overlay = Some((
@@ -495,7 +570,8 @@ fn outputs(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         .buses
         .iter()
         .map(|bus: &Bus| OutputSource::Bus(bus.id))
-        .chain([OutputSource::Cue]);
+        .chain(CueId::ALL.map(OutputSource::Cue));
+
     for source in sources {
         let detail = match source {
             OutputSource::Bus(id) => show.bus(id).map_or("", |bus| bus.preset.default_name()),
@@ -533,7 +609,7 @@ fn outputs(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
                 let labels: Vec<String> = (patch.output.0..)
                     .zip(&names)
                     .map(|(output, name)| {
-                        format!("{} {name}", io_label("Out", IoChannel(output), 1))
+                        format!("{} {name}", io_label(Port::Out, IoChannel(output), 1))
                     })
                     .collect();
                 note(ui, &labels.join(" · "), Token::Dim);
@@ -610,7 +686,46 @@ fn direct_outputs(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     }
 }
 
-/// The tap toggles of a direct output: the offered taps and its own. A
+/// The tie lines: one row per input that feeds outputs straight, in input
+/// order, then Add tie line.
+fn tie_lines(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
+    section(ui, "Tie lines");
+    let sources: Vec<OutputSource> = matrix::output_sources(show)
+        .into_iter()
+        .filter(|source| matches!(source, OutputSource::Tie(_)))
+        .collect();
+    if sources.is_empty() {
+        note(
+            ui,
+            "A tie line feeds one input straight to outputs: no channel, no gain, no \
+             processing, at the minimum latency, outside the alignment groups.",
+            Token::Dim,
+        );
+    }
+    let (names, _) = port_names(show, cx.mirror.capabilities());
+    for source in sources {
+        let OutputSource::Tie(input) = source else {
+            continue;
+        };
+        output_row(ui, cx, show, source, |ui, _| {
+            cell(
+                ui,
+                &port_label(Port::In, input, 1, names),
+                NAME,
+                Role::Title,
+                Token::Text,
+            );
+            cell(ui, "Mono", WIDTH, Role::Body, Token::Dim);
+        });
+    }
+    ui.add_space(space::S4);
+    let add = action(ui, "Add tie line", cx.online, false);
+    if add.clicked() {
+        cx.view.overlay = Some((Overlay::AddTie, add.rect.left_bottom()));
+    }
+}
+
+/// The tap choice of a direct output: the offered taps and its own. A
 /// new tap moves every output of the direct output to it.
 fn tap_choice(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, source: OutputSource, taps: &[DirectTap]) {
     let OutputSource::Direct {
@@ -620,41 +735,31 @@ fn tap_choice(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, source: OutputSource, t
     else {
         return;
     };
-    ui.scope(|ui| {
-        ui.spacing_mut().item_spacing.x = space::S4;
-        for tap in DirectTap::ALL {
-            let offered = taps.contains(&tap);
-            if !offered && tap != current {
-                continue;
-            }
-            let on = tap == current;
-            if toggle(
-                ui,
-                tap_name(tap),
-                cx.online && offered,
-                on,
-                Token::Text,
-                None,
-            )
-            .clicked()
-                && !on
-            {
-                let edits = show
-                    .patch
-                    .outputs
-                    .iter()
-                    .filter(|output| output.source == source)
-                    .map(|output| {
-                        Edit::PatchOutput(OutputPatch {
-                            source: OutputSource::Direct { channel, tap },
-                            ..*output
-                        })
-                    })
-                    .collect();
-                cx.transact(edits);
-            }
-        }
-    });
+    // The offered taps, and the current one also when it is no longer
+    // offered.
+    let shown: Vec<DirectTap> = (DirectTap::ALL.into_iter())
+        .filter(|tap| taps.contains(tap) || *tap == current)
+        .collect();
+    let labels: Vec<&str> = shown.iter().map(|tap| tap_name(*tap)).collect();
+    let at = shown.iter().position(|tap| *tap == current);
+    if let Some(index) = crate::theme::widgets::choice(ui, &labels, at, cx.online)
+        && taps.contains(&shown[index])
+    {
+        let tap = shown[index];
+        let edits = show
+            .patch
+            .outputs
+            .iter()
+            .filter(|output| output.source == source)
+            .map(|output| {
+                Edit::PatchOutput(OutputPatch {
+                    source: OutputSource::Direct { channel, tap },
+                    ..*output
+                })
+            })
+            .collect();
+        cx.transact(edits);
+    }
 }
 
 /// One output source: the cells of `head`, then a picker per output it
@@ -680,7 +785,7 @@ fn output_row(
             .iter()
             .filter(|output| output.source == source);
         for output in feeds {
-            let label = port_label("Out", output.output, format_channels(width), names);
+            let label = port_label(Port::Out, output.output, format_channels(width), names);
             let response = picker(ui, &label, Token::Text, patch).on_hover_text(format!(
                 "{label}: move this output to another, or remove it"
             ));
@@ -693,7 +798,8 @@ fn output_row(
             if metered {
                 output_meter(ui, cx, output.output, format_channels(width));
             }
-            if !show.patch.groups.is_empty() {
+            // A tie line is outside the alignment groups.
+            if !show.patch.groups.is_empty() && !matches!(source, OutputSource::Tie(_)) {
                 let (name, token) = match output.group.and_then(|id| show.patch.group(id).ok()) {
                     Some(group) => (group.name.as_str(), Token::Text),
                     None => ("Default", Token::Dim),
@@ -989,7 +1095,7 @@ fn receives(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
             cell(ui, &receive.session, NAME, Role::Title, Token::Text);
             let inputs = picker(
                 ui,
-                &io_label("In", receive.input, channels),
+                &io_label(Port::In, receive.input, channels),
                 Token::Text,
                 PATCH,
             )
@@ -1167,7 +1273,7 @@ fn sends(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(space::S8, space::S4);
             cell(ui, &send.session, NAME, Role::Title, Token::Text);
-            let outputs = io_label("Out", send.output, u16::from(send.channels.get()));
+            let outputs = io_label(Port::Out, send.output, u16::from(send.channels.get()));
             cell(ui, &outputs, PATCH, Role::Body, Token::Text);
             cell(
                 ui,

@@ -80,6 +80,10 @@ impl EngineLink for RemoteUiLink {
     fn failure(&self) -> Option<ConnectError> {
         self.0.failure().map(|error| remote_error(&error))
     }
+
+    fn opens(&self) -> u32 {
+        self.0.opens()
+    }
 }
 
 /// Converts remote link errors to the UI's plain error categories.
@@ -218,15 +222,21 @@ mod tests {
         for reply in &replies {
             inbox.send(id, reply.clone());
         }
+        // The server says the access first: a code that a client asked
+        // for pairs a client that only views.
         let mut received = Vec::new();
-        while received.len() < replies.len() {
+        while received.len() < replies.len() + 1 {
             if let Some(message) = link.poll() {
                 received.push(message);
             }
             assert!(std::time::Instant::now() < deadline);
             thread::park_timeout(Duration::from_millis(2));
         }
-        assert_eq!(received, replies);
+        assert_eq!(
+            received[0],
+            EngineMessage::Access(lambda_protocol::Access::View)
+        );
+        assert_eq!(received[1..], replies);
         drop(link);
         server.stop().unwrap();
     }

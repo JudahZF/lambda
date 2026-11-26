@@ -41,7 +41,7 @@ fn in_header(painted: &[Painted], text: &str) -> Pos2 {
 fn transactions(fake: &FakeLink) -> usize {
     fake.history()
         .iter()
-        .filter(|delta| matches!(delta.change, Change::Edits(_)))
+        .filter(|delta| matches!(delta.change, Change::Edits(_) | Change::Combined { .. }))
         .count()
 }
 
@@ -72,7 +72,7 @@ fn copy_one_insert_then_paste_it_on_two_strips() {
     ui.frames(4);
     ui.click_text("Copy");
     let painted = ui.frames(1);
-    let compressor = in_mixer(&painted, "Compressor")[0];
+    let compressor = in_mixer(&painted, "Comp")[0];
     ui.click(compressor);
     let painted = ui.frames(2);
     assert_eq!(verb(&mut ui), None, "Copy disarms after one target");
@@ -269,7 +269,7 @@ fn an_insert_block_drag_sends_move_fx() {
     ui.frames(4);
     ui.app.view_mut().select(StripRef::Channel(KICK));
     let painted = ui.open(Screen::Strip);
-    let from = find(&painted, "Compressor").center();
+    let from = find(&painted, "Comp").center();
     let to = find(&painted, "Insert 4").center();
     ui.drag(from, to, 8, false);
     ui.frames(2);

@@ -23,14 +23,23 @@ wasm-bindgen-futures = "0.4"
 uuid = { workspace = true, features = ["js"] }
 web-sys = { version = "0.3", features = [
     "BinaryType",
+    "Blob",
+    "BlobPropertyBag",
     "CloseEvent",
     "console",
     "Document",
     "Element",
+    "File",
+    "FileList",
+    "HtmlAnchorElement",
     "HtmlCanvasElement",
+    "HtmlElement",
+    "HtmlInputElement",
     "Location",
     "MessageEvent",
+    "Navigator",
     "Storage",
+    "Url",
     "WebSocket",
     "Window",
 ] }

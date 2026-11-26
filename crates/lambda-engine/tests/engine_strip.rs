@@ -10,8 +10,8 @@ use lambda_engine::offline::{Offline, OfflineConfig};
 use lambda_engine::plan::{BlockFrames, IoChannels, Planar};
 use lambda_model::{
     Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ChannelParam, ClockSource,
-    InputPatch, IoChannel, OutputPatch, OutputSource, ParamRef, ParamSet, ParamValue, Show, ShowId,
-    Solo, SourceSide, Tap,
+    CueId, InputPatch, IoChannel, OutputPatch, OutputSource, ParamRef, ParamSet, ParamValue, Show,
+    ShowId, Solo, SourceSide, Tap,
 };
 use lambda_protocol::{Request, Response};
 
@@ -86,7 +86,7 @@ fn a_mute_silences_a_pre_fader_send_but_not_its_pfl() {
     let channel = add_channel(&mut show, Width::Mono, 0);
     let aux = add_bus(&mut show, Width::Mono, 0);
     show.patch.outputs.push(OutputPatch {
-        source: OutputSource::Cue,
+        source: OutputSource::Cue(CueId::A),
         output: IoChannel(1),
         group: None,
     });

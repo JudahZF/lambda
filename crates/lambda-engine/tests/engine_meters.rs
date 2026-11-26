@@ -23,8 +23,8 @@ use lambda_engine::control::{ClientId, Outgoing};
 use lambda_engine::offline::{Offline, OfflineConfig};
 use lambda_engine::plan::{BlockFrames, IoChannels, Planar};
 use lambda_model::{
-    Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ClockSource, CueSource, FxId,
-    FxInstance, InputPatch, IoChannel, LoudnessTap, OutputPatch, OutputSource, Show, ShowId,
+    Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ClockSource, CueId, CueSource,
+    FxId, FxInstance, InputPatch, IoChannel, LoudnessTap, OutputPatch, OutputSource, Show, ShowId,
     SourceSide, StripRef, Tap,
 };
 use lambda_protocol::{
@@ -77,7 +77,7 @@ impl Fixture {
                 group: None,
             },
             OutputPatch {
-                source: OutputSource::Cue,
+                source: OutputSource::Cue(CueId::A),
                 output: IoChannel(1),
                 group: None,
             },

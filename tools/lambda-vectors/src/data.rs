@@ -131,6 +131,8 @@ pub(crate) enum Operation {
     Panner,
     #[n(15)]
     Fold,
+    #[n(16)]
+    Automix,
 }
 
 #[derive(Clone, Debug, Encode, Decode)]

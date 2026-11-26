@@ -80,7 +80,14 @@ pub enum MidiMessage {
     /// A program change with this program number.
     #[n(2)]
     ProgramChange(#[n(0)] U7),
+    /// A pitch bend: one 14-bit value per channel, as a motor fader sends
+    /// it. Its value is the data, 0 to [`PITCH_BEND_MAX`].
+    #[n(3)]
+    PitchBend,
 }
+
+/// The largest pitch bend value: 14 bits.
+pub const PITCH_BEND_MAX: u16 = 0x3fff;
 
 /// The MIDI messages that a binding matches. CDDL `midi-pattern`:
 /// `[channel, message]`.
@@ -95,15 +102,40 @@ pub struct MidiPattern {
 }
 
 impl MidiMessage {
-    /// True if `data` triggers a toggle, a fixed value or a recall: a note
-    /// on (velocity above 0), a control change at 64 or above, or any
-    /// program change.
-    pub const fn triggers(self, data: U7) -> bool {
+    /// The largest data value: 127, or [`PITCH_BEND_MAX`] for a pitch bend.
+    pub const fn full_scale(self) -> u16 {
         match self {
-            Self::ControlChange(_) => data.get() >= 64,
-            Self::Note(_) => data.get() > 0,
+            Self::PitchBend => PITCH_BEND_MAX,
+            Self::ControlChange(_) | Self::Note(_) | Self::ProgramChange(_) => 127,
+        }
+    }
+
+    /// True if `data` triggers a toggle, a fixed value or a recall: a note
+    /// on (velocity above 0), a control change at 64 or above, any program
+    /// change, or a pitch bend in the upper half.
+    pub const fn triggers(self, data: u16) -> bool {
+        match self {
+            Self::ControlChange(_) | Self::PitchBend => data > self.full_scale() / 2,
+            Self::Note(_) => data > 0,
             Self::ProgramChange(_) => true,
         }
+    }
+
+    /// The place of `data` on the scale: 0 at data 0, 1 at the full scale.
+    pub fn position(self, data: u16) -> f32 {
+        (f32::from(data) / f32::from(self.full_scale())).clamp(0.0, 1.0)
+    }
+
+    /// The data at `position` (0 to 1) on the scale, rounded.
+    pub fn data_at(self, position: f32) -> u16 {
+        let full = f32::from(self.full_scale());
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "the product is 0 to the full scale after the clamp"
+        )]
+        let data = (position.clamp(0.0, 1.0) * full).round() as u16;
+        data
     }
 }
 
@@ -134,8 +166,8 @@ impl SceneStep {
 #[derive(Clone, Copy, Debug, PartialEq, Encode, Decode)]
 #[cbor(flat)]
 pub enum MidiAction {
-    /// Sets a number: data 0 gives `min`, data 127 gives `max`, linear
-    /// between. Both are finite and in the parameter's range; `min` may be
+    /// Sets a number: data 0 gives `min`, the full scale (127, or 16383
+    /// for a pitch bend) gives `max`, linear between. Both are finite and in the parameter's range; `min` may be
     /// above `max`. A target that takes whole numbers (an FX toggle or
     /// choice) gets the nearest whole number.
     #[n(0)]
@@ -146,7 +178,7 @@ pub enum MidiAction {
         /// The value at data 0.
         #[cbor(n(1), with = "crate::cbor::float")]
         min: f32,
-        /// The value at data 127.
+        /// The value at the full scale.
         #[cbor(n(2), with = "crate::cbor::float")]
         max: f32,
     },
@@ -198,22 +230,21 @@ impl MidiAction {
         }
     }
 
-    /// The value that the action sets for `data` when the target holds
+    /// The value that the action sets at `position` (the data on its
+    /// scale, 0 to 1: [`MidiMessage::position`]) when the target holds
     /// `current` and accepts `spec`. `None` for a recall, a scene step and
-    /// a clear solo, for a toggle or a fixed value that `data` does not
-    /// trigger, and for a value of the wrong kind. `SetParam` stays in the
-    /// range, and on a target with whole numbers it rounds to the nearest
-    /// one.
+    /// a clear solo, for a toggle or a fixed value without `trigger`, and
+    /// for a value of the wrong kind. `SetParam` stays in the range, and on
+    /// a target with whole numbers it rounds to the nearest one.
     pub fn value(
         &self,
         trigger: bool,
-        data: U7,
+        position: f32,
         current: ParamValue,
         spec: &ValueSpec,
     ) -> Option<ParamValue> {
         match (*self, current, spec) {
             (Self::SetParam { min, max, .. }, _, ValueSpec::Number { range, whole }) => {
-                let position = f32::from(data.get()) / f32::from(U7::MAX);
                 let value = (min + (max - min) * position).clamp(*range.start(), *range.end());
                 Some(ParamValue::Number(if *whole {
                     value
@@ -231,28 +262,22 @@ impl MidiAction {
         }
     }
 
-    /// The data that shows `current` on a controller: the inverse of
-    /// [`MidiAction::value`] for `SetParam`, and for a toggle or a fixed
-    /// value 127 when the target has the bound state (on, or `value`) and 0
-    /// when not. `None` for a recall, a scene step, a clear solo and a
-    /// value of the wrong kind.
-    pub fn data(&self, current: ParamValue) -> Option<U7> {
-        let full = |on: bool| U7::new(if on { U7::MAX } else { 0 });
+    /// The place on the scale (0 to 1) that shows `current` on a
+    /// controller: the inverse of [`MidiAction::value`] for `SetParam`, and
+    /// for a toggle or a fixed value 1 when the target has the bound state
+    /// (on, or `value`) and 0 when not. `None` for a recall, a scene step,
+    /// a clear solo and a value of the wrong kind.
+    pub fn data(&self, current: ParamValue) -> Option<f32> {
+        let full = |on: bool| Some(if on { 1.0 } else { 0.0 });
         match (*self, current) {
             (Self::SetParam { min, max, .. }, ParamValue::Number(value)) => {
                 let position = (value - min) / (max - min);
                 // NaN (min == max, or a NaN value) shows as 0.
-                let position = if position.is_nan() {
+                Some(if position.is_nan() {
                     0.0
                 } else {
                     position.clamp(0.0, 1.0)
-                };
-                #[allow(
-                    clippy::cast_possible_truncation,
-                    clippy::cast_sign_loss,
-                    reason = "the product is 0 to 127 after the clamp"
-                )]
-                U7::new((position * f32::from(U7::MAX)).round() as u8)
+                })
             }
             (Self::ToggleMute(_) | Self::Toggle(_), ParamValue::Switch(on)) => full(on),
             (Self::SetTo { value, .. }, current) => full(current == value),
@@ -278,6 +303,59 @@ pub struct MidiBinding {
 #[derive(Clone, Debug, Default, PartialEq, Encode, Decode)]
 #[cbor(transparent)]
 pub struct MidiMap(#[n(0)] pub Vec<MidiBinding>);
+
+/// Fader positions of named levels, bottom to top: (dB, position). A
+/// console fader: fine near 0 dB, coarse below -40 dB, off at the bottom.
+/// The operator UI and a motor fader surface use the same taper.
+const FADER_TAPER: [(f32, f32); 8] = [
+    (-100.0, 0.0),
+    (-60.0, 0.05),
+    (-40.0, 0.15),
+    (-30.0, 0.25),
+    (-20.0, 0.4),
+    (-10.0, 0.6),
+    (0.0, 0.8),
+    (10.0, 1.0),
+];
+
+/// Fader positions below this are off (`-inf` dB).
+const FADER_OFF: f32 = 0.01;
+
+/// The fader position (0 to 1) of a level in dB on the console taper.
+/// `-inf` and NaN are at the bottom.
+pub fn fader_position(db: f32) -> f32 {
+    if db.is_nan() {
+        return 0.0;
+    }
+    interpolate(db, |(db, position)| (db, position))
+}
+
+/// The level in dB at a fader position (0 to 1) on the console taper:
+/// `-inf` below the off point, at most +10 dB.
+pub fn fader_db(position: f32) -> f32 {
+    if position.is_nan() || position < FADER_OFF {
+        return f32::NEG_INFINITY;
+    }
+    interpolate(position, |(db, position)| (position, db))
+}
+
+/// Linear interpolation on [`FADER_TAPER`], with `pick` giving each point
+/// as (x, y); held at the ends.
+fn interpolate(x: f32, pick: impl Fn((f32, f32)) -> (f32, f32)) -> f32 {
+    let mut previous = pick(FADER_TAPER[0]);
+    if x <= previous.0 {
+        return previous.1;
+    }
+    for point in &FADER_TAPER[1..] {
+        let (x1, y1) = pick(*point);
+        if x <= x1 {
+            let (x0, y0) = previous;
+            return y0 + (x - x0) / (x1 - x0) * (y1 - y0);
+        }
+        previous = (x1, y1);
+    }
+    previous.1
+}
 
 /// The default OSC UDP port.
 pub const DEFAULT_OSC_PORT: NonZeroU16 = NonZeroU16::new(9000).unwrap();
@@ -556,10 +634,11 @@ mod tests {
             min: desc.min,
             max: desc.max,
         };
+        let cc = MidiMessage::ControlChange(U7::new(7).unwrap());
         let mut seen = Vec::new();
-        for data in 0..=U7::MAX {
+        for data in 0..=u16::from(U7::MAX) {
             let value = step
-                .value(false, U7::new(data).unwrap(), current, &spec)
+                .value(false, cc.position(data), current, &spec)
                 .unwrap();
             assert!(spec.accepts(value), "data {data} gave {value:?}");
             if seen.last() != Some(&value) {
@@ -579,25 +658,33 @@ mod tests {
             max: 10.0,
         };
         let (current, spec) = show.param(&fader.target().unwrap()).unwrap();
-        for data in 0..=U7::MAX {
-            let data = U7::new(data).unwrap();
-            let value = fader.value(false, data, current, &spec).unwrap();
-            assert_eq!(fader.data(value), Some(data), "round trip of {data:?}");
+        // A 7-bit controller and a 14-bit pitch bend fader both round trip
+        // every step of their scale, and reach both ends.
+        for message in [cc, MidiMessage::PitchBend] {
+            let full = message.full_scale();
+            for data in 0..=full {
+                let value = fader
+                    .value(false, message.position(data), current, &spec)
+                    .unwrap();
+                let shown = fader.data(value).map(|at| message.data_at(at));
+                assert_eq!(shown, Some(data), "round trip of {data} on {message:?}");
+            }
+            for (data, value) in [(0, -80.0), (full, 10.0)] {
+                assert_eq!(
+                    fader.value(false, message.position(data), current, &spec),
+                    Some(ParamValue::Number(value))
+                );
+            }
         }
-        let ends = [(0, -80.0), (127, 10.0)];
-        for (data, value) in ends {
-            let data = U7::new(data).unwrap();
-            assert_eq!(
-                fader.value(false, data, current, &spec),
-                Some(ParamValue::Number(value))
-            );
-        }
+        assert_eq!(MidiMessage::PitchBend.full_scale(), 16383);
         // The centre, and values that the scale cannot show.
-        assert_eq!(fader.data(ParamValue::Number(-35.0)), U7::new(64));
         assert_eq!(
-            fader.data(ParamValue::Number(f32::NEG_INFINITY)),
-            U7::new(0)
+            fader
+                .data(ParamValue::Number(-35.0))
+                .map(|at| cc.data_at(at)),
+            Some(64)
         );
+        assert_eq!(fader.data(ParamValue::Number(f32::NEG_INFINITY)), Some(0.0));
         let reversed = MidiAction::SetParam {
             target: fader.target().unwrap(),
             min: 10.0,
@@ -605,7 +692,10 @@ mod tests {
         };
         assert_eq!(
             reversed.data(ParamValue::Number(f32::NEG_INFINITY)),
-            U7::new(127)
+            Some(1.0)
         );
+        // A pitch bend triggers in its upper half, as a controller at 64.
+        assert!(!MidiMessage::PitchBend.triggers(8191));
+        assert!(MidiMessage::PitchBend.triggers(8192));
     }
 }

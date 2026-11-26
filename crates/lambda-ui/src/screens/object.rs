@@ -57,7 +57,7 @@ fn direct_outputs(ui: &mut Ui, show: &Show, channel: &Channel) {
                 "Direct out, {}: {}",
                 tap_name(tap).to_lowercase(),
                 io_label(
-                    "Out",
+                    crate::screens::patch::Port::Out,
                     patch.output,
                     lambda_model::channel_count(channel.width)
                 )

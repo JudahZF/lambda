@@ -28,12 +28,12 @@
 use egui::{Align2, Color32, Id, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use lambda_model::{
     Bus, BusId, BusParam, BusSend, Channel, ChannelParam, Colour, DcaId, Edit, FxId, FxInstance,
-    GroupRef, InsertSlot, LayerItem, ParamRef, ParamSet, ParamValue, SendParam, Show, Solo,
+    FxKind, GroupRef, InsertSlot, LayerItem, ParamRef, ParamSet, ParamValue, SendParam, Show, Solo,
     SourceSide, StripRef, Tap, Width, channel_count, range,
 };
 use lambda_protocol::{Request, RuntimeKind};
 
-use crate::app::{Armed, Command, Cx, Overlay, Screen, SendDraft, Target, View, act};
+use crate::app::{Armed, Command, Cx, Overlay, Screen, Target, View, act};
 use crate::edits::{
     Gang, MIDI_FLOOR_DB, can_send, fx_safe, ganged_level, ganged_mute, ganged_solo, set_send_levels,
 };
@@ -44,11 +44,12 @@ use crate::screens::mixer::click_select;
 use crate::screens::patch::io_label;
 use crate::screens::{fx, inserts, meters, plugin};
 use crate::theme::widgets::{
-    ChipTone, Typed, card, chip_at, chip_width, dashed_rect, dot, drag_position, focus_outline,
-    galley, horizontal_meter, inline_slider, keep_drag, paint_state, paint_text, parse_value,
-    toggle_at, two_step, typed, vertical_meter,
+    ChipTone, Typed, card, caused_at, chip_at, chip_width, dashed_rect, dot, drag_position,
+    drag_speed, focus_outline, galley, horizontal_meter, inline_slider, keep_drag, open_typing,
+    paint_state, paint_text, parse_value, segmented_at, toggle_at, touch_drag, two_step, typed,
+    typed_reset, typing_open, vertical_meter,
 };
-use crate::theme::{CHIP, HAIRLINE, LINE, ROW, Role, Token, radius, space};
+use crate::theme::{CHIP, Density, HAIRLINE, LINE, ROW, Role, TOUCH, Token, radius, space};
 
 /// The width of a strip column.
 pub const STRIP_WIDTH: f32 = 112.0;
@@ -117,8 +118,6 @@ pub struct StripView<'a> {
     pub fader_db: f32,
     /// Pan or balance.
     pub pan: f32,
-    /// The solo state.
-    pub solo: Solo,
     /// A channel's active source.
     pub source: Option<SourceSide>,
 }
@@ -136,7 +135,6 @@ impl<'a> StripView<'a> {
             mute: channel.mute,
             fader_db: channel.fader_db,
             pan: channel.pan,
-            solo: channel.solo,
             source: Some(channel.source),
         }
     }
@@ -153,7 +151,6 @@ impl<'a> StripView<'a> {
             mute: bus.mute,
             fader_db: bus.fader_db,
             pan: bus.pan,
-            solo: bus.solo,
             source: None,
         }
     }
@@ -221,7 +218,13 @@ pub fn input_label(show: &Show, channel: &Channel) -> Option<String> {
         .inputs
         .iter()
         .find(|input| input.channel == channel.id && input.side == channel.source)
-        .map(|input| io_label("In", input.input, channel_count(channel.width)))
+        .map(|input| {
+            io_label(
+                crate::screens::patch::Port::In,
+                input.input,
+                channel_count(channel.width),
+            )
+        })
 }
 
 /// True when the latest rejection names `strip`.
@@ -450,25 +453,52 @@ pub fn column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: StripView<'_>, wi
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
     body.spacing_mut().item_spacing = Vec2::new(space::S4, space::S6);
-    let [input, _, post] = peaks(cx, view.strip, view.channels);
+    let [input, pre, post] = peaks(cx, view.strip, view.channels);
     chips(&mut body, cx, show, &view);
-    input_meter(&mut body, cx, show, view.strip, &input);
-    crate::screens::loudness::column_readings(&mut body, cx, show, view.strip);
-    slots(&mut body, cx, show, &view);
+    // In a mix on a touch screen or a short window the send fader keeps
+    // the room: the input meter and the insert summary fold (the fader
+    // shows the post meter).
+    let touch_mix =
+        (Density::of(body.ctx()) == Density::Touch || short(body.ctx())) && cx.view.mix.is_some();
+    if !touch_mix {
+        input_meter(&mut body, cx, show, view.strip, &input);
+        crate::screens::loudness::column_readings(&mut body, cx, show, view.strip);
+    }
+    // A mix client changes no processing: its inserts show, off. In touch
+    // mode a mix folds them away: the send fader keeps the room.
+    if !touch_mix {
+        body.add_enabled_ui(cx.mirror.access().is_full(), |ui| {
+            slots(ui, cx, show, &view);
+        });
+    }
     toggles(&mut body, cx, show, &view);
-    mix_toggle(&mut body, cx, show, &view);
+    // In touch mode the name tile's Mix chip is the one way into a mix: the
+    // fader keeps the room.
+    if Density::of(body.ctx()) == Density::Mouse {
+        mix_toggle(&mut body, cx, show, &view);
+    }
+    let role = MixRole::of(show, cx.view.mix, view.strip);
     let lower = Lower {
         inner,
         id,
         narrow,
+        pre: &pre,
         post: &post,
         strip: view.strip,
+        folded: folded_height(
+            body.ctx(),
+            show,
+            cx.view.mix.is_some(),
+            role,
+            narrow,
+            view.strip,
+        ),
     };
     if let Some(group) = cx.view.group_mix {
         member_switch(&mut body, cx, show, view.strip, group, &lower);
         return;
     }
-    match MixRole::of(show, cx.view.mix, view.strip) {
+    match role {
         MixRole::Own => own_controls(&mut body, cx, show, &view, &lower),
         MixRole::Send { from, to } => send_controls(&mut body, cx, show, &view, &lower, from, to),
         MixRole::Out => out_of_mix(&body, cx, show, &view, rect, &lower),
@@ -515,14 +545,37 @@ fn member_switch(
     }
 }
 
-/// `Muted` and the names of the groups that mute `strip`, or `None` when
-/// no group does.
-pub fn group_mute_text(show: &Show, strip: StripRef) -> Option<String> {
-    let names: Vec<&str> = show
-        .muted_by(strip)
-        .into_iter()
-        .filter_map(|group| show.group_name(group).ok())
+/// The first of `texts` that fits `width` in the body role, else the last.
+pub fn fitting(ui: &Ui, texts: &[&str], width: f32) -> String {
+    texts
+        .iter()
+        .find(|text| {
+            galley(ui, **text, Role::Body, Token::Text, f32::INFINITY)
+                .size()
+                .x
+                <= width
+        })
+        .or(texts.last())
+        .map_or_else(String::new, |text| (*text).to_owned())
+}
+
+/// What mutes `strip` apart from its own Mute, short: its groups by name,
+/// and `SIP` when solo in place does; `None` when nothing else does.
+pub fn mute_cause_words(show: &Show, strip: StripRef) -> Option<String> {
+    let mutes = show.mutes(strip);
+    let mut words: Vec<&str> = (mutes.groups.iter())
+        .filter_map(|group| show.group_name(*group).ok())
         .collect();
+    if mutes.solo_in_place.is_some() {
+        words.push("SIP");
+    }
+    (!words.is_empty()).then(|| words.join(", "))
+}
+
+/// `Muted` and what mutes `strip` apart from its own mute (its groups by
+/// name, solo in place on a cue bus), or `None` when nothing else does.
+pub fn group_mute_text(show: &Show, strip: StripRef) -> Option<String> {
+    let names = crate::screens::routing::mute_causes(show, &show.mutes(strip));
     (!names.is_empty()).then(|| format!("Muted · {}", names.join(", ")))
 }
 
@@ -589,8 +642,9 @@ pub fn group_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, group: GroupRef, 
 /// The switches of a group column: a DCA's Mute or a mute group's large
 /// On, then Mix (the group mix) and Settings….
 fn group_switches(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, group: GroupRef, id: Id) {
+    let height = Density::of(ui.ctx()).row();
     let row = |ui: &mut Ui, rows: f32| {
-        let size = Vec2::new(ui.available_width(), ROW * rows);
+        let size = Vec2::new(ui.available_width(), height * rows);
         ui.allocate_exact_size(size, Sense::hover()).0
     };
     // A DCA's Mute, or a mute group's large On switch.
@@ -601,7 +655,12 @@ fn group_switches(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, group: GroupRef, id
         }
         GroupRef::Mute(mute) => {
             let on = show.mute_group(mute).is_ok_and(|group| group.on);
-            (on, 3.0, "On", "On mutes every member")
+            (
+                on,
+                (ROW * 3.0 / height).max(1.0),
+                "On",
+                "On mutes every member",
+            )
         }
     };
     let rect = row(ui, rows);
@@ -614,7 +673,7 @@ fn group_switches(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, group: GroupRef, id
     // A DCA has Spill beside Mix: its members on the columns.
     let (mix_rect, spill) = match group {
         GroupRef::Dca(dca) => {
-            let half = Vec2::new((rect.width() - space::S4) / 2.0, ROW);
+            let half = Vec2::new((rect.width() - space::S4) / 2.0, height);
             let spill = Rect::from_min_size(rect.min + Vec2::new(half.x + space::S4, 0.0), half);
             (Rect::from_min_size(rect.min, half), Some((dca, spill)))
         }
@@ -676,6 +735,7 @@ fn dca_fader(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, dca: DcaId, id: Id, inne
         fader_db,
         FaderLook::Plain,
         &[],
+        None,
     );
     let at = Pos2::new(inner.left(), inner.bottom() - LINE / 2.0);
     let half = inner.width() / 2.0;
@@ -688,23 +748,54 @@ fn dca_fader(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, dca: DcaId, id: Id, inne
         Token::Dim,
         half,
     );
-    let typed = level_reading(ui, cx, id.with("level"), inner.right(), at.y, half, shown);
+    let typed = level_reading(
+        ui,
+        cx,
+        id.with("fader"),
+        inner.right(),
+        at.y,
+        half,
+        shown,
+        None,
+    );
     if let Some((db, gang)) = fader_move(moved, typed) {
         move_fader(cx, show, Bound::Param(ParamRef::DcaFader(dca)), db, gang);
     }
 }
 
 /// The parts of a column that its lower controls need: the inner rectangle,
-/// the column's ID, the narrow flag, the post-fader peaks and the strip.
+/// the column's ID, the narrow flag, the pre-fader and post-fader peaks,
+/// the strip, and at least the height that the short layout folded away
+/// ([`folded_height`]).
 struct Lower<'a> {
     inner: Rect,
     id: Id,
     narrow: bool,
+    pre: &'a [Peak],
     post: &'a [Peak],
     strip: StripRef,
+    folded: f32,
 }
 
+/// In touch mode the fader has at least this share of the column's height
+/// (`docs/ui-design.md` §4, "Touch mode").
+pub const FADER_SHARE: f32 = 0.4;
+/// In touch mode the pan row shows only while the fader keeps this share
+/// of the column with it.
+const PAN_SHARE: f32 = 0.5;
+
 impl Lower<'_> {
+    /// True when a pan row fits over the fader: always with a mouse; in
+    /// touch mode only while the fader keeps half the column with it. The pan is on the strip page and in the typed popover too.
+    fn pan_fits(&self, ui: &Ui) -> bool {
+        if Density::of(ui.ctx()) == Density::Mouse {
+            return true;
+        }
+        let top = ui.cursor().top() + TOUCH + space::S6;
+        let fader = (self.inner.bottom() - LINE - space::S8) - (top + space::S4 + LINE + space::S4);
+        fader >= PAN_SHARE * self.inner.height()
+    }
+
     /// The fader area: from under the controls above and the latch line to
     /// over the footer. Paints the strip's clip latch in the latch line, at
     /// the right, over the meter.
@@ -727,20 +818,23 @@ impl Lower<'_> {
 
 /// The strip's own pan and fader, and the footer.
 fn own_controls(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: &StripView<'_>, lower: &Lower) {
-    if let Some(value) = inline_slider(
-        ui,
-        lower.id.with("pan"),
-        "Pan",
-        view.pan,
-        Scale::PAN,
-        0.0,
-        cx.online,
-    ) {
+    if lower.pan_fits(ui)
+        && let Some(value) = inline_slider(
+            ui,
+            lower.id.with("pan"),
+            "Pan",
+            view.pan,
+            Scale::PAN,
+            0.0,
+            cx.online && (cx.mirror.access()).allows_param(&base_param(view.strip, Base::Pan)),
+        )
+    {
         cx.set(base_param(view.strip, Base::Pan), ParamValue::Number(value));
     }
     let line = ui.cursor().top() + space::S4 + LINE / 2.0;
     let area = lower.fader_area(ui, cx);
-    if let Some(text) = group_mute_text(show, view.strip) {
+    report_travel(ui.ctx(), area.height() - lower.folded);
+    if let Some(text) = group_mute_text(show, view.strip).filter(|_| view.mute) {
         // The clip latch keeps the right end of the line.
         let room = (lower.inner.width() - space::S24 * 2.0).max(0.0);
         let state = paint_state(
@@ -754,6 +848,24 @@ fn own_controls(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: &StripView<'_>,
         );
         ui.interact(state, lower.id.with("group-mute"), Sense::hover())
             .on_hover_text("A group mutes this strip; its own Mute is apart");
+    } else {
+        // The mark takes the line; the clip latch, while it shows, keeps
+        // the right end.
+        let latched = meters::latched(cx, MeterId::Strip(view.strip));
+        let room = if latched {
+            lower.inner.width() - space::S24 * 2.0
+        } else {
+            lower.inner.width()
+        };
+        super::automix::mark(
+            ui,
+            cx,
+            show,
+            view.strip,
+            lower.inner.left(),
+            line,
+            room.max(0.0),
+        );
     }
     let (shown, moved) = fader(
         ui,
@@ -763,8 +875,9 @@ fn own_controls(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: &StripView<'_>,
         view.fader_db,
         FaderLook::Plain,
         lower.post,
+        None,
     );
-    let typed = footer(ui, cx, show, view.strip, lower, "fader", shown);
+    let typed = footer(ui, cx, show, view.strip, lower, "fader", (shown, None));
     if let Some((db, gang)) = fader_move(moved, typed) {
         let bound = Bound::Param(base_param(view.strip, Base::Fader));
         move_fader(cx, show, bound, db, gang);
@@ -794,16 +907,6 @@ pub enum Bound {
     },
 }
 
-/// The draft of the send from `from` to `to`, of the moved fader or of a
-/// ganged one, while the show does not hold the send yet.
-pub fn send_draft(view: &View, from: StripRef, to: BusId) -> Option<SendDraft> {
-    view.send_draft
-        .iter()
-        .chain(&view.gang_drafts)
-        .find(|draft| draft.from == from && draft.to == to)
-        .copied()
-}
-
 /// What the fader of `strip`'s column sets now, and its level: the
 /// strip's own fader, or in a mix the send that the fader shows. `None`
 /// when the column has no fader (a group mix, or a strip out of the mix).
@@ -820,11 +923,7 @@ pub fn bound_fader(show: &Show, view: &View, strip: StripRef) -> Option<(Bound, 
             }
         }
         MixRole::Send { from, to } => {
-            let draft = send_draft(view, from, to);
-            let level = find_send(show, from, to).map_or_else(
-                || draft.map_or(f32::NEG_INFINITY, |draft| draft.level_db),
-                |send| send.level_db,
-            );
+            let level = find_send(show, from, to).map_or(f32::NEG_INFINITY, |send| send.level_db);
             Some((Bound::Send { from, to }, level))
         }
         MixRole::Out => None,
@@ -862,8 +961,8 @@ fn item_fader(show: &Show, view: &View, item: LayerItem) -> Option<(Bound, f32)>
 /// typed level and a key nudge. When its column is selected with others,
 /// the fader of each other selected column of the same kind (a level, or
 /// a send in a mix) moves too, as `gang` says ([`ganged_level`]), in one
-/// request. A send that is missing is added, all in one transaction, and
-/// a [`SendDraft`] keeps its level until the show holds it.
+/// request. It moves only sends that exist: "+ Send" ([`add_send`]) adds
+/// one.
 pub fn move_fader(cx: &mut Cx<'_>, show: &Show, bound: Bound, db: f32, gang: Gang) {
     let is_send = |bound: &Bound| matches!(bound, Bound::Send { .. });
     let mut moves = vec![(bound, db)];
@@ -895,48 +994,37 @@ pub fn move_fader(cx: &mut Cx<'_>, show: &Show, bound: Bound, db: f32, gang: Gan
             Bound::Send { from, to } => levels.push((from, to, db)),
         }
     }
-    // A send on its way takes the level in its draft; none is added twice.
-    levels.retain(|&(from, to, db)| {
-        if find_send(show, from, to).is_some() {
-            return true;
-        }
-        let mut drafts = cx
-            .view
-            .send_draft
-            .iter_mut()
-            .chain(&mut cx.view.gang_drafts);
-        if let Some(draft) = drafts.find(|draft| draft.from == from && draft.to == to) {
-            draft.level_db = db;
-            return false;
-        }
-        !adding_send(cx.mirror, from, to)
-    });
-    let changes = set_send_levels(show, &levels);
-    for edit in &changes.edits {
-        if let Edit::AddSend { from, send } = edit {
-            let draft = SendDraft {
-                from: *from,
-                to: send.bus,
-                level_db: send.level_db,
-            };
-            if bound
-                == (Bound::Send {
-                    from: *from,
-                    to: send.bus,
-                })
-            {
-                cx.view.send_draft = Some(draft);
-            } else {
-                cx.view.gang_drafts.push(draft);
-            }
-        }
-    }
-    sets.extend(changes.sets);
-    if !changes.edits.is_empty() {
-        cx.transact(changes.edits);
-    }
+    levels.retain(|&(from, to, _)| find_send(show, from, to).is_some());
+    sets.extend(set_send_levels(show, &levels).sets);
     if !sets.is_empty() {
         cx.commands.push(Command::Request(Request::Set(sets)));
+    }
+}
+
+/// The control in the place of a send's On while the send is missing.
+pub const ADD_SEND: &str = "+ Send";
+/// [`ADD_SEND`] while its request waits.
+pub const ADDING: &str = "Adding…";
+/// The hover of a send fader and reading while the send is missing.
+pub const PRESS_SEND: &str = "Press + Send first";
+
+/// Adds the send from `from` to `to`, at Off and at the bus's tap, with
+/// the missing sends of the selected columns as [`ganged_sends`] pairs
+/// them: one transaction of `AddSend` edits and nothing else, so a send
+/// that exists never changes. The one way that a mix adds a send ([`ADD_SEND`]).
+pub fn add_send(cx: &mut Cx<'_>, show: &Show, from: StripRef, to: BusId) {
+    let mut levels: Vec<(StripRef, BusId, f32)> = Vec::new();
+    for (strip, bus) in ganged_sends(cx.view, show, from, to) {
+        if find_send(show, strip, bus).is_none()
+            && !adding_send(cx.mirror, strip, bus)
+            && !levels.iter().any(|(s, b, _)| (*s, *b) == (strip, bus))
+        {
+            levels.push((strip, bus, f32::NEG_INFINITY));
+        }
+    }
+    let changes = set_send_levels(show, &levels);
+    if !changes.edits.is_empty() {
+        cx.transact(changes.edits);
     }
 }
 
@@ -947,6 +1035,12 @@ pub fn nudge(cx: &mut Cx<'_>, show: &Show, strip: StripRef, step: f32) {
     let Some((bound, level)) = bound_fader(show, cx.view, strip).filter(|_| cx.online) else {
         return;
     };
+    // A missing send stays missing: "+ Send" adds it.
+    if let Bound::Send { from, to } = bound
+        && find_send(show, from, to).is_none()
+    {
+        return;
+    }
     let db = if level == f32::NEG_INFINITY {
         if step <= 0.0 {
             return;
@@ -975,7 +1069,8 @@ pub fn press_mute(cx: &mut Cx<'_>, show: &Show, item: LayerItem) {
 /// Toggles `solo` (PFL or AFL) of `strip`, and of every selected strip
 /// when `strip` is selected, to the new state of `strip` ([`ganged_solo`]).
 fn press_solo(cx: &mut Cx<'_>, show: &Show, strip: StripRef, solo: Solo) {
-    let sets = ganged_solo(show, strip, solo, &cx.view.gang(strip.into()));
+    let sets = ganged_solo(show, cx.view.cue, strip, solo, &cx.view.gang(strip.into()));
+
     if cx.online && !sets.is_empty() {
         cx.commands.push(Command::Request(Request::Set(sets)));
     }
@@ -985,16 +1080,7 @@ fn press_solo(cx: &mut Cx<'_>, show: &Show, strip: StripRef, solo: Solo) {
 /// request the send that each other selected column shows in this mix,
 /// when the column is selected. A column with no send gets no set.
 fn press_send_on(cx: &mut Cx<'_>, show: &Show, from: StripRef, to: BusId, on: bool) {
-    let bound = Bound::Send { from, to };
-    let gang = bound_item(cx.view, bound).map_or_else(Vec::new, |item| cx.view.gang(item));
-    let sends = gang
-        .into_iter()
-        .filter_map(|item| item_fader(show, cx.view, item))
-        .filter_map(|(bound, _)| match bound {
-            Bound::Send { from, to } => Some((from, to)),
-            Bound::Param(_) => None,
-        })
-        .chain([(from, to)]);
+    let sends = ganged_sends(cx.view, show, from, to);
     let mut sets: Vec<ParamSet> = Vec::new();
     for (from, to) in sends {
         let target = ParamRef::Send {
@@ -1015,9 +1101,27 @@ fn press_send_on(cx: &mut Cx<'_>, show: &Show, from: StripRef, to: BusId, on: bo
     }
 }
 
+/// The (from, to) pairs of the send columns that act with the column of
+/// the send from `from` to `to`: in a bus's mix the selected strips' sends
+/// to that bus, in a channel's mix that channel's sends to the selected
+/// buses; the clicked pair last.
+fn ganged_sends(view: &View, show: &Show, from: StripRef, to: BusId) -> Vec<(StripRef, BusId)> {
+    let bound = Bound::Send { from, to };
+    let gang = bound_item(view, bound).map_or_else(Vec::new, |item| view.gang(item));
+    gang.into_iter()
+        .filter_map(|item| item_fader(show, view, item))
+        .filter_map(|(bound, _)| match bound {
+            Bound::Send { from, to } => Some((from, to)),
+            Bound::Param(_) => None,
+        })
+        .chain([(from, to)])
+        .collect()
+}
+
 /// The footer: `label` (or `Rejected` when the latest rejection names the
 /// strip) at the left, the level at the right. A double-click on the level
-/// types one; returns it on Enter.
+/// types one, unless `inert` says why not (a send that does not exist);
+/// returns it on Enter.
 fn footer(
     ui: &mut Ui,
     cx: &Cx<'_>,
@@ -1025,7 +1129,7 @@ fn footer(
     strip: StripRef,
     lower: &Lower,
     label: &str,
-    level: f32,
+    (level, inert): (f32, Option<&'static str>),
 ) -> Option<f32> {
     let inner = lower.inner;
     let at = Pos2::new(inner.left(), inner.bottom() - LINE / 2.0);
@@ -1043,6 +1147,14 @@ fn footer(
         ui.interact(state, lower.id.with("rejected"), Sense::hover())
             .on_hover_text("The engine did not admit the latest change to this strip.");
     } else if !lower.narrow {
+        // The label takes what the reading leaves, so "no send" is whole.
+        let reading = galley(
+            ui,
+            fader_label(level),
+            Role::Mono,
+            Token::Text,
+            f32::INFINITY,
+        );
         paint_text(
             ui,
             at,
@@ -1050,7 +1162,7 @@ fn footer(
             label,
             Role::Label,
             Token::Dim,
-            inner.width() / 2.0,
+            (inner.width() - reading.size().x - space::S6).max(inner.width() / 2.0),
         );
     }
     let width = if lower.narrow {
@@ -1061,31 +1173,75 @@ fn footer(
     level_reading(
         ui,
         cx,
-        lower.id.with("level"),
+        lower.id.with("fader"),
         inner.right(),
         at.y,
         width,
         level,
+        inert,
     )
 }
 
-/// A fader's level in mono, right-aligned at `right` on the line at `y`,
-/// at most `width` wide, as `fader_label` reads it. A double-click types a
+/// The level of the fader `fader` in mono, right-aligned at `right` on the
+/// line at `y`, at most `width` wide, as `fader_label` reads it. A click or
+/// a tap on it, or Enter while the fader has the keyboard focus, types a
 /// level (`-6`, `-6 dB`, `off`); returns it on Enter, in the fader's range.
+/// While the field is open, Reset on the line over it sets 0 dB: the touch
+/// way to reset, beside the mouse's Ctrl-click (Cmd-click).
+#[allow(clippy::too_many_arguments, reason = "one reading's place and state")]
 pub fn level_reading(
     ui: &mut Ui,
     cx: &Cx<'_>,
-    id: Id,
+    fader: Id,
     right: f32,
     y: f32,
     width: f32,
     level: f32,
+    inert: Option<&'static str>,
 ) -> Option<f32> {
-    let rect = Rect::from_min_max(
-        Pos2::new(right - width.max(0.0), y - LINE / 2.0),
-        Pos2::new(right, y + LINE / 2.0),
+    let id = fader.with("typed");
+    let focused = ui.ctx().memory(|memory| memory.has_focus(fader));
+    if cx.online
+        && inert.is_none()
+        && focused
+        && ui.input(|input| input.key_pressed(egui::Key::Enter))
+    {
+        open_typing(ui.ctx(), id);
+    }
+    // The reading's line; in touch mode the field is a touch row high.
+    let row = Density::of(ui.ctx()).row();
+    let rect = Rect::from_center_size(
+        Pos2::new(right - width.max(0.0) / 2.0, y),
+        Vec2::new(width.max(0.0), row.max(LINE)),
     );
-    match typed(ui, id, rect, cx.online, &fader_label(level)) {
+    // An inert fader (a send that does not exist): the reading only reads,
+    // and its hover says why, as the thumb's does.
+    if let Some(why) = inert {
+        paint_text(
+            ui,
+            rect.right_center(),
+            Align2::RIGHT_CENTER,
+            fader_label(level),
+            Role::Mono,
+            Token::Text,
+            rect.width(),
+        );
+        ui.interact(rect, id, Sense::hover()).on_hover_text(why);
+        return None;
+    }
+    // While the field is open, Reset sits on a row over it.
+    let reset = Rect::from_min_max(
+        Pos2::new(
+            right - width.max(0.0) - space::S12,
+            rect.top() - row - space::S4,
+        ),
+        Pos2::new(right, rect.top() - space::S4),
+    );
+    if typed_reset(ui, id, reset, cx.online) {
+        return Some(0.0);
+    }
+    let read = |text: &str| parse_value(&Scale::FADER, text);
+    match typed(ui, id, rect, cx.online, &fader_label(level), read) {
         Typed::Closed => {
             paint_text(
                 ui,
@@ -1099,7 +1255,7 @@ pub fn level_reading(
             None
         }
         Typed::Open => None,
-        Typed::Entered(text) => parse_value(&Scale::FADER, &text),
+        Typed::Entered(db) => Some(db),
     }
 }
 
@@ -1107,7 +1263,8 @@ pub fn level_reading(
 /// armed, it is the target of the strip's sends.
 fn mix_toggle(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: &StripView<'_>) {
     let id = ui.id().with(("strip-mix", view.strip));
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW), Sense::hover());
+    let height = Density::of(ui.ctx()).row();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
     let on = cx.view.mix == Some(view.strip);
     let hint = match view.strip {
         StripRef::Channel(_) => "Put the sends of this channel on the bus faders",
@@ -1170,8 +1327,10 @@ pub fn mix_colour(show: &Show, mix: Option<StripRef>) -> Color32 {
 /// The send from `from` to `to` in place of the strip's own pan and fader,
 /// in a frame of the mix's colour: On and Pre, Remove (not in a narrow
 /// column), the send pan into a stereo bus, the send level and the footer.
-/// The strip's own meter stays. With no send, the controls are off and the
-/// fader is an outline at the bottom: its first move adds the send.
+/// The strip's own meter stays. With no send, "+ Send" takes the place of
+/// On, the other controls are off and the fader is an outline at the
+/// bottom that takes no pointer.
+#[allow(clippy::too_many_lines, reason = "one short row per send control")]
 fn send_controls(
     ui: &mut Ui,
     cx: &mut Cx<'_>,
@@ -1208,9 +1367,44 @@ fn send_controls(
     let on = send.is_some_and(|send| send.on);
     let pre = send.map_or(bus.preset.default_tap(), |send| send.tap) == Tap::PreFader;
     let tap = if pre { Tap::PostFader } else { Tap::PreFader };
-    let [on_rect, pre_rect] = pair(ui);
+    // On, then the tap as a choice of two (Pre | Post): on one row when the
+    // column is wide enough, else a row each.
+    let width = ui.available_width();
+    let height = Density::of(ui.ctx()).row();
+    let (on_rect, tap_rect) = if width >= 150.0 {
+        let (row, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+        let on = Rect::from_min_size(row.min, Vec2::new(width / 3.0 - space::S2, height));
+        let tap = Rect::from_min_max(Pos2::new(on.right() + space::S4, row.top()), row.max);
+        (on, tap)
+    } else {
+        let mut row = || {
+            ui.allocate_exact_size(Vec2::new(width, height), Sense::hover())
+                .0
+        };
+        (row(), row())
+    };
     let id = lower.id;
-    if toggle_at(
+    if send.is_none() {
+        // No send yet: one clear way to add it, in the place of On; while
+        // its request waits, "Adding…". The fader does nothing until the
+        // send exists.
+        let adding = adding_send(cx.mirror, from, to);
+        let label = if adding { ADDING } else { ADD_SEND };
+        if toggle_at(
+            ui,
+            on_rect,
+            id.with("send-add"),
+            label,
+            cx.online && !adding,
+            false,
+            Token::Text,
+        )
+        .on_hover_text(format!("Add a send to {} at Off", bus.name))
+        .clicked()
+        {
+            add_send(cx, show, from, to);
+        }
+    } else if toggle_at(
         ui,
         on_rect,
         id.with("send-on"),
@@ -1223,20 +1417,25 @@ fn send_controls(
     {
         press_send_on(cx, show, from, to, !on);
     }
-    if toggle_at(
+    let picked = usize::from(!pre);
+    if segmented_at(
         ui,
-        pre_rect,
-        id.with("send-pre"),
-        "Pre",
-        enabled,
-        pre,
-        Token::Info,
+        tap_rect,
+        id.with("send-tap"),
+        ["Pre", "Post"],
+        picked,
+        enabled && cx.mirror.access().allows_param(&target(SendParam::Tap)),
+        Token::Accent,
     )
-    .clicked()
+    .is_some()
     {
         cx.set(target(SendParam::Tap), ParamValue::Tap(tap));
     }
+    // Remove is not a show-time control: in touch mode or a short window it
+    // is on the strip page, and the send fader keeps the room.
     if !lower.narrow
+        && Density::of(ui.ctx()) == Density::Mouse
+        && !short(ui.ctx())
         && two_step(
             ui,
             &mut cx.view.armed,
@@ -1251,48 +1450,58 @@ fn send_controls(
     if matches!(
         bus.format,
         lambda_model::BusFormat::Stereo | lambda_model::BusFormat::Lcr
-    ) && let Some(value) = inline_slider(
-        ui,
-        lower.id.with("send-pan"),
-        "Send pan",
-        send.map_or(0.0, |send| send.pan),
-        Scale::PAN,
-        0.0,
-        enabled,
-    ) {
+    ) && lower.pan_fits(ui)
+        && let Some(value) = inline_slider(
+            ui,
+            lower.id.with("send-pan"),
+            "Send pan",
+            send.map_or(0.0, |send| send.pan),
+            Scale::PAN,
+            0.0,
+            enabled,
+        )
+    {
         cx.set(target(SendParam::Pan), ParamValue::Number(value));
     }
-    if let Some(send) = &send {
+    // In a short window the send's LCR share or surround position is on
+    // the strip page only: the send fader keeps the room.
+    if let Some(send) = &send
+        && !short(ui.ctx())
+    {
         crate::screens::surround::send_controls(ui, cx, show, from, send);
     }
-    let (shown, moved) = send_fader(ui, cx, lower, bus, from, send, colour);
+    let (shown, moved) = send_fader(ui, cx, lower, send, colour, bus);
     let label = if send.is_some() { "send" } else { "no send" };
-    let typed = footer(ui, cx, show, view.strip, lower, label, shown);
-    if let Some((db, gang)) = fader_move(moved, typed) {
+    let exists = send.is_some();
+    let inert = (!exists).then_some(PRESS_SEND);
+    let typed = footer(ui, cx, show, view.strip, lower, label, (shown, inert));
+    if let Some((db, gang)) = fader_move(moved, typed).filter(|_| exists) {
         move_fader(cx, show, Bound::Send { from, to }, db, gang);
     }
 }
 
-/// The fader of the send from `from` to `bus`: its level, the level of a
-/// [`SendDraft`] while the send is on its way, or an outline at the bottom.
-/// Returns the level to show, and the new level while the operator moves
-/// it.
+/// The fader of a send into `bus`: its level, or while the send does not
+/// exist an inert outline at the bottom. Its meter is the strip's signal at
+/// the send's tap: the pre-fader meter for a pre-fader send. Returns the level to
+/// show, and the new level while the operator moves it.
 fn send_fader(
     ui: &Ui,
     cx: &mut Cx<'_>,
     lower: &Lower,
-    bus: &Bus,
-    from: StripRef,
     send: Option<BusSend>,
     colour: Color32,
+    bus: &lambda_model::Bus,
 ) -> (f32, Option<f32>) {
-    let draft = send_draft(cx.view, from, bus.id);
-    let (value, look) = match (send, draft) {
-        (Some(send), _) => (send.level_db, FaderLook::Send(colour)),
-        (None, Some(draft)) => (draft.level_db, FaderLook::NoSend(colour)),
-        (None, None) => (f32::NEG_INFINITY, FaderLook::NoSend(colour)),
+    let pre = send.map_or(bus.preset.default_tap(), |send| send.tap) == Tap::PreFader;
+    let (value, look) = match send {
+        Some(send) => (
+            send.level_db,
+            FaderLook::Send(colour, send_meter_note(bus, send.tap)),
+        ),
+        None => (f32::NEG_INFINITY, FaderLook::Absent(colour, PRESS_SEND)),
     };
     let area = lower.fader_area(ui, cx);
+    report_travel(ui.ctx(), area.height() - lower.folded);
     fader(
         ui,
         cx,
@@ -1300,7 +1509,8 @@ fn send_fader(
         area,
         value,
         look,
-        lower.post,
+        if pre { lower.pre } else { lower.post },
+        None,
     )
 }
 
@@ -1346,7 +1556,10 @@ fn out_of_mix(
 /// A channel's input chip (which opens the input picker) and its source
 /// side; a bus's width.
 fn chips(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: &StripView<'_>) {
-    let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), CHIP), Sense::hover());
+    // In touch mode the row is a touch target high, the chips in its middle.
+    let height = Density::of(ui.ctx()).row().max(CHIP);
+    let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
+    let row = Rect::from_center_size(row.center(), Vec2::new(row.width(), CHIP));
     let id = ui.id().with(("strip-chips", view.strip));
     let channel = match view.strip {
         StripRef::Channel(channel) => show.channel(channel).ok(),
@@ -1358,45 +1571,105 @@ fn chips(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: &StripView<'_>) {
         chip_at(ui, rect, id, text, ChipTone::Quiet, false);
         return;
     };
-    let missing = if row.width() < NARROW - space::S16 {
-        "None"
-    } else {
+    let side = match channel.source {
+        SourceSide::A => "A",
+        SourceSide::B => "B",
+    };
+    let ganged = show.gang_of(channel.id).is_some();
+    // In touch mode the mark's target is wider than its `G`: the gap keeps
+    // it off the input chip's target.
+    let g = chip_width(ui, "G");
+    let target = Density::of(ui.ctx()).hit(Rect::from_min_size(Pos2::ZERO, Vec2::new(g, CHIP)));
+    let pad = (target.width() - g) / 2.0;
+    let gang_least = if ganged { g + space::S4 + pad } else { 0.0 };
+    // The source side (a channel on B always says so) and the gang mark
+    // keep their room; the input takes what is left.
+    let room = row.width() - space::S4 - chip_width(ui, side) - gang_least;
+    // "No input" where it fits, else "None".
+    let missing = if chip_width(ui, "No input") <= room {
         "No input"
+    } else {
+        "None"
     };
     let (text, tone) = input_label(show, channel).map_or_else(
         || (missing.to_owned(), ChipTone::Warn),
         |label| (label, ChipTone::Neutral),
     );
+    // Shorter before cut, as the Patch matrix heads its columns: `In 8–9`
+    // reads `8–9`, `Play 3` reads `P3`, then `3`.
+    let full = text.clone();
+    let text = match text.split_once(' ') {
+        Some((word, number)) if chip_width(ui, &text) > room && tone == ChipTone::Neutral => {
+            let short = format!("{}{number}", word.chars().next().unwrap_or_default());
+            if word != "In" && chip_width(ui, &short) <= room {
+                short
+            } else {
+                number.to_owned()
+            }
+        }
+        _ => text,
+    };
+    // Before the input is cut, the gap before the gang mark gives its room
+    // (the side chip still keeps the two targets apart), then the side chip,
+    // which is then not drawn. The gang mark keeps its own room.
+    let width = chip_width(ui, &text);
+    let gap = if ganged { pad } else { 0.0 };
+    let (pad, borrowed, room) = if width <= room {
+        (pad, false, room)
+    } else if width <= room + gap {
+        (0.0, false, room + gap)
+    } else {
+        (pad, true, room + space::S4 + chip_width(ui, side))
+    };
+    // Without its side chip, a channel on B says so in the input chip:
+    // `6 B`, or `6B` where the space does not fit.
+    let text = if borrowed && channel.source == SourceSide::B {
+        let spaced = format!("{text} B");
+        if chip_width(ui, &spaced) <= room {
+            spaced
+        } else {
+            format!("{text}B")
+        }
+    } else {
+        text
+    };
     let rect = Rect::from_min_size(
         row.min,
-        Vec2::new(chip_width(ui, &text).min(row.width()), CHIP),
+        Vec2::new(chip_width(ui, &text).min(room.max(0.0)), CHIP),
     );
     let response = chip_at(ui, rect, id.with("input"), &text, tone, cx.online)
-        .on_hover_text("The input of the active source");
+        .on_hover_text(format!("{full}: the input of the active source, {side}"));
     if response.clicked() {
         cx.view.overlay = Some((
             Overlay::InputPicker(channel.id, channel.source),
             response.rect.left_bottom(),
         ));
     }
-    let side = match channel.source {
-        SourceSide::A => "A",
-        SourceSide::B => "B",
-    };
     let side_rect = Rect::from_min_size(
         Pos2::new(rect.right() + space::S4, row.top()),
         Vec2::new(chip_width(ui, side), CHIP),
     );
-    if side_rect.right() <= row.right() {
+    let side_shows = !borrowed && side_rect.right() <= row.right();
+    if side_shows {
         chip_at(ui, side_rect, id.with("side"), side, ChipTone::Quiet, false)
             .on_hover_text("The active source");
+    }
+    let after = if side_shows {
+        side_rect.right()
+    } else {
+        rect.right()
+    };
+    let gang = Rect::from_min_max(Pos2::new(after + space::S4 + pad, row.top()), row.max);
+    if ganged && gang.width() >= g {
+        crate::screens::gang::mark(ui, cx, show, channel.id, gang, id);
     }
 }
 
 /// `in` and a horizontal segmented meter of the input tap. A channel
 /// whose input has a remote preamp reads its gain at the right, in dB
-/// (faint while the device is offline).
-fn input_meter(ui: &mut Ui, cx: &Cx<'_>, show: &Show, strip: StripRef, input: &[Peak]) {
+/// (faint while the device is offline); a click, a tap or Enter on it
+/// opens the channel's preamp popover.
+fn input_meter(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, input: &[Peak]) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), LINE), Sense::hover());
     let label = paint_text(
         ui,
@@ -1411,24 +1684,38 @@ fn input_meter(ui: &mut Ui, cx: &Cx<'_>, show: &Show, strip: StripRef, input: &[
         StripRef::Channel(id) => show.channel(id).ok(),
         StripRef::Bus(_) => None,
     };
-    let gain = channel.and_then(|channel| crate::screens::preamp::readout(cx, show, channel));
-    let right = gain.map_or(rect.right(), |(gain, online)| {
-        let token = if online { Token::Dim } else { Token::Faint };
+    let gain = channel.and_then(|channel| {
+        crate::screens::preamp::readout(cx, show, channel).map(|readout| (channel.id, readout))
+    });
+    let right = gain.map_or(rect.right(), |(channel, readout)| {
+        let id = ui.id().with(("preamp-gain", strip));
+        // The hit area is the whole line's height, wider than the digits.
+        let width = galley(ui, &readout.text, Role::Mono, Token::Dim, f32::INFINITY)
+            .size()
+            .x;
+        let target = Rect::from_min_max(
+            Pos2::new(rect.right() - width - space::S8, rect.top()),
+            rect.max,
+        );
+        let response = ui.interact(Density::of(ui.ctx()).hit(target), id, Sense::click());
+        let token = match (response.hovered(), readout.online) {
+            (true, _) => Token::Text,
+            (false, true) => Token::Dim,
+            (false, false) => Token::Faint,
+        };
         let reading = paint_text(
             ui,
             rect.right_center(),
             Align2::RIGHT_CENTER,
-            &gain,
+            &readout.text,
             Role::Mono,
             token,
             f32::INFINITY,
         );
-        ui.interact(
-            reading,
-            ui.id().with(("preamp-gain", strip)),
-            Sense::hover(),
-        )
-        .on_hover_text("Preamp gain, dB");
+        focus_outline(ui, &response, target);
+        if response.on_hover_text(readout.hover).clicked() {
+            cx.view.overlay = Some((Overlay::Preamp(channel), target.left_bottom()));
+        }
         reading.left() - space::S4
     });
     let meter = Rect::from_min_max(
@@ -1443,11 +1730,26 @@ fn input_meter(ui: &mut Ui, cx: &Cx<'_>, show: &Show, strip: StripRef, input: &[
 /// press opens the insert menu; a filled slot drags onto another slot
 /// ([`inserts::gestures`]).
 fn slots(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: &StripView<'_>) {
+    if Density::of(ui.ctx()) == Density::Touch || short(ui.ctx()) {
+        insert_summary(ui, cx, show, view);
+        return;
+    }
     let first_empty = view.inserts.iter().position(Option::is_none);
     let width = ui.available_width();
+    // The used positions, then the first free one ("+ FX"); the mixer gives
+    // every column of the screen the same row count (`slot_rows`), so the
+    // controls under the slots line up.
+    let rows = ui
+        .data(|data| data.get_temp::<usize>(slot_rows_key()))
+        .unwrap_or(view.inserts.len());
+    let shown: Vec<(u8, &Option<FxId>)> = (0u8..)
+        .zip(view.inserts)
+        .filter(|(index, position)| position.is_some() || Some(usize::from(*index)) == first_empty)
+        .collect();
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = space::S2;
-        for (index, position) in (0u8..).zip(view.inserts) {
+        let blank = rows.saturating_sub(shown.len());
+        for (index, position) in shown {
             let (state, instance) = SlotState::of(cx, show, view.strip, *position, index);
             let slot = InsertSlot {
                 strip: view.strip,
@@ -1493,7 +1795,258 @@ fn slots(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: &StripView<'_>) {
                 cx.view.overlay = Some((Overlay::FxPicker(slot), response.rect.left_bottom()));
             }
         }
+        // Rows that this strip does not need keep the columns aligned.
+        for _ in 0..blank {
+            ui.allocate_exact_size(Vec2::new(width, SLOT), Sense::hover());
+        }
     });
+}
+
+/// The egui memory key of the insert row count of the mixer's columns in
+/// this frame ([`slot_rows`]).
+pub fn slot_rows_key() -> Id {
+    Id::new("mixer-slot-rows")
+}
+
+/// The insert rows of every column of `strips` (the columns that show): the
+/// most FX of one of them, plus one for "+ FX", at least three and at most
+/// the insert positions.
+pub fn slot_rows(show: &Show, strips: &[StripRef]) -> usize {
+    let used = (strips.iter())
+        .filter_map(|strip| show.strip(*strip).ok())
+        .map(|strip| strip.inserts().iter().flatten().count())
+        .max()
+        .unwrap_or(0);
+    (used + 1).clamp(3, usize::from(lambda_model::STRIP_INSERTS))
+}
+
+/// True when the mixer's columns fold, with a mouse ([`decide_fold`]): they
+/// give the fader the room that the insert slots would take (one summary
+/// row, as in touch mode), and in a mix also the input meter, Remove and
+/// the LCR share or surround position.
+fn short(ctx: &egui::Context) -> bool {
+    Density::of(ctx) == Density::Mouse
+        && ctx.data(|data| data.get_temp::<bool>(fold_key()).unwrap_or(false))
+}
+
+/// The fader travel that every column keeps unfolded; under it the columns
+/// fold ([`decide_fold`]).
+pub const LEAST_TRAVEL: f32 = 250.0;
+
+/// The egui memory key of this frame's fold ([`short`]).
+fn fold_key() -> Id {
+    Id::new("mixer-fold")
+}
+
+/// The egui memory key of the least fader travel that the columns of this
+/// frame would have unfolded ([`report_travel`]).
+fn travel_key() -> Id {
+    Id::new("mixer-unfolded-travel")
+}
+
+/// Takes `travel`, a column's fader travel as it would be unfolded, into
+/// the least of this frame.
+fn report_travel(ctx: &egui::Context, travel: f32) {
+    ctx.data_mut(|data| {
+        let least = data.get_temp_mut_or(travel_key(), f32::INFINITY);
+        *least = least.min(travel);
+    });
+}
+
+/// Decides, once per frame before the mixer's columns draw, whether they
+/// fold: when a fader of the last frame would have less than
+/// [`LEAST_TRAVEL`] unfolded. A folded column reports its travel less at
+/// least the height that it folded away, never more than it would have
+/// unfolded, so a fold holds until the room is there: the decision does
+/// not flip from frame to frame.
+pub fn decide_fold(ctx: &egui::Context) {
+    let (least, fold) = ctx.data_mut(|data| {
+        (
+            data.remove_temp::<f32>(travel_key()),
+            data.get_temp::<bool>(fold_key()).unwrap_or(false),
+        )
+    });
+    let next = least.map_or(fold, |least| least < LEAST_TRAVEL);
+    if next != fold {
+        ctx.data_mut(|data| data.insert_temp(fold_key(), next));
+        ctx.request_repaint();
+    }
+}
+
+/// At least the height that the short layout took out of a column over its
+/// fader ([`short`]): the insert slots over their summary row; in a mix
+/// the input meter, the loudness lines of a bus, all the slots, Remove and
+/// the LCR share (a surround position counts as all the room, so its fold
+/// holds). Zero while the columns do not fold.
+fn folded_height(
+    ctx: &egui::Context,
+    show: &Show,
+    in_mix: bool,
+    role: MixRole,
+    narrow: bool,
+    strip: StripRef,
+) -> f32 {
+    if !short(ctx) {
+        return 0.0;
+    }
+    let row = LINE + space::S6;
+    let rows = ctx
+        .data(|data| data.get_temp::<usize>(slot_rows_key()))
+        .unwrap_or(usize::from(lambda_model::STRIP_INSERTS));
+    #[allow(clippy::cast_precision_loss, reason = "at most eight rows")]
+    let slots = rows as f32 * SLOT + rows.saturating_sub(1) as f32 * space::S2;
+    if !in_mix {
+        return slots - Density::Mouse.row();
+    }
+    let bus = if matches!(strip, StripRef::Bus(_)) {
+        2.0 * row
+    } else {
+        0.0
+    };
+    let send = match role {
+        MixRole::Send { from, to } => {
+            let remove = if narrow {
+                0.0
+            } else {
+                LINE + space::S4 + space::S6
+            };
+            let place = match show.bus(to).map(|bus| bus.format) {
+                Ok(format) if !format.is_surround() || find_send(show, from, to).is_none() => 0.0,
+                Ok(lambda_model::BusFormat::Lcr) => 3.0 * row,
+                _ => f32::INFINITY,
+            };
+            remove + place
+        }
+        MixRole::Own | MixRole::Out => 0.0,
+    };
+    row + bus + slots + space::S6 + send
+}
+
+/// In touch mode or a short window ([`short`]), the eight insert slots of a column fold to one row of
+/// touch height, so a finger does not hit a slot by mistake: the count of
+/// FX (`3 FX`), or the first state that needs a word (Rejected, Missing,
+/// Fallback, No runtime) beside its dot, or "+ Add FX" with none. A tap
+/// opens the strip page at the first FX (the strip page's blocks are the
+/// touch targets of each insert), or with none the FX picker.
+fn insert_summary(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: &StripView<'_>) {
+    let height = Density::of(ui.ctx()).row();
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
+    let states: Vec<SlotState> = (0u8..)
+        .zip(view.inserts)
+        .map(|(index, position)| SlotState::of(cx, show, view.strip, *position, index).0)
+        .collect();
+    let first = view.inserts.iter().position(Option::is_some);
+    let count = view.inserts.iter().flatten().count();
+    let state = if first.is_some() {
+        SlotState::Ready
+    } else {
+        SlotState::Empty
+    };
+    slot_background(ui, rect, state, response.hovered(), cx.online);
+    let left = rect.left() + space::S8;
+    let width = rect.width() - space::S16;
+    let fault = states.iter().find(|state| {
+        matches!(
+            state,
+            SlotState::Rejected | SlotState::Missing | SlotState::Fallback | SlotState::NoRuntime
+        )
+    });
+    if let Some(fault) = fault {
+        let (token, word) = fault.look();
+        paint_state(ui, left, rect.center().y, token, word, token, width);
+    } else {
+        let (text, token) = match count {
+            0 => ("+ Add FX".to_owned(), Token::Faint),
+            count => (format!("{count} FX"), Token::Text),
+        };
+        paint_text(
+            ui,
+            Pos2::new(left, rect.center().y),
+            Align2::LEFT_CENTER,
+            text,
+            Role::Label,
+            token,
+            width,
+        );
+    }
+    focus_outline(ui, &response, rect);
+    let response = response.on_hover_text("The inserts: open them on the strip page");
+    if !response.clicked() || !cx.online && first.is_none() {
+        return;
+    }
+    if let Some(index) = first {
+        cx.view.select(view.strip);
+        cx.view.insert = u8::try_from(index).ok();
+        cx.view.screen = Screen::Strip;
+    } else {
+        let slot = InsertSlot {
+            strip: view.strip,
+            index: 0,
+        };
+        cx.view.overlay = Some((Overlay::FxPicker(slot), rect.left_bottom()));
+    }
+}
+
+/// The right end of an insert slot in `rect`, whose name starts at
+/// `left`: the gain reduction or the state dot. Returns where the rest of
+/// the slot ends.
+fn slot_state(
+    ui: &Ui,
+    cx: &Cx<'_>,
+    rect: Rect,
+    left: f32,
+    state: SlotState,
+    instance: Option<&FxInstance>,
+) -> f32 {
+    let mut right = rect.right() - space::S6;
+    // A narrow slot keeps the name whole: a running FX there has no dot
+    // (its name in the text colour says it runs) and no reduction reading
+    // when the short name and the reading do not both fit.
+    let narrow = rect.width() < NARROW;
+    let short_fits = |room: f32| {
+        instance.is_some_and(|fx| {
+            let label = fx_label(ui, fx, Role::Label, 0.0);
+            galley(ui, label, Role::Label, Token::Text, f32::INFINITY)
+                .size()
+                .x
+                <= room
+        })
+    };
+    let reading = instance
+        .and_then(|fx| reduction(cx, fx))
+        .filter(|_| state == SlotState::Ready)
+        .map(|db| format!("-{db:.0}"))
+        .filter(|words| {
+            let width = galley(
+                ui,
+                words.as_str(),
+                Role::MonoSmall,
+                Token::Dim,
+                f32::INFINITY,
+            );
+            !narrow || short_fits(right - left - width.size().x - space::S4)
+        });
+    if let Some(words) = reading {
+        right = paint_text(
+            ui,
+            Pos2::new(right, rect.center().y),
+            Align2::RIGHT_CENTER,
+            words,
+            Role::MonoSmall,
+            Token::Dim,
+            f32::INFINITY,
+        )
+        .left()
+            - space::S4;
+    } else if (instance.is_some() && !(narrow && state == SlotState::Ready))
+        || matches!(state, SlotState::Rejected | SlotState::Missing)
+    {
+        let (token, _) = state.look();
+        dot(ui, Pos2::new(right - 3.0, rect.center().y), token);
+        right -= 3.0 * 2.0 + space::S4;
+    }
+    right
 }
 
 /// Paints one insert slot: the position number, the FX name, and at the
@@ -1523,25 +2076,7 @@ fn paint_slot(
         f32::INFINITY,
     );
     let left = number.right() + space::S4;
-    let mut right = rect.right() - space::S6;
-    let reading = instance.and_then(|fx| reduction(cx, fx));
-    if let Some(db) = reading.filter(|_| state == SlotState::Ready) {
-        right = paint_text(
-            ui,
-            Pos2::new(right, rect.center().y),
-            Align2::RIGHT_CENTER,
-            format!("-{db:.0}"),
-            Role::MonoSmall,
-            Token::Dim,
-            f32::INFINITY,
-        )
-        .left()
-            - space::S4;
-    } else if instance.is_some() || matches!(state, SlotState::Rejected | SlotState::Missing) {
-        let (token, _) = state.look();
-        dot(ui, Pos2::new(right - 3.0, rect.center().y), token);
-        right -= 3.0 * 2.0 + space::S4;
-    }
+    let mut right = slot_state(ui, cx, rect, left, state, instance);
     if let (Some(fx), Some(show)) = (instance, cx.mirror.show())
         && fx_safe(&show.safes, fx.id)
     {
@@ -1568,7 +2103,7 @@ fn paint_slot(
     }
     let name = match (state, instance) {
         (SlotState::Missing, _) => "Missing".to_owned(),
-        (_, Some(fx)) => fx.name().to_owned(),
+        (_, Some(fx)) => fx_label(ui, fx, Role::Label, right - left).to_owned(),
         (SlotState::Empty | SlotState::Rejected, None) if add && rect.width() < NARROW => {
             "+ FX".to_owned()
         }
@@ -1590,6 +2125,45 @@ fn paint_slot(
         (right - left).max(0.0),
     );
     focus_outline(ui, response, rect);
+}
+
+/// The name of `fx` for a place `width` wide in `role`: its full name
+/// when that fits, else the short name that consoles print on a strip
+/// (`Comp`, `EQ 4`, `HP/LP`). A plug-in keeps its own name.
+pub fn fx_label<'a>(ui: &Ui, fx: &'a FxInstance, role: Role, width: f32) -> &'a str {
+    let full = fx.name();
+    if fx.plugin.is_some() || galley(ui, full, role, Token::Text, f32::INFINITY).size().x <= width {
+        return full;
+    }
+    match fx.kind {
+        FxKind::EqBand => "EQ band",
+        FxKind::HpLp => "HP/LP",
+        FxKind::Eq4 => "EQ 4",
+        FxKind::Eq8 => "EQ 8",
+        FxKind::Compressor => "Comp",
+        FxKind::Gate => "Gate",
+        FxKind::Expander => "Exp",
+        FxKind::DeEsser => "De-ess",
+        FxKind::ToneSaturation => "Tone",
+        FxKind::Reverb => "Reverb",
+        FxKind::Delay => "Delay",
+        FxKind::Plugin => "Plug-in",
+        FxKind::GraphicEq => "GEQ",
+        FxKind::ConsoleEq => "Con EQ",
+        FxKind::DynamicEq => "Dyn EQ",
+        FxKind::Multiband => "MB comp",
+        FxKind::CharacterCompressor => "Char comp",
+        FxKind::DualExpander => "Dual exp",
+        FxKind::TransientShaper => "Transient",
+        FxKind::GatedReverb => "Gate verb",
+        FxKind::Chorus => "Chorus",
+        FxKind::Flanger => "Flanger",
+        FxKind::Phaser => "Phaser",
+        FxKind::PitchShift => "Pitch",
+        FxKind::Rotary => "Rotary",
+        FxKind::BassEnhancer => "Bass enh",
+        FxKind::Limiter => "Limiter",
+    }
 }
 
 /// The background of an insert slot: a dashed outline for an empty
@@ -1659,70 +2233,127 @@ pub fn on_surround_bus(show: &Show, fx: &FxInstance) -> bool {
 }
 
 /// Mute on one row; PFL and AFL on the next, or on a row each in a
-/// narrow column (see [`pair`]).
+/// narrow column (see [`pair`]). PFL and AFL act on this client's cue bus;
+/// while solo in place is armed there, a channel's buttons read "PFL SIP"
+/// and "AFL SIP", because a press mutes the other channels for the
+/// audience.
 fn toggles(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: &StripView<'_>) {
     let width = ui.available_width();
     let id = ui.id().with(("strip-toggles", view.strip));
-    let (mute, _) = ui.allocate_exact_size(Vec2::new(width, ROW), Sense::hover());
-    if toggle_at(
-        ui,
-        mute,
-        id.with("mute"),
-        "Mute",
-        cx.online,
-        view.mute,
-        Token::Warn,
-    )
-    .clicked()
-    {
+    let height = Density::of(ui.ctx()).row();
+    let (mute, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let cue = cx.view.cue;
+    let may = |target| cx.online && cx.mirror.access().allows_param(&target);
+    let (mute_on, solo_on) = (
+        may(base_param(view.strip, Base::Mute)),
+        may(ParamRef::solo(cue, view.strip)),
+    );
+    // A strip that a group or solo in place mutes, and not its own Mute,
+    // says so in its Mute button, in the warn tint: apart from its own
+    // Mute, which fills solid.
+    let caused = mute_cause_words(show, view.strip).filter(|_| !view.mute);
+    let response = match &caused {
+        Some(words) => caused_at(
+            ui,
+            mute,
+            id.with("mute"),
+            &fitting(
+                ui,
+                &[&format!("Muted · {words}"), words],
+                mute.width() - space::S4,
+            ),
+            mute_on,
+            Token::Warn,
+        )
+        .on_hover_text(format!(
+            "{words} mutes this strip. A click sets its own Mute"
+        )),
+        None => toggle_at(
+            ui,
+            mute,
+            id.with("mute"),
+            "Mute",
+            mute_on,
+            view.mute,
+            Token::Warn,
+        ),
+    };
+    if response.clicked() {
         press_mute(cx, show, view.strip.into());
     }
-    let solos = [("PFL", Solo::Pfl), ("AFL", Solo::Afl)];
-    for (rect, (label, solo)) in pair(ui).into_iter().zip(solos) {
-        let on = view.solo == solo;
-        if toggle_at(ui, rect, id.with(label), label, cx.online, on, Token::Info).clicked() {
+    let sip = show.cue_bus(cue).solo_in_place && matches!(view.strip, StripRef::Channel(_));
+    let solos = if sip {
+        [("PFL SIP", Solo::Pfl), ("AFL SIP", Solo::Afl)]
+    } else {
+        [("PFL", Solo::Pfl), ("AFL", Solo::Afl)]
+    };
+    let current = show.solo(cue, view.strip);
+    for (rect, (label, solo)) in pair(ui, [solos[0].0, solos[1].0]).into_iter().zip(solos) {
+        let on = current == solo;
+        let lit = if sip { Token::Fault } else { Token::Info };
+        let response = toggle_at(ui, rect, id.with(label), label, solo_on, on, lit);
+        let response = if sip {
+            response.on_hover_text(format!(
+                "Solo in place on {}: a solo mutes every other channel that is not solo-safe, \
+                 for the audience too",
+                cue.name()
+            ))
+        } else {
+            response.on_hover_text(format!("Solo on {}", cue.name()))
+        };
+        if response.clicked() {
             press_solo(cx, show, view.strip, solo);
         }
     }
 }
 
-/// The places of two switches: the halves of one row, or in a narrow
-/// column a row each, so their words fit.
-fn pair(ui: &mut Ui) -> [Rect; 2] {
+/// The places of two switches labelled `labels`: the halves of one row
+/// when both words fit their half, else a row each.
+fn pair(ui: &mut Ui, labels: [&str; 2]) -> [Rect; 2] {
     let width = ui.available_width();
+    let height = Density::of(ui.ctx()).row();
+    let half = (width - space::S4) / 2.0;
+    let fits = labels.iter().all(|label| {
+        galley(ui, *label, Role::Body, Token::Text, f32::INFINITY)
+            .size()
+            .x
+            + space::S8
+            <= half
+    });
     let mut row = || {
-        ui.allocate_exact_size(Vec2::new(width, ROW), Sense::hover())
+        ui.allocate_exact_size(Vec2::new(width, height), Sense::hover())
             .0
     };
-    if width < NARROW {
+    if !fits {
         return [row(), row()];
     }
     let row = row();
-    let half = Vec2::new((width - space::S4) / 2.0, ROW);
+    let half = Vec2::new((width - space::S4) / 2.0, height);
     [
         Rect::from_min_size(row.min, half),
         Rect::from_min_size(row.min + Vec2::new(half.x + space::S4, 0.0), half),
     ]
 }
 
-/// Fader scale marks: dB and label.
+/// Fader scale marks: dB and label, each with its sign, so a fader mark
+/// never reads as the meter's dBFS beside it.
 const FADER_MARKS: [(f32, &str); 6] = [
-    (10.0, "10"),
+    (10.0, "+10"),
     (0.0, "0"),
-    (-10.0, "10"),
-    (-20.0, "20"),
-    (-40.0, "40"),
-    (-60.0, "60"),
+    (-10.0, "-10"),
+    (-20.0, "-20"),
+    (-40.0, "-40"),
+    (-60.0, "-60"),
 ];
 
-/// Meter scale marks: dBFS and label. The meter is linear in dBFS, so it
-/// has its own scale.
+/// Meter scale marks: dBFS and label, signed as the fader's. The meter is
+/// linear in dBFS, so it has its own scale.
 const METER_MARKS: [(f32, &str); 5] = [
     (0.0, "0"),
-    (-6.0, "6"),
-    (-12.0, "12"),
-    (-20.0, "20"),
-    (-40.0, "40"),
+    (-6.0, "-6"),
+    (-12.0, "-12"),
+    (-20.0, "-20"),
+    (-40.0, "-40"),
 ];
 
 /// How a fader draws its thumb.
@@ -1730,20 +2361,37 @@ const METER_MARKS: [(f32, &str); 5] = [
 pub enum FaderLook {
     /// A strip fader or the cue level: a light thumb.
     Plain,
-    /// A send level in mix mode: a thumb in the mix's colour.
-    Send(Color32),
-    /// A send that does not exist: an outlined thumb in the mix's colour.
-    /// The first move adds the send; a double-click or a modifier click
-    /// does not reset it.
-    NoSend(Color32),
+    /// A send level in mix mode: a thumb in the mix's colour, and the
+    /// meter's word when it is not at the send's tap ([`send_meter_note`]).
+    Send(Color32, Option<&'static str>),
+    /// A send that does not exist: an outlined thumb that takes no pointer,
+    /// with its hover ([`PRESS_SEND`] on a strip).
+    Absent(Color32, &'static str),
+}
+
+/// The word on a send's meter when the meter stream has no meter at the
+/// send's tap: a pre-fader send into a bus that takes it before the inserts
+/// shows the pre-fader meter, which is after them.
+pub fn send_meter_note(bus: &lambda_model::Bus, tap: Tap) -> Option<&'static str> {
+    (tap == Tap::PreFader && bus.pre_point == lambda_model::PreFaderPoint::BeforeInserts)
+        .then_some("Meter: after the inserts")
 }
 
 /// A vertical fader in `area` with its scale at the left and a segmented
 /// meter of `peaks` at the right, with the meter's dBFS scale beside it
-/// (no meter when `peaks` is empty). Drag moves it (Shift: finely); a
-/// double-click, or Ctrl-click (Cmd-click on macOS), sets 0 dB. Offline, it
-/// is faint and does not react. Returns the level to show, and the new
-/// level while the operator moves it.
+/// (no meter when `peaks` is empty). A drag moves it relative to its level,
+/// finely with Shift or with the finger away from the fader at the side
+/// ([`drag_speed`]). Each fader follows its own touch ([`touch_drag`]), so
+/// several move at once. Ctrl-click (Cmd-click on macOS) sets 0 dB; a
+/// double-click does not, so two quick taps cannot send a strip at Off to
+/// unity. Offline, it is faint and does not react. A drag stops at
+/// `lowest`, when given. Returns the level to show, and the new level while
+/// the operator moves it.
+#[allow(clippy::too_many_lines, reason = "one fader: its look and its input")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one fader's place, value and look"
+)]
 pub fn fader(
     ui: &Ui,
     cx: &Cx<'_>,
@@ -1752,14 +2400,21 @@ pub fn fader(
     value: f32,
     look: FaderLook,
     peaks: &[Peak],
+    lowest: Option<f32>,
 ) -> (f32, Option<f32>) {
     let scale = Scale::FADER;
-    let enabled = cx.online;
+    // While its level is being typed, the fader waits: Reset and the field
+    // sit over its foot.
+    let absent = matches!(look, FaderLook::Absent(..));
+    let enabled = cx.online && !absent && !typing_open(ui.ctx(), id.with("typed"));
     // A surround bus: a narrow bar per channel, 2 px and a 1 px gap.
     #[allow(clippy::cast_precision_loss, reason = "at most 12 channels")]
+    // A narrow column keeps room for the fader's marks: a stereo meter is
+    // two 4 px bars there.
     let meter_width = match peaks.len() {
         0 => 0.0,
         1 => 6.0,
+        2 if area.width() < 64.0 => 8.0,
         2 => 14.0,
         n => n as f32 * 3.0 - 1.0,
     };
@@ -1776,36 +2431,62 @@ pub fn fader(
     } else {
         Sense::hover()
     };
-    let response = ui.interact(travel, id, sense);
+    let mut response = ui.interact(travel, id, sense);
+    if let FaderLook::Absent(_, hint) = look {
+        response = response.on_hover_text(hint);
+    }
+    let touch = touch_drag(ui, id, travel, enabled);
     // The drag keeps a position, not a level, so it can leave "Off".
-    let position = drag_position(ui, &response, id, scale.position(value));
+    let position = match touch {
+        Some(_) => ui
+            .data(|data| data.get_temp::<f32>(id))
+            .unwrap_or_else(|| scale.position(value)),
+        None => drag_position(ui, &response, id, scale.position(value)),
+    };
     let shown = scale.value(position);
     let y_for = |db: f32| travel.bottom() - scale.position(db) * travel.height();
     // A narrow travel has no room for the scale: the track goes in the
     // middle and the marks lose their labels.
-    let labelled = travel.width() >= 48.0;
+    // A narrow travel keeps three marks (the top, 0 and -20) close to the
+    // track; a very narrow one keeps the 0 line only.
+    // A compact fader has a narrower thumb, so its marks stay clear of it.
+    let labelled = travel.width() >= 52.0;
+    let compact = !labelled && travel.width() >= 34.0;
+    let thumb_width = if compact { 14.0 } else { 24.0 };
     let track_x = if labelled {
-        travel.left() + 30.0
+        travel.left() + 34.0
+    } else if compact {
+        travel.left() + 25.0
     } else {
         travel.center().x
     };
+    let label_x = if labelled {
+        track_x - space::S16
+    } else {
+        track_x - thumb_width / 2.0 - 1.0
+    };
+    let marks = FADER_MARKS
+        .into_iter()
+        .filter(|(db, _)| labelled || (compact && [10.0, 0.0, -20.0].contains(db)));
     let painter = ui.painter();
-    for (db, label) in FADER_MARKS.into_iter().filter(|_| labelled) {
+    for (db, label) in marks {
         let y = y_for(db);
         paint_text(
             ui,
-            Pos2::new(track_x - space::S16, y),
+            Pos2::new(label_x, y),
             Align2::RIGHT_CENTER,
             label,
             Role::MonoSmall,
             if db == 0.0 { Token::Text } else { Token::Dim },
             f32::INFINITY,
         );
-        painter.hline(
-            track_x - space::S12..=track_x - space::S8 - HAIRLINE,
-            y,
-            Token::Faint.hairline(),
-        );
+        if labelled {
+            painter.hline(
+                track_x - space::S12..=track_x - space::S8 - HAIRLINE,
+                y,
+                Token::Faint.hairline(),
+            );
+        }
     }
     painter.rect_filled(
         Rect::from_center_size(
@@ -1820,29 +2501,51 @@ pub fn fader(
         y_for(0.0),
         Token::Faint.hairline(),
     );
-    let thumb = Rect::from_center_size(Pos2::new(track_x, y_for(shown)), Vec2::new(24.0, 10.0));
-    paint_thumb(ui, thumb, look, enabled);
+    let thumb = Rect::from_center_size(
+        Pos2::new(track_x, y_for(shown)),
+        Vec2::new(thumb_width, 10.0),
+    );
+    // Offline, an absent send's thumb is faint as every other.
+    paint_thumb(ui, thumb, look, enabled || (absent && cx.online));
     if !peaks.is_empty() {
         vertical_meter(ui, meter, peaks, cx.now, cx.online);
+        if let FaderLook::Send(_, Some(note)) = look {
+            ui.interact(meter, id.with("meter"), Sense::hover())
+                .on_hover_text(note)
+                .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, true, note));
+        }
         if travel.width() >= 58.0 {
             meter_scale(ui, meter);
         }
     }
     focus_outline(ui, &response, travel);
     response.widget_info(|| egui::WidgetInfo::slider(enabled, f64::from(shown), "Fader"));
-    let (command, fine) = ui.input(|input| (input.modifiers.command, input.modifiers.shift));
-    let resets = !matches!(look, FaderLook::NoSend(_));
-    let reset = response.double_clicked() || (response.clicked() && command);
-    let new = if reset && resets {
+    let (command, shift) = ui.input(|input| (input.modifiers.command, input.modifiers.shift));
+    let resets = !matches!(look, FaderLook::Absent(..));
+    // The finger's distance from the travel at the side, and its travel.
+    let moved = match touch {
+        Some(touch) => Some((touch.at, touch.delta)),
+        None if response.dragged() => response
+            .interact_pointer_pos()
+            .map(|at| (at, response.drag_delta())),
+        None => None,
+    };
+    let new = if touch.is_none() && resets && command && response.clicked() {
         Some(scale.position(0.0))
-    } else if response.dragged() {
-        let fine = if fine { 0.1 } else { 1.0 };
-        let delta = -response.drag_delta().y / travel.height() * fine;
-        Some((position + delta).clamp(0.0, 1.0))
+    } else if let Some((at, delta)) = moved.filter(|_| travel.height() > 0.0) {
+        let away = (at.x - travel.center().x).abs() - travel.width() / 2.0;
+        let delta = -delta.y / travel.height() * drag_speed(away, shift);
+        let bottom = lowest.map_or(0.0, |db| scale.position(db));
+        Some((position + delta).clamp(bottom.min(position), 1.0))
     } else {
         None
     };
-    keep_drag(ui, &response, id, new);
+    match touch {
+        Some(_) => {
+            ui.data_mut(|data| data.insert_temp(id, new.unwrap_or(position)));
+        }
+        None => keep_drag(ui, &response, id, new),
+    }
     match new.map(|position| scale.value(position)) {
         Some(db) if db.total_cmp(&shown).is_ne() => (db, Some(db)),
         _ => (shown, None),
@@ -1855,10 +2558,16 @@ fn paint_thumb(ui: &Ui, thumb: Rect, look: FaderLook, enabled: bool) {
     let colour = match (enabled, look) {
         (false, _) => Token::Faint.color(),
         (true, FaderLook::Plain) => Token::Text.color(),
-        (true, FaderLook::Send(colour) | FaderLook::NoSend(colour)) => colour,
+        // A bus in the default dark grey: a thumb that reads on the dark.
+        (true, FaderLook::Send(colour, _) | FaderLook::Absent(colour, _))
+            if colour.r().max(colour.g()).max(colour.b()) < 0x90 =>
+        {
+            Token::Text.color()
+        }
+        (true, FaderLook::Send(colour, _) | FaderLook::Absent(colour, _)) => colour,
     };
     let corner = egui::CornerRadius::same(3);
-    if let FaderLook::NoSend(_) = look {
+    if let FaderLook::Absent(..) = look {
         painter.rect_filled(thumb, corner, Token::Base.color());
         painter.rect_stroke(
             thumb,

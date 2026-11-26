@@ -8,8 +8,8 @@
 use std::num::NonZeroU16;
 
 use lambda_model::{
-    Channel, ChannelId, ClockSource, GroupSet, PacketTime, ParamGroup, PtpDomain, RecallScope,
-    SceneId, ScopeRule, ShowId, SourceSide, StripSet,
+    Channel, ChannelId, ClockSource, CueId, GroupSet, PacketTime, ParamGroup, PtpDomain,
+    RecallScope, SceneId, ScopeRule, ShowId, SourceSide, StripSet,
 };
 use lambda_model::{Scene, ScenePointers};
 use lambda_protocol::{Chunk, ProtocolVersion, SceneRequest, Transaction};
@@ -593,14 +593,15 @@ fn recall_fixture() -> (Show, SceneId, ChannelId, ChannelId) {
     let second_id = second.id;
     show.channels.extend([first, second]);
     let id = SceneId::generate();
-    let mut scene = Scene::capture(
-        &show,
-        id,
-        1,
-        "Scene",
-        Ramp::from_ms(1000).unwrap(),
-        RecallScope::everything(),
-    );
+    let mut scene = show
+        .capture_scene(
+            id,
+            1,
+            "Scene",
+            Ramp::from_ms(1000).unwrap(),
+            RecallScope::everything(),
+        )
+        .unwrap();
     scene.scope = RecallScope(vec![ScopeRule {
         strips: StripSet::All,
         groups: GroupSet::EMPTY
@@ -718,19 +719,22 @@ fn later_sets_replace_waiting_values_and_cancel_deferred_recall_switches() {
     let mut show = empty_show();
     let mut ch = channel("One");
     let id = ch.id;
-    let scene = Scene::capture(
-        &show_with_channel(ch.clone()),
-        SceneId::generate(),
-        1,
-        "Scene",
-        Ramp::from_ms(1000).unwrap(),
-        RecallScope::everything(),
-    );
+    let mut captured = show_with_channel(ch.clone());
+    let scene = captured
+        .capture_scene(
+            SceneId::generate(),
+            1,
+            "Scene",
+            Ramp::from_ms(1000).unwrap(),
+            RecallScope::everything(),
+        )
+        .unwrap();
     let scene_id = scene.id;
     ch.mute = true;
     ch.fader_db = -20.0;
     show.channels.push(ch);
     show.scenes.push(scene);
+    show.scene_data = captured.scene_data;
     let mut engine = engine(show, 8);
     fill_params(&mut engine.control);
     request(
@@ -790,24 +794,26 @@ fn later_recalls_use_in_flight_values_and_commit_matching_intermediate_targets()
     for (second_target, halfway) in [(0.0, -5.0), (-10.0, -10.0)] {
         let mut show = show_with_channel(channel("One"));
         let target = ParamRef::Channel(show.channels[0].id, ChannelParam::Fader);
-        let first = Scene::capture(
-            &show,
-            SceneId::generate(),
-            1,
-            "Zero",
-            Ramp::from_ms(1000).unwrap(),
-            RecallScope::everything(),
-        );
+        let first = show
+            .capture_scene(
+                SceneId::generate(),
+                1,
+                "Zero",
+                Ramp::from_ms(1000).unwrap(),
+                RecallScope::everything(),
+            )
+            .unwrap();
         let first_id = first.id;
         show.channels[0].fader_db = second_target;
-        let second = Scene::capture(
-            &show,
-            SceneId::generate(),
-            2,
-            "Second",
-            Ramp::from_ms(1000).unwrap(),
-            RecallScope::everything(),
-        );
+        let second = show
+            .capture_scene(
+                SceneId::generate(),
+                2,
+                "Second",
+                Ramp::from_ms(1000).unwrap(),
+                RecallScope::everything(),
+            )
+            .unwrap();
         let second_id = second.id;
         show.scenes.extend([first, second]);
         show.channels[0].fader_db = -20.0;
@@ -864,11 +870,14 @@ fn plan_ring_backpressure_preserves_order_and_retries_without_losing_commits() {
     }
     assert_eq!(engine.control.pending_plans.len(), 3);
     let newest = engine.control.plans.back().unwrap().id();
+    // The generator has a slot in every plan; a cue bus only with an output.
+    let level = ParamRef::Generator(lambda_model::GeneratorParam::Level);
     request(
         &mut engine.control,
-        Request::Set(vec![set(ParamRef::CueLevel, ParamValue::Number(-6.0))]),
+        Request::Set(vec![set(level, ParamValue::Number(-30.0))]),
         now,
     );
+
     assert_eq!(engine.control.waiting.len(), 1);
     assert_eq!(engine.control.waiting[0].plan, newest);
     for block in 0..3_u32 {
@@ -980,21 +989,30 @@ fn hello_checks_major_version_and_host_authorization() {
             .reason,
         RefusalReason::Unauthorized
     );
-    let incompatible = ClientHello {
-        version: ProtocolVersion {
-            major: PROTOCOL_VERSION.major + 1,
-            minor: 0,
-        },
-        token: None,
+    // Another major version, and (review finding) another pre-release
+    // build: a client of the build before would fail later at a decode.
+    let other_major = ProtocolVersion {
+        major: PROTOCOL_VERSION.major + 1,
+        ..PROTOCOL_VERSION
     };
-    assert_eq!(
-        engine
-            .control
-            .accept_hello(incompatible, true)
-            .unwrap_err()
-            .reason,
-        RefusalReason::UnsupportedVersion
-    );
+    let other_build = ProtocolVersion {
+        build: PROTOCOL_VERSION.build - 1,
+        ..PROTOCOL_VERSION
+    };
+    for version in [other_major, other_build] {
+        let incompatible = ClientHello {
+            version,
+            token: None,
+        };
+        assert_eq!(
+            engine
+                .control
+                .accept_hello(incompatible, true)
+                .unwrap_err()
+                .reason,
+            RefusalReason::UnsupportedVersion
+        );
+    }
 }
 
 #[test]
@@ -1234,17 +1252,17 @@ fn scene_store_update_scope_and_safes_commit_without_compilation() {
         ),
         Response::Committed(Revision(3))
     );
-    assert!(
-        engine
-            .control
-            .show()
-            .scene(scene)
+    let stored = |control: &EngineControl| {
+        let document = control.document();
+        document
+            .scene_content(document.scene(scene).unwrap())
             .unwrap()
-            .values
-            .iter()
+    };
+    assert!(
+        (stored(&engine.control).values.iter())
             .any(|setting| setting.target == target && setting.value == ParamValue::Number(-8.0))
     );
-    let stored = engine.control.show().scene(scene).unwrap().values.clone();
+    let before = stored(&engine.control);
     assert_eq!(
         request(
             &mut engine.control,
@@ -1257,8 +1275,8 @@ fn scene_store_update_scope_and_safes_commit_without_compilation() {
         Response::Committed(Revision(4))
     );
     assert_eq!(
-        engine.control.show().scene(scene).unwrap().values,
-        stored,
+        stored(&engine.control),
+        before,
         "scope edits must not recapture"
     );
     assert_eq!(
@@ -1398,14 +1416,15 @@ fn matching_recall_sends_the_endpoint_before_cancelling_an_elapsed_ramp() {
     let now = Instant::now();
     let mut show = show_with_channel(channel("One"));
     let target = ParamRef::Channel(show.channels[0].id, ChannelParam::Fader);
-    let scene = Scene::capture(
-        &show,
-        SceneId::generate(),
-        1,
-        "Zero",
-        Ramp::from_ms(1000).unwrap(),
-        RecallScope::everything(),
-    );
+    let scene = show
+        .capture_scene(
+            SceneId::generate(),
+            1,
+            "Zero",
+            Ramp::from_ms(1000).unwrap(),
+            RecallScope::everything(),
+        )
+        .unwrap();
     let id = scene.id;
     show.scenes.push(scene);
     show.channels[0].fader_db = -20.0;
@@ -1799,7 +1818,9 @@ fn pointer_fixture(ramp: Ramp) -> (Show, ParamRef, [SceneId; 3]) {
     ];
     for (id, (number, db)) in scenes.iter().zip([(1, -10.0), (2, -20.0), (5, -30.0)]) {
         show.channels[0].fader_db = db;
-        let scene = Scene::capture(&show, *id, number, "", ramp, scope.clone());
+        let scene = show
+            .capture_scene(*id, number, "", ramp, scope.clone())
+            .unwrap();
         show.scenes.push(scene);
     }
     show.channels[0].fader_db = 0.0;
@@ -1815,7 +1836,12 @@ fn fader_db(control: &EngineControl) -> f32 {
 }
 
 fn pointers(last: Option<SceneId>, next: Option<SceneId>, undo: bool) -> ScenePointers {
-    ScenePointers { last, next, undo }
+    ScenePointers {
+        last,
+        next,
+        undo,
+        ..ScenePointers::default()
+    }
 }
 
 /// Go recalls the next scene and moves the pointers in number order, over
@@ -1852,7 +1878,7 @@ fn go_recalls_the_next_scene_and_moves_the_pointers_for_every_client() {
     ] {
         let response = control.handle(
             Origin::Local,
-            Request::Scene(SceneRequest::Go),
+            Request::Scene(SceneRequest::Go(None)),
             now,
             &mut out,
         );
@@ -1867,13 +1893,16 @@ fn go_recalls_the_next_scene_and_moves_the_pointers_for_every_client() {
     assert_eq!(
         control.handle(
             Origin::Local,
-            Request::Scene(SceneRequest::Go),
+            Request::Scene(SceneRequest::Go(None)),
             now,
             &mut out
         ),
         Response::Failed(Failure::NothingToRecall)
     );
     assert_eq!((control.show(), control.revision()), (&before, revision));
+    // A client's mirror holds the scene heads only.
+    let mut show = show;
+    show.scene_data = lambda_model::SceneData::default();
     for client in clients {
         let mut copy = show.clone();
         for outgoing in out.iter().filter(|outgoing| outgoing.to == client) {
@@ -1924,7 +1953,7 @@ fn a_plain_recall_sets_the_pointers() {
         control.show().pointers,
         pointers(Some(two), Some(five), true)
     );
-    scene(control, SceneRequest::Go, now);
+    scene(control, SceneRequest::Go(None), now);
     assert_eq!(fader_db(control), -30.0);
 }
 
@@ -2005,6 +2034,200 @@ fn a_new_recall_replaces_the_undo_record() {
     );
 }
 
+/// A scene with names and membership in scope moves a strip from a DCA at
+/// -10 dB to one at 0 dB, and renames it. The show has the new groups and
+/// name at once; the strip's plan fader glides from -10 dB to 0 dB over
+/// the ramp, with no jump. Undo puts the name and the groups back and
+/// glides back.
+#[test]
+fn a_membership_recall_glides_and_undo_restores_names_and_groups() {
+    let now = Instant::now();
+    let mut show = show_with_channel(channel("Lead"));
+    let channel_id = show.channels[0].id;
+    let strip = StripRef::Channel(channel_id);
+    let mut low = lambda_model::Dca::new(lambda_model::DcaId::generate(), "Low");
+    low.fader_db = -10.0;
+    let high = lambda_model::Dca::new(lambda_model::DcaId::generate(), "High");
+    let (low_id, high_id) = (low.id, high.id);
+    show.dcas = vec![low, high];
+    show.dcas[1].members.push(strip);
+    let scope = RecallScope(vec![ScopeRule {
+        strips: StripSet::All,
+        groups: GroupSet::EMPTY
+            .with(ParamGroup::Names)
+            .with(ParamGroup::Membership),
+    }]);
+    let id = SceneId::generate();
+    let ramp = Ramp::from_ms(1_000).unwrap();
+    let lead_in = show.capture_scene(id, 1, "Lead in", ramp, scope).unwrap();
+    show.scenes.push(lead_in);
+    show.channels[0].name = "Vox".into();
+    show.dcas[1].members.clear();
+    show.dcas[0].members.push(strip);
+    let mut engine = engine(show, 32);
+    let control = &mut engine.control;
+    fill_params(control);
+    let fader = ParamRef::Channel(channel_id, ChannelParam::Fader);
+    let slot = control.plans.back().unwrap().param_slot(&fader).unwrap();
+    let sent = |control: &EngineControl| {
+        (control.waiting.iter())
+            .find(|record| record.slot == slot)
+            .map(|record| record.value)
+    };
+    let groups = |control: &EngineControl| {
+        let of = control.show().member_setting(strip).unwrap();
+        (control.show().channels[0].name.clone(), of.dcas)
+    };
+
+    assert!(matches!(
+        scene(control, SceneRequest::Recall(id), now),
+        Response::Committed(_)
+    ));
+    assert_eq!(groups(control), ("Lead".into(), vec![high_id]));
+    assert_eq!(sent(control), Some(ParamValue::Number(-10.0)), "no jump");
+    control.tick(now + Duration::from_millis(500), &mut vec![]);
+    assert_eq!(sent(control), Some(ParamValue::Number(-5.0)));
+    control.tick(now + Duration::from_secs(1), &mut vec![]);
+    assert_eq!(sent(control), Some(ParamValue::Number(0.0)));
+
+    let at = now + Duration::from_secs(2);
+    assert!(matches!(
+        scene(control, SceneRequest::Undo, at),
+        Response::Committed(_)
+    ));
+    assert_eq!(groups(control), ("Vox".into(), vec![low_id]));
+    assert_eq!(sent(control), Some(ParamValue::Number(0.0)), "no jump");
+    control.tick(at + Duration::from_secs(1), &mut vec![]);
+    assert_eq!(sent(control), Some(ParamValue::Number(-10.0)));
+}
+
+/// A set of a ganged fader moves the other member by the same change in
+/// dB in the same commit: up to the top of the range, where the member
+/// loses its offset, and to Off with the moved fader. A send level fans
+/// out only into the same bus, so a mix client of that bus may make every
+/// set of the fan-out. A recall does not fan out, and a suspended gang
+/// moves one member alone.
+#[test]
+#[allow(clippy::too_many_lines, reason = "one walk through the link rules")]
+fn a_ganged_set_fans_out_on_the_engine_and_a_recall_does_not() {
+    let now = Instant::now();
+    let mut show = empty_show();
+    show.channels.extend([channel("Kick"), channel("Snare")]);
+    let (kick, snare) = (show.channels[0].id, show.channels[1].id);
+    let aux = lambda_model::Bus::new(
+        lambda_model::BusId::generate(),
+        lambda_model::BusPreset::Main,
+        Width::Mono,
+        lambda_model::BusProfile::In32,
+    );
+    let aux_id = aux.id;
+    show.buses.push(aux);
+    for ch in &mut show.channels {
+        ch.sends.push(lambda_model::BusSend::new(
+            aux_id,
+            lambda_model::Tap::PostFader,
+        ));
+    }
+    show.channels[1].fader_db = 6.0;
+    let gang = lambda_model::Gang {
+        id: lambda_model::GangId::generate(),
+        name: "Drums".into(),
+        colour: lambda_model::Colour::default(),
+        members: vec![kick, snare],
+        links: lambda_model::LinkSet::FADER_MUTE.with(lambda_model::Link::Sends),
+        suspended: false,
+    };
+    show.gangs.push(gang.clone());
+    let fader = |id| ParamRef::Channel(id, ChannelParam::Fader);
+    let recalled = scene_of(
+        &mut show,
+        vec![lambda_model::Setting {
+            target: fader(kick),
+            value: ParamValue::Number(-20.0),
+        }],
+        Ramp::ZERO,
+    );
+    let recalled_id = recalled.id;
+    show.scenes.push(recalled);
+    let mut engine = engine(show, 32);
+    let control = &mut engine.control;
+    let mut out = vec![];
+    control.handle(
+        Origin::Client(ClientId(1)),
+        Request::Subscribe(Subscribe {
+            state: StateMode::Snapshot,
+            ..Subscribe::default()
+        }),
+        now,
+        &mut out,
+    );
+    let move_kick = |control: &mut EngineControl, db: f32| {
+        let set = Request::Set(vec![set(fader(kick), ParamValue::Number(db))]);
+        assert!(matches!(request(control, set, now), Response::Committed(_)));
+        control.show().channel(snare).unwrap().fader_db
+    };
+    assert_eq!(move_kick(control, 2.0), 8.0, "the same change in dB");
+    assert_eq!(move_kick(control, 6.0), 10.0, "stops at the top");
+    assert_eq!(
+        move_kick(control, 0.0),
+        4.0,
+        "the offset is lost at the top"
+    );
+    assert_eq!(move_kick(control, f32::NEG_INFINITY), f32::NEG_INFINITY);
+    assert_eq!(
+        move_kick(control, -10.0),
+        -10.0,
+        "from Off, Off takes the level"
+    );
+
+    let send = |from| ParamRef::Send {
+        from: StripRef::Channel(from),
+        to: aux_id,
+        param: SendParam::Level,
+    };
+    let mut fanned = vec![];
+    control.handle(
+        Origin::Client(ClientId(1)),
+        Request::Set(vec![set(send(kick), ParamValue::Number(-3.0))]),
+        now,
+        &mut fanned,
+    );
+    let Some(EngineMessage::Delta(Delta {
+        change: Change::Sets(sets),
+        ..
+    })) = fanned.pop().map(|outgoing| outgoing.message)
+    else {
+        panic!("one delta of sets");
+    };
+    let targets: Vec<ParamRef> = sets.iter().map(|set| set.target).collect();
+    assert_eq!(targets, [send(kick), send(snare)], "one commit");
+    let mix = lambda_protocol::Access::Mix(vec![aux_id]);
+    assert!(sets.iter().all(|set| mix.allows_param(&set.target)));
+
+    scene(control, SceneRequest::Recall(recalled_id), now);
+    assert_eq!(control.show().channel(kick).unwrap().fader_db, -20.0);
+    assert_eq!(
+        control.show().channel(snare).unwrap().fader_db,
+        -10.0,
+        "a recall does not fan out"
+    );
+
+    let suspend = Edit::PutGang(lambda_model::Gang {
+        suspended: true,
+        ..gang
+    });
+    let base = control.revision();
+    request(
+        control,
+        Request::Transaction(Transaction {
+            base,
+            edits: vec![suspend],
+        }),
+        now,
+    );
+    assert_eq!(move_kick(control, -30.0), -10.0, "a suspended gang");
+}
+
 /// The record goes, with the undo flag in the same commit, when an edit
 /// removes an object that it names, and when a show loads. A loaded show
 /// that was saved with the flag set starts without it.
@@ -2069,7 +2292,7 @@ fn a_removal_or_a_show_load_drops_the_undo_record() {
     // And a show load, also of a show saved with the flag set.
     let (show, _, [one, ..]) = pointer_fixture(Ramp::ZERO);
     let id = show.id;
-    control.install_show(show, now, &mut vec![]);
+    control.install_show(show, None, now, &mut vec![]);
     scene(control, SceneRequest::Recall(one), now);
     assert!(control.show().pointers.undo);
     assert_eq!(
@@ -2177,7 +2400,7 @@ fn listen_show() -> (Show, lambda_model::FxId) {
         group: None,
     });
     show.patch.outputs.push(OutputPatch {
-        source: OutputSource::Cue,
+        source: OutputSource::Cue(CueId::A),
         output: lambda_model::IoChannel(2),
         group: None,
     });
@@ -2259,7 +2482,8 @@ fn key_listen_plays_the_filtered_key_on_the_cue_bus_until_the_client_goes() {
         let audience = run(&mut plain, block);
         assert_eq!(heard[0], audience[0], "listen never changes another output");
         // The cue output plays the block before: the engine's one block.
-        if block > 0 {
+        // The listen fades in over 5 ms (240 frames) first.
+        if block > 2 {
             for (side, expected) in heard[2..].iter().zip(&expected) {
                 for (got, want) in side.iter().zip(expected) {
                     assert!((got - want).abs() < 1e-6, "{got} != {want}");
@@ -2283,7 +2507,7 @@ fn key_listen_plays_the_filtered_key_on_the_cue_bus_until_the_client_goes() {
             .any(|(filtered, raw)| *filtered != raw)
     );
     let cue_after = |engine: &mut Engine, from: usize| {
-        (from..from + 3)
+        (from..from + 4)
             .map(|block| run(engine, block))
             .last()
             .map(|outputs| outputs[2].iter().all(|sample| *sample == 0.0))
@@ -2293,10 +2517,10 @@ fn key_listen_plays_the_filtered_key_on_the_cue_bus_until_the_client_goes() {
     respond(&mut listening, subscribe(None));
     assert_eq!(cue_after(&mut listening, 8), Some(true));
     respond(&mut listening, subscribe(Some(fx)));
-    assert_eq!(cue_after(&mut listening, 11), Some(false));
+    assert_eq!(cue_after(&mut listening, 12), Some(false));
     // The client goes: the cue bus is silent again.
     listening.control.disconnect(client);
-    assert_eq!(cue_after(&mut listening, 14), Some(true));
+    assert_eq!(cue_after(&mut listening, 16), Some(true));
 }
 
 /// Talkback is held by the client whose set turned it on: when that client
@@ -2623,8 +2847,13 @@ fn every_state_of_a_large_show_stays_on_load_start_and_follow() {
         follower.control.put_state(vec![n; MAX_PLUGIN_STATE_BYTES]);
     }
     let snapshot = Change::Show(Box::new(engine.control.show().clone()));
-    assert_eq!(follower.control.missing_states(&snapshot), Ok(Vec::new()));
-    let applied = follower.control.follow(snapshot, now, &mut Vec::new());
+    assert_eq!(
+        follower.control.missing_states(&snapshot, None),
+        Ok(Vec::new())
+    );
+    let applied = follower
+        .control
+        .follow(snapshot, None, now, &mut Vec::new());
     assert!(matches!(applied, Response::Committed(_)), "{applied:?}");
     for reference in &hashes {
         assert!(
@@ -2953,4 +3182,2691 @@ fn wide(peaks: [f32; 2]) -> [f32; lambda_dsp::MAX_BUS_CHANNELS] {
     let mut out = [0.0; lambda_dsp::MAX_BUS_CHANNELS];
     out[..2].copy_from_slice(&peaks);
     out
+}
+
+/// Council finding: a Go that names the scene on its button recalls that
+/// scene or none. When the next scene moved (another client, a cue, an
+/// earlier Go), it fails with `NotNext` and changes nothing.
+#[test]
+fn go_with_a_stale_scene_recalls_nothing() {
+    let now = Instant::now();
+    let (show, _, [one, two, _]) = pointer_fixture(Ramp::ZERO);
+    let mut engine = engine(show, 8);
+    let control = &mut engine.control;
+    scene(control, SceneRequest::SetNext(Some(one)), now);
+    let (before, revision) = (control.show().clone(), control.revision());
+    assert_eq!(
+        scene(control, SceneRequest::Go(Some(two)), now),
+        Response::Failed(Failure::NotNext)
+    );
+    assert_eq!((control.show(), control.revision()), (&before, revision));
+    assert!(matches!(
+        scene(control, SceneRequest::Go(Some(one)), now),
+        Response::Committed(_)
+    ));
+    assert_eq!(fader_db(control), -10.0);
+}
+
+/// Scene 1 with `values`, every group in scope, and `ramp`, with its body
+/// in the scene data of `show`.
+fn scene_of(show: &mut Show, values: Vec<lambda_model::Setting>, ramp: Ramp) -> Scene {
+    let content = lambda_model::SceneContent {
+        values,
+        ..lambda_model::SceneContent::default()
+    };
+    let body = content.write(&mut show.scene_data).unwrap();
+    Scene::new(
+        SceneId::generate(),
+        1,
+        "Scene",
+        ramp,
+        RecallScope::everything(),
+        body,
+    )
+}
+
+/// Council finding: a ramped recall that the engine refuses changes
+/// nothing: a running ramp of a value in the scene keeps running, and no
+/// switch of the scene waits for the end of its ramp.
+#[test]
+fn a_refused_ramped_recall_keeps_running_ramps_and_schedules_nothing() {
+    use lambda_model::{PluginParamId, Setting};
+
+    let now = Instant::now();
+    let mut show = empty_show();
+    let fx = plugin_on_channel(&mut show, PluginState::default());
+    show.channels[0].mute = true;
+    let keys = show.channels[0].id;
+    let fader = ParamRef::Channel(keys, ChannelParam::Fader);
+    // The plug-in value is new to the show, so it needs room in the show.
+    let stored = scene_of(
+        &mut show,
+        vec![
+            Setting {
+                target: ParamRef::Channel(keys, ChannelParam::Mute),
+                value: ParamValue::Switch(false),
+            },
+            Setting {
+                target: fader,
+                value: ParamValue::Number(-20.0),
+            },
+            Setting {
+                target: ParamRef::Plugin(fx, PluginParamId(7)),
+                value: ParamValue::Number(0.5),
+            },
+        ],
+        Ramp::from_ms(1000).unwrap(),
+    );
+    let id = stored.id;
+    show.scenes.push(stored);
+    let mut engine = engine(show, 8);
+    let control = &mut engine.control;
+    control.limits.message = control.bound + ENVELOPE_BYTES;
+    let ramped = ParamSet {
+        target: fader,
+        value: ParamValue::Number(-10.0),
+        ramp: Ramp::from_ms(1000),
+    };
+    assert!(matches!(
+        request(control, Request::Set(vec![ramped]), now),
+        Response::Committed(_)
+    ));
+    let before = control.show().clone();
+    let response = scene(control, SceneRequest::Recall(id), now);
+    assert!(matches!(response, Response::Rejected(_)), "{response:?}");
+    assert_eq!(control.show(), &before);
+    assert!(control.ramps.value(&fader, now).is_some(), "the ramp runs");
+    assert!(control.recall_ends.is_empty(), "no switch waits");
+}
+
+/// Council finding: a plug-in value that the show does not hold is not
+/// 0.0. A recall sets a stored 0.0 (it is not "already current"), and a
+/// stored value jumps there with no ramp from an invented start.
+#[test]
+fn a_recall_never_takes_an_unknown_plug_in_value_as_zero() {
+    use lambda_model::{PluginParamId, Setting};
+
+    let now = Instant::now();
+    let mut show = empty_show();
+    let fx = plugin_on_channel(&mut show, PluginState::default());
+    let zero = ParamRef::Plugin(fx, PluginParamId(1));
+    let high = ParamRef::Plugin(fx, PluginParamId(2));
+    let stored = scene_of(
+        &mut show,
+        vec![
+            Setting {
+                target: zero,
+                value: ParamValue::Number(0.0),
+            },
+            Setting {
+                target: high,
+                value: ParamValue::Number(0.7),
+            },
+        ],
+        Ramp::from_ms(1000).unwrap(),
+    );
+    let id = stored.id;
+    show.scenes.push(stored);
+    let mut engine = engine(show, 8);
+    let control = &mut engine.control;
+    assert!(matches!(
+        scene(control, SceneRequest::Recall(id), now),
+        Response::Committed(_)
+    ));
+    assert_eq!(
+        control.show().known_value(&zero),
+        Some(ParamValue::Number(0.0))
+    );
+    assert_eq!(
+        control.show().known_value(&high),
+        Some(ParamValue::Number(0.7))
+    );
+    assert!(
+        control.ramps.value(&high, now).is_none(),
+        "no ramp from 0.0"
+    );
+}
+
+/// Costs that no show fits: one mono strip takes a second.
+fn costly(control: &mut EngineControl) {
+    let mut ops = HashMap::new();
+    ops.insert(Op::Strip(Width::Mono), 1_000_000_000);
+    control.costs = CostModel::measured(
+        control.plan_config.rate,
+        control.plan_config.block,
+        ops,
+        vec![0],
+    );
+}
+
+/// Finding: a refused paste still changed live processing, as its
+/// parameter sets went apart from its transaction. `Request::Changes` is
+/// admitted as a whole: a refusal changes nothing. Review finding E1: an
+/// admission committed two deltas, so a takeover between them showed half
+/// a paste. It commits one combined delta, and an engine that follows
+/// applies it as one revision.
+#[test]
+fn a_combined_change_commits_its_sets_with_its_edits_or_not_at_all() {
+    let ch = channel("Kept");
+    let fader = set(
+        ParamRef::Channel(ch.id, ChannelParam::Fader),
+        ParamValue::Number(-12.0),
+    );
+    let mut engine = engine(show_with_channel(ch), 8);
+    let now = Instant::now();
+    let change = |name| Request::Changes {
+        transaction: Transaction {
+            base: Revision(0),
+            edits: vec![Edit::AddChannel {
+                channel: channel(name),
+                at: 1,
+            }],
+        },
+        sets: vec![fader],
+    };
+    let control = &mut engine.control;
+    costly(control);
+    let before = control.show().clone();
+    let response = request(control, change("Too costly"), now);
+    assert!(matches!(response, Response::Rejected(_)), "{response:?}");
+    assert_eq!(control.show(), &before);
+    assert_eq!(control.revision(), Revision(0));
+    assert!(control.waiting.is_empty(), "no set reaches the audio");
+
+    control.costs = CostModel::free(control.plan_config.rate, control.plan_config.block);
+    let response = request(control, change("Fits"), now);
+    assert!(
+        matches!(
+            response,
+            Response::Accepted(Accepted {
+                revision: Revision(1),
+                ..
+            })
+        ),
+        "{response:?}"
+    );
+    assert_eq!(
+        control.show().param(&fader.target).map(|(value, _)| value),
+        Ok(ParamValue::Number(-12.0))
+    );
+    let deltas = control.history.since(Revision(0)).unwrap();
+    let [delta] = deltas.as_slice() else {
+        panic!("one delta: {deltas:?}");
+    };
+    assert!(matches!(delta.change, Change::Combined { .. }));
+
+    let mut follower = self::engine(before, 8);
+    let applied = (follower.control).follow(delta.change.clone(), None, now, &mut Vec::new());
+    assert!(matches!(applied, Response::Accepted(_)), "{applied:?}");
+    assert_eq!(follower.control.revision(), Revision(1));
+    assert_eq!(follower.control.show(), engine.control.show());
+}
+
+/// Finding: a send tap change that moves the alignment needs a new plan.
+/// When that plan did not build, the old plan took the tap and the set
+/// answered `Committed`. Now the set is refused with the reasons, and
+/// nothing changes.
+/// A channel with a limiter (it has latency) that sends pre-fader to a
+/// mono aux whose pre-fader point is before the inserts, and the send's
+/// tap: a change of the tap moves the alignment, so it needs a new plan.
+fn limited_send() -> (Show, ParamRef) {
+    let mut show = show_with_channel(channel("Limited"));
+    let limiter =
+        lambda_model::FxInstance::new(FxId::generate(), lambda_model::FxKind::Limiter, Width::Mono);
+    show.channels[0].inserts[0] = Some(limiter.id);
+    show.fx.push(limiter);
+    let mut bus = lambda_model::Bus::new(
+        lambda_model::BusId::generate(),
+        lambda_model::BusPreset::Aux,
+        Width::Mono,
+        lambda_model::BusProfile::In32,
+    );
+    bus.pre_point = lambda_model::PreFaderPoint::BeforeInserts;
+    show.channels[0].sends.push(lambda_model::BusSend::new(
+        bus.id,
+        lambda_model::Tap::PreFader,
+    ));
+    let tap = ParamRef::Send {
+        from: StripRef::Channel(show.channels[0].id),
+        to: bus.id,
+        param: SendParam::Tap,
+    };
+    show.buses.push(bus);
+    (show, tap)
+}
+
+#[test]
+fn a_tap_change_whose_plan_does_not_build_is_refused() {
+    let (show, target) = limited_send();
+    let from = StripRef::Channel(show.channels[0].id);
+    let mut engine = engine(show, 8);
+    let control = &mut engine.control;
+    let tap = set(target, ParamValue::Tap(lambda_model::Tap::PostFader));
+    assert!(control.retaps(&tap), "the fixture moves the alignment");
+    costly(control);
+    let before = control.show().clone();
+    let response = request(control, Request::Set(vec![tap]), Instant::now());
+    let Response::Rejected(rejected) = response else {
+        panic!("expected a rejection, got {response:?}");
+    };
+    assert!((rejected.reasons.iter()).any(
+        |reason| reason.limit == Limit::DspBudget && reason.objects == [ObjectRef::from(from)]
+    ));
+    assert_eq!(control.show(), &before);
+    assert_eq!(control.revision(), Revision(0));
+    assert_eq!(control.plans.len(), 1);
+}
+
+/// Kick (input 0), Vox and Verb (input 1) into a mono main bus on output
+/// 0. Verb is solo-safe and silent at its fader, so the sum shows Kick and
+/// Vox.
+fn sip_show() -> (Show, [ChannelId; 3]) {
+    use lambda_model::{Bus, BusId, BusPreset, BusProfile, BusSend, InputPatch};
+    use lambda_model::{IoChannel, OutputPatch, OutputSource, Tap};
+
+    let mut show = empty_show();
+    let main = BusId::generate();
+    let bus = Bus::new(main, BusPreset::Main, Width::Mono, BusProfile::In32);
+    show.buses.push(bus);
+    let output = OutputPatch::new(OutputSource::Bus(main), IoChannel(0));
+    show.patch.outputs.push(output);
+    for (input, name) in [(0, "Kick"), (1, "Vox"), (1, "Verb")] {
+        let mut ch = channel(name);
+        ch.sends.push(BusSend::new(main, Tap::PostFader));
+        let side = SourceSide::A;
+        let input = IoChannel(input);
+        show.patch.inputs.push(InputPatch {
+            channel: ch.id,
+            side,
+            input,
+        });
+        show.channels.push(ch);
+    }
+    show.channels[2].solo_safe = true;
+    show.channels[2].fader_db = f32::NEG_INFINITY;
+    let ids = [0, 1, 2].map(|index| show.channels[index].id);
+    (show, ids)
+}
+
+/// Runs `blocks` blocks of 0.25 on input 0 and 0.5 on input 1, and gives
+/// the last sample of output 0 and the largest step between its samples.
+fn run_dc(engine: &mut Engine, now: Instant, blocks: u32) -> (f32, f32) {
+    let (first, second) = ([0.25_f32; 128], [0.5_f32; 128]);
+    let (mut last, mut step) = (None::<f32>, 0.0_f32);
+    for _ in 0..blocks {
+        let (mut left, mut right) = ([0.0; 128], [0.0; 128]);
+        engine
+            .io
+            .process_planar(&[&first, &second], &mut [&mut left, &mut right]);
+        assert_eq!(engine.lead.step(), Step::Ran);
+        engine.control.tick(now, &mut vec![]);
+        for sample in left {
+            if let Some(last) = last {
+                step = step.max((sample - last).abs());
+            }
+            last = Some(sample);
+        }
+    }
+    (last.unwrap_or_default(), step)
+}
+
+/// Spec ("Solo in place and input priority"): with solo in place armed, a
+/// channel solo mutes the other channels that are not solo-safe through
+/// their 5 ms mute ramp, and ends without a step. A recall during solo in
+/// place sets the channels' own mutes, which act when it ends. The solos
+/// of a client that goes while it is armed turn off at the next tick.
+#[test]
+fn solo_in_place_mutes_click_free_and_restores_after_a_recall_and_a_lost_client() {
+    use lambda_model::{CueParam, Solo};
+
+    let (show, [kick, vox, verb]) = sip_show();
+    let scene = SceneId::generate();
+    let mut engine = engine(show, 8);
+    let now = Instant::now();
+    let client = Origin::Client(ClientId(1));
+    let mut out = Vec::new();
+    let mut send = |engine: &mut Engine, from: Origin, request: Request| {
+        let response = engine.control.handle(from, request, now, &mut out);
+        let committed = matches!(response, Response::Committed(_) | Response::Accepted(_));
+        assert!(committed, "{response:?}");
+    };
+    let one = |target, value| Request::Set(vec![set(target, value)]);
+    let solo = |on| {
+        one(
+            ParamRef::Solo(StripRef::Channel(kick)),
+            ParamValue::Solo(on),
+        )
+    };
+    let vox_mute = |on| {
+        one(
+            ParamRef::Channel(vox, ChannelParam::Mute),
+            ParamValue::Switch(on),
+        )
+    };
+    // The mute ramp moves 0.5 over 240 frames at 48 kHz.
+    let click_free = 0.5 / 240.0 + 1e-6;
+    // A scene with Vox muted, for a recall during solo in place.
+    send(&mut engine, Origin::Local, vox_mute(true));
+    let store = SceneRequest::Store {
+        id: scene,
+        number: 1,
+        name: "Vox off".into(),
+        ramp: Ramp::ZERO,
+        scope: RecallScope::everything(),
+    };
+    send(&mut engine, Origin::Local, Request::Scene(store));
+    send(&mut engine, Origin::Local, vox_mute(false));
+    run_dc(&mut engine, now, 4);
+    assert_eq!(run_dc(&mut engine, now, 2).0, 0.75);
+    let arm = ParamRef::Cue(CueParam::SoloInPlace);
+    send(&mut engine, client, one(arm, ParamValue::Switch(true)));
+    assert_eq!(
+        run_dc(&mut engine, now, 2).0,
+        0.75,
+        "armed, no solo: nothing mutes"
+    );
+
+    send(&mut engine, client, solo(Solo::Pfl));
+    let (level, step) = run_dc(&mut engine, now, 6);
+    assert_eq!(level, 0.25, "Vox muted for the audience");
+    assert!(step <= click_free, "{step}");
+    let show = engine.control.show();
+    assert!(!show.channels[1].mute, "the own mute does not change");
+    assert!(show.acting_mute(StripRef::Channel(vox)) && !show.acting_mute(StripRef::Channel(verb)));
+
+    send(
+        &mut engine,
+        Origin::Local,
+        Request::Scene(SceneRequest::Recall(scene)),
+    );
+    send(&mut engine, client, solo(Solo::Off));
+    let (level, step) = run_dc(&mut engine, now, 6);
+    assert_eq!(level, 0.25, "the recalled mute holds after solo in place");
+    assert!(step <= click_free, "{step}");
+
+    send(&mut engine, Origin::Local, vox_mute(false));
+    run_dc(&mut engine, now, 4);
+    send(&mut engine, client, solo(Solo::Pfl));
+    assert_eq!(run_dc(&mut engine, now, 4).0, 0.25);
+    engine.control.disconnect(ClientId(1));
+    let (level, step) = run_dc(&mut engine, now, 6);
+    let kick_solo = engine
+        .control
+        .show()
+        .solo(CueId::A, StripRef::Channel(kick));
+    assert_eq!(
+        (kick_solo, level),
+        (Solo::Off, 0.75),
+        "the lost client's solo ended"
+    );
+    assert!(step <= click_free, "{step}");
+}
+
+/// A show of `channels` mono channels with the Standard template and
+/// `buses` mono auxes besides a stereo main; each channel sends to every
+/// bus.
+fn large_show(channels: u32, buses: u32) -> Show {
+    use lambda_model::{Bus, BusPreset, BusProfile, BusSend, Tap, TemplateId};
+
+    let mut show = empty_show();
+    let template = lambda_model::standard_template(TemplateId::generate());
+    let mut edits = vec![Edit::PutTemplate(template.clone())];
+    let mut targets = Vec::new();
+    for at in 0..=buses {
+        let (preset, width) = if at == 0 {
+            (BusPreset::Main, Width::Stereo)
+        } else {
+            (BusPreset::Aux, Width::Mono)
+        };
+        let bus = Bus::new(
+            lambda_model::BusId::generate(),
+            preset,
+            width,
+            BusProfile::In256,
+        );
+        targets.push(bus.id);
+        edits.push(Edit::AddBus { bus, at });
+    }
+    for at in 0..channels {
+        let mut channel = channel(&format!("Ch {}", at + 1));
+        channel.sends = (targets.iter())
+            .map(|bus| BusSend::new(*bus, Tap::PostFader))
+            .collect();
+        edits.extend(template.edits(channel, at, FxId::generate).unwrap());
+    }
+    show.apply(&edits).unwrap();
+    show
+}
+
+/// Scenes by reference (architecture section 6): a show of 128 channels
+/// and 48 buses holds 500 full-scope scenes, each with its own body. Every
+/// store commits, the snapshot stays far below one message, and the first
+/// and the last scene recall. Before, the message guard refused the
+/// seventh such scene.
+#[test]
+fn a_large_show_holds_five_hundred_full_scenes() {
+    let now = Instant::now();
+    let mut engine = engine(large_show(128, 48), 8);
+    let control = &mut engine.control;
+    let fader = ParamRef::Channel(control.show().channels[0].id, ChannelParam::Fader);
+    let level = |number: u16| -f32::from(number) / 10.0;
+    let mut ids = Vec::new();
+    for number in 1..=500 {
+        let response = request(
+            control,
+            Request::Set(vec![set(fader, ParamValue::Number(level(number)))]),
+            now,
+        );
+        assert!(matches!(response, Response::Committed(_)), "{response:?}");
+        let id = SceneId::generate();
+        let store = SceneRequest::Store {
+            id,
+            number,
+            name: format!("Cue {number}"),
+            ramp: Ramp::ZERO,
+            scope: RecallScope::everything(),
+        };
+        let response = request(control, Request::Scene(store), now);
+        assert!(
+            matches!(response, Response::Committed(_)),
+            "{number}: {response:?}"
+        );
+        ids.push(id);
+    }
+    let snapshot = lambda_model::cbor::encoded_len(control.show());
+    assert!(snapshot < MAX_MESSAGE_BYTES / 2, "{snapshot} bytes");
+    for (id, number) in [(ids[0], 1), (ids[499], 500)] {
+        let response = request(control, Request::Scene(SceneRequest::Recall(id)), now);
+        assert!(matches!(response, Response::Committed(_)), "{response:?}");
+        assert_eq!(control.show().channels[0].fader_db, level(number));
+    }
+}
+
+/// A format 1 document: `show` with each scene's body inline (scene keys
+/// 5 and 8 to 10) and no scene data.
+fn format_1_document(show: &Show) -> Vec<u8> {
+    use minicbor::Encoder;
+
+    #[derive(minicbor::Encode)]
+    #[cbor(map)]
+    struct Inline<'a> {
+        #[n(0)]
+        id: SceneId,
+        #[n(1)]
+        number: u16,
+        #[n(2)]
+        name: &'a str,
+        #[n(3)]
+        ramp: Ramp,
+        #[n(4)]
+        scope: &'a RecallScope,
+        #[n(5)]
+        values: &'a [lambda_model::Setting],
+    }
+    let heads = Show {
+        scene_data: lambda_model::SceneData::default(),
+        ..show.clone()
+    };
+    let bytes = lambda_model::cbor::encode(&heads);
+    let mut d = minicbor::Decoder::new(&bytes);
+    let len = d.map().unwrap().unwrap();
+    let mut e = Encoder::new(Vec::new());
+    e.map(len).unwrap();
+    for _ in 0..len {
+        let key = d.u32().unwrap();
+        let start = d.position();
+        d.skip().unwrap();
+        e.u32(key).unwrap();
+        match key {
+            0 => {
+                e.u16(1).unwrap();
+            }
+            11 => {
+                e.array(show.scenes.len() as u64).unwrap();
+                for scene in &show.scenes {
+                    let body = show.scene_content(scene).unwrap();
+                    e.encode(Inline {
+                        id: scene.id,
+                        number: scene.number,
+                        name: &scene.name,
+                        ramp: scene.ramp,
+                        scope: &scene.scope,
+                        values: &body.values,
+                    })
+                    .unwrap();
+                }
+            }
+            _ => e
+                .writer_mut()
+                .extend_from_slice(&bytes[start..d.position()]),
+        }
+    }
+    e.into_writer()
+}
+
+/// Format 1 held each scene's values inline. Such a running show loads,
+/// its scene recalls, and Save writes it in the current format with its
+/// body in the scene data.
+#[test]
+fn a_format_1_show_with_inline_scenes_loads_recalls_and_saves() {
+    let test = crate::store::test_support::TestStore::new();
+    let now = Instant::now();
+    let mut show = show_with_channel(channel("One"));
+    show.channels[0].fader_db = -12.0;
+    let id = SceneId::generate();
+    let scene = (show.capture_scene(id, 1, "Old", Ramp::ZERO, RecallScope::everything())).unwrap();
+    show.scenes.push(scene);
+    show.channels[0].fader_db = 0.0;
+    test.store.write_running(&format_1_document(&show)).unwrap();
+
+    let loaded = test.store.load_running().unwrap().unwrap();
+    // A format 1 scene has no record of what it stores: its scope stands in.
+    for scene in &mut show.scenes {
+        scene.stored = None;
+    }
+    assert_eq!(loaded.scenes, show.scenes, "the same heads and body");
+    let mut engine = start(config(8, Some(test.store.clone())), loaded, ()).unwrap();
+    let control = &mut engine.control;
+    let response = request(control, Request::Scene(SceneRequest::Recall(id)), now);
+    assert!(matches!(response, Response::Committed(_)), "{response:?}");
+    assert_eq!(control.show().channels[0].fader_db, -12.0);
+    assert_eq!(
+        request(control, Request::Show(ShowRequest::Save), now),
+        Response::Done
+    );
+    let saved = test.store.load(show.id).unwrap();
+    assert_eq!(saved.scenes, show.scenes);
+    assert_eq!(
+        saved.scene_content(&saved.scenes[0]),
+        show.scene_content(&show.scenes[0])
+    );
+}
+
+/// Finding A1: a recall was two commits, the values and then the edits
+/// and pointers. When the second failed, the values and the undo record
+/// stayed. Now the message guard refuses the whole recall (here its
+/// rename), and the values, the pointers, the ramps, the waiting switches
+/// and the undo record stay as they were.
+#[test]
+fn a_recall_that_is_refused_in_part_changes_nothing() {
+    let now = Instant::now();
+    let mut show = show_with_channel(channel(&"Long name ".repeat(100)));
+    let id = show.channels[0].id;
+    let fader = ParamRef::Channel(id, ChannelParam::Fader);
+    show.channels[0].fader_db = -10.0;
+    let scope = RecallScope(vec![ScopeRule {
+        strips: StripSet::All,
+        groups: GroupSet::EMPTY
+            .with(ParamGroup::Names)
+            .with(ParamGroup::FaderMute),
+    }]);
+    let long = SceneId::generate();
+    let ramp = Ramp::from_ms(1_000).unwrap();
+    let stored = show.capture_scene(long, 1, "Long", ramp, scope).unwrap();
+    show.scenes.push(stored);
+    show.channels[0].name = "One".into();
+    show.channels[0].fader_db = 0.0;
+    show.channels[0].mute = true;
+    let mut engine = engine(show, 8);
+    let control = &mut engine.control;
+    control.limits.message = control.bound + ENVELOPE_BYTES + 200;
+    let (before, revision) = (control.show().clone(), control.revision());
+    let response = scene(control, SceneRequest::Recall(long), now);
+    assert!(matches!(response, Response::Rejected(_)), "{response:?}");
+    assert_eq!((control.show(), control.revision()), (&before, revision));
+    assert!(control.ramps.value(&fader, now).is_none(), "no ramp");
+    assert!(control.recall_ends.is_empty(), "no switch waits");
+    assert!(control.undo.is_none(), "no undo record");
+}
+
+/// Finding A2: a ramped recall whose end changes a tap that needs a new
+/// plan is admitted at the start. When that plan does not fit, the recall
+/// is refused at once, not dropped at the end of the ramp.
+#[test]
+fn a_ramped_recall_with_a_tap_change_that_does_not_fit_is_refused_at_the_start() {
+    use lambda_model::Setting;
+
+    let now = Instant::now();
+    let (mut show, tap) = limited_send();
+    let fader = ParamRef::Channel(show.channels[0].id, ChannelParam::Fader);
+    let values = vec![
+        Setting {
+            target: tap,
+            value: ParamValue::Tap(lambda_model::Tap::PostFader),
+        },
+        Setting {
+            target: fader,
+            value: ParamValue::Number(-10.0),
+        },
+    ];
+    let stored = scene_of(&mut show, values, Ramp::from_ms(1_000).unwrap());
+    let id = stored.id;
+    show.scenes.push(stored);
+    let mut engine = engine(show, 8);
+    let control = &mut engine.control;
+    costly(control);
+    let (before, revision) = (control.show().clone(), control.revision());
+    let response = scene(control, SceneRequest::Recall(id), now);
+    assert!(matches!(response, Response::Rejected(_)), "{response:?}");
+    assert_eq!((control.show(), control.revision()), (&before, revision));
+    assert!(control.recall_ends.is_empty());
+}
+
+/// Finding A2: when an end value no longer holds because the show changed
+/// during the ramp (here the tap change's new plan no longer fits), the
+/// other end values still apply, the pointers keep the scene and the host
+/// report names the scene and the value that did not change.
+#[test]
+fn an_end_value_that_no_longer_fits_is_reported_and_the_others_apply() {
+    use lambda_model::Setting;
+
+    let now = Instant::now();
+    let (mut show, tap) = limited_send();
+    show.channels[0].mute = true;
+    let mute = ParamRef::Channel(show.channels[0].id, ChannelParam::Mute);
+    let post = ParamValue::Tap(lambda_model::Tap::PostFader);
+    let values = vec![
+        Setting {
+            target: tap,
+            value: post,
+        },
+        Setting {
+            target: mute,
+            value: ParamValue::Switch(false),
+        },
+    ];
+    let stored = scene_of(&mut show, values, Ramp::from_ms(1_000).unwrap());
+    let id = stored.id;
+    show.scenes.push(stored);
+    let mut engine = engine(show, 8);
+    let control = &mut engine.control;
+    let response = scene(control, SceneRequest::Recall(id), now);
+    assert!(matches!(response, Response::Committed(_)), "{response:?}");
+    costly(control);
+    control.tick(now + Duration::from_secs(1), &mut vec![]);
+    let value = |control: &EngineControl, target| control.show().param(&target).unwrap().0;
+    assert_eq!(value(control, mute), ParamValue::Switch(false), "it opens");
+    assert_eq!(
+        value(control, tap),
+        ParamValue::Tap(lambda_model::Tap::PreFader)
+    );
+    assert_eq!(
+        control.recall_fault(),
+        Some(&lambda_protocol::RecallFault {
+            scene: Some(id),
+            sets: vec![set(tap, post)],
+            unsent: Vec::new(),
+        })
+    );
+    assert_eq!(control.show().pointers.last, Some(id));
+}
+
+/// Review finding H1: a ramp-end fault in the tick after a drain replaced
+/// the drain's notice before the host published it. It joins it.
+#[test]
+fn a_ramp_end_fault_keeps_the_unsent_messages_of_the_drain() {
+    use lambda_model::Setting;
+
+    let now = Instant::now();
+    let (mut show, tap) = limited_send();
+    let post = ParamValue::Tap(lambda_model::Tap::PostFader);
+    let values = vec![Setting {
+        target: tap,
+        value: post,
+    }];
+    let stored = scene_of(&mut show, values, Ramp::from_ms(1_000).unwrap());
+    let id = stored.id;
+    show.scenes.push(stored);
+    let mut engine = engine(show, 8);
+    let control = &mut engine.control;
+    let response = scene(control, SceneRequest::Recall(id), now);
+    assert!(matches!(response, Response::Committed(_)), "{response:?}");
+    // The host's drain in the same pass, before it publishes.
+    let unsent = "scene 1: MIDI to Lights: no MIDI output is open".to_owned();
+    control.note_unsent(id, vec![unsent.clone()]);
+    costly(control);
+    control.tick(now + Duration::from_secs(1), &mut vec![]);
+    assert_eq!(
+        control.publish_recall_fault(),
+        Some(lambda_protocol::RecallFault {
+            scene: Some(id),
+            sets: vec![set(tap, post)],
+            unsent: vec![unsent],
+        })
+    );
+}
+
+/// Finding A4: a ramped recall takes a strip out of a mute group and turns
+/// the group on. The strip is open before and after, so it stays open
+/// during the ramp: the glide starts from the show before the recall, and
+/// the group's mute acts on the membership after it.
+#[test]
+fn a_strip_that_leaves_a_mute_group_that_turns_on_stays_open() {
+    let now = Instant::now();
+    let mut show = show_with_channel(channel("Vox"));
+    let strip = StripRef::Channel(show.channels[0].id);
+    let mut band = lambda_model::MuteGroup::new(lambda_model::MuteGroupId::generate(), "Band");
+    band.on = true;
+    show.mute_groups = vec![band];
+    let scope = RecallScope(vec![ScopeRule {
+        strips: StripSet::All,
+        groups: GroupSet::EMPTY
+            .with(ParamGroup::Groups)
+            .with(ParamGroup::Membership),
+    }]);
+    let id = SceneId::generate();
+    let ramp = Ramp::from_ms(1_000).unwrap();
+    let stored = show.capture_scene(id, 1, "Band out", ramp, scope).unwrap();
+    show.scenes.push(stored);
+    show.mute_groups[0].on = false;
+    show.mute_groups[0].members.push(strip);
+    let mut engine = engine(show, 8);
+    let control = &mut engine.control;
+    fill_params(control);
+    let mute = groups::gain_param(strip, false);
+    let slot = control.plans.back().unwrap().param_slot(&mute).unwrap();
+    let muted = |control: &EngineControl| {
+        (control.waiting.iter())
+            .any(|record| record.slot == slot && record.value == ParamValue::Switch(true))
+    };
+    let response = scene(control, SceneRequest::Recall(id), now);
+    assert!(matches!(response, Response::Committed(_)), "{response:?}");
+    assert!(!muted(control), "open at the start");
+    for ms in [500, 1_000] {
+        control.tick(now + Duration::from_millis(ms), &mut vec![]);
+        assert!(!muted(control), "open at {ms} ms");
+    }
+    assert!(control.show().mute_groups[0].on);
+    assert!(!control.show().acting_mute(strip));
+}
+
+/// Finding A1: a recall of values, a name and membership is one revision,
+/// and its Undo is one revision that gives back the show as it was.
+#[test]
+fn a_recall_and_its_undo_are_one_revision_each() {
+    let now = Instant::now();
+    let mut show = show_with_channel(channel("Lead"));
+    let strip = StripRef::Channel(show.channels[0].id);
+    let mut dca = lambda_model::Dca::new(lambda_model::DcaId::generate(), "Band");
+    dca.members.push(strip);
+    show.dcas = vec![dca];
+    show.channels[0].fader_db = -10.0;
+    let id = SceneId::generate();
+    let ramp = Ramp::from_ms(1_000).unwrap();
+    let stored = (show.capture_scene(id, 1, "Lead in", ramp, RecallScope::whole())).unwrap();
+    show.scenes.push(stored);
+    show.channels[0].name = "Vox".into();
+    show.channels[0].fader_db = 0.0;
+    show.dcas[0].members.clear();
+    let mut engine = engine(show, 32);
+    let control = &mut engine.control;
+    let (before, revision) = (control.show().clone(), control.revision());
+    scene(control, SceneRequest::Recall(id), now);
+    assert_eq!(control.revision(), revision.next(), "one revision");
+    assert_eq!(control.show().channels[0].name, "Lead");
+    assert_eq!(control.show().dcas[0].members, [strip]);
+    assert_eq!(fader_db(control), -10.0);
+    let response = scene(control, SceneRequest::Undo, now + Duration::from_secs(2));
+    assert_eq!(response, Response::Committed(revision.next().next()));
+    assert_eq!(control.show(), &before);
+    let deltas = control.history.since(revision).unwrap();
+    assert!(
+        (deltas.iter()).all(|delta| matches!(delta.change, Change::Combined { .. })),
+        "{deltas:?}"
+    );
+}
+
+/// A show that installs starts with no solo holders: a client that soloed
+/// in the show before and goes later does not turn off a solo that the
+/// new show holds.
+#[test]
+fn a_new_show_forgets_the_clients_that_held_solos() {
+    use lambda_model::{CueParam, Solo};
+
+    let (show, [kick, ..]) = sip_show();
+    let mut engine = engine(show.clone(), 8);
+    let now = Instant::now();
+    let mut out = Vec::new();
+    let solo = |on| {
+        Request::Set(vec![set(
+            ParamRef::Solo(StripRef::Channel(kick)),
+            ParamValue::Solo(on),
+        )])
+    };
+    let arm = Request::Set(vec![set(
+        ParamRef::Cue(CueParam::SoloInPlace),
+        ParamValue::Switch(true),
+    )]);
+    let client = Origin::Client(ClientId(1));
+    engine
+        .control
+        .handle(client, solo(Solo::Pfl), now, &mut out);
+    // The new show holds Kick soloed; the host arms solo in place.
+    let mut loaded = show;
+    loaded.channels[0].solo = Solo::Pfl;
+    engine
+        .control
+        .follow(Change::Show(Box::new(loaded)), None, now, &mut out);
+    request(&mut engine.control, arm, now);
+    engine.control.disconnect(ClientId(1));
+    engine.control.tick(now, &mut out);
+    let held = engine
+        .control
+        .show()
+        .solo(CueId::A, StripRef::Channel(kick));
+    assert_eq!(held, Solo::Pfl, "the host's solo stays");
+}
+
+/// Review finding E2: the engine in control counts each scene body and
+/// shared target table once, but the engine that follows counted the table
+/// once for each scene, so a show that the leader admitted put the
+/// follower in `Diverged`. Both use one budget: 20 scenes that share one
+/// 8 MiB table hold 8 MiB of tables, not 160 MiB.
+#[test]
+fn scenes_that_share_a_target_table_count_it_once_on_both_engines() {
+    let mut engine = engine_without_store();
+    let control = &mut engine.control;
+    let table = control.put_state(vec![7; 8 * 1024 * 1024]);
+    let mut show = control.show().clone();
+    for number in 1..=20_u16 {
+        let mut body = minicbor::Encoder::new(Vec::new());
+        body.map(2).unwrap().u8(0).unwrap().encode(table).unwrap();
+        body.u8(1).unwrap().u16(number).unwrap();
+        let body = control.put_state(body.into_writer());
+        show.scenes.push(Scene::new(
+            SceneId::generate(),
+            number,
+            "Shared",
+            Ramp::ZERO,
+            RecallScope::everything(),
+            (body, lambda_model::SceneCounts::default()),
+        ));
+    }
+    assert_eq!(control.check_scene_bytes(&show), Ok(()), "the leader");
+    assert_eq!(
+        control.missing_states(&Change::Show(Box::new(show)), None),
+        Ok(Vec::new()),
+        "the follower"
+    );
+}
+
+/// Starts the virtual soundcheck as the panel does: with the channels
+/// that its preview switches.
+fn start_soundcheck(control: &mut EngineControl, now: Instant) -> Response {
+    let shown = control.show().soundcheck_preview();
+    request(control, Request::Soundcheck(true, shown), now)
+}
+
+/// A show for the virtual soundcheck: Kick and Snare on A with a B patch,
+/// Click on B with a B patch, Talk on A with a B patch that stays live,
+/// and Host on A with no B patch.
+fn soundcheck_show() -> (Show, [ChannelId; 5]) {
+    let mut show = empty_show();
+    let names = ["Kick", "Snare", "Click", "Talk", "Host"];
+    let ids = names.map(|name| {
+        let channel = channel(name);
+        let id = channel.id;
+        show.channels.push(channel);
+        id
+    });
+    for &id in &ids[..4] {
+        for (side, input) in [(SourceSide::A, 0), (SourceSide::B, 1)] {
+            show.patch.inputs.push(lambda_model::InputPatch {
+                channel: id,
+                side,
+                input: lambda_model::IoChannel(input),
+            });
+        }
+    }
+    show.channels[2].source = SourceSide::B;
+    show.soundcheck.live.push(ids[3]);
+    (show, ids)
+}
+
+fn sources(control: &EngineControl) -> Vec<SourceSide> {
+    control.show().channels.iter().map(|ch| ch.source).collect()
+}
+
+/// Finding K4: the virtual soundcheck is a mode. Start switches the
+/// channels with a B patch that do not stay live, in one change, and keeps
+/// every source from before; a client that subscribes again sees the mode;
+/// Return to live puts back exactly the sources from before, also over a
+/// change by hand (not "all to A": Click stays on B). An engine that
+/// starts with a show in the mode starts on live inputs.
+#[test]
+fn a_virtual_soundcheck_returns_to_the_sources_from_before() {
+    use SourceSide::{A, B};
+    let (show, ids) = soundcheck_show();
+    let mut engine = engine(show, 8);
+    let now = Instant::now();
+    let control = &mut engine.control;
+    let started = start_soundcheck(control, now);
+    assert_eq!(started, Response::Committed(Revision(1)));
+    assert_eq!(sources(control), [B, B, B, A, A], "Talk stays live");
+    assert!(control.show().soundcheck.is_on());
+    let subscribe = Request::Subscribe(Subscribe {
+        state: StateMode::Snapshot,
+        ..Subscribe::default()
+    });
+    let Response::Subscribed(Subscribed {
+        snapshot: Some(snapshot),
+        ..
+    }) = control.handle(Origin::Client(ClientId(1)), subscribe, now, &mut vec![])
+    else {
+        panic!("expected a snapshot");
+    };
+    assert_eq!(snapshot.soundcheck, control.show().soundcheck);
+    // A change by hand while the mode is on: Host to B.
+    let host = ParamRef::Channel(ids[4], ChannelParam::Source);
+    request(
+        control,
+        Request::Set(vec![set(host, ParamValue::Source(B))]),
+        now,
+    );
+    assert_eq!(
+        start_soundcheck(control, now),
+        Response::Committed(Revision(2)),
+        "a second Start changes nothing"
+    );
+    request(control, Request::Soundcheck(false, Vec::new()), now);
+    assert_eq!(sources(control), [A, A, B, A, A]);
+    assert!(!control.show().soundcheck.is_on());
+    assert_eq!(control.show().soundcheck.live, [ids[3]], "the choice stays");
+
+    start_soundcheck(control, now);
+    let document = control.document();
+    let restarted = super::tests::engine(document, 8);
+    assert_eq!(sources(&restarted.control), [A, A, B, A, A]);
+    assert!(!restarted.control.show().soundcheck.is_on());
+}
+
+/// Finding K4: while the mode is on, a scene recall leaves source A and B
+/// as they are, so it brings no microphone back to playback or the other
+/// way; a scene stored in the mode keeps the live source.
+#[test]
+fn a_recall_in_a_virtual_soundcheck_keeps_the_sources() {
+    use SourceSide::{A, B};
+    let (show, _) = soundcheck_show();
+    let mut engine = engine(show, 8);
+    let now = Instant::now();
+    let control = &mut engine.control;
+    let store = |id, number| SceneRequest::Store {
+        id,
+        number,
+        name: "Live".into(),
+        ramp: Ramp::ZERO,
+        scope: RecallScope::everything(),
+    };
+    let live = SceneId::generate();
+    assert!(matches!(
+        scene(control, store(live, 1), now),
+        Response::Committed(_)
+    ));
+    start_soundcheck(control, now);
+    let during = SceneId::generate();
+    assert!(matches!(
+        scene(control, store(during, 2), now),
+        Response::Committed(_)
+    ));
+    assert!(matches!(
+        scene(control, SceneRequest::Recall(live), now),
+        Response::Committed(_)
+    ));
+    assert_eq!(sources(control), [B, B, B, A, A], "the recall kept B");
+    request(control, Request::Soundcheck(false, Vec::new()), now);
+    request(
+        control,
+        Request::Set(vec![set(
+            ParamRef::Channel(control.show().channels[0].id, ChannelParam::Source),
+            ParamValue::Source(B),
+        )]),
+        now,
+    );
+    assert!(matches!(
+        scene(control, SceneRequest::Recall(during), now),
+        Response::Committed(_)
+    ));
+    assert_eq!(sources(control)[0], A, "the scene stored the live source");
+}
+
+/// Finding R7: a ramped recall from before the virtual soundcheck kept its
+/// source switch waiting for the ramp's end, and it fired during the mode.
+/// Start drops it, the recall fault names it, and Talk (which stays live)
+/// keeps its live input.
+#[test]
+fn a_waiting_source_switch_does_not_fire_in_a_virtual_soundcheck() {
+    use SourceSide::{A, B};
+    let (show, ids) = soundcheck_show();
+    let mut engine = engine(show, 8);
+    let now = Instant::now();
+    let control = &mut engine.control;
+    let talk = ParamRef::Channel(ids[3], ChannelParam::Source);
+    request(
+        control,
+        Request::Set(vec![set(talk, ParamValue::Source(B))]),
+        now,
+    );
+    let id = SceneId::generate();
+    let store = SceneRequest::Store {
+        id,
+        number: 1,
+        name: "Talk on B".into(),
+        ramp: Ramp::from_ms(1000).unwrap(),
+        scope: RecallScope::everything(),
+    };
+    assert!(matches!(scene(control, store, now), Response::Committed(_)));
+    request(
+        control,
+        Request::Set(vec![set(talk, ParamValue::Source(A))]),
+        now,
+    );
+    assert!(matches!(
+        scene(control, SceneRequest::Recall(id), now),
+        Response::Committed(_)
+    ));
+    start_soundcheck(control, now);
+    control.tick(now + Duration::from_secs(2), &mut vec![]);
+    assert_eq!(sources(control)[3], A, "Talk stays live");
+    let fault = control.recall_fault().expect("the dropped switch is named");
+    assert_eq!(
+        fault.sets.iter().map(|set| set.target).collect::<Vec<_>>(),
+        [talk]
+    );
+}
+
+/// A show with one muted channel and scene 1: the channel open at -10 dB,
+/// with a 10 s ramp. The channel's unmute waits for the end of the ramp.
+fn ramp_fixture() -> (Show, SceneId, ParamRef) {
+    let mut show = show_with_channel(channel("Vox"));
+    let mute = ParamRef::Channel(show.channels[0].id, ChannelParam::Mute);
+    show.channels[0].fader_db = -10.0;
+    let id = SceneId::generate();
+    let ramp = Ramp::from_ms(10_000).unwrap();
+    let stored = (show.capture_scene(id, 1, "Open", ramp, RecallScope::everything())).unwrap();
+    show.scenes.push(stored);
+    show.channels[0].fader_db = 0.0;
+    show.channels[0].mute = true;
+    (show, id, mute)
+}
+
+fn switch(control: &EngineControl, target: ParamRef) -> ParamValue {
+    control.show().param(&target).unwrap().0
+}
+
+/// Puts the recall state that `reference` names on `leader` into the
+/// store of `follower`, as the host's follower fetches it.
+fn carry(leader: &EngineControl, follower: &mut EngineControl, reference: StateRef) {
+    let bytes = leader.state(&reference.hash).expect("the leader keeps it");
+    assert_eq!(follower.put_state(bytes.to_vec()), reference);
+}
+
+/// Applies each delta of `leader` after `start` on `follower`, at `at`,
+/// as the host's follower does; each must apply.
+fn follow_deltas(
+    leader: &EngineControl,
+    follower: &mut EngineControl,
+    start: Revision,
+    at: Instant,
+) {
+    for delta in leader.history.since(start).unwrap() {
+        if let Some(reference) = delta.recall {
+            carry(leader, follower, reference);
+        }
+        let recall = delta.recall.map(|reference| (reference, at));
+        let applied = follower.follow(delta.change, recall, at, &mut vec![]);
+        let ok = matches!(applied, Response::Committed(_) | Response::Accepted(_));
+        assert!(ok, "{applied:?}");
+    }
+}
+
+/// Finding R2: the recall state travels with the recall's delta. An engine
+/// that follows holds the end of the ramp and applies none of it, also when
+/// it is due. One that takes over 6 s into the 10 s ramp applies the end
+/// 4 s later, and Undo works there.
+#[test]
+fn an_engine_that_takes_over_during_a_ramp_finishes_the_recall_and_can_undo_it() {
+    let now = Instant::now();
+    let (show, id, mute) = ramp_fixture();
+    let mut leader = engine(show.clone(), 8);
+    let start = leader.control.revision();
+    scene(&mut leader.control, SceneRequest::Recall(id), now);
+    let deltas = leader.control.history.since(start).unwrap();
+    assert!(deltas.iter().any(|delta| delta.recall.is_some()));
+    let follower = || {
+        let mut follower = engine(show.clone(), 8);
+        follower.control.set_following(true);
+        follow_deltas(&leader.control, &mut follower.control, start, now);
+        follower
+    };
+
+    let mut held = follower();
+    let control = &mut held.control;
+    let revision = control.revision();
+    control.tick(now + Duration::from_secs(10), &mut vec![]);
+    assert_eq!(switch(control, mute), ParamValue::Switch(true), "held");
+    assert_eq!(control.revision(), revision, "a follower commits nothing");
+
+    let mut taken = follower();
+    let control = &mut taken.control;
+    control.tick(now + Duration::from_secs(6), &mut vec![]);
+    control.set_following(false);
+    control.tick(now + Duration::from_millis(9_900), &mut vec![]);
+    assert_eq!(switch(control, mute), ParamValue::Switch(true));
+    control.tick(now + Duration::from_secs(10), &mut vec![]);
+    assert_eq!(switch(control, mute), ParamValue::Switch(false), "the end");
+    let response = scene(control, SceneRequest::Undo, now + Duration::from_secs(11));
+    assert!(matches!(response, Response::Committed(_)), "{response:?}");
+    assert_eq!(switch(control, mute), ParamValue::Switch(true));
+    assert_eq!(fader_db(control), 0.0, "the undo record came too");
+}
+
+/// Finding R2: a snapshot 6 s into a 10 s ramp carries the recall state
+/// with 4 s left, so an engine that starts to follow then can finish it.
+#[test]
+fn a_snapshot_during_a_ramp_carries_its_end() {
+    let now = Instant::now();
+    let (show, id, mute) = ramp_fixture();
+    let mut leader = engine(show.clone(), 8);
+    scene(&mut leader.control, SceneRequest::Recall(id), now);
+    let at = now + Duration::from_secs(6);
+    let subscribe = Request::Subscribe(Subscribe {
+        state: StateMode::Snapshot,
+        ..Subscribe::default()
+    });
+    let Response::Subscribed(Subscribed {
+        snapshot: Some(snapshot),
+        recall: Some(recall),
+        ..
+    }) = leader
+        .control
+        .handle(Origin::Client(ClientId(1)), subscribe, at, &mut vec![])
+    else {
+        panic!("a snapshot with the recall state");
+    };
+    let bytes = leader.control.state(&recall.hash).unwrap();
+    let state: lambda_protocol::RecallState = lambda_model::cbor::decode(bytes).unwrap();
+    assert_eq!(state.ends[0].left_ms, 4_000);
+    let mut follower = engine(show, 8);
+    carry(&leader.control, &mut follower.control, recall);
+    let control = &mut follower.control;
+    control.set_following(true);
+    control.follow(Change::Show(snapshot), Some((recall, at)), at, &mut vec![]);
+    control.set_following(false);
+    control.tick(now + Duration::from_millis(9_900), &mut vec![]);
+    assert_eq!(switch(control, mute), ParamValue::Switch(true));
+    control.tick(now + Duration::from_secs(10), &mut vec![]);
+    assert_eq!(switch(control, mute), ParamValue::Switch(false));
+}
+
+/// Vox, a Band mute group that is on and does not hold it, and a Low DCA
+/// at -10 dB that does not hold it either. Scene 1 (1 s ramp, groups and
+/// membership in scope) puts Vox in Band and Low and turns Band off. Vox is
+/// open before and after the recall, so the recall holds it open; its
+/// acting fader glides from 0 dB to -10 dB.
+fn held_fixture() -> (Show, SceneId, StripRef, lambda_model::MuteGroupId) {
+    let mut show = show_with_channel(channel("Vox"));
+    let strip = StripRef::Channel(show.channels[0].id);
+    let band = lambda_model::MuteGroupId::generate();
+    let mut group = lambda_model::MuteGroup::new(band, "Band");
+    group.members.push(strip);
+    show.mute_groups = vec![group];
+    let mut low = lambda_model::Dca::new(lambda_model::DcaId::generate(), "Low");
+    low.fader_db = -10.0;
+    low.members.push(strip);
+    show.dcas = vec![low];
+    let scope = RecallScope(vec![ScopeRule {
+        strips: StripSet::All,
+        groups: GroupSet::EMPTY
+            .with(ParamGroup::Groups)
+            .with(ParamGroup::Membership),
+    }]);
+    let id = SceneId::generate();
+    let ramp = Ramp::from_ms(1_000).unwrap();
+    let stored = show.capture_scene(id, 1, "Band in", ramp, scope).unwrap();
+    show.scenes.push(stored);
+    show.mute_groups[0].on = true;
+    show.mute_groups[0].members.clear();
+    show.dcas[0].members.clear();
+    (show, id, strip, band)
+}
+
+/// True if a hold keeps the mute of `strip` open at `now`.
+fn held(control: &EngineControl, strip: StripRef, now: Instant) -> bool {
+    let mute = groups::gain_param(strip, false);
+    control.glides.apply(&mute, ParamValue::Switch(true), now) == ParamValue::Switch(false)
+}
+
+/// The last value that waits for the plan at the slot of `target`.
+fn waiting(control: &EngineControl, target: ParamRef) -> Option<ParamValue> {
+    let slot = control.plans.back()?.param_slot(&target)?;
+    (control.waiting.iter().rev())
+        .find(|record| record.slot == slot)
+        .map(|record| record.value)
+}
+
+/// An engine in control with `show`, and one that follows it, its
+/// parameter rings full so that the records wait where a test reads them.
+fn pair(show: Show) -> (Engine, Engine) {
+    let mut leader = engine(show.clone(), 32);
+    let mut follower = engine(show, 32);
+    follower.control.set_following(true);
+    fill_params(&mut leader.control);
+    fill_params(&mut follower.control);
+    (leader, follower)
+}
+
+/// Recalls `id` on the leader of a pair at `now`, and follows.
+fn recall_on(pair: &mut (Engine, Engine), id: SceneId, now: Instant) {
+    let start = pair.0.control.revision();
+    let response = scene(&mut pair.0.control, SceneRequest::Recall(id), now);
+    assert!(matches!(response, Response::Committed(_)), "{response:?}");
+    follow_deltas(&pair.0.control, &mut pair.1.control, start, now);
+}
+
+/// Finding R3: a strip that joins a mute group which turns off in the same
+/// ramped recall is open before and after, so it stays open for the ramp
+/// (the engine holds it: `Show::mute_holds`). An operator's mute of the
+/// strip during the ramp still acts at once.
+#[test]
+fn a_strip_that_joins_a_mute_group_that_turns_off_stays_open() {
+    let now = Instant::now();
+    let (show, id, strip, _) = held_fixture();
+    let mut engines = pair(show);
+    recall_on(&mut engines, id, now);
+    let mute = groups::gain_param(strip, false);
+    let control = &mut engines.0.control;
+    assert!(control.show().acting_mute(strip), "the show mutes it");
+    assert_ne!(
+        waiting(control, mute),
+        Some(ParamValue::Switch(true)),
+        "open"
+    );
+    control.tick(now + Duration::from_millis(500), &mut vec![]);
+    assert_ne!(
+        waiting(control, mute),
+        Some(ParamValue::Switch(true)),
+        "open"
+    );
+    let at = now + Duration::from_millis(600);
+    request(
+        control,
+        Request::Set(vec![set(mute, ParamValue::Switch(true))]),
+        at,
+    );
+    assert_eq!(
+        waiting(control, mute),
+        Some(ParamValue::Switch(true)),
+        "it acts"
+    );
+}
+
+/// Finding H1: a request that does not commit (invalid, stale or refused)
+/// ends no hold, on either engine: the mute that is heard stays.
+#[test]
+fn a_request_that_does_not_commit_keeps_the_hold_on_both_engines() {
+    let now = Instant::now();
+    let (show, id, strip, band) = held_fixture();
+    let mut engines = pair(show);
+    recall_on(&mut engines, id, now);
+    let at = now + Duration::from_millis(100);
+    let mute = groups::gain_param(strip, false);
+    let control = &mut engines.0.control;
+    let revision = control.revision();
+    let invalid = request(
+        control,
+        Request::Set(vec![set(mute, ParamValue::Number(1.0))]),
+        at,
+    );
+    assert!(matches!(invalid, Response::Invalid { .. }), "{invalid:?}");
+    let stale = Request::Transaction(Transaction {
+        base: Revision(0),
+        edits: vec![Edit::SetMember {
+            group: lambda_model::GroupRef::Mute(band),
+            strip,
+            member: false,
+        }],
+    });
+    assert!(matches!(request(control, stale, at), Response::Stale(_)));
+    let limit = control.limits.message;
+    control.limits.message = 0;
+    let refused = request(
+        control,
+        Request::Set(vec![set(mute, ParamValue::Switch(true))]),
+        at,
+    );
+    assert!(matches!(refused, Response::Rejected(_)), "{refused:?}");
+    control.limits.message = limit;
+    assert_eq!(control.revision(), revision, "nothing committed");
+    for engine in [&engines.0, &engines.1] {
+        assert!(held(&engine.control, strip, at));
+    }
+}
+
+/// Finding H1: the hold rule reads the change as it commits, after gang
+/// fan-out: a ganged mate's mute mutes the held strip at once, on both
+/// engines.
+#[test]
+fn a_ganged_mates_mute_ends_the_hold() {
+    let now = Instant::now();
+    let (mut show, id, strip, _) = held_fixture();
+    let other = channel("Mate");
+    let mate_id = other.id;
+    show.channels.push(other);
+    let StripRef::Channel(vox) = strip else {
+        unreachable!("a channel")
+    };
+    show.gangs.push(lambda_model::Gang {
+        id: lambda_model::GangId::generate(),
+        name: "Vocals".into(),
+        colour: lambda_model::Colour::default(),
+        members: vec![vox, mate_id],
+        links: lambda_model::LinkSet::FADER_MUTE,
+        suspended: false,
+    });
+    let mut engines = pair(show);
+    recall_on(&mut engines, id, now);
+    let at = now + Duration::from_millis(100);
+    let start = engines.0.control.revision();
+    let mate_mute = ParamRef::Channel(mate_id, ChannelParam::Mute);
+    let on = Request::Set(vec![set(mate_mute, ParamValue::Switch(true))]);
+    assert!(matches!(
+        request(&mut engines.0.control, on, at),
+        Response::Committed(_)
+    ));
+    follow_deltas(&engines.0.control, &mut engines.1.control, start, at);
+    let mute = groups::gain_param(strip, false);
+    for engine in [&engines.0, &engines.1] {
+        assert!(!held(&engine.control, strip, at));
+        assert_eq!(
+            waiting(&engine.control, mute),
+            Some(ParamValue::Switch(true))
+        );
+    }
+}
+
+/// Finding H1: removing the group that mutes a held strip, and taking a
+/// held strip out of the solo safe set while solo in place mutes the
+/// others, change what mutes it: each ends the hold on both engines.
+#[test]
+fn removing_its_group_or_its_solo_safe_ends_a_hold() {
+    let now = Instant::now();
+    let at = now + Duration::from_millis(100);
+    let (mut show, id, strip, band) = held_fixture();
+    let talk = channel("Talk");
+    let talk_id = talk.id;
+    show.channels.push(talk);
+    show.channels[0].solo_safe = true;
+    let StripRef::Channel(vox) = strip else {
+        unreachable!("a channel")
+    };
+    let edits = [
+        Edit::RemoveGroup(lambda_model::GroupRef::Mute(band)),
+        Edit::SetSoloSafe {
+            channel: vox,
+            safe: false,
+        },
+    ];
+    for edit in edits {
+        let mut engines = pair(show.clone());
+        let control = &mut engines.0.control;
+        let sip = ParamRef::cue_param(CueId::A, lambda_model::CueParam::SoloInPlace);
+        request(
+            control,
+            Request::Set(vec![set(sip, ParamValue::Switch(true))]),
+            now,
+        );
+        let solo = ParamRef::solo(CueId::A, StripRef::Channel(talk_id));
+        let pfl = ParamValue::Solo(lambda_model::Solo::Pfl);
+        request(control, Request::Set(vec![set(solo, pfl)]), now);
+        follow_deltas(&engines.0.control, &mut engines.1.control, Revision(0), now);
+        recall_on(&mut engines, id, now);
+        assert!(held(&engines.0.control, strip, now), "{edit:?}");
+        let base = engines.0.control.revision();
+        let change = Request::Transaction(Transaction {
+            base,
+            edits: vec![edit.clone()],
+        });
+        let response = request(&mut engines.0.control, change, at);
+        assert!(matches!(response, Response::Accepted(_)), "{response:?}");
+        follow_deltas(&engines.0.control, &mut engines.1.control, base, at);
+        for engine in [&engines.0, &engines.1] {
+            assert!(!held(&engine.control, strip, at), "{edit:?}");
+        }
+    }
+}
+
+/// Finding H1: a scene action that mutes a held strip acts at once, on
+/// both engines.
+#[test]
+fn a_scene_actions_mute_on_a_held_strip_acts_at_once() {
+    let now = Instant::now();
+    let (mut show, id, strip, _) = held_fixture();
+    let mute = groups::gain_param(strip, false);
+    show.scenes[0].actions = vec![lambda_model::SoftKeyAction::Control(
+        lambda_model::MidiAction::SetTo {
+            target: mute,
+            value: ParamValue::Switch(true),
+        },
+    )];
+    let mut engines = pair(show);
+    recall_on(&mut engines, id, now);
+    for engine in [&engines.0, &engines.1] {
+        assert!(!held(&engine.control, strip, now));
+        assert_eq!(
+            waiting(&engine.control, mute),
+            Some(ParamValue::Switch(true))
+        );
+    }
+}
+
+/// Finding H2: a structural edit during a ramped recall builds a plan that
+/// starts from the acting state: the held mute and the gliding fader.
+#[test]
+fn a_new_plan_during_a_ramp_keeps_the_holds_and_glides() {
+    let now = Instant::now();
+    let (show, id, strip, _) = held_fixture();
+    let mut engines = pair(show);
+    recall_on(&mut engines, id, now);
+    let at = now + Duration::from_millis(500);
+    let control = &mut engines.0.control;
+    let plans = control.plans.len();
+    let add = Request::Transaction(Transaction {
+        base: control.revision(),
+        edits: vec![Edit::AddChannel {
+            channel: channel("New"),
+            at: 1,
+        }],
+    });
+    assert!(matches!(request(control, add, at), Response::Accepted(_)));
+    assert_eq!(control.plans.len(), plans + 1, "a new plan");
+    let plan = control.plans.back().unwrap();
+    let mute = groups::gain_param(strip, false);
+    let fader = groups::gain_param(strip, true);
+    assert_eq!(plan.installed_value(&mute), Some(ParamValue::Switch(false)));
+    assert_eq!(plan.installed_value(&fader), Some(ParamValue::Number(-5.0)));
+}
+
+/// Finding H2: an engine that starts to follow halfway through a ramped
+/// recall plays the held mute and the gliding fader at once.
+#[test]
+fn a_follower_that_subscribes_during_a_ramp_plays_the_holds_at_once() {
+    let now = Instant::now();
+    let (show, id, strip, _) = held_fixture();
+    let (mut leader, mut follower) = pair(show);
+    scene(&mut leader.control, SceneRequest::Recall(id), now);
+    let at = now + Duration::from_millis(500);
+    let subscribe = Request::Subscribe(Subscribe {
+        state: StateMode::Snapshot,
+        ..Subscribe::default()
+    });
+    let Response::Subscribed(Subscribed {
+        snapshot: Some(snapshot),
+        recall: Some(recall),
+        ..
+    }) = (leader.control).handle(Origin::Client(ClientId(1)), subscribe, at, &mut vec![])
+    else {
+        panic!("a snapshot with the recall state");
+    };
+    carry(&leader.control, &mut follower.control, recall);
+    let control = &mut follower.control;
+    control.follow(Change::Show(snapshot), Some((recall, at)), at, &mut vec![]);
+    let mute = groups::gain_param(strip, false);
+    let fader = groups::gain_param(strip, true);
+    // Finding E2: the plan installs with them, from its first block.
+    let plan = control.plans.back().unwrap();
+    assert_eq!(plan.installed_value(&mute), Some(ParamValue::Switch(false)));
+    assert_eq!(plan.installed_value(&fader), Some(ParamValue::Number(-5.0)));
+}
+
+/// Finding H3: a Save as during a ramped recall commits a whole show; it
+/// names the recall state, so the engine that follows keeps the end.
+#[test]
+fn a_save_as_during_a_ramp_keeps_the_followers_recall() {
+    let test = crate::store::test_support::TestStore::new();
+    let now = Instant::now();
+    let (show, id, mute) = ramp_fixture();
+    let mut leader = start(config(8, Some(test.store.clone())), show.clone(), ()).unwrap();
+    let mut follower = engine(show, 8);
+    follower.control.set_following(true);
+    let start = leader.control.revision();
+    scene(&mut leader.control, SceneRequest::Recall(id), now);
+    let at = now + Duration::from_secs(2);
+    let save_as = Request::Show(ShowRequest::SaveAs {
+        name: "Copy".into(),
+    });
+    assert!(matches!(
+        request(&mut leader.control, save_as, at),
+        Response::Committed(_)
+    ));
+    follow_deltas(&leader.control, &mut follower.control, start, at);
+    let control = &mut follower.control;
+    control.set_following(false);
+    control.tick(now + Duration::from_secs(10), &mut vec![]);
+    assert_eq!(switch(control, mute), ParamValue::Switch(false), "the end");
+}
+
+/// Finding H3: two recall ends due in one tick commit one at a time, and
+/// the delta of the first names the second as still to come: an engine
+/// that takes over between them applies the second.
+#[test]
+fn two_ends_in_one_tick_each_name_what_is_still_to_come() {
+    let now = Instant::now();
+    let mut show = empty_show();
+    show.channels.extend([channel("One"), channel("Two")]);
+    let ramp = Ramp::from_ms(1_000).unwrap();
+    let mut ids = Vec::new();
+    for at in 0..2 {
+        let strip = StripRef::Channel(show.channels[at].id);
+        let scope = RecallScope(vec![ScopeRule {
+            strips: StripSet::Only(vec![strip]),
+            groups: GroupSet::EMPTY.with(ParamGroup::FaderMute),
+        }]);
+        let id = SceneId::generate();
+        let number = u16::try_from(at + 1).unwrap();
+        let stored = show.capture_scene(id, number, "", ramp, scope).unwrap();
+        show.scenes.push(stored);
+        ids.push(id);
+    }
+    for channel in &mut show.channels {
+        channel.mute = true;
+    }
+    let mutes: Vec<ParamRef> = (show.channels.iter())
+        .map(|channel| ParamRef::Channel(channel.id, ChannelParam::Mute))
+        .collect();
+    let (mut leader, mut follower) = pair(show);
+    for id in ids {
+        scene(&mut leader.control, SceneRequest::Recall(id), now);
+    }
+    let before_ends = leader.control.revision();
+    follow_deltas(&leader.control, &mut follower.control, Revision(0), now);
+    leader.control.tick(now + ramp_length(ramp), &mut vec![]);
+    let ends = leader.control.history.since(before_ends).unwrap();
+    assert_eq!(ends.len(), 2, "one delta per end");
+    let first = ends[0].recall.expect("the end names the recall state");
+    let bytes = leader.control.state(&first.hash).unwrap();
+    let state: lambda_protocol::RecallState = lambda_model::cbor::decode(bytes).unwrap();
+    assert_eq!(state.ends.len(), 1, "the second end is still to come");
+
+    // A takeover after the first end only.
+    carry(&leader.control, &mut follower.control, first);
+    let change = ends[0].change.clone();
+    let at = now + ramp_length(ramp);
+    follower
+        .control
+        .follow(change, Some((first, at)), at, &mut vec![]);
+    follower.control.set_following(false);
+    follower.control.tick(at, &mut vec![]);
+    for mute in mutes {
+        assert_eq!(switch(&follower.control, mute), ParamValue::Switch(false));
+    }
+}
+
+fn ramp_length(ramp: Ramp) -> Duration {
+    Duration::from_millis(u64::from(ramp.ms()))
+}
+
+/// Finding H4: the recall state goes by reference, so the delta of a full
+/// recall of a 128-channel, 48-bus show fits a message whose limit is just
+/// its own size, and an engine that follows gets it all.
+#[test]
+fn a_full_recall_at_the_message_limit_still_syncs_a_follower() {
+    let now = Instant::now();
+    let mut show = large_show(128, 48);
+    let scope = RecallScope::everything();
+    let id = SceneId::generate();
+    let ramp = Ramp::from_ms(1_000).unwrap();
+    let stored = show.capture_scene(id, 1, "Full", ramp, scope).unwrap();
+    show.scenes.push(stored);
+    // Every fader, send level and mute differs from the scene.
+    for channel in &mut show.channels {
+        channel.fader_db = -20.0;
+        channel.mute = true;
+        for send in &mut channel.sends {
+            send.level_db = -30.0;
+        }
+    }
+    let measure = |show: &Show| {
+        let mut probe = engine(show.clone(), 8);
+        let start = probe.control.revision();
+        scene(&mut probe.control, SceneRequest::Recall(id), now);
+        let delta = probe.control.history.since(start).unwrap().remove(0);
+        let reference = delta.recall.unwrap();
+        (
+            lambda_model::cbor::encoded_len(&delta.change),
+            reference.size,
+        )
+    };
+    let (change, state) = measure(&show);
+    eprintln!("full recall: change {change} bytes, recall state {state} bytes");
+    // The limit is what the recall needs, to the byte: the show after it at
+    // its wide length, or its delta, with the envelope and the reference.
+    let mut leader = engine(show.clone(), 8);
+    leader.control.limits.message = 0;
+    let Response::Rejected(rejected) = scene(&mut leader.control, SceneRequest::Recall(id), now)
+    else {
+        panic!("refused at no room");
+    };
+    let needed = usize::try_from(rejected.reasons[0].needed).unwrap();
+    assert!(
+        needed < change + state as usize,
+        "the state is not in the message"
+    );
+    leader.control.limits.message = needed;
+    let mut follower = engine(show, 8);
+    follower.control.set_following(true);
+    let start = leader.control.revision();
+    let response = scene(&mut leader.control, SceneRequest::Recall(id), now);
+    assert!(matches!(response, Response::Committed(_)), "{response:?}");
+    for delta in leader.control.history.since(start).unwrap() {
+        let message = EngineMessage::Delta(delta);
+        let len = lambda_model::cbor::encoded_len(&message);
+        assert!(len <= leader.control.limits.message, "{len} bytes");
+    }
+    follow_deltas(&leader.control, &mut follower.control, start, now);
+    assert_eq!(follower.control.show(), leader.control.show());
+    assert_eq!(
+        follower.control.recall_state(now, false),
+        leader.control.recall_state(now, false)
+    );
+}
+
+/// Finding P2: "all channels to B" is one request that the engine decides
+/// when it commits. During a virtual soundcheck it changes nothing and
+/// says why; after Return to live it switches the channels with a B patch
+/// that do not stay live.
+#[test]
+fn all_sources_is_decided_by_the_engine() {
+    use SourceSide::{A, B};
+    let (show, _) = soundcheck_show();
+    let mut engine = engine(show, 8);
+    let now = Instant::now();
+    let control = &mut engine.control;
+    start_soundcheck(control, now);
+    let during = sources(control);
+    let revision = control.revision();
+    assert_eq!(
+        request(control, Request::AllSources(A), now),
+        Response::Failed(Failure::Soundcheck)
+    );
+    assert_eq!(sources(control), during);
+    assert_eq!(control.revision(), revision);
+    request(control, Request::Soundcheck(false, Vec::new()), now);
+    request(control, Request::AllSources(B), now);
+    assert_eq!(
+        sources(control),
+        [B, B, B, A, A],
+        "Talk stays live; Host has no B"
+    );
+}
+
+/// Finding E1: a load during a ramped recall installs the loaded show's
+/// own values, also for a strip ID that both shows have: no hold or glide
+/// of the show before reaches the new plan.
+#[test]
+fn a_load_during_a_ramp_installs_the_loaded_values() {
+    let now = Instant::now();
+    let (show, id, strip, _) = held_fixture();
+    let mut loaded = show.clone();
+    loaded.channels[0].mute = true;
+    let mut engine = engine(show, 8);
+    let control = &mut engine.control;
+    scene(control, SceneRequest::Recall(id), now);
+    let at = now + Duration::from_millis(500);
+    assert!(held(control, strip, at));
+    let response = control.install_show(loaded, None, at, &mut vec![]);
+    assert!(matches!(response, Response::Committed(_)), "{response:?}");
+    let plan = control.plans.back().unwrap();
+    let mute = groups::gain_param(strip, false);
+    let fader = groups::gain_param(strip, true);
+    assert_eq!(plan.installed_value(&mute), Some(ParamValue::Switch(true)));
+    assert_eq!(plan.installed_value(&fader), Some(ParamValue::Number(0.0)));
+    assert!(!held(control, strip, at));
+}
+
+/// Finding E2: a followed change that the follower refuses leaves its
+/// recall state and the values that wait for its plan as they were.
+#[test]
+fn a_refused_followed_change_keeps_the_followers_recall() {
+    let now = Instant::now();
+    let (show, id, strip, _) = held_fixture();
+    let mut engines = pair(show);
+    recall_on(&mut engines, id, now);
+    let at = now + Duration::from_millis(100);
+    let start = engines.0.control.revision();
+    scene(&mut engines.0.control, SceneRequest::Undo, at);
+    let follower = &mut engines.1.control;
+    let (state, records) = (follower.recall_state(at, false), follower.waiting.clone());
+    follower.limits.message = 0;
+    for delta in engines.0.control.history.since(start).unwrap() {
+        let reference = delta.recall.expect("an undo names the recall state");
+        carry(&engines.0.control, follower, reference);
+        let response = follower.follow(delta.change, Some((reference, at)), at, &mut vec![]);
+        assert!(matches!(response, Response::Rejected(_)), "{response:?}");
+    }
+    assert_eq!(follower.recall_state(at, false), state);
+    assert_eq!(follower.waiting, records);
+    assert!(held(follower, strip, at));
+}
+
+/// Finding E3: a second recall ends the holds of the first on the leader;
+/// the follower, which takes the new state, sends the strip's acting mute
+/// too, so no hold stays there.
+#[test]
+fn a_second_recall_leaves_no_stale_hold_on_the_follower() {
+    let now = Instant::now();
+    let (mut show, id, strip, _) = held_fixture();
+    let other = channel("Other");
+    let fader = ParamRef::Channel(other.id, ChannelParam::Fader);
+    show.channels.push(other);
+    let second = scene_of(
+        &mut show,
+        vec![lambda_model::Setting {
+            target: fader,
+            value: ParamValue::Number(-6.0),
+        }],
+        Ramp::from_ms(1_000).unwrap(),
+    );
+    let second_id = second.id;
+    show.scenes.push(Scene {
+        number: 2,
+        ..second
+    });
+    let mut engines = pair(show);
+    recall_on(&mut engines, id, now);
+    let at = now + Duration::from_millis(100);
+    recall_on(&mut engines, second_id, at);
+    let mute = groups::gain_param(strip, false);
+    for engine in [&engines.0, &engines.1] {
+        assert!(!held(&engine.control, strip, at));
+        assert_eq!(
+            waiting(&engine.control, mute),
+            Some(ParamValue::Switch(true))
+        );
+    }
+}
+
+/// Finding E4: a cut scene stored with a microphone open and the action
+/// "mute it" commits its action in the recall's own change: no delta ever
+/// opens the microphone, also on a second recall.
+#[test]
+fn a_scene_action_commits_with_its_recall() {
+    let now = Instant::now();
+    let mut show = show_with_channel(channel("Mic"));
+    let mute = ParamRef::Channel(show.channels[0].id, ChannelParam::Mute);
+    let open = lambda_model::Setting {
+        target: mute,
+        value: ParamValue::Switch(false),
+    };
+    let mut stored = scene_of(&mut show, vec![open], Ramp::ZERO);
+    stored.actions = vec![lambda_model::SoftKeyAction::Control(
+        lambda_model::MidiAction::SetTo {
+            target: mute,
+            value: ParamValue::Switch(true),
+        },
+    )];
+    let id = stored.id;
+    show.scenes.push(stored);
+    show.channels[0].mute = true;
+    let mut engine = engine(show, 32);
+    let control = &mut engine.control;
+    for _ in 0..2 {
+        scene(control, SceneRequest::Recall(id), now);
+    }
+    let opens = |sets: &[ParamSet]| {
+        sets.iter()
+            .any(|set| set.target == mute && set.value == open.value)
+    };
+    for delta in control.history.since(Revision(0)).unwrap() {
+        let opened = match &delta.change {
+            Change::Sets(sets) | Change::Combined { sets, .. } => opens(sets),
+            Change::Edits(_) | Change::Show(_) => false,
+        };
+        assert!(!opened, "{delta:?}");
+    }
+    assert_eq!(switch(control, mute), ParamValue::Switch(true));
+}
+
+/// Finding G1: the operator's hand wins over a glide. A fader pulled to Off
+/// during a membership glide is at Off in the plan at once, on both
+/// engines.
+#[test]
+fn a_fader_set_during_a_glide_ends_the_glide() {
+    let now = Instant::now();
+    let (show, id, strip, _) = held_fixture();
+    let mut engines = pair(show);
+    recall_on(&mut engines, id, now);
+    let at = now + Duration::from_millis(100);
+    let start = engines.0.control.revision();
+    let fader = groups::gain_param(strip, true);
+    let off = Request::Set(vec![set(fader, ParamValue::Number(f32::NEG_INFINITY))]);
+    assert!(matches!(
+        request(&mut engines.0.control, off, at),
+        Response::Committed(_)
+    ));
+    follow_deltas(&engines.0.control, &mut engines.1.control, start, at);
+    for engine in [&engines.0, &engines.1] {
+        let value = waiting(&engine.control, fader);
+        assert_eq!(value, Some(ParamValue::Number(f32::NEG_INFINITY)));
+    }
+}
+
+/// Finding G1: a cut recall during a glide cuts: the strip's fader goes to
+/// its new acting value at once.
+#[test]
+fn a_cut_recall_during_a_glide_cuts() {
+    let now = Instant::now();
+    let (mut show, id, strip, _) = held_fixture();
+    let fader = groups::gain_param(strip, true);
+    let cut = scene_of(
+        &mut show,
+        vec![lambda_model::Setting {
+            target: fader,
+            value: ParamValue::Number(-20.0),
+        }],
+        Ramp::ZERO,
+    );
+    let cut_id = cut.id;
+    show.scenes.push(Scene { number: 2, ..cut });
+    let mut engines = pair(show);
+    recall_on(&mut engines, id, now);
+    let at = now + Duration::from_millis(100);
+    recall_on(&mut engines, cut_id, at);
+    for engine in [&engines.0, &engines.1] {
+        // -20 dB with the Low DCA at -10 dB.
+        assert_eq!(
+            waiting(&engine.control, fader),
+            Some(ParamValue::Number(-30.0))
+        );
+    }
+}
+
+/// Finding G2: a second recall keeps a strip held open with the same mute
+/// but another owner (it moves from one mute group that turns off to
+/// another). The follower takes the new hold's basis from the show after
+/// that commit, so it keeps the hold as the leader does.
+#[test]
+fn a_follower_keeps_a_hold_that_a_second_recall_owns_again() {
+    use lambda_model::{MuteGroup, MuteGroupId};
+
+    let now = Instant::now();
+    let mut show = show_with_channel(channel("Vox"));
+    let strip = StripRef::Channel(show.channels[0].id);
+    let (band, other) = (MuteGroupId::generate(), MuteGroupId::generate());
+    show.mute_groups = vec![MuteGroup::new(band, "Band"), MuteGroup::new(other, "Other")];
+    let scope = RecallScope(vec![ScopeRule {
+        strips: StripSet::All,
+        groups: GroupSet::EMPTY
+            .with(ParamGroup::Groups)
+            .with(ParamGroup::Membership),
+    }]);
+    let ramp = Ramp::from_ms(1_000).unwrap();
+    let mut ids = Vec::new();
+    for (number, (member, off)) in [(band, band), (other, other)].into_iter().enumerate() {
+        let mut stored = show.clone();
+        for group in &mut stored.mute_groups {
+            group.on = group.id != off;
+            group.members = if group.id == member {
+                vec![strip]
+            } else {
+                vec![]
+            };
+        }
+        let id = SceneId::generate();
+        let number = u16::try_from(number + 1).unwrap();
+        let scene = stored
+            .capture_scene(id, number, "", ramp, scope.clone())
+            .unwrap();
+        show.scene_data = stored.scene_data;
+        show.scenes.push(scene);
+        ids.push(id);
+    }
+    for group in &mut show.mute_groups {
+        group.on = true;
+    }
+    let mut engines = pair(show);
+    recall_on(&mut engines, ids[0], now);
+    let at = now + Duration::from_millis(100);
+    recall_on(&mut engines, ids[1], at);
+    for engine in [&engines.0, &engines.1] {
+        let groups = engine
+            .control
+            .show()
+            .member_setting(strip)
+            .unwrap()
+            .mute_groups;
+        assert_eq!(groups, [other]);
+        assert!(held(&engine.control, strip, at));
+    }
+}
+
+/// Finding G3: a scene's action gets what a client's set gets: its mute of
+/// a ganged channel mutes the mate, and its solo in "One solo" mode clears
+/// the other solo.
+#[test]
+fn a_scene_action_fans_out_as_a_clients_set() {
+    let now = Instant::now();
+    let mut show = show_with_channel(channel("Vox"));
+    let mate = channel("Mate");
+    let (vox, mate_id) = (show.channels[0].id, mate.id);
+    show.channels.push(mate);
+    show.gangs.push(lambda_model::Gang {
+        id: lambda_model::GangId::generate(),
+        name: "Vocals".into(),
+        colour: lambda_model::Colour::default(),
+        members: vec![vox, mate_id],
+        links: lambda_model::LinkSet::FADER_MUTE,
+        suspended: false,
+    });
+    show.cue.solo_mode = lambda_model::SoloMode::Exclusive;
+    show.channels[1].solo = lambda_model::Solo::Pfl;
+    let fader = ParamRef::Channel(vox, ChannelParam::Fader);
+    let mut stored = scene_of(
+        &mut show,
+        vec![lambda_model::Setting {
+            target: fader,
+            value: ParamValue::Number(-10.0),
+        }],
+        Ramp::ZERO,
+    );
+    let solo = ParamRef::solo(CueId::A, StripRef::Channel(vox));
+    stored.actions = [
+        (
+            ParamRef::Channel(vox, ChannelParam::Mute),
+            ParamValue::Switch(true),
+        ),
+        (solo, ParamValue::Solo(lambda_model::Solo::Pfl)),
+    ]
+    .map(|(target, value)| {
+        lambda_model::SoftKeyAction::Control(lambda_model::MidiAction::SetTo { target, value })
+    })
+    .to_vec();
+    let id = stored.id;
+    show.scenes.push(stored);
+    let mut engine = engine(show, 8);
+    let control = &mut engine.control;
+    scene(control, SceneRequest::Recall(id), now);
+    let mate_mute = ParamRef::Channel(mate_id, ChannelParam::Mute);
+    assert_eq!(
+        switch(control, mate_mute),
+        ParamValue::Switch(true),
+        "the mate"
+    );
+    let mate_solo = control.show().solo(CueId::A, StripRef::Channel(mate_id));
+    assert_eq!(mate_solo, lambda_model::Solo::Off, "one solo");
+}
+
+/// Finding G4: an action whose value equals a value that the ramped scene
+/// changes at its end applies at the start: the action takes the target.
+#[test]
+fn an_action_that_matches_a_delayed_scene_value_applies_at_the_start() {
+    let now = Instant::now();
+    let mut show = show_with_channel(channel("Vox"));
+    let source = ParamRef::Channel(show.channels[0].id, ChannelParam::Source);
+    let b = ParamValue::Source(SourceSide::B);
+    let mut stored = scene_of(
+        &mut show,
+        vec![lambda_model::Setting {
+            target: source,
+            value: b,
+        }],
+        Ramp::from_ms(1_000).unwrap(),
+    );
+    stored.actions = vec![lambda_model::SoftKeyAction::Control(
+        lambda_model::MidiAction::SetTo {
+            target: source,
+            value: b,
+        },
+    )];
+    let id = stored.id;
+    show.scenes.push(stored);
+    let mut engine = engine(show, 8);
+    let control = &mut engine.control;
+    scene(control, SceneRequest::Recall(id), now);
+    assert_eq!(switch(control, source), b, "at the start");
+    assert!(control.recall_ends.is_empty(), "nothing waits");
+}
+
+/// Finding G5: Undo leaves an action's effect, also when the scene stores
+/// the action's target too.
+#[test]
+fn undo_leaves_an_actions_effect() {
+    let now = Instant::now();
+    let mut show = show_with_channel(channel("Vox"));
+    let mute = ParamRef::Channel(show.channels[0].id, ChannelParam::Mute);
+    let fader = ParamRef::Channel(show.channels[0].id, ChannelParam::Fader);
+    let on = ParamValue::Switch(true);
+    let mut stored = scene_of(
+        &mut show,
+        vec![
+            lambda_model::Setting {
+                target: mute,
+                value: on,
+            },
+            lambda_model::Setting {
+                target: fader,
+                value: ParamValue::Number(-10.0),
+            },
+        ],
+        Ramp::ZERO,
+    );
+    stored.actions = vec![lambda_model::SoftKeyAction::Control(
+        lambda_model::MidiAction::SetTo {
+            target: mute,
+            value: on,
+        },
+    )];
+    let id = stored.id;
+    show.scenes.push(stored);
+    let mut engine = engine(show, 8);
+    let control = &mut engine.control;
+    scene(control, SceneRequest::Recall(id), now);
+    assert_eq!(switch(control, mute), on);
+    scene(control, SceneRequest::Undo, now);
+    assert_eq!(fader_db(control), 0.0, "Undo takes the values back");
+    assert_eq!(switch(control, mute), on, "and leaves the action");
+}
+
+/// Finding S3: Start names the channels that its panel showed. When
+/// another client gave a channel a B patch since, the engine's list
+/// differs: Start is refused and nothing changes.
+#[test]
+fn a_soundcheck_start_refuses_a_list_that_changed() {
+    let (show, ids) = soundcheck_show();
+    let mut engine = engine(show, 8);
+    let now = Instant::now();
+    let control = &mut engine.control;
+    let shown = control.show().soundcheck_preview();
+    let host_b = lambda_model::InputPatch {
+        channel: ids[4],
+        side: SourceSide::B,
+        input: lambda_model::IoChannel(1),
+    };
+    let base = control.revision();
+    let patched = request(
+        control,
+        Request::Transaction(Transaction {
+            base,
+            edits: vec![Edit::PatchInput(host_b)],
+        }),
+        now,
+    );
+    assert!(matches!(patched, Response::Accepted(_)), "{patched:?}");
+    let before = sources(control);
+    assert_eq!(
+        request(control, Request::Soundcheck(true, shown), now),
+        Response::Failed(Failure::PatchChanged)
+    );
+    assert!(!control.show().soundcheck.is_on());
+    assert_eq!(sources(control), before);
+    // B1: once the mode is on, a second Start with a list that a later
+    // Stay live choice made old changes nothing and answers as before.
+    let stale = control.show().soundcheck_preview();
+    start_soundcheck(control, now);
+    let base = control.revision();
+    request(
+        control,
+        Request::Transaction(Transaction {
+            base,
+            edits: vec![Edit::SetStaysLive {
+                channel: ids[0],
+                live: true,
+            }],
+        }),
+        now,
+    );
+    let revision = control.revision();
+    assert_eq!(
+        request(control, Request::Soundcheck(true, stale), now),
+        Response::Committed(revision)
+    );
+}
+
+/// Vox and Mate, ganged on fader and mute, and a scene with `values`,
+/// `ramp` and the one action "Mute Vox".
+fn ganged_action(values: &[(usize, ChannelParam, ParamValue)], ramp: Ramp) -> (Show, SceneId) {
+    let mut show = show_with_channel(channel("Vox"));
+    show.channels.push(channel("Mate"));
+    let ids = [show.channels[0].id, show.channels[1].id];
+    show.gangs.push(lambda_model::Gang {
+        id: lambda_model::GangId::generate(),
+        name: "Vocals".into(),
+        colour: lambda_model::Colour::default(),
+        members: ids.to_vec(),
+        links: lambda_model::LinkSet::FADER_MUTE,
+        suspended: false,
+    });
+    let values = (values.iter())
+        .map(|&(at, param, value)| lambda_model::Setting {
+            target: ParamRef::Channel(ids[at], param),
+            value,
+        })
+        .collect();
+    let mut stored = scene_of(&mut show, values, ramp);
+    stored.actions = vec![lambda_model::SoftKeyAction::Control(
+        lambda_model::MidiAction::SetTo {
+            target: ParamRef::Channel(ids[0], ChannelParam::Mute),
+            value: ParamValue::Switch(true),
+        },
+    )];
+    let id = stored.id;
+    show.scenes.push(stored);
+    (show, id)
+}
+
+/// Finding A2: an action governs its gang mates too, whatever their
+/// values: (a) a ramped scene that opens the muted mate at its end leaves
+/// it muted; (b) with Vox muted already, the open mate mutes at the start;
+/// (c) Undo of a cut leaves the action's effect on both.
+#[test]
+fn an_action_governs_its_gang_mates() {
+    use ChannelParam::Mute;
+
+    let now = Instant::now();
+    let (on, off) = (ParamValue::Switch(true), ParamValue::Switch(false));
+    let mute = |control: &EngineControl, at: usize| {
+        switch(
+            control,
+            ParamRef::Channel(control.show().channels[at].id, Mute),
+        )
+    };
+    let ramp = Ramp::from_ms(1_000).unwrap();
+    let (mut show, id) = ganged_action(&[(1, Mute, off)], ramp);
+    show.channels[1].mute = true;
+    let mut a = engine(show, 8);
+    scene(&mut a.control, SceneRequest::Recall(id), now);
+    a.control.tick(now + Duration::from_secs(1), &mut vec![]);
+    assert_eq!(mute(&a.control, 1), on, "(a) the mate stays muted");
+
+    let fader = (0, ChannelParam::Fader, ParamValue::Number(-10.0));
+    let (mut show, id) = ganged_action(&[fader], ramp);
+    show.channels[0].mute = true;
+    let mut b = engine(show, 8);
+    scene(&mut b.control, SceneRequest::Recall(id), now);
+    assert_eq!(mute(&b.control, 1), on, "(b) the mate mutes at the start");
+
+    let (show, id) = ganged_action(&[(1, Mute, on)], Ramp::ZERO);
+    let mut c = engine(show, 8);
+    scene(&mut c.control, SceneRequest::Recall(id), now);
+    scene(&mut c.control, SceneRequest::Undo, now);
+    assert_eq!((mute(&c.control, 0), mute(&c.control, 1)), (on, on), "(c)");
+}
+
+/// Finding A1: an action on one channel's source governs that source
+/// only: the scene's stored source of another channel still recalls.
+#[test]
+fn a_source_action_leaves_the_other_stored_sources() {
+    let now = Instant::now();
+    let mut show = show_with_channel(channel("Vox"));
+    show.channels.push(channel("Keys"));
+    let sources: Vec<ParamRef> = (show.channels.iter())
+        .map(|channel| ParamRef::Channel(channel.id, ChannelParam::Source))
+        .collect();
+    let b = ParamValue::Source(SourceSide::B);
+    let values = (sources.iter())
+        .map(|&target| lambda_model::Setting { target, value: b })
+        .collect();
+    let mut stored = scene_of(&mut show, values, Ramp::ZERO);
+    stored.actions = vec![lambda_model::SoftKeyAction::Control(
+        lambda_model::MidiAction::SetTo {
+            target: sources[0],
+            value: b,
+        },
+    )];
+    let id = stored.id;
+    show.scenes.push(stored);
+    let mut engine = engine(show, 8);
+    scene(&mut engine.control, SceneRequest::Recall(id), now);
+    for source in sources {
+        assert_eq!(switch(&engine.control, source), b);
+    }
+}
+
+/// Finding A3: a cut during a membership glide ends the glide also when
+/// the cut's stored fader and membership hold already (it sets nothing):
+/// the plan's fader is at the acting value at once.
+#[test]
+fn a_cut_that_sets_nothing_still_ends_the_glide() {
+    let now = Instant::now();
+    let mut show = show_with_channel(channel("Vox"));
+    let strip = StripRef::Channel(show.channels[0].id);
+    let mut low = lambda_model::Dca::new(lambda_model::DcaId::generate(), "Low");
+    low.fader_db = -10.0;
+    low.members.push(strip);
+    show.dcas = vec![low];
+    let scope = RecallScope(vec![ScopeRule {
+        strips: StripSet::All,
+        groups: GroupSet::EMPTY
+            .with(ParamGroup::FaderMute)
+            .with(ParamGroup::Membership),
+    }]);
+    let mut ids = Vec::new();
+    for (number, ramp) in [(1, Ramp::from_ms(10_000).unwrap()), (2, Ramp::ZERO)] {
+        let id = SceneId::generate();
+        let stored = show
+            .capture_scene(id, number, "", ramp, scope.clone())
+            .unwrap();
+        show.scenes.push(stored);
+        ids.push(id);
+    }
+    show.dcas[0].members.clear();
+    let mut engine = engine(show, 8);
+    let control = &mut engine.control;
+    fill_params(control);
+    scene(control, SceneRequest::Recall(ids[0]), now);
+    scene(
+        control,
+        SceneRequest::Recall(ids[1]),
+        now + Duration::from_secs(1),
+    );
+    let fader = groups::gain_param(strip, true);
+    assert_eq!(waiting(control, fader), Some(ParamValue::Number(-10.0)));
+}
+
+/// Finding E1 (pass 7b): an action governs what an earlier recall left in
+/// flight for its targets: a ten-second recall's pending unmute of a gang
+/// mate does not fire after a scene whose action mutes the gang.
+#[test]
+fn an_action_ends_an_earlier_recalls_pending_end_of_a_gang_mate() {
+    use ChannelParam::Mute;
+
+    let now = Instant::now();
+    let (mut show, muting) = ganged_action(&[], Ramp::ZERO);
+    let mate = ParamRef::Channel(show.channels[1].id, Mute);
+    show.channels[1].mute = true;
+    let opening = lambda_model::Setting {
+        target: mate,
+        value: ParamValue::Switch(false),
+    };
+    let ten = scene_of(&mut show, vec![opening], Ramp::from_ms(10_000).unwrap());
+    let ten_id = ten.id;
+    show.scenes.push(Scene { number: 2, ..ten });
+    let mut engine = engine(show, 8);
+    let control = &mut engine.control;
+    scene(control, SceneRequest::Recall(ten_id), now);
+    scene(
+        control,
+        SceneRequest::Recall(muting),
+        now + Duration::from_secs(1),
+    );
+    control.tick(now + Duration::from_secs(10), &mut vec![]);
+    assert_eq!(
+        switch(control, mate),
+        ParamValue::Switch(true),
+        "still muted"
+    );
+}
+
+/// Finding E2 (pass 7b): a solo action governs its own solo, and the other
+/// solos of its cue bus only in "One solo" mode: not the other cue bus.
+#[test]
+fn a_solo_action_governs_only_its_cue_bus_in_one_solo_mode() {
+    let mut show = show_with_channel(channel("Vox"));
+    show.channels.push(channel("Keys"));
+    let (vox, keys) = (
+        StripRef::Channel(show.channels[0].id),
+        StripRef::Channel(show.channels[1].id),
+    );
+    let mut stored = scene_of(&mut show, Vec::new(), Ramp::ZERO);
+    stored.actions = vec![lambda_model::SoftKeyAction::Control(
+        lambda_model::MidiAction::SetTo {
+            target: ParamRef::solo(CueId::A, vox),
+            value: ParamValue::Solo(lambda_model::Solo::Pfl),
+        },
+    )];
+    let additive = engine(show.clone(), 8);
+    let governed = additive.control.governed(&stored);
+    assert!(governed.contains(&ParamRef::solo(CueId::A, vox)));
+    assert!(
+        !governed.contains(&ParamRef::solo(CueId::A, keys)),
+        "additive"
+    );
+    show.cue.solo_mode = lambda_model::SoloMode::Exclusive;
+    let exclusive = engine(show, 8);
+    let governed = exclusive.control.governed(&stored);
+    assert!(
+        governed.contains(&ParamRef::solo(CueId::A, keys)),
+        "one solo"
+    );
+    assert!(
+        !governed.contains(&ParamRef::solo(CueId::B, keys)),
+        "not Cue B"
+    );
+}
+
+/// Finding F1 (pass 7c): the soundcheck's drop of a waiting source switch
+/// writes the recall fault by the one rule: after the host published an
+/// earlier fault, the drop starts a new one, and a send failure of the same
+/// pass joins it instead of replacing it.
+#[test]
+fn a_dropped_source_switch_and_an_unsent_message_share_one_notice() {
+    use SourceSide::{A, B};
+    let (show, ids) = soundcheck_show();
+    let mut engine = engine(show, 8);
+    let now = Instant::now();
+    let control = &mut engine.control;
+    let talk = ParamRef::Channel(ids[3], ChannelParam::Source);
+    let side = |side| Request::Set(vec![set(talk, ParamValue::Source(side))]);
+    request(control, side(B), now);
+    let id = SceneId::generate();
+    let store = SceneRequest::Store {
+        id,
+        number: 1,
+        name: "Talk on B".into(),
+        ramp: Ramp::from_ms(1000).unwrap(),
+        scope: RecallScope::everything(),
+    };
+    scene(control, store, now);
+    request(control, side(A), now);
+    scene(control, SceneRequest::Recall(id), now);
+    let _ = control.publish_recall_fault();
+    start_soundcheck(control, now);
+    control.note_unsent(id, vec!["MIDI to Lights".into()]);
+    let fault = control.publish_recall_fault().expect("one notice");
+    let targets: Vec<ParamRef> = fault.sets.iter().map(|set| set.target).collect();
+    assert_eq!((targets, fault.unsent.len()), (vec![talk], 1));
+}
+
+/// Finding F2 (pass 7c): a joined recall fault names the scene of its
+/// sets: the newer scene's sets replace those of another scene, and the
+/// unsent words of both stay.
+#[test]
+fn a_joined_recall_fault_names_the_scene_of_its_sets() {
+    let mut engine = engine(show_with_channel(channel("Vox")), 8);
+    let control = &mut engine.control;
+    let mute = ParamRef::Channel(control.show().channels[0].id, ChannelParam::Mute);
+    let (a, b) = (SceneId::generate(), SceneId::generate());
+    let fault = |scene, value, unsent: &str| lambda_protocol::RecallFault {
+        scene: Some(scene),
+        sets: vec![set(mute, ParamValue::Switch(value))],
+        unsent: vec![unsent.into()],
+    };
+    control.record_fault(fault(a, true, "OSC to Video"));
+    control.record_fault(fault(b, false, "MIDI to Lights"));
+    let joined = control.publish_recall_fault().unwrap();
+    assert_eq!(joined.scene, Some(b));
+    assert_eq!(joined.sets, [set(mute, ParamValue::Switch(false))]);
+    assert_eq!(joined.unsent.len(), 2);
+}
+
+/// Finding S1 (round 7): Start names the B source of each channel that its
+/// panel showed. When another client moves Kick's B patch to another input
+/// under the open panel, the channels are the same but Start is refused.
+#[test]
+fn a_soundcheck_start_refuses_a_moved_b_source() {
+    let (show, ids) = soundcheck_show();
+    let mut engine = engine(show, 8);
+    let now = Instant::now();
+    let control = &mut engine.control;
+    let shown = control.show().soundcheck_preview();
+    let base = control.revision();
+    let moved = request(
+        control,
+        Request::Transaction(Transaction {
+            base,
+            edits: vec![Edit::PatchInput(lambda_model::InputPatch {
+                channel: ids[0],
+                side: SourceSide::B,
+                input: lambda_model::IoChannel(0),
+            })],
+        }),
+        now,
+    );
+    assert!(matches!(moved, Response::Accepted(_)), "{moved:?}");
+    assert_eq!(
+        request(control, Request::Soundcheck(true, shown), now),
+        Response::Failed(Failure::PatchChanged)
+    );
+    assert!(!control.show().soundcheck.is_on());
+}
+
+/// Finding D4 (pass 8): Start names how many inputs each B source takes.
+/// When another client makes Kick stereo under the open panel, its first
+/// B input is the same but it takes two: Start is refused.
+#[test]
+fn a_soundcheck_start_refuses_a_channel_made_stereo() {
+    let (mut show, ids) = soundcheck_show();
+    // Kick's B on the first input, so that a stereo Kick fits the device.
+    for patch in &mut show.patch.inputs {
+        if patch.channel == ids[0] {
+            patch.input = lambda_model::IoChannel(0);
+        }
+    }
+    let mut engine = engine(show, 8);
+    let now = Instant::now();
+    let control = &mut engine.control;
+    let shown = control.show().soundcheck_preview();
+    let base = control.revision();
+    let wider = request(
+        control,
+        Request::Transaction(Transaction {
+            base,
+            edits: vec![Edit::SetWidth {
+                strip: StripRef::Channel(ids[0]),
+                width: Width::Stereo,
+            }],
+        }),
+        now,
+    );
+    assert!(matches!(wider, Response::Accepted(_)), "{wider:?}");
+    assert_eq!(
+        request(control, Request::Soundcheck(true, shown), now),
+        Response::Failed(Failure::PatchChanged)
+    );
+    assert!(!control.show().soundcheck.is_on());
+}
+
+/// Finding K1: no recall changes a recall-safe control, and nor does a
+/// scene action: "Mute Vox" mutes Vox, but its gang fan-out leaves the
+/// mate, which is safe for Fader/Mute, as it was.
+#[test]
+fn a_scene_action_leaves_a_recall_safe_control() {
+    let now = Instant::now();
+    let (mut show, id) = ganged_action(&[], Ramp::ZERO);
+    let mate = StripRef::Channel(show.channels[1].id);
+    show.safes = RecallScope(vec![ScopeRule {
+        strips: StripSet::Only(vec![mate]),
+        groups: GroupSet::EMPTY.with(ParamGroup::FaderMute),
+    }]);
+    let mutes = [0, 1].map(|at| ParamRef::Channel(show.channels[at].id, ChannelParam::Mute));
+    let mut engine = engine(show, 8);
+    let control = &mut engine.control;
+    scene(control, SceneRequest::Recall(id), now);
+    assert_eq!(switch(control, mutes[0]), ParamValue::Switch(true));
+    assert_eq!(switch(control, mutes[1]), ParamValue::Switch(false), "safe");
+}
+
+/// Finding K2: a recall clears only a recall fault that the host has
+/// shown: an unsent message of the scene before stays for the operator.
+#[test]
+fn a_recall_keeps_an_unpublished_recall_fault() {
+    let now = Instant::now();
+    let (show, _, [one, two, _]) = pointer_fixture(Ramp::ZERO);
+    let mut engine = engine(show, 8);
+    let control = &mut engine.control;
+    scene(control, SceneRequest::Recall(one), now);
+    control.note_unsent(one, vec!["MIDI to Lights".into()]);
+    scene(control, SceneRequest::Recall(two), now);
+    let fault = control.publish_recall_fault().expect("still there");
+    assert_eq!(fault.unsent.len(), 1);
+}
+
+/// Finding K3: what a scene's action sets is the scene's. With solo in
+/// place armed, a client solos Vox, then a scene's action solos Vox too:
+/// when the client goes, Vox stays soloed.
+#[test]
+fn a_solo_that_a_scene_action_set_outlives_the_client() {
+    let now = Instant::now();
+    let mut show = show_with_channel(channel("Vox"));
+    show.channels.push(channel("Keys"));
+    let vox = StripRef::Channel(show.channels[0].id);
+    let solo = ParamRef::solo(CueId::A, vox);
+    let pfl = ParamValue::Solo(lambda_model::Solo::Pfl);
+    let mut stored = scene_of(&mut show, Vec::new(), Ramp::ZERO);
+    stored.actions = vec![lambda_model::SoftKeyAction::Control(
+        lambda_model::MidiAction::SetTo {
+            target: solo,
+            value: pfl,
+        },
+    )];
+    let id = stored.id;
+    show.scenes.push(stored);
+    let mut engine = engine(show, 8);
+    let control = &mut engine.control;
+    let sip = ParamRef::cue_param(CueId::A, lambda_model::CueParam::SoloInPlace);
+    request(
+        control,
+        Request::Set(vec![set(sip, ParamValue::Switch(true))]),
+        now,
+    );
+    let client = Origin::Client(ClientId(7));
+    control.handle(client, Request::Set(vec![set(solo, pfl)]), now, &mut vec![]);
+    scene(control, SceneRequest::Recall(id), now);
+    control.disconnect(ClientId(7));
+    control.tick(now, &mut vec![]);
+    assert_eq!(control.show().solo(CueId::A, vox), lambda_model::Solo::Pfl);
+}
+
+/// Finding K4 (a): an operator's DCA membership edit of a gliding strip
+/// ends its glide: the fader goes to its new acting value at once.
+#[test]
+fn a_membership_edit_ends_a_glide() {
+    let now = Instant::now();
+    let (mut show, id, strip, _) = held_fixture();
+    let mut down = lambda_model::Dca::new(lambda_model::DcaId::generate(), "Down");
+    down.fader_db = -20.0;
+    let down_id = down.id;
+    show.dcas.push(down);
+    let mut engines = pair(show);
+    recall_on(&mut engines, id, now);
+    let control = &mut engines.0.control;
+    let into = Request::Transaction(Transaction {
+        base: control.revision(),
+        edits: vec![Edit::SetMember {
+            group: lambda_model::GroupRef::Dca(down_id),
+            strip,
+            member: true,
+        }],
+    });
+    let at = now + Duration::from_millis(100);
+    assert!(matches!(request(control, into, at), Response::Accepted(_)));
+    // 0 dB with Low at -10 dB and Down at -20 dB.
+    let fader = groups::gain_param(strip, true);
+    assert_eq!(waiting(control, fader), Some(ParamValue::Number(-30.0)));
+}
+
+/// Finding K4 (b): a glide belongs to the recall that started it. A second,
+/// shorter ramped recall that sets the gliding strip's fader starts the
+/// glide again from where it is, so at the end of the second ramp the
+/// fader is at its acting value, not still blending.
+#[test]
+fn a_later_recall_of_a_gliding_strips_level_ends_with_its_own_ramp() {
+    let now = Instant::now();
+    let (mut show, id, strip, _) = held_fixture();
+    let fader = groups::gain_param(strip, true);
+    let second = scene_of(
+        &mut show,
+        vec![lambda_model::Setting {
+            target: fader,
+            value: ParamValue::Number(-6.0),
+        }],
+        Ramp::from_ms(1_000).unwrap(),
+    );
+    let second_id = second.id;
+    show.scenes.push(Scene {
+        number: 2,
+        ..second
+    });
+    show.scenes[0].ramp = Ramp::from_ms(10_000).unwrap();
+    let mut engines = pair(show);
+    recall_on(&mut engines, id, now);
+    let at = now + Duration::from_secs(1);
+    recall_on(&mut engines, second_id, at);
+    let control = &mut engines.0.control;
+    control.tick(at + Duration::from_secs(1), &mut vec![]);
+    // -6 dB with the Low DCA at -10 dB.
+    assert_eq!(waiting(control, fader), Some(ParamValue::Number(-16.0)));
+}
+
+/// Finding D1 (pass 8): removing a DCA ends the glides of its members
+/// only: removing an empty DCA leaves a running glide.
+#[test]
+fn removing_an_empty_dca_keeps_a_glide() {
+    let now = Instant::now();
+    let (mut show, id, strip, _) = held_fixture();
+    let empty = lambda_model::Dca::new(lambda_model::DcaId::generate(), "Empty");
+    let empty_id = empty.id;
+    show.dcas.push(empty);
+    let mut engine = engine(show, 8);
+    let control = &mut engine.control;
+    scene(control, SceneRequest::Recall(id), now);
+    let remove = Request::Transaction(Transaction {
+        base: control.revision(),
+        edits: vec![Edit::RemoveGroup(lambda_model::GroupRef::Dca(empty_id))],
+    });
+    let at = now + Duration::from_millis(100);
+    assert!(matches!(
+        request(control, remove, at),
+        Response::Accepted(_)
+    ));
+    assert!(control.glides.faders().any(|gliding| gliding == strip));
+}
+
+/// Finding D2 (pass 8): a later ramped recall that stores a gliding
+/// strip's fader at the value it has (so it sets nothing for it) still
+/// starts the glide again over its own ramp.
+#[test]
+fn a_later_recall_that_stores_the_same_level_restarts_the_glide() {
+    let now = Instant::now();
+    let (mut show, id, strip, _) = held_fixture();
+    let fader = groups::gain_param(strip, true);
+    let second = scene_of(
+        &mut show,
+        vec![lambda_model::Setting {
+            target: fader,
+            value: ParamValue::Number(0.0),
+        }],
+        Ramp::from_ms(1_000).unwrap(),
+    );
+    let second_id = second.id;
+    show.scenes.push(Scene {
+        number: 2,
+        ..second
+    });
+    show.scenes[0].ramp = Ramp::from_ms(10_000).unwrap();
+    let mut engine = engine(show, 8);
+    let control = &mut engine.control;
+    fill_params(control);
+    scene(control, SceneRequest::Recall(id), now);
+    let at = now + Duration::from_secs(1);
+    scene(control, SceneRequest::Recall(second_id), at);
+    control.tick(at + Duration::from_secs(1), &mut vec![]);
+    // 0 dB with the Low DCA at -10 dB, at the end of the second ramp.
+    assert_eq!(waiting(control, fader), Some(ParamValue::Number(-10.0)));
+}
+
+/// Finding E2 (round 8): an action on a recall-safe control does nothing,
+/// with its gang fan-out: the scene's own stored value of the mate still
+/// recalls.
+#[test]
+fn an_action_on_a_safe_control_leaves_its_gang_mate_to_the_scene() {
+    use ChannelParam::Mute;
+
+    let now = Instant::now();
+    let (mut show, id) = ganged_action(&[(1, Mute, ParamValue::Switch(false))], Ramp::ZERO);
+    show.channels[1].mute = true;
+    let vox = StripRef::Channel(show.channels[0].id);
+    show.safes = RecallScope(vec![ScopeRule {
+        strips: StripSet::Only(vec![vox]),
+        groups: GroupSet::EMPTY.with(ParamGroup::FaderMute),
+    }]);
+    let mutes = [0, 1].map(|at| ParamRef::Channel(show.channels[at].id, Mute));
+    let mut engine = engine(show, 8);
+    let control = &mut engine.control;
+    scene(control, SceneRequest::Recall(id), now);
+    assert_eq!(switch(control, mutes[0]), ParamValue::Switch(false), "safe");
+    assert_eq!(
+        switch(control, mutes[1]),
+        ParamValue::Switch(false),
+        "stored"
+    );
 }

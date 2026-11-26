@@ -13,12 +13,14 @@ use minicbor::decode::{self, Decoder};
 use minicbor::encode::{self, Encoder, Write};
 use minicbor::{Decode, Encode};
 
+use crate::automix::{AutomixGroupParam, AutomixMemberParam};
+use crate::cue::{CueBus, CueId};
 use crate::error::ModelError;
 use crate::fx::PluginParamId;
-use crate::id::{BusId, ChannelId, DcaId, FxId, MuteGroupId, StripRef};
-use crate::show::{CueBus, Show};
+use crate::id::{AutomixGroupId, BusId, ChannelId, DcaId, FxId, MuteGroupId, StripRef};
+use crate::show::Show;
 use crate::signals::{GeneratorParam, TalkbackParam};
-use crate::strip::{Position, Solo, SourceSide, Tap};
+use crate::strip::{BusSend, Position, Solo, SourceSide, Tap};
 
 /// The value ranges of the base strip, sends and the cue bus. The model
 /// owns these ranges; FX ranges come from the `lambda-dsp` catalogue.
@@ -53,6 +55,8 @@ pub mod range {
     pub const DIM_DEFAULT_DB: f32 = -20.0;
     /// Cue bus PFL trim, dB.
     pub const PFL_TRIM_DB: RangeInclusive<f32> = -24.0..=0.0;
+    /// Cue bus output delay, ms: the bus delay's range.
+    pub const CUE_DELAY_MS: RangeInclusive<f32> = BUS_DELAY_MS;
     /// Signal generator frequency, Hz.
     pub const GENERATOR_HZ: RangeInclusive<f32> =
         lambda_dsp::generator::MIN_FREQ_HZ..=lambda_dsp::generator::MAX_FREQ_HZ;
@@ -217,6 +221,51 @@ pub enum CueParam {
     /// The PFL trim.
     #[n(3)]
     PflTrim,
+    /// The output delay.
+    #[n(4)]
+    Delay,
+    /// The level of the external input.
+    #[n(5)]
+    ExternalLevel,
+    /// The external input on or off.
+    #[n(6)]
+    ExternalOn,
+    /// Solo in place armed or not.
+    #[n(7)]
+    SoloInPlace,
+    /// An input solo overrides a bus solo, or not.
+    #[n(8)]
+    InputPriority,
+}
+
+impl CueParam {
+    /// The value in words, in lower case: `dim level`, `PFL trim`.
+    pub const fn words(self) -> &'static str {
+        match self {
+            Self::Dim => "dim",
+            Self::DimLevel => "dim level",
+            Self::Mono => "mono",
+            Self::PflTrim => "PFL trim",
+            Self::Delay => "output delay",
+            Self::ExternalLevel => "external input level",
+            Self::ExternalOn => "external input switch",
+            Self::SoloInPlace => "solo in place",
+            Self::InputPriority => "input priority",
+        }
+    }
+
+    /// Every monitor value of a cue bus.
+    pub const ALL: [Self; 9] = [
+        Self::Dim,
+        Self::DimLevel,
+        Self::Mono,
+        Self::PflTrim,
+        Self::Delay,
+        Self::ExternalLevel,
+        Self::ExternalOn,
+        Self::SoloInPlace,
+        Self::InputPriority,
+    ];
 }
 
 /// A typed reference to one value of a show. CDDL `param-ref`.
@@ -251,10 +300,10 @@ pub enum ParamRef {
     /// The bypass of an FX instance.
     #[n(4)]
     FxBypass(#[n(0)] FxId),
-    /// The solo state of a strip (a cue bus parameter).
+    /// The solo state of a strip on Cue A.
     #[n(5)]
     Solo(#[n(0)] StripRef),
-    /// The level of the cue bus.
+    /// The level of Cue A.
     #[n(6)]
     CueLevel,
     /// A parameter of a plug-in instance, by VST3 parameter ID. The value
@@ -271,7 +320,7 @@ pub enum ParamRef {
     /// The switch of a mute group.
     #[n(10)]
     MuteGroup(#[n(0)] MuteGroupId),
-    /// A monitor parameter of the cue bus.
+    /// A monitor parameter of Cue A.
     #[n(11)]
     Cue(#[n(0)] CueParam),
     /// A parameter of the signal generator. Scenes do not store it.
@@ -280,6 +329,21 @@ pub enum ParamRef {
     /// A parameter of talkback. Scenes do not store it.
     #[n(13)]
     Talkback(#[n(0)] TalkbackParam),
+    /// A value of an automix group: on, the NOM threshold or step.
+    #[n(14)]
+    AutomixGroup(#[n(0)] AutomixGroupId, #[n(1)] AutomixGroupParam),
+    /// A parameter of the automix member that is this channel.
+    #[n(15)]
+    AutomixMember(#[n(0)] ChannelId, #[n(1)] AutomixMemberParam),
+    /// The solo state of a strip on Cue B.
+    #[n(16)]
+    SoloB(#[n(0)] StripRef),
+    /// The level of Cue B.
+    #[n(17)]
+    CueLevelB,
+    /// A monitor parameter of Cue B.
+    #[n(18)]
+    CueB(#[n(0)] CueParam),
 }
 
 /// A parameter group, for scene scope and recall safes. CDDL
@@ -291,7 +355,8 @@ pub enum ParamGroup {
     /// polarity and delay of a bus.
     #[n(0)]
     Input,
-    /// FX parameters and FX bypass.
+    /// FX parameters and FX bypass, and a channel's automix weight and
+    /// bypass.
     #[n(1)]
     Inserts,
     /// Fader and mute.
@@ -303,8 +368,9 @@ pub enum ParamGroup {
     /// Pan or balance.
     #[n(4)]
     Pan,
-    /// DCA fader and mute, and the mute group switches. They belong to no
-    /// strip: only a scope rule for every strip holds them.
+    /// DCA fader and mute, the mute group switches and the automix group
+    /// switches. They belong to no strip: only a scope rule for every
+    /// strip holds them.
     #[n(5)]
     Groups,
     /// The gain and pad of every preamp (`Scene::preamps`). They belong to
@@ -312,11 +378,21 @@ pub enum ParamGroup {
     /// power and the high-pass filter are in no group.
     #[n(6)]
     Preamps,
+    /// The strip's name and colour (`Scene::names`). A recall changes them
+    /// by edits. Off in every scene from before this group, and in a new
+    /// scene ([`crate::RecallScope::everything`]).
+    #[n(7)]
+    Names,
+    /// The strip's DCA and mute group membership (`Scene::members`). A
+    /// recall changes it by edits. Off in every scene from before this
+    /// group, and in a new scene.
+    #[n(8)]
+    Membership,
 }
 
 impl ParamGroup {
     /// Every group.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::Input,
         Self::Inserts,
         Self::FaderMute,
@@ -324,10 +400,62 @@ impl ParamGroup {
         Self::Pan,
         Self::Groups,
         Self::Preamps,
+        Self::Names,
+        Self::Membership,
     ];
+
+    /// True for a group of each strip: a rule that lists strips can hold
+    /// it. The groups and the preamps belong to no strip.
+    pub const fn of_strip(self) -> bool {
+        !matches!(self, Self::Groups | Self::Preamps)
+    }
 }
 
 impl ParamRef {
+    /// The solo state of `strip` on `cue`.
+    pub const fn solo(cue: CueId, strip: StripRef) -> Self {
+        match cue {
+            CueId::A => Self::Solo(strip),
+            CueId::B => Self::SoloB(strip),
+        }
+    }
+
+    /// The level of `cue`.
+    pub const fn cue_level(cue: CueId) -> Self {
+        match cue {
+            CueId::A => Self::CueLevel,
+            CueId::B => Self::CueLevelB,
+        }
+    }
+
+    /// The monitor parameter `param` of `cue`.
+    pub const fn cue_param(cue: CueId, param: CueParam) -> Self {
+        match cue {
+            CueId::A => Self::Cue(param),
+            CueId::B => Self::CueB(param),
+        }
+    }
+
+    /// The cue bus and strip of a solo state, or `None` for every other
+    /// parameter.
+    pub const fn solo_strip(&self) -> Option<(CueId, StripRef)> {
+        match *self {
+            Self::Solo(strip) => Some((CueId::A, strip)),
+            Self::SoloB(strip) => Some((CueId::B, strip)),
+            _ => None,
+        }
+    }
+
+    /// The cue bus of a cue parameter: a solo, a level or a monitor value.
+    /// `None` for every other parameter.
+    pub const fn cue(&self) -> Option<CueId> {
+        match self {
+            Self::Solo(_) | Self::CueLevel | Self::Cue(_) => Some(CueId::A),
+            Self::SoloB(_) | Self::CueLevelB | Self::CueB(_) => Some(CueId::B),
+            _ => None,
+        }
+    }
+
     /// The FX instance that holds the parameter: its bypass, a catalogue
     /// parameter or a plug-in value. `None` for every other parameter.
     pub const fn fx(&self) -> Option<FxId> {
@@ -369,11 +497,18 @@ impl ParamRef {
             )
             | Self::Bus(_, BusParam::Pan) => ParamGroup::Pan,
             Self::Send { .. } | Self::Bus(_, BusParam::FollowPan) => ParamGroup::Sends,
-            Self::Fx(..) | Self::FxBypass(_) | Self::Plugin(..) => ParamGroup::Inserts,
-            Self::DcaFader(_) | Self::DcaMute(_) | Self::MuteGroup(_) => ParamGroup::Groups,
+            Self::Fx(..) | Self::FxBypass(_) | Self::Plugin(..) | Self::AutomixMember(..) => {
+                ParamGroup::Inserts
+            }
+            Self::DcaFader(_) | Self::DcaMute(_) | Self::MuteGroup(_) | Self::AutomixGroup(..) => {
+                ParamGroup::Groups
+            }
             Self::Solo(_)
             | Self::CueLevel
             | Self::Cue(_)
+            | Self::SoloB(_)
+            | Self::CueLevelB
+            | Self::CueB(_)
             | Self::Generator(_)
             | Self::Talkback(_) => return None,
         })
@@ -490,6 +625,11 @@ fn cue_param(cue: &CueBus, param: CueParam) -> (ParamValue, ValueSpec) {
             Number(cue.pfl_trim_db),
             ValueSpec::number(range::PFL_TRIM_DB),
         ),
+        CueParam::Delay => (Number(cue.delay_ms), ValueSpec::number(range::CUE_DELAY_MS)),
+        CueParam::ExternalLevel => (Number(cue.external_db), ValueSpec::number(range::CUE_DB)),
+        CueParam::ExternalOn => (Switch(cue.external_on), ValueSpec::Switch),
+        CueParam::SoloInPlace => (Switch(cue.solo_in_place), ValueSpec::Switch),
+        CueParam::InputPriority => (Switch(cue.input_priority), ValueSpec::Switch),
     }
 }
 
@@ -531,6 +671,51 @@ pub const fn send_position(param: SendParam) -> Option<ChannelParam> {
             return None;
         }
     })
+}
+
+/// Every parameter of a send into a bus of `format`, in order: level, pan,
+/// tap and on; the own position into a surround bus; the LFE level into a
+/// format with LFE. The one list for capture, checks and a pasted send.
+pub fn send_params(format: BusFormat) -> Vec<SendParam> {
+    let mut params = vec![
+        SendParam::Level,
+        SendParam::Pan,
+        SendParam::Tap,
+        SendParam::On,
+    ];
+    if format.is_surround() {
+        params.extend([
+            SendParam::Azimuth,
+            SendParam::Elevation,
+            SendParam::Divergence,
+            SendParam::CentreShare,
+            SendParam::Spread,
+        ]);
+    }
+    if format.lfe().is_some() {
+        params.push(SendParam::Lfe);
+    }
+    params
+}
+
+/// The value of `param` of `send` and the values that it accepts.
+pub fn send_param(send: &BusSend, param: SendParam) -> (ParamValue, ValueSpec) {
+    use ParamValue::{Number, Switch};
+    match param {
+        SendParam::Level => (Number(send.level_db), ValueSpec::number(range::SEND_DB)),
+        SendParam::Pan => (Number(send.pan), ValueSpec::number(range::PAN)),
+        SendParam::Tap => (ParamValue::Tap(send.tap), ValueSpec::Tap),
+        SendParam::On => (Switch(send.on), ValueSpec::Switch),
+        SendParam::Lfe => (Number(send.lfe_db), ValueSpec::number(range::SEND_DB)),
+        SendParam::Azimuth
+        | SendParam::Elevation
+        | SendParam::Divergence
+        | SendParam::CentreShare
+        | SendParam::Spread => position_param(
+            &send.position,
+            send_position(param).unwrap_or(ChannelParam::Azimuth),
+        ),
+    }
 }
 
 /// The position parameters of a channel, in order.
@@ -618,6 +803,11 @@ enum Slot<'a> {
 impl Show {
     /// The current value of `target` and the values that it accepts.
     ///
+    /// A plug-in parameter that the show does not hold has the value 0.0
+    /// here, a placeholder: its real value is in the plug-in's state.
+    /// Code that acts on a current value (a ramp start, an undo record, a
+    /// recall plan) uses [`Show::known_value`].
+    ///
     /// # Errors
     ///
     /// [`ModelError::NotFound`] when the object does not exist, and
@@ -656,27 +846,10 @@ impl Show {
                     .iter()
                     .find(|send| send.bus == to)
                     .ok_or(ModelError::NoSuchSend { from, to })?;
-                let format = self.bus(to)?.format;
-                match param {
-                    SendParam::Level => (Number(send.level_db), ValueSpec::number(range::SEND_DB)),
-                    SendParam::Pan => (Number(send.pan), ValueSpec::number(range::PAN)),
-                    SendParam::Tap => (ParamValue::Tap(send.tap), ValueSpec::Tap),
-                    SendParam::On => (Switch(send.on), ValueSpec::Switch),
-                    SendParam::Lfe if format.lfe().is_some() => {
-                        (Number(send.lfe_db), ValueSpec::number(range::SEND_DB))
-                    }
-                    SendParam::Lfe => return Err(no_param()),
-                    _ if !format.is_surround() => return Err(no_param()),
-                    SendParam::Azimuth => position_param(&send.position, ChannelParam::Azimuth),
-                    SendParam::Elevation => position_param(&send.position, ChannelParam::Elevation),
-                    SendParam::Divergence => {
-                        position_param(&send.position, ChannelParam::Divergence)
-                    }
-                    SendParam::CentreShare => {
-                        position_param(&send.position, ChannelParam::CentreShare)
-                    }
-                    SendParam::Spread => position_param(&send.position, ChannelParam::Spread),
+                if !send_params(self.bus(to)?.format).contains(&param) {
+                    return Err(no_param());
                 }
+                send_param(send, param)
             }
             ParamRef::Fx(id, param) => {
                 let fx = self.fx(id)?;
@@ -694,20 +867,36 @@ impl Show {
                 let value = plugin.values.0.get(&param).copied().unwrap_or(0.0);
                 (Number(value), ValueSpec::number(range::NORMALIZED))
             }
-            ParamRef::Solo(strip) => {
-                let solo = match strip {
-                    StripRef::Channel(id) => self.channel(id)?.solo,
-                    StripRef::Bus(id) => self.bus(id)?.solo,
-                };
-                (ParamValue::Solo(solo), ValueSpec::Solo)
+            ParamRef::Solo(strip) | ParamRef::SoloB(strip) => {
+                self.strip(strip)?;
+                let cue = target.cue().unwrap_or_default();
+                (ParamValue::Solo(self.solo(cue, strip)), ValueSpec::Solo)
             }
-            ParamRef::CueLevel => (Number(self.cue.level_db), ValueSpec::number(range::CUE_DB)),
+            ParamRef::CueLevel | ParamRef::CueLevelB => {
+                let cue = self.cue_bus(target.cue().unwrap_or_default());
+                (Number(cue.level_db), ValueSpec::number(range::CUE_DB))
+            }
             ParamRef::DcaFader(_) | ParamRef::DcaMute(_) | ParamRef::MuteGroup(_) => {
                 self.group_param(target)?
             }
             ParamRef::Cue(param) => cue_param(&self.cue, param),
+            ParamRef::CueB(param) => cue_param(&self.cue_b, param),
             ParamRef::Generator(_) | ParamRef::Talkback(_) => self.signal_param(target)?,
+            ParamRef::AutomixGroup(..) | ParamRef::AutomixMember(..) => {
+                self.automix_param(target)?
+            }
         })
+    }
+
+    /// The current value of `target`, or `None` when the object does not
+    /// exist or the show does not know the value: a plug-in parameter that
+    /// the instance's values do not hold.
+    pub fn known_value(&self, target: &ParamRef) -> Option<ParamValue> {
+        if let ParamRef::Plugin(fx, param) = *target {
+            let values = &self.fx(fx).ok()?.plugin.as_ref()?.values;
+            return values.0.get(&param).map(|value| ParamValue::Number(*value));
+        }
+        self.param(target).ok().map(|(value, _)| value)
     }
 
     /// The current value of a parameter of channel `ch` and the values
@@ -769,9 +958,9 @@ impl Show {
     ///
     /// # Errors
     ///
-    /// The error of the first set that [`Show::check_set`] rejects.
+    /// The error that [`Show::check_sets`] gives.
     pub fn apply_sets(&mut self, sets: &[ParamSet]) -> Result<(), ModelError> {
-        sets.iter().try_for_each(|set| self.check_set(set))?;
+        self.check_sets(sets)?;
         for set in sets {
             self.write(&set.target, set.value);
         }
@@ -787,6 +976,27 @@ impl Show {
     /// The errors of [`Show::param`] and [`ValueSpec::check`], and
     /// [`ModelError::RampNotAllowed`].
     pub fn check_set(&self, set: &ParamSet) -> Result<(), ModelError> {
+        self.check_value(set)?;
+        self.check_sip_sets(std::slice::from_ref(set))
+    }
+
+    /// Checks a batch of parameter sets that applies as one: each set as
+    /// [`Show::check_set`] checks it, then each rule that holds across
+    /// several parameters once, on the state after the whole batch (solo
+    /// in place on one cue bus at most). Checking each set against the show
+    /// before the batch let two sets that each pass break the rule
+    /// together.
+    ///
+    /// # Errors
+    ///
+    /// The error of the first set that fails, then the batch's rule.
+    pub fn check_sets(&self, sets: &[ParamSet]) -> Result<(), ModelError> {
+        sets.iter().try_for_each(|set| self.check_value(set))?;
+        self.check_sip_sets(sets)
+    }
+
+    /// The target, the kind and range of the value, and the ramp of one set.
+    fn check_value(&self, set: &ParamSet) -> Result<(), ModelError> {
         let (_, spec) = self.param(&set.target)?;
         spec.check(set.target, set.value)?;
         if set.ramp.is_some() && !spec.can_ramp() {
@@ -795,9 +1005,11 @@ impl Show {
         Ok(())
     }
 
-    /// Every parameter of `strip` in a fixed order: base parameters, sends,
+    /// Every parameter of `strip` in a fixed order: base parameters (with
+    /// the automix weight and bypass of a member channel), sends,
     /// then the FX in insert order (bypass, then catalogue parameters, or
-    /// the plug-in values that the show holds), then solo. Empty if the
+    /// the plug-in values that the show holds), then solo on Cue A and on
+    /// Cue B. Empty if the
     /// strip does not exist.
     pub fn strip_params(&self, strip: StripRef) -> Vec<ParamRef> {
         let mut params = Vec::new();
@@ -832,6 +1044,16 @@ impl Show {
                     base.push(ChannelParam::Distance);
                 }
                 params.extend(base.into_iter().map(|p| ParamRef::Channel(id, p)));
+                if self.automix_of(id).is_some() {
+                    params.extend(
+                        [
+                            AutomixMemberParam::Weight,
+                            AutomixMemberParam::Bypass,
+                            AutomixMemberParam::Chair,
+                        ]
+                        .map(|param| ParamRef::AutomixMember(id, param)),
+                    );
+                }
             }
             StripRef::Bus(id) => {
                 let format = view.format();
@@ -853,25 +1075,7 @@ impl Show {
         }
         for send in view.sends() {
             let format = self.bus(send.bus).map_or(BusFormat::Mono, |bus| bus.format);
-            let mut send_params = vec![
-                SendParam::Level,
-                SendParam::Pan,
-                SendParam::Tap,
-                SendParam::On,
-            ];
-            if format.is_surround() {
-                send_params.extend([
-                    SendParam::Azimuth,
-                    SendParam::Elevation,
-                    SendParam::Divergence,
-                    SendParam::CentreShare,
-                    SendParam::Spread,
-                ]);
-            }
-            if format.lfe().is_some() {
-                send_params.push(SendParam::Lfe);
-            }
-            params.extend(send_params.into_iter().map(|param| ParamRef::Send {
+            params.extend(send_params(format).into_iter().map(|param| ParamRef::Send {
                 from: strip,
                 to: send.bus,
                 param,
@@ -892,7 +1096,7 @@ impl Show {
                 }
             }
         }
-        params.push(ParamRef::Solo(strip));
+        params.extend([ParamRef::Solo(strip), ParamRef::SoloB(strip)]);
         params
     }
 
@@ -905,12 +1109,13 @@ impl Show {
     }
 
     /// The parameters of the groups in a fixed order: each DCA group's fader
-    /// and mute, then each mute group's switch, in show order.
+    /// and mute, then each mute group's switch, then each automix group's
+    /// switch, in show order.
     pub fn group_params(&self) -> Vec<ParamRef> {
         let dcas = (self.dcas.iter())
             .flat_map(|dca| [ParamRef::DcaFader(dca.id), ParamRef::DcaMute(dca.id)]);
         let groups = (self.mute_groups.iter()).map(|group| ParamRef::MuteGroup(group.id));
-        dcas.chain(groups).collect()
+        dcas.chain(groups).chain(self.automix_params()).collect()
     }
 
     /// The strip that holds the parameter `target`, or `None` for the cue
@@ -918,19 +1123,26 @@ impl Show {
     /// strip holds.
     pub fn owner(&self, target: &ParamRef) -> Option<StripRef> {
         match *target {
-            ParamRef::Channel(id, _) => Some(StripRef::Channel(id)),
+            ParamRef::Channel(id, _) | ParamRef::AutomixMember(id, _) => {
+                Some(StripRef::Channel(id))
+            }
             ParamRef::Bus(id, _) => Some(StripRef::Bus(id)),
-            ParamRef::Send { from, .. } | ParamRef::Solo(from) => Some(from),
+            ParamRef::Send { from, .. } | ParamRef::Solo(from) | ParamRef::SoloB(from) => {
+                Some(from)
+            }
             ParamRef::Fx(fx, _) | ParamRef::FxBypass(fx) | ParamRef::Plugin(fx, _) => {
                 self.fx_owner(fx)
             }
             ParamRef::CueLevel
             | ParamRef::Cue(_)
+            | ParamRef::CueLevelB
+            | ParamRef::CueB(_)
             | ParamRef::Generator(_)
             | ParamRef::Talkback(_)
             | ParamRef::DcaFader(_)
             | ParamRef::DcaMute(_)
-            | ParamRef::MuteGroup(_) => None,
+            | ParamRef::MuteGroup(_)
+            | ParamRef::AutomixGroup(..) => None,
         }
     }
 
@@ -958,6 +1170,7 @@ impl Show {
     }
 
     /// The place that holds `target`, if it exists.
+    #[allow(clippy::too_many_lines, reason = "one short arm per parameter kind")]
     fn slot(&mut self, target: &ParamRef) -> Option<Slot<'_>> {
         Some(match *target {
             ParamRef::Channel(id, param) => {
@@ -1031,7 +1244,14 @@ impl Show {
             ParamRef::Solo(StripRef::Bus(id)) => {
                 Slot::Solo(&mut self.buses.iter_mut().find(|bus| bus.id == id)?.solo)
             }
+            ParamRef::SoloB(StripRef::Channel(id)) => {
+                Slot::Solo(&mut self.channels.iter_mut().find(|ch| ch.id == id)?.solo_b)
+            }
+            ParamRef::SoloB(StripRef::Bus(id)) => {
+                Slot::Solo(&mut self.buses.iter_mut().find(|bus| bus.id == id)?.solo_b)
+            }
             ParamRef::CueLevel => Slot::Number(&mut self.cue.level_db),
+            ParamRef::CueLevelB => Slot::Number(&mut self.cue_b.level_db),
             ParamRef::DcaFader(id) => {
                 Slot::Number(&mut self.dcas.iter_mut().find(|dca| dca.id == id)?.fader_db)
             }
@@ -1041,12 +1261,20 @@ impl Show {
             ParamRef::MuteGroup(id) => {
                 Slot::Switch(&mut self.mute_groups.iter_mut().find(|g| g.id == id)?.on)
             }
-            ParamRef::Cue(param) => match param {
-                CueParam::Dim => Slot::Switch(&mut self.cue.dim),
-                CueParam::DimLevel => Slot::Number(&mut self.cue.dim_db),
-                CueParam::Mono => Slot::Switch(&mut self.cue.mono),
-                CueParam::PflTrim => Slot::Number(&mut self.cue.pfl_trim_db),
-            },
+            ParamRef::Cue(param) | ParamRef::CueB(param) => {
+                let cue = self.cue_bus_mut(target.cue().unwrap_or_default());
+                match param {
+                    CueParam::Dim => Slot::Switch(&mut cue.dim),
+                    CueParam::DimLevel => Slot::Number(&mut cue.dim_db),
+                    CueParam::Mono => Slot::Switch(&mut cue.mono),
+                    CueParam::PflTrim => Slot::Number(&mut cue.pfl_trim_db),
+                    CueParam::Delay => Slot::Number(&mut cue.delay_ms),
+                    CueParam::ExternalLevel => Slot::Number(&mut cue.external_db),
+                    CueParam::ExternalOn => Slot::Switch(&mut cue.external_on),
+                    CueParam::SoloInPlace => Slot::Switch(&mut cue.solo_in_place),
+                    CueParam::InputPriority => Slot::Switch(&mut cue.input_priority),
+                }
+            }
             ParamRef::Generator(param) => match param {
                 GeneratorParam::On => Slot::Switch(&mut self.generator.on),
                 GeneratorParam::Kind => Slot::Kind(&mut self.generator.kind),
@@ -1057,6 +1285,22 @@ impl Show {
                 TalkbackParam::On => Slot::Switch(&mut self.talkback.on),
                 TalkbackParam::Level => Slot::Number(&mut self.talkback.level_db),
             },
+            ParamRef::AutomixGroup(id, param) => {
+                let group = self.automix.iter_mut().find(|g| g.id == id)?;
+                match param {
+                    AutomixGroupParam::On => Slot::Switch(&mut group.on),
+                    AutomixGroupParam::Threshold => Slot::Number(&mut group.threshold_db),
+                    AutomixGroupParam::NomStep => Slot::Number(&mut group.nom_step_db),
+                }
+            }
+            ParamRef::AutomixMember(channel, param) => {
+                let member = self.automix_member_mut(channel)?;
+                match param {
+                    AutomixMemberParam::Weight => Slot::Number(&mut member.weight_db),
+                    AutomixMemberParam::Bypass => Slot::Switch(&mut member.bypass),
+                    AutomixMemberParam::Chair => Slot::Switch(&mut member.chair),
+                }
+            }
         })
     }
 }

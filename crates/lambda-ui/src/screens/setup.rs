@@ -14,7 +14,9 @@
 //! The host settings ([`host`]) are host requests: the engine name,
 //! workers and budget, the block size, the MIDI inputs and outputs, the network audio
 //! interfaces, a new plug-in scan and a new session. The show library uses show
-//! requests: list, save, save as, load, rename and delete. New show makes a
+//! requests: list, save, save as, load, rename and delete, and export and
+//! import through the operator's files ([`FileLink`]). Under it, the
+//! autosaves of the running show can load in its place. New show makes a
 //! show from a starter in place of the running show; like Load and Delete,
 //! it needs a confirmation. MIDI learn binds the next MIDI message that the
 //! engine's inputs receive; the host report says if they run.
@@ -25,7 +27,9 @@
 mod drivers;
 pub mod host;
 mod preamps;
+mod remote;
 mod renderers;
+mod surface;
 
 use std::num::NonZeroU16;
 
@@ -37,14 +41,17 @@ use lambda_model::{
     SendParam, Show, ShowId, Solo, SourceSide, Starter, StereoMode, Strip, StripRef, TalkbackParam,
     Tap, ValueSpec,
 };
+use lambda_model::{FORMAT_VERSION, LoadError, load_show};
 use lambda_protocol::{
-    BackendKind, BudgetBasis, Capabilities, DspTime, EngineKind, HostRequest, InputReport, Request,
-    RequestId, Response, ScreenRequest, ShowEntry, ShowRequest, VmRequest, VmState,
+    AutosaveEntry, BackendKind, BudgetBasis, Capabilities, Chunk, DspTime, EngineKind, Failure,
+    HostRequest, InputReport, MAX_CHUNK, MAX_SHOW_BYTES, Request, RequestId, Response,
+    ScreenRequest, ShowEntry, ShowRequest, VmRequest, VmState,
 };
 
 use crate::app::{Armed, Command, Cx};
 use crate::edits::{MessageKind, MidiControl, NewBinding, ParamUse, bind, uses};
 use crate::install::{InstallSource, Installer};
+use crate::link::{FileAnswer, FileKind, FileLink};
 use crate::mirror::Notice;
 use crate::picture::Shown;
 use crate::screens::editor::mode_name;
@@ -90,10 +97,16 @@ pub struct SetupView {
     pub host: host::HostView,
     /// The object renderer form.
     pub renderers: renderers::RenderersView,
+    /// The Mackie Control surface ports that the operator picks.
+    pub surface: surface::SurfaceView,
     /// The open pickers of the preamp list.
     pub preamps: preamps::PreampsView,
     /// True while the VM section shows the VM screen.
     pub vm_screen: bool,
+    /// The paired clients and the access to give.
+    pub remote: remote::RemoteView,
+    /// The section that a phone shows.
+    pub section: Section,
 }
 
 /// What the new-show form asks for.
@@ -144,31 +157,101 @@ impl SetupView {
         self.library = ShowLibrary::default();
         self.host = host::HostView::default();
         self.renderers = renderers::RenderersView::default();
+        self.surface = surface::SurfaceView::default();
         self.preamps = preamps::PreampsView::default();
         self.vm_screen = false;
+        self.remote = remote::RemoteView::default();
     }
 }
 
-/// What a show request of the library asked: the list, or a change after
-/// which the screen asks for the list again.
+/// What a show request of the library asked: the list, the autosaves, a
+/// chunk of an export or import, or a change after which the screen asks
+/// for both lists again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Asked {
     List,
+    Autosaves,
+    Chunk,
     Change,
 }
 
-/// The engine's stored shows, as the last list gave them.
+/// A show export or import, from the first request to the file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Transfer {
+    /// The engine sends the stored show, chunk by chunk.
+    Export {
+        /// The show.
+        id: ShowId,
+        /// The file name to offer.
+        file: String,
+        /// The bytes that came.
+        bytes: Vec<u8>,
+        /// The file size; 0 before the first chunk.
+        total: u64,
+    },
+    /// The file waits for the operator to keep it.
+    Saving,
+    /// The operator chooses a file to import.
+    Choosing,
+    /// A show file to import whose ID or name is in the library: it waits
+    /// for the operator to confirm.
+    Confirm(Box<Import>),
+    /// The show file goes to the engine, chunk by chunk.
+    Import(Box<Import>),
+}
+
+/// A show file to import.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Import {
+    /// The show name in the file.
+    name: String,
+    /// Why it needs a confirmation: the library has its ID or its name.
+    conflict: String,
+    /// The document.
+    bytes: Vec<u8>,
+    /// The bytes sent.
+    sent: u64,
+}
+
+impl Import {
+    /// The upload of the next chunk.
+    fn next(&mut self) -> ShowRequest {
+        let start = usize::try_from(self.sent).unwrap_or(usize::MAX);
+        let end = self.bytes.len().min(start.saturating_add(MAX_CHUNK));
+        let data = self.bytes.get(start..end).unwrap_or_default().to_vec();
+        let chunk = Chunk {
+            offset: self.sent,
+            total: self.bytes.len() as u64,
+            data,
+        };
+        self.sent = end as u64;
+        ShowRequest::Upload(chunk)
+    }
+}
+
+/// The engine's stored shows and autosaves, as the last lists gave them,
+/// and the show export or import that runs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ShowLibrary {
     /// The stored shows. `None` until a list comes, and after a save or a
     /// load, so the screen asks again.
     entries: Option<Vec<ShowEntry>>,
+    /// The autosave generations of the running show, newest first. `None`
+    /// as `entries`.
+    autosaves: Option<Vec<AutosaveEntry>>,
     /// The show request that waits for its answer.
     waiting: Option<(RequestId, Asked)>,
     /// The selected stored show.
     selected: Option<ShowId>,
+    /// The selected autosave, by the hash of its file: its number moves
+    /// when the engine writes a new one.
+    autosave: Option<lambda_model::StateHash>,
     /// The name draft while the operator renames the selected stored show.
     name: Option<String>,
+    /// The export or import that runs.
+    transfer: Option<Transfer>,
+    /// The result of the last export or import, and true if it failed.
+    outcome: Option<(String, bool)>,
 }
 
 impl ShowLibrary {
@@ -181,30 +264,197 @@ impl ShowLibrary {
     pub fn sent(&mut self, id: RequestId, request: &ShowRequest) {
         let asked = match request {
             ShowRequest::List => Asked::List,
+            ShowRequest::Autosaves => Asked::Autosaves,
+            ShowRequest::Upload(_) | ShowRequest::Download { .. } => Asked::Chunk,
             ShowRequest::Save
             | ShowRequest::Load(_)
+            | ShowRequest::LoadAutosave(_)
             | ShowRequest::New { .. }
             | ShowRequest::SaveAs { .. }
             | ShowRequest::Delete(_)
             | ShowRequest::Rename { .. } => Asked::Change,
-            ShowRequest::Upload(_) | ShowRequest::Download { .. } => return,
         };
         self.waiting = Some((id, asked));
     }
 
     /// Takes the answer to the waiting request; `None` when no answer will
-    /// come because the link closed. A failure is the mirror's notice; a
-    /// failed list leaves the library empty, so the screen does not ask
-    /// again at once.
-    pub fn answered(&mut self, answer: Option<&Response>) {
-        let Some((_, asked)) = self.waiting.take() else {
-            return;
+    /// come because the link closed. Returns the next chunk request of an
+    /// export or import. A failure is the mirror's notice; a failed list
+    /// leaves the library empty, so the screen does not ask again at once.
+    pub fn answered(&mut self, answer: Option<&Response>) -> Option<ShowRequest> {
+        let (_, asked) = self.waiting.take()?;
+        match (asked, answer) {
+            (Asked::List, Some(Response::ShowList(entries))) => {
+                self.entries = Some(entries.clone());
+            }
+            (Asked::List, Some(_)) => self.entries = Some(Vec::new()),
+            (Asked::Autosaves, Some(Response::Autosaves(entries))) => {
+                self.autosaves = Some(entries.clone());
+            }
+            (Asked::Autosaves, Some(_)) => self.autosaves = Some(Vec::new()),
+            (Asked::Chunk, answer) => return self.chunk_answered(answer),
+            _ => {
+                self.entries = None;
+                self.autosaves = None;
+            }
+        }
+        None
+    }
+
+    /// Takes the answer to a chunk request of the transfer that runs.
+    fn chunk_answered(&mut self, answer: Option<&Response>) -> Option<ShowRequest> {
+        match (self.transfer.take(), answer) {
+            (
+                Some(Transfer::Export {
+                    id,
+                    file,
+                    mut bytes,
+                    ..
+                }),
+                Some(Response::ShowChunk(chunk)),
+            ) if chunk.offset == bytes.len() as u64 => {
+                bytes.extend_from_slice(&chunk.data);
+                let offset = bytes.len() as u64;
+                let more = offset < chunk.total && !chunk.data.is_empty();
+                self.transfer = Some(Transfer::Export {
+                    id,
+                    file,
+                    bytes,
+                    total: chunk.total,
+                });
+                more.then_some(ShowRequest::Download { show: id, offset })
+            }
+            (Some(Transfer::Import(mut import)), Some(Response::Done)) => {
+                if import.sent < import.bytes.len() as u64 {
+                    let next = import.next();
+                    self.transfer = Some(Transfer::Import(import));
+                    return Some(next);
+                }
+                self.outcome = Some((
+                    format!("Imported \"{}\" to the library.", import.name),
+                    false,
+                ));
+                self.entries = None;
+                None
+            }
+            (transfer, answer) => {
+                let what = match transfer {
+                    Some(Transfer::Export { .. }) => "Export",
+                    _ => "Import",
+                };
+                let why = match answer {
+                    Some(Response::Failed(failure)) => failure_text(*failure),
+                    None => "the link to the engine closed.",
+                    Some(_) => "the engine sent an answer out of order.",
+                };
+                self.outcome = Some((format!("{what} failed: {why}"), true));
+                None
+            }
+        }
+    }
+
+    /// Takes the answer of the file dialog, and hands a complete export to
+    /// it. Returns the first chunk request of an import.
+    fn follow_files(
+        &mut self,
+        files: Option<&mut (dyn FileLink + '_)>,
+        armed: &mut Option<Armed>,
+    ) -> Option<ShowRequest> {
+        let files = files?;
+        if let Some(Transfer::Export {
+            file, bytes, total, ..
+        }) = &mut self.transfer
+            && *total > 0
+            && bytes.len() as u64 == *total
+        {
+            files.save(FileKind::Show, file, std::mem::take(bytes));
+            self.transfer = Some(Transfer::Saving);
+        }
+        // Only the dialog that the library opened: the preset library uses
+        // the same file link.
+        if !matches!(self.transfer, Some(Transfer::Saving | Transfer::Choosing)) {
+            return None;
+        }
+        let answer = files.poll()?;
+        self.transfer = None;
+        match answer {
+            FileAnswer::Saved(place) => {
+                self.outcome = Some((format!("Exported to {place}."), false));
+            }
+            FileAnswer::Cancelled => self.outcome = None,
+            FileAnswer::Failed(why) => self.outcome = Some((format!("{why}."), true)),
+            FileAnswer::Opened { name, bytes } => match self.check(&name, bytes) {
+                Err(why) => self.outcome = Some((why, true)),
+                Ok(import) if import.conflict.is_empty() => return Some(self.start_import(import)),
+                Ok(import) => {
+                    *armed = Some(Armed::ImportShow);
+                    self.transfer = Some(Transfer::Confirm(Box::new(import)));
+                }
+            },
+        }
+        None
+    }
+
+    /// Checks a file to import as the engine will, so the operator learns
+    /// at once what is wrong, and finds an ID or a name that the library
+    /// has.
+    fn check(&self, file: &str, bytes: Vec<u8>) -> Result<Import, String> {
+        let show = load_show(&bytes).map_err(|error| match error {
+            LoadError::Format(format) if format > FORMAT_VERSION => format!(
+                "{file} is from a newer Lambda (show format {format}; this app reads up to \
+                 {FORMAT_VERSION}). Update this app and the engine to import it."
+            ),
+            LoadError::Format(format) => {
+                format!("{file} has show format {format}, which this app does not read.")
+            }
+            LoadError::Cbor(_) => format!("{file} is not a Lambda show file."),
+            LoadError::Invalid(error) => format!("{file} is not a valid show: {error}."),
+        })?;
+        if bytes.len() as u64 > MAX_SHOW_BYTES {
+            return Err(format!("{file} is larger than an engine takes."));
+        }
+        let entries = self.entries.as_deref().unwrap_or_default();
+        let conflict = if let Some(same) = entries.iter().find(|entry| entry.id == show.id) {
+            format!(
+                "It replaces the stored show \"{}\", which has the same ID.",
+                same.name
+            )
+        } else if entries.iter().any(|entry| entry.name == show.name) {
+            format!(
+                "The library has another show named \"{}\"; both stay.",
+                show.name
+            )
+        } else {
+            String::new()
         };
-        self.entries = match (asked, answer) {
-            (Asked::List, Some(Response::ShowList(entries))) => Some(entries.clone()),
-            (Asked::List, Some(_)) => Some(Vec::new()),
-            _ => None,
-        };
+        Ok(Import {
+            name: show.name,
+            conflict,
+            bytes,
+            sent: 0,
+        })
+    }
+
+    /// Starts to send `import`. Returns its first chunk request.
+    fn start_import(&mut self, mut import: Import) -> ShowRequest {
+        let first = import.next();
+        self.outcome = None;
+        self.transfer = Some(Transfer::Import(Box::new(import)));
+        first
+    }
+}
+
+/// A failure of a show transfer, in words.
+const fn failure_text(failure: Failure) -> &'static str {
+    match failure {
+        Failure::BadDocument => "the engine does not read this show (a newer build, or not valid).",
+        Failure::StateNotFound => "the file lacks the bytes of a plug-in state.",
+        Failure::Storage => "the engine could not store or read the show.",
+        Failure::ShowNotFound => "the stored show is gone.",
+        Failure::UploadBusy => "the engine takes no more uploads now; try again later.",
+        Failure::UploadExpired => "the upload stopped for too long.",
+        Failure::ChunkOrder => "the transfer went out of order or is too large.",
+        _ => "the engine refused it.",
     }
 }
 
@@ -216,44 +466,161 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
     };
     learn(cx, show);
     host::ask(cx);
-    egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
-        if cx.view.setup.vm_screen && cx.mirror.vm().is_some() {
-            vm_screen_panel(ui, cx);
-            ui.add_space(space::S16);
+    // Four columns where they fit; two on a tablet; on a phone one
+    // section at a time, under a row of section names. The view scrolls
+    // down only.
+    let width = ui.available_width();
+    let four = space::S16 * 2.0 + COLUMN * 3.0 + MIDI_COLUMN + space::S24 * 3.0;
+    let two = space::S16 * 2.0 + MIDI_COLUMN * 2.0 + space::S24;
+    if width < two {
+        ui.add_space(space::S8);
+        // The picker has a row of its own: the sections scroll under it.
+        let height = crate::theme::Density::of(ui.ctx()).row();
+        let (row, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
+        let mut picker = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(row.with_min_x(row.left() + space::S16))
+                .layout(egui::Layout::left_to_right(egui::Align::Min)),
+        );
+        let labels = Section::ALL.map(Section::label);
+        let at = Section::ALL
+            .iter()
+            .position(|section| *section == cx.view.setup.section);
+        if let Some(index) = crate::theme::widgets::choice(&mut picker, &labels, at, true) {
+            cx.view.setup.section = Section::ALL[index];
         }
-        ui.horizontal_top(|ui| {
-            ui.add_space(space::S16);
-            ui.spacing_mut().item_spacing.x = space::S24;
-            ui.vertical(|ui| {
-                ui.set_width(COLUMN);
-                engine(ui, cx, show);
-                vm(ui, cx);
+        ui.add_space(space::S8);
+    }
+    egui::ScrollArea::vertical()
+        .auto_shrink(false)
+        .show(ui, |ui| {
+            if cx.view.setup.vm_screen && cx.mirror.vm().is_some() {
+                vm_screen_panel(ui, cx);
+                ui.add_space(space::S16);
+            }
+            ui.horizontal_top(|ui| {
+                ui.add_space(space::S16);
+                ui.spacing_mut().item_spacing.x = space::S24;
+                if width >= four {
+                    for section in Section::ALL {
+                        ui.vertical(|ui| {
+                            ui.set_width(section.width());
+                            section_body(ui, cx, show, section);
+                        });
+                    }
+                } else if width >= two {
+                    let column = (width - space::S16 * 2.0 - space::S24) / 2.0;
+                    for pair in [
+                        [Section::Engine, Section::Show],
+                        [Section::Midi, Section::Network],
+                    ] {
+                        ui.vertical(|ui| {
+                            ui.set_width(column);
+                            for section in pair {
+                                section_body(ui, cx, show, section);
+                            }
+                        });
+                    }
+                } else {
+                    ui.vertical(|ui| {
+                        ui.set_width(width - space::S16 * 2.0);
+                        section_body(ui, cx, show, cx.view.setup.section);
+                    });
+                }
             });
-            ui.vertical(|ui| {
-                ui.set_width(COLUMN);
-                running_show(ui, cx, show);
-                library(ui, cx, show);
-                audio_io(ui, cx, show);
-                osc(ui, cx, show);
-                renderers::list(ui, cx, show);
-            });
-            ui.vertical(|ui| {
-                ui.set_width(MIDI_COLUMN);
-                midi_map(ui, cx, show);
-                new_binding(ui, cx, show);
-                host::midi_ports(ui, cx, host::Direction::Inputs);
-                host::midi_ports(ui, cx, host::Direction::Outputs);
-            });
-            ui.vertical(|ui| {
-                ui.set_width(COLUMN);
-                host::network(ui, cx, show);
-                host::plugins(ui, cx, show);
-                drivers::list(ui, cx);
-                host::restart(ui, cx);
-            });
+            ui.add_space(space::S24);
         });
-        ui.add_space(space::S24);
-    });
+}
+
+/// A part of the Setup screen: a column where they fit, a choice on a
+/// phone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Section {
+    /// The engine, the plug-in VM, the remote clients and touch mode.
+    #[default]
+    Engine,
+    /// The running show, the show library, audio and I/O, OSC and the
+    /// object renderers.
+    Show,
+    /// The MIDI map, MIDI ports and the control surface.
+    Midi,
+    /// The network, plug-ins, preamp drivers and the host restart.
+    Network,
+}
+
+impl Section {
+    /// Every section, in screen order.
+    pub const ALL: [Self; 4] = [Self::Engine, Self::Show, Self::Midi, Self::Network];
+
+    /// Its name in the section picker.
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Engine => "Engine",
+            Self::Show => "Show",
+            Self::Midi => "MIDI",
+            Self::Network => "Network",
+        }
+    }
+
+    /// Its column's width where the four fit.
+    const fn width(self) -> f32 {
+        match self {
+            Self::Midi => MIDI_COLUMN,
+            _ => COLUMN,
+        }
+    }
+}
+
+/// The settings of `section`, top to bottom.
+fn section_body(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, section: Section) {
+    match section {
+        Section::Engine => {
+            engine(ui, cx, show);
+            vm(ui, cx);
+            remote::list(ui, cx, show);
+            touch_mode(ui, cx);
+        }
+        Section::Show => {
+            running_show(ui, cx, show);
+            library(ui, cx, show);
+            audio_io(ui, cx, show);
+            osc(ui, cx, show);
+            renderers::list(ui, cx, show);
+        }
+        Section::Midi => {
+            midi_map(ui, cx, show);
+            new_binding(ui, cx, show);
+            host::midi_ports(ui, cx, host::Direction::Inputs);
+            host::midi_ports(ui, cx, host::Direction::Outputs);
+            surface::show(ui, cx);
+        }
+        Section::Network => {
+            host::network(ui, cx, show);
+            host::plugins(ui, cx, show);
+            drivers::list(ui, cx);
+            host::restart(ui, cx);
+        }
+    }
+}
+
+/// Touch mode for this client (`docs/ui-design.md` §2): Auto (on from the
+/// first touch), On or Off. The program around the app keeps the choice.
+fn touch_mode(ui: &mut Ui, cx: &mut Cx<'_>) {
+    use crate::theme::TouchMode;
+    section(ui, "Touch mode");
+    let labels = TouchMode::ALL.map(TouchMode::word);
+    let at = TouchMode::ALL
+        .iter()
+        .position(|mode| *mode == cx.view.touch);
+    if let Some(index) = crate::theme::widgets::choice(ui, &labels, at, true) {
+        cx.view.touch = TouchMode::ALL[index];
+    }
+    let now = if cx.view.touch.density(cx.view.touched) == crate::theme::Density::Touch {
+        "Touch sizes: every control of a show is at least 40 px, and the mixer has fewer, wider columns."
+    } else {
+        "Mouse sizes. Auto turns touch sizes on at the first touch."
+    };
+    note(ui, now, Token::Dim);
 }
 
 /// Binds the MIDI message that came while learn waits.
@@ -551,7 +918,14 @@ fn vm(ui: &mut Ui, cx: &mut Cx<'_>) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S8;
         let shown = cx.view.setup.vm_screen;
-        if !shown && action(ui, "Show screen", cx.online, false).clicked() {
+        let picture = Request::Host(HostRequest::VmScreen(ScreenRequest::Picture { full: true }));
+        let denied =
+            crate::screens::access::refused(cx.mirror.access(), &picture, "see the VM screen");
+        if !shown
+            && action(ui, "Show screen", cx.online && denied.is_none(), false)
+                .on_disabled_hover_text(denied.as_deref().unwrap_or("Offline"))
+                .clicked()
+        {
             cx.view.setup.vm_screen = true;
             take = true;
         }
@@ -785,14 +1159,22 @@ fn new_show(ui: &mut Ui, cx: &mut Cx<'_>) {
 }
 
 /// The show library: the stored shows; Load and Delete with a
-/// confirmation, Rename and Refresh for the selected show. Asks for the
-/// list when it has none.
+/// confirmation, Rename and Export for the selected show, Import and
+/// Refresh. Asks for the list when it has none. Then the autosaves.
 fn library(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     section(ui, "Show library");
     let online = cx.online;
     let library = &mut cx.view.setup.library;
-    if online && library.entries.is_none() && library.waiting.is_none() {
-        cx.commands.push(Command::Show(ShowRequest::List));
+    if let Some(first) = library.follow_files(cx.files.as_deref_mut(), &mut cx.view.armed) {
+        cx.commands.push(Command::Show(first));
+    }
+    let library = &mut cx.view.setup.library;
+    if online && library.waiting.is_none() {
+        if library.entries.is_none() {
+            cx.commands.push(Command::Show(ShowRequest::List));
+        } else if library.autosaves.is_none() {
+            cx.commands.push(Command::Show(ShowRequest::Autosaves));
+        }
     }
     let library = &mut cx.view.setup.library;
     let Some(entries) = &library.entries else {
@@ -835,36 +1217,7 @@ fn library(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     let selected_name = selected
         .and_then(|id| entries.iter().find(|entry| entry.id == id))
         .map(|entry| entry.name.clone());
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = space::S8;
-        if let Some(id) = selected {
-            let load = Armed::LoadShow(id);
-            if two_step(ui, &mut cx.view.armed, load, "Load", "Confirm load", online) {
-                cx.commands.push(Command::Show(ShowRequest::Load(id)));
-            }
-            if action(ui, "Rename", online, false).clicked() {
-                cx.view.setup.library.name = selected_name;
-            }
-            let delete = Armed::DeleteShow(id);
-            if two_step(
-                ui,
-                &mut cx.view.armed,
-                delete,
-                "Delete",
-                "Confirm delete",
-                online,
-            ) {
-                cx.commands.push(Command::Show(ShowRequest::Delete(id)));
-            }
-        } else {
-            action(ui, "Load", false, false);
-            action(ui, "Rename", false, false);
-            action(ui, "Delete", false, false);
-        }
-        if action(ui, "Refresh", online, false).clicked() {
-            cx.view.setup.library.entries = None;
-        }
-    });
+    library_actions(ui, cx, selected.zip(selected_name));
     let armed =
         |this: fn(ShowId) -> Armed| selected.is_some_and(|id| cx.view.armed == Some(this(id)));
     if armed(Armed::LoadShow) {
@@ -881,6 +1234,262 @@ fn library(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
             Token::Warn,
         );
     }
+    transfer(ui, cx);
+    autosaves(ui, cx);
+}
+
+/// The actions of the library: Load, Rename, Delete and Export of the
+/// `selected` stored show (its ID and name), Import and Refresh.
+fn library_actions(ui: &mut Ui, cx: &mut Cx<'_>, selected: Option<(ShowId, String)>) {
+    let online = cx.online;
+    // One transfer at a time; the files link must exist.
+    let free = online && cx.view.setup.library.transfer.is_none();
+    let files = cx.files.is_some();
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = space::S8;
+        if let Some((id, name)) = selected {
+            let load = Armed::LoadShow(id);
+            if two_step(ui, &mut cx.view.armed, load, "Load", "Confirm load", online) {
+                cx.commands.push(Command::Show(ShowRequest::Load(id)));
+            }
+            if action(ui, "Rename", online, false).clicked() {
+                cx.view.setup.library.name = Some(name.clone());
+            }
+            let delete = Armed::DeleteShow(id);
+            if two_step(
+                ui,
+                &mut cx.view.armed,
+                delete,
+                "Delete",
+                "Confirm delete",
+                online,
+            ) {
+                cx.commands.push(Command::Show(ShowRequest::Delete(id)));
+            }
+            let download = Request::Show(ShowRequest::Download {
+                show: id,
+                offset: 0,
+            });
+            let denied =
+                crate::screens::access::refused(cx.mirror.access(), &download, "export shows");
+            let hint = if files {
+                "Keep a copy of the stored show as a file on this device"
+            } else {
+                NO_FILES
+            };
+            if action(ui, "Export…", free && files && denied.is_none(), false)
+                .on_hover_text(hint)
+                .on_disabled_hover_text(denied.as_deref().unwrap_or(hint))
+                .clicked()
+            {
+                let library = &mut cx.view.setup.library;
+                library.outcome = None;
+                library.transfer = Some(Transfer::Export {
+                    id,
+                    file: format!("{}.show", file_name(&name)),
+                    bytes: Vec::new(),
+                    total: 0,
+                });
+                (cx.commands).push(Command::Show(ShowRequest::Download {
+                    show: id,
+                    offset: 0,
+                }));
+            }
+        } else {
+            action(ui, "Load", false, false);
+            action(ui, "Rename", false, false);
+            action(ui, "Delete", false, false);
+            action(ui, "Export…", false, false);
+        }
+        if action(ui, "Import…", free && files, false)
+            .on_hover_text(if files {
+                "Add a show file from this device to the engine's library"
+            } else {
+                NO_FILES
+            })
+            .clicked()
+            && let Some(files) = cx.files.as_deref_mut()
+        {
+            files.open(FileKind::Show);
+            let library = &mut cx.view.setup.library;
+            library.outcome = None;
+            library.transfer = Some(Transfer::Choosing);
+        }
+        if action(ui, "Refresh", online, false).clicked() {
+            cx.view.setup.library.entries = None;
+            cx.view.setup.library.autosaves = None;
+        }
+    });
+}
+
+/// Why Export and Import are off in an app without file access.
+const NO_FILES: &str = "This app cannot reach files on this device";
+
+/// A show name as a file name: the characters that a file system or a
+/// browser refuses become `-`.
+fn file_name(name: &str) -> String {
+    let name: String = (name.chars())
+        .map(|c| {
+            if c.is_control() || "/\\:*?\"<>|".contains(c) {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if name.trim().is_empty() {
+        "show".to_owned()
+    } else {
+        name
+    }
+}
+
+/// The export or import that runs, its confirmation, and the result of the
+/// last one.
+fn transfer(ui: &mut Ui, cx: &mut Cx<'_>) {
+    let kilobytes = |bytes: u64| bytes.div_ceil(1024);
+    let library = &mut cx.view.setup.library;
+    let line = match &library.transfer {
+        Some(Transfer::Export { bytes, total, .. }) => Some(format!(
+            "Exporting: {} of {} KB",
+            kilobytes(bytes.len() as u64),
+            kilobytes(*total)
+        )),
+        Some(Transfer::Saving) => Some("Choose where to keep the file.".to_owned()),
+        Some(Transfer::Choosing) => Some("Choose a show file to import.".to_owned()),
+        Some(Transfer::Import(import)) => Some(format!(
+            "Importing \"{}\": {} of {} KB",
+            import.name,
+            kilobytes(import.sent),
+            kilobytes(import.bytes.len() as u64)
+        )),
+        Some(Transfer::Confirm(_)) | None => None,
+    };
+    if let Some(line) = line {
+        note(ui, &line, Token::Text);
+        ui.ctx().request_repaint();
+    }
+    if let Some(Transfer::Confirm(import)) = &library.transfer {
+        note(ui, &import.conflict, Token::Warn);
+        let mut start = false;
+        let mut cancel = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = space::S8;
+            start = two_step(
+                ui,
+                &mut cx.view.armed,
+                Armed::ImportShow,
+                "Import",
+                "Confirm import",
+                cx.online,
+            );
+            cancel = action(ui, "Cancel", true, false).clicked();
+        });
+        let library = &mut cx.view.setup.library;
+        if start && let Some(Transfer::Confirm(import)) = library.transfer.take() {
+            let first = library.start_import(*import);
+            cx.commands.push(Command::Show(first));
+        } else if cancel || cx.view.armed.is_none() {
+            // Esc disarms the confirmation: that cancels the import too.
+            library.transfer = None;
+            cx.view.armed = None;
+        }
+    }
+    if let Some((line, failed)) = &cx.view.setup.library.outcome {
+        let token = if *failed {
+            Token::Fault
+        } else {
+            Token::Success
+        };
+        note(ui, line, token);
+    }
+}
+
+/// The autosave generations of the running show, newest first, with "Load
+/// this autosave" for the selected one after a confirmation.
+fn autosaves(ui: &mut Ui, cx: &mut Cx<'_>) {
+    let online = cx.online;
+    let library = &mut cx.view.setup.library;
+    let entries = match &library.autosaves {
+        Some(entries) if !entries.is_empty() => entries,
+        // One line, so the column stays short.
+        Some(_) => return text(ui, "Autosaves: none yet.", Role::Label, Token::Dim),
+        None => return text(ui, "Autosaves: reading.", Role::Label, Token::Dim),
+    };
+    ui.add_space(space::S8);
+    text(ui, "Autosaves", Role::Label, Token::Dim);
+    ui.spacing_mut().item_spacing.y = 0.0;
+    for entry in entries {
+        let label = format!("{} · {}", entry.generation, entry.name);
+        let detail = utc_text(entry.saved);
+        let current = library.autosave == Some(entry.hash);
+        if list_row(ui, &label, &detail, current, true).clicked() {
+            library.autosave = Some(entry.hash);
+        }
+    }
+    ui.spacing_mut().item_spacing.y = space::S4;
+    ui.add_space(space::S8);
+    // A list after a new autosave may no longer hold the one picked.
+    let selected =
+        (library.autosave).filter(|hash| entries.iter().any(|entry| entry.hash == *hash));
+    ui.horizontal(|ui| match selected {
+        Some(hash) => {
+            let load = Armed::LoadAutosave(hash);
+            if two_step(
+                ui,
+                &mut cx.view.armed,
+                load,
+                "Load this autosave",
+                "Confirm load",
+                online,
+            ) {
+                (cx.commands).push(Command::Show(ShowRequest::LoadAutosave(hash)));
+            }
+        }
+        None => {
+            action(ui, "Load this autosave", false, false);
+        }
+    });
+    if selected.is_some_and(|hash| cx.view.armed == Some(Armed::LoadAutosave(hash))) {
+        note(
+            ui,
+            "Load replaces the running show, with its scenes and patch. \
+             Save first to keep it. Esc cancels.",
+            Token::Warn,
+        );
+    } else {
+        note(
+            ui,
+            "The engine keeps the running show of the last half hour, and of its last runs, \
+             in up to three autosaves.",
+            Token::Dim,
+        );
+    }
+}
+
+/// A time in seconds since the Unix epoch, as `2026-11-25 14:03 UTC`.
+fn utc_text(seconds: u64) -> String {
+    // Howard Hinnant's days-to-civil algorithm.
+    let days = i64::try_from(seconds / 86_400).unwrap_or(0) + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    let minutes = seconds % 86_400 / 60;
+    format!(
+        "{year}-{month:02}-{day:02} {:02}:{:02} UTC",
+        minutes / 60,
+        minutes % 60
+    )
 }
 
 /// Audio and I/O: the clock source (a local device by name, Tunnel, or
@@ -1071,12 +1680,50 @@ fn osc(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
 
 /// A MIDI pattern as operators read it: `Ch 1  CC 7`.
 pub fn pattern_text(pattern: MidiPattern) -> String {
+    let channel = pattern.channel.get() + 1;
     let (kind, number) = match pattern.message {
         MidiMessage::ControlChange(n) => ("CC", n),
         MidiMessage::Note(n) => ("Note", n),
         MidiMessage::ProgramChange(n) => ("PC", n),
+        MidiMessage::PitchBend => return format!("Ch {channel}  Pitch bend"),
     };
-    format!("Ch {}  {kind} {}", pattern.channel.get() + 1, number.get())
+    format!("Ch {channel}  {kind} {}", number.get())
+}
+
+/// A channel parameter as the MIDI map names it.
+const fn channel_param_word(param: ChannelParam) -> &'static str {
+    match param {
+        ChannelParam::Source => "source",
+        ChannelParam::Trim => "trim",
+        ChannelParam::InvertLeft => "polarity",
+        ChannelParam::InvertRight => "right polarity",
+        ChannelParam::Align => "alignment",
+        ChannelParam::Mute => "mute",
+        ChannelParam::Fader => "fader",
+        ChannelParam::Pan => "pan",
+        ChannelParam::StereoMode => "stereo mode",
+        ChannelParam::StereoWidth => "stereo width",
+        ChannelParam::Azimuth => "azimuth",
+        ChannelParam::Elevation => "elevation",
+        ChannelParam::Divergence => "divergence",
+        ChannelParam::CentreShare => "centre share",
+        ChannelParam::Spread => "spread",
+        ChannelParam::Distance => "distance",
+    }
+}
+
+/// A bus parameter as the MIDI map names it.
+const fn bus_param_word(param: BusParam) -> &'static str {
+    match param {
+        BusParam::Mute => "mute",
+        BusParam::Fader => "fader",
+        BusParam::Pan => "pan",
+        BusParam::Trim => "trim",
+        BusParam::InvertLeft => "polarity",
+        BusParam::InvertRight => "right polarity",
+        BusParam::Delay => "delay",
+        BusParam::FollowPan => "follow pan",
+    }
 }
 
 /// A parameter as the MIDI map names it: what it is, then whose it is:
@@ -1084,36 +1731,8 @@ pub fn pattern_text(pattern: MidiPattern) -> String {
 fn param_text(show: &Show, target: ParamRef) -> (String, String) {
     let name = |object: ObjectRef| object_name(Some(show), &[], object);
     let what = match target {
-        ParamRef::Channel(_, param) => match param {
-            ChannelParam::Source => "source",
-            ChannelParam::Trim => "trim",
-            ChannelParam::InvertLeft => "polarity",
-            ChannelParam::InvertRight => "right polarity",
-            ChannelParam::Align => "alignment",
-            ChannelParam::Mute => "mute",
-            ChannelParam::Fader => "fader",
-            ChannelParam::Pan => "pan",
-            ChannelParam::StereoMode => "stereo mode",
-            ChannelParam::StereoWidth => "stereo width",
-            ChannelParam::Azimuth => "azimuth",
-            ChannelParam::Elevation => "elevation",
-            ChannelParam::Divergence => "divergence",
-            ChannelParam::CentreShare => "centre share",
-            ChannelParam::Spread => "spread",
-            ChannelParam::Distance => "distance",
-        }
-        .to_owned(),
-        ParamRef::Bus(_, param) => match param {
-            BusParam::Mute => "mute",
-            BusParam::Fader => "fader",
-            BusParam::Pan => "pan",
-            BusParam::Trim => "trim",
-            BusParam::InvertLeft => "polarity",
-            BusParam::InvertRight => "right polarity",
-            BusParam::Delay => "delay",
-            BusParam::FollowPan => "follow pan",
-        }
-        .to_owned(),
+        ParamRef::Channel(_, param) => channel_param_word(param).to_owned(),
+        ParamRef::Bus(_, param) => bus_param_word(param).to_owned(),
         ParamRef::Send { to, param, .. } => {
             let what = match param {
                 SendParam::Level => "level",
@@ -1134,19 +1753,21 @@ fn param_text(show: &Show, target: ParamRef) -> (String, String) {
             |desc| desc.name.to_owned(),
         ),
         ParamRef::FxBypass(_) => "bypass".to_owned(),
-        ParamRef::Solo(_) => "solo".to_owned(),
-        ParamRef::CueLevel => "cue level".to_owned(),
+        ParamRef::Solo(_) | ParamRef::SoloB(_) => "solo".to_owned(),
+        ParamRef::CueLevel | ParamRef::CueLevelB => "cue level".to_owned(),
         ParamRef::Plugin(_, param) => format!("parameter {}", param.0),
         ParamRef::DcaFader(_) => "fader".to_owned(),
         ParamRef::DcaMute(_) => "mute".to_owned(),
-        ParamRef::MuteGroup(_) => "on".to_owned(),
-        ParamRef::Cue(param) => match param {
-            CueParam::Dim => "dim",
-            CueParam::DimLevel => "dim level",
-            CueParam::Mono => "mono",
-            CueParam::PflTrim => "PFL trim",
+        ParamRef::MuteGroup(_) | ParamRef::AutomixGroup(_, lambda_model::AutomixGroupParam::On) => {
+            "on".to_owned()
         }
-        .to_owned(),
+        ParamRef::AutomixGroup(_, lambda_model::AutomixGroupParam::Threshold) => {
+            "NOM threshold".to_owned()
+        }
+        ParamRef::AutomixGroup(_, lambda_model::AutomixGroupParam::NomStep) => {
+            "NOM step".to_owned()
+        }
+        ParamRef::Cue(param) | ParamRef::CueB(param) => param.words().to_owned(),
         ParamRef::Generator(param) => match param {
             GeneratorParam::On => "on",
             GeneratorParam::Kind => "kind",
@@ -1159,16 +1780,25 @@ fn param_text(show: &Show, target: ParamRef) -> (String, String) {
             TalkbackParam::Level => "level",
         }
         .to_owned(),
+        ParamRef::AutomixMember(_, param) => match param {
+            lambda_model::AutomixMemberParam::Weight => "automix weight",
+            lambda_model::AutomixMemberParam::Bypass => "automix bypass",
+            lambda_model::AutomixMemberParam::Chair => "automix chair",
+        }
+        .to_owned(),
     };
     let whose = match target {
         ParamRef::Fx(id, _) | ParamRef::FxBypass(id) | ParamRef::Plugin(id, _) => {
             name(ObjectRef::Fx(id))
         }
         ParamRef::CueLevel | ParamRef::Cue(_) => "cue".to_owned(),
+        ParamRef::CueLevelB | ParamRef::CueB(_) => "Cue B".to_owned(),
+
         ParamRef::Generator(_) => "generator".to_owned(),
         ParamRef::Talkback(_) => "talkback".to_owned(),
         ParamRef::DcaFader(id) | ParamRef::DcaMute(id) => name(ObjectRef::Dca(id)),
         ParamRef::MuteGroup(id) => name(ObjectRef::MuteGroup(id)),
+        ParamRef::AutomixGroup(id, _) => name(ObjectRef::AutomixGroup(id)),
         _ => show
             .owner(&target)
             .map_or_else(|| "a removed strip".to_owned(), |strip| name(strip.into())),
@@ -1393,19 +2023,19 @@ fn use_text(show: &Show, target: ParamRef, how: ParamUse, spec: &ValueSpec) -> S
 
 /// The form for a new binding: the control, then the message by hand or
 /// by MIDI learn.
+#[allow(clippy::too_many_lines, reason = "one form, top to bottom")]
 fn new_binding(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     section(ui, "New binding");
     let form = &mut cx.view.setup.binding;
     let strip = control_strip(show, form.control);
     let kind = form.control.map(ControlKind::of);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::splat(space::S4);
-        for (choice, label) in ControlKind::ALL {
-            if toggle(ui, label, true, kind == Some(choice), Token::Text, None).clicked() {
-                form.control = choice.control(show, strip);
-            }
-        }
-    });
+    let labels = ControlKind::ALL.map(|(_, label)| label);
+    let at = ControlKind::ALL
+        .iter()
+        .position(|(choice, _)| kind == Some(*choice));
+    if let Some(index) = crate::theme::widgets::choice(ui, &labels, at, true) {
+        form.control = ControlKind::ALL[index].0.control(show, strip);
+    }
     ui.add_space(space::S8);
     egui::ScrollArea::vertical()
         .id_salt("midi-targets")
@@ -1478,17 +2108,22 @@ fn new_binding(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         text(ui, "Ch", Role::Body, Token::Dim);
         number(ui, &mut form.channel, 1..=16, 40.0);
         ui.add_space(space::S8);
-        for (choice, label) in [
-            (MessageKind::ControlChange, "CC"),
-            (MessageKind::Note, "Note"),
-            (MessageKind::ProgramChange, "PC"),
-        ] {
-            if toggle(ui, label, true, form.kind == choice, Token::Text, None).clicked() {
-                form.kind = choice;
-            }
+        let kinds = [
+            MessageKind::ControlChange,
+            MessageKind::Note,
+            MessageKind::ProgramChange,
+            MessageKind::PitchBend,
+        ];
+        let at = kinds.iter().position(|kind| *kind == form.kind);
+        if let Some(index) =
+            crate::theme::widgets::choice(ui, &["CC", "Note", "PC", "Bend"], at, true)
+        {
+            form.kind = kinds[index];
         }
-        ui.add_space(space::S8);
-        number(ui, &mut form.number, 0..=127, 48.0);
+        if form.kind != MessageKind::PitchBend {
+            ui.add_space(space::S8);
+            number(ui, &mut form.number, 0..=127, 48.0);
+        }
     });
     ui.add_space(space::S8);
     let pattern = form.pattern();
@@ -1570,15 +2205,15 @@ fn param_picker(
         return;
     };
     ui.add_space(space::S8);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::splat(space::S4);
-        for choice in uses(&spec) {
-            let label = use_text(show, current, choice, &spec);
-            if toggle(ui, &label, true, how == choice, Token::Text, None).clicked() {
-                form.control = Some(MidiControl::Param(current, choice));
-            }
-        }
-    });
+    let choices = uses(&spec);
+    let labels: Vec<String> = (choices.iter())
+        .map(|choice| use_text(show, current, *choice, &spec))
+        .collect();
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let at = choices.iter().position(|choice| *choice == how);
+    if let Some(index) = crate::theme::widgets::choice(ui, &labels, at, true) {
+        form.control = Some(MidiControl::Param(current, choices[index]));
+    }
 }
 
 /// Learn, Add binding, and a hint that says what Learn can hear.

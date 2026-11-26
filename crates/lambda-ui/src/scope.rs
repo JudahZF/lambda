@@ -87,14 +87,34 @@ impl ScopeGrid {
         self.all = groups(|g| all.contains(g) != (g == group));
     }
 
-    /// Turns `group` on or off for `strip`. No change while the group
-    /// holds for every strip.
-    pub fn toggle(&mut self, strip: StripRef, group: ParamGroup) {
-        if self.all.contains(group) {
+    /// Turns `group` on or off for `strip`. While the group holds for
+    /// every strip, it turns it off for `strip` only: the group then holds
+    /// for each of `strips` (the show's strips) but `strip`, as a list, so
+    /// strips added later do not get it.
+    pub fn toggle(&mut self, strip: StripRef, group: ParamGroup, strips: &[StripRef]) {
+        let own = self.own(strip);
+        if !self.all.contains(group) {
+            self.put(strip, groups(|g| own.contains(g) != (g == group)));
             return;
         }
-        let own = self.own(strip);
-        self.put(strip, groups(|g| own.contains(g) != (g == group)));
+        let all = self.all;
+        self.all = groups(|g| all.contains(g) && g != group);
+        for other in strips.iter().filter(|other| **other != strip) {
+            let theirs = self.own(*other);
+            self.put(*other, theirs.with(group));
+        }
+        self.put(strip, groups(|g| own.contains(g) && g != group));
+    }
+
+    /// Turns each of `row` on for `strip`, or off when the scope holds
+    /// them all, as [`Self::toggle`] does for one group.
+    pub fn toggle_row(&mut self, strip: StripRef, row: &[ParamGroup], strips: &[StripRef]) {
+        let on = !row.iter().all(|group| self.holds(strip, *group));
+        for group in row {
+            if self.holds(strip, *group) != on {
+                self.toggle(strip, *group, strips);
+            }
+        }
     }
 
     /// The scope: one rule for every strip, then one rule per set of
@@ -177,11 +197,8 @@ mod tests {
         assert!(grid.holds(kick, ParamGroup::Inserts) && grid.holds(kick, ParamGroup::Pan));
         assert!(!grid.holds(vox, ParamGroup::Inserts));
 
-        // A strip cell under an all-strips group does not change.
-        grid.toggle(vox, ParamGroup::FaderMute);
-        assert!(grid.holds(vox, ParamGroup::FaderMute));
-        grid.toggle(vox, ParamGroup::Inserts);
-        grid.toggle(main, ParamGroup::Sends);
+        grid.toggle(vox, ParamGroup::Inserts, &[]);
+        grid.toggle(main, ParamGroup::Sends, &[]);
         assert_eq!(
             grid.scope(),
             RecallScope(vec![
@@ -200,5 +217,29 @@ mod tests {
         assert!(written.holds(kick, ParamGroup::FaderMute));
         assert!(!written.holds(main, ParamGroup::FaderMute));
         assert_eq!(written.all(), GroupSet::EMPTY);
+    }
+
+    /// A cell under an every-strip group takes that one strip out: the
+    /// other strips keep the group as a list, and every other group still
+    /// holds for every strip. A row toggle takes the strip out of all.
+    #[test]
+    fn one_strip_comes_out_of_an_every_strip_scope() {
+        let strips: Vec<StripRef> = (1..=4)
+            .map(|n| StripRef::Channel(ChannelId(Uuid::from_u128(n))))
+            .collect();
+        let mut grid = ScopeGrid::new(&RecallScope::everything());
+        grid.toggle(strips[1], ParamGroup::FaderMute, &strips);
+        let written = ScopeGrid::new(&grid.scope());
+        for (index, strip) in strips.iter().enumerate() {
+            assert_eq!(written.holds(*strip, ParamGroup::FaderMute), index != 1);
+        }
+        assert!(written.all().contains(ParamGroup::Pan));
+        assert!(!written.all().contains(ParamGroup::FaderMute));
+
+        let row = [ParamGroup::Input, ParamGroup::FaderMute, ParamGroup::Pan];
+        grid.toggle_row(strips[0], &row, &strips);
+        let written = ScopeGrid::new(&grid.scope());
+        assert!(row.iter().all(|group| !written.holds(strips[0], *group)));
+        assert!(row.iter().all(|group| written.holds(strips[2], *group)));
     }
 }

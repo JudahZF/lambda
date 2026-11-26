@@ -147,7 +147,8 @@ fn output_channels(show: &Show) -> Result<u16> {
     let count = show.patch.outputs.iter().try_fold(0, |count, patch| {
         let width = match patch.source {
             OutputSource::Bus(id) => u16::try_from(show.bus(id)?.format.channels())?,
-            OutputSource::Cue => 2,
+            OutputSource::Cue(_) => 2,
+            OutputSource::Tie(_) => 1,
             OutputSource::Direct { channel, .. } => {
                 u16::try_from(show.channel(channel)?.width.channels())?
             }

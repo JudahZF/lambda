@@ -3,6 +3,7 @@
 use std::time::{Duration, Instant};
 
 use lambda_model::ParamRef;
+use lambda_protocol::RampState;
 
 use super::RAMP_STEP;
 
@@ -18,27 +19,39 @@ struct Active {
 }
 
 impl Active {
-    #[allow(
-        clippy::float_cmp,
-        clippy::cast_possible_truncation,
-        reason = "Endpoints are exact f32 targets; interpolation uses f64 before conversion."
-    )]
     fn value(&self, now: Instant) -> f32 {
         let elapsed = now.saturating_duration_since(self.start);
         if elapsed >= self.length {
             return self.to;
         }
-        if elapsed.is_zero() || self.from == self.to {
+        if elapsed.is_zero() {
             return self.from;
         }
-        let fraction = elapsed.as_secs_f64() / self.length.as_secs_f64();
-        if self.from == f32::NEG_INFINITY || self.to == f32::NEG_INFINITY {
-            let gain = |db: f32| 10.0_f64.powf(f64::from(db) / 20.0);
-            let linear = gain(self.from) * (1.0 - fraction) + gain(self.to) * fraction;
-            (20.0 * linear.log10()) as f32
-        } else {
-            (f64::from(self.from) * (1.0 - fraction) + f64::from(self.to) * fraction) as f32
-        }
+        blend(
+            self.from,
+            self.to,
+            elapsed.as_secs_f64() / self.length.as_secs_f64(),
+        )
+    }
+}
+
+/// The value `fraction` (0 to 1) of the way from `from` to `to`, in dB. A
+/// level that touches `-inf` moves in linear gain.
+#[allow(
+    clippy::float_cmp,
+    clippy::cast_possible_truncation,
+    reason = "Endpoints are exact f32 targets; interpolation uses f64 before conversion."
+)]
+pub(super) fn blend(from: f32, to: f32, fraction: f64) -> f32 {
+    if from == to {
+        return from;
+    }
+    if from == f32::NEG_INFINITY || to == f32::NEG_INFINITY {
+        let gain = |db: f32| 10.0_f64.powf(f64::from(db) / 20.0);
+        let linear = gain(from) * (1.0 - fraction) + gain(to) * fraction;
+        (20.0 * linear.log10()) as f32
+    } else {
+        (f64::from(from) * (1.0 - fraction) + f64::from(to) * fraction) as f32
     }
 }
 
@@ -87,6 +100,37 @@ impl Ramps {
         self.active
             .iter()
             .map(move |ramp| (ramp.target, ramp.value(now)))
+    }
+
+    /// The ramps as they are at `now`, for an engine that follows.
+    pub(super) fn state(&self, now: Instant) -> Vec<RampState> {
+        (self.active.iter())
+            .map(|ramp| RampState {
+                target: ramp.target,
+                from: ramp.from,
+                to: ramp.to,
+                elapsed_ms: super::groups::millis(now.saturating_duration_since(ramp.start)),
+                length_ms: super::groups::millis(ramp.length),
+            })
+            .collect()
+    }
+
+    /// The ramps of `state`, which the engine in control made at `at`.
+    pub(super) fn of(state: &[RampState], at: Instant) -> Self {
+        let active = (state.iter())
+            .map(|ramp| {
+                let elapsed = Duration::from_millis(u64::from(ramp.elapsed_ms));
+                Active {
+                    target: ramp.target,
+                    from: ramp.from,
+                    to: ramp.to,
+                    start: at.checked_sub(elapsed).unwrap_or(at),
+                    length: Duration::from_millis(u64::from(ramp.length_ms)),
+                    sent: at,
+                }
+            })
+            .collect();
+        Self { active }
     }
 
     /// Sends at most one target per ramp per 10 ms. Sends each endpoint once.

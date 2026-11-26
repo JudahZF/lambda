@@ -15,7 +15,8 @@
 //! Preset requests answer as the engine's preset store does, from user
 //! presets in memory and the factory presets of `lambda-model`, which are
 //! read-only: the list (factory first, then user presets by name, pages of
-//! [`MAX_PRESET_PAGE`]), get, save, rename, delete and their failures.
+//! [`MAX_PRESET_PAGE`]), get, save, rename, delete and their failures, and
+//! the export and import of preset files.
 //!
 //! Plug-in requests answer from a fixed catalogue of two plug-ins
 //! ([`fake_plugins`]), each with six parameters (a hidden one, a read-only
@@ -61,7 +62,7 @@ use std::net::Ipv4Addr;
 use std::rc::Rc;
 
 use lambda_model::{
-    AES67_CHANNELS, BusProfile, Change, ClockSource, DirectTap, Edit, FxId, FxKind,
+    AES67_CHANNELS, BusProfile, Change, ClockSource, CueId, DirectTap, Edit, FxId, FxKind,
     MAX_PAYLOAD_BYTES, MAX_STREAM_CHANNELS, MidiPattern, ModelError, ObjectRef, PacketTime,
     ParamSet, PluginParamId, PluginPlatform, PluginRef, Preset, PtpDomain, Scene, SceneId,
     ScenePointers, Show, ShowId, factory_preset, factory_presets,
@@ -112,6 +113,8 @@ struct FakeEngine {
     run: RunId,
     show: Show,
     library: Vec<Show>,
+    /// The chunks of a show or preset file upload so far.
+    upload: Vec<u8>,
     presets: Vec<Preset>,
     revision: Revision,
     structural: Revision,
@@ -152,6 +155,14 @@ struct FakeEngine {
     plugin_requests: Vec<PluginRequest>,
     /// The sets that take back the last recall, and the pointers before it.
     undo: Option<(Vec<ParamSet>, ScenePointers)>,
+    /// The client's access, which the fake checks as the server does.
+    access: lambda_protocol::Access,
+    /// The requests that the access refused, in order.
+    refused: Vec<Request>,
+    /// The paired clients that a clients request lists.
+    clients: Vec<lambda_protocol::PairedClient>,
+    /// The autosave generations that an autosaves request lists.
+    autosaves: Vec<lambda_protocol::AutosaveEntry>,
 }
 
 impl FakeLink {
@@ -163,6 +174,7 @@ impl FakeLink {
             run: RunId::generate(),
             show,
             library: Vec::new(),
+            upload: Vec::new(),
             presets: Vec::new(),
             revision: Revision(0),
             structural: Revision(0),
@@ -170,6 +182,10 @@ impl FakeLink {
             budget: None,
             subscription: None,
             staged: Vec::new(),
+            access: lambda_protocol::Access::Full,
+            refused: Vec::new(),
+            clients: Vec::new(),
+            autosaves: Vec::new(),
             outbox: VecDeque::new(),
             failure: None,
             host: HostReport {
@@ -187,6 +203,9 @@ impl FakeLink {
                 compensation: None,
                 renderers: Vec::new(),
                 drivers: Vec::new(),
+                recovery: None,
+                recall: None,
+                surface: Vec::new(),
             },
             fx: FxKind::ALL.to_vec(),
             local: false,
@@ -214,6 +233,7 @@ impl FakeLink {
                 plugins: Some(fake_plugin_limits()),
                 preamp_owner: Vec::new(),
                 drivers: Vec::new(),
+                surface: None,
             },
             host_requests: Vec::new(),
             port_names: (Vec::new(), Vec::new()),
@@ -303,6 +323,11 @@ impl FakeLink {
         self.0.borrow().show.clone()
     }
 
+    /// The stored shows, in the order they came.
+    pub fn library(&self) -> Vec<Show> {
+        self.0.borrow().library.clone()
+    }
+
     /// The revision of the running show.
     pub fn revision(&self) -> Revision {
         self.0.borrow().revision
@@ -352,6 +377,29 @@ impl FakeLink {
             .borrow_mut()
             .outbox
             .push_back(EngineMessage::Meters(frame));
+    }
+
+    /// Gives the client `access`, as the server does: the access message,
+    /// and from now on every request that it refuses fails.
+    pub fn set_access(&self, access: lambda_protocol::Access) {
+        let mut engine = self.0.borrow_mut();
+        engine.access = access.clone();
+        engine.outbox.push_back(EngineMessage::Access(access));
+    }
+
+    /// Sets the paired clients that a clients request lists.
+    pub fn set_clients(&self, clients: Vec<lambda_protocol::PairedClient>) {
+        self.0.borrow_mut().clients = clients;
+    }
+
+    /// Sets the autosave generations that an autosaves request lists.
+    pub fn set_autosaves(&self, autosaves: Vec<lambda_protocol::AutosaveEntry>) {
+        self.0.borrow_mut().autosaves = autosaves;
+    }
+
+    /// The requests that the access refused, in order.
+    pub fn refused(&self) -> Vec<Request> {
+        self.0.borrow().refused.clone()
     }
 
     /// Sends any message, for example a delta out of order.
@@ -569,6 +617,7 @@ impl FakeLink {
             loudness: None,
             groups: FakeLink::group_latencies(show),
             renderers: vec![lambda_model::RendererProtocol::AdmOsc],
+            automix: true,
         }
     }
 
@@ -631,6 +680,7 @@ impl EngineLink for FakeLink {
         match message {
             ClientMessage::Hello(hello) => engine.hello(hello),
             ClientMessage::Request(id, request) => engine.request(id, request),
+            ClientMessage::Ping => engine.outbox.push_back(EngineMessage::Pong),
         }
         Ok(())
     }
@@ -718,6 +768,12 @@ impl FakeEngine {
             HostRequest::Vm(_) | HostRequest::VmScreen(_) | HostRequest::VmInstall { .. } => {
                 Response::Failed(Failure::NoVm)
             }
+            // As a host with no MIDI output and no network: a MIDI send
+            // names no output of its settings; an OSC send goes.
+            HostRequest::SendNow(lambda_model::SceneSend::Midi { .. }) => {
+                Response::HostRefused("the host settings name no such MIDI output".to_owned())
+            }
+            HostRequest::SendNow(lambda_model::SceneSend::Osc { .. }) => Response::Done,
             HostRequest::Read => Response::HostSettings {
                 settings: Box::new(self.settings.clone()),
                 effects: Vec::new(),
@@ -758,6 +814,16 @@ impl FakeEngine {
             HostRequest::ScanPlugins | HostRequest::Restart | HostRequest::ClearCompensation(_) => {
                 Response::Done
             }
+            // The fake has no server: the paired clients are those set.
+            HostRequest::Clients(_) => Response::Clients(self.clients.clone()),
+            // The fake has no recorder; the requests are recorded above.
+            HostRequest::Recorder(_) => Response::Failed(Failure::Unsupported),
+            HostRequest::DismissRecovery => {
+                if self.host.recovery.take().is_some() {
+                    then.push(EngineMessage::Host(Box::new(self.host.clone())));
+                }
+                Response::Done
+            }
             HostRequest::StartDriver(name) => {
                 let Some(driver) = (self.host.drivers.iter_mut()).find(|d| d.name == name) else {
                     return Response::HostRefused(NOT_INSTALLED.to_owned());
@@ -777,11 +843,73 @@ impl FakeEngine {
         }
     }
 
+    /// Starts or ends the virtual soundcheck as the engine does: its own
+    /// change from the running show.
+    fn soundcheck(&mut self, on: bool) -> Response {
+        let change = if on {
+            self.show.soundcheck_start()
+        } else {
+            self.show.soundcheck_return()
+        };
+        let Some((edits, sets)) = change else {
+            return Response::Committed(self.revision);
+        };
+        let base = self.revision;
+        match self.transaction(Transaction { base, edits }, sets) {
+            Response::Accepted(accepted) => Response::Committed(accepted.revision),
+            refused => refused,
+        }
+    }
+
+    /// Restarts the engine: the answer to request `id`, then a new run
+    /// with a new greeting.
+    fn restart(&mut self, id: RequestId) {
+        let mut then = Vec::new();
+        self.host_request(HostRequest::Restart, &mut then);
+        self.run = RunId::generate();
+        self.revision = Revision(0);
+        self.structural = Revision(0);
+        self.history.clear();
+        self.subscription = None;
+        self.outbox
+            .push_back(EngineMessage::Response(id, Box::new(Response::Done)));
+        self.hello(ClientHello {
+            version: PROTOCOL_VERSION,
+            token: None,
+        });
+    }
+
     fn request(&mut self, id: RequestId, request: Request) {
+        if !self.access.allows(&request) {
+            let failure = self.access.refusal();
+            self.refused.push(request);
+            let response = Response::Failed(failure);
+            self.outbox
+                .push_back(EngineMessage::Response(id, Box::new(response)));
+            return;
+        }
         let mut then = Vec::new();
         let response = match request {
             Request::Subscribe(subscribe) => self.subscribe(subscribe, &mut then),
-            Request::Transaction(transaction) => self.transaction(transaction),
+            Request::Transaction(transaction) => self.transaction(transaction, Vec::new()),
+            Request::Changes { transaction, sets } => self.transaction(transaction, sets),
+            Request::Soundcheck(true, shown)
+                if !self.show.soundcheck.is_on() && shown != self.show.soundcheck_preview() =>
+            {
+                Response::Failed(Failure::PatchChanged)
+            }
+            Request::Soundcheck(on, _) => self.soundcheck(on),
+            // As the engine: resolved now, refused in a soundcheck.
+            Request::AllSources(_) if self.show.soundcheck.is_on() => {
+                Response::Failed(Failure::Soundcheck)
+            }
+            Request::AllSources(side) => {
+                let sets = self.show.all_to(side);
+                if !sets.is_empty() && self.show.apply_sets(&sets).is_ok() {
+                    self.commit(Change::Sets(sets));
+                }
+                Response::Committed(self.revision)
+            }
             Request::Set(mut sets) => {
                 // The solo mode, as the engine applies it.
                 let extra = self.show.solo_rule(&sets);
@@ -799,7 +927,10 @@ impl FakeEngine {
             }
             Request::ClearSolo => {
                 self.clear_solos += 1;
-                let sets = self.show.clear_solo();
+                let cue =
+                    (self.subscription.as_ref()).map_or(CueId::A, |subscribe| subscribe.cue_bus);
+                let sets = self.show.clear_solo(cue);
+
                 if !sets.is_empty() && self.show.apply_sets(&sets).is_ok() {
                     self.commit(Change::Sets(sets));
                 }
@@ -834,19 +965,7 @@ impl FakeEngine {
             Request::Peer(_) => Response::Failed(Failure::NotProtected),
             Request::Preset(preset) => self.preset_request(preset),
             Request::Host(HostRequest::Restart) => {
-                self.host_request(HostRequest::Restart, &mut then);
-                // A new run: the answer, then a new greeting.
-                self.run = RunId::generate();
-                self.revision = Revision(0);
-                self.structural = Revision(0);
-                self.history.clear();
-                self.subscription = None;
-                self.outbox
-                    .push_back(EngineMessage::Response(id, Box::new(Response::Done)));
-                self.hello(ClientHello {
-                    version: PROTOCOL_VERSION,
-                    token: None,
-                });
+                self.restart(id);
                 return;
             }
             Request::Host(host) => self.host_request(host, &mut then),
@@ -936,21 +1055,53 @@ impl FakeEngine {
                 );
                 None
             }
-            StateMode::Snapshot | StateMode::Since { .. } => Some(Box::new(self.show.clone())),
+            // A snapshot holds the scene heads only, as the engine's.
+            StateMode::Snapshot | StateMode::Since { .. } => Some(Box::new(Show {
+                scene_data: lambda_model::SceneData::default(),
+                ..self.show.clone()
+            })),
         };
         self.subscription = Some(subscribe);
         Response::Subscribed(Subscribed {
             revision: self.revision,
             snapshot,
+            recall: None,
         })
     }
 
-    fn transaction(&mut self, transaction: Transaction) -> Response {
+    /// A transaction, and the sets of a combined change on the show after
+    /// its edits: both commit, or neither.
+    fn transaction(&mut self, transaction: Transaction, mut sets: Vec<ParamSet>) -> Response {
         if transaction.base < self.structural || transaction.base > self.revision {
             return Response::Stale(self.revision);
         }
+        // As the engine: Update FX in scenes commits as the new heads.
+        let mut edits = Vec::with_capacity(transaction.edits.len());
+        for edit in transaction.edits {
+            match edit {
+                Edit::UpdateFxInScenes { fx, scenes } => {
+                    let mut data = std::mem::take(&mut self.show.scene_data);
+                    let puts = self.show.update_fx_edits(fx, &scenes, &mut data);
+                    self.show.scene_data = data;
+                    match puts {
+                        Ok(puts) => edits.extend(puts),
+                        Err(error) => return self.invalid(error),
+                    }
+                }
+                other => edits.push(other),
+            }
+        }
+        let transaction = Transaction {
+            edits,
+            ..transaction
+        };
         let mut candidate = self.show.clone();
-        if let Err(error) = candidate.apply(&transaction.edits) {
+        let applied = candidate.apply(&transaction.edits).and_then(|()| {
+            let extra = candidate.solo_rule(&sets);
+            sets.extend(extra);
+            candidate.apply_sets(&sets)
+        });
+        if let Err(error) = applied {
             return Response::Invalid {
                 revision: self.revision,
                 error,
@@ -970,7 +1121,15 @@ impl FakeEngine {
         }
         let groups_before = FakeLink::group_latencies(&self.show);
         self.show = candidate;
-        self.commit(Change::Edits(transaction.edits));
+        // One revision, as the engine commits it.
+        self.commit(if sets.is_empty() {
+            Change::Edits(transaction.edits)
+        } else {
+            Change::Combined {
+                edits: transaction.edits,
+                sets,
+            }
+        });
         if FakeLink::group_latencies(&self.show) != groups_before {
             let capabilities = self.capabilities_message();
             self.outbox.push_back(capabilities);
@@ -995,42 +1154,68 @@ impl FakeEngine {
                 name,
                 ramp,
                 scope,
-            } => Ok(Edit::PutScene(Scene::capture(
-                &self.show, id, number, name, ramp, scope,
-            ))),
-            SceneRequest::Go => {
-                return match self.show.pointers.next {
-                    Some(id) => self.recall(id),
-                    None => Response::Failed(Failure::NothingToRecall),
+            } => (self.show)
+                .capture_scene(id, number, name, ramp, scope)
+                .map(Edit::PutScene),
+            SceneRequest::Go(expected) => {
+                let guard = expected.map_or(
+                    lambda_protocol::GoGuard::None,
+                    lambda_protocol::GoGuard::Scene,
+                );
+                return match lambda_protocol::go_scene(&self.show, guard) {
+                    Ok(id) => self.recall(id, true),
+                    Err(failure) => Response::Failed(failure),
+                };
+            }
+            SceneRequest::GoCue { list, cue, scene } => {
+                let guard = lambda_protocol::GoGuard::Cue(list, cue, scene);
+                return match lambda_protocol::go_scene(&self.show, guard) {
+                    Ok(id) => self.recall(id, true),
+                    Err(failure) => Response::Failed(failure),
                 };
             }
             SceneRequest::Undo => return self.undo(),
-            SceneRequest::Next => Ok(Edit::SetScenePointers(ScenePointers {
-                next: self.show.scene_after(self.show.pointers.next),
-                ..self.show.pointers
-            })),
-            SceneRequest::Previous => Ok(Edit::SetScenePointers(ScenePointers {
-                next: (self.show.scene_before(self.show.pointers.next)).or(self.show.pointers.next),
-                ..self.show.pointers
-            })),
-            SceneRequest::SetNext(next) => Ok(Edit::SetScenePointers(ScenePointers {
-                next,
-                ..self.show.pointers
-            })),
-            SceneRequest::Update(id) => self.show.scene(id).map(|scene| {
-                Edit::PutScene(Scene {
-                    values: self.show.capture(&scene.scope),
-                    ..scene.clone()
-                })
+            SceneRequest::Next => Ok(Edit::SetScenePointers(self.show.next_pointers())),
+            SceneRequest::Previous => Ok(Edit::SetScenePointers(self.show.previous_pointers())),
+            SceneRequest::SetNext(next) => match self.show.set_next_pointers(next) {
+                Some(pointers) => Ok(Edit::SetScenePointers(pointers)),
+                None => return Response::Failed(Failure::NotInList),
+            },
+            SceneRequest::SetNextCue(cue) => match self.show.set_next_cue_pointers(cue) {
+                Some(pointers) => Ok(Edit::SetScenePointers(pointers)),
+                None => return Response::Failed(Failure::NotInList),
+            },
+            SceneRequest::ActivateList(list) => self
+                .show
+                .activate_pointers(list)
+                .map(Edit::SetScenePointers),
+            SceneRequest::CopyScope { from, to } => {
+                return match self.show.copy_scope_edits(from, &to) {
+                    Ok(edits) if edits.is_empty() => Response::Committed(self.revision),
+                    Ok(edits) => self.commit_edits(edits),
+                    Err(error) => self.invalid(error),
+                };
+            }
+            SceneRequest::Capture(capture) => return self.capture(capture),
+            SceneRequest::Update(id) => self.show.scene(id).cloned().and_then(|scene| {
+                let content = self.show.capture_content(&scene.scope);
+                let (body, counts) = content.write(&mut self.show.scene_data)?;
+                Ok(Edit::PutScene(Scene {
+                    body,
+                    counts,
+                    stored: Some(lambda_model::Stored::of(&scene.scope)),
+                    ..scene
+                }))
             }),
             SceneRequest::Scope { scene, scope } => self.show.scene(scene).map(|scene| {
                 Edit::PutScene(Scene {
                     scope,
+                    stored: Some(scene.stored().into_owned()),
                     ..scene.clone()
                 })
             }),
             SceneRequest::Safes(scope) => Ok(Edit::SetSafes(scope)),
-            SceneRequest::Recall(id) => return self.recall(id),
+            SceneRequest::Recall(id) => return self.recall(id, false),
         };
         if edit
             .as_ref()
@@ -1219,6 +1404,54 @@ impl FakeEngine {
                 }
                 None => Response::Failed(Failure::PresetNotFound),
             },
+            PresetRequest::Export { preset, offset } => {
+                let presets = match preset {
+                    Some(id) => match user(&self.presets, id) {
+                        Some(at) => vec![self.presets[at].clone()],
+                        None => return Response::Failed(Failure::PresetNotFound),
+                    },
+                    None => self.presets.clone(),
+                };
+                let file = lambda_model::cbor::encode(&lambda_model::PresetFile::new(presets));
+                let start = usize::try_from(offset)
+                    .unwrap_or(usize::MAX)
+                    .min(file.len());
+                let end = file.len().min(start + lambda_protocol::MAX_CHUNK);
+                Response::PresetChunk(lambda_protocol::Chunk {
+                    offset,
+                    total: file.len() as u64,
+                    data: file[start..end].to_vec(),
+                })
+            }
+            PresetRequest::Import(chunk) => self.import_presets(&chunk),
+        }
+    }
+
+    /// A chunk of a preset file import, as the engine's store takes it.
+    fn import_presets(&mut self, chunk: &lambda_protocol::Chunk) -> Response {
+        if chunk.offset != self.upload.len() as u64 {
+            self.upload.clear();
+            return Response::Failed(Failure::ChunkOrder);
+        }
+        self.upload.extend_from_slice(&chunk.data);
+        if (self.upload.len() as u64) < chunk.total {
+            return Response::Done;
+        }
+        match lambda_model::PresetFile::load(&std::mem::take(&mut self.upload)) {
+            Ok(presets) => {
+                for preset in presets {
+                    match self
+                        .presets
+                        .iter()
+                        .position(|stored| stored.id == preset.id)
+                    {
+                        Some(at) => self.presets[at] = preset,
+                        None => self.presets.push(preset),
+                    }
+                }
+                Response::Done
+            }
+            Err(_) => Response::Failed(Failure::BadDocument),
         }
     }
 
@@ -1268,6 +1501,8 @@ impl FakeEngine {
                 self.commit(Change::Show(Box::new(self.show.clone())));
                 Response::Committed(self.revision)
             }
+            ShowRequest::Autosaves => Response::Autosaves(self.autosaves.clone()),
+            ShowRequest::LoadAutosave(_) => Response::Failed(Failure::ShowNotFound),
             ShowRequest::SaveAs { name } => {
                 self.show.id = ShowId::generate();
                 self.show.name.clone_from(name);
@@ -1299,17 +1534,97 @@ impl FakeEngine {
                 self.commit(Change::Edits(edits));
                 Response::Committed(self.revision)
             }
-            ShowRequest::Upload(_) | ShowRequest::Download { .. } => {
-                Response::Failed(Failure::Unsupported)
+            ShowRequest::Upload(_) | ShowRequest::Download { .. } => self.transfer(request),
+        }
+    }
+
+    /// A chunk of a show upload or download, as the engine's store takes
+    /// and gives them.
+    fn transfer(&mut self, request: &ShowRequest) -> Response {
+        match request {
+            ShowRequest::Upload(chunk) => {
+                if chunk.offset != self.upload.len() as u64 {
+                    self.upload.clear();
+                    return Response::Failed(Failure::ChunkOrder);
+                }
+                self.upload.extend_from_slice(&chunk.data);
+                if (self.upload.len() as u64) < chunk.total {
+                    return Response::Done;
+                }
+                match lambda_model::load_show(&std::mem::take(&mut self.upload)) {
+                    Ok(show) => {
+                        self.library.retain(|stored| stored.id != show.id);
+                        self.library.push(show);
+                        Response::Done
+                    }
+                    Err(_) => Response::Failed(Failure::BadDocument),
+                }
             }
+            ShowRequest::Download { show, offset } => {
+                let Some(stored) = self.library.iter().find(|stored| stored.id == *show) else {
+                    return Response::Failed(Failure::ShowNotFound);
+                };
+                let document = lambda_model::cbor::encode(stored);
+                let start = usize::try_from(*offset)
+                    .unwrap_or(usize::MAX)
+                    .min(document.len());
+                let end = document.len().min(start + lambda_protocol::MAX_CHUNK);
+                Response::ShowChunk(lambda_protocol::Chunk {
+                    offset: *offset,
+                    total: document.len() as u64,
+                    data: document[start..end].to_vec(),
+                })
+            }
+            _ => Response::Failed(Failure::Unsupported),
+        }
+    }
+
+    /// Applies `edits` and commits them, as the engine's own edits.
+    fn commit_edits(&mut self, edits: Vec<Edit>) -> Response {
+        match self.show.apply(&edits) {
+            Ok(()) => {
+                self.commit(Change::Edits(edits));
+                Response::Committed(self.revision)
+            }
+            Err(error) => self.invalid(error),
+        }
+    }
+
+    /// A capture into scenes at once, as the engine commits it.
+    fn capture(&mut self, capture: lambda_protocol::SceneCapture) -> Response {
+        let heads = self
+            .show
+            .capture_scenes(&capture.scenes)
+            .and_then(|scenes| {
+                let reference = (capture.reference)
+                    .map(|id| {
+                        self.show
+                            .scene(id)
+                            .and_then(|scene| self.show.scene_content(scene))
+                    })
+                    .transpose()?;
+                let run = lambda_model::Capture::new(&self.show, capture.part, reference.as_ref());
+                let mut data = std::mem::take(&mut self.show.scene_data);
+                let heads = run.run(&scenes, &mut data);
+                self.show.scene_data = data;
+                heads
+            });
+        match heads {
+            Ok(heads) if heads.is_empty() => Response::Committed(self.revision),
+            Ok(heads) => self.commit_edits(heads.into_iter().map(Edit::PutScene).collect()),
+            Err(error) => self.invalid(error),
         }
     }
 
     /// Applies the recall plan of a scene at once, then sets the pointers
-    /// and keeps the undo record, as the engine does.
-    fn recall(&mut self, id: SceneId) -> Response {
-        let plan = match self.show.scene(id) {
-            Ok(scene) => self.show.plan_recall(scene),
+    /// (by Go: `go`), keeps the undo record and runs the scene's actions,
+    /// as the engine does.
+    fn recall(&mut self, id: SceneId, go: bool) -> Response {
+        let plan = match (self.show.scene(id)).and_then(|scene| {
+            let content = self.show.scene_content(scene)?;
+            Ok(self.show.plan_recall(scene, &content))
+        }) {
+            Ok(plan) => plan,
             Err(error) => return self.invalid(error),
         };
         let sets: Vec<_> = plan.start.into_iter().chain(plan.end).collect();
@@ -1335,11 +1650,17 @@ impl FakeEngine {
                 ..before
             },
         ));
-        self.set_pointers(ScenePointers {
-            last: Some(id),
-            next: self.show.scene_after(Some(id)),
-            undo: true,
-        })
+        let pointers = self.show.recall_pointers(id, go);
+        let response = self.set_pointers(pointers);
+        let actions = (self.show.scene(id).ok()).map(|scene| self.show.scene_action_sets(scene));
+        if let Err(error) = self.apply_sets(actions.unwrap_or_default()) {
+            return self.invalid(error);
+        }
+        if matches!(response, Response::Committed(_)) {
+            Response::Committed(self.revision)
+        } else {
+            response
+        }
     }
 
     /// Takes back the last recall at once.
@@ -1383,12 +1704,16 @@ impl FakeEngine {
     /// for the subscriber.
     fn commit(&mut self, change: Change) {
         self.revision = self.revision.next();
-        if matches!(change, Change::Edits(_) | Change::Show(_)) {
+        if matches!(
+            change,
+            Change::Edits(_) | Change::Combined { .. } | Change::Show(_)
+        ) {
             self.structural = self.revision;
         }
         let delta = Delta {
             revision: self.revision,
             change,
+            recall: None,
         };
         self.history.push(delta.clone());
         let wants_state = self
@@ -1486,6 +1811,7 @@ fn fake_change(
         }
         HostChange::MidiInputs(names) => settings.midi_inputs.clone_from(names),
         HostChange::MidiOutputs(names) => settings.midi_outputs.clone_from(names),
+        HostChange::Surface(ports) => settings.surface.clone_from(ports),
         HostChange::TunnelInterfaces(texts) => {
             if texts.len() > 2 || !texts.iter().all(|text| ipv4(text)) {
                 return Err("the Tunnel interface needs an IPv4 address");

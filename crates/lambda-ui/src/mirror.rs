@@ -22,6 +22,11 @@
 //! meters of every strip, the cue bus and the outputs keep the time of
 //! their latest over, for the clip latches ([`crate::meters::Clips`]).
 //!
+//! It keeps what this client may change ([`Mirror::access`]): the server
+//! says it before the hello; the in-process link has full access. And the
+//! latest list of paired clients and pairing code that this client asked
+//! for.
+//!
 //! The mirror never changes the show on its own: an edit shows only after
 //! the engine commits it and the delta comes back.
 
@@ -29,15 +34,16 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use lambda_model::{
-    Edit, FxId, FxKind, InsertSlot, LoudnessTap, ModelError, ObjectRef, PluginParamId, Show,
-    StripRef,
+    Change, CueId, Edit, FxId, FxKind, InsertSlot, LoudnessTap, ModelError, ObjectRef,
+    PluginParamId, Show, StripRef,
 };
 use lambda_protocol::{
-    Aes67Report, Capabilities, Delta, DspLoad, EditorState, EngineHello, EngineMessage, Failure,
-    Goniometer, HostEffect, HostReport, HostRequest, HostSettings, LoudnessMeter, MeterFrame,
-    NotReady, PluginRequest, RackReport, Reason, RefusalReason, Rejected, Request, RequestId,
-    Response, Revision, RunId, ScreenRequest, Spectrum, SpectrumTap, StateMode, StateRefusal,
-    TapLimit, Telemetry, VmReport,
+    Access, Aes67Report, Capabilities, ClientsRequest, Delta, DspLoad, EditorState, EngineHello,
+    EngineMessage, Failure, Goniometer, HostEffect, HostReport, HostRequest, HostSettings,
+    LoudnessMeter, MeterFrame, NotReady, PROTOCOL_VERSION, PairedClient, PairingOffer,
+    PluginRequest, RackReport, Reason, RefusalReason, Rejected, Request, RequestId, Response,
+    Revision, RunId, ScreenRequest, Spectrum, SpectrumTap, StateMode, StateRefusal, TapLimit,
+    Telemetry, VmReport,
 };
 
 use crate::install::Progress;
@@ -97,8 +103,13 @@ impl Pending {
     pub fn of(request: &Request) -> Self {
         match request {
             Request::Subscribe(_) => Self::Subscribe,
-            Request::Transaction(transaction) => Self::Transaction(transaction.edits.clone()),
-            Request::Set(_) | Request::ClearSolo => Self::Set,
+            Request::Transaction(transaction) | Request::Changes { transaction, .. } => {
+                Self::Transaction(transaction.edits.clone())
+            }
+            Request::Set(_)
+            | Request::ClearSolo
+            | Request::Soundcheck(..)
+            | Request::AllSources(_) => Self::Set,
             // A preset answer waits for `take_answer`, as a show answer does.
             Request::Show(_) | Request::Preset(_) => Self::Show,
             Request::Scene(_) | Request::Loudness(_) => Self::Scene,
@@ -145,7 +156,10 @@ impl Rejection {
                 | ObjectRef::SoftKey(_)
                 | ObjectRef::Preamp(_)
                 | ObjectRef::AlignmentGroup(_)
-                | ObjectRef::Renderer(_) => None,
+                | ObjectRef::Renderer(_)
+                | ObjectRef::AutomixGroup(_)
+                | ObjectRef::Gang(_)
+                | ObjectRef::CueList(_) => None,
             })
             .collect()
     }
@@ -225,6 +239,9 @@ pub enum Notice {
 /// The UI's copy of the engine state.
 #[derive(Clone, Debug, Default)]
 pub struct Mirror {
+    access: Access,
+    paired: Option<Vec<PairedClient>>,
+    pairing_offer: Option<PairingOffer>,
     hello: Option<EngineHello>,
     capabilities: Option<Capabilities>,
     show: Option<Show>,
@@ -233,6 +250,9 @@ pub struct Mirror {
     subscribed: bool,
     load: Option<DspLoad>,
     pending: BTreeMap<RequestId, Pending>,
+    /// The note that shows when the engine commits a request, such as
+    /// what a paste did ([`Mirror::note_when_done`]).
+    done: BTreeMap<RequestId, Notice>,
     /// The edits of accepted transactions whose delta did not come yet, by
     /// the revision that commits them.
     accepted: BTreeMap<Revision, Vec<Edit>>,
@@ -245,6 +265,8 @@ pub struct Mirror {
     reduction: HashMap<FxId, Peak>,
     telemetry: Option<Telemetry>,
     host: Option<(HostReport, f64)>,
+    /// The latest state of the host's recorder and player.
+    recorder: Option<lambda_protocol::RecorderState>,
     host_settings: Option<HostSettings>,
     host_request: Option<RequestId>,
     host_outcome: Option<(RequestId, HostOutcome)>,
@@ -265,12 +287,18 @@ pub struct Mirror {
     /// The instance whose key an effect view listens to in the frame
     /// since the session last took it.
     listen: Cell<Option<FxId>>,
+    /// The cue bus of this client ([`crate::app::View::cue`]), for the
+    /// subscription.
+    cue_bus: Cell<CueId>,
     /// The meters of the metered taps, from the latest frame that had them.
     loudness: Vec<LoudnessMeter>,
     goniometer: Option<Goniometer>,
     /// The metered tap whose goniometer a view showed in the frame since
     /// the session last took it.
     goniometer_watch: Cell<Option<LoudnessTap>>,
+    /// The ramp of the last recall or undo that this client saw commit:
+    /// the UI time when it ends ([`Mirror::ramp_ends`]).
+    ramp_ends: Option<f64>,
 }
 
 /// What an open effect view asks to meter: the detail meters of one FX
@@ -298,6 +326,9 @@ pub struct PluginState {
     pub touched: Option<PluginParamId>,
     /// Why the engine did not keep the plug-in's last saved state.
     pub refused: Option<StateRefusal>,
+    /// The parameters whose value the engine could not read: no scene
+    /// stores them.
+    pub unread: Vec<PluginParamId>,
 }
 
 /// The latest spectrum of one tap.
@@ -312,6 +343,21 @@ pub struct SpectrumLevels {
 }
 
 impl Mirror {
+    /// What this client may change: full until the server says less.
+    pub fn access(&self) -> &Access {
+        &self.access
+    }
+
+    /// The paired clients of the engine, from the latest list or change.
+    pub fn paired(&self) -> Option<&[PairedClient]> {
+        self.paired.as_deref()
+    }
+
+    /// The latest pairing code that this client asked for.
+    pub fn pairing_offer(&self) -> Option<&PairingOffer> {
+        self.pairing_offer.as_ref()
+    }
+
     /// The engine hello of the open link, if any.
     pub fn hello(&self) -> Option<&EngineHello> {
         self.hello.as_ref()
@@ -334,6 +380,12 @@ impl Mirror {
     /// The latest host report and the UI time when it came.
     pub fn host(&self) -> Option<(&HostReport, f64)> {
         self.host.as_ref().map(|(report, at)| (report, *at))
+    }
+
+    /// The latest state of the host's recorder and player, if the host
+    /// has them.
+    pub fn recorder(&self) -> Option<&lambda_protocol::RecorderState> {
+        self.recorder.as_ref()
     }
 
     /// The latest host settings, from a read or a change.
@@ -410,6 +462,13 @@ impl Mirror {
     /// The requests that wait for a response.
     pub fn pending(&self) -> &BTreeMap<RequestId, Pending> {
         &self.pending
+    }
+
+    /// True while a scene request of this client waits for its answer. Go
+    /// waits then on every surface that shows the next scene: the next
+    /// scene may be about to change.
+    pub fn scene_waits(&self) -> bool {
+        (self.pending.values()).any(|pending| matches!(pending, Pending::Scene))
     }
 
     /// The edits of the transactions that the UI sent and that the show
@@ -590,9 +649,28 @@ impl Mirror {
         self.listen.take()
     }
 
+    /// Sets the cue bus of this client. The session subscribes with it at
+    /// its next pump.
+    pub fn set_cue_bus(&self, cue: CueId) {
+        self.cue_bus.set(cue);
+    }
+
+    /// The cue bus of this client.
+    pub(crate) fn cue_bus(&self) -> CueId {
+        self.cue_bus.get()
+    }
+
     /// The latest telemetry.
     pub fn telemetry(&self) -> Option<&Telemetry> {
         self.telemetry.as_ref()
+    }
+
+    /// Shows `note` when the engine commits the request `id`, which was
+    /// sent. A refusal shows its own reason in place of it.
+    pub(crate) fn note_when_done(&mut self, id: RequestId, note: Notice) {
+        if self.pending.contains_key(&id) {
+            self.done.insert(id, note);
+        }
     }
 
     /// Records a request that was sent.
@@ -604,6 +682,11 @@ impl Mirror {
                     | HostRequest::StartDriver(_)
                     | HostRequest::ClearPluginCosts(_)
                     | HostRequest::Vm(_)
+                    | HostRequest::Clients(
+                        ClientsRequest::Pair(_)
+                            | ClientsRequest::SetAccess { .. }
+                            | ClientsRequest::Revoke(_)
+                    )
             )
         ) {
             self.host_request = Some(id);
@@ -628,6 +711,7 @@ impl Mirror {
         self.hello = None;
         self.subscribed = false;
         self.pending.clear();
+        self.done.clear();
         self.accepted.clear();
         self.host_request = None;
     }
@@ -636,6 +720,14 @@ impl Mirror {
     /// to subscribe with, when the mirror must subscribe again.
     pub fn receive(&mut self, message: EngineMessage, now: f64) -> Option<StateMode> {
         match message {
+            // An engine of another build (one from before this check
+            // accepts every hello of version 1): this client stops here,
+            // before a snapshot that it could not read.
+            EngineMessage::Hello(hello) if !PROTOCOL_VERSION.is_compatible(hello.version) => {
+                self.hello = None;
+                self.subscribed = false;
+                self.notice = Some(Notice::Refused(RefusalReason::UnsupportedVersion));
+            }
             EngineMessage::Hello(hello) => {
                 self.hello = Some(hello);
                 self.subscribed = false;
@@ -662,18 +754,26 @@ impl Mirror {
                 self.capabilities = Some(*capabilities);
             }
             EngineMessage::Response(id, response) => self.respond(id, *response),
-            EngineMessage::Delta(delta) => return self.apply(&delta),
+            EngineMessage::Delta(delta) => {
+                self.see_recall(&delta.change, now);
+                return self.apply(&delta);
+            }
             EngineMessage::Meters(frame) => self.meter(&frame, now),
             EngineMessage::Telemetry(telemetry) => self.telemetry = Some(telemetry),
             EngineMessage::Host(report) => self.host = Some((*report, now)),
-            // MIDI learn is not engine state: the session takes these.
-            EngineMessage::Midi(_) => {}
+            EngineMessage::Recorder(state) => self.recorder = Some(*state),
+            // MIDI learn is not engine state: the session takes these. A
+            // pong is for the link.
+            EngineMessage::Midi(_) | EngineMessage::Pong => {}
+            EngineMessage::Access(access) => self.access = access,
         }
         None
     }
 
+    #[allow(clippy::too_many_lines, reason = "one short arm per response")]
     fn respond(&mut self, id: RequestId, response: Response) {
         let pending = self.pending.remove(&id);
+        let done = self.done.remove(&id);
         self.record_host_outcome(id, pending.as_ref(), &response);
         match &response {
             Response::Subscribed(subscribed) => {
@@ -709,6 +809,18 @@ impl Mirror {
             Response::Invalid { error, .. } => self.notice = Some(Notice::Invalid(error.clone())),
             Response::Stale(_) => self.notice = Some(Notice::Stale),
             Response::Failed(_) if matches!(pending, Some(Pending::Input | Pending::Picture)) => {}
+            // "Send now" on an engine that follows: only the engine in
+            // control sends a scene's messages.
+            Response::Failed(Failure::NotInControl)
+                if matches!(pending, Some(Pending::Host(HostRequest::SendNow(_)))) =>
+            {
+                self.notice = Some(Notice::Note {
+                    title: "Send now",
+                    line: "This engine is not in control. Send from the engine in control."
+                        .to_owned(),
+                    refused: true,
+                });
+            }
             Response::Failed(failure) => {
                 self.install_failed |= matches!(pending, Some(Pending::Install));
                 self.notice = Some(Notice::Failed(*failure));
@@ -726,20 +838,49 @@ impl Mirror {
             Response::HostSettings { settings, .. } => {
                 self.host_settings = Some(HostSettings::clone(settings));
             }
+            Response::Clients(clients) => self.paired = Some(clients.clone()),
+            Response::PairingCode(offer) => self.pairing_offer = Some(offer.clone()),
+            // "Send now" of a scene's message: the banner says why it did
+            // not go.
+            Response::HostRefused(reason)
+                if matches!(pending, Some(Pending::Host(HostRequest::SendNow(_)))) =>
+            {
+                self.notice = Some(Notice::Note {
+                    title: "Send now",
+                    line: reason.clone(),
+                    refused: true,
+                });
+            }
             Response::HostRefused(_)
             | Response::Done
             | Response::Released(_)
             | Response::Committed(_)
             | Response::ShowList(_)
+            | Response::Autosaves(_)
             | Response::ShowChunk(_)
             | Response::StateChunk(_)
+            | Response::RecordingChunk(_)
+            | Response::PresetChunk(_)
             | Response::Plugins(_)
             | Response::PluginParams(_)
             | Response::PluginState(_)
             | Response::PresetList(_)
             | Response::Preset(_) => {}
         }
-        if matches!(pending, Some(Pending::Show | Pending::Plugin)) {
+        if let (Some(done), Response::Accepted(_) | Response::Committed(_) | Response::Done) =
+            (done, &response)
+        {
+            self.notice = Some(done);
+        }
+        // A recording's transfer takes its answers as a show transfer does.
+        let transfer = matches!(
+            pending,
+            Some(Pending::Host(HostRequest::Recorder(
+                lambda_protocol::RecorderRequest::Download { .. }
+                    | lambda_protocol::RecorderRequest::Upload { .. }
+            )))
+        );
+        if transfer || matches!(pending, Some(Pending::Show | Pending::Plugin)) {
             self.answers.insert(id, response);
         }
     }
@@ -761,13 +902,14 @@ impl Mirror {
                 Some((id, HostOutcome::Applied(effects.clone())))
             }
             Response::HostRefused(reason) => Some((id, HostOutcome::Refused(reason.clone()))),
-            Response::Done
+            Response::Done | Response::Clients(_) | Response::PairingCode(_)
                 if matches!(
                     pending,
                     Some(Pending::Host(
                         HostRequest::StartDriver(_)
                             | HostRequest::ClearPluginCosts(_)
                             | HostRequest::Vm(_)
+                            | HostRequest::Clients(_)
                     ))
                 ) =>
             {
@@ -777,6 +919,43 @@ impl Mirror {
             Response::Invalid { .. } | Response::Stale(_) => None,
             _ => self.host_outcome.take(),
         };
+    }
+
+    /// When `change` is a recall or the undo of one (the engine commits
+    /// either with its pointers and more: a lone pointer edit is a step),
+    /// notes when its ramp ends: the ramp of the recalled scene, or of the
+    /// scene that an undo takes back.
+    fn see_recall(&mut self, change: &Change, now: f64) {
+        let (Change::Combined { edits, .. } | Change::Edits(edits)) = change else {
+            return;
+        };
+        let Some(pointers) = edits.iter().find_map(|edit| match edit {
+            Edit::SetScenePointers(pointers) => Some(*pointers),
+            _ => None,
+        }) else {
+            return;
+        };
+        if edits.len() < 2 && matches!(change, Change::Edits(_)) {
+            return;
+        }
+        let Some(show) = &self.show else {
+            return;
+        };
+        // An undo clears the flag and names the scene before the recall.
+        let scene = if pointers.undo {
+            pointers.last
+        } else {
+            show.pointers.last
+        };
+        if let Some(scene) = scene.and_then(|id| show.scene(id).ok()) {
+            self.ramp_ends = Some(now + f64::from(scene.ramp.ms()) / 1000.0);
+        }
+    }
+
+    /// The UI time when the ramp of the last recall or undo that this
+    /// client saw ends.
+    pub fn ramp_ends(&self) -> Option<f64> {
+        self.ramp_ends
     }
 
     /// Applies the next delta. Skips one that the show already holds.
@@ -837,11 +1016,13 @@ impl Mirror {
                         params: false,
                         touched: None,
                         refused: None,
+                        unread: Vec::new(),
                     });
                 state.editor = live.editor.clone();
                 state.params = live.params;
                 state.touched = live.touched;
                 state.refused.clone_from(&live.refused);
+                state.unread.clone_from(&live.unread);
                 for text in &live.texts {
                     state.texts.insert(text.id, (text.value, text.text.clone()));
                 }
