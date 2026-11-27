@@ -170,7 +170,8 @@ pub fn value_box(ui: &mut Ui, rect: Rect, value: &ValueBox<'_>) -> Turned {
         Sense::hover()
     };
     let response = ui.interact(density.hit(rect), value.id, sense);
-    let base = pending(ui, value.id, (scale.position(value.value), value.value));
+    let held = pending(ui, value.id, value.value);
+    let base = scale.position(held.unwrap_or(value.value));
     let position = drag_position(ui, &response, value.id, base);
     let shown = scale.value(position);
     let reset = scale.position(value.reset);
@@ -179,9 +180,6 @@ pub fn value_box(ui: &mut Ui, rect: Rect, value: &ValueBox<'_>) -> Turned {
     } else {
         None
     };
-    if let Some((place, true)) = turned {
-        keep_pending(ui, value.id, (place, scale.value(place)));
-    }
     let target = turned.map(|(place, _)| place);
     if density == Density::Mouse && value.enabled {
         open_on_enter(ui, &response, typing);
@@ -243,6 +241,10 @@ pub fn value_box(ui: &mut Ui, rect: Rect, value: &ValueBox<'_>) -> Turned {
         .map(|position| scale.value(position))
         .or(typed)
         .filter(|new| new.total_cmp(&shown).is_ne());
+    // What this box sends replaces what it kept, whatever way it came.
+    if let Some(new) = moved {
+        keep_pending(ui, value.id, new);
+    }
     Turned {
         value: moved,
         touched,

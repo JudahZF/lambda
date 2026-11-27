@@ -220,6 +220,35 @@ impl Graph {
 /// The radius of a curve handle.
 pub const HANDLE: f32 = 7.0;
 
+/// The hit area of a graph handle `size` across at `center` (a finger's
+/// 40 px on a touch screen, [`super::Density::hit`]), cut half-way to each
+/// of the handles at `others`, so where two areas would meet, the nearer
+/// handle takes the touch.
+pub fn handle_area(ui: &Ui, center: Pos2, size: Vec2, others: &[Pos2]) -> Rect {
+    let mut area = super::Density::of(ui.ctx()).hit(Rect::from_center_size(center, size));
+    for other in others {
+        let apart = *other - center;
+        if apart.length() < 1.0 || apart.length() > area.size().max_elem() {
+            continue;
+        }
+        let middle = center + apart / 2.0;
+        // Cut across the axis where they stand furthest apart, never into
+        // the handle's own drawn size.
+        if apart.x.abs() >= apart.y.abs() {
+            if apart.x > 0.0 {
+                area.max.x = area.max.x.min(middle.x).max(center.x + size.x / 2.0);
+            } else {
+                area.min.x = area.min.x.max(middle.x).min(center.x - size.x / 2.0);
+            }
+        } else if apart.y > 0.0 {
+            area.max.y = area.max.y.min(middle.y).max(center.y + size.y / 2.0);
+        } else {
+            area.min.y = area.min.y.max(middle.y).min(center.y - size.y / 2.0);
+        }
+    }
+    area
+}
+
 /// How a handle looks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HandleLook {

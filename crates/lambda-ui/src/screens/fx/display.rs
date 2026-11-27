@@ -36,7 +36,7 @@ use crate::app::Cx;
 use crate::scale::Scale;
 use crate::theme::graph::{Axis, Graph, HANDLE, HandleLook, paint_handle};
 use crate::theme::widgets::paint_text;
-use crate::theme::{Role, Token, space};
+use crate::theme::{Density, Role, Token, space};
 
 /// True if `kind` has a display here.
 pub(super) fn has_display(kind: FxKind) -> bool {
@@ -200,7 +200,10 @@ impl View<'_> {
         };
         let response = ui
             .interact(
-                Rect::from_center_size(center, Vec2::splat(HANDLE * 2.0 + 4.0)),
+                Density::of(ui.ctx()).hit(Rect::from_center_size(
+                    center,
+                    Vec2::splat(HANDLE * 2.0 + 4.0),
+                )),
                 Id::new(("fx-display-handle", self.controls.fx.id, desc.id)),
                 sense,
             )
@@ -232,7 +235,7 @@ impl View<'_> {
         }
         let (command, fine, _) = modifiers(ui);
         if response.double_clicked() || (command && response.clicked()) {
-            reset(cx, self.controls.fx.id, &[desc]);
+            reset(ui, cx, self.controls.fx.id, &[desc]);
             return None;
         }
         response
@@ -459,7 +462,7 @@ impl View<'_> {
 
     /// The input history of the view while the engine meters the insert.
     fn input_history(&self, ui: &Ui, cx: &Cx<'_>) -> Vec<Sample> {
-        let Some(levels) = cx.mirror.fx_levels(self.controls.fx.id) else {
+        let Some(levels) = super::levels(cx, self.controls.fx) else {
             return Vec::new();
         };
         let sample = Sample {
@@ -584,7 +587,9 @@ impl View<'_> {
                 x,
                 y: level,
             };
-            graph.paint_frame(ui, &marks, &[(0.0, "0 dB"), (-24.0, "-24")], None);
+            // The time words come after the repeats, so no bar covers one.
+            let grid: Vec<(f32, &str)> = marks.iter().map(|(at, _)| (*at, "")).collect();
+            graph.paint_frame(ui, &grid, &[(0.0, "0 dB"), (-24.0, "-24")], None);
             Self::word(
                 ui,
                 &graph,
@@ -613,6 +618,30 @@ impl View<'_> {
                         Pos2::new(bar.right() - 1.0, rect.bottom()),
                     );
                     ui.painter().rect_filled(now, 0.0, Token::Accent.color());
+                }
+            }
+            for (at, words) in &marks {
+                let x = graph.point(*at, level.min).x;
+                if x > rect.left() + 1.0 && x < rect.right() - 30.0 {
+                    // On a box of the graph's colour, over any bar.
+                    let width = crate::theme::hardware::text_width(ui, words, Role::MonoSmall);
+                    let at = Pos2::new(x + space::S2, rect.bottom() - space::S2);
+                    ui.painter().rect_filled(
+                        Align2::LEFT_BOTTOM
+                            .anchor_size(at, Vec2::new(width, 11.0))
+                            .expand(1.0),
+                        1.0,
+                        Token::Base.color(),
+                    );
+                    paint_text(
+                        ui,
+                        at,
+                        Align2::LEFT_BOTTOM,
+                        *words,
+                        Role::MonoSmall,
+                        Token::Dim,
+                        f32::INFINITY,
+                    );
                 }
             }
             if lane == 0 {
@@ -808,7 +837,8 @@ impl View<'_> {
         let graph = Graph {
             rect: self.rect,
             x: Axis::linear(-110.0, 110.0),
-            y: Axis::linear(-13.0, 13.0),
+            // Room over +12 st for its word.
+            y: Axis::linear(-14.5, 14.5),
         };
         graph.paint_frame(
             ui,

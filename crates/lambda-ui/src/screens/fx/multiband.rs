@@ -25,7 +25,7 @@ use crate::app::Cx;
 use crate::theme::graph::{Axis, FREQ_MARKS, Graph, HANDLE, HandleLook, paint_handle};
 use crate::theme::value_box;
 use crate::theme::widgets::paint_text;
-use crate::theme::{LINE, Role, Token, space};
+use crate::theme::{Density, LINE, Role, Token, space};
 
 /// The gain change axis of the map, in dB: 0 at the top.
 const CHANGE: Axis = Axis::linear(-24.0, 0.0);
@@ -58,6 +58,7 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
         part: 1,
         detector: None,
         editable,
+        colour: Some(value_box::band(selected)),
     });
     let mut top = |ui: &mut Ui, cx: &mut Cx<'_>, rect: Rect| {
         let side = if graph.is_some() {
@@ -272,7 +273,7 @@ fn region_ui(
         .meters()
         .iter()
         .find(|meter| group.is_some() && meter.group == group && meter.key.ends_with("change_db"))
-        .and_then(|meter| cx.mirror.fx_levels(fx.id)?.value(meter.id.0, cx.now));
+        .and_then(|meter| super::levels(cx, fx)?.value(meter.id.0, cx.now));
     if let Some(db) = change.map(|db| if db.abs() < 0.05 { 0.0 } else { db }) {
         // The bar hangs under the name and the reading, so it never
         // covers them.
@@ -333,8 +334,23 @@ fn crossover_handle(
     } else {
         Sense::hover()
     };
+    // A finger's width on a touch screen, but never past half-way to the
+    // next crossover.
+    let room = [low, high]
+        .map(|hz| (graph.point(hz, 0.0).x - x).abs())
+        .into_iter()
+        .filter(|apart| *apart > 1.0)
+        .fold(f32::INFINITY, f32::min);
+    let width = Density::of(ui.ctx())
+        .hit(Rect::from_center_size(
+            center,
+            Vec2::splat(HANDLE * 2.0 + 4.0),
+        ))
+        .width()
+        .min(room)
+        .max(HANDLE * 2.0);
     let response = ui.interact(
-        Rect::from_center_size(center, Vec2::new(HANDLE * 2.0 + 4.0, graph.rect.height())),
+        Rect::from_center_size(center, Vec2::new(width, graph.rect.height())),
         Id::new(("fx-mb-crossover", fx.id, crossover.id)),
         sense,
     );
@@ -356,7 +372,7 @@ fn crossover_handle(
     }
     let (command, fine, _) = modifiers(ui);
     if response.double_clicked() || (command && response.clicked()) {
-        reset(cx, fx.id, &[crossover]);
+        reset(ui, cx, fx.id, &[crossover]);
     } else if response.dragged() {
         let (across, _) = graph.travel(response.drag_delta() * fine);
         drag_set(

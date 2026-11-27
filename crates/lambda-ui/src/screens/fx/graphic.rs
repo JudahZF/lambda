@@ -22,15 +22,12 @@ use lambda_protocol::Request;
 
 use super::blocks::Block;
 use super::eq::{self, Band, point_hz};
-use super::{
-    Controls, drag_id, drag_set, in_group, keep_graph, modifiers, rate, reset, touched_id,
-    value_of, values,
-};
+use super::{Controls, drag_set, in_group, keep_graph, modifiers, rate, reset, value_of, values};
 use crate::app::{Armed, Command, Cx};
 use crate::scale::Scale;
 use crate::theme::graph::{Axis, Graph};
 use crate::theme::knob::key_step;
-use crate::theme::rotary::{keep_pending, wheel_notches};
+use crate::theme::rotary::wheel_notches;
 use crate::theme::widgets::{action_width, focus_outline, paint_text, two_step};
 use crate::theme::{Density, LINE, Role, TOUCH, Token, radius, space};
 
@@ -52,6 +49,18 @@ const GAIN_MARKS: [(f32, &str); 7] = [
     (6.0, "+6"),
     (9.0, "+9"),
 ];
+/// The gain grid lines in the bank; their words are in [`AXIS`].
+const GAIN_LINES: [(f32, &str); 7] = [
+    (-9.0, ""),
+    (-6.0, ""),
+    (-3.0, ""),
+    (0.0, ""),
+    (3.0, ""),
+    (6.0, ""),
+    (9.0, ""),
+];
+/// The margin at the left of the bank for the gain words.
+const AXIS: f32 = 24.0;
 /// The notches of the wheel that move a fader over its whole range.
 const NOTCHES: f32 = 48.0;
 
@@ -107,9 +116,32 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
             cx.commands.push(Command::Request(Request::Set(sets)));
         }
         let labels = LINE * 2.0 + space::S4;
+        // The gain words in a margin of their own at the left, outside the
+        // bank (which scrolls on a touch screen), so no fader covers one.
         let area = Rect::from_min_max(
-            Pos2::new(rect.left(), rect.top() + row + space::S8),
+            Pos2::new(rect.left() + AXIS, rect.top() + row + space::S8),
             rect.max,
+        );
+        let height = (area.height() - labels).max(40.0);
+        for (db, words) in GAIN_MARKS {
+            let y = area.top() + height * (1.0 - GAIN.fraction(db));
+            paint_text(
+                ui,
+                Pos2::new(area.left() - space::S4, y),
+                Align2::RIGHT_CENTER,
+                words,
+                Role::MonoSmall,
+                Token::Dim,
+                AXIS,
+            );
+        }
+        // The analyser's legend over the bank, at its right, out of the
+        // scrolled part too.
+        eq::analyser_legend(
+            ui,
+            fx,
+            Pos2::new(rect.right(), rect.top() + space::S4),
+            rect.width() - action_width(ui, flat_label) - space::S16,
         );
         #[allow(clippy::cast_precision_loss, reason = "31 bands")]
         let bands = count.max(1) as f32;
@@ -120,7 +152,7 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
             curves: &curves,
             gains: &gains,
             band_width,
-            height: (area.height() - labels).max(40.0),
+            height,
             editable,
         };
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
@@ -169,7 +201,7 @@ impl Bank<'_> {
             x: Axis::FREQ,
             y: GAIN,
         }
-        .paint_frame(ui, &[], &GAIN_MARKS, Some(0.0));
+        .paint_frame(ui, &[], &GAIN_LINES, Some(0.0));
         // The x axis runs from the first band's centre to the last's, so
         // each fader stands at its band on the curve.
         let (Some(&first), Some(&last)) = (hz.first(), hz.last()) else {
@@ -185,9 +217,7 @@ impl Bank<'_> {
             y: GAIN,
         };
         keep_graph(ui, fx.id, 0, graph);
-        // Its legend over the bank, where no fader crosses it.
-        let legend = frame.right_top() + Vec2::new(-space::S6, -LINE - space::S6);
-        eq::analyser(ui, cx, fx, &graph, Some(legend));
+        eq::analyser(ui, cx, fx, &graph, false);
         // The curve first, faint and thin: the faders are over it, and a
         // flat EQ's caps do not read as one line with it.
         let token = Token::Faint;
@@ -302,12 +332,19 @@ impl Bank<'_> {
         if (response.drag_started() || response.clicked())
             && Density::of(ui.ctx()) == Density::Touch
         {
-            ui.data_mut(|data| data.insert_temp(touched_id(fx.id), gain.id));
+            super::touch(
+                ui,
+                fx.id,
+                super::Touched {
+                    param: gain.id,
+                    face: None,
+                },
+            );
         }
         let (command, fine, _) = modifiers(ui);
         let place = GAIN.fraction(value);
         if response.double_clicked() || (command && response.clicked()) {
-            reset(cx, fx.id, &[gain]);
+            reset(ui, cx, fx.id, &[gain]);
         } else if response.dragged() {
             let (_, up) = graph.travel(response.drag_delta() * fine);
             drag_set(ui, cx, fx.id, gain, GAIN.value(place + up));
@@ -318,10 +355,13 @@ impl Bank<'_> {
             let keys = key_step(ui, &response).map_or(0.0, |step| step * 0.5);
             let moved = notches / NOTCHES * fine + keys / 24.0 * fine;
             if moved != 0.0 {
-                let place = (place + moved).clamp(0.0, 1.0);
-                let new = GAIN.value(place);
-                keep_pending(ui, drag_id(fx.id, gain.id), (place, new));
-                drag_set(ui, cx, fx.id, gain, new);
+                drag_set(
+                    ui,
+                    cx,
+                    fx.id,
+                    gain,
+                    GAIN.value((place + moved).clamp(0.0, 1.0)),
+                );
             }
         }
     }

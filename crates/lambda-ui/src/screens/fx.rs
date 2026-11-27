@@ -63,7 +63,7 @@ use lambda_model::{
 use lambda_protocol::{FxSide, PresetFilter, SpectrumTap};
 
 use crate::app::{Armed, Cx, Overlay};
-use crate::meters::{FLOOR_DB, Peak};
+use crate::meters::{FLOOR_DB, FxLevels, Peak};
 use crate::mirror::Watch;
 use crate::scale::Scale;
 use crate::screens::{editor, library, plugin};
@@ -293,7 +293,7 @@ fn analyser_on(ui: &Ui, fx: &FxInstance) -> bool {
 /// `GR` for a kind that reports a gain reduction. Each has its reading at
 /// its right and its whole name on hover.
 fn plugin_meters(ui: &mut Ui, cx: &Cx<'_>, fx: &FxInstance) {
-    let levels = cx.mirror.fx_levels(fx.id);
+    let levels = levels(cx, fx);
     let height = Density::of(ui.ctx()).row();
     let meter = |ui: &mut Ui, name: &str, whole: &str, reading: String| {
         let size = Vec2::new(
@@ -350,16 +350,22 @@ fn plugin_meters(ui: &mut Ui, cx: &Cx<'_>, fx: &FxInstance) {
     }
 }
 
-/// The gain reduction of `fx` now, in positive dB.
+/// The gain reduction of `fx` now, in positive dB: none for a disabled
+/// effect ([`levels`]).
 fn reduction(cx: &Cx<'_>, fx: &FxInstance) -> f32 {
-    // A disabled effect does not run, so it reduces nothing (a last frame
-    // from before it was disabled does not count).
     if fx.disabled {
         return 0.0;
     }
     cx.mirror
         .reduction(fx.id)
         .map_or(0.0, |peak| peak.level(cx.now).max(0.0))
+}
+
+/// The live levels of `fx` (its detail meters): none for a disabled
+/// effect, which does not run, so its editor shows no live value at all
+/// (a last frame from before it was disabled does not count).
+fn levels<'c>(cx: &'c Cx<'_>, fx: &FxInstance) -> Option<&'c FxLevels> {
+    cx.mirror.fx_levels(fx.id).filter(|_| !fx.disabled)
 }
 
 /// The highest level of `peaks` now.
@@ -395,15 +401,40 @@ fn meter_width(ui: &Ui, fx: &FxInstance) -> f32 {
     }
 }
 
+/// The control that a finger touched last in a view, for the
+/// touch-and-slide fader: its parameter and, for a face's knob, how the
+/// knob reads it, so the fader moves as the knob does.
+#[derive(Clone, Debug)]
+struct Touched {
+    param: ParamId,
+    face: Option<FaceTouch>,
+}
+
+/// How a touched face knob reads its parameter: its travel (the model's
+/// part of the range), its sense and its legend.
+#[derive(Clone, Debug)]
+struct FaceTouch {
+    scale: Scale,
+    reversed: bool,
+    legend: String,
+}
+
+/// Keeps `touched` as the control that a finger touched last in the view
+/// of `fx`.
+fn touch(ui: &Ui, fx: FxId, touched: Touched) {
+    ui.data_mut(|data| data.insert_temp(touched_id(fx), touched));
+}
+
 /// The continuous control of `fx` that a finger touched last, in touch
-/// mode: the touch-and-slide fader moves it.
-fn touched_control(ui: &Ui, fx: &FxInstance) -> Option<&'static ParamDesc> {
+/// mode, and how its knob reads it: the touch-and-slide fader moves it.
+fn touched_control(ui: &Ui, fx: &FxInstance) -> Option<(&'static ParamDesc, Option<FaceTouch>)> {
     if Density::of(ui.ctx()) != Density::Touch {
         return None;
     }
-    ui.data(|data| data.get_temp::<ParamId>(touched_id(fx.id)))
-        .and_then(|id| fx.kind.params().iter().find(|desc| desc.id == id))
-        .filter(|desc| desc.kind == ParamKind::Continuous)
+    let touched = ui.data(|data| data.get_temp::<Touched>(touched_id(fx.id)))?;
+    (fx.kind.params().iter())
+        .find(|desc| desc.id == touched.param && desc.kind == ParamKind::Continuous)
+        .map(|desc| (desc, touched.face))
 }
 
 /// The meter column of a view in `rect`: the input, the gain reduction of
@@ -414,18 +445,33 @@ fn touched_control(ui: &Ui, fx: &FxInstance) -> Option<&'static ParamDesc> {
 /// control stands at its right ([`rotary::slide`]).
 fn meter_column(ui: &mut Ui, cx: &mut Cx<'_>, controls: &Controls<'_>, rect: Rect) {
     let fx = controls.fx;
-    if let Some(desc) = touched_control(ui, fx) {
+    if let Some((desc, face)) = touched_control(ui, fx) {
         let fader = Rect::from_min_max(
             Pos2::new(rect.right() - rotary::SLIDE, rect.top()),
             rect.max,
         );
-        let name = control_name(desc);
-        if let Some(new) = rotary::slide(ui, fader, Some(&knob(controls, desc, &name))) {
+        let name = face.as_ref().map_or_else(
+            || control_name(desc),
+            |face| Cow::Owned(face.legend.clone()),
+        );
+        let mut knob = knob(controls, desc, &name);
+        if let Some(face) = &face {
+            // The face knob's travel and sense; its own drag place, which
+            // the view does not read as a place on the whole scale.
+            knob.id = face_id(fx.id, desc.id);
+            knob.scale = face.scale;
+            knob.reversed = face.reversed;
+        }
+        if let Some(new) = rotary::slide(ui, fader, Some(&knob)) {
             cx.set(ParamRef::Fx(fx.id, desc.id), ParamValue::Number(new));
+            // The graph follows the fader, and a kept notch gives way.
+            let position = Scale::fx(desc).position(new);
+            ui.data_mut(|data| data.insert_temp(handle_id(fx.id, desc.id), position));
+            sent(ui, fx.id, desc, new);
         }
     }
     let cx: &Cx<'_> = cx;
-    let levels = cx.mirror.fx_levels(fx.id);
+    let levels = levels(cx, fx);
     let input = levels.map_or(&[][..], |levels| levels.input.as_slice());
     let output = levels.map_or(&[][..], |levels| levels.output.as_slice());
     let mut x = rect.left();
@@ -582,9 +628,13 @@ fn sections_view(
             history::strip(ui, rect, (samples, cx.now), words);
         }
     };
-    // A history alone is a thin trace: it reads at about 240 px, and more
-    // height adds nothing.
-    let most = if shows { f32::INFINITY } else { 240.0 };
+    // A history alone is a thin trace: it takes 45 % of the card (240 px
+    // at least), and the blocks under it the rest.
+    let most = if shows {
+        f32::INFINITY
+    } else {
+        (ui.available_height() * 0.45).max(240.0)
+    };
     frame(ui, cx, controls, (&blocks, None), (120.0, most, &mut top));
 }
 
@@ -611,7 +661,7 @@ fn handle_id(fx: FxId, param: ParamId) -> Id {
 /// The value of each parameter of `fx` that a view draws: the value of a
 /// drag in progress, else the value that a wheel notch or a key gave a
 /// control while the engine's answer is on its way
-/// ([`rotary::pending_value`]), else the show's value. With no pointer
+/// ([`rotary::pending`]), else the show's value. With no pointer
 /// down, it forgets the drags of the graph handles.
 fn values(ui: &Ui, fx: &FxInstance) -> Vec<(ParamId, f32)> {
     let dragging = ui.input(|input| input.pointer.any_down());
@@ -634,7 +684,7 @@ fn values(ui: &Ui, fx: &FxInstance) -> Vec<(ParamId, f32)> {
                 .or_else(|| {
                     [id, face_id(fx.id, desc.id)]
                         .into_iter()
-                        .find_map(|id| rotary::pending_value(ui, id, stored))
+                        .find_map(|id| rotary::pending(ui, id, stored))
                 })
                 .unwrap_or(stored);
             (desc.id, value)
@@ -665,6 +715,7 @@ fn drag_set_all(ui: &Ui, cx: &mut Cx<'_>, fx: FxId, moves: &[(&ParamDesc, f32)])
             let value = value.clamp(desc.min, desc.max);
             let position = Scale::fx(desc).position(value);
             ui.data_mut(|data| data.insert_temp(handle_id(fx, desc.id), position));
+            sent(ui, fx, desc, value);
             ParamSet {
                 target: ParamRef::Fx(fx, desc.id),
                 value: ParamValue::Number(value),
@@ -706,9 +757,19 @@ fn modifiers(ui: &Ui) -> (bool, f32, bool) {
 
 /// Sets every one of `params` of `fx` to its default: a double click on a
 /// graph handle.
-fn reset(cx: &mut Cx<'_>, fx: FxId, params: &[&ParamDesc]) {
+fn reset(ui: &Ui, cx: &mut Cx<'_>, fx: FxId, params: &[&ParamDesc]) {
     for desc in params {
         cx.set(ParamRef::Fx(fx, desc.id), ParamValue::Number(desc.default));
+        sent(ui, fx, desc, desc.default);
+    }
+}
+
+/// Keeps `value`, sent for `desc` of `fx` by a graph or a fader, as the
+/// pending value of its value box and of its face knob: it replaces what
+/// a notch or a key sent before, so nothing snaps back to that.
+fn sent(ui: &Ui, fx: FxId, desc: &ParamDesc, value: f32) {
+    for id in [drag_id(fx, desc.id), face_id(fx, desc.id)] {
+        rotary::keep_pending(ui, id, value);
     }
 }
 
@@ -836,10 +897,15 @@ struct Controls<'a> {
     editable: bool,
 }
 
+/// The order of the output's block: last, after the parts of the
+/// catalogue (a saturation's stages, a pitch shifter's voices).
+const OUTPUT: u16 = 1_000;
+
 /// The function of a parameter, for its block: the modes (choices), the
-/// levels, the times (a delay's division too), the output, the filters (a de-esser's frequency and
-/// Q too), then each part of the kind's catalogue (such as `Key filter`).
-/// Returns the block's order and, for a part of the catalogue, its name.
+/// levels, the times (a delay's division too), the filters (a de-esser's
+/// frequency and Q too), each part of the catalogue (such as `Key
+/// filter`), then the output ([`OUTPUT`]). Returns the block's order and,
+/// for a part of the catalogue, its name.
 fn function(desc: &ParamDesc) -> (u16, Option<&'static str>) {
     if let Some(group) = desc.group {
         return (100 + u16::from(group.index), Some(group.name));
@@ -857,7 +923,7 @@ fn function(desc: &ParamDesc) -> (u16, Option<&'static str>) {
         .into_iter()
         .any(starts)
     {
-        3
+        OUTPUT
     } else if key.contains("cut") || key == "freq_hz" || key == "q" {
         4
     } else {
@@ -882,5 +948,6 @@ fn knob<'a>(controls: &Controls<'_>, desc: &'static ParamDesc, name: &'a str) ->
         scale: Scale::fx(desc),
         reset: desc.default,
         enabled: controls.editable,
+        reversed: false,
     }
 }

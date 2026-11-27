@@ -32,6 +32,9 @@ pub struct Knob<'a> {
     pub reset: f32,
     /// False: faint, and it takes no input.
     pub enabled: bool,
+    /// True: up lowers the value, as its face knob turns
+    /// ([`super::knob::Knob::reversed`]).
+    pub reversed: bool,
 }
 
 /// What an effect control did in one frame.
@@ -62,13 +65,10 @@ const NOTCH: f32 = 40.0;
 /// show does not reach it (a refused or a lost change), in seconds.
 const PENDING: f64 = 3.0;
 
-/// A place that a notch or a key gave a control, kept until the show has
-/// its value ([`pending`]).
+/// A value that a control sent, kept until the show has it ([`pending`]).
 #[derive(Clone, Copy, Debug)]
 struct Pending {
-    /// The control's place, 0 to 1.
-    place: f32,
-    /// The value at that place, in the parameter's unit.
+    /// The value, in the parameter's unit.
     value: f32,
     /// When it was kept, on the UI clock.
     at: f64,
@@ -115,24 +115,12 @@ pub fn whole_notches(ui: &Ui, id: Id, notches: f32) -> f32 {
     whole
 }
 
-/// The place of control `id` whose show value is `value` at `place`: the
-/// place that a notch or a key gave it, while the show does not have that
-/// value yet (the engine's answer is on its way), else `place`. Every
-/// effect control and the view's graph read it ([`pending_value`]), so a
-/// turn on a slow link neither snaps back nor loses a notch.
-pub fn pending(ui: &Ui, id: Id, (place, value): (f32, f32)) -> f32 {
-    kept(ui, id, value).map_or(place, |pending| pending.place)
-}
-
-/// The value that a notch or a key gave control `id`, while the show's
-/// `value` is not yet that value ([`pending`]).
-pub fn pending_value(ui: &Ui, id: Id, value: f32) -> Option<f32> {
-    kept(ui, id, value).map(|pending| pending.value)
-}
-
-/// The kept place of `id` while it holds: the show's `value` is not yet
-/// its value, and it is younger than [`PENDING`]. Else it is forgotten.
-fn kept(ui: &Ui, id: Id, value: f32) -> Option<Pending> {
+/// The value that control `id` sent last (a notch, a key, a drag, a reset
+/// or a typed value), while the show's `value` is not yet that value: the
+/// engine's answer is on its way. Every effect control and the view's
+/// graph read it, so a change on a slow link neither snaps back nor loses
+/// a notch. It is forgotten once the show has it, or after [`PENDING`].
+pub fn pending(ui: &Ui, id: Id, value: f32) -> Option<f32> {
     let key = id.with("pending");
     let kept = ui.data(|data| data.get_temp::<Pending>(key))?;
     let now = ui.input(|input| input.time);
@@ -141,14 +129,14 @@ fn kept(ui: &Ui, id: Id, value: f32) -> Option<Pending> {
         ui.data_mut(|data| data.remove::<Pending>(key));
         return None;
     }
-    Some(kept)
+    Some(kept.value)
 }
 
-/// Keeps the place and the value that a notch or a key gave control `id`,
-/// for [`pending`].
-pub fn keep_pending(ui: &Ui, id: Id, (place, value): (f32, f32)) {
+/// Keeps `value`, which control `id` sent, for [`pending`]: it replaces
+/// what was kept, so the last change by any way leads.
+pub fn keep_pending(ui: &Ui, id: Id, value: f32) {
     let at = ui.input(|input| input.time);
-    ui.data_mut(|data| data.insert_temp(id.with("pending"), Pending { place, value, at }));
+    ui.data_mut(|data| data.insert_temp(id.with("pending"), Pending { value, at }));
 }
 
 /// The touch-and-slide fader of a touched rotary control in `rect`, a
@@ -204,8 +192,17 @@ pub fn slide(ui: &mut Ui, rect: Rect, knob: Option<&Knob<'_>>) -> Option<f32> {
         Sense::hover()
     };
     let response = ui.interact(track, id, sense);
-    let position = drag_position(ui, &response, id, scale.position(knob.value));
-    let shown = scale.value(position);
+    let place = |value: f32| {
+        let position = scale.position(value);
+        if knob.reversed {
+            1.0 - position
+        } else {
+            position
+        }
+    };
+    let value_at = |place: f32| scale.value(if knob.reversed { 1.0 - place } else { place });
+    let position = drag_position(ui, &response, id, place(knob.value));
+    let shown = value_at(position);
     let target = if response.dragged() && track.height() > 0.0 {
         let finger = response.interact_pointer_pos().unwrap_or(track.center());
         let away = (finger.x - track.center().x).abs() - track.width() / 2.0;
@@ -214,8 +211,7 @@ pub fn slide(ui: &mut Ui, rect: Rect, knob: Option<&Knob<'_>>) -> Option<f32> {
         Some((position + delta).clamp(0.0, 1.0))
     } else {
         None
-    }
-    .or(reset_typed.then_some(scale.position(knob.reset)));
+    };
     paint_text(
         ui,
         Pos2::new(inner.center().x, inner.top() + LINE / 2.0),
@@ -262,8 +258,10 @@ pub fn slide(ui: &mut Ui, rect: Rect, knob: Option<&Knob<'_>>) -> Option<f32> {
         info
     });
     keep_drag(ui, &response, id, target);
+    // Reset sends the parameter's default, also outside the travel.
     target
-        .map(|position| scale.value(position))
+        .map(value_at)
+        .or(reset_typed.then_some(knob.reset))
         .or(typed)
         .filter(|value| value.total_cmp(&shown).is_ne())
 }

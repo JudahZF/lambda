@@ -45,7 +45,7 @@ use super::{
 use crate::app::Cx;
 use crate::screens::notice::object_name;
 use crate::screens::patch::tap_name;
-use crate::theme::graph::{Axis, Graph, HANDLE, HandleLook, paint_handle};
+use crate::theme::graph::{Axis, Graph, HANDLE, HandleLook, handle_area, paint_handle};
 use crate::theme::widgets::{
     galley, list_row, note, paint_text, picker_at, popover, popover_title, toggle, toggle_width,
 };
@@ -148,7 +148,7 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
     let values = values(ui, fx);
     let meter = |key: &str| {
         let id = fx.kind.meters().iter().find(|meter| meter.key == key)?.id.0;
-        cx.mirror.fx_levels(fx.id)?.value(id, cx.now)
+        super::levels(cx, fx)?.value(id, cx.now)
     };
     let detector = meter("detector_db");
     let mut words = Vec::new();
@@ -180,6 +180,7 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
         part: 0,
         detector,
         editable,
+        colour: None,
     });
     let live = (graph.as_ref(), samples.as_slice(), words.as_slice());
     if fx.kind == FxKind::CharacterCompressor {
@@ -192,12 +193,15 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
     }
     let blocks = blocks::sections(fx.kind);
     let mut top = |ui: &mut Ui, cx: &mut Cx<'_>, rect: Rect| live_part(ui, cx, rect, live);
+    // A disabled effect has no live part, and its view has the notice over
+    // it: its display may be lower.
+    let least = if fx.disabled { 90.0 } else { LEAST };
     super::frame(
         ui,
         cx,
         &controls,
         (&blocks, None),
-        (LEAST, f32::INFINITY, &mut top),
+        (least, f32::INFINITY, &mut top),
     );
 }
 
@@ -290,7 +294,8 @@ fn character_view(
         under = size_in(ui, (face_width, room - LEAST_LIVE - space::S12));
     }
     let side_width = face_width - 360.0 - space::S16;
-    let narrow = (face_width - under.x >= 240.0 && side_width >= face::PORTRAIT)
+    // A face goes beside only where it keeps its roomy width.
+    let narrow = (face_width - under.x >= 240.0 && side_width >= 520.0)
         .then(|| size_in(ui, (side_width, room)))
         .filter(|narrow| narrow.x * narrow.y > under.x * under.y);
     let (size, beside) = if face_width - whole.x >= 240.0 {
@@ -299,6 +304,13 @@ fn character_view(
         (narrow, true)
     } else {
         (under, false)
+    };
+    // A face beside its live part takes the whole height: its plate and
+    // knobs grow, and no room is left under it.
+    let size = if beside {
+        Vec2::new(size.x, room.max(size.y))
+    } else {
+        size
     };
     let height = room.max(size.y);
     ui.horizontal_top(|ui| {
@@ -528,6 +540,8 @@ pub(super) struct TransferGraph<'a> {
     /// The detector level, in dBFS.
     pub(super) detector: Option<f32>,
     pub(super) editable: bool,
+    /// The curve's colour: a multiband band's; `None`: the text colour.
+    pub(super) colour: Option<egui::Color32>,
 }
 
 impl TransferGraph<'_> {
@@ -553,7 +567,11 @@ impl TransferGraph<'_> {
             4.0,
             4.0,
         ));
-        let token = if fx.bypass { Token::Dim } else { Token::Text };
+        let colour = match (fx.bypass, self.colour) {
+            (true, _) => Token::Dim.color(),
+            (false, Some(colour)) => colour,
+            (false, None) => Token::Text.color(),
+        };
         graph.paint_curve(
             ui,
             curve
@@ -561,7 +579,7 @@ impl TransferGraph<'_> {
                 .iter()
                 .enumerate()
                 .map(|(index, db)| (LEVEL.fraction(point_db(index)), LEVEL.fraction(*db))),
-            Stroke::new(2.0, token.color()),
+            Stroke::new(2.0, colour),
         );
         let thresholds: Vec<&ParamDesc> = in_group(fx.kind, self.group)
             .filter(|desc| desc.key.ends_with("threshold_db"))
@@ -569,23 +587,21 @@ impl TransferGraph<'_> {
         for threshold in &thresholds {
             self.threshold_line(ui, cx, &graph, threshold);
         }
-        let mut handles = Vec::new();
-        for threshold in &thresholds {
-            let db = value_of(self.values, threshold);
-            let label = match threshold.key.strip_suffix("threshold_db") {
-                Some(prefix) if thresholds.len() > 1 => prefix
-                    .chars()
-                    .next()
-                    .map_or_else(|| "T".to_owned(), |c| c.to_uppercase().collect()),
-                _ => "T".to_owned(),
-            };
-            let center = graph.point(db, curve.at(db));
-            handles.push(center);
-            if let Some(travel) = self.handle(ui, cx, &graph, center, threshold, &label) {
-                let place = LEVEL.fraction(db) + travel.0;
-                drag_set(ui, cx, fx.id, threshold, LEVEL.value(place));
-            }
-        }
+        // Every handle's place first, so they share the touch
+        // ([`handle_area`]).
+        let mut handles: Vec<(&ParamDesc, String, Pos2)> = (thresholds.iter())
+            .map(|threshold| {
+                let db = value_of(self.values, threshold);
+                let label = match threshold.key.strip_suffix("threshold_db") {
+                    Some(prefix) if thresholds.len() > 1 => prefix
+                        .chars()
+                        .next()
+                        .map_or_else(|| "T".to_owned(), |c| c.to_uppercase().collect()),
+                    _ => "T".to_owned(),
+                };
+                (*threshold, label, graph.point(db, curve.at(db)))
+            })
+            .collect();
         if let [threshold] = thresholds.as_slice()
             && let Some(depth) = self.depth(threshold)
         {
@@ -600,9 +616,8 @@ impl TransferGraph<'_> {
             let center = graph.point(input, curve.at(input));
             // On a small plot the depth handle would sit on the
             // threshold's: it goes (its value box stays).
-            let apart = handles
-                .iter()
-                .all(|other| other.distance(center) > 2.0 * HANDLE + 4.0);
+            let apart =
+                (handles.iter()).all(|(_, _, other)| other.distance(center) > 2.0 * HANDLE + 4.0);
             // The last word of the key before its unit: `amount_db` reads
             // `A`, `band2_ratio` reads `R`.
             let key = depth.key.strip_suffix("_db").unwrap_or(depth.key);
@@ -611,8 +626,20 @@ impl TransferGraph<'_> {
                 .take(1)
                 .flat_map(char::to_uppercase)
                 .collect();
-            if apart && let Some(travel) = self.handle(ui, cx, &graph, center, depth, &label) {
-                drag_by(ui, cx, fx.id, self.values, depth, -travel.1);
+            if apart {
+                handles.push((depth, label, center));
+            }
+        }
+        let centers: Vec<Pos2> = handles.iter().map(|(_, _, center)| *center).collect();
+        for (desc, label, center) in &handles {
+            let Some(travel) = self.handle(ui, cx, &graph, (*center, &centers), desc, label) else {
+                continue;
+            };
+            if desc.key.ends_with("threshold_db") {
+                let place = LEVEL.fraction(value_of(self.values, desc)) + travel.0;
+                drag_set(ui, cx, fx.id, desc, LEVEL.value(place));
+            } else {
+                drag_by(ui, cx, fx.id, self.values, desc, -travel.1);
             }
         }
         if let Some(db) = self.detector.filter(|db| *db >= LEVEL.min) {
@@ -650,20 +677,34 @@ impl TransferGraph<'_> {
             return;
         }
         let words = format!("In {db:.1} · Out {}", level_text(output));
-        // On the side with more room, as wide as that room.
+        let width = crate::theme::hardware::text_width(ui, &words, Role::Label) + space::S4 * 2.0;
+        // Beside the dot on the side with more room, where it fits whole;
+        // else in the plot's top left corner, where it fits; else none.
         let (align, offset, room) = if center.x > rect.center().x {
             (Align2::RIGHT_BOTTOM, -space::S6, center.x - rect.left())
         } else {
             (Align2::LEFT_BOTTOM, space::S6, rect.right() - center.x)
         };
-        boxed(
-            ui,
-            center + Vec2::new(offset, -space::S6),
-            align,
-            &words,
-            Token::Text,
-            room - space::S6 * 2.0,
-        );
+        let above = center.y - rect.top() >= LINE + space::S6 * 2.0;
+        if width + space::S6 * 2.0 <= room && above {
+            boxed(
+                ui,
+                center + Vec2::new(offset, -space::S6),
+                align,
+                &words,
+                Token::Text,
+                width,
+            );
+        } else if width + space::S6 * 2.0 <= rect.width() {
+            boxed(
+                ui,
+                rect.left_top() + Vec2::new(space::S6, space::S6),
+                Align2::LEFT_TOP,
+                &words,
+                Token::Text,
+                width,
+            );
+        }
     }
 
     /// The knee as a band around the threshold: the levels where the curve
@@ -732,7 +773,7 @@ impl TransferGraph<'_> {
         }
         let (command, fine, _) = modifiers(ui);
         if response.double_clicked() || (command && response.clicked()) {
-            reset(cx, self.fx.id, &[threshold]);
+            reset(ui, cx, self.fx.id, &[threshold]);
         } else if response.dragged() {
             let (across, _) = graph.travel(response.drag_delta() * fine);
             drag_set(
@@ -764,7 +805,7 @@ impl TransferGraph<'_> {
         ui: &Ui,
         cx: &mut Cx<'_>,
         graph: &Graph,
-        center: Pos2,
+        (center, others): (Pos2, &[Pos2]),
         desc: &ParamDesc,
         label: &str,
     ) -> Option<(f32, f32)> {
@@ -778,7 +819,7 @@ impl TransferGraph<'_> {
             Sense::hover()
         };
         let response = ui.interact(
-            Rect::from_center_size(center, Vec2::splat(HANDLE * 2.0 + 4.0)),
+            handle_area(ui, center, Vec2::splat(HANDLE * 2.0 + 4.0), others),
             Id::new(("fx-transfer-handle", self.fx.id, self.part, desc.id)),
             sense,
         );
@@ -794,7 +835,7 @@ impl TransferGraph<'_> {
         }
         let (command, fine, _) = modifiers(ui);
         if response.double_clicked() || (command && response.clicked()) {
-            reset(cx, self.fx.id, &[desc]);
+            reset(ui, cx, self.fx.id, &[desc]);
             return None;
         }
         response

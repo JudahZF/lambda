@@ -385,7 +385,10 @@ fn set_params(rig: &mut Rig, kind: FxKind, sets: &[(&str, f32)]) {
 /// Snare, as the operator's switches do. Returns true.
 fn fx_state(rig: &mut Rig, kind: FxKind, bypass: bool, disabled: bool) -> bool {
     let show = rig.fake.show();
-    let Some(fx) = (show.fx.iter()).find(|fx| fx.kind == kind) else {
+    let snare = show.strip(StripRef::Channel(rig.ids.snare)).ok();
+    let on_snare =
+        |id: lambda_model::FxId| snare.is_some_and(|strip| strip.inserts().contains(&Some(id)));
+    let Some(fx) = (show.fx.iter()).find(|fx| fx.kind == kind && on_snare(fx.id)) else {
         return false;
     };
     let id = fx.id;
@@ -655,6 +658,39 @@ const SHOTS: &[Shot] = &[
         };
         rig.click(name + Vec2::new(0.0, 30.0));
         rig.frames(2);
+        true
+    }),
+    ("strip-compressor-disabled", |rig| {
+        // A disabled compressor: no live value anywhere in its editor.
+        if !fx_state(rig, FxKind::Compressor, false, true) {
+            return false;
+        }
+        rig.app.view_mut().insert = Some(2);
+        rig.open(Screen::Strip);
+        rig.frames(4);
+        true
+    }),
+    ("strip-character-typing", |rig| {
+        // A click on a face knob's window opens its typing card.
+        if rig.touch() || !character(rig, 0) {
+            return false;
+        }
+        if !rig.click_text("-18.0 dB") {
+            return false;
+        }
+        rig.frames(4);
+        true
+    }),
+    ("strip-character-fet-touched", |rig| {
+        // A finger on the FET's attack brings it to the touch slide.
+        if !rig.touch() || !character(rig, 3) {
+            return false;
+        }
+        let Some(legend) = rig.find("Attack") else {
+            return false;
+        };
+        rig.click(legend + Vec2::new(0.0, 48.0));
+        rig.frames(3);
         true
     }),
     ("strip-gate", |rig| {

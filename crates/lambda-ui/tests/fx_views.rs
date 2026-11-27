@@ -1404,9 +1404,11 @@ fn a_dragged_knob_past_its_models_end_shows_the_end() {
     let (fake, mut ui) = open_named(instance);
     let knob = control(&ui, "Attack").expect("the FET's attack knob");
     let before = fake.history().len();
+    // The FET's attack is fastest fully clockwise, as on the original: a
+    // long drag down runs past its slow end.
     ui.drag(
         knob.center(),
-        knob.center() + Vec2::new(0.0, -500.0),
+        knob.center() + Vec2::new(0.0, 500.0),
         8,
         true,
     );
@@ -1424,4 +1426,132 @@ fn a_dragged_knob_past_its_models_end_shows_the_end() {
         }
     }
     ui.release(knob.center());
+}
+
+/// A disabled effect does not run, so its editor shows no live value: no
+/// history, no current point, no detector reading, and no held gain
+/// reduction, also while the engine (or a last frame) still has levels
+/// of it.
+#[test]
+fn a_disabled_effect_shows_no_live_value() {
+    use lambda_protocol::{FxReduction, StripMeters};
+    let mut instance = FxInstance::new(FX, FxKind::Compressor, Width::Mono);
+    instance.disabled = true;
+    let (show, strip) = show_with(instance);
+    let fake = FakeLink::new(show);
+    fake.set_meters(Some(METERS));
+    let mut ui = Harness::new(&fake);
+    ui.frames(4);
+    let view = ui.app.view_mut();
+    view.select(strip);
+    view.insert = Some(0);
+    ui.open(Screen::Strip);
+    let mut painted = Vec::new();
+    for _ in 0..10 {
+        fake.send_meters(MeterFrame {
+            strips: vec![StripMeters {
+                strip: StripRef::Channel(VOX),
+                input: vec![-10.0],
+                pre_fader: vec![-14.0],
+                post_fader: vec![-14.0],
+                reduction: vec![FxReduction { fx: FX, db: 4.0 }],
+                automix: None,
+                automix_open: false,
+            }],
+            fx: vec![FxMeters {
+                fx: FX,
+                input: vec![-10.0],
+                output: vec![-14.0],
+                values: vec![FxMeter {
+                    id: 1,
+                    value: -10.0,
+                }],
+                plugin: None,
+            }],
+            ..MeterFrame::default()
+        });
+        painted = ui.frames(1);
+    }
+    assert!(contains(&painted, "Disabled"), "it says so");
+    assert!(fx::history::drawn(&ui.ctx, FX).is_empty(), "no history");
+    assert!(!contains(&painted, "In -10.0"), "no current point");
+    assert!(!contains(&painted, "Detector"), "no detector reading");
+    assert!(
+        !painted.iter().any(|line| line.text == "4.0"),
+        "no held reduction"
+    );
+}
+
+/// A face knob whose model uses part of the range resets to the
+/// parameter's default, not to the end of its travel: a double click on
+/// the FET's attack (0.02 to 0.8 ms on that model) sends 10 ms.
+#[test]
+fn a_face_knob_resets_to_its_parameters_default() {
+    let model = param_id(FxKind::CharacterCompressor, "model");
+    let attack = param_id(FxKind::CharacterCompressor, "attack_ms");
+    let default = (FxKind::CharacterCompressor.params().iter())
+        .find(|desc| desc.id == attack)
+        .expect("attack")
+        .default;
+    let mut instance = FxInstance::new(FX, FxKind::CharacterCompressor, Width::Mono);
+    instance.params.0.insert(model, 3.0);
+    instance.params.0.insert(attack, 0.4);
+    let (fake, mut ui) = open_named(instance);
+    let knob = control(&ui, "Attack").expect("the FET's attack knob");
+    ui.double_click(knob.center());
+    assert!(
+        (engine_value(&fake, attack.0) - default).abs() < 1e-6,
+        "{} is the default {default}",
+        engine_value(&fake, attack.0)
+    );
+}
+
+/// On a touch screen the touch-and-slide fader of a face knob moves as the
+/// knob does: the opto's peak reduction slides up for more reduction (a
+/// lower threshold), and the fader carries the knob's legend.
+#[test]
+fn a_face_knobs_touch_slide_moves_as_the_knob() {
+    let model = param_id(FxKind::CharacterCompressor, "model");
+    let threshold = param_id(FxKind::CharacterCompressor, "threshold_db");
+    let mut instance = FxInstance::new(FX, FxKind::CharacterCompressor, Width::Mono);
+    instance.params.0.insert(model, 4.0);
+    let (show, strip) = show_with(instance);
+    let fake = FakeLink::new(show);
+    let mut ui = Harness::new(&fake);
+    ui.ctx.enable_accesskit();
+    ui.app.view_mut().touch = lambda_ui::TouchMode::On;
+    ui.size = Vec2::new(1024.0, 768.0);
+    ui.frames(3);
+    let view = ui.app.view_mut();
+    view.select(strip);
+    view.insert = Some(0);
+    ui.open(Screen::Strip);
+    ui.frames(2);
+    let knob = control(&ui, "Threshold").expect("the peak reduction knob");
+    ui.click(knob.center());
+    let painted = ui.frames(3);
+    let slide = (ui.widgets.iter())
+        .filter(|(_, label, rect)| label == "Threshold" && rect.left() > knob.right())
+        .map(|(_, _, rect)| *rect)
+        .max_by(|a, b| a.left().total_cmp(&b.left()))
+        .expect("the touch slide");
+    assert!(
+        painted
+            .iter()
+            .any(|line| line.text == "Peak reduction" && line.rect.left() >= slide.left() - 8.0),
+        "the slide has the knob's legend"
+    );
+    let before = engine_value(&fake, threshold.0);
+    ui.drag(
+        slide.center(),
+        slide.center() + Vec2::new(0.0, -80.0),
+        8,
+        false,
+    );
+    ui.frames(2);
+    let after = engine_value(&fake, threshold.0);
+    assert!(
+        after < before - 1.0,
+        "up is more reduction: {before} -> {after}"
+    );
 }

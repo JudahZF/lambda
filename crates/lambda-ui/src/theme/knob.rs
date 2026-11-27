@@ -184,44 +184,54 @@ pub fn knob(ui: &mut Ui, dial: Rect, reading: Rect, knob: &Knob<'_>, look: &Knob
         Sense::hover()
     };
     let response = ui.interact(density.hit(dial), knob.id, sense);
-    let base = pending(ui, knob.id, (knob.place(knob.value), knob.value));
+    // The value that this knob sent last, while the engine's answer is on
+    // its way.
+    let held = pending(ui, knob.id, knob.value);
+    let base = knob.place(held.unwrap_or(knob.value));
     let position = drag_position(ui, &response, knob.id, base);
-    let reset = knob.place(knob.reset);
-    let turned = if knob.enabled && !open {
+    let command = ui.input(|input| input.modifiers.command);
+    // A reset sends the parameter's default, also where the knob's travel
+    // (the model's part of the range) does not reach it.
+    let resetting =
+        knob.enabled && !open && (response.double_clicked() || (command && response.clicked()));
+    let turned = if knob.enabled && !open && !resetting {
         turn(
             ui,
             &response,
             (knob.id, dial),
             position,
-            reset,
             knob.steps.map(<[f32]>::len),
         )
     } else {
         None
     };
-    if let Some((place, true)) = turned {
-        keep_pending(ui, knob.id, (place, knob.value_at(place)));
-    }
     let target = turned.map(|(place, _)| place);
-    let now = target.unwrap_or(position);
-    let moving = target.is_some()
-        || response.dragged()
-        || (base - knob.place(knob.value)).abs() > f32::EPSILON;
+    let now = if resetting {
+        knob.place(knob.reset)
+    } else {
+        target.unwrap_or(position)
+    };
     let shown = knob.shown();
-    let current = if moving { knob.value_at(now) } else { shown };
-    if !open {
-        paint_knob(
-            ui.painter(),
-            dial.center(),
-            dial.width() / 2.0,
-            knob.place(knob.value_at(now)),
-            look,
-            (
-                knob.enabled && knob.active,
-                response.hovered() || response.dragged(),
-            ),
-        );
-    }
+    let current = if resetting {
+        knob.reset
+    } else if target.is_some() || response.dragged() {
+        knob.value_at(now)
+    } else {
+        held.unwrap_or(shown)
+    };
+    let moving = resetting || target.is_some() || response.dragged() || held.is_some();
+    // The knob shows while its typing card is open too.
+    paint_knob(
+        ui.painter(),
+        dial.center(),
+        dial.width() / 2.0,
+        now,
+        look,
+        (
+            knob.enabled && knob.active,
+            response.hovered() || response.dragged(),
+        ),
+    );
     focus_outline(ui, &response, dial);
     paint_window(ui.painter(), reading);
     let token = if knob.enabled && knob.active {
@@ -253,7 +263,15 @@ pub fn knob(ui: &mut Ui, dial: Rect, reading: Rect, knob: &Knob<'_>, look: &Knob
                 &scale,
                 (current, knob.reset),
             )
-            .map(|value| knob.value_at(knob.place(value)))
+            // A stepped control takes the nearest step; Reset gives the
+            // default as it is.
+            .map(|value| {
+                if knob.steps.is_some() {
+                    knob.value_at(knob.place(value))
+                } else {
+                    value
+                }
+            })
         } else {
             let sense = if knob.enabled {
                 Sense::click()
@@ -287,28 +305,28 @@ pub fn knob(ui: &mut Ui, dial: Rect, reading: Rect, knob: &Knob<'_>, look: &Knob
     let touched = response.drag_started() || response.clicked();
     let value = target
         .map(|place| knob.value_at(place))
+        .or(resetting.then_some(knob.reset))
         .or(typed)
-        .filter(|value| value.total_cmp(&shown).is_ne());
+        .filter(|value| value.total_cmp(&held.unwrap_or(shown)).is_ne());
+    // What this knob sends replaces what it kept, whatever way it came.
+    if let Some(value) = value {
+        keep_pending(ui, knob.id, value);
+    }
     Turned { value, touched }
 }
 
 /// The place that this frame's input gives a rotary control `id` in
-/// `dial` at `position`, and whether a notch or a key gave it (a place to
-/// keep while the engine answers): a reset, a drag, the wheel or an arrow
-/// key. A control of `steps` steps moves a whole step for a wheel notch or
+/// `dial` at `position`, and whether a notch or a key gave it: a drag, the
+/// wheel or an arrow key. A control of `steps` steps moves a whole step for a wheel notch or
 /// an arrow key.
 fn turn(
     ui: &Ui,
     response: &Response,
     (id, dial): (Id, Rect),
     position: f32,
-    reset: f32,
     steps: Option<usize>,
 ) -> Option<(f32, bool)> {
-    let (command, shift) = ui.input(|input| (input.modifiers.command, input.modifiers.shift));
-    if response.double_clicked() || (command && response.clicked()) {
-        return Some((reset, false));
-    }
+    let shift = ui.input(|input| input.modifiers.shift);
     if response.dragged() {
         // The pointer to the side of the knob moves it finely.
         let away = response.interact_pointer_pos().map_or(0.0, |pos| {
@@ -624,6 +642,39 @@ mod tests {
         assert!(
             (rig.value - (-5.0 + first)).abs() < 1e-3,
             "it moves on from the show: {}",
+            rig.value
+        );
+    }
+
+    /// A reset, a drag or a typed value replaces a kept wheel value: on a
+    /// slow link, after a notch and then a reset that the engine answers,
+    /// the next notch moves on from the reset, not from the old notch.
+    #[test]
+    fn a_reset_replaces_a_kept_notch() {
+        let mut rig = Rig::new(DB, 0.0, None);
+        rig.reset = -5.0;
+        rig.answers = false;
+        let notch = || Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: Vec2::new(0.0, 1.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        };
+        rig.frame(vec![Event::PointerMoved(DIAL.center())]);
+        rig.frame(vec![notch()]);
+        let step = rig.sent[0];
+        for pressed in [true, false, true, false] {
+            rig.frame(vec![rig.press(DIAL.center(), pressed)]);
+        }
+        assert_eq!(rig.sent.last(), Some(&-5.0), "the reset is sent");
+        // The engine answers the reset.
+        rig.value = -5.0;
+        rig.answers = true;
+        rig.frame(Vec::new());
+        rig.frame(vec![notch()]);
+        assert!(
+            (rig.value - (-5.0 + step)).abs() < 1e-3,
+            "it moves on from the reset: {}",
             rig.value
         );
     }

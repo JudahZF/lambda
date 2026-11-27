@@ -93,9 +93,14 @@ pub fn held_reduction(samples: &[Sample], now: f64) -> f32 {
 
 /// Adds this frame's levels of `fx` to its history ([`record`]): its
 /// highest input and output peaks, its gain reduction and a gate's state.
-/// Returns the history, oldest first.
+/// Returns the history, oldest first; a disabled effect has none.
 pub(super) fn record_levels(ui: &Ui, cx: &Cx<'_>, fx: &FxInstance) -> Vec<Sample> {
-    let levels = cx.mirror.fx_levels(fx.id);
+    // A disabled effect does not run: it has no history.
+    if fx.disabled {
+        ui.data_mut(|data| data.remove::<History>(id(fx.id)));
+        return Vec::new();
+    }
+    let levels = super::levels(cx, fx);
     let open = (fx.kind.meters().iter())
         .find(|meter| meter.key == "open")
         .and_then(|meter| levels?.value(meter.id.0, cx.now))
@@ -139,6 +144,8 @@ const TIME_MARKS: [(f32, &str); 5] = [
     (-1.0, "-1 s"),
     (0.0, "now"),
 ];
+/// A strip lower than this has its states on its legend's line.
+const SHARED: f32 = 180.0;
 /// The margin at each side of the plot for its axis words.
 const MARGIN: f32 = 24.0;
 
@@ -159,7 +166,10 @@ pub(super) fn strip(
     (samples, now): (&[Sample], f64),
     words: &[(Token, String)],
 ) {
-    let top = if words.is_empty() {
+    // A short strip has its states on its legend's line, so the plot keeps
+    // the height.
+    let shared = rect.height() < SHARED;
+    let top = if words.is_empty() || shared {
         0.0
     } else {
         LINE + space::S4
@@ -174,6 +184,11 @@ pub(super) fn strip(
     if plot.height() < 20.0 || plot.width() < 40.0 {
         return;
     }
+    let state_y = if shared {
+        rect.bottom() - LINE / 2.0
+    } else {
+        rect.top() + LINE / 2.0
+    };
     let mut x = rect.left();
     for (dot, word) in words {
         let width =
@@ -184,15 +199,7 @@ pub(super) fn strip(
         if x + width > rect.right() {
             break;
         }
-        paint_state(
-            ui,
-            x,
-            rect.top() + LINE / 2.0,
-            *dot,
-            word,
-            Token::Text,
-            width,
-        );
+        paint_state(ui, x, state_y, *dot, word, Token::Text, width);
         x += width + space::S12;
     }
     #[allow(clippy::cast_possible_truncation, reason = "a few seconds")]
@@ -296,14 +303,15 @@ pub(super) fn strip(
         let per_db = plot.height() / REDUCTION;
         let mut last = f32::NEG_INFINITY;
         for (db, words) in REDUCTION_MARKS {
-            let at = plot.top() + db * per_db;
+            // Kept in the plot first, then spaced, so no two words meet.
+            let at = (plot.top() + db * per_db).max(plot.top() + 5.0);
             if at - last < 12.0 {
                 continue;
             }
             last = at;
             paint_text(
                 ui,
-                Pos2::new(plot.right() + space::S4, at.max(plot.top() + 5.0)),
+                Pos2::new(plot.right() + space::S4, at),
                 Align2::LEFT_CENTER,
                 words,
                 Role::MonoSmall,
@@ -341,13 +349,30 @@ pub(super) fn strip(
     if gate {
         legend.push_str(" · foot bar: open");
     }
+    // After the states on a shared line; a short legend where the whole
+    // one does not fit.
+    let left = if shared && !words.is_empty() {
+        x
+    } else {
+        plot.left()
+    };
+    let room = rect.right() - left;
+    if crate::theme::hardware::text_width(ui, &legend, Role::Label) > room {
+        legend = String::from("5 s: in shaded · out line");
+        if reduction {
+            legend.push_str(" · GR right");
+        }
+        if gate {
+            legend.push_str(" · bar open");
+        }
+    }
     paint_text(
         ui,
-        Pos2::new(plot.left(), rect.bottom() - LINE / 2.0),
+        Pos2::new(left, rect.bottom() - LINE / 2.0),
         Align2::LEFT_CENTER,
         legend,
         Role::Label,
         Token::Dim,
-        rect.width() - MARGIN,
+        room,
     );
 }

@@ -29,15 +29,15 @@ use lambda_protocol::{FxSide, SpectrumTap, spectrum_band_hz};
 
 use super::blocks::{self, Block, Switch};
 use super::{
-    Controls, ROW_GAP, STACK, curve_key, drag_by, drag_id, drag_set, drag_set_all, face, find,
-    in_group, keep_graph, meter_column, meter_width, modifiers, part_group, rate, reset,
-    select_part, selected_part, value_of, values,
+    Controls, ROW_GAP, STACK, curve_key, drag_by, drag_set, drag_set_all, face, find, in_group,
+    keep_graph, meter_column, meter_width, modifiers, part_group, rate, reset, select_part,
+    selected_part, value_of, values,
 };
 use crate::app::Cx;
 use crate::scale::Scale;
-use crate::theme::graph::{Axis, FREQ_MARKS, Graph, HANDLE};
+use crate::theme::graph::{Axis, FREQ_MARKS, Graph, HANDLE, handle_area};
 use crate::theme::hardware::text_width;
-use crate::theme::rotary::{keep_pending, wheel_notches};
+use crate::theme::rotary::wheel_notches;
 use crate::theme::value_box;
 use crate::theme::widgets::paint_text;
 use crate::theme::{Role, Token, space};
@@ -415,7 +415,7 @@ fn graph_part(
     };
     keep_graph(ui, fx.id, 0, graph);
     graph.paint_frame(ui, &FREQ_MARKS, &GAIN_MARKS, Some(0.0));
-    analyser(ui, cx, fx, &graph, None);
+    analyser(ui, cx, fx, &graph, true);
     let curve = |points: &[f32]| {
         points
             .iter()
@@ -472,8 +472,8 @@ fn graph_part(
         curve(&curves.whole).into_iter(),
         Stroke::new(2.0, main.color()),
     );
-    for (index, band) in bands.iter().enumerate() {
-        let handle = BandHandle {
+    let handles: Vec<BandHandle<'_>> = (bands.iter().enumerate())
+        .map(|(index, band)| BandHandle {
             fx,
             graph: &graph,
             curves,
@@ -483,10 +483,13 @@ fn graph_part(
             look: (colours[index], index == selected, Some(index) == lit),
             editable,
             rate,
-        };
-        if handle.show(ui, cx) {
-            selected = index;
-            select_part(ui, fx.id, index);
+        })
+        .collect();
+    let centers: Vec<Pos2> = handles.iter().map(BandHandle::center).collect();
+    for handle in &handles {
+        if handle.show(ui, cx, &centers) {
+            selected = handle.index;
+            select_part(ui, fx.id, handle.index);
         }
     }
     selected
@@ -502,7 +505,7 @@ fn live_response(
     fx: &FxInstance,
     (bands, values, rate): (&[Band], &[(ParamId, f32)], SampleRate),
 ) -> Option<Vec<f32>> {
-    let levels = cx.mirror.fx_levels(fx.id)?;
+    let levels = super::levels(cx, fx)?;
     let mut live = values.to_vec();
     let mut moved = false;
     for band in bands {
@@ -571,12 +574,16 @@ pub fn drawn_spectrum(ctx: &egui::Context, fx: FxId) -> (Vec<f32>, Vec<f32>) {
     clippy::too_many_lines,
     reason = "the spectra, their scale, held peaks and legend"
 )]
-pub(super) fn analyser(ui: &Ui, cx: &Cx<'_>, fx: &FxInstance, graph: &Graph, legend: Option<Pos2>) {
-    let legend_at = legend.unwrap_or(graph.rect.right_top() + Vec2::new(-space::S6, space::S4));
+pub(super) fn analyser(ui: &Ui, cx: &Cx<'_>, fx: &FxInstance, graph: &Graph, legend: bool) {
     if !super::analyser_on(ui, fx) {
         return;
     }
-    let tap = |side| cx.mirror.spectrum(SpectrumTap::Fx(fx.id, side));
+    // A disabled effect does not run: no spectrum of it shows.
+    let tap = |side| {
+        (!fx.disabled)
+            .then(|| cx.mirror.spectrum(SpectrumTap::Fx(fx.id, side)))
+            .flatten()
+    };
     let (before, after) = (tap(FxSide::Input), tap(FxSide::Output));
     if [before, after]
         .into_iter()
@@ -676,7 +683,18 @@ pub(super) fn analyser(ui: &Ui, cx: &Cx<'_>, fx: &FxInstance, graph: &Graph, leg
         }
     }
     // A short legend where the long one does not fit half the graph.
-    let room = graph.rect.width() / 2.0;
+    if legend {
+        let at = graph.rect.right_top() + Vec2::new(-space::S6, space::S4);
+        analyser_legend(ui, fx, at, graph.rect.width() / 2.0);
+    }
+}
+
+/// The analyser's legend, its right top at `at`, in `room`: a short one
+/// where the whole one does not fit. Nothing while the analyser is off.
+pub(super) fn analyser_legend(ui: &Ui, fx: &FxInstance, at: Pos2, room: f32) {
+    if !super::analyser_on(ui, fx) {
+        return;
+    }
     let long = "Spectrum (dBFS, right scale): in shaded · out line · held peaks ticks";
     let words = if text_width(ui, long, Role::Label) <= room {
         long
@@ -685,7 +703,7 @@ pub(super) fn analyser(ui: &Ui, cx: &Cx<'_>, fx: &FxInstance, graph: &Graph, leg
     };
     paint_text(
         ui,
-        legend_at,
+        at,
         Align2::RIGHT_TOP,
         words,
         Role::Label,
@@ -726,13 +744,33 @@ struct BandHandle<'a> {
 }
 
 impl BandHandle<'_> {
-    /// Draws the handle and acts on its drag. Returns true when the
-    /// operator selects the band.
+    /// The node's place on the graph: at its frequency and gain (on its
+    /// curve for a band with no gain), kept in the graph.
+    fn center(&self) -> Pos2 {
+        let hz = self.curves.band_hz[self.index];
+        let db = self.band.gain.map_or_else(
+            || level_at(&self.curves.bands[self.index], hz),
+            |gain| value_of(self.values, gain),
+        );
+        let center = self.graph.point(hz, db);
+        Pos2::new(
+            center
+                .x
+                .clamp(self.graph.rect.left(), self.graph.rect.right()),
+            center
+                .y
+                .clamp(self.graph.rect.top(), self.graph.rect.bottom()),
+        )
+    }
+
+    /// Draws the node and acts on its drag; the nodes at `centers` share
+    /// the touch ([`handle_area`]). Returns true when the operator selects
+    /// the band.
     #[allow(
         clippy::too_many_lines,
         reason = "one node: its look, its drag, its wheel and its pinch"
     )]
-    fn show(&self, ui: &Ui, cx: &mut Cx<'_>) -> bool {
+    fn show(&self, ui: &Ui, cx: &mut Cx<'_>, centers: &[Pos2]) -> bool {
         let Self {
             fx,
             graph,
@@ -745,14 +783,10 @@ impl BandHandle<'_> {
             || level_at(&self.curves.bands[self.index], hz),
             |gain| value_of(values, gain),
         );
-        let center = graph.point(hz, db);
-        let center = Pos2::new(
-            center.x.clamp(graph.rect.left(), graph.rect.right()),
-            center.y.clamp(graph.rect.top(), graph.rect.bottom()),
-        );
+        let center = self.center();
         if let Some(change) = band
             .change
-            .and_then(|id| cx.mirror.fx_levels(fx.id)?.value(id, cx.now))
+            .and_then(|id| super::levels(cx, fx)?.value(id, cx.now))
             .filter(|change| change.abs() >= 0.05)
         {
             let to = graph.point(hz, db + change);
@@ -767,7 +801,7 @@ impl BandHandle<'_> {
             Sense::click()
         };
         let response = ui.interact(
-            Rect::from_center_size(center, Vec2::splat(HANDLE * 2.0 + 4.0)),
+            handle_area(ui, center, Vec2::splat(HANDLE * 2.0 + 4.0), centers),
             Id::new(("fx-eq-handle", fx.id, self.index)),
             sense,
         );
@@ -811,10 +845,10 @@ impl BandHandle<'_> {
                 .into_iter()
                 .flatten()
                 .collect();
-            reset(cx, fx.id, &params);
+            reset(ui, cx, fx.id, &params);
         } else if command && response.clicked() {
             let params: Vec<&ParamDesc> = [band.freq, band.gain].into_iter().flatten().collect();
-            reset(cx, fx.id, &params);
+            reset(ui, cx, fx.id, &params);
         } else if response.dragged() {
             let (across, up) = graph.travel(response.drag_delta() * fine);
             match (alt, band.q) {
@@ -841,9 +875,7 @@ impl BandHandle<'_> {
             let scale = Scale::fx(q);
             let place =
                 (scale.position(value_of(values, q)) + notches / 50.0 * fine).clamp(0.0, 1.0);
-            let new = scale.value(place);
-            keep_pending(ui, drag_id(fx.id, q.id), (place, new));
-            drag_set(ui, cx, fx.id, q, new);
+            drag_set(ui, cx, fx.id, q, scale.value(place));
         }
         response.clicked() || response.drag_started()
     }

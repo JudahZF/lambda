@@ -25,9 +25,9 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use egui::{Align2, Color32, Id, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2};
-use lambda_model::{FxId, FxKind, ParamDesc, ParamId, ParamKind, ParamRef, ParamValue};
+use lambda_model::{FxId, FxInstance, FxKind, ParamDesc, ParamId, ParamKind, ParamRef, ParamValue};
 
-use super::{Controls, SHORT_CHOICE, control_name, select_part, touched_id, value_of};
+use super::{Controls, SHORT_CHOICE, control_name, select_part, value_of};
 use crate::app::Cx;
 use crate::scale::Scale;
 use crate::theme::value_box::{self, ValueBox};
@@ -41,7 +41,7 @@ pub(super) const GAP: f32 = space::S6;
 /// The space between two cells of a block.
 const CELL_GAP: f32 = space::S4;
 /// The width of a block's gain change bar and its reading.
-const METER: f32 = 30.0;
+const METER: f32 = 34.0;
 /// The width that a block's gain change bar takes at its right, in a
 /// block `inner` wide: a column, unless a dense block has the bar in its
 /// title row.
@@ -106,9 +106,9 @@ impl Block {
 /// The blocks of a kind with no bands, in the order of their function
 /// ([`super::function`]): the modes (a block of one choice takes the
 /// choice's name, such as `Type`), the levels (`Level` for a dynamics kind,
-/// `Sound` for the others), the times, the output, the filters, then each
-/// part of the kind's catalogue (such as `Key filter`, `Voice A`) under its
-/// name.
+/// `Sound` for the others), the times, the filters, each part of the
+/// kind's catalogue (such as `Key filter`, `Voice A`) under its name, then
+/// the output.
 pub(super) fn sections(kind: FxKind) -> Vec<Block> {
     let mut keyed: Vec<(u16, Block)> = Vec::new();
     for desc in kind.params() {
@@ -121,7 +121,7 @@ pub(super) fn sections(kind: FxKind) -> Vec<Block> {
                 1 if kind.family() == lambda_dsp::FxFamily::Dynamics => "Level",
                 1 => "Sound",
                 2 => "Time",
-                3 => "Output",
+                super::OUTPUT => "Output",
                 _ => "Filter",
             });
             keyed.push((order, Block::section(title, vec![desc])));
@@ -660,13 +660,13 @@ pub(super) fn show(
                         title_row.center().y + LINE / 2.0,
                     ),
                 );
-                change_bar(ui, cx, fx.id, meter, bar, colour);
+                change_bar(ui, cx, fx, meter, bar, colour);
                 cells
             }
             Some(meter) => {
                 let bar =
                     Rect::from_min_max(Pos2::new(cells.right() - METER, cells.top()), cells.max);
-                change_bar(ui, cx, fx.id, meter, bar, colour);
+                change_bar(ui, cx, fx, meter, bar, colour);
                 Rect::from_min_max(cells.min, Pos2::new(bar.left() - CELL_GAP, cells.bottom()))
             }
             None => cells,
@@ -712,10 +712,8 @@ fn switch_ui(
 /// A band's gain change in `rect`: a bar from 0 dB at its middle (down,
 /// or left, for a cut; up, or right, for a boost) and its reading, at its
 /// foot in a tall `rect`, at its right in a wide one.
-fn change_bar(ui: &Ui, cx: &Cx<'_>, fx: FxId, meter: u16, rect: Rect, colour: Color32) {
-    let db = cx
-        .mirror
-        .fx_levels(fx)
+fn change_bar(ui: &Ui, cx: &Cx<'_>, fx: &FxInstance, meter: u16, rect: Rect, colour: Color32) {
+    let db = super::levels(cx, fx)
         .and_then(|levels| levels.value(meter, cx.now))
         .filter(|db| db.is_finite() && db.abs() >= 0.05);
     let words = db.map_or_else(|| "0.0".to_owned(), |db| format!("{db:+.1}"));
@@ -768,20 +766,21 @@ fn change_bar(ui: &Ui, cx: &Cx<'_>, fx: FxId, meter: u16, rect: Rect, colour: Co
             0.0,
             colour,
         );
-        // `-12.5` is a little wider than the bar's column.
+        // In the bar's column, flush with its right edge, so it never
+        // reaches the block's border.
         paint_text(
             ui,
-            reading.center(),
-            Align2::CENTER_CENTER,
+            reading.right_center(),
+            Align2::RIGHT_CENTER,
             words,
             Role::MonoSmall,
             Token::Text,
-            rect.width() + CELL_GAP * 2.0,
+            rect.width(),
         );
     }
     ui.interact(
         rect,
-        Id::new(("fx-block-change", fx, meter)),
+        Id::new(("fx-block-change", fx.id, meter)),
         Sense::hover(),
     )
     .on_hover_text("Gain change now, in dB: a cut is down or left, a boost up or right");
@@ -904,8 +903,26 @@ fn cells_ui(
                     Rect::from_min_size(Pos2::new(rect.left(), y), Vec2::new(rect.width(), row));
                 let id = Id::new(("fx-block-toggle", fx.id, desc.id));
                 // Named after the parameter for screen readers, not its words.
-                let switch = toggle_at(ui, place, id, &name, controls.editable, on, Token::Text)
-                    .on_hover_text(desc.name);
+                let switch = toggle_at(ui, place, id, &name, controls.editable, on, Token::Text);
+                // A switch that does nothing now (the delay's noise in its
+                // digital character) is dim, and says why; it still takes
+                // a change.
+                let acting = acts(fx.kind, desc, controls.values);
+                if !acting {
+                    ui.painter().rect_filled(
+                        switch.rect,
+                        radius::CONTROL,
+                        Token::Base.color().gamma_multiply(0.6),
+                    );
+                }
+                let switch = if acting {
+                    switch.on_hover_text(desc.name)
+                } else {
+                    switch.on_hover_text(format!(
+                        "{}: off now; it acts when its mode uses it",
+                        desc.name
+                    ))
+                };
                 switch.widget_info(|| {
                     egui::WidgetInfo::selected(
                         egui::WidgetType::Checkbox,
@@ -966,7 +983,14 @@ fn cells_ui(
                 select_part(ui, fx.id, part);
             }
             if Density::of(ui.ctx()) == Density::Touch {
-                ui.data_mut(|data| data.insert_temp(touched_id(fx.id), desc.id));
+                super::touch(
+                    ui,
+                    fx.id,
+                    super::Touched {
+                        param: desc.id,
+                        face: None,
+                    },
+                );
             }
         }
     }
@@ -981,17 +1005,20 @@ fn cells_names(
     block: &Block,
     (width, dense): (f32, bool),
 ) -> Arc<(usize, Vec<Cow<'static, str>>)> {
+    type Kept = (u64, Arc<(usize, Vec<Cow<'static, str>>)>);
     let density = Density::of(ui.ctx());
     let mut hasher = std::hash::DefaultHasher::new();
-    block.title.hash(&mut hasher);
-    for desc in &block.cells {
-        desc.id.hash(&mut hasher);
-    }
     width.to_bits().hash(&mut hasher);
     (dense, density == Density::Touch).hash(&mut hasher);
-    let id = Id::new(("fx-cells", fx, hasher.finish()));
-    if let Some(kept) = ui.data(|data| data.get_temp::<Arc<(usize, Vec<Cow<'static, str>>)>>(id)) {
-        return kept;
+    let key = hasher.finish();
+    // One entry for each block, whatever its width: the width is in the
+    // key it keeps, so a resize replaces the entry.
+    let first = block.cells.first().map(|desc| desc.id);
+    let id = Id::new(("fx-cells", fx, block.title.as_ref(), first));
+    if let Some((kept, cells)) = ui.data(|data| data.get_temp::<Kept>(id))
+        && kept == key
+    {
+        return cells;
     }
     // The block's inner width: the cells and the bar beside them.
     let with_bar = width + METER + CELL_GAP;
@@ -1007,9 +1034,9 @@ fn cells_names(
         .filter(|desc| desc.kind == ParamKind::Continuous)
         .map(|desc| fitted_name(ui, desc, cell, dense))
         .collect();
-    let kept = Arc::new((columns, names));
-    ui.data_mut(|data| data.insert_temp(id, kept.clone()));
-    kept
+    let cells = Arc::new((columns, names));
+    ui.data_mut(|data| data.insert_temp::<Kept>(id, (key, cells.clone())));
+    cells
 }
 
 /// A choice as a row of icon buttons in `rect` (an EQ band's shapes, a
