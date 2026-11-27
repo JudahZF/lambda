@@ -19,7 +19,7 @@ use egui::{CornerRadius, DragAndDrop, Pos2, Response, Ui};
 use lambda_model::{
     Edit, FxId, FxInstance, FxKind, InsertSlot, ParamRef, ParamValue, PresetFx, SceneId, Show,
 };
-use lambda_protocol::{EditorState, PluginRequest, Request, SceneRequest};
+use lambda_protocol::{EditorMode, EditorState, PluginRequest, Request, SceneRequest};
 
 use crate::app::{self, Armed, Command, Cx, Overlay, Screen, Target, send_changes};
 use crate::edits::{
@@ -220,7 +220,7 @@ pub fn menu(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -> Opti
     ui.spacing_mut().item_spacing.y = 0.0;
     let online = cx.online;
     let id = fx.id;
-    if editor_rows(ui, cx, show, fx) {
+    if editor_rows(ui, cx, show, slot, fx) {
         return None;
     }
     // A disabled FX has no bypass to hear; a placeholder's is read-only.
@@ -312,14 +312,22 @@ pub fn menu(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -> Opti
 }
 
 /// Open editor or Close editor: for a plug-in that runs, when the engine
-/// shows editors and the plug-in did not say that it has none. Returns
-/// true after a click.
-fn editor_rows(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, fx: &FxInstance) -> bool {
-    let shows = cx
+/// shows editors and the plug-in did not say that it has none. Then, on
+/// the open card of a plug-in whose editor the engine streams,
+/// "Parameters" (`✓` while on): the card shows the parameter list in place
+/// of the editor, as the card has no tabs. Returns true after a click.
+fn editor_rows(
+    ui: &mut Ui,
+    cx: &mut Cx<'_>,
+    show: &Show,
+    slot: InsertSlot,
+    fx: &FxInstance,
+) -> bool {
+    let mode = cx
         .mirror
         .capabilities()
-        .is_some_and(|caps| caps.plugin_editors.is_some());
-    if !shows
+        .and_then(|caps| caps.plugin_editors);
+    if mode.is_none()
         || fx.kind != FxKind::Plugin
         || fx.disabled
         || !super::strip::runs_instance(cx, show, fx)
@@ -338,7 +346,24 @@ fn editor_rows(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, fx: &FxInstance) -> bo
         cx.view.plugins.ask(request, &mut cx.commands);
         return true;
     }
-    false
+    let card = cx.view.screen == Screen::Strip
+        && cx.view.selected == Some(slot.strip)
+        && cx.view.insert == Some(slot.index);
+    if !card || mode != Some(EditorMode::Stream) || state.is_none() {
+        return false;
+    }
+    let mark = if cx.view.plugins.parameters {
+        "✓"
+    } else {
+        ""
+    };
+    let row = list_row(ui, "Parameters", mark, false, true).on_hover_text(
+        "The card shows the parameters, the latency and the costs in place of the editor",
+    );
+    if row.clicked() {
+        cx.view.plugins.parameters = !cx.view.plugins.parameters;
+    }
+    row.clicked()
 }
 
 /// The menu of an empty position: Add FX… and, with an FX copied, Paste

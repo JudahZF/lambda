@@ -40,8 +40,8 @@ Other documents:
 External: `quanta-audio-io` (AUHAL on macOS, the JACK API on Linux),
 Tunnel (`tunnel-host`, `tunnel-device`, `tunnel-types`) and, on Linux,
 Superposition's plug-in crates (section 8.9). All are pinned git revisions
-on SSH remotes. Superposition is pinned at `fd55127` on its branch `hidden-editor`
-(three commits on its `main`); the
+on SSH remotes. Superposition is pinned at `d58ea36` on its branch `hidden-editor`
+(four commits on its `main`); the
 flake's Superposition input, which builds the plug-in helpers, must be at
 the same revision.
 
@@ -3388,15 +3388,23 @@ pictures differs.
   worker is an accessory process: no Dock icon, no window list). The
   window ignores the plug-in's own calls that order it in (DPF's pugl
   makes its window visible and raises it) and tells the plug-in that it is
-  visible (pugl draws only then). The worker pictures it at most 30 times
-  a second from the window server, through ScreenCaptureKit: the
-  process's own shareable content (`getCurrentProcessShareableContent`,
-  macOS 14.4; its header: "windows, displays and applications that are
-  available to capture by current process without user consent via TCC",
-  so no Screen Recording permission is asked), a filter of the one window
-  (`initWithDesktopIndependentWindow`), and `SCScreenshotManager`. That
-  pictures views that draw with Core Graphics, OpenGL or Metal (VSTGUI,
-  DPF's OpenGL and JUCE were checked). When the window server gives no
+  visible (pugl draws only then). The worker pictures it from the window
+  server, through ScreenCaptureKit: the process's own shareable content
+  (`getCurrentProcessShareableContent`, macOS 14.4; its header: "windows,
+  displays and applications that are available to capture by current
+  process without user consent via TCC", so no Screen Recording
+  permission is asked), a filter of the one window
+  (`initWithDesktopIndependentWindow`), and `SCScreenshotManager`
+  screenshots as BGRA sample buffers. That pictures views that draw with
+  Core Graphics, OpenGL or Metal (VSTGUI, DPF's OpenGL and JUCE were
+  checked). One screenshot of 1200 × 750 points takes about 20 ms (M4
+  Pro), so up to two are on their way: one starts at most each 20 ms
+  while the pictures change or input comes, each 100 ms after 1 s
+  without either. Each new picture goes out as soon as the worker's
+  stream thread wrote the one before: a window that changes all the time
+  gives about 35 pictures a second, each about 15 ms after the plug-in
+  drew it. A capture stream (`SCStream`) gives none of a window that is
+  not ordered in (its frames say "suspended"). When the window server gives no
   picture, the worker copies the views with `cacheDisplayInRect`, which
   has Core Graphics content only. Input goes to the views as `AppKit`
   routes it, because `-[NSWindow sendEvent:]` drops the mouse events of a
@@ -3452,7 +3460,8 @@ pictures differs.
   of changed tiles in one tile row (at most 16) is one rectangle of RGB
   rows, raw DEFLATE at level 1 (`miniz_oxide`: pure Rust, so every UI
   target, the web client included, decodes it). Bounds: one picture per
-  client every 33 ms at most; at most 768 KiB of pixel data per picture
+  client every 25 ms at most (40 a second, so a page that asks again at
+  once gets at least the 30 it needs); at most 768 KiB of pixel data per picture
   (the rest is owed to the next one); one picture request per client in
   flight, so a slow client gets the latest pixels once, never a queue, and
   the hub's backlog of 128 messages never fills with pictures. A window
@@ -3702,7 +3711,7 @@ generation.
   small RFB 3.8 client: raw pixels and the `DesktopSize` pseudo-encoding)
   and closes the connection when the last client stops. The screen is one
   window of a picture, so the clients get it as they get a streamed editor
-  (`plugins::picture`: changed tiles, at most 30 pictures a second for each
+  (`plugins::picture`: changed tiles, at most 40 pictures a second for each
   client). The relay asks QEMU for the next update only while a client
   waits. The client that opened the screen last holds it; only its input
   reaches the guest, as RFB pointer and key events (the X keysyms of
@@ -4724,6 +4733,22 @@ a unit file and a README; it needs the glibc version that the README names.
   editor of FETish were checked); the window refuses the toolkit's calls
   that order it in. The flat-picture rule (`EditorState::OnScreen`) stays
   for an editor that the window server does not picture either.
+- Streamed editors that keep up (27 November 2026, section 8.9, "Streamed
+  editors"; the owner's report: a FabFilter Pro-Q 4 editor felt slow). For
+  a window of 1200 × 750 points that changes all the time, the worker gave
+  about 21 pictures a second, each 32 to 38 ms after the plug-in drew it:
+  one screenshot at a time every 33 ms, about 20 ms each plus 3 ms to draw
+  the image into pixels, and the picture that went out was the one of the
+  pass before. Now up to two screenshots are on their way, each picture
+  goes out when it comes, and the pixels come from the sample buffer:
+  about 35 a second, about 15 ms old. With the relay's 25 ms bound (it was
+  33 ms), a drag on AGain's slider gives about 31 changed pictures a
+  second at a client (26 before), and a step of the drag shows in a
+  picture about 20 ms after the input (57 ms before). The other choices:
+  a capture stream (`SCStream`), which gives no frames of a window that
+  is not ordered in; and fewer codec steps for an in-process client
+  (zstd, then DEFLATE), which cost about 1 ms each for such a window and
+  would need a protocol change.
 - An editor fault is not the plug-in's (26 November 2026, the first Mac
   report). Its worker answers the supervisor's parameter reads on the
   window's thread, not by stopping its audio, and refuses other work that

@@ -67,11 +67,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1795771881,
-        "narHash": "sha256-uQbjbIclgMbSMFj0MN7uMo+IhosN0RDVj/0vA5ijUAk=",
+        "lastModified": 1795777983,
+        "narHash": "sha256-eC2UhTt67x/XZTPeXTGKUq8mErh/nddtmj3376yuXCw=",
         "ref": "hidden-editor",
-        "rev": "fd551276776a9eba7aa4d16668731707cfca8cea",
-        "revCount": 165,
+        "rev": "d58ea36548270317433f58c042865eeec2496dc6",
+        "revCount": 166,
         "type": "git",
         "url": "ssh://git@origin.cursor.com/judahzf/superposition.git"
       },

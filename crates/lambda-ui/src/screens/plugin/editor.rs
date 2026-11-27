@@ -8,8 +8,9 @@
 //!   that the mirror keeps: the editor, centred, and its pop-ups over it at
 //!   their place. One window pixel is a whole number of screen pixels
 //!   (`floor(pixels per point)`, at least 1), so the picture is sharp; a
-//!   page that is too small scales it down to fit, never up. Each window
-//!   is one texture; only the changed rectangles upload.
+//!   card that is too small scales it down to fit its width and the height
+//!   under it less the fader, never up, so the card does not scroll. Each
+//!   window is one texture; only the changed rectangles upload.
 //! - **Input.** While this client holds the editor (`Picture::control`),
 //!   the pointer, the wheel and the keys go to the plug-in: the pointer and
 //!   the wheel while the pointer is over the picture (or a drag that
@@ -118,15 +119,9 @@ pub(in crate::screens) enum Docked {
 /// editor's page waits [`PICTURE_WAIT`] for it, the VM screen's waits on.
 pub(in crate::screens) fn docked(ui: &mut Ui, cx: &mut Cx<'_>, shown: Shown) -> Docked {
     cx.mirror.watch_picture(shown);
-    let (waiting, held) = match shown {
-        Shown::Editor(_) => (
-            "Waiting for the editor's picture…",
-            "Another client holds this editor: open it here to take it over.",
-        ),
-        Shown::VmScreen => (
-            "Waiting for the VM screen…",
-            "Another client holds the VM screen.",
-        ),
+    let waiting = match shown {
+        Shown::Editor(_) => "Waiting for the editor's picture…",
+        Shown::VmScreen => "Waiting for the VM screen…",
     };
     let picture = (cx.mirror.picture()).filter(|picture| picture.shown == shown);
     let Some((picture, editor)) = picture.and_then(|picture| Some((picture, picture.editor()?)))
@@ -152,10 +147,19 @@ pub(in crate::screens) fn docked(ui: &mut Ui, cx: &mut Cx<'_>, shown: Shown) -> 
     );
     // A whole number of screen pixels per window pixel: sharp.
     let sharp = pixels_per_point.floor().max(1.0) / pixels_per_point;
-    let room = Vec2::new(
-        ui.available_width(),
-        (ui.clip_rect().height() - FADER - space::S16).max(LEAST_HEIGHT),
-    );
+    let height = match shown {
+        // The editor's card does not scroll: the picture takes the room
+        // under it that the touch-and-slide fader leaves.
+        Shown::Editor(_) => {
+            let below = ui.spacing().item_spacing.y + space::S8 + FADER;
+            // A scroll area's clip reaches past its view by this margin.
+            let bottom = ui.clip_rect().bottom() - ui.visuals().clip_rect_margin;
+            (bottom - ui.cursor().top() - below).floor()
+        }
+        // Setup scrolls: the screen takes the height that shows.
+        Shown::VmScreen => ui.clip_rect().height() - FADER - space::S16,
+    };
+    let room = Vec2::new(ui.available_width(), height.max(LEAST_HEIGHT));
     let scale = (sharp * natural.x)
         .min(room.x)
         .min(room.y * natural.x / natural.y.max(1.0))
@@ -179,8 +183,14 @@ pub(in crate::screens) fn docked(ui: &mut Ui, cx: &mut Cx<'_>, shown: Shown) -> 
     let focused = control && response.has_focus();
     let pass = ctx.cumulative_pass_nr();
     ctx.data_mut(|data| data.insert_temp(keys_id(), (focused, pass)));
-    if !picture.control {
-        text(ui, held, Role::Body, Token::Dim);
+    // An editor's card says it, with "Take over", over the picture.
+    if !picture.control && shown == Shown::VmScreen {
+        text(
+            ui,
+            "Another client holds the VM screen.",
+            Role::Body,
+            Token::Dim,
+        );
     }
     Docked::Picture
 }

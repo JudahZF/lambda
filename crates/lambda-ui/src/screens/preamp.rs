@@ -314,7 +314,8 @@ fn high_pass_steps(offer: &PreampOffer) -> Vec<f32> {
 }
 
 /// Draws the preamp part of the strip page at `at`, `width` wide, for a
-/// channel. Returns the top of what comes under it. A bus has no part.
+/// channel. Returns the top of what comes under it. A bus, and a channel
+/// with no preamp, have no part.
 pub fn part(
     ui: &mut Ui,
     cx: &mut Cx<'_>,
@@ -329,6 +330,12 @@ pub fn part(
     let Ok(channel) = show.channel(id) else {
         return at.y;
     };
+    // A channel with no preamp has only its digital trim, which the input
+    // block shows: no row.
+    let host = cx.mirror.host().map(|(report, _)| report);
+    if sides(show, host, channel).is_empty() {
+        return at.y;
+    }
     let bottom = ui.max_rect().bottom().max(at.y + ROW);
     let rect = Rect::from_min_max(at, Pos2::new(at.x + width, bottom));
     let mut inner = ui.new_child(UiBuilder::new().max_rect(rect));

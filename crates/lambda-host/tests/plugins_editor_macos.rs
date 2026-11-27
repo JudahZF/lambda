@@ -13,8 +13,9 @@
 //! the hidden editor and the window-server capture (`LAMBDA_PLUGIN_HELPERS`)
 //! and their plug-in:
 //!
-//! - `a_hidden_vstgui_editor_plays_on`: the VST3 SDK's `again.vst3` in
-//!   `~/Library/Audio/Plug-Ins/VST3` (VSTGUI, Core Graphics);
+//! - `a_hidden_vstgui_editor_plays_on` and `a_hidden_editor_follows_input_soon`:
+//!   the VST3 SDK's `again.vst3` in `~/Library/Audio/Plug-Ins/VST3` (VSTGUI,
+//!   Core Graphics);
 //! - `a_hidden_opengl_editor_plays_on`: `ZamComp.vst3` of `LAMBDA_TEST_VST3`
 //!   (`nix develop .#plugins`; DPF, OpenGL);
 //! - `a_hidden_juce_editor_plays_on`: `FETish.vst3` in
@@ -269,8 +270,8 @@ impl Rig {
     }
 
     /// Drags up from points of a grid over the editor until the plug-in
-    /// reports a touched parameter.
-    fn drag_until_touched(&mut self, editor: PictureWindow) {
+    /// reports a touched parameter; returns the point of that drag.
+    fn drag_until_touched(&mut self, editor: PictureWindow) -> (i16, i16) {
         let fx = self.fx;
         let (width, height) = (
             i16::try_from(editor.width).unwrap(),
@@ -306,7 +307,7 @@ impl Rig {
                     }
                     if (handle.live(fx, u64::MAX)).is_some_and(|(live, _)| live.touched.is_some()) {
                         eprintln!("a drag at ({x}, {y}) touched a parameter");
-                        return;
+                        return (x, y);
                     }
                 }
             }
@@ -381,6 +382,167 @@ fn hidden_editor_plays_on(bundle: &Path, name: &str) {
         (after.misses, after.fallbacks, after.replacements),
         (start.misses, start.fallbacks, start.replacements),
         "the open editor cost the rack blocks; before the last {PLAYED}: {before:?}"
+    );
+}
+
+/// Spec: the picture of a hidden editor follows the client's input soon and
+/// often (architecture section 8.9, "Streamed editors"), and the rack plays on
+/// with no new miss. A drag on `AGain`'s slider, one step every 20 ms for 3 s,
+/// gives at least 25 changed pictures a second at the client (about 32 on an
+/// M4 Pro; 26 before the worker took each picture as it came). Then each
+/// single step shows in a picture at the client within 50 ms (median; about
+/// 20 ms, and 57 ms before). It prints the rate, the delays and the worker's
+/// CPU time while it changes, while it is still and while nobody watches it.
+/// `FETish` does not serve
+/// here: its knobs redraw only about 8 times a second during a drag.
+#[test]
+#[ignore = "opens again.vst3's editor, hidden; needs the hidden-editor helpers"]
+#[allow(clippy::too_many_lines, reason = "one scenario, step by step")]
+fn a_hidden_editor_follows_input_soon() {
+    let bundle = var("HOME").join("Library/Audio/Plug-Ins/VST3/again.vst3");
+    let mut rig = Rig::start(&bundle, "AGain");
+    let start = rig.report();
+    let editor = rig.open_drawn();
+    let (x, y) = rig.drag_until_touched(editor);
+    let fx = rig.fx;
+    let stream = rig.handle.stream().unwrap().clone();
+    let button = |x, y, pressed| EditorInput::Button {
+        x,
+        y,
+        button: EditorButton::Left,
+        pressed,
+    };
+    let worker_cpu = || {
+        let out = std::process::Command::new("pgrep")
+            .args(["-P", &std::process::id().to_string(), "sp-plugin-worker"])
+            .output()
+            .unwrap();
+        let pid = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        let out = std::process::Command::new("ps")
+            .args(["-o", "cputime=", "-p", &pid])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        let (minutes, seconds) = text.split_once(':').unwrap();
+        minutes.parse::<f64>().unwrap() * 60.0 + seconds.parse::<f64>().unwrap()
+    };
+
+    // A drag for 3 s: one step each 20 ms, up and down.
+    rig.input(EditorInput::Move { x, y });
+    rig.input(button(x, y, true));
+    let mut waiting = rig.ask(PluginRequest::Picture { fx, full: false });
+    let (started, cpu) = (Instant::now(), worker_cpu());
+    let (mut pictures, mut step, mut next_step) = (0, 0_i16, Instant::now());
+    while started.elapsed() < Duration::from_secs(3) {
+        if Instant::now() >= next_step {
+            next_step += Duration::from_millis(20);
+            step += 1;
+            // Down and up around the press, so a knob at an end of its range moves too.
+            let offset = (step % 20 - 10).abs() * 4 - 20;
+            let to = EditorInput::Move {
+                x: x - offset,
+                y: y + offset,
+            };
+            let _ = rig.ask(PluginRequest::Input(fx, to));
+        }
+        rig.block();
+        for (_, id, response) in stream.take() {
+            if id == waiting {
+                if let Response::Picture(picture) = response
+                    && !picture.rects.is_empty()
+                {
+                    pictures += 1;
+                }
+                waiting = rig.ask(PluginRequest::Picture { fx, full: false });
+            }
+        }
+    }
+    let (wall, cpu) = (started.elapsed(), worker_cpu() - cpu);
+    let rate = f64::from(pictures) / wall.as_secs_f64();
+    eprintln!(
+        "a 3 s drag: {rate:.1} new pictures a second at the client; the worker used {:.1} % of a core",
+        100.0 * cpu / wall.as_secs_f64()
+    );
+
+    // Still, but watched: the worker's cost of an editor that does not change.
+    let (still, cpu) = (Instant::now(), worker_cpu());
+    while still.elapsed() < Duration::from_secs(2) {
+        rig.block();
+        for (_, id, _) in stream.take() {
+            if id == waiting {
+                waiting = rig.ask(PluginRequest::Picture { fx, full: false });
+            }
+        }
+    }
+    eprintln!(
+        "a still editor, watched: the worker used {:.1} % of a core",
+        100.0 * (worker_cpu() - cpu) / still.elapsed().as_secs_f64()
+    );
+
+    // Single steps: the time from the input to the first picture that changed.
+    let mut delays = Vec::new();
+    for step in 0..20_i16 {
+        // Let the pictures of the last step pass.
+        let settle = Instant::now() + Duration::from_millis(150);
+        while Instant::now() < settle {
+            rig.block();
+            for (_, id, _) in stream.take() {
+                if id == waiting {
+                    waiting = rig.ask(PluginRequest::Picture { fx, full: false });
+                }
+            }
+        }
+        let sent = Instant::now();
+        let offset = if step % 2 == 0 { 15 } else { -15 };
+        let to = EditorInput::Move {
+            x: x - offset,
+            y: y + offset,
+        };
+        let _ = rig.ask(PluginRequest::Input(fx, to));
+        let deadline = sent + Duration::from_secs(1);
+        let delay = loop {
+            assert!(Instant::now() < deadline, "no picture of the step in 1 s");
+            rig.block();
+            let mut changed = false;
+            for (_, id, response) in stream.take() {
+                if id == waiting {
+                    changed |=
+                        matches!(response, Response::Picture(picture) if !picture.rects.is_empty());
+                    waiting = rig.ask(PluginRequest::Picture { fx, full: false });
+                }
+            }
+            if changed {
+                break sent.elapsed();
+            }
+        };
+        delays.push(delay);
+    }
+    rig.input(button(x + 15, y - 15, false));
+    // Open but not watched: the relay hangs up, and the worker pictures nothing.
+    let stopped = rig.ask(PluginRequest::StopPicture);
+    let _ = rig.answer(stopped);
+    let (unwatched, cpu) = (Instant::now(), worker_cpu());
+    while unwatched.elapsed() < Duration::from_secs(2) {
+        rig.block();
+    }
+    eprintln!(
+        "an open editor, not watched: the worker used {:.1} % of a core (audio too)",
+        100.0 * (worker_cpu() - cpu) / unwatched.elapsed().as_secs_f64()
+    );
+    delays.sort();
+    let (median, max) = (delays[delays.len() / 2], delays[delays.len() - 1]);
+    eprintln!("input to the picture that shows it: median {median:?}, max {max:?}");
+    let after = rig.report();
+    eprintln!("from the start: {start:?}\nafter: {after:?}");
+    assert_eq!(
+        (after.misses, after.fallbacks, after.replacements),
+        (start.misses, start.fallbacks, start.replacements),
+        "the streamed editor cost the rack blocks"
+    );
+    assert!(rate >= 25.0, "only {rate:.1} pictures a second");
+    assert!(
+        median < Duration::from_millis(50),
+        "late pictures: {median:?}"
     );
 }
 

@@ -553,14 +553,19 @@ fn fallback_rack_and_host_faults_show_on_page_slot_and_banners() {
         plugins: None,
     };
     fake.send_host(report);
-    let (mut ui, painted) = open_page(&fake);
+    let (mut ui, _) = open_page(&fake);
+    ui.ctx.enable_accesskit();
+    let painted = ui.frames(2);
     assert!(shows(&painted, "Fallback"));
     assert!(contains(&painted, "slot switch did not finish"));
-    assert!(contains(
-        &painted,
+    // The counters are the warning mark beside the state; where the
+    // window opens is in the title's description.
+    let described = |words: &str| (ui.described.iter()).any(|text| text.contains(words));
+    assert!(described(
         "2 misses · 1 faults · 1 fallbacks · 1 replacements"
     ));
-    assert!(contains(&painted, "VM screen in Setup"));
+    assert!(described("VM screen in Setup"));
+    assert!(!contains(&painted, "VM screen in Setup"), "no row says it");
     // The Strip screen keeps one notice row ("N more" lists the others);
     // another screen shows every banner.
     let painted = ui.open(Screen::Meters);

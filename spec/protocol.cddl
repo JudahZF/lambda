@@ -334,7 +334,7 @@ plugin-request = [0]                          ; Catalog: answer Plugins
                / [4, fx-id]                   ; CloseEditor: for every client; answer Done
                / [5, fx-id, bool]             ; Picture: the next picture of the window, true:
                                               ; every pixel; answer picture when it changed,
-                                              ; at most 30 a second; one per client at a time
+                                              ; at most 40 a second; one per client at a time
                / [6]                          ; StopPicture: a waiting Picture answers Done
                / [7, fx-id, editor-input]     ; Input: from the client that holds the window;
                                               ; else failed not-in-control

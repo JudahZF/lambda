@@ -24,8 +24,10 @@ use std::time::{Duration, Instant};
 use lambda_model::FxId;
 use lambda_protocol::{MAX_PICTURE_BYTES, Picture, PictureRect, PictureWindow, RequestId};
 
-/// The least time between two pictures for one client: 30 a second.
-pub(super) const PICTURE_INTERVAL: Duration = Duration::from_millis(33);
+/// The least time between two pictures for one client: 40 a second, above
+/// the 30 a second that a page needs, so a client that asks again at once
+/// gets at least 30.
+pub(super) const PICTURE_INTERVAL: Duration = Duration::from_millis(25);
 
 /// The tile edge, in pixels: the streamer's tile size.
 pub(super) const TILE: u16 = 64;

@@ -41,16 +41,16 @@ quanta-aes67 = { git = "ssh://git@origin.cursor.com/judahzf/quanta-aes67.git", r
 # Superposition's plug-in hosting: the rack lane, the banks, the supervisor and Wine (product
 # plan section 04). Revision fd55127 is on Superposition's branch `hidden-editor` (two commits on `main`:
 # hidden editor windows and their window-server pictures for the macOS editor stream); pin `main` again when it has it.
-sp-rack-lane = { git = "ssh://git@origin.cursor.com/judahzf/superposition.git", rev = "fd551276776a9eba7aa4d16668731707cfca8cea" }
-sp-shared-memory = { git = "ssh://git@origin.cursor.com/judahzf/superposition.git", rev = "fd551276776a9eba7aa4d16668731707cfca8cea" }
-sp-shared-memory-os = { git = "ssh://git@origin.cursor.com/judahzf/superposition.git", rev = "fd551276776a9eba7aa4d16668731707cfca8cea" }
-sp-supervisor = { git = "ssh://git@origin.cursor.com/judahzf/superposition.git", rev = "fd551276776a9eba7aa4d16668731707cfca8cea" }
-sp-protocol = { git = "ssh://git@origin.cursor.com/judahzf/superposition.git", rev = "fd551276776a9eba7aa4d16668731707cfca8cea" }
-sp-wine = { git = "ssh://git@origin.cursor.com/judahzf/superposition.git", rev = "fd551276776a9eba7aa4d16668731707cfca8cea" }
-sp-window-stream = { git = "ssh://git@origin.cursor.com/judahzf/superposition.git", rev = "fd551276776a9eba7aa4d16668731707cfca8cea" }
+sp-rack-lane = { git = "ssh://git@origin.cursor.com/judahzf/superposition.git", rev = "d58ea36548270317433f58c042865eeec2496dc6" }
+sp-shared-memory = { git = "ssh://git@origin.cursor.com/judahzf/superposition.git", rev = "d58ea36548270317433f58c042865eeec2496dc6" }
+sp-shared-memory-os = { git = "ssh://git@origin.cursor.com/judahzf/superposition.git", rev = "d58ea36548270317433f58c042865eeec2496dc6" }
+sp-supervisor = { git = "ssh://git@origin.cursor.com/judahzf/superposition.git", rev = "d58ea36548270317433f58c042865eeec2496dc6" }
+sp-protocol = { git = "ssh://git@origin.cursor.com/judahzf/superposition.git", rev = "d58ea36548270317433f58c042865eeec2496dc6" }
+sp-wine = { git = "ssh://git@origin.cursor.com/judahzf/superposition.git", rev = "d58ea36548270317433f58c042865eeec2496dc6" }
+sp-window-stream = { git = "ssh://git@origin.cursor.com/judahzf/superposition.git", rev = "d58ea36548270317433f58c042865eeec2496dc6" }
 # The Windows plug-in VM (plans/2026-11-06-windows-plugin-vm.html).
-sp-ivshmem = { git = "ssh://git@origin.cursor.com/judahzf/superposition.git", rev = "fd551276776a9eba7aa4d16668731707cfca8cea" }
-sp-vm-agent = { git = "ssh://git@origin.cursor.com/judahzf/superposition.git", rev = "fd551276776a9eba7aa4d16668731707cfca8cea" }
+sp-ivshmem = { git = "ssh://git@origin.cursor.com/judahzf/superposition.git", rev = "d58ea36548270317433f58c042865eeec2496dc6" }
+sp-vm-agent = { git = "ssh://git@origin.cursor.com/judahzf/superposition.git", rev = "d58ea36548270317433f58c042865eeec2496dc6" }
 # Tunnel. Revision 473102d is on Tunnel `main`: protected flows and the cycle-size fix.
 tunnel-types = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "473102d3a36e6f325aaca8cd69c78fef7b8b22f2" }
 tunnel-host = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "473102d3a36e6f325aaca8cd69c78fef7b8b22f2" }

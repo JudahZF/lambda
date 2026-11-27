@@ -29,6 +29,38 @@ fn strip_page(fake: &FakeLink, strip: StripRef) -> (Harness, Vec<Painted>) {
     (ui, painted)
 }
 
+/// Spec: an open insert card takes the whole width of the strip page, so
+/// the sends and the output do not show. The card's × closes it, and so
+/// does a second click on its block; then they show again.
+#[test]
+fn the_sends_and_the_output_show_only_while_no_insert_card_is_open() {
+    let fake = FakeLink::new(demo_show());
+    let (mut ui, painted) = strip_page(&fake, StripRef::Channel(KICK));
+    let cards = |painted: &[Painted]| shows(painted, "+ Add send") && shows(painted, "AFL");
+    assert!(cards(&painted), "the input: the sends and the output");
+
+    ui.click(find(&painted, "Comp").center());
+    let painted = ui.frames(2);
+    assert_eq!(ui.app.view_mut().insert, Some(1));
+    assert!(!shows(&painted, "+ Add send") && !shows(&painted, "AFL"));
+    let painted = ui.click_text("×");
+    assert_eq!(ui.app.view_mut().insert, None);
+    assert!(cards(&painted), "the × closed the card");
+
+    let comp = find(&painted, "Comp").center();
+    ui.click(comp);
+    // More than egui's double-click time: two clicks, not a double-click.
+    let painted = ui.frames(40);
+    assert!(!cards(&painted));
+    ui.click(find(&painted, "Comp").center());
+    let painted = ui.frames(2);
+    assert_eq!(ui.app.view_mut().insert, None);
+    assert!(
+        cards(&painted),
+        "a second click on the block closed the card"
+    );
+}
+
 /// A secondary click at `pos`, then frames.
 fn secondary_click(ui: &mut Harness, pos: Pos2) -> Vec<Painted> {
     let button = |pressed| Event::PointerButton {
@@ -574,14 +606,16 @@ fn a_drag_onto_an_fx_swaps_and_a_short_one_is_a_tap() {
     let fake = FakeLink::new(show);
     let (mut ui, painted) = strip_page(&fake, StripRef::Channel(KICK));
     let comp = find(&painted, "Comp").center();
-    let gate = find(&painted, "Gate").center();
 
     let before = transactions(&fake);
     ui.drag(comp, comp + Vec2::new(3.0, 0.0), 2, false);
-    ui.frames(2);
+    // The open card takes the page's width, so the blocks move.
+    let painted = ui.frames(2);
     assert_eq!(transactions(&fake), before, "a tap moves nothing");
     assert_eq!(ui.app.view_mut().insert, Some(1), "a tap selects");
 
+    let comp = find(&painted, "Comp").center();
+    let gate = find(&painted, "Gate").center();
     ui.drag(comp, gate, 8, true);
     find(&ui.frames(1), "Swap");
     ui.release(gate);

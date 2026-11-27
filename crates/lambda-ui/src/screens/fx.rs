@@ -21,9 +21,10 @@
 //! to the room that its controls leave, so nothing scrolls on a laptop or
 //! a tablet; on a phone the view stacks and the page scrolls.
 //!
-//! Every view starts with the same row: Bypass, Disable, Library (presets)
-//! and Remove, which needs a second click; a kind that takes a side-chain
-//! key adds its Key source and Listen. A control or a handle sends the
+//! Every view starts with the same title row ([`header`]): the name, then
+//! Bypass, Disable, Library (presets) and Remove, which needs a second
+//! click; a kind that takes a side-chain key adds its Key source and
+//! Listen, a plug-in its meters. A control or a handle sends the
 //! same parameter set; a drag in progress shows over the show's value. In
 //! touch mode the control touched last comes to a tall touch-and-slide
 //! fader beside the meters ([`rotary::slide`]).
@@ -59,7 +60,7 @@ use crate::app::{Armed, Cx, Overlay};
 use crate::meters::{FLOOR_DB, Peak};
 use crate::mirror::Watch;
 use crate::scale::Scale;
-use crate::screens::{library, plugin};
+use crate::screens::{editor, library, plugin};
 use crate::theme::graph::Graph;
 use crate::theme::rotary::{self, Knob};
 use crate::theme::widgets::{
@@ -68,8 +69,10 @@ use crate::theme::widgets::{
 };
 use crate::theme::{Density, LINE, Role, Token, space};
 
-/// The width of the meter rows of a plug-in page.
-const METERS: f32 = 480.0;
+/// The bar width of a plug-in's meter in its title row.
+const PLUGIN_METER: f32 = 56.0;
+/// The reading width of a plug-in's meter in its title row: `-12.0`.
+const PLUGIN_READING: f32 = 40.0;
 /// The space between two rows of controls, and between a control row and
 /// what is over it.
 const ROW_GAP: f32 = space::S8;
@@ -91,17 +94,16 @@ const SHORT_CHOICE: usize = 6;
 /// it (a phone) the view stacks.
 pub const STACK: f32 = 520.0;
 
-/// The view of one instance, with Bypass, Remove and every parameter.
-/// When the engine does not run the kind (not `running`), only Remove
-/// works. Returns true when the operator confirms the removal.
-pub fn panel(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, running: bool) -> bool {
+/// The view of one instance under its title row ([`header`]): every
+/// parameter. When the engine does not run the kind (not `running`), the
+/// controls are read-only.
+pub(super) fn body(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, running: bool) {
     let editable = cx.online && running;
-    let remove = header(ui, cx, fx, editable);
     if !running {
         let values = values(ui, fx);
         let groups = groups(fx.kind.params().iter(), None);
         flow(ui, cx, &Controls::new(ui, fx, &values, false), &groups);
-        return remove;
+        return;
     }
     // An EQ's analyser reads the signal into the insert and out of it;
     // off, it asks the engine for nothing.
@@ -113,7 +115,6 @@ pub fn panel(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, running: bool) -> bo
     cx.mirror.watch(Watch { fx: fx.id, spectra });
     match fx.kind.family() {
         FxFamily::Plugin => {
-            meter_rows(ui, cx, fx);
             if let Some(data) = &fx.plugin {
                 plugin::page(ui, cx, fx, data, editable);
             }
@@ -133,7 +134,6 @@ pub fn panel(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, running: bool) -> bo
             }
         }
     }
-    remove
 }
 
 /// The graph that a view drew last for `fx`, where it has one: `part` 0
@@ -148,17 +148,31 @@ fn keep_graph(ui: &Ui, fx: FxId, part: u8, graph: Graph) {
     ui.data_mut(|data| data.insert_temp(Id::new(("fx-graph", fx, part)), graph));
 }
 
-/// The first row of every view: Bypass, Disable (a transaction, which the
-/// engine admits or refuses), Library (the presets of the kind,
-/// [`library::fx_library`]), Remove (two steps); for a kind that takes a
-/// side-chain key, its source and Listen ([`dynamics::key_source`]); for a
-/// kind with bands, the choice of the band that the controls show.
-fn header(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool) -> bool {
+/// The title row of every view ([`editor::card_title`]): after the name,
+/// Bypass, Disable (a transaction, which the engine admits or refuses),
+/// Library (the presets of the kind, [`library::fx_library`]), Remove (two
+/// steps); for a kind that takes a side-chain key, its source and Listen
+/// ([`dynamics::key_source`]); for a kind with bands, the choice of the
+/// band that the controls show; for a plug-in, its meters
+/// ([`plugin_meters`]). A plug-in's vendor, version and platform are the
+/// name's hover text, and its rack's fault counts a warning mark beside
+/// the state. The row wraps in a narrow card. Returns true when the
+/// operator confirms the removal.
+pub(super) fn header(
+    ui: &mut Ui,
+    cx: &mut Cx<'_>,
+    fx: &FxInstance,
+    running: bool,
+    mut title: editor::CardTitle<'_>,
+) -> bool {
+    let editable = cx.online && running;
+    if let Some(data) = &fx.plugin {
+        title.about = Some(plugin::about(cx, fx.id, data));
+        title.warning = (cx.mirror.rack(fx.id)).and_then(plugin::rack_counters_text);
+    }
     let mut remove = false;
     let mut key = None;
-    // The row wraps in a narrow popout, so it never runs past its edge.
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(space::S8, space::S4);
+    editor::card_title(ui, cx, &title, |ui, cx| {
         if toggle(ui, "Bypass", editable, fx.bypass, Token::Info, None)
             .on_hover_text("The FX stays in the chain and keeps its latency")
             .clicked()
@@ -226,35 +240,43 @@ fn header(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool) -> bool
                 ui.data_mut(|data| data.insert_temp(analyser_id(fx.id), !on));
             }
         }
-        // The band that the view's controls show: also a click on its
-        // node or region of the graph.
         let parts = part_count(fx.kind);
         if parts >= 2 {
             ui.add_space(space::S16);
-            let (label, _) = ui
-                .allocate_exact_size(Vec2::new(34.0, Density::of(ui.ctx()).row()), Sense::hover());
-            paint_text(
-                ui,
-                label.left_center(),
-                Align2::LEFT_CENTER,
-                "Band",
-                Role::Body,
-                Token::Dim,
-                label.width(),
-            );
-            let labels = part_labels(fx.kind, parts);
-            let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
-            let selected = selected_part(ui, fx.id, parts);
-            if let Some(part) = choice(ui, &labels, Some(selected), true) {
-                select_part(ui, fx.id, part);
-            }
+            band_choice(ui, fx, parts);
+        }
+        if fx.kind == FxKind::Plugin {
+            ui.add_space(space::S16);
+            plugin_meters(ui, cx, fx);
         }
     });
     if let Some(anchor) = key {
         dynamics::key_after(ui, cx, fx, editable, anchor);
     }
-    ui.add_space(ROW_GAP);
     remove
+}
+
+/// `Band` and the choice of the band of `fx` (of `parts`) that the view's
+/// controls show. A click on a band's node or region of the graph sets it
+/// too.
+fn band_choice(ui: &mut Ui, fx: &FxInstance, parts: usize) {
+    let (label, _) =
+        ui.allocate_exact_size(Vec2::new(34.0, Density::of(ui.ctx()).row()), Sense::hover());
+    paint_text(
+        ui,
+        label.left_center(),
+        Align2::LEFT_CENTER,
+        "Band",
+        Role::Body,
+        Token::Dim,
+        label.width(),
+    );
+    let labels = part_labels(fx.kind, parts);
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let selected = selected_part(ui, fx.id, parts);
+    if let Some(part) = choice(ui, &labels, Some(selected), true) {
+        select_part(ui, fx.id, part);
+    }
 }
 
 /// True for a kind whose view has an analyser: the EQ and graphic EQ
@@ -277,26 +299,66 @@ fn analyser_on(ui: &Ui, fx: &FxInstance) -> bool {
             .unwrap_or(true)
 }
 
-/// The meter rows of a plug-in, `METERS` wide: its input and output
-/// peaks when the engine sends them, and the gain reduction of a kind
-/// that reports it.
-fn meter_rows(ui: &mut Ui, cx: &Cx<'_>, fx: &FxInstance) {
-    let width = ui.available_width().min(METERS);
+/// The meters of a plug-in in its title row, one compact meter each: `In`
+/// and `Out` (the peaks of each channel, when the engine sends them), and
+/// `GR` for a kind that reports a gain reduction. Each has its reading at
+/// its right and its whole name on hover.
+fn plugin_meters(ui: &mut Ui, cx: &Cx<'_>, fx: &FxInstance) {
     let levels = cx.mirror.fx_levels(fx.id);
+    let height = Density::of(ui.ctx()).row();
+    let meter = |ui: &mut Ui, name: &str, whole: &str, reading: String| {
+        let size = Vec2::new(
+            galley(ui, name, Role::Label, Token::Dim, f32::INFINITY)
+                .size()
+                .x
+                + space::S4
+                + PLUGIN_METER
+                + space::S4
+                + PLUGIN_READING,
+            height,
+        );
+        let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+        let label = paint_text(
+            ui,
+            rect.left_center(),
+            Align2::LEFT_CENTER,
+            name,
+            Role::Label,
+            Token::Dim,
+            rect.width(),
+        );
+        paint_text(
+            ui,
+            rect.right_center(),
+            Align2::RIGHT_CENTER,
+            &reading,
+            Role::Mono,
+            Token::Text,
+            PLUGIN_READING,
+        );
+        response
+            .on_hover_text(format!("{whole}: {reading}"))
+            .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, whole));
+        Rect::from_min_size(
+            Pos2::new(label.right() + space::S4, rect.center().y - 3.0),
+            Vec2::new(PLUGIN_METER, 6.0),
+        )
+    };
     let input = levels.map(|levels| levels.input.as_slice());
     let output = levels.map(|levels| levels.output.as_slice());
     if let Some(input) = input.filter(|peaks| !peaks.is_empty()) {
-        peak_row(ui, cx, "Input", input, width);
+        let bar = meter(ui, "In", "Input level", short_level(highest(cx, input)));
+        horizontal_meter(ui, bar, input, cx.now, cx.online);
     }
     if fx.kind.reports_gain_reduction() {
         let db = reduction(cx, fx);
-        let (bar, _) = meter_row(ui, "Gain reduction", &format!("{db:.1} dB"), width);
+        let bar = meter(ui, "GR", "Gain reduction", format!("{db:.1}"));
         reduction_meter(ui, bar, db);
     }
     if let Some(output) = output.filter(|peaks| !peaks.is_empty()) {
-        peak_row(ui, cx, "Output", output, width);
+        let bar = meter(ui, "Out", "Output level", short_level(highest(cx, output)));
+        horizontal_meter(ui, bar, output, cx.now, cx.online);
     }
-    ui.add_space(space::S4);
 }
 
 /// The gain reduction of `fx` now, in positive dB.
@@ -304,18 +366,6 @@ fn reduction(cx: &Cx<'_>, fx: &FxInstance) -> f32 {
     cx.mirror
         .reduction(fx.id)
         .map_or(0.0, |peak| peak.level(cx.now).max(0.0))
-}
-
-/// A meter row of the peaks of each channel and the highest reading.
-fn peak_row(ui: &mut Ui, cx: &Cx<'_>, name: &str, peaks: &[Peak], width: f32) {
-    let (bar, _) = meter_row(ui, name, &level_text(highest(cx, peaks)), width);
-    horizontal_meter(
-        ui,
-        bar.shrink2(Vec2::new(0.0, 1.0)),
-        peaks,
-        cx.now,
-        cx.online,
-    );
 }
 
 /// The highest level of `peaks` now.
@@ -333,37 +383,6 @@ fn level_text(db: f32) -> String {
     } else {
         format!("{db:.1} dB")
     }
-}
-
-/// One meter row: `name` at the left, `reading` at the right. Returns the
-/// bar between them and the row.
-fn meter_row(ui: &mut Ui, name: &str, reading: &str, width: f32) -> (Rect, Rect) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, LINE + space::S4), Sense::hover());
-    let label = Rect::from_min_size(rect.min, Vec2::new(96.0, rect.height()));
-    paint_text(
-        ui,
-        label.left_center(),
-        Align2::LEFT_CENTER,
-        name,
-        Role::Body,
-        Token::Dim,
-        label.width(),
-    );
-    let right = Rect::from_min_max(Pos2::new(rect.right() - 64.0, rect.top()), rect.max);
-    paint_text(
-        ui,
-        right.right_center(),
-        Align2::RIGHT_CENTER,
-        reading,
-        Role::Mono,
-        Token::Text,
-        right.width(),
-    );
-    let bar = Rect::from_min_max(
-        Pos2::new(label.right() + space::S4, rect.top() + space::S6),
-        Pos2::new(right.left() - space::S8, rect.bottom() - space::S6),
-    );
-    (bar, rect)
 }
 
 /// The width of the meter column of `fx` ([`meter_column`]): the meters,

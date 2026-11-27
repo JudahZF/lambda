@@ -19,11 +19,12 @@
 //! the plug-in has one, "Open editor" opens the plug-in's own window on the
 //! engine's screen; while it is open, "Show editor" brings it to the front
 //! and "Close editor" closes it. When the engine streams editors
-//! (`EditorMode::Stream`), the page head has "Editor | Parameters": the
-//! editor tab docks the plug-in's window in the page ([`editor`]), with
-//! the touch-and-slide fader under it; "Close editor" closes it for every
-//! client, and leaving the page only stops the picture. Values changed in
-//! the window come back as show values.
+//! (`EditorMode::Stream`), the insert card docks the plug-in's window
+//! ([`editor`]), with the touch-and-slide fader under it: the card opens
+//! the editor when it opens and closes it when it closes
+//! ([`follow_card`]); leaving the page only stops the picture. The insert
+//! menu's "Parameters" shows the parameter page in place of the editor.
+//! Values changed in the window come back as show values.
 //!
 //! The show keeps a plug-in's state only when a client asks: "Store state
 //! in show" sends `PluginRequest::State`, and the engine commits the saved
@@ -38,8 +39,9 @@
 //! no stored cost.
 //!
 //! The host chooses where each rack runs. The host report gives it, and the
-//! page says it; an insert whose rack runs nowhere shows the state "No
-//! runtime" (`SlotState::NoRuntime`).
+//! card title says it on hover ([`about`]); an insert whose rack runs
+//! nowhere shows the state "No runtime" (`SlotState::NoRuntime`) and a
+//! warning on the page.
 //!
 //! [`Mirror::plugin`]: crate::mirror::Mirror::plugin
 
@@ -60,7 +62,7 @@ use crate::app::{Armed, Command, Cx};
 use crate::picture::Shown;
 use crate::scale::{Curve, Format, Scale};
 use crate::theme::widgets::{
-    ButtonKind, action, button, note, number, paint_text, slider, tabs, text, toggle_at, two_step,
+    ButtonKind, action, button, note, number, paint_text, slider, text, toggle_at, two_step,
 };
 
 mod editor;
@@ -94,8 +96,17 @@ pub struct PluginView {
     pub live_params: HashMap<FxId, bool>,
     /// The instance whose editor the engine refused to open last.
     pub refused: Option<FxId>,
-    /// True when a streamed editor's page shows its parameter list.
+    /// True when a streamed editor's card shows its parameter list in
+    /// place of the editor (the insert menu's "Parameters").
     pub parameters: bool,
+    /// The plug-in of the open insert card on the strip page, as the last
+    /// frame saw it ([`follow_card`]).
+    card: Option<FxId>,
+    /// True until the card of `card` has opened its editor once.
+    fresh: bool,
+    /// The plug-in whose streamed editor this client opened from a card,
+    /// or holds: the card closes it when it closes.
+    opened: Option<FxId>,
     /// The parameter touched last of each instance: in its window or on a
     /// slider of the page.
     touched: HashMap<FxId, PluginParamId>,
@@ -314,7 +325,7 @@ pub fn rack_state_text(rack: &RackReport) -> Option<(String, Token)> {
 }
 
 /// The non-zero fault and recovery counters of a rack, as one compact line.
-fn rack_counters_text(rack: &RackReport) -> Option<String> {
+pub(super) fn rack_counters_text(rack: &RackReport) -> Option<String> {
     let mut parts = Vec::new();
     if rack.misses > 0 {
         parts.push(format!("{} misses", rack.misses));
@@ -576,36 +587,63 @@ fn with_unit(text: &str, unit: &str) -> String {
     }
 }
 
-/// The page of a plug-in instance: the plug-in, then its streamed editor
-/// or its generic parameters. A placeholder (not `editable`) does not
-/// change.
-pub fn page(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, data: &PluginFx, editable: bool) {
-    text(ui, data.plugin.name.clone(), Role::Body, Token::Text);
-    text(ui, plugin_detail(&data.plugin), Role::Body, Token::Dim);
-    if let Some(rack) = cx.mirror.rack(fx.id) {
-        let token = match rack.runtime {
-            RuntimeKind::None(_) => Token::Warn,
-            RuntimeKind::Linux | RuntimeKind::Vm => Token::Dim,
-        };
-        text(ui, runtime_text(rack.runtime), Role::Body, token);
+/// What the card title of plug-in `fx` says on hover: vendor, version and
+/// platform, and where its rack runs.
+pub(super) fn about(cx: &Cx<'_>, fx: FxId, data: &PluginFx) -> String {
+    let mut words = plugin_detail(&data.plugin);
+    if let Some(rack) = cx.mirror.rack(fx) {
+        words.push_str(". ");
+        words.push_str(&runtime_text(rack.runtime));
         if rack.runtime == RuntimeKind::Vm {
-            text(
-                ui,
-                "Its window opens on the VM screen in Setup.",
-                Role::Body,
-                Token::Dim,
-            );
-        }
-        if !matches!(rack.runtime, RuntimeKind::None(_))
-            && let Some((line, token)) = rack_state_text(rack)
-        {
-            note(ui, &line, token);
-        }
-        if let Some(counters) = rack_counters_text(rack) {
-            text(ui, counters, Role::Body, Token::Warn);
+            words.push_str(" Its window opens on the VM screen in Setup.");
         }
     }
-    ui.add_space(space::S8);
+    words
+}
+
+/// The streamed editor follows the strip page's insert card: `card` is the
+/// plug-in of the open card, if any. When the card closes or shows another
+/// insert, the editor that this client opened or holds from the card
+/// closes; the next card opens its plug-in's editor ([`streamed`]). Leaving
+/// the strip page keeps the card, so the editor stays open.
+pub(super) fn follow_card(cx: &mut Cx<'_>, card: Option<FxId>) {
+    if cx.view.plugins.card == card {
+        return;
+    }
+    cx.view.plugins.card = card;
+    cx.view.plugins.fresh = true;
+    let Some(old) = cx.view.plugins.opened.take() else {
+        return;
+    };
+    // Another client took it over: it is that client's now.
+    let other = (cx.mirror.picture()).is_some_and(|picture| {
+        picture.shown == Shown::Editor(old) && picture.editor().is_some() && !picture.control
+    });
+    let open = (cx.mirror.plugin(old)).is_some_and(|live| {
+        matches!(
+            live.editor,
+            EditorState::Open | EditorState::OnScreen | EditorState::Opening
+        )
+    });
+    if open && !other && cx.online {
+        (cx.view.plugins).ask(PluginRequest::CloseEditor(old), &mut cx.commands);
+    }
+}
+
+/// The page of a plug-in instance under its card's title row: a note when
+/// its rack does not run normally, then its streamed editor or its generic
+/// parameters. A placeholder (not `editable`) does not change.
+pub fn page(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, data: &PluginFx, editable: bool) {
+    if let Some(rack) = cx.mirror.rack(fx.id) {
+        let line = match rack.runtime {
+            RuntimeKind::None(_) => Some((runtime_text(rack.runtime), Token::Warn)),
+            RuntimeKind::Linux | RuntimeKind::Vm => rack_state_text(rack),
+        };
+        if let Some((line, token)) = line {
+            note(ui, &line, token);
+            ui.add_space(space::S8);
+        }
+    }
     let state = (cx.mirror.plugin(fx.id))
         .map(|live| live.editor.clone())
         .filter(|state| *state != EditorState::None);
@@ -622,77 +660,93 @@ pub fn page(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, data: &PluginFx, edit
     }
 }
 
-/// The page of a plug-in whose editor the engine streams: "Editor |
-/// Parameters", the editor buttons, then the docked editor and the
-/// touch-and-slide fader, or the parameters. A failed open, an editor that
-/// the stream cannot picture (open on the engine's screen), or one whose
-/// first picture does not come in [`editor::PICTURE_WAIT`], shows why and
-/// the parameters. "Take over" shows only while a picture says that another
-/// client holds the editor.
+/// One button that asks the engine to open the editor of `fx` (or, while
+/// it is open, to give it to this client, or to bring it to the front on
+/// the engine's screen). The card then closes it when it closes.
+fn open_button(ui: &mut Ui, cx: &mut Cx<'_>, fx: FxId, label: &str) {
+    if button(ui, label, ButtonKind::Outline, cx.online)
+        .on_hover_text("The plug-in's own window")
+        .clicked()
+    {
+        (cx.view.plugins).ask(PluginRequest::OpenEditor(fx), &mut cx.commands);
+        cx.view.plugins.opened = Some(fx);
+    }
+}
+
+/// The page of a plug-in whose editor the engine streams: the docked
+/// editor and the touch-and-slide fader, or the parameters when the insert
+/// menu's "Parameters" is on. The card opens the editor once when it opens
+/// ([`follow_card`]). A failed open, an editor that the stream cannot
+/// picture (open on the engine's screen), or one whose first picture does
+/// not come in [`editor::PICTURE_WAIT`], shows why and the parameters.
+/// "Take over" shows only while a picture says that another client holds
+/// the editor.
 fn streamed(ui: &mut Ui, cx: &mut Cx<'_>, fx: FxId, data: &PluginFx, state: &EditorState) {
     // Only a picture says who holds the editor: without one, there is
     // nothing to take over.
-    let held_elsewhere = (cx.mirror.picture()).is_some_and(|picture| {
-        picture.shown == Shown::Editor(fx) && picture.editor().is_some() && !picture.control
-    });
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = space::S8;
-        let selected = usize::from(cx.view.plugins.parameters);
-        if let Some(tab) = tabs(ui, &["Editor", "Parameters"], selected) {
-            cx.view.plugins.parameters = tab == 1;
-        }
-        ui.add_space(space::S8);
-        let open = match state {
-            EditorState::Open if held_elsewhere => Some(("Take over", true)),
-            EditorState::Open => None,
-            EditorState::OnScreen => Some(("Show editor", true)),
-            EditorState::Opening => Some(("Opening editor…", false)),
-            _ => Some(("Open editor", true)),
-        };
-        if let Some((label, ready)) = open
-            && button(ui, label, ButtonKind::Primary, ready && cx.online)
-                .on_hover_text("The plug-in's own window, in this page")
-                .clicked()
-        {
+    let held = (cx.mirror.picture())
+        .filter(|picture| picture.shown == Shown::Editor(fx) && picture.editor().is_some())
+        .map(|picture| picture.control);
+    if held == Some(true) {
+        cx.view.plugins.opened = Some(fx);
+    }
+    if cx.view.plugins.card == Some(fx) && cx.view.plugins.fresh {
+        cx.view.plugins.fresh = false;
+        if matches!(state, EditorState::Closed | EditorState::Failed(_)) && cx.online {
             (cx.view.plugins).ask(PluginRequest::OpenEditor(fx), &mut cx.commands);
+            cx.view.plugins.opened = Some(fx);
         }
-        if matches!(state, EditorState::Open | EditorState::OnScreen)
-            && button(ui, "Close editor", ButtonKind::Outline, cx.online)
-                .on_hover_text("Closes the window for every client")
-                .clicked()
-        {
-            (cx.view.plugins).ask(PluginRequest::CloseEditor(fx), &mut cx.commands);
-        }
-    });
-    ui.add_space(space::S8);
+    }
     if cx.view.plugins.refused == Some(fx) {
         note(ui, "The engine did not open the window.", Token::Warn);
     }
     state_refusal(ui, cx, fx);
+    if cx.view.plugins.parameters {
+        if button(ui, "Show the editor", ButtonKind::Outline, true)
+            .on_hover_text("The plug-in's own window in this card, in place of the parameters")
+            .clicked()
+        {
+            cx.view.plugins.parameters = false;
+        }
+        ui.add_space(space::S8);
+        let instance = cx.mirror.show().and_then(|show| show.fx(fx).ok()).cloned();
+        if let Some(instance) = instance {
+            parameters(ui, cx, &instance, data, true);
+        }
+        return;
+    }
     // A failed open, or an editor that the stream cannot picture: why, and
     // the parameters.
     let reason = match state {
-        EditorState::Failed(reason) => Some(reason.as_str()),
-        EditorState::OnScreen => Some(
+        EditorState::Failed(reason) => Some((reason.as_str(), "Open editor")),
+        EditorState::OnScreen => Some((
             "The engine got only a blank picture of this editor, so it cannot send it here. \
              It is open on the engine's screen.",
-        ),
+            "Show editor",
+        )),
         _ => None,
     };
-    if let Some(reason) = reason {
+    if let Some((reason, label)) = reason {
         note(ui, reason, Token::Warn);
+        open_button(ui, cx, fx, label);
         ui.add_space(space::S8);
         if let Some(params) = parameter_list(ui, cx, fx) {
             rows(ui, cx, fx, data, &params, true);
         }
         return;
     }
-    if cx.view.plugins.parameters {
-        let instance = cx.mirror.show().and_then(|show| show.fx(fx).ok()).cloned();
-        if let Some(instance) = instance {
-            parameters(ui, cx, &instance, data, true);
-        }
-        return;
+    if held == Some(false) && *state == EditorState::Open {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = space::S8;
+            text(
+                ui,
+                "Another client holds this editor.",
+                Role::Body,
+                Token::Dim,
+            );
+            open_button(ui, cx, fx, "Take over");
+        });
+        ui.add_space(space::S4);
     }
     match state {
         EditorState::Open => match editor::docked(ui, cx, Shown::Editor(fx)) {
@@ -707,8 +761,8 @@ fn streamed(ui: &mut Ui, cx: &mut Cx<'_>, fx: FxId, data: &PluginFx, state: &Edi
                 note(
                     ui,
                     &format!(
-                        "The engine sent no picture of the editor in {} s. Close the editor and \
-                         open it again; meanwhile, its parameters are here.",
+                        "The engine sent no picture of the editor in {} s. Close this insert \
+                         and open it again; meanwhile, its parameters are here.",
                         editor::PICTURE_WAIT
                     ),
                     Token::Warn,
@@ -720,12 +774,13 @@ fn streamed(ui: &mut Ui, cx: &mut Cx<'_>, fx: FxId, data: &PluginFx, state: &Edi
             }
         },
         EditorState::Opening => text(ui, "Opening the plug-in's window…", Role::Body, Token::Dim),
-        _ => text(
-            ui,
-            "The editor is closed. Open it to work the plug-in's own controls here.",
-            Role::Body,
-            Token::Dim,
-        ),
+        _ => {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = space::S8;
+                text(ui, "The editor is closed.", Role::Body, Token::Dim);
+                open_button(ui, cx, fx, "Open editor");
+            });
+        }
     }
 }
 

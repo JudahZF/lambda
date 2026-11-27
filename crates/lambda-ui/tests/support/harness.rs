@@ -32,6 +32,9 @@ pub struct Harness {
     /// AccessKit on (`ctx.enable_accesskit()`): their role, label and
     /// rectangle (for a control that takes a finger around it, that area).
     pub widgets: Vec<(egui::accesskit::Role, String, Rect)>,
+    /// The accessible descriptions of the last frame, while the context
+    /// has AccessKit on.
+    pub described: Vec<String>,
     /// The part of each shape of the last frame that its clip lets show:
     /// what the operator sees, not what a scroll area or a panel hides.
     pub shown: Vec<Rect>,
@@ -72,6 +75,7 @@ impl Harness {
             dropped: Vec::new(),
             size: Vec2::new(1600.0, 920.0),
             widgets: Vec::new(),
+            described: Vec::new(),
             shown: Vec::new(),
             boxes: Vec::new(),
             cut: Vec::new(),
@@ -137,6 +141,9 @@ impl Harness {
             }
         }
         if let Some(update) = &output.platform_output.accesskit_update {
+            self.described = (update.nodes.iter())
+                .filter_map(|(_, node)| node.description().map(str::to_owned))
+                .collect();
             self.widgets = (update.nodes.iter())
                 .filter(|(_, node)| !node.is_disabled())
                 .filter_map(|(_, node)| {

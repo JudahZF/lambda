@@ -138,9 +138,9 @@ Touch sizes:
   button at least 44 px), then Main and Cue, which jump to the page that
   holds them, and "+ Add…".
 - In touch mode the strip page shows the used insert blocks, the first
-  free one and the selected one, as the mixer folds its slots. While an
-  insert page is open on a tablet, the sends card folds behind "Sends N"
-  at the header's right, and a wide effect view puts its graph (EQ) or
+  free one and the selected one, as the mixer folds its slots. An open
+  insert card takes the page's width, as with a mouse (§5), and a wide
+  effect view puts its graph (EQ) or
   curve and meters (dynamics) at the left and the controls at the right,
   so a band's Shape, Frequency, Gain and Q, or a compressor's threshold,
   ratio, attack, release and gain reduction, show without a scroll. A
@@ -1104,8 +1104,9 @@ Then, on a channel, the preamp part (`screens/preamp.rs`; architecture
 or B, the one in use; a stereo channel, the preamp of each side when the
 two sides have different preamps, `Preamp L` and `Preamp R`): the host report
 says which inputs each known target feeds, a driver preamp's link names
-them too, and the show holds at most one preamp per target. With none it
-reads "Preamp  Digital trim only". A driver preamp that the host does not
+them too, and the show holds at most one preamp per target. With none
+there is no preamp part: the channel has only its digital trim, which the
+input block shows. A driver preamp that the host does not
 report stays in the show and reads why, in warn, after its name
 (`ah-dt · 1234 · In 3`, or with the driver's title once the driver is
 installed): "Driver ah-dt is not installed", "Driver ah-dt is off" (also
@@ -1178,10 +1179,9 @@ when the device does not answer, `Offline`, the show's values in the
 faint token, and a note that the show keeps them. Each change is one
 `SetPreamp` edit, one for each linked preamp.
 
-The block row follows the signal: the input block (trim, polarity and
-alignment of a channel; preset, inputs and the count of sources of a bus),
-then the
-eight insert blocks. An insert block shows the FX name and its gain
+The block row follows the signal, with no labels over it: the input block
+(trim, polarity and alignment of a channel; preset, inputs and the count of
+sources of a bus), then the eight insert blocks. An insert block shows the FX name and its gain
 reduction or state. A block 72 px wide inside or more with an EQ, graphic
 EQ or dynamics FX draws its small curve between the position and a last
 row of the name and the reading (`GR 3.2`); only an FX that is Ready has
@@ -1191,6 +1191,16 @@ the drag (§5.3).
 
 The selected block opens in a popout under the row, with a caret that
 points at it. `View::insert` selects the block: `None` is the input. The
+input popout has the sends card and the output card at its right. An
+insert's popout is a card that takes the whole width and height under the
+blocks: the sends and output cards do not show while it is open. Its title
+row ends in "×", which closes the card (`View::insert` becomes `None`, the
+input popout), so the sends and the output show again; a second click on
+the open card's block does the same (the second click of a double-click
+does not). The title row of an insert card: the FX's name, `Insert 5 ·
+Ch 1` in the dim token, then the FX's own actions (§5.1), and at the right
+the state (dot and word) and "×"; the row wraps where the card is narrow.
+A hairline is under it. The
 input popout of a channel has the source, trim, polarity, the delay unit
 and alignment; a stereo channel also has its stereo mode (L/R, R/L, Mono,
 L/L, R/R, M/S, one lit) and its width (0 to 100 %), between polarity and
@@ -1254,9 +1264,17 @@ temperature are session state: a new run starts at ms and 20 °C. An insert
 popout has the FX state and the effect view of the FX (§5.1). An
 empty insert's popout offers Add FX. A plug-in insert's tile, block and
 popout title show the plug-in's name, not "Plug-in"; a long name ends in
-an ellipsis. A plug-in's page (`screens/plugin.rs`) has, in order:
+an ellipsis. A plug-in's card title has no row of facts under it: the
+name's hover text and accessible description give vendor, version and
+platform and where its rack runs (`FabFilter 4.0.1.0 · Native. Runs on the
+engine's machine.`, and for the VM, that its window opens on the VM screen
+in Setup); while the rack has counted misses, faults, fallbacks or
+replacements, a small warning mark `!` stands before the state, with the
+counts as its hover text and description (`1 misses · 1 replacements`).
+The rack's warnings stay on the page: a rack that does not run, and one
+that starts, recovers or plays its fallback. A plug-in's page
+(`screens/plugin.rs`) has, in order:
 
-- the plug-in's name, then vendor, version and platform in the dim token;
 - when the engine shows editors on its screen (`EditorMode::Screen`: a
   macOS engine whose window stream did not start) and the plug-in has one, "Open editor" (the primary button of the
   page); while the window is open, "Show editor" (to the front) and "Close
@@ -1311,38 +1329,47 @@ an ellipsis. A plug-in's page (`screens/plugin.rs`) has, in order:
 **Streamed editor** (`EditorMode::Stream`, Linux and macOS;
 `screens/plugin/editor.rs`). On macOS the plug-in's window stays off the
 engine's desktop while it streams.
-When the plug-in has an editor, the page head has the two-way tabs
-"Editor | Parameters" and the editor buttons: "Open editor" while the
-window is closed (also "Opening editor…", not active, while it opens),
-"Take over" while it is open and another client holds it, and "Close
-editor", which closes it for every client. The Parameters tab is the page
-above (reserve, latency, Store state, the rows). The Editor tab:
+The card has no tabs and no editor buttons: it shows the plug-in's
+editor. When the card opens on a plug-in whose editor is closed (or whose
+last open failed), it asks the engine to open it (`PluginRequest::
+OpenEditor`), once for each opening of the card. When the card closes or
+shows another insert, it closes the editor that this client opened or
+holds (`CloseEditor`); an editor that another client took over stays open.
+Leaving the page keeps the card, so the editor stays open; the next
+opening of the same card does not open it again. The insert menu's
+"Parameters" (§5.3) shows the page above (reserve, latency, Store state,
+the rows) in place of the editor, under "Show the editor", which goes
+back. The card:
 
-- *Open*: the plug-in's own window, docked and centred in the page. One
+- *Open*: the plug-in's own window, docked and centred in the card. One
   window pixel is `floor(pixels per point)` screen pixels, at least 1, so
   the picture stays sharp: at 1:1 on a normal display, at 2:1 on a 2× one
-  (nearest filtering); a page that is too narrow or short scales it down
-  to fit (linear filtering), never up past that. Pop-ups (menus,
+  (nearest filtering). A card that is too narrow or too short for that
+  scales it down (linear filtering) to the card's width and to the height
+  under the title row less the touch-and-slide fader, never up past that:
+  the picture is never cut and the card does not scroll. Pop-ups (menus,
   drop-downs) draw over it at their place, at the same scale, and may reach
   past it. Under it, the touch-and-slide fader. While another client holds
-  the editor, a dim line says so, the picture takes no input, and "Take
-  over" shows; only a picture says who holds it, so without one there is
-  no "Take over".
+  the editor, a dim line over the picture says so, with "Take over"; the
+  picture takes no input. Only a picture says who holds it, so without one
+  there is no "Take over".
 - *Open, no picture yet*: "Waiting for the editor's picture…", with no
   fader. After 5 s without a picture, the warning token says "The engine
-  sent no picture of the editor in 5 s. Close the editor and open it
+  sent no picture of the editor in 5 s. Close this insert and open it
   again; meanwhile, its parameters are here.", then the parameter rows.
-- *Opening*: "Opening the plug-in's window…"; *Closed*: one dim line;
-  *Failed*: the reason in the warning token, then the parameter rows. A
-  window that was open when the plug-in's worker was replaced is
-  *Failed*: "The plug-in's worker was replaced, and its window closed
-  with it. Open it again."
+- *Opening*: "Opening the plug-in's window…"; *Closed* (another client
+  closed it, or the engine did not open it): one dim line and "Open
+  editor"; *Failed*: the reason in the warning token, "Open editor", then
+  the parameter rows. A window that was open when the plug-in's worker was
+  replaced is *Failed*: "The plug-in's worker was replaced, and its window
+  closed with it. Open it again."
 - *On the engine's screen* (`EditorState::OnScreen`, macOS): the stream
   got only a blank picture of the editor, so it is open on the engine's
   screen. The warning token says so ("The engine got only a blank picture
   of this editor, so it cannot send it here. It is open on the engine's
-  screen."), then the parameter rows; the buttons are "Show editor" (to
-  the front there) and "Close editor".
+  screen."), then "Show editor" (to the front there) and the parameter
+  rows. "Close editor" is in the insert menu, and closing the card closes
+  it.
 - Input, while this client holds the editor: the pointer and the wheel go
   to the plug-in while the pointer is over the picture or a pop-up (or a
   drag that started there goes on, also outside); the wheel then does not
@@ -1350,9 +1377,8 @@ above (reserve, latency, Store state, the rows). The Editor tab:
   typed text go to the plug-in (Tab and the arrows too), Lambda's own
   shortcuts do not fire, and Esc only takes the keys back, as a click
   elsewhere does. Shift, Ctrl and Alt follow. Touch works as a pointer.
-- Leaving the page, or the Parameters tab, stops the picture; the window
-  stays open. The insert popout and the FX overlay both show the editor,
-  as both show the plug-in page.
+- Leaving the page, or "Parameters", stops the picture; the window stays
+  open.
 
 **Touch and slide** (after the Waves eMotion LV1 mixer). One large
 horizontal fader, the full width of the page, for the parameter that the
@@ -1371,10 +1397,11 @@ When the engine could not read some values of the running plug-in
 (`PluginLive::unread`), a warn line on the plug-in page says so: "3 values
 of Comp could not be read; a scene will not store them."
 
-At the right: the sends card (on, pre fader, remove, level and pan of each
-send, the surround controls of a send to an LCR or surround bus, and Add
-send) and the output card (pan, fader and meter, Mute, PFL,
-AFL).
+Beside the input popout, at the right (no insert card is open): the sends
+card (on, pre fader, remove, level and pan of each send, the surround
+controls of a send to an LCR or surround bus, and Add send) and the output
+card (pan, fader and meter, Mute, PFL, AFL). On a phone they stack under
+the input popout.
 
 ### 5.1 Effect views
 
@@ -1399,22 +1426,25 @@ controls leave, so the graph is the largest thing of the view, and sets
 by a drag on the graph what the graph shows: an EQ band's frequency and
 gain, a threshold, a crossover. The controls are small and sit close to
 what they change. No view of an EQ, a dynamics kind or a small effect
-scrolls at 1280 × 800 with a mouse or on a 1024 × 768 tablet; on a phone
+scrolls at 1280 × 800 with a mouse or on a 1024 × 768 tablet (on a
+channel with a remote preamp, whose rows stand over the blocks, the tablet
+view can scroll); on a phone
 (a popout under 520 px) a view stacks, the display first, and the page
 scrolls.
 
-Every view starts with one row: Bypass, Disable (one `SetFxDisabled`
-transaction), Library (the presets of the kind, §5.2) and Remove (two
-steps); a kind that takes a side-chain key adds its Key source and
-Listen (below); a kind with bands (an EQ, a multiband) adds `Band` and a
-choice of the bands (`1` … `8`, or the console EQ's `High-pass`, `Low`,
-`Mid`, `High`), which a click on a band's node or region also sets. Over
-that row, the view of a disabled built-in FX says `Disabled: it uses no
-DSP and adds no latency.` with Enable; a refusal shows on the banner. A
-plug-in's page and a placeholder have the same row; Library needs the
-link and a kind that the engine runs. A plug-in's page has the meter rows
-(Input, Gain reduction, Output, 480 px at most) and its parameter page
-(§5).
+Every view's actions are in the card's title row (§5), after the name:
+Bypass, Disable (one `SetFxDisabled` transaction), Library (the presets
+of the kind, §5.2) and Remove (two steps); a kind that takes a side-chain
+key adds its Key source and Listen (below); a kind with bands (an EQ, a
+multiband) adds `Band` and a choice of the bands (`1` … `8`, or the
+console EQ's `High-pass`, `Low`, `Mid`, `High`), which a click on a
+band's node or region also sets. Under that row, the view of a disabled
+built-in FX says `Disabled: it uses no DSP and adds no latency.` with
+Enable; a refusal shows on the banner. A plug-in's card and a
+placeholder have the same row; Library needs the link and a kind that the
+engine runs. A plug-in's row also has its meters, compact: `In`, `GR`
+for a kind that reports it, and `Out`, each a 56 px bar with its reading
+(`-12.0`) and its whole name on hover. Then its page (§5).
 
 **Meters.** Beside the graph (or the controls, for a kind with no
 graph), a meter column: `In` and `Out` (the peaks before and after the
@@ -1755,6 +1785,10 @@ insert menu. Its entries, in order, each only where it applies:
 - Open editor, or Close editor while the window is open: a plug-in that
   runs and is not disabled, while the engine shows editors and the
   plug-in did not say that it has none.
+- Parameters, `✓` while on: the same plug-in, on its open card on the
+  strip page, while the engine streams editors. The card shows the
+  parameter page (§5) in place of the editor; a click again, or "Show the
+  editor" on the card, goes back.
 - Bypass, or In while bypassed. Not for a disabled FX; off for a
   placeholder.
 - Disable (`No DSP, no latency`), or Enable: one `SetFxDisabled`. A

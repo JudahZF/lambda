@@ -568,7 +568,10 @@ fn a_driver_strip_reads_why_and_works_when_the_driver_runs() {
         }
     }
     let painted = open_strip(&mut ui, VOX);
-    assert!(shows(&painted, "Digital trim only"), "Vox is not linked");
+    assert!(
+        !shows(&painted, "Preamp"),
+        "Vox is not linked: no preamp row"
+    );
 
     let reported = PreampValues {
         gain_db: 40.3,

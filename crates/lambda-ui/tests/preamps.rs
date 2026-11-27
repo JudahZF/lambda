@@ -172,11 +172,11 @@ fn an_owned_preamp_steps_its_gain_and_others_are_read_only_or_offline() {
     assert!(shows(&painted, "40.6 dB"), "offline shows the show's value");
 }
 
-/// An input with no preamp in the show reads "Digital trim only". An
+/// A channel whose input has no preamp has no preamp row. An
 /// input that feeds two channels shows its preamp on each, with a note
 /// that it is shared; the mixer column reads its gain.
 #[test]
-fn no_preamp_reads_digital_trim_only_and_a_split_input_is_shared() {
+fn a_channel_with_no_preamp_has_no_row_and_a_split_input_is_shared() {
     let mut show = show();
     show.preamps.retain(|preamp| preamp.id != STAGE_2);
     show.patch.inputs.push(InputPatch {
@@ -196,8 +196,7 @@ fn no_preamp_reads_digital_trim_only_and_a_split_input_is_shared() {
     assert!(shows(&painted, "39.6"), "the mixer reads the gain");
 
     let painted = open(&mut ui, VOX);
-    assert!(shows(&painted, "Digital trim only"));
-    assert!(!shows(&painted, "Gain"));
+    assert!(!shows(&painted, "Preamp") && !shows(&painted, "Gain"));
 }
 
 /// A click on 48V does nothing; a press held for a second switches

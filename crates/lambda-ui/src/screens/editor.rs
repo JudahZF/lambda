@@ -6,15 +6,16 @@
 //! blocks follows the signal: the input, then the eight insert positions,
 //! the same eight that a mixer column shows. An insert block drags onto an
 //! empty position of the strip. The selected block opens in a popout under
-//! the row: the input settings, or the FX of an insert. The sends and the
-//! output stay at the right. A bus's input popout has its input profile,
+//! the row: the input settings, with the sends and the output at the right,
+//! or the card of an insert, which takes the whole width; its × or a second
+//! click on its block closes it. A bus's input popout has its input profile,
 //! its trim, polarity and delay, where its pre-fader sends are taken, follow
 //! pan (stereo), and lists its sources: the strips that send to it, each
 //! with its send. A stereo channel's input popout also has its stereo mode
 //! and width.
 //! [`View::insert`](crate::app::View::insert) selects the block: `None` is
-//! the input. Under the header, a channel has its remote preamp part
-//! ([`preamp::part`]).
+//! the input. Under the header, a channel with a remote preamp has its
+//! preamp part ([`preamp::part`]).
 
 use egui::{Align2, Id, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use lambda_model::{
@@ -58,8 +59,9 @@ const NARROW_PAGE: f32 = 420.0;
 /// The height of a stacked page, and of its sends and output cards.
 const STACKED_HEIGHT: f32 = 1280.0;
 const STACKED_CARDS: f32 = 520.0;
-/// The stacked page's height while an insert page is open.
-const STACKED_FX_HEIGHT: f32 = 1960.0;
+/// The stacked page's height while an insert card is open: the card has no
+/// sends and output cards under it.
+const STACKED_FX_HEIGHT: f32 = 1430.0;
 /// The gap between the popout and its block row, where the caret is.
 const CARET: f32 = 8.0;
 /// The narrowest inside of an insert block that draws the small curve.
@@ -145,6 +147,10 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
         return;
     };
     cx.view.select(strip);
+    let card = (cx.view.insert)
+        .and_then(|index| *show.strip(strip).ok()?.inserts().get(usize::from(index))?)
+        .filter(|id| show.fx(*id).is_ok_and(|fx| fx.kind == FxKind::Plugin));
+    plugin::follow_card(cx, card);
     // Narrower than the sends and output cards beside the blocks (a phone):
     // the page stacks them under the blocks and scrolls.
     if area.width() >= SENDS + OUTPUT + space::S12 + NARROW_PAGE {
@@ -170,48 +176,13 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
 }
 
 /// The strip page in `area`: the header, the preamp part, the blocks and
-/// the popout, and the sends and output cards, at the right or, when
-/// `stacked`, under the popout.
+/// the popout. With the input popout, the sends and output cards show at
+/// the right or, when `stacked`, under the popout. An insert's card takes
+/// the whole width and height, and the cards do not show.
 fn page(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, area: Rect, stacked: bool) {
     let height = crate::theme::Density::of(ui.ctx()).control();
     let header = Rect::from_min_size(area.min, Vec2::new(area.width(), height));
-    // In touch mode an open insert page takes the sends card's room, so an
-    // effect's graph and its controls show without a scroll; "Sends" at
-    // the header's right brings the card back.
-    let sends_id = Id::new("strip-page-sends");
-    let folds = !stacked && cx.view.insert.is_some() && Density::of(ui.ctx()) == Density::Touch;
-    let mut sends_shown = !folds
-        || ui
-            .data(|data| data.get_temp::<bool>(sends_id))
-            .unwrap_or(false);
-    if folds {
-        let count = show.strip(strip).map_or(0, |view| view.sends().len());
-        let label = format!("Sends {count}");
-        let width = galley(ui, &label, Role::Body, Token::Text, f32::INFINITY)
-            .size()
-            .x
-            + space::S24;
-        let rect = Rect::from_min_size(
-            Pos2::new(header.right() - width, header.top()),
-            Vec2::new(width, height),
-        );
-        if toggle_at(ui, rect, sends_id, &label, true, sends_shown, Token::Text)
-            .on_hover_text("Show the sends beside the effect")
-            .clicked()
-        {
-            sends_shown = !sends_shown;
-            ui.data_mut(|data| data.insert_temp(sends_id, sends_shown));
-        }
-        header_row(
-            ui,
-            cx,
-            show,
-            strip,
-            header.with_max_x(rect.left() - space::S6),
-        );
-    } else {
-        header_row(ui, cx, show, strip, header);
-    }
+    header_row(ui, cx, show, strip, header);
     let mut top = header.bottom() + space::S10;
     top = reasons(
         ui,
@@ -229,31 +200,25 @@ fn page(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, area: Rect, 
         Pos2::new(area.left(), top),
         area.width(),
     );
-    let (left, sends_rect, output_rect) = if stacked {
+    let below = Rect::from_min_max(Pos2::new(area.left(), top), area.max);
+    // An open insert card: the whole room, and no sends or output cards.
+    let (left, cards) = if cx.view.insert.is_some() {
+        (below, None)
+    } else if stacked {
         let cards = area.bottom() - STACKED_CARDS;
-        let left = Rect::from_min_max(
-            Pos2::new(area.left(), top),
-            Pos2::new(area.right(), cards - space::S12),
-        );
+        let left = below.with_max_y(cards - space::S12);
         let output_rect = Rect::from_min_max(Pos2::new(area.right() - OUTPUT, cards), area.max);
         let sends_rect = Rect::from_min_max(
             Pos2::new(area.left(), cards),
             Pos2::new(output_rect.left() - space::S12, area.bottom()),
         );
-        (left, sends_rect, output_rect)
+        (left, Some((sends_rect, output_rect)))
     } else {
-        let sends_width = if sends_shown { SENDS + space::S12 } else { 0.0 };
-        let right = Rect::from_min_max(
-            Pos2::new(area.right() - sends_width - OUTPUT, top),
-            area.max,
-        );
-        let left = Rect::from_min_max(
-            Pos2::new(area.left(), top),
-            Pos2::new(right.left() - space::S12, area.bottom()),
-        );
+        let right = below.with_min_x(area.right() - SENDS - space::S12 - OUTPUT);
+        let left = below.with_max_x(right.left() - space::S12);
         let sends = Rect::from_min_size(right.min, Vec2::new(SENDS, right.height()));
-        let output = Rect::from_min_max(Pos2::new(right.right() - OUTPUT, top), right.max);
-        (left, sends, output)
+        let output = right.with_min_x(right.right() - OUTPUT);
+        (left, Some((sends, output)))
     };
     let (caret, blocks_bottom) = blocks(ui, cx, show, strip, left);
     let popout_rect = Rect::from_min_max(
@@ -261,10 +226,10 @@ fn page(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, area: Rect, 
         left.max,
     );
     popout(ui, cx, show, strip, popout_rect, caret);
-    if sends_shown {
+    if let Some((sends_rect, output_rect)) = cards {
         sends(ui, cx, show, strip, sends_rect);
+        output(ui, cx, show, strip, output_rect);
     }
-    output(ui, cx, show, strip, output_rect);
 }
 
 /// The kind of a strip in words: `Channel, mono`.
@@ -489,9 +454,10 @@ fn reasons(ui: &Ui, cx: &Cx<'_>, show: &Show, strip: StripRef, at: Pos2, width: 
     y + space::S6
 }
 
-/// The block row in the top of `rect`: labels over the input block and the
-/// eight insert blocks. Returns the x of the selected block's centre, for
-/// the popout's caret.
+/// The block row in the top of `rect`: the input block and the eight insert
+/// blocks. A click on a block opens its card; a second click on the open
+/// insert card's block closes it. Returns the x of the selected block's
+/// centre, for the popout's caret, and the bottom of the row.
 fn blocks(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, rect: Rect) -> (f32, f32) {
     let Ok(view) = show.strip(strip) else {
         return (rect.left(), rect.top());
@@ -523,7 +489,7 @@ fn blocks(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, rect: Rect
         (count / 2.0).ceil()
     };
     let width = ((rect.width() - space::S6 * (per_row - 1.0)) / per_row).min(MAX_BLOCK);
-    let tile_top = rect.top() + LINE + space::S4;
+    let tile_top = rect.top();
     let tile = |index: f32| {
         let (row, column) = if index < per_row {
             (0.0, index)
@@ -539,17 +505,6 @@ fn blocks(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, rect: Rect
         )
     };
     let bottom = tile(count - 1.0).bottom();
-    for (index, label) in [(0.0, "Input"), (1.0, "Inserts")] {
-        paint_text(
-            ui,
-            Pos2::new(tile(index).left(), rect.top() + LINE / 2.0),
-            Align2::LEFT_CENTER,
-            label,
-            Role::Label,
-            Token::Dim,
-            width * 2.0,
-        );
-    }
     let mut caret = tile(0.0).center().x;
     let input = tile(0.0);
     if input_block(ui, cx, show, strip, input).clicked() {
@@ -587,6 +542,12 @@ fn blocks(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, rect: Rect
             plugin::open_editor(cx, show, fx);
         }
         if !response.clicked() {
+            continue;
+        }
+        // A second click on the open card's block closes the card; the
+        // second click of a double-click does not.
+        if selected && !response.double_clicked() {
+            cx.view.insert = None;
             continue;
         }
         cx.view.insert = Some(index);
@@ -1535,7 +1496,124 @@ fn bus_sources(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus: BusId) {
     }
 }
 
-/// The FX of an insert: its state, then the FX panel.
+/// The title row of an insert card ([`card_title`]).
+pub(super) struct CardTitle<'a> {
+    pub name: &'a str,
+    /// Dim, after the name: `Insert 5 · Ch 1`.
+    pub detail: String,
+    /// The state dot and word, at the right.
+    pub state: Option<(Token, &'a str)>,
+    /// The name's hover text and accessible description.
+    pub about: Option<String>,
+    /// A warning mark beside the state, with this hover text.
+    pub warning: Option<String>,
+}
+
+/// The title row of an insert card: the name, the dim detail and then
+/// `items` at the left (they wrap under it when the row is full); the
+/// warning mark, the state and the close button (×) at the right. The
+/// close button closes the card, so the sends and the output show again.
+/// A hairline follows.
+pub(super) fn card_title<'a>(
+    ui: &mut Ui,
+    cx: &mut Cx<'a>,
+    title: &CardTitle<'_>,
+    items: impl FnOnce(&mut Ui, &mut Cx<'a>),
+) {
+    let width = ui.available_width();
+    let origin = ui.cursor().min;
+    let row = Rect::from_min_size(origin, Vec2::new(width, Density::of(ui.ctx()).row()));
+    let mut right = ui.new_child(
+        UiBuilder::new()
+            .max_rect(row)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    right.spacing_mut().item_spacing.x = space::S8;
+    if button(&mut right, "×", ButtonKind::Outline, true)
+        .on_hover_text("Close: show the sends and the output")
+        .clicked()
+    {
+        cx.view.insert = None;
+    }
+    if let Some((dot, word)) = title.state {
+        let size = Vec2::new(
+            DOT + space::S6
+                + galley(&right, word, Role::Body, Token::Text, f32::INFINITY)
+                    .size()
+                    .x,
+            row.height(),
+        );
+        let (rect, _) = right.allocate_exact_size(size, Sense::hover());
+        paint_state(
+            &right,
+            rect.left(),
+            rect.center().y,
+            dot,
+            word,
+            Token::Text,
+            f32::INFINITY,
+        );
+    }
+    if let Some(warning) = &title.warning {
+        let (rect, response) =
+            right.allocate_exact_size(Vec2::new(16.0, row.height()), Sense::hover());
+        let painter = right.painter();
+        painter.circle_stroke(
+            rect.center(),
+            7.0,
+            egui::Stroke::new(1.5, Token::Warn.color()),
+        );
+        paint_text(
+            &right,
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "!",
+            Role::Label,
+            Token::Warn,
+            rect.width(),
+        );
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Label, true, "Rack faults")
+        });
+        (right.ctx())
+            .accesskit_node_builder(response.id, |node| node.set_description(warning.as_str()));
+        response.on_hover_text(warning);
+    }
+    let left = row.with_max_x(right.min_rect().left() - space::S12);
+    let mut row_ui = ui.new_child(
+        UiBuilder::new()
+            .max_rect(left)
+            .layout(egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true)),
+    );
+    row_ui.spacing_mut().item_spacing = Vec2::new(space::S8, space::S4);
+    let words = galley(&row_ui, title.name, Role::Title, Token::Text, left.width());
+    let (rect, response) =
+        row_ui.allocate_exact_size(Vec2::new(words.size().x, row.height()), Sense::hover());
+    row_ui.painter().galley(
+        Pos2::new(rect.left(), rect.center().y - words.size().y / 2.0),
+        words,
+        Token::Text.color(),
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, title.name));
+    if let Some(about) = &title.about {
+        (row_ui.ctx())
+            .accesskit_node_builder(response.id, |node| node.set_description(about.as_str()));
+        response.on_hover_text(about);
+    }
+    text(&mut row_ui, title.detail.as_str(), Role::Body, Token::Dim);
+    row_ui.add_space(space::S8);
+    items(&mut row_ui, cx);
+    let bottom = row_ui.min_rect().bottom().max(row.bottom());
+    ui.advance_cursor_after_rect(Rect::from_min_max(origin, Pos2::new(row.right(), bottom)));
+    ui.add_space(space::S6);
+    let (rule, _) = ui.allocate_exact_size(Vec2::new(width, HAIRLINE), Sense::hover());
+    ui.painter()
+        .hline(rule.x_range(), rule.center().y, Token::Hairline.hairline());
+    ui.add_space(space::S8);
+}
+
+/// The FX of an insert: the title row with the FX's own actions, its
+/// notes, then the effect view.
 #[allow(clippy::too_many_arguments, reason = "one insert's facts")]
 fn fx_page(
     ui: &mut Ui,
@@ -1550,12 +1628,15 @@ fn fx_page(
         .strip(strip)
         .map(|view| view.name().to_owned())
         .unwrap_or_default();
-    popout_title(
-        ui,
-        instance.name(),
-        &format!("Insert {} · {name}", index + 1),
-        Some(state.look()),
-    );
+    let running = super::strip::runs_instance(cx, show, instance);
+    let title = CardTitle {
+        name: instance.name(),
+        detail: format!("Insert {} · {name}", index + 1),
+        state: Some(state.look()),
+        about: None,
+        warning: None,
+    };
+    let remove = fx::header(ui, cx, instance, running, title);
     if instance.disabled && instance.kind != FxKind::Plugin {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = space::S12;
@@ -1577,7 +1658,6 @@ fn fx_page(
         });
         ui.add_space(space::S12);
     }
-    let running = super::strip::runs_instance(cx, show, instance);
     if !running {
         note(
             ui,
@@ -1600,7 +1680,8 @@ fn fx_page(
         );
         ui.add_space(space::S8);
     }
-    if fx::panel(ui, cx, instance, running) {
+    fx::body(ui, cx, instance, running);
+    if remove {
         cx.transact(vec![Edit::RemoveFx(instance.id)]);
         cx.view.insert = None;
     }
@@ -1608,7 +1689,14 @@ fn fx_page(
 
 /// An empty insert: what it is, and Add FX.
 fn empty_page(ui: &mut Ui, cx: &mut Cx<'_>, strip: StripRef, index: u8) {
-    popout_title(ui, &format!("Insert {}", index + 1), "Empty", None);
+    let title = CardTitle {
+        name: &format!("Insert {}", index + 1),
+        detail: "Empty".to_owned(),
+        state: None,
+        about: None,
+        warning: None,
+    };
+    card_title(ui, cx, &title, |_, _| {});
     note(ui, "No FX in this position.", Token::Dim);
     ui.add_space(space::S12);
     let add = button(ui, "Add FX…", ButtonKind::Primary, cx.online);

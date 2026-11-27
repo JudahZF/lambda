@@ -916,7 +916,7 @@ the static catalogue: the engine gives them.
   (RFC 1951). A window that is new to the client, or has a new size, comes
   whole (start it black); a window that is not in the list is gone; `full`
   asks for every pixel again (after a decode error). Bounds: at most one
-  picture every 33 ms (30 a second) for each client; at most 768 KiB of
+  picture every 25 ms (40 a second) for each client; at most 768 KiB of
   pixel data in one picture, so it stays below the 1 MiB message limit (a
   large change comes in parts: the next picture follows at once); a slow
   client gets the latest pixels of each changed tile, never a queue of
@@ -993,7 +993,7 @@ works as a streamed editor (above), with one window:
   reaches the guest, until another client opens the screen.
 - `ScreenRequest::Picture { full }`: the next picture. The answer is
   `Response::Picture` without an `fx`, when the screen changed since this
-  client's last picture, at most 30 times a second. The host holds the
+  client's last picture, at most 40 times a second. The host holds the
   request until then, also while the VM is away. One per client at a time.
 - `ScreenRequest::StopPicture`: ends this client's pictures. When no
   client watches, the host closes its connection to the screen.

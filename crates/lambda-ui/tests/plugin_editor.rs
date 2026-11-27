@@ -1,7 +1,8 @@
 //! The streamed plug-in editor in the plug-in page, against the fake
 //! engine: the picture from the engine's pictures, input in window pixels,
-//! the "Editor | Parameters" switch and the touch-and-slide fader. Also the
-//! screen of the Windows plug-in VM in Setup, which is the same picture.
+//! the card that opens and closes the editor, the picture that fits the
+//! card, and the touch-and-slide fader. Also the screen of the Windows
+//! plug-in VM in Setup, which is the same picture.
 
 mod support;
 
@@ -15,7 +16,7 @@ use lambda_protocol::{
 use lambda_ui::fake::fake_plugins;
 use lambda_ui::picture::Shown;
 use lambda_ui::{FakeLink, Screen};
-use support::harness::{Harness, contains, find, shows};
+use support::harness::{Harness, Painted, contains, find, shows};
 use support::{VOX, demo_show};
 
 /// The editor window's size in pixels: wider than the page, so the page
@@ -159,29 +160,119 @@ fn the_picture_takes_the_keys_after_a_click() {
     assert!(!lambda_ui::screens::plugin::holds_keys(&ui.ctx));
 }
 
-/// Spec: "Editor | Parameters" switches the page between the docked
-/// editor and the parameter list; leaving the page stops the pictures and
-/// leaves the window open.
+/// Turns the insert menu's "Parameters" over: the card shows the parameter
+/// list in place of the editor, or the editor again.
+fn toggle_parameters(ui: &mut Harness) -> Vec<Painted> {
+    ui.click_text("…");
+    ui.click_text("Parameters")
+}
+
+/// Spec: the card opens the plug-in's editor when it opens, and closes it
+/// when it closes; one client holds an editor. The insert menu's
+/// "Parameters" swaps the picture for the parameter list, and "Show the
+/// editor" swaps it back. Leaving the page stops the pictures and leaves
+/// the window open.
 #[test]
-fn the_page_switches_between_the_editor_and_the_parameters() {
-    let (fake, _, mut ui) = streamed();
-    let painted = ui.frames(1);
-    assert!(shows(&painted, "Editor") && shows(&painted, "Parameters"));
+fn the_card_opens_and_closes_the_editor_and_the_menu_shows_the_parameters() {
+    let (show, id) = plugin_show();
+    let fake = FakeLink::new(show);
+    fake.set_editors(Some(EditorMode::Stream));
+    fake.set_window(id, WINDOW.0, WINDOW.1, [200, 40, 10]);
+    let mut ui = Harness::new(&fake);
+    ui.frames(4);
+    ui.app.view_mut().select(StripRef::Channel(VOX));
+    ui.open(Screen::Strip);
+    live(&fake, id, EditorState::Closed, None);
+    ui.frames(2);
+    assert!(
+        !fake
+            .plugin_requests()
+            .contains(&PluginRequest::OpenEditor(id))
+    );
+    ui.app.view_mut().insert = Some(1);
+    ui.frames(2);
+    let opens = |fake: &FakeLink| {
+        (fake.plugin_requests().iter())
+            .filter(|request| **request == PluginRequest::OpenEditor(id))
+            .count()
+    };
+    assert_eq!(opens(&fake), 1, "the card opened the editor");
+    live(&fake, id, EditorState::Open, None);
+    let painted = ui.frames(4);
+    assert!(
+        !shows(&painted, "Editor") && !shows(&painted, "Close editor"),
+        "no tabs"
+    );
+    assert!(!ui.images.is_empty(), "the picture");
     assert!(!contains(&painted, "Latency reserve"));
-    let painted = ui.click_text("Parameters");
+
+    let painted = toggle_parameters(&mut ui);
     assert!(contains(&painted, "Threshold") && contains(&painted, "Latency reserve"));
     assert!(ui.images.is_empty(), "no picture under the parameters");
-    let painted = ui.click_text("Editor");
+    let painted = ui.click_text("Show the editor");
     assert!(!contains(&painted, "Latency reserve"));
-    assert!(!ui.images.is_empty());
+    // The picture comes back in the frame after the request.
+    ui.frames(1);
+    assert!(!ui.images.is_empty(), "the picture again");
+
     ui.open(Screen::Mixer);
     let requests = fake.plugin_requests();
     assert_eq!(requests.last(), Some(&PluginRequest::StopPicture));
+    assert!(!requests.contains(&PluginRequest::CloseEditor(id)));
+    ui.open(Screen::Strip);
+    assert_eq!(opens(&fake), 1, "the same card: no second open");
+
+    ui.click_text("×");
     assert!(
-        !requests
-            .iter()
-            .any(|r| matches!(r, PluginRequest::CloseEditor(_)))
+        fake.plugin_requests()
+            .contains(&PluginRequest::CloseEditor(id)),
+        "closing the card closes the editor"
     );
+}
+
+/// Spec: the editor's picture is never cut and the card never scrolls. A
+/// 1200 × 750 window shows at one point per window pixel at 2000 × 1250;
+/// at 1600 × 1000 and 1280 × 800 it scales down to fit, and the
+/// touch-and-slide fader shows whole under it.
+#[test]
+fn the_picture_fits_the_card_at_every_size() {
+    const LARGE: (u16, u16) = (1200, 750);
+    for (width, height) in [(2000.0, 1250.0), (1600.0, 1000.0), (1280.0, 800.0)] {
+        let place = format!("{width} × {height}");
+        let (show, id) = plugin_show();
+        let fake = FakeLink::new(show);
+        fake.set_editors(Some(EditorMode::Stream));
+        fake.set_window(id, LARGE.0, LARGE.1, [200, 40, 10]);
+        let mut ui = Harness::new(&fake);
+        ui.size = Vec2::new(width, height);
+        ui.frames(4);
+        ui.app.view_mut().select(StripRef::Channel(VOX));
+        ui.app.view_mut().insert = Some(1);
+        ui.open(Screen::Strip);
+        live(&fake, id, EditorState::Open, None);
+        let painted = ui.frames(4);
+        let rect = picture(&ui);
+        let fader = (painted.iter())
+            .find(|line| line.text.starts_with("Touch a control"))
+            .expect("the fader");
+        assert!(fader.clip.contains_rect(rect), "{place}: cut {rect:?}");
+        assert!(fader.clip.contains_rect(fader.rect), "{place}: the fader");
+        assert!(rect.bottom() < fader.rect.top(), "{place}: over the fader");
+        let natural = Vec2::new(f32::from(LARGE.0), f32::from(LARGE.1));
+        if width >= 2000.0 {
+            assert_eq!(rect.size(), natural, "{place}: one point per pixel");
+        } else {
+            let scale = rect.width() / natural.x;
+            assert!(scale < 1.0, "{place}: scaled down");
+            assert!(
+                (rect.height() / natural.y - scale).abs() < 0.01,
+                "{place}: aspect"
+            );
+        }
+        let title = find(&painted, "Insert 2 · Vox").center();
+        ui.scroll(title, Vec2::new(0.0, -2_000.0));
+        assert_eq!(picture(&ui), rect, "{place}: the card scrolls");
+    }
 }
 
 /// Spec: the touch-and-slide fader shows a hint until a parameter is
@@ -220,11 +311,11 @@ fn the_touch_fader_follows_the_touched_parameter_and_sets_it() {
     assert!(threshold > 0.5, "{threshold}");
 
     // A slider of the list makes its parameter the touched one.
-    let painted = ui.click_text("Parameters");
+    let painted = toggle_parameters(&mut ui);
     let mix = find(&painted, "Mix");
     let track = Pos2::new(mix.left() + 100.0, mix.bottom() + 6.0);
     ui.drag(track, track - Vec2::new(60.0, 0.0), 4, false);
-    let painted = ui.click_text("Editor");
+    let painted = ui.click_text("Show the editor");
     assert!(shows(&painted, "Mix"), "the touched parameter is Mix");
     assert!(value(&fake, 2).is_some_and(|mix| mix < 1.0));
 }
@@ -296,7 +387,7 @@ fn a_failed_editor_shows_the_parameters_and_the_screen_mode_has_the_fader() {
 /// Spec (macOS): an editor that the stream cannot picture (only a blank
 /// picture came) is open on the engine's screen. The page says so in words, shows
 /// no picture, lists the parameters, and has "Show editor", which brings
-/// the window to the front there, and "Close editor".
+/// the window to the front there. The card closes it when it closes.
 #[test]
 fn an_editor_on_the_engines_screen_says_so_and_lists_the_parameters() {
     let (fake, id, mut ui) = streamed();
@@ -304,7 +395,6 @@ fn an_editor_on_the_engines_screen_says_so_and_lists_the_parameters() {
     let painted = ui.frames(2);
     assert!(contains(&painted, "It is open on the engine's screen."));
     assert!(contains(&painted, "Threshold"), "the parameters");
-    assert!(shows(&painted, "Close editor"));
     assert!(ui.images.is_empty(), "no picture");
     ui.click_text("Show editor");
     assert!(
@@ -343,7 +433,7 @@ fn an_editor_without_a_picture_stops_waiting_and_lists_the_parameters() {
         "The engine sent no picture of the editor in 5 s."
     ));
     assert!(contains(&painted, "Threshold") && contains(&painted, "Mix"));
-    assert!(shows(&painted, "Close editor") && !shows(&painted, "Take over"));
+    assert!(!shows(&painted, "Take over"));
 }
 
 /// The report of a host with a Windows plug-in VM that is ready.

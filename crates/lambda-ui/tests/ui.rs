@@ -70,15 +70,7 @@ fn every_screen_and_overlay_draws() {
     view.select(StripRef::Channel(KICK));
     view.insert = Some(1);
     let editor = ui.frames(2);
-    for text in [
-        "Trim",
-        "Sends",
-        "Inserts",
-        "Threshold",
-        "Ratio",
-        "GR",
-        "Bypass",
-    ] {
+    for text in ["Trim", "Threshold", "Ratio", "GR", "Bypass"] {
         assert!(contains(&editor, text), "the strip page lacks {text:?}");
     }
 

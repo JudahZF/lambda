@@ -262,8 +262,18 @@ fn faults(
         if control.0 == Role::Slider {
             let half = control.2.width() / 2.0;
             let middle = control.2.center();
+            // A shape of another control in its area (a chip of the name
+            // bar over a rotary control that scrolled under the bar) is not
+            // its own.
+            let other = |shown: &egui::Rect| {
+                (all.iter())
+                    .any(|other| other.2.contains_rect(*shown) && !other.2.contains_rect(control.2))
+            };
             return (ui.shown.iter()).any(|shown| {
-                area.contains_rect(*shown) && shown.width() >= half && shown.contains(middle)
+                area.contains_rect(*shown)
+                    && shown.width() >= half
+                    && shown.contains(middle)
+                    && !other(shown)
             });
         }
         (painted.iter())

@@ -556,6 +556,8 @@ pub fn engine(show: Show) -> FakeLink {
         goniometer_pairs: 256,
     }));
     fake.send_host(host_report(None));
+    // A plug-in's editor comes as a picture in its card.
+    fake.set_editors(Some(lambda_protocol::EditorMode::Stream));
     fake.push(lambda_protocol::EngineMessage::Recorder(Box::new(
         recorder(),
     )));
@@ -700,6 +702,29 @@ pub fn host_report(recovery: Option<ShowRecovery>) -> HostReport {
     }
 }
 
+/// The rack of plug-in `fx` on the engine's machine: running, after one
+/// missed block and one worker replacement.
+pub fn rack(fx: FxId) -> lambda_protocol::RackReport {
+    lambda_protocol::RackReport {
+        fx: vec![fx],
+        state: lambda_protocol::RackState::Running,
+        misses: 1,
+        faults: 0,
+        fallbacks: 0,
+        replacements: 1,
+        latency: 0,
+        runtime: lambda_protocol::RuntimeKind::Linux,
+        window_ns: 1_333_000,
+        time: Some(lambda_protocol::RackTime {
+            p99_ns: 212_000,
+            max_ns: 251_000,
+        }),
+        unmeasured: Vec::new(),
+        costs: Vec::new(),
+        need_ns: 0,
+    }
+}
+
 /// A recovery after a damaged show file.
 pub fn recovery() -> ShowRecovery {
     ShowRecovery {
@@ -806,7 +831,15 @@ fn fx_meters(fx: &FxInstance, input: f32, rate: SampleRate) -> (FxMeters, f32) {
         input: vec![input; sides],
         output: vec![output; sides],
         values,
-        plugin: None,
+        // A plug-in's editor is open.
+        plugin: (fx.kind == FxKind::Plugin).then(|| lambda_protocol::PluginLive {
+            editor: lambda_protocol::EditorState::Open,
+            texts: Vec::new(),
+            params: false,
+            touched: None,
+            unread: Vec::new(),
+            refused: None,
+        }),
     };
     (meters, reduction)
 }

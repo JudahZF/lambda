@@ -30,7 +30,7 @@ struct Variant {
     touch: bool,
 }
 
-const VARIANTS: [Variant; 4] = [
+const VARIANTS: [Variant; 5] = [
     Variant {
         name: "mouse-1600x1000",
         size: Vec2::new(1600.0, 1000.0),
@@ -50,6 +50,11 @@ const VARIANTS: [Variant; 4] = [
         name: "phone-390x844",
         size: Vec2::new(390.0, 844.0),
         touch: true,
+    },
+    Variant {
+        name: "mouse-2000x1250",
+        size: Vec2::new(2000.0, 1250.0),
+        touch: false,
     },
 ];
 
@@ -347,6 +352,57 @@ fn added(rig: &mut Rig, kind: FxKind) -> bool {
     true
 }
 
+/// The editor window of the plug-in pictures, in window pixels: as large as
+/// a big plug-in's, so the card scales it down where it does not fit.
+const PLUGIN_WINDOW: (u16, u16) = (1200, 750);
+
+/// Puts a plug-in in the Snare's fourth insert, with a rack that missed a
+/// block and was replaced once, and opens its card. With `window`, its
+/// editor is a [`PLUGIN_WINDOW`] picture with a frame and a cross, so a cut
+/// shows; without, no picture comes, and after the wait the card shows the
+/// parameters.
+fn plugin(rig: &mut Rig, window: bool) -> bool {
+    let slot = InsertSlot {
+        strip: StripRef::Channel(rig.ids.snare),
+        index: 3,
+    };
+    let (plugin, _) = lambda_ui::fake::fake_plugins().remove(0);
+    let Ok(edit) = lambda_ui::edits::create_plugin(&rig.fake.show(), slot, plugin) else {
+        return false;
+    };
+    let lambda_model::Edit::CreateFx { fx, .. } = &edit else {
+        return false;
+    };
+    let id = fx.id;
+    rig.fake.commit(lambda_model::Change::Edits(vec![edit]));
+    let mut report = fixture::host_report(None);
+    report.racks.push(fixture::rack(id));
+    rig.fake.send_host(report);
+    let (width, height) = PLUGIN_WINDOW;
+    if window {
+        rig.fake.set_window(id, width, height, [38, 34, 52]);
+    }
+    rig.app.view_mut().insert = Some(slot.index);
+    rig.open(Screen::Strip);
+    if window {
+        let line = [230, 190, 60];
+        for part in [
+            (0, 0, width, 6),
+            (0, height - 6, width, 6),
+            (0, 0, 6, height),
+            (width - 6, 0, 6, height),
+            (0, height / 2 - 1, width, 2),
+            (width / 2 - 1, 0, 2, height),
+        ] {
+            rig.fake.paint(part, line);
+            rig.frames(2);
+        }
+    } else {
+        rig.frames(30);
+    }
+    true
+}
+
 /// A picture: its name and how to get there from a fresh rig. A picture
 /// that returns false is not written (it does not apply to the variant).
 type Shot = (&'static str, fn(&mut Rig) -> bool);
@@ -416,6 +472,22 @@ const SHOTS: &[Shot] = &[
         rig.key(egui::Key::Enter);
         true
     }),
+    // No insert card: the input popout, the sends and the output.
+    ("strip-input", |rig| {
+        rig.app.view_mut().insert = None;
+        rig.open(Screen::Strip);
+        true
+    }),
+    // A channel with a remote preamp keeps its preamp rows over the blocks.
+    ("strip-preamp", |rig| {
+        let kick = StripRef::Channel(rig.ids.kick);
+        rig.app.view_mut().select(kick);
+        rig.app.view_mut().insert = Some(0);
+        rig.open(Screen::Strip);
+        true
+    }),
+    ("strip-plugin", |rig| plugin(rig, true)),
+    ("strip-plugin-parameters", |rig| plugin(rig, false)),
     ("strip-eq", |rig| {
         rig.app.view_mut().insert = Some(1);
         rig.open(Screen::Strip);
@@ -1024,10 +1096,15 @@ mod tests {
     /// No effect editor of the screens show scrolls at 1280 x 800 with a
     /// mouse, nor on a 1024 x 768 tablet: a wheel over the editor's title
     /// moves nothing, as its graph takes the room that its controls leave.
+    /// The input popout is no effect editor; a channel with a remote
+    /// preamp has the preamp's rows over the blocks, and on the tablet its
+    /// editor scrolls.
     #[test]
     fn no_effect_editor_scrolls() {
         let mut found = Vec::new();
-        let editors = (SHOTS.iter()).filter(|(name, _)| name.starts_with("strip-"));
+        let editors = (SHOTS.iter()).filter(|(name, _)| {
+            name.starts_with("strip-") && !["strip-input", "strip-preamp"].contains(name)
+        });
         for (name, shot) in editors {
             for variant in &VARIANTS[1..3] {
                 let mut rig = Rig::new(variant);
