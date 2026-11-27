@@ -1490,8 +1490,8 @@ a gate's `Open` (success dot) or `Closed` (faint dot), the detector level
 **Blocks** (`screens/fx/blocks.rs`). What a graph does not set, and
 everything that it sets too, is in blocks. A band's block has the band's
 name in its band's colour (`Band 1`, the console EQ's `Low`), its `In`
-switch (an EQ band's `enabled`) or `Bypass` switch (a multiband band) in
-its title row, its shape or mode buttons (icons: bell, low shelf, high
+switch in its title row (lit while the band acts: an EQ band's
+`enabled`, a multiband band's `bypass` off), its shape or mode buttons (icons: bell, low shelf, high
 shelf, high-pass, low-pass, each named on hover and for screen readers),
 its value boxes, and for a band with a dynamic gain (a dynamic EQ or
 multiband band) a bar of its gain change now, 0 dB in the middle (a cut
@@ -1526,10 +1526,16 @@ such as `Voice A` or `Horn`).
 **One click rule** for every control of an effect editor: a **double
 click resets** (a value box, a knob, a fader, a graph node); a click with
 no drag on a value box, or on a knob's reading window, types a value, as
-Enter does with the focus; Ctrl-click (Cmd-click) resets too. The wheel
-moves a control and its travel is kept while the engine's answer is on
-its way, so no notch is lost; a stepped control moves one step a notch
-(a trackpad's small travel adds up to a step).
+Enter does with the focus; Ctrl-click (Cmd-click) resets too. Every
+control types in the same card under it (`value_box::typing_card`). A
+click starts a wait for a second click; a press elsewhere in that time
+cancels it, so the card never opens during another drag. The wheel and
+the arrow keys move every control the same way (a value box, a knob, a
+graphic EQ fader, an EQ node's Q): the place that a notch or a key gave
+holds until the show has that value (`rotary::pending`, at most 3 s, for
+a refused or lost change), so a slow link loses no notch and nothing
+snaps back, and the graph draws that value too. A stepped control moves
+one step a notch (a trackpad's small travel adds up to a step).
 
 - A continuous parameter is a **value box** (`theme::value_box`), the one
   value control of every effect editor: a row with the name at its left,
@@ -1581,37 +1587,53 @@ its way, so no notch is lost; a stepped control moves one step a notch
   | FET | the FET peak limiter (black) | two large knobs (Threshold in the input's place, Output), small Attack and Release, a column of ratio buttons 20, 12, 8, 4 | lit VU at the right |
   | Opto | the tube opto levelling amplifier (light grey) | Gain and Peak reduction either side of a large VU | VU |
   | Opto tube | the blue tube opto compressor | a row of pointer knobs: Threshold, Ratio, Attack, Release, Gain | VU |
-  | Vari-mu | the large vari-mu limiter (a black plate in a grey hammertone frame) | big Threshold and Output, pointer knobs for Attack, Release, Ratio | VU at the left |
-  | Distortion | the modern character VCA compressor (black) | four large cream knobs (Threshold, Attack, Release, Output); ratio lamps 1:1 to 20:1, a click on one sets it; Colour reads `Drive` | LED ladder |
-  | Console EQ | the 1970s inductor console channel EQ (blue-grey) | stepped high-pass; dual-concentric Low and Mid (frequency on the outer skirt, gain on the cap, caps in the band's colour); High Q; the 12 kHz shelf | none (the graph is over it) |
+  | Vari-mu | the large vari-mu limiter (a black plate in a grey hammertone frame) | big Threshold and Output, pointer knobs for Attack and Release (the original has no ratio control: Ratio is in the strip) | VU at the left |
+  | Distortion | the modern character VCA compressor (black) | four large cream knobs (Threshold, Attack, Release, Output); ratio lamps 1:1 to 20:1, a click on one sets it, and the exact ratio in a value box at their right that moves it between them; Colour reads `Drive` | LED ladder |
+  | Console EQ | the 1970s inductor console channel EQ (blue-grey) | stepped high-pass; dual-concentric Low and Mid (frequency on the outer skirt, gain on the cap, caps in the band's colour; on a touch screen two knobs side by side, as a finger cannot take the ring); High Q; the 12 kHz shelf | none (the graph is over it) |
 
-  Each knob has its exact reading in a window under it (a click types a
-  value) and its whole name and value on hover; a knob's scale has words
-  at round values (1, 2, 5 and their tens), and none where the knob is
-  small. Every model uses every control (`spec/dsp/character.md`, "How
-  each model uses the controls"); a face shows how its model reads them:
-  a stepped knob or ratio buttons send only the model's steps; where the
-  model clamps a time (FET's attack, 0.02 to 0.8 ms) the knob travels over
-  that part only, and a stored value outside it has its window outlined
-  in the warn colour with `uses 0.80 ms` under it (in it, on a compact
-  face), so a finger with no hover sees it; while Auto release is on, the
-  release window says `Auto`. The VU needles and the LEDs show the gain
-  reduction that the engine meters, the needle with a VU's ballistics
-  (about 300 ms). A lamp says `In`, `Bypassed` or `Disabled`. The face
-  keeps its model's proportions at the card's width, lower where the
-  height ends but never lower than its rows of knobs need; where it does
-  not fit roomy, it is compact (on a tablet always): ticks with no words,
-  a one-row name plate. Beside it or under it, the live part: the
-  transfer curve and the history strip. A face that leaves 240 px of the
-  width at the whole height, or a tall face (the vari-mu) that gets more
-  room so, has it beside; else it is under the face, 40 % of the height
-  (160 px at least) where the face's knobs still fit, never under 60 px
-  (where there is not that room, as on a tablet with a tall face, there
-  is none, and the meter column shows the gain reduction). A face
-  button's words never wrap. The console EQ's face is under its response
-  graph; a touch on a band's knob selects the band, and the selected
-  band's title is underlined in its colour. The graph follows a face's
-  knob while it is dragged.
+  Each knob has its exact reading in a window under it (a click opens the
+  typing card) and its whole name and value on hover. Its scale always
+  has words: a stepped knob its steps (its end and middle steps where the
+  words would meet the next knob), a continuous knob its end words, and a
+  large one words at round values (1, 2, 5 and their tens) between. A
+  control whose original sets the same thing from the other side turns
+  the original's way: the opto's `Peak reduction` is the threshold
+  reversed (clockwise, a drag up, the wheel up and the Up key lower it),
+  with the threshold in its window and as its accessible name. No other
+  face renames a control whose sense differs. Every model uses every
+  control (`spec/dsp/character.md`, "How each model uses the controls");
+  a face shows how its model reads them: a stepped knob or ratio buttons
+  send only the model's steps; where the model clamps a time (FET's
+  attack, 0.02 to 0.8 ms) the knob travels over that part only, and a
+  stored value outside it keeps its value in the window, outlined in the
+  warn colour, with `→ 0.8` (the value the model uses) on the line over
+  the window in place of the end words, so a finger with no hover sees
+  it; the hover gives both values and the range. While Auto release is
+  on, the release window says `Auto` and the release is dim; the Key HP
+  frequency is dim while Key HP is off. The VU needles and the LEDs show
+  the gain reduction that the engine meters, the needle with a VU's
+  ballistics (about 300 ms), so it reads less than the `GR` column, which
+  holds the largest reduction of the last 2 s. A disabled effect does not
+  run and reduces nothing. A lamp says `In`, `Bypassed` or `Disabled`; the
+  face's ratio buttons and lamps and its In button show the keyboard
+  focus. The roomy face keeps its model's proportions at the card's
+  width, its knobs up to 120 px, centred in their cells. A face that is
+  not roomy (a touch screen, or where the roomy face and a readable live
+  part do not both fit, as at 1280 × 800) is compact: its main part in
+  one row across the width, the original's meter at its side, the knobs
+  smaller (primary knobs at least 44 px on a touch screen, larger than the
+  strip's), a one-row name plate. On a touch screen the model choice is a
+  picker in the card's Key row, so the face keeps its height. Beside the
+  face or under it, the live part: the transfer curve and the history
+  strip. A face that leaves 240 px of the width at the whole height, or a
+  tall face (the vari-mu) that gets more room so, has it beside; else it
+  is under the face, 40 % of the height (160 px at least), at least
+  100 px. The history always shows; a transfer curve under 110 px goes,
+  and one under 130 px has no `In · Out` words and no depth handle on the
+  threshold's. A face button's words never wrap. The console EQ's face is
+  under its response graph; a touch on a band's knob selects the band,
+  and the selected band's title is underlined in its colour. The graph
+  follows a face's knob while it is dragged or turned.
 
 A handle or a fader sends the same parameter set as its control; a drag
 of an EQ node sends its frequency and gain in one request. A drag in
@@ -1662,9 +1684,12 @@ meters that the open view asks for: a closed view costs nothing.
   grey), the spectrum out of it as a 1 px dim line, and each band's held
   peak (1.5 s, then falling at 20 dB/s, as every reading) as a faint
   tick, fainter than the EQ's curves and on its own scale (`-30`, `-60`
-  dBFS at the right edge); the legend `Spectrum (dBFS, right scale): in
-  shaded · out line · held peaks ticks` (over the graphic EQ's bank, where
-  no fader crosses it).
+  dBFS at the right edge), the fill at a third of the segment-off grey and
+  the line faint, so a flat EQ never reads as the spectrum; a held peak is
+  a 4 px tick at its band's centre. The legend `Spectrum (dBFS, right
+  scale): in shaded · out line · held peaks ticks`, or `Spectrum dBFS: in
+  shaded · out line` where that does not fit half the graph (over the
+  graphic EQ's bank, where no fader crosses it).
   `Analyser` in the view's first row turns it off and on (on at first);
   off, the view asks for no spectrum. A refused tap shows `Analyser busy`
   at the top right, in the dim colour.
@@ -1676,16 +1701,19 @@ meters that the open view asks for: a closed view costs nothing.
   the width). The threshold is a dashed line across the graph that drags
   across (it stops over the axis words), the knee a light accent band
   around it. The history strip (`screens/fx/history.rs`, kept in the UI
-  from the meter frames while the view is open) is a plot of its own with
-  its own time axis (`-4 s` … `now`) and level axis (-72 to +6 dBFS): the
-  last 5 s of the input level as a shaded area, the output as a line, the
-  gain reduction as a warn line down from the top on the same dB scale
-  and, for a gate, an open bar at its foot; over it a row of the states in
-  words (the detector level, a gate's `Open` or `Closed`, a limiter's
-  `True peak` or `Detected peak`); under it its legend, `Last 5 s: input
-  shaded · output line · GR from the top` (a gate adds `foot bar: open`).
-  A kind with no curve (the transient shaper) and the time, modulation and
-  colour kinds with no display have the history strip as their display.
+  from the meter frames while the view is open) is a plot of its own: the
+  last 5 s of the input level as a shaded area and the output as a line on
+  its level axis (-72 to +6 dBFS, words in a margin at its left), the gain
+  reduction as a warn line down from the top on its own axis (0 to 24 dB,
+  warn words in a margin at its right) and, for a gate, an open bar at its
+  foot; its time ticks (`-4 s` … `now`) under the plot; over it a row of
+  the states in words (the detector level, a gate's `Open` or `Closed`, a
+  limiter's `True peak` or `Detected peak`); under it its legend, `Last
+  5 s: input shaded · output line · GR (dB, right scale) from the top` (a
+  gate adds `foot bar: open`). No word is in the plot, so no trace covers
+  one. A kind with no curve (the transient shaper) and the time,
+  modulation and colour kinds with no display have the history strip as
+  their display, at most 240 px high.
   The current point: the curve in accent up to the input level, dashed
   lines to both axes and `In -10.0 · Out -14.0 dB` on the side with more
   room. The `GR` meter holds its largest reduction of the last
@@ -1760,12 +1788,13 @@ meters that the open view asks for: a closed view costs nothing.
 - **Graphic EQ.** The band faders stay faders: that is what a graphic
   EQ is. `Flat` stands over the bank (then `Confirm flat: all bands to
   0 dB`, which sets the 31 bands in one request; Esc disarms); the bank
-  fills the width less the meter column with 18 to 40 px per band (40 px
+  fills the width less the meter column with 18 to 64 px per band (40 px
   at least on a touch screen) and all the height that the `Output` block
   under it leaves, and scrolls across where the bands do not fit. Its gain
   axis is ±12 dB, a band's range. Each fader reads as a fader at every
-  value: a track, the part from 0 dB to its value lit, and a thumb with a
-  line across it, painted over the dim response curve. A fader acts as a
+  value: a track, the part from 0 dB to its value lit, and a 20 px high
+  cap with a line across it, painted over the response curve (1 px,
+  faint), so a flat bank reads as caps. A fader acts as a
   value box does: a drag up and down (Shift: finely), the wheel, a double
   click or Ctrl-click (Cmd-click) resets it, with the focus the arrow
   keys step it by 0.5 dB, and a touch brings it to the touch-and-slide
@@ -1776,12 +1805,14 @@ meters that the open view asks for: a closed view costs nothing.
   graph and the meter column side by side, as tall as the blocks under
   them leave: the bands as regions of the frequency axis in their
   colours, split at the crossovers, the selected one stronger with a bar
-  at its foot. Each region has its name, and its gain change as a bar
-  from the top with the reading. A crossover is a line with a numbered
-  handle that drags across, between its neighbours only
-  (`spec/dsp/multiband.md`); a double click resets it. Under them a block
-  per band (Bypass, threshold, ratio, attack, release, gain, the gain
-  change bar), as a console's multiband screen has a column per band, a
+  at its foot. Each region has its name and its gain change reading, and
+  under them the change as a bar down from there. A crossover is a line
+  with a numbered handle that drags across, between its neighbours only
+  (`spec/dsp/multiband.md`); a double click resets it. A frequency word
+  that a crossover line or handle would cross is left out. Under them a
+  block per band (`In`, lit while the band is not bypassed; threshold,
+  ratio, attack, release, gain, the gain change bar beside the cells or
+  in the title row, where it fits with the short title), as a console's multiband screen has a column per band, a
   `Crossovers` block and an `Output` block (knee, output). A click on a
   region or a block selects the band.
 

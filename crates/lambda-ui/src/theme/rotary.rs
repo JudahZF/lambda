@@ -58,9 +58,21 @@ pub fn holds_keys(ctx: &egui::Context) -> bool {
 
 /// Points of trackpad travel that make one notch of a mouse wheel.
 const NOTCH: f32 = 40.0;
-/// How long the place that a notch or a key gave holds while the engine's
-/// answer is on its way, in seconds.
-const PENDING: f64 = 0.5;
+/// The longest time that a place a notch or a key gave holds while the
+/// show does not reach it (a refused or a lost change), in seconds.
+const PENDING: f64 = 3.0;
+
+/// A place that a notch or a key gave a control, kept until the show has
+/// its value ([`pending`]).
+#[derive(Clone, Copy, Debug)]
+struct Pending {
+    /// The control's place, 0 to 1.
+    place: f32,
+    /// The value at that place, in the parameter's unit.
+    value: f32,
+    /// When it was kept, on the UI clock.
+    at: f64,
+}
 
 /// The notches of wheel travel over a control in this frame: a mouse
 /// wheel's whole notches, and a trackpad's travel in parts of a notch.
@@ -92,7 +104,7 @@ pub fn wheel_notches(ui: &Ui, hovered: bool) -> f32 {
 /// Whole notches for a stepped control: `notches` added to the parts of a
 /// notch that `id` keeps from earlier frames; the rest stays kept, so a
 /// trackpad's slow travel adds up and none is lost.
-pub(super) fn whole_notches(ui: &Ui, id: Id, notches: f32) -> f32 {
+pub fn whole_notches(ui: &Ui, id: Id, notches: f32) -> f32 {
     if notches == 0.0 {
         return 0.0;
     }
@@ -103,20 +115,40 @@ pub(super) fn whole_notches(ui: &Ui, id: Id, notches: f32) -> f32 {
     whole
 }
 
-/// The place of a control: `place` from the show, or the place that a
-/// notch or a key gave it in the last [`PENDING`] seconds, while the
-/// engine's answer is on its way.
-pub(super) fn pending(ui: &Ui, id: Id, place: f32) -> f32 {
-    let now = ui.input(|input| input.time);
-    ui.data(|data| data.get_temp::<(f32, f64)>(id.with("pending")))
-        .filter(|(_, at)| now - at < PENDING)
-        .map_or(place, |(kept, _)| kept)
+/// The place of control `id` whose show value is `value` at `place`: the
+/// place that a notch or a key gave it, while the show does not have that
+/// value yet (the engine's answer is on its way), else `place`. Every
+/// effect control and the view's graph read it ([`pending_value`]), so a
+/// turn on a slow link neither snaps back nor loses a notch.
+pub fn pending(ui: &Ui, id: Id, (place, value): (f32, f32)) -> f32 {
+    kept(ui, id, value).map_or(place, |pending| pending.place)
 }
 
-/// Keeps the place that a notch or a key gave a control, for [`pending`].
-pub(super) fn keep_pending(ui: &Ui, id: Id, place: f32) {
+/// The value that a notch or a key gave control `id`, while the show's
+/// `value` is not yet that value ([`pending`]).
+pub fn pending_value(ui: &Ui, id: Id, value: f32) -> Option<f32> {
+    kept(ui, id, value).map(|pending| pending.value)
+}
+
+/// The kept place of `id` while it holds: the show's `value` is not yet
+/// its value, and it is younger than [`PENDING`]. Else it is forgotten.
+fn kept(ui: &Ui, id: Id, value: f32) -> Option<Pending> {
+    let key = id.with("pending");
+    let kept = ui.data(|data| data.get_temp::<Pending>(key))?;
     let now = ui.input(|input| input.time);
-    ui.data_mut(|data| data.insert_temp(id.with("pending"), (place, now)));
+    let reached = (kept.value - value).abs() <= 1e-4 * value.abs().max(1.0);
+    if reached || now - kept.at >= PENDING || now < kept.at {
+        ui.data_mut(|data| data.remove::<Pending>(key));
+        return None;
+    }
+    Some(kept)
+}
+
+/// Keeps the place and the value that a notch or a key gave control `id`,
+/// for [`pending`].
+pub fn keep_pending(ui: &Ui, id: Id, (place, value): (f32, f32)) {
+    let at = ui.input(|input| input.time);
+    ui.data_mut(|data| data.insert_temp(id.with("pending"), Pending { place, value, at }));
 }
 
 /// The touch-and-slide fader of a touched rotary control in `rect`, a

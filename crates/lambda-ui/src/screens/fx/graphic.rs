@@ -23,20 +23,21 @@ use lambda_protocol::Request;
 use super::blocks::Block;
 use super::eq::{self, Band, point_hz};
 use super::{
-    Controls, drag_set, in_group, keep_graph, modifiers, rate, reset, touched_id, value_of, values,
+    Controls, drag_id, drag_set, in_group, keep_graph, modifiers, rate, reset, touched_id,
+    value_of, values,
 };
 use crate::app::{Armed, Command, Cx};
 use crate::scale::Scale;
 use crate::theme::graph::{Axis, Graph};
 use crate::theme::knob::key_step;
-use crate::theme::rotary::wheel_notches;
+use crate::theme::rotary::{keep_pending, wheel_notches};
 use crate::theme::widgets::{action_width, focus_outline, paint_text, two_step};
 use crate::theme::{Density, LINE, Role, TOUCH, Token, radius, space};
 
 /// The narrowest band before the bank scrolls, with a mouse, and the
 /// widest.
 const MIN_BAND: f32 = 18.0;
-const MAX_BAND: f32 = 40.0;
+const MAX_BAND: f32 = 64.0;
 /// The lowest bank of faders.
 const LEAST: f32 = 140.0;
 /// The gain axis of the faders and the curve, in dB: a band's range.
@@ -131,7 +132,13 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
             bank.show(&mut child, cx);
         }
     };
-    super::frame(ui, cx, &controls, (&blocks, None), (LEAST, &mut top));
+    super::frame(
+        ui,
+        cx,
+        &controls,
+        (&blocks, None),
+        (LEAST, f32::INFINITY, &mut top),
+    );
 }
 
 /// The bank of faders over the curve.
@@ -181,15 +188,16 @@ impl Bank<'_> {
         // Its legend over the bank, where no fader crosses it.
         let legend = frame.right_top() + Vec2::new(-space::S6, -LINE - space::S6);
         eq::analyser(ui, cx, fx, &graph, Some(legend));
-        // The curve first, dim: the faders are over it.
-        let token = if fx.bypass { Token::Faint } else { Token::Dim };
+        // The curve first, faint and thin: the faders are over it, and a
+        // flat EQ's caps do not read as one line with it.
+        let token = Token::Faint;
         let curve = self
             .curves
             .whole
             .iter()
             .enumerate()
             .map(|(index, db)| (graph.x.fraction(point_hz(index)), GAIN.fraction(*db)));
-        graph.paint_curve(ui, curve, Stroke::new(1.5, token.color()));
+        graph.paint_curve(ui, curve, Stroke::new(1.0, token.color()));
         for (band, (&centre, gain)) in hz.iter().zip(self.gains).enumerate() {
             self.fader(ui, cx, &graph, (band, centre), gain);
         }
@@ -198,6 +206,10 @@ impl Bank<'_> {
     /// One band's fader, centred at `centre` Hz: its track, its thumb and
     /// its label under the bank (odd bands on the second line, so labels
     /// have two bands of room).
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one fader: its track, cap, label, access and input"
+    )]
     fn fader(
         &self,
         ui: &Ui,
@@ -241,9 +253,11 @@ impl Bank<'_> {
                 Token::Accent.color().gamma_multiply(0.7),
             );
         }
+        // A fader cap: taller than wide on a narrow band, with a grip line
+        // across, so a row of caps at 0 dB reads as caps.
         let thumb = Rect::from_center_size(
             Pos2::new(x, y),
-            Vec2::new((self.band_width - space::S4).clamp(8.0, 26.0), 12.0),
+            Vec2::new((self.band_width - space::S4).clamp(8.0, 26.0), 20.0),
         );
         let lit =
             self.editable && (response.hovered() || response.dragged() || response.has_focus());
@@ -298,11 +312,16 @@ impl Bank<'_> {
             let (_, up) = graph.travel(response.drag_delta() * fine);
             drag_set(ui, cx, fx.id, gain, GAIN.value(place + up));
         } else {
+            // `value` holds a notch's or a key's value until the engine
+            // answers, so no notch is lost.
             let notches = wheel_notches(ui, response.hovered());
             let keys = key_step(ui, &response).map_or(0.0, |step| step * 0.5);
             let moved = notches / NOTCHES * fine + keys / 24.0 * fine;
             if moved != 0.0 {
-                drag_set(ui, cx, fx.id, gain, GAIN.value(place + moved));
+                let place = (place + moved).clamp(0.0, 1.0);
+                let new = GAIN.value(place);
+                keep_pending(ui, drag_id(fx.id, gain.id), (place, new));
+                drag_set(ui, cx, fx.id, gain, new);
             }
         }
     }

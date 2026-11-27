@@ -29,12 +29,15 @@ use lambda_protocol::{FxSide, SpectrumTap, spectrum_band_hz};
 
 use super::blocks::{self, Block, Switch};
 use super::{
-    Controls, ROW_GAP, STACK, curve_key, drag_by, drag_set_all, face, find, in_group, keep_graph,
-    meter_column, meter_width, modifiers, part_group, rate, reset, select_part, selected_part,
-    value_of, values,
+    Controls, ROW_GAP, STACK, curve_key, drag_by, drag_id, drag_set, drag_set_all, face, find,
+    in_group, keep_graph, meter_column, meter_width, modifiers, part_group, rate, reset,
+    select_part, selected_part, value_of, values,
 };
 use crate::app::Cx;
+use crate::scale::Scale;
 use crate::theme::graph::{Axis, FREQ_MARKS, Graph, HANDLE};
+use crate::theme::hardware::text_width;
+use crate::theme::rotary::{keep_pending, wheel_notches};
 use crate::theme::value_box;
 use crate::theme::widgets::paint_text;
 use crate::theme::{Role, Token, space};
@@ -618,7 +621,9 @@ pub(super) fn analyser(ui: &Ui, cx: &Cx<'_>, fx: &FxInstance, graph: &Graph, leg
             graph.x.fraction(centre),
         )
     };
-    let shade = Token::SegmentOff.color().gamma_multiply(0.5);
+    // Fainter than every EQ curve, so a flat EQ never reads as the
+    // spectrum.
+    let shade = Token::SegmentOff.color().gamma_multiply(0.3);
     let painter = ui.painter().with_clip_rect(graph.rect);
     // Its own scale, in dBFS, at the right: the spectrum is not on the
     // EQ's gain grid.
@@ -652,27 +657,40 @@ pub(super) fn analyser(ui: &Ui, cx: &Cx<'_>, fx: &FxInstance, graph: &Graph, leg
         let (_, _, centre) = place(band);
         (centre, ANALYSER.fraction(db.max(ANALYSER.min)).max(0.0))
     });
-    graph.paint_curve(ui, line, Stroke::new(1.0, Token::Dim.color()));
+    graph.paint_curve(ui, line, Stroke::new(1.0, Token::Faint.color()));
     if let Some(after) = after {
         for (band, peak) in after.bands.iter().enumerate() {
             let held = peak.held(cx.now);
             if held <= ANALYSER.min {
                 continue;
             }
-            let (left, right, _) = place(band);
+            // A short tick at the band's centre.
+            let (_, _, centre) = place(band);
             let y = graph.at(0.0, ANALYSER.fraction(held)).y;
-            let (left, right) = (graph.at(left, 0.0).x, graph.at(right, 0.0).x);
-            painter.hline(left..=right, y, Stroke::new(1.0, Token::Faint.color()));
+            let x = graph.at(centre, 0.0).x;
+            painter.hline(
+                (x - 2.0)..=(x + 2.0),
+                y,
+                Stroke::new(1.0, Token::Faint.color()),
+            );
         }
     }
+    // A short legend where the long one does not fit half the graph.
+    let room = graph.rect.width() / 2.0;
+    let long = "Spectrum (dBFS, right scale): in shaded · out line · held peaks ticks";
+    let words = if text_width(ui, long, Role::Label) <= room {
+        long
+    } else {
+        "Spectrum dBFS: in shaded · out line"
+    };
     paint_text(
         ui,
         legend_at,
         Align2::RIGHT_TOP,
-        "Spectrum (dBFS, right scale): in shaded · out line · held peaks ticks",
+        words,
         Role::Label,
         Token::Dim,
-        graph.rect.width() / 2.0,
+        room.max(text_width(ui, words, Role::Label)),
     );
 }
 
@@ -814,11 +832,18 @@ impl BandHandle<'_> {
                 }
             }
         }
-        let scroll = ui.input(|input| input.smooth_scroll_delta.y);
-        if let Some(q) = band.q.filter(|_| response.hovered() && scroll != 0.0) {
-            // The wheel sets the Q here; the popout must not scroll.
-            ui.input_mut(|input| input.smooth_scroll_delta.y = 0.0);
-            drag_by(ui, cx, fx.id, values, q, scroll / 400.0);
+        // The wheel sets the Q here, as on a value box: its travel holds
+        // until the engine answers, and the popout does not scroll.
+        let notches = band
+            .q
+            .map_or(0.0, |_| wheel_notches(ui, response.hovered()));
+        if let Some(q) = band.q.filter(|_| notches != 0.0) {
+            let scale = Scale::fx(q);
+            let place =
+                (scale.position(value_of(values, q)) + notches / 50.0 * fine).clamp(0.0, 1.0);
+            let new = scale.value(place);
+            keep_pending(ui, drag_id(fx.id, q.id), (place, new));
+            drag_set(ui, cx, fx.id, q, new);
         }
         response.clicked() || response.drag_started()
     }

@@ -888,7 +888,11 @@ fn eq_spectra(show: &Show, time: f64) -> Vec<lambda_protocol::Spectrum> {
 
 /// The meters at one instant: a level for each strip from its index, one
 /// channel near clip, main's loudness; each effect at work on a drum-like
-/// signal ([`hit`]) at `time` seconds.
+/// signal ([`hit`]) at `time` seconds. A disabled effect sends none.
+#[allow(
+    clippy::too_many_lines,
+    reason = "every strip, bus and effect of one frame"
+)]
 pub fn meters(show: &Show, time: f64) -> MeterFrame {
     let live: Vec<(FxMeters, f32)> = (show.fx.iter())
         .enumerate()
@@ -916,8 +920,9 @@ pub fn meters(show: &Show, time: f64) -> MeterFrame {
                 })
                 .collect::<Vec<_>>()
         };
+        // A disabled effect does not run: the engine sends no meters of it.
         let reduction = (show.fx.iter().zip(&live))
-            .filter(|(fx, _)| fx.kind.reports_gain_reduction())
+            .filter(|(fx, _)| fx.kind.reports_gain_reduction() && !fx.disabled)
             .filter(|(fx, _)| ch.inserts.contains(&Some(fx.id)))
             .map(|(fx, (_, db))| FxReduction { fx: fx.id, db: *db })
             .collect();
@@ -986,7 +991,10 @@ pub fn meters(show: &Show, time: f64) -> MeterFrame {
                 })
                 .collect(),
         }),
-        fx: live.into_iter().map(|(meters, _)| meters).collect(),
+        fx: (show.fx.iter().zip(live))
+            .filter(|(fx, _)| !fx.disabled)
+            .map(|(_, (meters, _))| meters)
+            .collect(),
         spectra: eq_spectra(show, time),
     }
 }

@@ -3,7 +3,7 @@
 //! at the crossovers, each with its gain change from the detail meters as
 //! a bar from the top; beside it the selected band's transfer curve (as in
 //! the dynamics view) and the meters. Under them one block per band in its
-//! colour ([`blocks`](super::blocks)), all in view, each with its Bypass
+//! colour ([`blocks`](super::blocks)), all in view, each with its In
 //! switch, its controls and its gain change as a bar; then a block of the
 //! crossovers, the knee and the output. A crossover line drags across. A
 //! click on a region or a block selects the band.
@@ -88,12 +88,12 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
         cx,
         &controls,
         (&blocks, Some(selected)),
-        (LEAST, &mut top),
+        (LEAST, f32::INFINITY, &mut top),
     );
 }
 
 /// The blocks of a multiband kind: one per band in its colour, with its
-/// Bypass switch, its controls and its gain change bar, then the controls
+/// In switch (lit while the band is not bypassed), its controls and its gain change bar, then the controls
 /// of every band (the crossovers, the knee, the output).
 fn band_blocks(kind: lambda_model::FxKind, count: usize) -> Vec<Block> {
     let mut blocks: Vec<Block> = (0..count)
@@ -147,7 +147,10 @@ fn band_map(
         y: CHANGE,
     };
     keep_graph(ui, fx.id, 0, graph);
-    graph.paint_frame(ui, &FREQ_MARKS, &[], None);
+    // The grid lines now; their words after the regions, clear of the
+    // crossover lines.
+    let lines: Vec<(f32, &str)> = FREQ_MARKS.iter().map(|(hz, _)| (*hz, "")).collect();
+    graph.paint_frame(ui, &lines, &[], None);
     // The regions follow the crossovers in order; the kernel does not sort
     // them, so a region never starts left of the one before.
     let mut edges = vec![Axis::FREQ.min];
@@ -167,8 +170,29 @@ fn band_map(
             Pos2::new(graph.point(edges[band + 1], 0.0).x, rect.bottom()),
         )
         .intersect(rect);
-        if region_ui(ui, cx, fx, &graph, region, band, count, band == selected) {
+        if region_ui(ui, cx, fx, region, band, count, band == selected) {
             picked = Some(band);
+        }
+    }
+    let lines: Vec<f32> = (crossovers.iter())
+        .map(|crossover| graph.point(value_of(values, crossover), 0.0).x)
+        .collect();
+    for (hz, words) in FREQ_MARKS {
+        let x = graph.point(hz, 0.0).x + space::S2;
+        let width = crate::theme::hardware::text_width(ui, words, Role::MonoSmall);
+        let clear = lines
+            .iter()
+            .all(|line| *line < x - HANDLE - 2.0 || *line > x + width + HANDLE + 2.0);
+        if clear && x > rect.left() && x + width < rect.right() {
+            paint_text(
+                ui,
+                Pos2::new(x, rect.bottom() - space::S2),
+                Align2::LEFT_BOTTOM,
+                words,
+                Role::MonoSmall,
+                Token::Dim,
+                f32::INFINITY,
+            );
         }
     }
     for (index, crossover) in crossovers.iter().enumerate() {
@@ -197,7 +221,6 @@ fn region_ui(
     ui: &Ui,
     cx: &Cx<'_>,
     fx: &FxInstance,
-    graph: &Graph,
     region: Rect,
     band: usize,
     count: usize,
@@ -251,12 +274,13 @@ fn region_ui(
         .find(|meter| group.is_some() && meter.group == group && meter.key.ends_with("change_db"))
         .and_then(|meter| cx.mirror.fx_levels(fx.id)?.value(meter.id.0, cx.now));
     if let Some(db) = change.map(|db| if db.abs() < 0.05 { 0.0 } else { db }) {
-        let bar = Rect::from_min_max(
-            Pos2::new(region.center().x - 6.0, graph.point(Axis::FREQ.min, 0.0).y),
-            Pos2::new(
-                region.center().x + 6.0,
-                graph.point(Axis::FREQ.min, db.clamp(CHANGE.min, 0.0)).y,
-            ),
+        // The bar hangs under the name and the reading, so it never
+        // covers them.
+        let top = region.top() + space::S4 + 2.0 * LINE + space::S4;
+        let room = (region.bottom() - LINE - space::S4 - top).max(0.0);
+        let bar = Rect::from_min_size(
+            Pos2::new(region.left() + space::S6, top),
+            Vec2::new(10.0, room * (db.clamp(CHANGE.min, 0.0) / CHANGE.min)),
         );
         painter.rect_filled(bar, 0.0, colour);
         paint_text(

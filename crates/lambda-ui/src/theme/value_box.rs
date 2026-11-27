@@ -170,7 +170,7 @@ pub fn value_box(ui: &mut Ui, rect: Rect, value: &ValueBox<'_>) -> Turned {
         Sense::hover()
     };
     let response = ui.interact(density.hit(rect), value.id, sense);
-    let base = pending(ui, value.id, scale.position(value.value));
+    let base = pending(ui, value.id, (scale.position(value.value), value.value));
     let position = drag_position(ui, &response, value.id, base);
     let shown = scale.value(position);
     let reset = scale.position(value.reset);
@@ -180,7 +180,7 @@ pub fn value_box(ui: &mut Ui, rect: Rect, value: &ValueBox<'_>) -> Turned {
         None
     };
     if let Some((place, true)) = turned {
-        keep_pending(ui, value.id, place);
+        keep_pending(ui, value.id, (place, scale.value(place)));
     }
     let target = turned.map(|(place, _)| place);
     if density == Density::Mouse && value.enabled {
@@ -212,14 +212,16 @@ pub fn value_box(ui: &mut Ui, rect: Rect, value: &ValueBox<'_>) -> Turned {
         inner.width(),
     );
     let typed = if typing_open(ui.ctx(), typing) {
-        entry(ui, rect, (typing, value.enabled), &scale, shown)
+        typing_card(
+            ui,
+            rect,
+            (typing, value.enabled),
+            &scale,
+            (shown, value.reset),
+        )
     } else {
         None
-    }
-    .map(|entry| match entry {
-        Entry::Typed(typed) => typed,
-        Entry::Reset => value.reset,
-    });
+    };
     let response = if value.full == value.name && value.active {
         response
     } else if value.active {
@@ -266,8 +268,13 @@ fn click_to_type(ui: &Ui, response: &Response, typing: Id) {
             .request_repaint_after(std::time::Duration::from_secs_f64(DOUBLE));
         return;
     }
+    // A press elsewhere before the wait ends (a drag of another control)
+    // cancels it: the card opens only after a lone click.
+    let elsewhere = ui.input(|input| input.pointer.any_pressed()) && !response.contains_pointer();
     if let Some((at, quiet)) = kept {
-        if at.is_finite() && now - at >= DOUBLE {
+        if at.is_finite() && elsewhere {
+            ui.data_mut(|data| data.remove::<(f64, f64)>(key));
+        } else if at.is_finite() && now - at >= DOUBLE {
             ui.data_mut(|data| data.remove::<(f64, f64)>(key));
             open_typing(ui.ctx(), typing);
         } else if at.is_infinite() && now >= quiet {
@@ -277,6 +284,30 @@ fn click_to_type(ui: &Ui, response: &Response, typing: Id) {
                 .request_repaint_after(std::time::Duration::from_secs_f64(DOUBLE));
         }
     }
+}
+
+/// The width of the reading of `value` at `position`, in mono.
+fn scale_reading_width(ui: &Ui, value: &ValueBox<'_>, position: f32) -> f32 {
+    let reading = value.scale.label(value.scale.value(position));
+    galley(ui, &reading, Role::Mono, Token::Text, f32::INFINITY)
+        .size()
+        .x
+}
+
+/// The typing card of a control in `rect` while its typed value `typing` is
+/// open ([`entry`]): every effect control types in it, a value box and a
+/// face's knob alike. Returns the typed value, or `reset` for Reset.
+pub fn typing_card(
+    ui: &Ui,
+    rect: Rect,
+    (typing, enabled): (Id, bool),
+    scale: &Scale,
+    (shown, reset): (f32, f32),
+) -> Option<f32> {
+    entry(ui, rect, (typing, enabled), scale, shown).map(|entry| match entry {
+        Entry::Typed(typed) => typed,
+        Entry::Reset => reset,
+    })
 }
 
 /// What the typed entry gave in a frame.
@@ -397,7 +428,14 @@ fn paint(
         let (y, room) = if stacked(ui.ctx(), rect) {
             (rect.top() + space::S4 + 6.0, rect.width() - space::S4 * 2.0)
         } else {
-            (rect.center().y - BAR / 2.0, rect.width() / 2.0)
+            // The name takes what the reading leaves, so it is cut only
+            // where the two do not fit side by side.
+            let reading = scale_reading_width(ui, value, position);
+            let inner = rect.width() - 2.0 * side(ui.ctx(), rect);
+            (
+                rect.center().y - BAR / 2.0,
+                (inner - reading - space::S6).max(inner * 0.3),
+            )
         };
         paint_text(
             ui,

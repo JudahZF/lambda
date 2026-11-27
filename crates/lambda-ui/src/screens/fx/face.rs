@@ -47,6 +47,7 @@ use crate::theme::hardware::{
     paint_lamp, paint_panel, paint_plate, paint_scale, paint_vu, text_width,
 };
 use crate::theme::knob::{self, Knob};
+use crate::theme::value_box;
 use crate::theme::widgets::{choice, list_row, picker_at};
 use crate::theme::{Density, LINE, Role, Token, space};
 
@@ -419,12 +420,14 @@ const CONSOLE_KNOB: KnobLook = KnobLook {
     shape: KnobShape::Fluted,
 };
 
-/// The window under a knob, high, and the line for a note under it.
+/// The window under a knob, high, and the line between the knob and the
+/// window: the scale's end words, or the value that the model uses.
 const WINDOW: f32 = 18.0;
-const NOTE: f32 = 12.0;
+const NOTE: f32 = 15.0;
 
 /// How a face fits its room: roomy, or compact (a touch screen or a
-/// narrow card), where the scales have ticks but no words.
+/// narrow card), where a scale has words at its ends and steps only, a
+/// knob is smaller and the name plate is one row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Fit {
     compact: bool,
@@ -443,34 +446,37 @@ impl Fit {
 
     /// The room over a knob: its legend and the scale's words.
     const fn over(self) -> f32 {
-        LINE + if self.compact { 8.0 } else { 22.0 }
+        LINE + if self.compact { 12.0 } else { 22.0 }
     }
 
-    /// The room under a knob: the scale's end words, its window and a note
-    /// (a compact face has the note in the window).
-    const fn under(self) -> f32 {
-        if self.compact {
-            5.0 + WINDOW
-        } else {
-            12.0 + WINDOW + NOTE
-        }
-    }
+    /// The room under a knob: the scale's end words (or the value that a
+    /// model uses, in their place) and its window; the same in every fit.
+    const UNDER: f32 = NOTE + WINDOW + 2.0;
 
     /// The room at each side of a knob for its scale's words.
     const fn side(self) -> f32 {
-        if self.compact { 6.0 } else { 30.0 }
+        if self.compact { 22.0 } else { 30.0 }
     }
 
-    /// The least knob: on a touch screen it takes a finger in at least
-    /// 40 px round its centre, drawn smaller.
+    /// The least knob of the strip: on a touch screen it takes a finger in
+    /// at least 40 px round its centre, drawn smaller.
     const fn least(self) -> f32 {
         if self.touch { 34.0 } else { 26.0 }
     }
 
-    /// The height of the strip of the other controls: its knobs have no
-    /// scale words.
+    /// The least primary knob: larger than the strip's on a touch screen.
+    const fn least_primary(self) -> f32 {
+        if self.touch { 44.0 } else { 26.0 }
+    }
+
+    /// The height of the strip of the other controls: compact knobs with
+    /// their end words, windows and notes.
     const fn strip(self) -> f32 {
-        LINE + 8.0 + if self.touch { 34.0 } else { 30.0 } + 5.0 + WINDOW + 6.0
+        let compact = Self {
+            compact: true,
+            touch: self.touch,
+        };
+        compact.over() + self.least() + Fit::UNDER + 4.0
     }
 
     /// The space round the parts of a panel.
@@ -480,10 +486,10 @@ impl Fit {
 }
 
 /// The largest knob in a cell `size`, from `least` up to `most`.
-fn diameter(fit: Fit, size: Vec2, most: f32) -> f32 {
+fn diameter(fit: Fit, size: Vec2, (least, most): (f32, f32)) -> f32 {
     (size.x - 2.0 * fit.side())
-        .min(size.y - fit.over() - fit.under())
-        .clamp(fit.least(), most.max(fit.least()))
+        .min(size.y - fit.over() - Fit::UNDER)
+        .clamp(least, most.max(least))
 }
 
 /// The parameters of the character compressor, found once.
@@ -537,6 +543,11 @@ struct Dial {
     uses: Option<f32>,
     /// Words in the window in place of the reading.
     over: Option<&'static str>,
+    /// False while its switch is off (Key HP's frequency with Key HP off,
+    /// the release while Auto sets it): dim.
+    active: bool,
+    /// True: clockwise lowers the value ([`Knob::reversed`]).
+    reversed: bool,
     /// The band that the knob edits, for the console EQ's selection.
     part: Option<usize>,
 }
@@ -553,6 +564,8 @@ impl Dial {
             range: None,
             uses: None,
             over: None,
+            active: true,
+            reversed: false,
             part: None,
         }
     }
@@ -714,8 +727,10 @@ fn short_words(label: &str) -> String {
 
 /// A knob with its legend, scale and window in `cell`, its knob `d`
 /// across: the legend at the top of the cell, the knob under it, the
-/// window under the knob and, where the model uses another value than the
-/// stored one, that value in the warn colour under the window.
+/// window under the knob with the stored value and, where the model uses
+/// another value, `→` and that value in the warn colour over the window
+/// (in place of the end words).
+/// A scale always has its step words, or at least its end words.
 #[allow(
     clippy::too_many_arguments,
     reason = "one dial's place, look and facts"
@@ -734,7 +749,14 @@ fn dial_ui(
 ) {
     let fx = controls.fx;
     let desc = dial.desc;
-    let center = Pos2::new(cell.center().x, cell.top() + fit.over() + d / 2.0);
+    // The legend, knob and window stand in the middle of a tall cell.
+    let spare = ((cell.height() - fit.over() - d - Fit::UNDER) / 2.0).max(0.0);
+    let center = Pos2::new(cell.center().x, cell.top() + spare + fit.over() + d / 2.0);
+    let ink = if dial.active {
+        ink
+    } else {
+        ink.gamma_multiply(0.55)
+    };
     legend(
         ui,
         Pos2::new(center.x, center.y - d / 2.0 - fit.over() + LINE / 2.0),
@@ -750,13 +772,7 @@ fn dial_ui(
     );
     let dial_rect = Rect::from_center_size(center, Vec2::splat(d));
     let control = Knob {
-        // A stepped knob keeps the place of its step, not a place on the
-        // scale, so it keeps it apart from the view's dragged values.
-        id: if dial.steps.is_some() {
-            super::drag_id(fx.id, desc.id).with("steps")
-        } else {
-            super::drag_id(fx.id, desc.id)
-        },
+        id: super::face_id(fx.id, desc.id),
         name: &dial.legend,
         full: desc.name,
         value: value_of(controls.values, desc),
@@ -766,12 +782,39 @@ fn dial_ui(
         steps: dial.steps,
         words: dial.words,
         over: dial.over,
+        active: dial.active,
+        reversed: dial.reversed,
     };
-    let marks = marks(&control, d >= 56.0);
-    // A small knob has no room round it for words: its ticks stay.
-    let words = !fit.compact && d >= 40.0;
-    let marks: Vec<(f32, &str)> = (marks.iter())
-        .map(|(place, text)| (*place, if words { text.as_str() } else { "" }))
+    let large = !fit.compact && d >= 56.0;
+    let all = marks(&control, large);
+    // A stepped knob has its step words; a continuous one its end words at
+    // least, and on a large knob some between.
+    // Where the model uses another value, that value takes the end words'
+    // line (the hover gives the range). A stepped knob in a tight cell has
+    // the words of its end and middle steps.
+    let ends_only = control.steps.is_none() && !large;
+    let last = all.len().saturating_sub(1);
+    let widest = (all.iter())
+        .map(|(_, text)| text_width(ui, text, Role::MonoSmall))
+        .fold(0.0, f32::max);
+    let tight = (cell.width() - d) / 2.0 < widest + 8.0;
+    let marks: Vec<(f32, &str)> = (all.iter().enumerate())
+        .map(|(index, (place, text))| {
+            let end = index == 0 || index == last;
+            let middle = index == last / 2;
+            // A compact face has no room over a knob for words at its top.
+            let top = fit.compact && (place - 0.5).abs() < 0.15;
+            let shown = if control.steps.is_some() && tight {
+                end || middle
+            } else {
+                !ends_only || end
+            } && !top;
+            // An end word stands beside the knob: it shows where it fits
+            // its side of the cell, so it never meets the next knob's.
+            let fits = text_width(ui, text, Role::MonoSmall) + 2.0 <= (cell.width() - d) / 2.0;
+            let shown = shown && !(end && (dial.uses.is_some() || !fits));
+            (*place, if shown { text.as_str() } else { "" })
+        })
         .collect();
     let scale_panel = Panel {
         legend: ink,
@@ -779,24 +822,10 @@ fn dial_ui(
     };
     paint_scale(ui, center, d / 2.0, &marks, None, &scale_panel);
     let window_width = (d + 30.0).max(64.0).min(cell.width() - 4.0);
-    let note = if fit.compact { 0.0 } else { NOTE };
     let reading = Rect::from_center_size(
-        Pos2::new(
-            center.x,
-            dial_rect.bottom() + fit.under() - note - WINDOW / 2.0,
-        ),
+        Pos2::new(center.x, dial_rect.bottom() + NOTE + WINDOW / 2.0),
         Vec2::new(window_width, WINDOW),
     );
-    // A compact face has no line under the window: the value that the
-    // model uses is in the window, and the stored one in the hover.
-    let uses_words = dial
-        .uses
-        .filter(|_| fit.compact)
-        .map(|used| format!("uses {}", Scale::fx(desc).label(used)));
-    let control = Knob {
-        over: uses_words.as_deref().or(control.over),
-        ..control
-    };
     let turned = knob::knob(ui, dial_rect, reading, &control, look);
     if let Some(used) = dial.uses {
         ui.painter().rect_stroke(
@@ -805,27 +834,28 @@ fn dial_ui(
             egui::Stroke::new(1.0, Token::Warn.color()),
             egui::StrokeKind::Outside,
         );
-        // Under the window, so a finger with no hover sees it too.
-        if !fit.compact {
-            let words = format!("uses {}", Scale::fx(desc).label(used));
-            crate::theme::widgets::paint_text(
-                ui,
-                Pos2::new(center.x, reading.bottom() + NOTE / 2.0 + 1.0),
-                Align2::CENTER_CENTER,
-                &words,
-                Role::MonoSmall,
-                Token::Warn,
-                cell.width(),
-            );
-        }
+        // On its own line over the window, so a finger with no hover sees
+        // it too.
+        // Short, so it fits a small knob's cell: the window has the unit.
+        let words = format!("\u{2192} {}", short_number(used));
+        crate::theme::widgets::paint_text(
+            ui,
+            Pos2::new(center.x, reading.top() - NOTE / 2.0),
+            Align2::CENTER_CENTER,
+            &words,
+            Role::MonoSmall,
+            Token::Warn,
+            cell.width(),
+        );
         ui.interact(
-            reading,
+            reading.union(reading.translate(Vec2::new(0.0, -NOTE))),
             Id::new(("fx-face-note", fx.id, desc.id)),
             Sense::hover(),
         )
         .on_hover_text(format!(
-            "{}: this model uses {} (its range is {} to {})",
+            "{}: {} stored; this model uses {} (its range is {} to {})",
             desc.name,
+            Scale::fx(desc).label(control.value),
             Scale::fx(desc).label(used),
             Scale::fx(desc).label(dial.range.map_or(desc.min, |range| range.0)),
             Scale::fx(desc).label(dial.range.map_or(desc.max, |range| range.1)),
@@ -912,6 +942,7 @@ fn bypass_ui(ui: &Ui, cx: &mut Cx<'_>, controls: &Controls<'_>, rect: Rect, lit:
         (on, controls.editable, response.hovered()),
         lit,
     );
+    crate::theme::widgets::focus_outline(ui, &response, rect);
     let response = response.on_hover_text("In: the effect acts; out, it is bypassed");
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Checkbox, controls.editable, on, "In")
@@ -1069,6 +1100,7 @@ fn ratio_buttons(
             (on, controls.editable, response.hovered()),
             lit,
         );
+        crate::theme::widgets::focus_outline(ui, &response, place);
         let spoken = format!("{}: {}", desc.name, Scale::fx(desc).label(*step));
         let response = response.on_hover_text(&spoken);
         response.widget_info(|| {
@@ -1087,7 +1119,8 @@ fn ratio_buttons(
 
 /// The ratio of the distortion face as a row of lamps with their ratios in
 /// `rect`: the lamp of the nearest ratio is lit, a click on a ratio sets
-/// it, and the exact ratio is in a window at the right.
+/// it, and the exact ratio is in a box at the right that moves it between
+/// the lamps.
 fn ratio_lamps(
     ui: &mut Ui,
     cx: &mut Cx<'_>,
@@ -1099,7 +1132,7 @@ fn ratio_lamps(
     let value = value_of(controls.values, desc);
     let ratios: Vec<f32> = LAMP_RATIOS.iter().map(|(ratio, _)| *ratio).collect();
     let current = knob::nearest_step(&ratios, value);
-    let window = 56.0;
+    let window = 64.0;
     let lamps = Rect::from_min_max(
         rect.min,
         Pos2::new(rect.right() - window - 6.0, rect.bottom()),
@@ -1127,6 +1160,7 @@ fn ratio_lamps(
         );
         let on = index == current;
         paint_lamp(ui.painter(), lamp, 7.0, (on, lit));
+        crate::theme::widgets::focus_outline(ui, &response, place.shrink2(Vec2::new(2.0, 0.0)));
         let shown = if narrow {
             words.trim_end_matches(":1")
         } else {
@@ -1164,34 +1198,35 @@ fn ratio_lamps(
         ink,
         80.0,
     );
+    // The exact ratio in a box that drags, takes the wheel and types, as a
+    // value box does: the values between the lamps.
     let reading = Rect::from_center_size(
         Pos2::new(rect.right() - window / 2.0, lamps.center().y),
-        Vec2::new(window, WINDOW),
+        Vec2::new(window, value_box::height(ui.ctx())),
     );
-    let control = Knob {
-        id: super::drag_id(fx.id, desc.id),
-        name: "Ratio",
-        full: desc.name,
-        value,
-        scale: Scale::fx(desc),
-        reset: desc.default,
-        enabled: controls.editable,
-        steps: None,
-        words: None,
-        over: None,
-    };
-    crate::theme::hardware::paint_window(ui.painter(), reading);
-    let typing = control.id.with("typed");
-    if let Some(typed) = crate::theme::widgets::typed_reading(
+    let turned = value_box::value_box(
         ui,
-        typing,
         reading,
-        controls.editable && Density::of(ui.ctx()) == Density::Mouse,
-        &control.scale,
-        value,
-        Token::Text,
-    ) {
-        cx.set(ParamRef::Fx(fx.id, desc.id), ParamValue::Number(typed));
+        &value_box::ValueBox {
+            id: super::face_id(fx.id, desc.id),
+            name: "",
+            full: desc.name,
+            value,
+            scale: Scale::fx(desc),
+            reset: desc.default,
+            enabled: controls.editable,
+            active: true,
+            colour: lit,
+        },
+    );
+    if let Some(new) = turned.value {
+        cx.set(ParamRef::Fx(fx.id, desc.id), ParamValue::Number(new));
+        ui.data_mut(|data| {
+            data.insert_temp(handle_id(fx.id, desc.id), Scale::fx(desc).position(new))
+        });
+    }
+    if turned.touched && Density::of(ui.ctx()) == Density::Touch {
+        ui.data_mut(|data| data.insert_temp(touched_id(fx.id), desc.id));
     }
 }
 
@@ -1237,7 +1272,11 @@ fn strip_ui(
         );
         match item {
             Item::Dial(dial) => {
-                let d = diameter(strip_fit, cell.size(), if fit.touch { 40.0 } else { 30.0 });
+                let d = diameter(
+                    strip_fit,
+                    cell.size(),
+                    (fit.least(), if fit.touch { 36.0 } else { 30.0 }),
+                );
                 dial_ui(
                     ui,
                     cx,
@@ -1332,10 +1371,12 @@ fn controls_of(
     if value(p.auto) >= 0.5 {
         release.over = Some("Auto");
         release.uses = None;
+        release.active = false;
     }
     let colour = Dial::new(p.colour, if index == 7 { "Drive" } else { "Colour" }).small();
     let mix = Dial::new(p.mix, "Mix").small();
-    let key = Dial::new(p.key_freq, "Key HP").small();
+    let mut key = Dial::new(p.key_freq, "Key HP").small();
+    key.active = value(p.key_hp) >= 0.5;
     let auto = Item::Switch(p.auto, "Auto");
     let key_in = Item::Switch(p.key_hp, "Key HP");
     let threshold = Dial::new(p.threshold, "Threshold");
@@ -1383,8 +1424,11 @@ fn controls_of(
         4 => (
             vec![
                 makeup("Gain"),
+                // The original's peak reduction turns up for more
+                // reduction: a threshold from the other side.
                 Dial {
                     legend: "Peak reduction".into(),
+                    reversed: true,
                     ..threshold
                 },
             ],
@@ -1410,17 +1454,13 @@ fn controls_of(
                 key_in,
             ],
         ),
-        // Vari-mu: big threshold and output, pointer knobs for the times.
+        // Vari-mu: big threshold and output, pointer knobs for the times;
+        // the original has no ratio control, so Ratio is in the strip.
         6 => (
-            vec![
-                threshold,
-                makeup("Output"),
-                attack.small(),
-                release.small(),
-                ratio.small(),
-            ],
+            vec![threshold, makeup("Output"), attack.small(), release.small()],
             vec![
                 auto,
+                small(ratio),
                 Item::Dial(colour),
                 Item::Dial(mix),
                 Item::Dial(key),
@@ -1524,8 +1564,8 @@ fn places_of(index: usize, main: Rect, fit: Fit) -> Places {
             places.state = Some(left[2].left_center() + Vec2::new(5.0, 0.0));
             let right = rows(parts[1], &[0.56, 0.44]);
             let top = columns(right[0], &[1.0, 1.0]);
-            let bottom = columns(right[1], &[1.0, 1.0, 1.0]);
-            places.cells = vec![top[0], top[1], bottom[0], bottom[1], bottom[2]];
+            let bottom = columns(right[1], &[1.0, 1.0]);
+            places.cells = vec![top[0], top[1], bottom[0], bottom[1]];
         }
         _ => {
             let parts = columns(main, &[0.42, 0.58]);
@@ -1536,6 +1576,54 @@ fn places_of(index: usize, main: Rect, fit: Fit) -> Places {
             places.ratio = Some(left[2].shrink2(Vec2::new(0.0, 2.0)));
             places.cells = columns(parts[1], &[1.0, 1.0, 1.0, 1.0]);
         }
+    }
+    places
+}
+
+/// The places of a compact face (a touch screen, a short card): its main
+/// part in one row, so a readable history fits under the face. The meter stays at
+/// the original's side; the Bus's In and Auto go to the strip.
+fn row_places(index: usize, main: Rect, fit: Fit) -> Places {
+    let pad = fit.pad();
+    let inner = main.shrink(pad);
+    let plate = 17.0;
+    let mut places = Places::default();
+    match index {
+        1 => {
+            let parts = columns(inner, &[0.22, 0.26, 0.52]);
+            let left = rows(parts[0], &[0.3, 0.45, 0.25]);
+            places.plate = Some((left[0].min, plate, false));
+            places.lamps = Some(left[1].shrink2(Vec2::new(0.0, 2.0)));
+            places.state = Some(left[2].left_center() + Vec2::new(5.0, 0.0));
+            places.meter = Some(parts[1].shrink2(Vec2::new(4.0, 2.0)));
+            places.cells = columns(parts[2], &[1.0, 1.0, 1.0]);
+        }
+        2 => {
+            let parts = columns(inner, &[0.2, 0.8]);
+            let left = rows(parts[0], &[0.22, 0.78]);
+            places.plate = Some((left[0].min, plate, false));
+            places.state = Some(left[0].left_center() + Vec2::new(46.0, 0.0));
+            places.meter = Some(left[1].shrink2(Vec2::new(2.0, 2.0)));
+            places.cells = columns(parts[1], &[1.0, 1.0, 1.0, 1.0, 1.0]);
+        }
+        5 => {
+            let parts = columns(inner, &[0.72, 0.28]);
+            places.cells = columns(parts[0], &[1.0, 1.0, 1.0, 1.0, 1.0]);
+            let right = rows(parts[1].shrink2(Vec2::new(4.0, 0.0)), &[0.22, 0.18, 0.6]);
+            places.plate = Some((right[0].min, plate, false));
+            places.state = Some(right[1].left_center() + Vec2::new(5.0, 0.0));
+            places.meter = Some(right[2]);
+        }
+        6 => {
+            let parts = columns(inner, &[0.28, 0.72]);
+            let left = rows(parts[0], &[0.2, 0.62, 0.18]);
+            places.plate = Some((left[0].min, plate, false));
+            places.meter = Some(left[1].shrink2(Vec2::new(2.0, 2.0)));
+            places.state = Some(left[2].left_center() + Vec2::new(5.0, 0.0));
+            places.cells = columns(parts[1], &[1.2, 1.2, 1.0, 1.0]);
+        }
+        // VCA, FET, Opto and Distortion are one row already.
+        _ => return places_of(index, main, fit),
     }
     places
 }
@@ -1611,7 +1699,7 @@ fn portrait_places(index: usize, main: Rect, fit: Fit, count: usize) -> Places {
 
 /// The height of a dial cell on a phone.
 fn portrait_cell(fit: Fit) -> f32 {
-    fit.over() + 52.0 + fit.under() + 14.0
+    fit.over() + 52.0 + Fit::UNDER + 14.0
 }
 
 /// The height of the main part of model `index` on a phone, `count`
@@ -1652,6 +1740,74 @@ fn model_index(controls: &Controls<'_>) -> usize {
     })
 }
 
+/// The model picker of the character compressor `fx` in a row (the card's
+/// Key row, on a touch screen): `Model: VCA`, which opens the list.
+pub(super) fn model_picker(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool) {
+    let Some(p) = Params::of(fx) else {
+        return;
+    };
+    let ParamKind::Choice(labels) = p.model.kind else {
+        return;
+    };
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a choice index"
+    )]
+    let index = (fx.params.value(p.model).round().max(0.0) as usize).min(MODELS.len() - 1);
+    let (_, place) = ui.allocate_space(Vec2::new(200.0, Density::of(ui.ctx()).row()));
+    let picked = model_list(ui, (fx, labels, index), place, editable);
+    set_model(cx, (fx, p.model), index, picked);
+}
+
+/// The model list: a picker field in `place` that opens the models.
+/// Returns the model picked.
+fn model_list(
+    ui: &Ui,
+    (fx, labels, index): (&FxInstance, &[&str], usize),
+    place: Rect,
+    editable: bool,
+) -> Option<usize> {
+    let current = labels.get(index).copied().unwrap_or_default();
+    let field = picker_at(
+        ui,
+        Rect::from_min_size(
+            place.min,
+            Vec2::new(200.0_f32.min(place.width()), place.height()),
+        ),
+        Id::new(("fx-face-model", fx.id)),
+        &format!("Model: {current}"),
+        Token::Text,
+        editable,
+    );
+    let mut picked = None;
+    if editable {
+        egui::Popup::menu(&field).show(|ui| {
+            for (at, label) in labels.iter().enumerate() {
+                if list_row(ui, label, "", at == index, true).clicked() {
+                    picked = Some(at);
+                }
+            }
+        });
+    }
+    picked
+}
+
+/// Sends the model `picked`, when it is not the current `index`.
+fn set_model(
+    cx: &mut Cx<'_>,
+    (fx, model): (&FxInstance, &ParamDesc),
+    index: usize,
+    picked: Option<usize>,
+) {
+    if let Some(picked) = picked.filter(|picked| *picked != index) {
+        cx.set(
+            ParamRef::Fx(fx.id, model.id),
+            ParamValue::Number(f32::from(u16::try_from(picked).unwrap_or(0))),
+        );
+    }
+}
+
 /// True when the model choice's parts fit `width` in one row.
 fn models_fit(ui: &Ui, width: f32) -> bool {
     let Some(ParamKind::Choice(labels)) =
@@ -1679,7 +1835,11 @@ pub(super) fn character_size(
     let index = model_index(controls);
     let model = &MODELS[index];
     let fit = fit_in(ui, index, (width, height));
-    let choice = Density::of(ui.ctx()).row() + space::S8;
+    let choice = if fit.touch {
+        0.0
+    } else {
+        Density::of(ui.ctx()).row() + space::S8
+    };
     if width < PORTRAIT {
         let (primary, _) = Params::of(controls.fx)
             .map(|p| controls_of(index, &p, controls.values))
@@ -1697,11 +1857,28 @@ pub(super) fn character_size(
     let most = (height - choice - fit.strip()).max(80.0);
     // Never lower than its rows of knobs need, whatever the room.
     let main = main.min(most).max(least_main(index, fit));
-    let face_width = (main * model.aspect + ears).min(width);
+    // A compact face is one row ([`row_places`]): it takes the width.
+    let face_width = if fit.compact {
+        width
+    } else {
+        (main * model.aspect + ears).min(width)
+    };
     Vec2::new(
         face_width.max(PORTRAIT.min(width)),
         choice + main + fit.strip(),
     )
+}
+
+/// The least height of the character compressor's face, `width` wide, in
+/// which it is roomy (not compact); `None` where it is compact at any
+/// height (a touch screen, a narrow card).
+pub(super) fn roomy_height(ui: &Ui, controls: &Controls<'_>, width: f32) -> Option<f32> {
+    let fit = Fit::of(ui, width);
+    if fit.compact || width < PORTRAIT {
+        return None;
+    }
+    let row = Density::of(ui.ctx()).row() + space::S8;
+    Some(row + least_main(model_index(controls), fit) + fit.strip())
 }
 
 /// The fit of the face of model `index` in a room `width` by `height`: the
@@ -1726,7 +1903,11 @@ fn fit_in(ui: &Ui, index: usize, (width, height): (f32, f32)) -> Fit {
 /// The least height of the main part of model `index`: its rows of knobs
 /// at their least size, with their legends and windows.
 fn least_main(index: usize, fit: Fit) -> f32 {
-    let cell = fit.over() + fit.least() + 8.0 + fit.under();
+    let cell = fit.over() + fit.least_primary() + 8.0 + Fit::UNDER;
+    // A compact face is one row ([`row_places`]).
+    if fit.compact {
+        return cell + 2.0 * fit.pad();
+    }
     let rows = [1.0, 2.0, 2.2, 1.2, 1.05, 1.3, 2.2, 1.25];
     cell * rows[index.min(rows.len() - 1)] + 2.0 * fit.pad()
 }
@@ -1754,47 +1935,28 @@ pub(super) fn character(ui: &mut Ui, cx: &mut Cx<'_>, controls: &Controls<'_>, r
     let index = model_index(controls);
     let model = &MODELS[index];
     let fit = fit_in(ui, index, (rect.width(), rect.height()));
-    let choice_height = Density::of(ui.ctx()).row();
-    if let ParamKind::Choice(labels) = p.model.kind {
+    // On a touch screen the model picker is in the card's Key row
+    // ([`model_picker`]): the face keeps the height for its live part.
+    let choice_height = if fit.touch {
+        -space::S8
+    } else {
+        Density::of(ui.ctx()).row()
+    };
+    if !fit.touch
+        && let ParamKind::Choice(labels) = p.model.kind
+    {
         let place = Rect::from_min_size(rect.min, Vec2::new(rect.width(), choice_height));
-        let picked = if fit.touch || !models_fit(ui, rect.width()) {
-            let current = labels.get(index).copied().unwrap_or_default();
-            let field = picker_at(
-                ui,
-                Rect::from_min_size(
-                    place.min,
-                    Vec2::new(200.0_f32.min(place.width()), choice_height),
-                ),
-                Id::new(("fx-face-model", fx.id)),
-                &format!("Model: {current}"),
-                Token::Text,
-                controls.editable,
-            );
-            let mut picked = None;
-            if controls.editable {
-                egui::Popup::menu(&field).show(|ui| {
-                    for (at, label) in labels.iter().enumerate() {
-                        if list_row(ui, label, "", at == index, true).clicked() {
-                            picked = Some(at);
-                        }
-                    }
-                });
-            }
-            picked
-        } else {
+        let picked = if models_fit(ui, rect.width()) {
             let mut child = ui.new_child(
                 egui::UiBuilder::new()
                     .max_rect(place)
                     .layout(egui::Layout::left_to_right(egui::Align::Min)),
             );
             choice(&mut child, labels, Some(index), controls.editable)
+        } else {
+            model_list(ui, (fx, labels, index), place, controls.editable)
         };
-        if let Some(picked) = picked.filter(|picked| *picked != index) {
-            cx.set(
-                ParamRef::Fx(fx.id, p.model.id),
-                ParamValue::Number(f32::from(u16::try_from(picked).unwrap_or(0))),
-            );
-        }
+        set_model(cx, (fx, p.model), index, picked);
     }
     let panel_rect = Rect::from_min_max(
         Pos2::new(rect.left(), rect.top() + choice_height + space::S8),
@@ -1820,6 +1982,8 @@ pub(super) fn character(ui: &mut Ui, cx: &mut Cx<'_>, controls: &Controls<'_>, r
     let (primary, items) = controls_of(index, &p, controls.values);
     let places = if rect.width() < PORTRAIT {
         portrait_places(index, main, fit, primary.len())
+    } else if fit.compact {
+        row_places(index, main, fit)
     } else {
         places_of(index, main, fit)
     };
@@ -1905,15 +2069,19 @@ pub(super) fn character(ui: &mut Ui, cx: &mut Cx<'_>, controls: &Controls<'_>, r
             _ => {}
         }
     }
-    let most_big = if fit.compact { 60.0 } else { 96.0 };
+    let most_big = if fit.compact { 60.0 } else { 120.0 };
     for (dial, cell) in primary.iter().zip(&places.cells) {
         let look = if dial.small {
             &model.small
         } else {
             &model.knob
         };
-        let most = if dial.small { most_big * 0.6 } else { most_big };
-        let d = diameter(fit, cell.size(), most);
+        let (least, most) = if dial.small {
+            (fit.least(), most_big * 0.6)
+        } else {
+            (fit.least_primary(), most_big)
+        };
+        let d = diameter(fit, cell.size(), (least, most));
         dial_ui(
             ui,
             cx,
@@ -1929,7 +2097,7 @@ pub(super) fn character(ui: &mut Ui, cx: &mut Cx<'_>, controls: &Controls<'_>, r
     if let Some(bypass) = places.bypass {
         bypass_ui(ui, cx, controls, bypass, model.lit);
     }
-    let strip_items: Vec<Item> = if places.auto.is_some() {
+    let mut strip_items: Vec<Item> = if places.auto.is_some() {
         items
             .into_iter()
             .filter(|item| !matches!(item, Item::Switch(desc, _) if desc.id == p.auto.id))
@@ -1937,6 +2105,13 @@ pub(super) fn character(ui: &mut Ui, cx: &mut Cx<'_>, controls: &Controls<'_>, r
     } else {
         items
     };
+    // The Bus's Auto goes to the strip where its face has no place for it
+    // (a touch face).
+    let has_auto = (strip_items.iter())
+        .any(|item| matches!(item, Item::Switch(desc, _) if desc.id == p.auto.id));
+    if places.auto.is_none() && !has_auto {
+        strip_items.insert(0, Item::Switch(p.auto, "Auto"));
+    }
     if strip_rows(rect.width(), fit) > 1.0 {
         let half = strip_items.len().div_ceil(2);
         let parts = rows(strip, &[1.0, 1.0]);
@@ -1982,12 +2157,12 @@ const CONSOLE_SECTIONS: [(&str, &[&str], Option<usize>); 4] = [
 pub(super) fn console_height(ui: &Ui, width: f32, room: f32) -> f32 {
     let fit = Fit::of(ui, width);
     let wanted = if width < PORTRAIT {
-        2.0 * (fit.over() + 64.0 + fit.under() + WINDOW + 10.0) + fit.strip() + 2.0 * fit.pad()
+        2.0 * (fit.over() + 64.0 + Fit::UNDER + WINDOW + 10.0) + fit.strip() + 2.0 * fit.pad()
     } else {
         width / 5.2 + fit.strip()
     };
     let least =
-        fit.over() + 2.0 * fit.least() + fit.under() + WINDOW + fit.strip() + 2.0 * fit.pad();
+        fit.over() + 2.0 * fit.least() + Fit::UNDER + WINDOW + fit.strip() + 2.0 * fit.pad();
     wanted.min(room).max(least)
 }
 
@@ -2043,7 +2218,7 @@ pub(super) fn console(
                     area.width(),
                     area.height() - title_room - button - WINDOW - 4.0,
                 ),
-                if fit.compact { 70.0 } else { 96.0 },
+                (fit.least_primary(), if fit.compact { 70.0 } else { 120.0 }),
             )
         })
         .fold(f32::INFINITY, f32::min);
@@ -2092,103 +2267,93 @@ pub(super) fn console(
             .filter_map(|key| find(key))
             .find(|desc| desc.kind == ParamKind::Toggle);
         let cell = Rect::from_min_max(body.min, Pos2::new(body.right(), body.bottom() - button));
-        let center = Pos2::new(cell.center().x, cell.top() + fit.over() - LINE + d / 2.0);
-        let dial_rect = Rect::from_center_size(center, Vec2::splat(d));
-        // The frequency (or the high-pass's steps) on the outer skirt, the
-        // gain on the inner cap; a section with one control has it whole.
-        // Two windows side by side need the room of `1.60 kHz` each.
-        let window_width =
-            (cell.width() - 8.0).min((d + 40.0).max(if gain.is_some() && freq.is_some() {
-                140.0
-            } else {
-                70.0
-            }));
-        let windows = Rect::from_min_size(
-            Pos2::new(
-                cell.center().x - window_width / 2.0,
-                dial_rect.bottom() + fit.under() - WINDOW - if fit.compact { 0.0 } else { NOTE },
-            ),
-            Vec2::new(window_width, WINDOW),
-        );
-        let indexes: [f32; 8] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
-        let mut outer = None;
-        if let Some(freq) = freq {
-            let ParamKind::Choice(labels) = freq.kind else {
-                continue;
-            };
-            let steps = &indexes[..labels.len().min(indexes.len())];
-            let knob = Knob {
-                id: super::drag_id(controls.fx.id, freq.id).with("steps"),
-                name: "Frequency",
-                full: freq.name,
-                value: value_of(controls.values, freq),
-                scale: Scale::fx(freq),
-                reset: freq.default,
-                enabled: controls.editable,
-                steps: Some(steps),
-                words: Some(labels),
-                over: None,
-            };
-            let marks = marks(&knob, true);
-            let words = !fit.compact && d >= 40.0;
-            let marks: Vec<(f32, &str)> = (marks.iter())
-                .map(|(place, text)| (*place, if words { text.as_str() } else { "" }))
-                .collect();
-            paint_scale(ui, center, d / 2.0, &marks, None, &CONSOLE);
-            let reading = if gain.is_some() {
-                Rect::from_min_size(windows.min, Vec2::new(windows.width() / 2.0 - 2.0, WINDOW))
-            } else {
-                windows
-            };
-            let look = KnobLook {
-                cap: CONSOLE_KNOB.body,
-                ..CONSOLE_KNOB
-            };
-            outer = Some((knob, dial_rect, reading, look, freq));
-        }
-        if let Some((knob, dial_rect, reading, look, freq)) = &outer {
-            let turned = knob::knob(ui, *dial_rect, *reading, knob, look);
-            console_turned(ui, cx, controls, freq, turned, *part);
-        }
-        if let Some(gain) = gain {
-            let inner = if outer.is_some() { d * 0.56 } else { d * 0.8 };
-            let inner_rect = Rect::from_center_size(center, Vec2::splat(inner));
-            let reading = if outer.is_some() {
-                Rect::from_min_max(
-                    Pos2::new(windows.center().x + 2.0, windows.top()),
-                    windows.max,
-                )
-            } else {
-                windows
-            };
-            let knob = Knob {
-                id: super::drag_id(controls.fx.id, gain.id),
-                name: "Gain",
-                full: gain.name,
-                value: value_of(controls.values, gain),
-                scale: Scale::fx(gain),
-                reset: gain.default,
-                enabled: controls.editable,
-                steps: None,
-                words: None,
-                over: None,
-            };
-            if outer.is_none() {
-                let marks = marks(&knob, true);
-                let words = !fit.compact && inner >= 40.0;
-                let marks: Vec<(f32, &str)> = (marks.iter())
-                    .map(|(place, text)| (*place, if words { text.as_str() } else { "" }))
-                    .collect();
-                paint_scale(ui, center, inner / 2.0, &marks, None, &CONSOLE);
+        let top = cell.top() + fit.over() - LINE;
+        let look = KnobLook {
+            cap: colour,
+            body: colour.gamma_multiply(0.7),
+            shape: KnobShape::Round,
+            ..CONSOLE_KNOB
+        };
+        match (freq, gain) {
+            // On a touch screen the frequency and the gain are two knobs
+            // side by side: a finger cannot take the thin ring of a
+            // dual-concentric knob apart from its cap.
+            (Some(freq), Some(gain)) if fit.touch => {
+                let halves = columns(cell, &[1.0, 1.0]);
+                let d = d.min(halves[0].width() - 2.0 * fit.side()).max(fit.least());
+                for (half, desc, look) in [(halves[0], freq, CONSOLE_KNOB), (halves[1], gain, look)]
+                {
+                    let center = Pos2::new(half.center().x, top + d / 2.0);
+                    let reading = Rect::from_center_size(
+                        Pos2::new(center.x, center.y + d / 2.0 + NOTE + WINDOW / 2.0),
+                        Vec2::new((half.width() - 6.0).min(d + 30.0), WINDOW),
+                    );
+                    console_knob(
+                        ui,
+                        cx,
+                        controls,
+                        (desc, *part),
+                        (center, d, reading),
+                        (&look, Some(fit)),
+                    );
+                }
             }
-            let look = KnobLook {
-                cap: colour,
-                body: colour.gamma_multiply(0.7),
-                shape: KnobShape::Round,
-                ..CONSOLE_KNOB
-            };
-            let turned = knob::knob(ui, inner_rect, reading, &knob, &look);
-            console_turned(ui, cx, controls, gain, turned, *part);
+            _ => {
+                let center = Pos2::new(cell.center().x, top + d / 2.0);
+                // The frequency (or the high-pass's steps) on the outer
+                // skirt, the gain on the inner cap; a section with one
+                // control has it whole. Two windows side by side need the
+                // room of `1.60 kHz` each.
+                let both = gain.is_some() && freq.is_some();
+                let window_width =
+                    (cell.width() - 8.0).min((d + 40.0).max(if both { 140.0 } else { 70.0 }));
+                let windows = Rect::from_min_size(
+                    Pos2::new(
+                        cell.center().x - window_width / 2.0,
+                        center.y + d / 2.0 + NOTE,
+                    ),
+                    Vec2::new(window_width, WINDOW),
+                );
+                let halves = [
+                    Rect::from_min_size(
+                        windows.min,
+                        Vec2::new(windows.width() / 2.0 - 2.0, WINDOW),
+                    ),
+                    Rect::from_min_max(
+                        Pos2::new(windows.center().x + 2.0, windows.top()),
+                        windows.max,
+                    ),
+                ];
+                if let Some(freq) = freq {
+                    let reading = if both { halves[0] } else { windows };
+                    let outer = KnobLook {
+                        cap: CONSOLE_KNOB.body,
+                        ..CONSOLE_KNOB
+                    };
+                    console_knob(
+                        ui,
+                        cx,
+                        controls,
+                        (freq, *part),
+                        (center, d, reading),
+                        (&outer, Some(fit)),
+                    );
+                }
+                if let Some(gain) = gain {
+                    let inner = if both { d * 0.56 } else { d * 0.8 };
+                    let reading = if both { halves[1] } else { windows };
+                    // The inner cap of a dual knob has no scale of its own.
+                    let fit = if both { None } else { Some(fit) };
+                    console_knob(
+                        ui,
+                        cx,
+                        controls,
+                        (gain, *part),
+                        (center, inner, reading),
+                        (&look, fit),
+                    );
+                }
+            }
         }
         if let Some(high_q) = high_q {
             let at = Rect::from_center_size(
@@ -2223,6 +2388,59 @@ pub(super) fn console(
         &items,
         (&CONSOLE, &look, CONSOLE.scale),
     );
+}
+
+/// A console EQ knob of `desc` (in band `part`) at `center`, `d` across,
+/// its reading in `reading`: a frequency choice as a stepped knob with its
+/// words, a gain as a continuous knob. It has its scale where `fit` is
+/// given (the inner cap of a dual-concentric knob has none).
+fn console_knob(
+    ui: &mut Ui,
+    cx: &mut Cx<'_>,
+    controls: &Controls<'_>,
+    (desc, part): (&ParamDesc, Option<usize>),
+    (center, d, reading): (Pos2, f32, Rect),
+    (look, fit): (&KnobLook, Option<Fit>),
+) {
+    const INDEXES: [f32; 8] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
+    let (steps, words, name) = match desc.kind {
+        ParamKind::Choice(labels) => (
+            Some(&INDEXES[..labels.len().min(INDEXES.len())]),
+            Some(labels),
+            "Frequency",
+        ),
+        _ => (None, None, "Gain"),
+    };
+    let knob = Knob {
+        id: super::face_id(controls.fx.id, desc.id),
+        name,
+        full: desc.name,
+        value: value_of(controls.values, desc),
+        scale: Scale::fx(desc),
+        reset: desc.default,
+        enabled: controls.editable,
+        steps,
+        words,
+        over: None,
+        active: true,
+        reversed: false,
+    };
+    if let Some(fit) = fit {
+        let large = !fit.compact && d >= 56.0;
+        let all = marks(&knob, large);
+        let ends_only = steps.is_none() && !large;
+        let last = all.len().saturating_sub(1);
+        let marks: Vec<(f32, &str)> = (all.iter().enumerate())
+            .map(|(index, (place, text))| {
+                let shown = !ends_only || index == 0 || index == last;
+                (*place, if shown { text.as_str() } else { "" })
+            })
+            .collect();
+        paint_scale(ui, center, d / 2.0, &marks, None, &CONSOLE);
+    }
+    let dial = Rect::from_center_size(center, Vec2::splat(d));
+    let turned = knob::knob(ui, dial, reading, &knob, look);
+    console_turned(ui, cx, controls, desc, turned, part);
 }
 
 /// Acts on what a console EQ knob of `desc` did: sends its value, lets the

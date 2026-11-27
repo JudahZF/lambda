@@ -1328,3 +1328,100 @@ fn a_view_client_sees_the_truth_and_no_enabled_controls() {
         "no value box takes input"
     );
 }
+
+/// The console EQ on a touch screen: a finger takes the Low band's
+/// frequency and its gain apart (two knobs side by side there, not one
+/// dual-concentric knob whose ring a finger cannot take), and each drag
+/// moves its own parameter only.
+#[test]
+fn a_finger_takes_the_console_eqs_frequency_and_gain_apart() {
+    let (show, strip) = show_with(FxInstance::new(FX, FxKind::ConsoleEq, Width::Mono));
+    let fake = FakeLink::new(show);
+    let mut ui = Harness::new(&fake);
+    ui.ctx.enable_accesskit();
+    ui.app.view_mut().touch = lambda_ui::TouchMode::On;
+    ui.size = Vec2::new(1024.0, 768.0);
+    ui.frames(3);
+    let view = ui.app.view_mut();
+    view.select(strip);
+    view.insert = Some(0);
+    ui.open(Screen::Strip);
+    ui.frames(2);
+    let freq = param_id(FxKind::ConsoleEq, "low_freq");
+    let gain = param_id(FxKind::ConsoleEq, "low_gain_db");
+    let at_freq = control(&ui, "Low frequency").expect("the frequency knob");
+    let at_gain = control(&ui, "Low gain").expect("the gain knob");
+    assert!(
+        !at_freq.intersects(at_gain),
+        "a finger tells them apart: {at_freq:?} {at_gain:?}"
+    );
+    for (rect, id) in [(at_freq, freq), (at_gain, gain)] {
+        let before = fake.history().len();
+        ui.drag(
+            rect.center(),
+            rect.center() + Vec2::new(0.0, -90.0),
+            6,
+            false,
+        );
+        ui.frames(2);
+        assert_eq!(touched(&sets_since(&fake, before)), [id]);
+    }
+}
+
+/// The opto face's peak reduction turns as the original's does: up (a
+/// drag up, clockwise) for more reduction, so the threshold goes down. Its
+/// window and its accessible name stay the threshold's.
+#[test]
+fn the_optos_peak_reduction_turns_up_for_more_reduction() {
+    let model = param_id(FxKind::CharacterCompressor, "model");
+    let threshold = param_id(FxKind::CharacterCompressor, "threshold_db");
+    let mut instance = FxInstance::new(FX, FxKind::CharacterCompressor, Width::Mono);
+    instance.params.0.insert(model, 4.0);
+    let (fake, mut ui) = open_named(instance);
+    let knob = control(&ui, "Threshold").expect("the peak reduction knob");
+    let before = engine_value(&fake, threshold.0);
+    ui.drag(
+        knob.center(),
+        knob.center() + Vec2::new(0.0, -60.0),
+        6,
+        false,
+    );
+    ui.frames(2);
+    let after = engine_value(&fake, threshold.0);
+    assert!(after < before - 1.0, "{before} -> {after}");
+}
+
+/// A knob whose model uses part of the range (the FET's attack, 0.02 to
+/// 0.8 ms) dragged past its end stays at the end while the pointer is
+/// down: the view shows 0.80 ms with no warning, and sends nothing over it.
+#[test]
+fn a_dragged_knob_past_its_models_end_shows_the_end() {
+    let model = param_id(FxKind::CharacterCompressor, "model");
+    let attack = param_id(FxKind::CharacterCompressor, "attack_ms");
+    let mut instance = FxInstance::new(FX, FxKind::CharacterCompressor, Width::Mono);
+    instance.params.0.insert(model, 3.0);
+    instance.params.0.insert(attack, 0.4);
+    let (fake, mut ui) = open_named(instance);
+    let knob = control(&ui, "Attack").expect("the FET's attack knob");
+    let before = fake.history().len();
+    ui.drag(
+        knob.center(),
+        knob.center() + Vec2::new(0.0, -500.0),
+        8,
+        true,
+    );
+    let painted = ui.frames(2);
+    assert!(contains(&painted, "0.80 ms"), "the window shows the end");
+    assert!(
+        !contains(&painted, "\u{2192}"),
+        "and no value that the model does not use"
+    );
+    for set in sets_since(&fake, before) {
+        if let (ParamRef::Fx(_, id), ParamValue::Number(value)) = (set.target, set.value)
+            && id == attack
+        {
+            assert!(value <= 0.8 + 1e-6, "{value} is in the model's range");
+        }
+    }
+    ui.release(knob.center());
+}

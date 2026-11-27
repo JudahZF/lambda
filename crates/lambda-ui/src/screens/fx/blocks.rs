@@ -1,8 +1,9 @@
 //! The blocks of a console-style editor: one block per band or section,
 //! all in view at once, under the editor's graph or beside its curve.
 //!
-//! A block has a title (its band's name in its band's colour), its In or
-//! Bypass switch in the title row where the kind has one, its shape or
+//! A block has a title (its band's name in its band's colour), its In
+//! switch in the title row where the kind has one (lit while the band
+//! acts, an EQ band's `enabled` or a multiband band's `bypass` off), its shape or
 //! mode buttons, its value boxes ([`value_box`]) and, for a band with a
 //! dynamic gain, a bar of that gain change at its right. A block of a band
 //! is tied to its node and its fill in the graph: a click on either
@@ -40,26 +41,26 @@ pub(super) const GAP: f32 = space::S6;
 /// The space between two cells of a block.
 const CELL_GAP: f32 = space::S4;
 /// The width of a block's gain change bar and its reading.
-const METER: f32 = 26.0;
-/// The width that a block's gain change bar takes at its right: a column
-/// in a roomy block; a dense block has the bar across, under its title.
-fn side_meter(block: &Block, dense: bool) -> f32 {
-    if block.change.is_some() && !dense {
-        METER + CELL_GAP
-    } else {
-        0.0
-    }
+const METER: f32 = 30.0;
+/// The width that a block's gain change bar takes at its right, in a
+/// block `inner` wide: a column, unless a dense block has the bar in its
+/// title row.
+fn side_meter(ui: &Ui, block: &Block, inner: f32, dense: bool) -> f32 {
+    let beside = block.change.is_some() && (!dense || bar_in_title(ui, block, inner).is_none());
+    if beside { METER + CELL_GAP } else { 0.0 }
 }
 
 /// The scale of a block's gain change bar, in dB either side of 0.
 const CHANGE_DB: f32 = 18.0;
 
-/// What an In or Bypass switch in a block's title row says.
+/// The parameter of the In switch in a block's title row: the switch
+/// always reads `In` and is lit while the band acts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Switch {
     /// Lit when the parameter is on: the band is in (`enabled`).
     In,
-    /// Lit when the parameter is on: the band is out (`bypass`).
+    /// Lit when the parameter is off: the parameter is the band's
+    /// `bypass`.
     Bypass,
 }
 
@@ -153,6 +154,11 @@ pub(super) fn acts(kind: FxKind, desc: &ParamDesc, values: &[(ParamId, f32)]) ->
         "tempo_bpm" | "division" => switch("sync") != Some(false),
         "time_ms" => switch("sync") != Some(true),
         "release_ms" => switch("auto_release") != Some(true),
+        // Stage two works in Dual (1), not in Single (0).
+        "stage_two_drive_db" => switch("stages") != Some(false),
+        // A delay's age and noise colour the analogue characters only:
+        // Digital (0) ignores them.
+        "age_percent" | "noise" => switch("character") != Some(false),
         _ => true,
     }
 }
@@ -202,7 +208,9 @@ fn fitted_name(ui: &Ui, desc: &ParamDesc, width: f32, dense: bool) -> Cow<'stati
     .into_iter()
     .find_map(|(long, short)| name.strip_prefix(long).map(|rest| format!("{short}{rest}")));
     match short {
-        Some(short) if box_width(ui, desc, &short, dense) <= width => Cow::Owned(short),
+        Some(short) if dense || box_width(ui, desc, &short, dense) <= width => Cow::Owned(short),
+        // A two-line box has its name on a line of its own: it keeps it.
+        None if dense => name,
         _ => Cow::Borrowed(""),
     }
 }
@@ -262,9 +270,9 @@ fn least_inner(ui: &Ui, block: &Block, dense: bool) -> f32 {
         f32::INFINITY,
     )
     .size()
-    .x + block.switch.map_or(0.0, |(_, switch)| {
-        space::S8 + toggle_width(ui, switch_words(switch))
-    });
+    .x + block
+        .switch
+        .map_or(0.0, |_| space::S8 + toggle_width(ui, SWITCH));
     let cells = (block.cells.iter())
         .map(|desc| match desc.kind {
             ParamKind::Continuous if dense => least_value(ui, desc),
@@ -312,16 +320,11 @@ fn least_inner(ui: &Ui, block: &Block, dense: bool) -> f32 {
                 .fold(0.0, f32::max),
         })
         .fold(0.0, f32::max);
-    title.max(cells + side_meter(block, dense))
+    title.max(cells + side_meter(ui, block, f32::INFINITY, dense))
 }
 
-/// The words of a switch.
-const fn switch_words(switch: Switch) -> &'static str {
-    match switch {
-        Switch::In => "In",
-        Switch::Bypass => "Bypass",
-    }
-}
+/// The words of a block's switch.
+const SWITCH: &str = "In";
 
 /// The height of the title row of a block.
 fn title_height(ui: &Ui) -> f32 {
@@ -331,8 +334,7 @@ fn title_height(ui: &Ui) -> f32 {
 /// The value boxes of `block` in a block `inner` wide: the columns, and
 /// the height of the block's cells.
 fn cells_shape(ui: &Ui, block: &Block, inner: f32, dense: bool) -> (usize, f32) {
-    let room = inner - side_meter(block, dense);
-    let bar_row = block.change.is_some() && dense && !bar_in_title(ui, block, inner);
+    let room = inner - side_meter(ui, block, inner, dense);
     let row = Density::of(ui.ctx()).row();
     let values: Vec<&&ParamDesc> = (block.cells.iter())
         .filter(|desc| desc.kind == ParamKind::Continuous)
@@ -362,9 +364,6 @@ fn cells_shape(ui: &Ui, block: &Block, inner: f32, dense: bool) -> (usize, f32) 
         }
         height += part;
     };
-    if bar_row {
-        add(LINE);
-    }
     for desc in &block.cells {
         match desc.kind {
             ParamKind::Choice(_) if has_icons(desc) => add(row),
@@ -390,23 +389,23 @@ fn cells_shape(ui: &Ui, block: &Block, inner: f32, dense: bool) -> (usize, f32) 
     (columns, height)
 }
 
-/// True when a dense block `inner` wide has the room for its gain change
-/// bar in its title row, between the title and the switch; else the bar
+/// Whether a dense block `inner` wide has the room for its gain change
+/// bar in its title row, between the title and the switch: `Some(false)`
+/// with its whole title, `Some(true)` with its short one; `None`: the bar
 /// is a row of its own under the title.
-fn bar_in_title(ui: &Ui, block: &Block, inner: f32) -> bool {
-    let title = galley(
-        ui,
-        block.title.as_ref(),
-        Role::Strong,
-        Token::Text,
-        f32::INFINITY,
-    )
-    .size()
-    .x;
-    let switch = block
-        .switch
-        .map_or(0.0, |(_, switch)| toggle_width(ui, switch_words(switch)));
-    inner - title - switch - space::S8 * 2.0 >= 64.0
+fn bar_in_title(ui: &Ui, block: &Block, inner: f32) -> Option<bool> {
+    let width = |title: &str| {
+        galley(ui, title, Role::Strong, Token::Text, f32::INFINITY)
+            .size()
+            .x
+    };
+    let switch = block.switch.map_or(0.0, |_| toggle_width(ui, SWITCH));
+    let room = |title: f32| inner - title - switch - space::S8 * 2.0 >= 64.0;
+    if room(width(&block.title)) {
+        Some(false)
+    } else {
+        room(width(&block.short)).then_some(true)
+    }
 }
 
 /// The height of `block` in a block `width` wide.
@@ -610,9 +609,9 @@ pub(super) fn show(
             (Some(colour), false) => colour,
             (None, false) => Token::Text.color(),
         };
-        let switch_width = block.switch.map_or(0.0, |(_, switch)| {
-            toggle_width(ui, switch_words(switch)) + space::S8
-        });
+        let switch_width = block
+            .switch
+            .map_or(0.0, |_| toggle_width(ui, SWITCH) + space::S8);
         let whole = galley(
             ui,
             block.title.as_ref(),
@@ -620,10 +619,14 @@ pub(super) fn show(
             Token::Text,
             f32::INFINITY,
         );
-        let title_words = if whole.size().x + switch_width <= title_row.width() {
-            block.title.as_ref()
-        } else {
-            block.short.as_ref()
+        let in_title = (block.change.is_some() && layout.dense)
+            .then(|| bar_in_title(ui, block, inner.width()))
+            .flatten();
+        let title_words = match in_title {
+            Some(short) if short => block.short.as_ref(),
+            Some(_) => block.title.as_ref(),
+            None if whole.size().x + switch_width <= title_row.width() => block.title.as_ref(),
+            None => block.short.as_ref(),
         };
         let words = galley(
             ui,
@@ -647,11 +650,9 @@ pub(super) fn show(
         let colour = block.colour.unwrap_or(Token::Warn.color());
         let cells = match block.change {
             // A dense block has the bar in its title row, between the title
-            // and the switch, or in a row of its own under the title.
-            Some(meter) if layout.dense && bar_in_title(ui, block, inner.width()) => {
-                let switch = block
-                    .switch
-                    .map_or(0.0, |(_, switch)| toggle_width(ui, switch_words(switch)));
+            // and the switch, where it fits; else it is beside the cells.
+            Some(meter) if in_title.is_some() => {
+                let switch = block.switch.map_or(0.0, |_| toggle_width(ui, SWITCH));
                 let bar = Rect::from_min_max(
                     Pos2::new(title_end + space::S8, title_row.center().y - LINE / 2.0),
                     Pos2::new(
@@ -661,11 +662,6 @@ pub(super) fn show(
                 );
                 change_bar(ui, cx, fx.id, meter, bar, colour);
                 cells
-            }
-            Some(meter) if layout.dense => {
-                let bar = Rect::from_min_size(cells.min, Vec2::new(cells.width(), LINE));
-                change_bar(ui, cx, fx.id, meter, bar, colour);
-                Rect::from_min_max(Pos2::new(cells.left(), bar.bottom() + CELL_GAP), cells.max)
             }
             Some(meter) => {
                 let bar =
@@ -679,7 +675,8 @@ pub(super) fn show(
     }
 }
 
-/// The In or Bypass switch of a block at the right of its title row.
+/// The In switch of a block at the right of its title row: lit while the
+/// band acts, so an EQ band and a multiband band read the same way.
 fn switch_ui(
     ui: &Ui,
     cx: &mut Cx<'_>,
@@ -688,18 +685,19 @@ fn switch_ui(
     switch: Switch,
     row: Rect,
 ) {
-    let words = switch_words(switch);
+    let words = SWITCH;
     let on = value_of(controls.values, desc) >= 0.5;
     let width = toggle_width(ui, words);
     let rect = Rect::from_min_max(Pos2::new(row.right() - width, row.top()), row.max);
     let lit = match switch {
-        Switch::In => Token::Success,
-        Switch::Bypass => Token::Info,
+        Switch::In => on,
+        Switch::Bypass => !on,
     };
     let id = Id::new(("fx-block-switch", controls.fx.id, desc.id));
     // Named after the parameter for screen readers, not its words.
-    let switch =
-        toggle_at(ui, rect, id, words, controls.editable, on, lit).on_hover_text(desc.name);
+    let state = if lit { "in" } else { "out" };
+    let switch = toggle_at(ui, rect, id, words, controls.editable, lit, Token::Success)
+        .on_hover_text(format!("{}: the band is {state}", desc.name));
     switch.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Checkbox, controls.editable, on, desc.name)
     });
@@ -924,7 +922,8 @@ fn cells_ui(
             ParamKind::Continuous => {}
         }
     }
-    let (columns, _) = cells_shape(ui, block, rect.width() + side_meter(block, dense), dense);
+    let (columns, names) = &*cells_names(ui, fx.id, block, (rect.width(), dense));
+    let columns = *columns;
     #[allow(clippy::cast_precision_loss, reason = "a few columns")]
     let width = (rect.width() - CELL_GAP * (columns - 1) as f32) / columns as f32;
     let height = if dense {
@@ -946,10 +945,10 @@ fn cells_ui(
             ),
             Vec2::new(width, height),
         );
-        let name = fitted_name(ui, desc, width, dense);
+        let name = names.get(index).map_or("", AsRef::as_ref);
         let shown = ValueBox {
             id: super::drag_id(fx.id, desc.id),
-            name: &name,
+            name,
             full: desc.name,
             value: value_of(controls.values, desc),
             scale: Scale::fx(desc),
@@ -971,6 +970,46 @@ fn cells_ui(
             }
         }
     }
+}
+
+/// The columns of the value boxes of `block` in cells `width` wide, and
+/// each box's fitted name: measured once and kept while the block, its
+/// width and the density stay.
+fn cells_names(
+    ui: &Ui,
+    fx: FxId,
+    block: &Block,
+    (width, dense): (f32, bool),
+) -> Arc<(usize, Vec<Cow<'static, str>>)> {
+    let density = Density::of(ui.ctx());
+    let mut hasher = std::hash::DefaultHasher::new();
+    block.title.hash(&mut hasher);
+    for desc in &block.cells {
+        desc.id.hash(&mut hasher);
+    }
+    width.to_bits().hash(&mut hasher);
+    (dense, density == Density::Touch).hash(&mut hasher);
+    let id = Id::new(("fx-cells", fx, hasher.finish()));
+    if let Some(kept) = ui.data(|data| data.get_temp::<Arc<(usize, Vec<Cow<'static, str>>)>>(id)) {
+        return kept;
+    }
+    // The block's inner width: the cells and the bar beside them.
+    let with_bar = width + METER + CELL_GAP;
+    let inner = if side_meter(ui, block, with_bar, dense) > 0.0 {
+        with_bar
+    } else {
+        width
+    };
+    let (columns, _) = cells_shape(ui, block, inner, dense);
+    #[allow(clippy::cast_precision_loss, reason = "a few columns")]
+    let cell = (width - CELL_GAP * (columns - 1) as f32) / columns as f32;
+    let names = (block.cells.iter())
+        .filter(|desc| desc.kind == ParamKind::Continuous)
+        .map(|desc| fitted_name(ui, desc, cell, dense))
+        .collect();
+    let kept = Arc::new((columns, names));
+    ui.data_mut(|data| data.insert_temp(id, kept.clone()));
+    kept
 }
 
 /// A choice as a row of icon buttons in `rect` (an EQ band's shapes, a

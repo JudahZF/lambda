@@ -19,7 +19,7 @@ use lambda_model::{FxId, FxInstance};
 use crate::app::Cx;
 use crate::theme::graph::{Axis, Graph};
 use crate::theme::widgets::{paint_state, paint_text};
-use crate::theme::{LINE, Role, Token, space};
+use crate::theme::{LINE, Role, Token, radius, space};
 
 /// The seconds that a history holds.
 pub const SPAN: f64 = 5.0;
@@ -118,7 +118,7 @@ pub(super) fn record_levels(ui: &Ui, cx: &Cx<'_>, fx: &FxInstance) -> Vec<Sample
 
 /// The level axis of the history strip, in dBFS.
 const LEVEL: Axis = Axis::linear(-72.0, 6.0);
-/// The grid lines of the level axis.
+/// The grid lines of the level axis, with their words at the left.
 const LEVEL_MARKS: [(f32, &str); 6] = [
     (-60.0, "-60"),
     (-48.0, "-48"),
@@ -127,7 +127,11 @@ const LEVEL_MARKS: [(f32, &str); 6] = [
     (-12.0, "-12"),
     (0.0, "0"),
 ];
-/// The grid lines of the time axis, in seconds before now.
+/// The gain reduction's own axis, in dB down from the top, with its words
+/// at the right.
+const REDUCTION: f32 = 24.0;
+const REDUCTION_MARKS: [(f32, &str); 4] = [(0.0, "0"), (6.0, "6"), (12.0, "12"), (18.0, "18")];
+/// The ticks of the time axis, in seconds before now.
 const TIME_MARKS: [(f32, &str); 5] = [
     (-4.0, "-4 s"),
     (-3.0, "-3 s"),
@@ -135,16 +139,19 @@ const TIME_MARKS: [(f32, &str); 5] = [
     (-1.0, "-1 s"),
     (0.0, "now"),
 ];
+/// The margin at each side of the plot for its axis words.
+const MARGIN: f32 = 24.0;
 
 /// The history strip in `rect`: `words` (states, such as a gate's `Open`
 /// or the detector level) in a row over it; the plot of the last [`SPAN`]
-/// seconds with its own time axis, the input as a shaded area, the output
-/// as a line, the gain reduction as a warn line down from the top (on the
-/// same dB scale) and a gate's open time as a bar along the foot; and its
-/// legend in words under it, out of the plot.
+/// seconds, the input as a shaded area, the output as a line, the gain
+/// reduction as a warn line down from the top on its own dB scale (its
+/// words at the right, in the warn colour) and a gate's open time as a bar
+/// along the foot. The level words are at the left of the plot and the
+/// time ticks under it, out of the traces; the legend is under them.
 #[allow(
     clippy::too_many_lines,
-    reason = "one strip: its states, plot, traces and legend"
+    reason = "one strip: its states, plot, axes, traces and legend"
 )]
 pub(super) fn strip(
     ui: &Ui,
@@ -158,10 +165,13 @@ pub(super) fn strip(
         LINE + space::S4
     };
     let plot = Rect::from_min_max(
-        Pos2::new(rect.left(), rect.top() + top),
-        Pos2::new(rect.right(), rect.bottom() - LINE - space::S2),
+        Pos2::new(rect.left() + MARGIN, rect.top() + top),
+        Pos2::new(
+            rect.right() - MARGIN,
+            rect.bottom() - 2.0 * LINE - space::S2,
+        ),
     );
-    if plot.height() < 20.0 {
+    if plot.height() < 20.0 || plot.width() < 40.0 {
         return;
     }
     let mut x = rect.left();
@@ -192,17 +202,32 @@ pub(super) fn strip(
         x: Axis::linear(-span, 0.0),
         y: LEVEL,
     };
-    graph.paint_frame(ui, &TIME_MARKS, &LEVEL_MARKS, Some(0.0));
     let reduction = samples.iter().any(|sample| sample.reduction > 0.05);
     let gate = samples.iter().any(|sample| sample.open.is_some());
-    if samples.len() >= 2 {
-        let painter = ui.painter().with_clip_rect(plot);
-        let at = |time: f64| {
-            #[allow(clippy::cast_possible_truncation, reason = "a few seconds")]
-            let ago = (now - time) as f32;
-            plot.right() - plot.width() * ago / span
+    let painter = ui.painter();
+    painter.rect_filled(plot, radius::SMALL, Token::Base.color());
+    let y = |db: f32| graph.point(0.0, db.clamp(LEVEL.min, LEVEL.max)).y;
+    let at = |time: f64| {
+        #[allow(clippy::cast_possible_truncation, reason = "a few seconds")]
+        let ago = (now - time) as f32;
+        plot.right() - plot.width() * ago / span
+    };
+    for (db, _) in LEVEL_MARKS {
+        let token = if db == 0.0 {
+            Token::Faint
+        } else {
+            Token::Hairline
         };
-        let y = |db: f32| graph.point(0.0, db.clamp(LEVEL.min, LEVEL.max)).y;
+        painter.hline(plot.x_range(), y(db), token.hairline());
+    }
+    for (seconds, _) in TIME_MARKS {
+        let x = graph.point(seconds, 0.0).x;
+        if x > plot.left() + 1.0 && x < plot.right() - 1.0 {
+            painter.vline(x, plot.y_range(), Token::Hairline.hairline());
+        }
+    }
+    if samples.len() >= 2 {
+        let painter = painter.with_clip_rect(plot);
         let shade = Token::SegmentOff.color().gamma_multiply(1.4);
         for pair in samples.windows(2) {
             let (left, right) = (at(pair[0].time), at(pair[1].time) + 0.5);
@@ -232,16 +257,86 @@ pub(super) fn strip(
             .collect();
         painter.add(Shape::line(output, Stroke::new(1.5, Token::Text.color())));
         if reduction {
-            let per_db = plot.height() / (LEVEL.max - LEVEL.min);
+            let per_db = plot.height() / REDUCTION;
             let line: Vec<Pos2> = (samples.iter())
-                .map(|sample| Pos2::new(at(sample.time), plot.top() + sample.reduction * per_db))
+                .map(|sample| {
+                    let db = sample.reduction.clamp(0.0, REDUCTION);
+                    Pos2::new(at(sample.time), plot.top() + db * per_db)
+                })
                 .collect();
             painter.add(Shape::line(line, Stroke::new(1.5, Token::Warn.color())));
         }
     }
+    painter.rect_stroke(
+        plot,
+        radius::SMALL,
+        Token::Hairline.hairline(),
+        egui::StrokeKind::Inside,
+    );
+    // The words of the axes, in the margins: the level at the left, the
+    // reduction at the right, the time under the plot.
+    let mut last = f32::NEG_INFINITY;
+    for (db, words) in LEVEL_MARKS.iter().rev() {
+        let at = y(*db);
+        if (at - last).abs() < 12.0 {
+            continue;
+        }
+        last = at;
+        paint_text(
+            ui,
+            Pos2::new(plot.left() - space::S4, at),
+            Align2::RIGHT_CENTER,
+            *words,
+            Role::MonoSmall,
+            Token::Dim,
+            MARGIN,
+        );
+    }
+    if reduction {
+        let per_db = plot.height() / REDUCTION;
+        let mut last = f32::NEG_INFINITY;
+        for (db, words) in REDUCTION_MARKS {
+            let at = plot.top() + db * per_db;
+            if at - last < 12.0 {
+                continue;
+            }
+            last = at;
+            paint_text(
+                ui,
+                Pos2::new(plot.right() + space::S4, at.max(plot.top() + 5.0)),
+                Align2::LEFT_CENTER,
+                words,
+                Role::MonoSmall,
+                Token::Warn,
+                MARGIN,
+            );
+        }
+    }
+    let mut last = f32::NEG_INFINITY;
+    for (seconds, words) in TIME_MARKS {
+        let x = graph.point(seconds, 0.0).x;
+        let align = if seconds == 0.0 {
+            Align2::RIGHT_TOP
+        } else {
+            Align2::CENTER_TOP
+        };
+        if x - last < 40.0 {
+            continue;
+        }
+        last = x;
+        paint_text(
+            ui,
+            Pos2::new(x, plot.bottom() + space::S2),
+            align,
+            words,
+            Role::MonoSmall,
+            Token::Dim,
+            60.0,
+        );
+    }
     let mut legend = String::from("Last 5 s: input shaded · output line");
     if reduction {
-        legend.push_str(" · GR from the top");
+        legend.push_str(" · GR (dB, right scale) from the top");
     }
     if gate {
         legend.push_str(" · foot bar: open");
@@ -253,6 +348,6 @@ pub(super) fn strip(
         legend,
         Role::Label,
         Token::Dim,
-        rect.width(),
+        rect.width() - MARGIN,
     );
 }

@@ -241,6 +241,12 @@ pub(super) fn header(
             ui.add_space(space::S16);
             key = dynamics::key_source(ui, cx, fx, editable);
         }
+        // On a touch screen the face's model picker is here, so the face
+        // keeps its height for its live part.
+        if fx.kind == FxKind::CharacterCompressor && Density::of(ui.ctx()) == Density::Touch {
+            ui.add_space(space::S16);
+            face::model_picker(ui, cx, fx, editable);
+        }
         if has_analyser(fx.kind) {
             ui.add_space(space::S16);
             let on = analyser_on(ui, fx);
@@ -346,6 +352,11 @@ fn plugin_meters(ui: &mut Ui, cx: &Cx<'_>, fx: &FxInstance) {
 
 /// The gain reduction of `fx` now, in positive dB.
 fn reduction(cx: &Cx<'_>, fx: &FxInstance) -> f32 {
+    // A disabled effect does not run, so it reduces nothing (a last frame
+    // from before it was disabled does not count).
+    if fx.disabled {
+        return 0.0;
+    }
     cx.mirror
         .reduction(fx.id)
         .map_or(0.0, |peak| peak.level(cx.now).max(0.0))
@@ -507,15 +518,16 @@ type Display<'d> = &'d mut dyn FnMut(&mut Ui, &mut Cx<'_>, Rect);
 const PHONE_DISPLAY: f32 = 140.0;
 
 /// The frame of every view but a face's: the display on top, as high as
-/// the blocks under it leave (at least `least`), the meter column at its
-/// right, then the blocks across. `top` draws the display in its rectangle.
+/// the blocks under it leave (from `least` to `most`), the meter column at
+/// its right, then the blocks across. `top` draws the display in its
+/// rectangle.
 /// On a phone: the display, the blocks, then the meters.
 fn frame(
     ui: &mut Ui,
     cx: &mut Cx<'_>,
     controls: &Controls<'_>,
     (blocks, selected): (&[blocks::Block], Option<usize>),
-    (least, top): (f32, Display<'_>),
+    (least, most, top): (f32, f32, Display<'_>),
 ) {
     let width = ui.available_width();
     let meters = meter_width(ui, controls.fx);
@@ -533,7 +545,7 @@ fn frame(
     }
     let room = ui.available_height();
     let layout = blocks::layout(ui, blocks, width, room - least - ROW_GAP);
-    let height = (room - layout.height - ROW_GAP).max(least);
+    let height = (room - layout.height - ROW_GAP).min(most).max(least);
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         let (rect, _) = ui.allocate_exact_size(
@@ -570,13 +582,25 @@ fn sections_view(
             history::strip(ui, rect, (samples, cx.now), words);
         }
     };
-    frame(ui, cx, controls, (&blocks, None), (120.0, &mut top));
+    // A history alone is a thin trace: it reads at about 240 px, and more
+    // height adds nothing.
+    let most = if shows { f32::INFINITY } else { 240.0 };
+    frame(ui, cx, controls, (&blocks, None), (120.0, most, &mut top));
 }
 
-/// The ID under which a control keeps the position of a drag of
-/// parameter `param`.
+/// The ID under which a value box keeps the position of a drag of
+/// parameter `param` (on the parameter's whole scale); with `"slide"`, the
+/// touch-and-slide fader's.
 fn drag_id(fx: FxId, param: ParamId) -> Id {
     Id::new(("fx-param", fx, param))
+}
+
+/// The ID of a face's knob of parameter `param`. Its drag place is on the
+/// knob's own travel (a model's part of the range, its steps, or reversed),
+/// so the view reads the knob's value from [`handle_id`] and its pending
+/// value, never from its place.
+fn face_id(fx: FxId, param: ParamId) -> Id {
+    drag_id(fx, param).with("face")
 }
 
 /// The ID under which a graph handle keeps its drag.
@@ -584,31 +608,35 @@ fn handle_id(fx: FxId, param: ParamId) -> Id {
     Id::new(("fx-handle", fx, param))
 }
 
-/// The value of each parameter of `fx` that a view draws: the position of
-/// a drag in progress, else the show's value. With no pointer down, it
-/// forgets the drags of the graph handles.
+/// The value of each parameter of `fx` that a view draws: the value of a
+/// drag in progress, else the value that a wheel notch or a key gave a
+/// control while the engine's answer is on its way
+/// ([`rotary::pending_value`]), else the show's value. With no pointer
+/// down, it forgets the drags of the graph handles.
 fn values(ui: &Ui, fx: &FxInstance) -> Vec<(ParamId, f32)> {
     let dragging = ui.input(|input| input.pointer.any_down());
     fx.kind
         .params()
         .iter()
         .map(|desc| {
-            let ids = [
-                handle_id(fx.id, desc.id),
-                drag_id(fx.id, desc.id),
-                drag_id(fx.id, desc.id).with("slide"),
-            ];
+            let stored = fx.params.value(desc);
+            let id = drag_id(fx.id, desc.id);
+            let handle = handle_id(fx.id, desc.id);
             if !dragging {
-                ui.data_mut(|data| data.remove::<f32>(ids[0]));
-                return (desc.id, fx.params.value(desc));
+                ui.data_mut(|data| data.remove::<f32>(handle));
             }
-            let dragged = ids
-                .iter()
-                .find_map(|id| ui.data(|data| data.get_temp::<f32>(*id)));
-            let value = dragged.map_or_else(
-                || fx.params.value(desc),
-                |position| Scale::fx(desc).value(position),
-            );
+            let dragged = [handle, id, id.with("slide")]
+                .into_iter()
+                .filter(|_| dragging)
+                .find_map(|id| ui.data(|data| data.get_temp::<f32>(id)))
+                .map(|position| Scale::fx(desc).value(position));
+            let value = dragged
+                .or_else(|| {
+                    [id, face_id(fx.id, desc.id)]
+                        .into_iter()
+                        .find_map(|id| rotary::pending_value(ui, id, stored))
+                })
+                .unwrap_or(stored);
             (desc.id, value)
         })
         .collect()
@@ -809,20 +837,21 @@ struct Controls<'a> {
 }
 
 /// The function of a parameter, for its block: the modes (choices), the
-/// levels, the times, the output, the filters (a de-esser's frequency and
+/// levels, the times (a delay's division too), the output, the filters (a de-esser's frequency and
 /// Q too), then each part of the kind's catalogue (such as `Key filter`).
 /// Returns the block's order and, for a part of the catalogue, its name.
 fn function(desc: &ParamDesc) -> (u16, Option<&'static str>) {
     if let Some(group) = desc.group {
         return (100 + u16::from(group.index), Some(group.name));
     }
-    if matches!(desc.kind, ParamKind::Choice(_)) {
+    let key = desc.key;
+    // A delay's division is a time, with Sync and Tempo.
+    if matches!(desc.kind, ParamKind::Choice(_)) && key != "division" {
         return (0, None);
     }
-    let key = desc.key;
     let ends = |suffix: &str| key.ends_with(suffix);
     let starts = |prefix: &str| key.starts_with(prefix);
-    let order = if ends("_ms") || ends("_bpm") || key == "sync" {
+    let order = if ends("_ms") || ends("_bpm") || key == "sync" || key == "division" {
         2
     } else if ["makeup", "mix", "output", "dry", "colour", "ceiling"]
         .into_iter()

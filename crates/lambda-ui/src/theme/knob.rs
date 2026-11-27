@@ -9,7 +9,8 @@
 //!   pointer far to the side of the knob, moves it finely
 //!   ([`drag_speed`]).
 //! - A double click, or Ctrl-click (Cmd-click on macOS), resets it.
-//! - A click on the reading types one; with the keyboard focus, Enter does.
+//! - A click on the reading, or Enter with the keyboard focus, opens the
+//!   typing card under it (the value box's), with Reset.
 //! - The wheel over it moves it, a stepped control one step a notch;
 //!   Shift moves it finely. Wheel travel is kept while the engine's answer
 //!   is on its way, so no notch is lost.
@@ -28,15 +29,16 @@
 //! to the tall touch-and-slide fader beside the view's meters
 //! ([`super::rotary::slide`]), which types a value and moves finely.
 
-use egui::{Align2, Id, Rect, Response, Sense, Ui, Vec2, WidgetInfo};
+use egui::{Align2, Id, Rect, Response, Sense, Ui, WidgetInfo};
 
 use super::hardware::{KnobLook, paint_knob, paint_window};
 use super::rotary::{Turned, keep_pending, keys_id, pending, wheel_notches, whole_notches};
+use super::value_box::typing_card;
 use super::widgets::{
-    drag_position, drag_speed, focus_outline, galley, keep_drag, open_on_enter, paint_text,
-    typed_reading, typed_reset, typing_open,
+    drag_position, drag_speed, focus_outline, keep_drag, open_on_enter, open_typing, paint_text,
+    typing_open,
 };
-use super::{Density, Role, Token, space};
+use super::{Density, Role, Token};
 use crate::scale::Scale;
 
 /// Points of vertical drag that move a control over its whole range.
@@ -71,12 +73,26 @@ pub struct Knob<'a> {
     /// Words that the window shows in place of the reading, such as
     /// `Auto` on a release that auto release sets.
     pub over: Option<&'a str>,
+    /// False: its switch is off, so it does not act now (a key filter's
+    /// frequency while the filter is out): dim, and it still takes a
+    /// change.
+    pub active: bool,
+    /// True: clockwise lowers the value, as an original's knob that sets
+    /// the same thing from the other side (the opto's peak reduction is a
+    /// threshold that goes down as the knob turns up).
+    pub reversed: bool,
 }
 
 impl Knob<'_> {
     /// The place of the knob (0 to 1) at `value`: on the scale, or the
     /// place of the nearest step.
     pub fn place(&self, value: f32) -> f32 {
+        let place = self.forward_place(value);
+        if self.reversed { 1.0 - place } else { place }
+    }
+
+    /// The place of `value` with the scale running clockwise.
+    fn forward_place(&self, value: f32) -> f32 {
         match self.steps {
             Some(steps) if steps.len() > 1 => {
                 #[allow(clippy::cast_precision_loss, reason = "a few steps")]
@@ -101,6 +117,7 @@ impl Knob<'_> {
     /// The value at place `place` (0 to 1): on the scale, or the nearest
     /// step.
     fn value_at(&self, place: f32) -> f32 {
+        let place = if self.reversed { 1.0 - place } else { place };
         match self.steps {
             Some(steps) if !steps.is_empty() => {
                 #[allow(
@@ -152,6 +169,10 @@ pub fn nearest_step(steps: &[f32], value: f32) -> usize {
 /// A rotary control: the knob in `dial`, in `look`, and its reading in the
 /// window `reading` under it. Returns the new value while the operator
 /// moves it, and whether a pointer took it.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one control: its input, knob, window, typing and access"
+)]
 pub fn knob(ui: &mut Ui, dial: Rect, reading: Rect, knob: &Knob<'_>, look: &KnobLook) -> Turned {
     let density = Density::of(ui.ctx());
     let scale = knob.scale;
@@ -162,11 +183,8 @@ pub fn knob(ui: &mut Ui, dial: Rect, reading: Rect, knob: &Knob<'_>, look: &Knob
     } else {
         Sense::hover()
     };
-    // While the typed value is open, Reset covers the knob and takes the
-    // click.
-    let reset_typed = typed_reset(ui, typing, dial, knob.enabled);
     let response = ui.interact(density.hit(dial), knob.id, sense);
-    let base = pending(ui, knob.id, knob.place(knob.value));
+    let base = pending(ui, knob.id, (knob.place(knob.value), knob.value));
     let position = drag_position(ui, &response, knob.id, base);
     let reset = knob.place(knob.reset);
     let turned = if knob.enabled && !open {
@@ -182,11 +200,9 @@ pub fn knob(ui: &mut Ui, dial: Rect, reading: Rect, knob: &Knob<'_>, look: &Knob
         None
     };
     if let Some((place, true)) = turned {
-        keep_pending(ui, knob.id, place);
+        keep_pending(ui, knob.id, (place, knob.value_at(place)));
     }
-    let target = turned
-        .map(|(place, _)| place)
-        .or(reset_typed.then_some(reset));
+    let target = turned.map(|(place, _)| place);
     let now = target.unwrap_or(position);
     let moving = target.is_some()
         || response.dragged()
@@ -200,48 +216,68 @@ pub fn knob(ui: &mut Ui, dial: Rect, reading: Rect, knob: &Knob<'_>, look: &Knob
             dial.width() / 2.0,
             knob.place(knob.value_at(now)),
             look,
-            (knob.enabled, response.hovered() || response.dragged()),
+            (
+                knob.enabled && knob.active,
+                response.hovered() || response.dragged(),
+            ),
         );
     }
     focus_outline(ui, &response, dial);
     paint_window(ui.painter(), reading);
-    let token = if knob.enabled {
+    let token = if knob.enabled && knob.active {
         Token::Text
     } else {
         Token::Dim
     };
     let over = knob.over.filter(|_| !moving);
     let words = over.map_or_else(|| knob.reading(current), str::to_owned);
+    paint_text(
+        ui,
+        reading.center(),
+        Align2::CENTER_CENTER,
+        &words,
+        Role::Mono,
+        token,
+        reading.width(),
+    );
     // A choice's steps have words, and words over the reading (`Auto`)
-    // are no value: neither reads back.
+    // are no value: neither reads back. A click on the reading (or Enter)
+    // opens the typing card under it, as on a value box.
     let typed = if density == Density::Mouse && knob.words.is_none() && over.is_none() {
         open_on_enter(ui, &response, typing);
-        let width = galley(ui, &words, Role::Mono, token, f32::INFINITY)
-            .size()
-            .x;
-        let field = if open {
-            reading
-        } else {
-            Rect::from_center_size(
-                reading.center(),
-                Vec2::new((width + space::S4).min(reading.width()), reading.height()),
+        if open {
+            typing_card(
+                ui,
+                reading,
+                (typing, knob.enabled),
+                &scale,
+                (current, knob.reset),
             )
-        };
-        typed_reading(ui, typing, field, knob.enabled, &scale, current, token)
             .map(|value| knob.value_at(knob.place(value)))
+        } else {
+            let sense = if knob.enabled {
+                Sense::click()
+            } else {
+                Sense::hover()
+            };
+            let window = ui.interact(reading, knob.id.with("reading"), sense);
+            if window.on_hover_text("Click to type a value").clicked() {
+                open_typing(ui.ctx(), typing);
+            }
+            None
+        }
     } else {
-        paint_text(
-            ui,
-            reading.center(),
-            Align2::CENTER_CENTER,
-            &words,
-            Role::Mono,
-            token,
-            reading.width(),
-        );
         None
     };
-    let response = response.on_hover_text(format!("{}: {}", knob.full, knob.reading(shown)));
+    let response = if knob.active {
+        response.on_hover_text(format!("{}: {}", knob.full, knob.reading(shown)))
+    } else {
+        response.on_hover_text(format!(
+            "{}: {}, off now; it acts when its switch is on",
+            knob.full,
+            knob.reading(shown)
+        ))
+    };
     response.widget_info(|| {
         let mut info = WidgetInfo::slider(knob.enabled, f64::from(shown), knob.full);
         info.current_text_value = Some(knob.reading(shown));
@@ -355,6 +391,10 @@ mod tests {
         reset: f32,
         steps: Option<&'static [f32]>,
         output: Option<egui::FullOutput>,
+        /// False: the engine does not answer, so `value` stays and the
+        /// sent values go to `sent`.
+        answers: bool,
+        sent: Vec<f32>,
     }
 
     impl Rig {
@@ -370,6 +410,8 @@ mod tests {
                 reset: value,
                 steps,
                 output: None,
+                answers: true,
+                sent: Vec::new(),
             }
         }
 
@@ -396,12 +438,19 @@ mod tests {
                     steps,
                     words: None,
                     over: None,
+                    active: true,
+                    reversed: false,
                 };
                 if let Some(new) = rotary(ui, DIAL, READING, &knob, &LOOK).value {
                     value = new;
                 }
             });
-            self.value = value;
+            if value.total_cmp(&self.value).is_ne() {
+                self.sent.push(value);
+                if self.answers {
+                    self.value = value;
+                }
+            }
             self.output = Some(output);
         }
 
@@ -537,5 +586,45 @@ mod tests {
         );
         rig.frame(vec![wheel(egui::MouseWheelUnit::Point, 15.0)]);
         assert_eq!(rig.value, 10.0, "its parts add up to a step");
+    }
+
+    /// On a slow link a wheel notch is not lost: the place that it gave
+    /// holds until the engine answers (here after 1.5 s), so a second notch
+    /// moves on from it; once the show has the value, the show leads again.
+    #[test]
+    fn a_slow_engine_loses_no_notch() {
+        let mut rig = Rig::new(DB, 0.0, None);
+        rig.answers = false;
+        let notch = || Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: Vec2::new(0.0, 1.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        };
+        rig.frame(vec![Event::PointerMoved(DIAL.center())]);
+        rig.frame(vec![notch()]);
+        for _ in 0..90 {
+            rig.frame(Vec::new());
+        }
+        rig.frame(vec![notch()]);
+        let [first, second] = rig.sent[..] else {
+            panic!("two values sent: {:?}", rig.sent);
+        };
+        assert!(
+            first > 0.0 && (second - 2.0 * first).abs() < 1e-3,
+            "{first}, {second}"
+        );
+        // The engine answers; then another client's value shows.
+        rig.value = second;
+        rig.frame(Vec::new());
+        rig.value = -5.0;
+        rig.answers = true;
+        rig.frame(Vec::new());
+        rig.frame(vec![notch()]);
+        assert!(
+            (rig.value - (-5.0 + first)).abs() < 1e-3,
+            "it moves on from the show: {}",
+            rig.value
+        );
     }
 }

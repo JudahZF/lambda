@@ -192,7 +192,13 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
     }
     let blocks = blocks::sections(fx.kind);
     let mut top = |ui: &mut Ui, cx: &mut Cx<'_>, rect: Rect| live_part(ui, cx, rect, live);
-    super::frame(ui, cx, &controls, (&blocks, None), (LEAST, &mut top));
+    super::frame(
+        ui,
+        cx,
+        &controls,
+        (&blocks, None),
+        (LEAST, f32::INFINITY, &mut top),
+    );
 }
 
 /// The live part of a dynamics view in `rect`: the transfer curve, square,
@@ -205,18 +211,23 @@ fn live_part(
     (graph, samples, words): (Option<&TransferGraph<'_>>, &[Sample], &[(Token, String)]),
 ) {
     let now = cx.now;
-    let Some(graph) = graph else {
+    let wide = rect.width() >= rect.height() * 1.5;
+    let side = if wide {
+        rect.height().min(rect.width() * 0.5)
+    } else {
+        rect.width().min(rect.height() * 0.62)
+    };
+    // The history always shows; a transfer curve too small to read goes.
+    let Some(graph) = graph.filter(|_| side >= LEAST_CURVE) else {
         history::strip(ui, rect, (samples, now), words);
         return;
     };
-    if rect.width() >= rect.height() * 1.5 {
-        let side = rect.height().min(rect.width() * 0.5);
+    if wide {
         let curve = Rect::from_min_size(rect.min, Vec2::splat(side));
         graph.show(ui, cx, curve);
         let strip = Rect::from_min_max(Pos2::new(curve.right() + space::S16, rect.top()), rect.max);
         history::strip(ui, strip, (samples, now), words);
     } else {
-        let side = rect.width().min(rect.height() * 0.62);
         let curve = Rect::from_center_size(
             Pos2::new(rect.center().x, rect.top() + side / 2.0),
             Vec2::splat(side),
@@ -227,6 +238,11 @@ fn live_part(
         history::strip(ui, strip, (samples, now), words);
     }
 }
+
+/// The least transfer curve beside a face's history.
+const LEAST_CURVE: f32 = 110.0;
+/// The least live part of a face: a history strip that reads.
+const LEAST_LIVE: f32 = 100.0;
 
 /// The character compressor's view: its model's face; under it (or beside
 /// it, where the face is narrow) the live part; the meters at the right.
@@ -255,16 +271,23 @@ fn character_view(
     let face_width = width - meters - space::S16;
     // A face that leaves 240 px of width at the whole height has the live
     // part beside it. Else the live part is under it: 40 % of the height
-    // (160 px at least) where the face's knobs still fit over it, at
-    // least 60 px; but a face that is narrow there (a tall model) has it
-    // beside, 360 px wide, where that gives the face more room.
-    let least_live = 60.0;
+    // (160 px at least); a face that is roomy only with less takes it, as
+    // long as the live part keeps [`LEAST_LIVE`]; the face never goes under
+    // its least. A face that is narrow there (a tall model) has the live
+    // part beside it, 360 px wide, where that gives the face more room.
     let size_in = |ui: &Ui, room: (f32, f32)| face::character_size(ui, controls, room);
     let whole = size_in(ui, (face_width, room));
     let wanted = (room * 0.4).max(160.0);
-    let mut under = size_in(ui, (face_width, room - wanted - space::S12));
-    if room - under.y - space::S12 < least_live {
-        under = size_in(ui, (face_width, room - least_live - space::S12));
+    let mut face_room = room - wanted - space::S12;
+    if let Some(roomy) = face::roomy_height(ui, controls, face_width)
+        && face_room < roomy
+        && room - roomy - space::S12 >= LEAST_LIVE
+    {
+        face_room = roomy;
+    }
+    let mut under = size_in(ui, (face_width, face_room));
+    if room - under.y - space::S12 < LEAST_LIVE {
+        under = size_in(ui, (face_width, room - LEAST_LIVE - space::S12));
     }
     let side_width = face_width - 360.0 - space::S16;
     let narrow = (face_width - under.x >= 240.0 && side_width >= face::PORTRAIT)
@@ -286,13 +309,7 @@ fn character_view(
         let live_rect = if beside {
             Rect::from_min_max(
                 Pos2::new(face_rect.right() + space::S16, area.top()),
-                Pos2::new(
-                    area.right(),
-                    face_rect
-                        .bottom()
-                        .max(area.top() + 240.0)
-                        .min(area.bottom()),
-                ),
+                area.max,
             )
         } else {
             Rect::from_min_max(
@@ -300,7 +317,9 @@ fn character_view(
                 area.max,
             )
         };
-        if live_rect.height() >= least_live {
+        // Where the face leaves less than a readable history (a tall face
+        // on a tablet), the meter column shows the gain reduction alone.
+        if live_rect.height() >= 60.0 {
             live_part(ui, cx, live_rect, live);
         }
         ui.add_space(space::S16);
@@ -308,6 +327,9 @@ fn character_view(
         meter_column(ui, cx, controls, rect);
     });
 }
+
+/// A transfer plot lower than this has no words at its current point.
+const SMALL_PLOT: f32 = 130.0;
 
 /// Words on a graph at `at`, over a box of the graph's base colour so a
 /// trace under them does not cross them.
@@ -547,6 +569,7 @@ impl TransferGraph<'_> {
         for threshold in &thresholds {
             self.threshold_line(ui, cx, &graph, threshold);
         }
+        let mut handles = Vec::new();
         for threshold in &thresholds {
             let db = value_of(self.values, threshold);
             let label = match threshold.key.strip_suffix("threshold_db") {
@@ -557,6 +580,7 @@ impl TransferGraph<'_> {
                 _ => "T".to_owned(),
             };
             let center = graph.point(db, curve.at(db));
+            handles.push(center);
             if let Some(travel) = self.handle(ui, cx, &graph, center, threshold, &label) {
                 let place = LEVEL.fraction(db) + travel.0;
                 drag_set(ui, cx, fx.id, threshold, LEVEL.value(place));
@@ -574,6 +598,11 @@ impl TransferGraph<'_> {
             };
             let input = f32::midpoint(db, end);
             let center = graph.point(input, curve.at(input));
+            // On a small plot the depth handle would sit on the
+            // threshold's: it goes (its value box stays).
+            let apart = handles
+                .iter()
+                .all(|other| other.distance(center) > 2.0 * HANDLE + 4.0);
             // The last word of the key before its unit: `amount_db` reads
             // `A`, `band2_ratio` reads `R`.
             let key = depth.key.strip_suffix("_db").unwrap_or(depth.key);
@@ -582,7 +611,7 @@ impl TransferGraph<'_> {
                 .take(1)
                 .flat_map(char::to_uppercase)
                 .collect();
-            if let Some(travel) = self.handle(ui, cx, &graph, center, depth, &label) {
+            if apart && let Some(travel) = self.handle(ui, cx, &graph, center, depth, &label) {
                 drag_by(ui, cx, fx.id, self.values, depth, -travel.1);
             }
         }
@@ -616,6 +645,10 @@ impl TransferGraph<'_> {
         }
         painter.circle_filled(center, DOT, Token::Text.color());
         painter.circle_stroke(center, DOT, Token::Base.hairline());
+        // A small plot has no room for its words: the meters read them.
+        if rect.height() < SMALL_PLOT {
+            return;
+        }
         let words = format!("In {db:.1} · Out {}", level_text(output));
         // On the side with more room, as wide as that room.
         let (align, offset, room) = if center.x > rect.center().x {

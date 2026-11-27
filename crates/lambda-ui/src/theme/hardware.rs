@@ -93,6 +93,43 @@ fn blend(rect: Rect, top: Color32, foot: Color32) -> Shape {
     Shape::mesh(mesh)
 }
 
+/// The brushed lines of a panel in `rect` in `line`: a fixed set of thin
+/// lines, built once into a mesh and kept while the panel's place and
+/// colour stay.
+fn brushed(ui: &Ui, rect: Rect, line: Color32) -> std::sync::Arc<Mesh> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::hash::DefaultHasher::new();
+    for value in [rect.min.x, rect.min.y, rect.max.x, rect.max.y] {
+        value.to_bits().hash(&mut hasher);
+    }
+    line.hash(&mut hasher);
+    let key = hasher.finish();
+    let id = egui::Id::new("hardware-brushed");
+    if let Some((kept, mesh)) = ui.data(|data| data.get_temp::<(u64, std::sync::Arc<Mesh>)>(id))
+        && kept == key
+    {
+        return mesh;
+    }
+    let mut mesh = Mesh::default();
+    let mut y = rect.top() + 3.0;
+    let mut step = 0usize;
+    while y < rect.bottom() - 2.0 {
+        let alpha = [0.5_f32, 1.0, 0.3, 0.8, 0.6][step % 5];
+        mesh.add_colored_rect(
+            Rect::from_min_max(
+                Pos2::new(rect.left() + 2.0, y - 0.5),
+                Pos2::new(rect.right() - 2.0, y + 0.5),
+            ),
+            line.gamma_multiply(alpha),
+        );
+        y += [3.0, 5.0, 2.0, 4.0][step % 4];
+        step += 1;
+    }
+    let mesh = std::sync::Arc::new(mesh);
+    ui.data_mut(|data| data.insert_temp(id, (key, mesh.clone())));
+    mesh
+}
+
 /// The width of a rack ear at a panel `height` high.
 pub fn ear_width(height: f32) -> f32 {
     (height * 0.09).clamp(12.0, 26.0)
@@ -112,19 +149,7 @@ pub fn paint_panel(ui: &Ui, rect: Rect, panel: &Panel, ears: bool) -> Rect {
     );
     painter.add(blend(rect, panel.top, panel.foot));
     if let Some(line) = panel.brushed {
-        // A fixed set of lines, the same in every frame.
-        let mut y = rect.top() + 3.0;
-        let mut step = 0u32;
-        while y < rect.bottom() - 2.0 {
-            let alpha = [0.5_f32, 1.0, 0.3, 0.8, 0.6][(step % 5) as usize];
-            painter.hline(
-                (rect.left() + 2.0)..=(rect.right() - 2.0),
-                y,
-                Stroke::new(1.0, line.gamma_multiply(alpha)),
-            );
-            y += [3.0, 5.0, 2.0, 4.0][(step % 4) as usize];
-            step += 1;
-        }
+        painter.add(Shape::Mesh(brushed(ui, rect, line)));
     }
     // A bevel: light along the top edge, dark along the foot.
     painter.hline(
@@ -239,27 +264,22 @@ pub fn legend(
     colour: Color32,
     width: f32,
 ) -> Rect {
-    let words = inked(ui, text, role, colour, f32::INFINITY);
+    // Shaped once (twice only where it wraps), then painted as the shadow
+    // and as the ink.
+    let words = one_line(ui, text, role, Color32::PLACEHOLDER);
     let words = if words.size().x > width + 0.5 {
-        inked(ui, text, role, colour, width)
+        inked(ui, text, role, Color32::PLACEHOLDER, width)
     } else {
         words
     };
     let rect = align.anchor_size(at, words.size());
     let painter = ui.painter();
-    let shadow = inked(
-        ui,
-        text,
-        role,
-        Color32::from_black_alpha(150),
-        width.max(words.size().x),
-    );
-    painter.galley(
+    painter.galley_with_override_text_color(
         rect.min + Vec2::new(0.0, 1.0),
-        shadow,
+        words.clone(),
         Color32::from_black_alpha(150),
     );
-    painter.galley(rect.min, words, colour);
+    painter.galley_with_override_text_color(rect.min, words, colour);
     rect
 }
 
@@ -344,22 +364,35 @@ pub fn paint_knob(
             radius * 0.62
         }
         KnobShape::Pointer => {
-            painter.circle_filled(center, radius * 0.74, dim(look.body));
+            // A chicken-head: a small dark base, and on it a long bar in
+            // the cap's colour, tapered to its tip and round at its tail.
+            painter.circle_filled(center, radius * 0.56, dim(look.body));
             let across = along.rot90();
             let tip = center + along * radius;
-            let tail = center - along * radius * 0.66;
+            let tail = center - along * radius * 0.58;
             let bar = vec![
-                tip + across * radius * 0.14,
+                tip + across * radius * 0.13,
                 tail + across * radius * 0.36,
                 tail - across * radius * 0.36,
-                tip - across * radius * 0.14,
+                tip - across * radius * 0.13,
             ];
+            painter.circle_filled(
+                tail + Vec2::new(0.0, 1.5),
+                radius * 0.36,
+                Color32::from_black_alpha(90),
+            );
             painter.add(Shape::convex_polygon(
                 bar,
-                dim(look.body),
-                Stroke::new(1.0, Color32::from_black_alpha(120)),
+                dim(look.cap),
+                Stroke::new(1.0, Color32::from_black_alpha(130)),
             ));
-            radius * 0.46
+            painter.circle_filled(tail, radius * 0.36, dim(look.cap));
+            painter.circle_stroke(
+                tail,
+                radius * 0.36,
+                Stroke::new(1.0, Color32::from_black_alpha(110)),
+            );
+            radius * 0.2
         }
     };
     let rim = if hovered && enabled {
@@ -652,14 +685,25 @@ pub fn paint_ladder(
     let painter = ui.painter();
     #[allow(clippy::cast_precision_loss, reason = "a few LEDs")]
     let pitch = rect.width() / steps.len().max(1) as f32;
-    let led = (pitch * 0.3).clamp(2.5, 5.5);
+    // The LEDs leave room over them for their numbers: a ladder always
+    // has some.
+    let led = (pitch * 0.3)
+        .clamp(2.5, 5.5)
+        .min((rect.height() - 15.0) / 2.0)
+        .max(2.0);
     let y = rect.bottom() - led - 1.0;
     let widest = steps
         .iter()
         .map(|(_, words)| text_width(ui, words, Role::MonoSmall))
         .fold(0.0, f32::max);
-    let every = if widest + 2.0 <= pitch { 1 } else { 2 };
-    let words_room = rect.height() - led * 2.0 - 4.0 >= 10.0;
+    // Every LED, every second or every third, as the numbers fit.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a small count"
+    )]
+    let every = ((widest + 3.0) / pitch).ceil().clamp(1.0, 4.0) as usize;
+    let words_room = rect.height() - led * 2.0 - 2.0 >= 9.0;
     for (index, (step, words)) in steps.iter().enumerate() {
         #[allow(clippy::cast_precision_loss, reason = "a few LEDs")]
         let x = rect.left() + pitch * (index as f32 + 0.5);

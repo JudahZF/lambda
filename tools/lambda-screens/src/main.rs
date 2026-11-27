@@ -2,10 +2,11 @@
 //! `LambdaApp` on the fake engine with a realistic show, drawn by a small
 //! software rasteriser. No window, no display server and no GPU.
 //!
-//! `cargo run -p lambda-screens --release -- [out-dir] [name-filter]`
+//! `cargo run -p lambda-screens --release -- [out-dir] [name-filter] [sizes]`
 //! writes `<out-dir>/<variant>/<picture>.png` (default out-dir
 //! `target/screens`). A name filter keeps the pictures or the variants whose
-//! name holds it.
+//! name holds it; `sizes` (comma-separated parts of variant names, such as
+//! `mouse,touch`) keeps those variants only.
 
 mod fixture;
 mod raster;
@@ -704,6 +705,39 @@ const SHOTS: &[Shot] = &[
         rig.frames(3);
         true
     }),
+    ("strip-character-opto-low", |rig| {
+        // A low threshold: the opto's peak reduction knob turns up.
+        if !character(rig, 4) {
+            return false;
+        }
+        set_params(rig, FxKind::CharacterCompressor, &[("threshold_db", -42.0)]);
+        rig.frames(3);
+        true
+    }),
+    ("strip-geq-shaped", |rig| {
+        // A graphic EQ with a shape: a low lift, a cut and an air boost.
+        if !added(rig, FxKind::GraphicEq) {
+            return false;
+        }
+        let sets: Vec<(&str, f32)> = (FxKind::GraphicEq.params().iter())
+            .filter(|desc| desc.key.starts_with("gain_"))
+            .enumerate()
+            .map(|(band, desc)| {
+                let band = u8::try_from(band).unwrap_or(u8::MAX);
+                let at = f32::from(band);
+                let db = match band {
+                    0..=4 => 6.0 - 1.2 * at,
+                    11..=14 => -4.0 - (at - 11.0).min(14.0 - at) * 2.5,
+                    24..=30 => 1.5 * (at - 23.0) - 1.0,
+                    _ => 0.0,
+                };
+                (desc.key, db)
+            })
+            .collect();
+        set_params(rig, FxKind::GraphicEq, &sets);
+        rig.frames(4);
+        true
+    }),
     ("strip-eq-view-access", |rig| {
         // A View client: the editor takes no input, and shows the truth.
         rig.fake.set_access(Access::View);
@@ -1160,7 +1194,17 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let out = PathBuf::from(args.next().unwrap_or_else(|| "target/screens".into()));
     let filter = args.next().unwrap_or_default();
-    for variant in &VARIANTS {
+    // An optional third argument: the sizes to render, comma-separated
+    // parts of their names (`mouse,touch`).
+    let size_filter = args.next();
+    let in_sizes = |variant: &Variant| {
+        size_filter.as_deref().is_none_or(|wanted| {
+            wanted
+                .split(',')
+                .any(|part| !part.is_empty() && variant.name.contains(part))
+        })
+    };
+    for variant in VARIANTS.iter().filter(|variant| in_sizes(variant)) {
         let dir = out.join(variant.name);
         if let Err(error) = std::fs::create_dir_all(&dir) {
             eprintln!("cannot make {}: {error}", dir.display());
