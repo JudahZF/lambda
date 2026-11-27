@@ -69,14 +69,13 @@
       "locked": {
         "lastModified": 1795782131,
         "narHash": "sha256-r2lx2sZRoNH+lSgUEaJSrRZw6WaOgE+/PGUmM21qtwo=",
-        "ref": "hidden-editor",
+        "ref": "refs/heads/main",
         "rev": "294ebee2ce741c9f29495381bdc56a5d5604deeb",
         "revCount": 167,
         "type": "git",
         "url": "ssh://git@origin.cursor.com/judahzf/superposition.git"
       },
       "original": {
-        "ref": "hidden-editor",
         "type": "git",
         "url": "ssh://git@origin.cursor.com/judahzf/superposition.git"
       }
