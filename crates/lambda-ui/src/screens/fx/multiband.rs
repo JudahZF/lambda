@@ -89,7 +89,7 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
         cx,
         &controls,
         (&blocks, Some(selected)),
-        (LEAST, f32::INFINITY, &mut top),
+        (LEAST, &mut top),
     );
 }
 

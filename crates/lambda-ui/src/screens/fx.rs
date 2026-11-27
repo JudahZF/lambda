@@ -417,6 +417,9 @@ struct FaceTouch {
     scale: Scale,
     reversed: bool,
     legend: String,
+    /// The face's model when it was touched: another model has other
+    /// knobs, so the fader closes.
+    model: Option<f32>,
 }
 
 /// Keeps `touched` as the control that a finger touched last in the view
@@ -432,6 +435,16 @@ fn touched_control(ui: &Ui, fx: &FxInstance) -> Option<(&'static ParamDesc, Opti
         return None;
     }
     let touched = ui.data(|data| data.get_temp::<Touched>(touched_id(fx.id)))?;
+    let model = (fx.kind.params().iter())
+        .find(|desc| desc.key == "model")
+        .map(|desc| fx.params.value(desc));
+    if touched
+        .face
+        .as_ref()
+        .is_some_and(|face| face.model != model)
+    {
+        return None;
+    }
     (fx.kind.params().iter())
         .find(|desc| desc.id == touched.param && desc.kind == ParamKind::Continuous)
         .map(|desc| (desc, touched.face))
@@ -564,8 +577,8 @@ type Display<'d> = &'d mut dyn FnMut(&mut Ui, &mut Cx<'_>, Rect);
 const PHONE_DISPLAY: f32 = 140.0;
 
 /// The frame of every view but a face's: the display on top, as high as
-/// the blocks under it leave (from `least` to `most`), the meter column at
-/// its right, then the blocks across. `top` draws the display in its
+/// the blocks under it leave (at least `least`), the meter column at its
+/// right, then the blocks across. `top` draws the display in its
 /// rectangle.
 /// On a phone: the display, the blocks, then the meters.
 fn frame(
@@ -573,7 +586,7 @@ fn frame(
     cx: &mut Cx<'_>,
     controls: &Controls<'_>,
     (blocks, selected): (&[blocks::Block], Option<usize>),
-    (least, most, top): (f32, f32, Display<'_>),
+    (least, top): (f32, Display<'_>),
 ) {
     let width = ui.available_width();
     let meters = meter_width(ui, controls.fx);
@@ -591,7 +604,7 @@ fn frame(
     }
     let room = ui.available_height();
     let layout = blocks::layout(ui, blocks, width, room - least - ROW_GAP);
-    let height = (room - layout.height - ROW_GAP).min(most).max(least);
+    let height = (room - layout.height - ROW_GAP).max(least);
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         let (rect, _) = ui.allocate_exact_size(
@@ -628,14 +641,9 @@ fn sections_view(
             history::strip(ui, rect, (samples, cx.now), words);
         }
     };
-    // A history alone is a thin trace: it takes 45 % of the card (240 px
-    // at least), and the blocks under it the rest.
-    let most = if shows {
-        f32::INFINITY
-    } else {
-        (ui.available_height() * 0.45).max(240.0)
-    };
-    frame(ui, cx, controls, (&blocks, None), (120.0, most, &mut top));
+    // The display (or the history) takes all the room that the blocks
+    // under it leave, to the card's foot.
+    frame(ui, cx, controls, (&blocks, None), (120.0, &mut top));
 }
 
 /// The ID under which a value box keeps the position of a drag of
@@ -681,11 +689,7 @@ fn values(ui: &Ui, fx: &FxInstance) -> Vec<(ParamId, f32)> {
                 .find_map(|id| ui.data(|data| data.get_temp::<f32>(id)))
                 .map(|position| Scale::fx(desc).value(position));
             let value = dragged
-                .or_else(|| {
-                    [id, face_id(fx.id, desc.id)]
-                        .into_iter()
-                        .find_map(|id| rotary::pending(ui, id, stored))
-                })
+                .or_else(|| rotary::pending(ui, id, stored))
                 .unwrap_or(stored);
             (desc.id, value)
         })
@@ -764,13 +768,12 @@ fn reset(ui: &Ui, cx: &mut Cx<'_>, fx: FxId, params: &[&ParamDesc]) {
     }
 }
 
-/// Keeps `value`, sent for `desc` of `fx` by a graph or a fader, as the
-/// pending value of its value box and of its face knob: it replaces what
-/// a notch or a key sent before, so nothing snaps back to that.
+/// Keeps `value`, sent for `desc` of `fx` by a graph, a fader or a
+/// button, as the parameter's one pending value (its value box's and its
+/// face knob's too): it replaces what any control sent before, so nothing
+/// snaps back to that.
 fn sent(ui: &Ui, fx: FxId, desc: &ParamDesc, value: f32) {
-    for id in [drag_id(fx, desc.id), face_id(fx, desc.id)] {
-        rotary::keep_pending(ui, id, value);
-    }
+    rotary::keep_pending(ui, drag_id(fx, desc.id), value);
 }
 
 /// The sample rate of the show, for curves.

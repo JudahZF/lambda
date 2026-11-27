@@ -32,8 +32,8 @@
 use egui::{Align2, Id, Rect, Response, Sense, Ui, WidgetInfo};
 
 use super::hardware::{KnobLook, paint_knob, paint_window};
-use super::rotary::{Turned, keep_pending, keys_id, pending, wheel_notches, whole_notches};
-use super::value_box::typing_card;
+use super::rotary::{Turned, held, keep_pending, keys_id, wheel_notches, whole_notches};
+use super::value_box::{Entry, typing_card};
 use super::widgets::{
     drag_position, drag_speed, focus_outline, keep_drag, open_on_enter, open_typing, paint_text,
     typing_open,
@@ -53,6 +53,10 @@ const NOTCHES: f32 = 50.0;
 pub struct Knob<'a> {
     /// Where the control keeps its drag and its typed value.
     pub id: Id,
+    /// Where the value that it sent waits for the engine's answer: one
+    /// for each parameter, shared with its other controls
+    /// ([`super::rotary::pending`]).
+    pub pending: Id,
     /// The short name of the control.
     pub name: &'a str,
     /// The name for screen readers and the hover, when it is longer.
@@ -186,7 +190,7 @@ pub fn knob(ui: &mut Ui, dial: Rect, reading: Rect, knob: &Knob<'_>, look: &Knob
     let response = ui.interact(density.hit(dial), knob.id, sense);
     // The value that this knob sent last, while the engine's answer is on
     // its way.
-    let held = pending(ui, knob.id, knob.value);
+    let held = held(ui, knob.pending);
     let base = knob.place(held.unwrap_or(knob.value));
     let position = drag_position(ui, &response, knob.id, base);
     let command = ui.input(|input| input.modifiers.command);
@@ -256,22 +260,16 @@ pub fn knob(ui: &mut Ui, dial: Rect, reading: Rect, knob: &Knob<'_>, look: &Knob
     let typed = if density == Density::Mouse && knob.words.is_none() && over.is_none() {
         open_on_enter(ui, &response, typing);
         if open {
-            typing_card(
-                ui,
-                reading,
-                (typing, knob.enabled),
-                &scale,
-                (current, knob.reset),
-            )
-            // A stepped control takes the nearest step; Reset gives the
-            // default as it is.
-            .map(|value| {
-                if knob.steps.is_some() {
-                    knob.value_at(knob.place(value))
-                } else {
-                    value
-                }
-            })
+            // Over the window, on the knob that it types for: the controls
+            // under it stay in view.
+            typing_card(ui, reading, (typing, knob.enabled), &scale, (current, true))
+                // A typed value on a stepped control takes the nearest step;
+                // Reset sends the default as it is.
+                .map(|entry| match entry {
+                    Entry::Typed(value) if knob.steps.is_some() => knob.value_at(knob.place(value)),
+                    Entry::Typed(value) => value,
+                    Entry::Reset => knob.reset,
+                })
         } else {
             let sense = if knob.enabled {
                 Sense::click()
@@ -310,7 +308,7 @@ pub fn knob(ui: &mut Ui, dial: Rect, reading: Rect, knob: &Knob<'_>, look: &Knob
         .filter(|value| value.total_cmp(&held.unwrap_or(shown)).is_ne());
     // What this knob sends replaces what it kept, whatever way it came.
     if let Some(value) = value {
-        keep_pending(ui, knob.id, value);
+        keep_pending(ui, knob.pending, value);
     }
     Turned { value, touched }
 }
@@ -445,11 +443,16 @@ mod tests {
             let mut value = self.value;
             let (scale, reset, steps) = (self.scale, self.reset, self.steps);
             let output = self.ctx.run_ui(input, |ui| {
+                // As the view does: the show's value, or the value that the
+                // knob sent while the engine's answer is on its way.
+                let shown =
+                    crate::theme::rotary::pending(ui, Id::new("knob"), value).unwrap_or(value);
                 let knob = Knob {
                     id: Id::new("knob"),
+                    pending: Id::new("knob"),
                     name: "Ratio",
                     full: "Ratio",
-                    value,
+                    value: shown,
                     scale,
                     reset,
                     enabled: true,

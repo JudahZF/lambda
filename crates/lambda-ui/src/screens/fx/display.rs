@@ -34,9 +34,9 @@ use super::history::{self, Sample};
 use super::{Controls, drag_set, highest, keep_graph, modifiers, reset, value_of};
 use crate::app::Cx;
 use crate::scale::Scale;
-use crate::theme::graph::{Axis, Graph, HANDLE, HandleLook, paint_handle};
+use crate::theme::graph::{Axis, Graph, HANDLE, HandleLook, handle_area, paint_handle};
 use crate::theme::widgets::paint_text;
-use crate::theme::{Density, Role, Token, space};
+use crate::theme::{Role, Token, space};
 
 /// True if `kind` has a display here.
 pub(super) fn has_display(kind: FxKind) -> bool {
@@ -184,7 +184,7 @@ impl View<'_> {
         ui: &Ui,
         cx: &mut Cx<'_>,
         graph: &Graph,
-        (center, label): (Pos2, &str),
+        (center, label, others): (Pos2, &str, &[Pos2]),
         desc: &ParamDesc,
         enabled: bool,
     ) -> Option<(f32, f32)> {
@@ -200,10 +200,7 @@ impl View<'_> {
         };
         let response = ui
             .interact(
-                Density::of(ui.ctx()).hit(Rect::from_center_size(
-                    center,
-                    Vec2::splat(HANDLE * 2.0 + 4.0),
-                )),
+                handle_area(ui, center, Vec2::splat(HANDLE * 2.0 + 4.0), others),
                 Id::new(("fx-display-handle", self.controls.fx.id, desc.id)),
                 sense,
             )
@@ -334,8 +331,10 @@ impl View<'_> {
             Align2::LEFT_BOTTOM,
             "pre-delay",
         );
+        let end = pre + time;
+        let centers = [graph.point(pre, 0.0), graph.point(end, -60.0)];
         if let Some((across, _)) =
-            self.handle(ui, cx, &graph, (graph.point(pre, 0.0), "P"), predelay, true)
+            self.handle(ui, cx, &graph, (centers[0], "P", &centers), predelay, true)
         {
             drag_set(
                 ui,
@@ -345,9 +344,8 @@ impl View<'_> {
                 x.value(x.fraction(pre) + across),
             );
         }
-        let end = pre + time;
         if let Some((across, _)) =
-            self.handle(ui, cx, &graph, (graph.point(end, -60.0), "D"), decay, true)
+            self.handle(ui, cx, &graph, (centers[1], "D", &centers), decay, true)
         {
             let moved = x.value(x.fraction(end) + across) - pre;
             drag_set(ui, cx, self.controls.fx.id, decay, moved);
@@ -402,25 +400,25 @@ impl View<'_> {
         ];
         graph.paint_curve(ui, line.into_iter(), self.stroke());
         let id = self.controls.fx.id;
+        let end = closes + fall;
+        let centers = [
+            graph.point(pre, 0.0),
+            graph.point(closes, 0.0),
+            graph.point(end, -60.0),
+        ];
         if let Some((across, _)) =
-            self.handle(ui, cx, &graph, (graph.point(pre, 0.0), "P"), predelay, true)
+            self.handle(ui, cx, &graph, (centers[0], "P", &centers), predelay, true)
         {
             drag_set(ui, cx, id, predelay, x.value(x.fraction(pre) + across));
         }
         if let Some((across, _)) =
-            self.handle(ui, cx, &graph, (graph.point(closes, 0.0), "G"), gate, true)
+            self.handle(ui, cx, &graph, (centers[1], "G", &centers), gate, true)
         {
             drag_set(ui, cx, id, gate, x.value(x.fraction(closes) + across) - pre);
         }
-        let end = closes + fall;
-        if let Some((across, _)) = self.handle(
-            ui,
-            cx,
-            &graph,
-            (graph.point(end, -60.0), "R"),
-            release,
-            true,
-        ) {
+        if let Some((across, _)) =
+            self.handle(ui, cx, &graph, (centers[2], "R", &centers), release, true)
+        {
             drag_set(
                 ui,
                 cx,
@@ -662,12 +660,18 @@ impl View<'_> {
         }
         keep_graph(ui, self.controls.fx.id, 0, graph);
         let id = self.controls.fx.id;
+        let second = if step.is_finite() {
+            step.max(REPEAT_FLOOR)
+        } else {
+            REPEAT_FLOOR
+        };
+        let centers = [graph.point(time, 0.0), graph.point(time * 2.0, second)];
         // `T` on the first repeat; with Sync the tempo sets the time.
         if let Some((across, _)) = self.handle(
             ui,
             cx,
             &graph,
-            (graph.point(time, 0.0), "T"),
+            (centers[0], "T", &centers),
             time_desc,
             !sync,
         ) {
@@ -676,16 +680,11 @@ impl View<'_> {
         // `F` on the second repeat, in the left lane: its level is the
         // feedback. With ping-pong the second repeat is on the right; the
         // handle stays in the left lane at its level.
-        let second = if step.is_finite() {
-            step.max(REPEAT_FLOOR)
-        } else {
-            REPEAT_FLOOR
-        };
         if let Some((_, up)) = self.handle(
             ui,
             cx,
             &graph,
-            (graph.point(time * 2.0, second), "F"),
+            (centers[1], "F", &centers),
             feedback_desc,
             true,
         ) {

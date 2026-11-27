@@ -1555,3 +1555,120 @@ fn a_face_knobs_touch_slide_moves_as_the_knob() {
         "up is more reduction: {before} -> {after}"
     );
 }
+
+/// One pending value for each parameter, which every sender replaces: on
+/// a slow link, a drag of the transfer curve's threshold and then a wheel
+/// notch on the face's threshold knob leave the curve's handle at the
+/// knob's value, not snapped back to the drag's.
+#[test]
+fn a_knob_turn_after_a_handle_drag_leads_the_graph() {
+    let threshold = param_id(FxKind::CharacterCompressor, "threshold_db");
+    let instance = FxInstance::new(FX, FxKind::CharacterCompressor, Width::Mono);
+    let (fake, mut ui) = open_named(instance);
+    fake.hold(true);
+    let painted = ui.frames(2);
+    let handle = support::harness::find(&painted, "T").center();
+    ui.drag(handle, handle + Vec2::new(30.0, 0.0), 6, false);
+    ui.frames(2);
+    let dragged = engine_value(&fake, threshold.0);
+    let knob = control(&ui, "Threshold").expect("the face's threshold knob");
+    ui.scroll(knob.center(), Vec2::new(0.0, 40.0));
+    let painted = ui.frames(3);
+    let turned = engine_value(&fake, threshold.0);
+    assert!(
+        (turned - dragged).abs() > 0.1,
+        "the notch moves it: {dragged} -> {turned}"
+    );
+    let graph = fx::drawn_graph(&ui.ctx, FX, 0).expect("the transfer graph");
+    let drawn = support::harness::find(&painted, "T").center().x;
+    let at = graph.point(turned, 0.0).x;
+    assert!(
+        (drawn - at).abs() < 2.0,
+        "the handle is at the knob's value: {drawn} against {at}"
+    );
+}
+
+/// Reset in a stepped knob's typing card sends the parameter's default as
+/// it is, not the nearest step: the Bus's release (steps 100, 300, 600 and
+/// 1200 ms) resets to 150 ms.
+#[test]
+fn a_stepped_knobs_typing_reset_sends_the_default() {
+    let model = param_id(FxKind::CharacterCompressor, "model");
+    let release = param_id(FxKind::CharacterCompressor, "release_ms");
+    let default = (FxKind::CharacterCompressor.params().iter())
+        .find(|desc| desc.id == release)
+        .expect("release")
+        .default;
+    let mut instance = FxInstance::new(FX, FxKind::CharacterCompressor, Width::Mono);
+    instance.params.0.insert(model, 2.0);
+    instance.params.0.insert(release, 600.0);
+    let (fake, mut ui) = open_named(instance);
+    let painted = ui.frames(1);
+    ui.click(support::harness::find(&painted, "600 ms").center());
+    let painted = ui.frames(2);
+    // The card's Reset: the one nearest the release window.
+    let window = support::harness::find(&painted, "600 ms").center();
+    let reset = (painted.iter())
+        .filter(|line| line.text == "Reset")
+        .map(|line| line.rect.center())
+        .min_by(|a, b| a.distance(window).total_cmp(&b.distance(window)))
+        .expect("the typing card's Reset");
+    ui.click(reset);
+    ui.frames(2);
+    assert!(
+        (engine_value(&fake, release.0) - default).abs() < 1e-3,
+        "{} is the default {default}",
+        engine_value(&fake, release.0)
+    );
+}
+
+/// A face is never squeezed: at every mouse size, every model's face has
+/// its model choice whole and every legend on one line (a face beside its
+/// live part keeps its roomy layout, else it goes under).
+#[test]
+fn every_face_keeps_its_model_choice_and_one_line_legends() {
+    let model = param_id(FxKind::CharacterCompressor, "model");
+    let names = [
+        "VCA",
+        "VCA VU",
+        "Bus",
+        "FET",
+        "Opto",
+        "Opto tube",
+        "Vari-mu",
+        "Distortion",
+    ];
+    for size in [
+        Vec2::new(1280.0, 800.0),
+        Vec2::new(1600.0, 1000.0),
+        Vec2::new(2000.0, 1250.0),
+    ] {
+        for index in 0..8u8 {
+            let mut instance = FxInstance::new(FX, FxKind::CharacterCompressor, Width::Mono);
+            instance.params.0.insert(model, f32::from(index));
+            let (show, strip) = show_with(instance);
+            let fake = FakeLink::new(show);
+            let mut ui = Harness::new(&fake);
+            ui.size = size;
+            ui.frames(3);
+            let view = ui.app.view_mut();
+            view.select(strip);
+            view.insert = Some(0);
+            ui.open(Screen::Strip);
+            let painted = ui.frames(2);
+            let name = names[usize::from(index)];
+            assert!(
+                !contains(&painted, "Model: "),
+                "{name} at {size:?}: the model choice is whole"
+            );
+            for line in &painted {
+                let plate = names.contains(&line.text.as_str());
+                assert!(
+                    plate || line.rect.height() < 24.0,
+                    "{name} at {size:?}: {:?} is on one line",
+                    line.text
+                );
+            }
+        }
+    }
+}

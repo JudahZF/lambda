@@ -117,9 +117,10 @@ pub fn whole_notches(ui: &Ui, id: Id, notches: f32) -> f32 {
 
 /// The value that control `id` sent last (a notch, a key, a drag, a reset
 /// or a typed value), while the show's `value` is not yet that value: the
-/// engine's answer is on its way. Every effect control and the view's
-/// graph read it, so a change on a slow link neither snaps back nor loses
-/// a notch. It is forgotten once the show has it, or after [`PENDING`].
+/// engine's answer is on its way. The view reads it with the show's value
+/// (`fx::values`), so its graph and controls draw it and a change on a
+/// slow link neither snaps back nor loses a notch. It is forgotten once
+/// the show has it, or after [`PENDING`].
 pub fn pending(ui: &Ui, id: Id, value: f32) -> Option<f32> {
     let key = id.with("pending");
     let kept = ui.data(|data| data.get_temp::<Pending>(key))?;
@@ -130,6 +131,16 @@ pub fn pending(ui: &Ui, id: Id, value: f32) -> Option<f32> {
         return None;
     }
     Some(kept.value)
+}
+
+/// The value that control `id` sent last while it waits ([`pending`]),
+/// without a check against the show: a control reads it, as its value
+/// from the view already holds it. Only [`pending`], with the show's
+/// value, forgets it.
+pub fn held(ui: &Ui, id: Id) -> Option<f32> {
+    let kept = ui.data(|data| data.get_temp::<Pending>(id.with("pending")))?;
+    let now = ui.input(|input| input.time);
+    (now - kept.at < PENDING && now >= kept.at).then_some(kept.value)
 }
 
 /// Keeps `value`, which control `id` sent, for [`pending`]: it replaces

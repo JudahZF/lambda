@@ -1533,11 +1533,12 @@ control types in the same card under it (`value_box::typing_card`). A
 click starts a wait for a second click; a press elsewhere in that time
 cancels it, so the card never opens during another drag. The wheel and
 the arrow keys move every control the same way (a value box, a knob, a
-graphic EQ fader, an EQ node's Q). The value that a control sent last,
-by any way (a notch, a key, a drag, a reset, a typed value, a graph
-handle, the touch slide), holds until the show has it (`rotary::pending`,
-at most 3 s, for a refused or lost change); each new change replaces
-it. So a slow link loses no notch and nothing snaps back, and the graph
+graphic EQ fader, an EQ node's Q). Each parameter has one pending value:
+the value that any of its controls sent last, by any way (a notch, a
+key, a drag, a reset, a typed value, a graph handle, the touch slide, a
+ratio button or lamp, Flat), holds until the show has it
+(`rotary::pending`, read with the show's value by the view; at most 3 s,
+for a refused or lost change); each new change replaces it. So a slow link loses no notch and nothing snaps back, and the graph
 draws that value too. A stepped control moves one step a notch (a
 trackpad's small travel adds up to a step). A reset sends the
 parameter's default, also on a face knob whose travel (its model's part
@@ -1575,7 +1576,8 @@ of the range) does not reach it.
   reduction). It shows only once a control was touched, so before that
   the display has its width. A graph handle takes a finger in 40 px,
   cut half-way to the next handle, so the nearer handle takes a touch;
-  the distortion's ratio lamps each take their own pitch.
+  the distortion's ratio lamps and the FET's ratio buttons each take their
+  own pitch. A face knob's fader closes when the model changes.
 - **Faces** (`screens/fx/face.rs`, `theme/hardware.rs`,
   `theme/knob.rs`). The character compressor and the console EQ have a
   hardware-style face that follows the classic unit of its circuit
@@ -1614,16 +1616,20 @@ of the range) does not reach it.
   follow; its window shows the parameter's value and its accessible name
   stays the parameter's): the opto's `Peak reduction` lowers the
   threshold clockwise; the FET's attack and release are fastest fully
-  clockwise; the vari-mu's threshold gives more compression clockwise.
-  The vari-mu's attack and release look like its six-position time
-  constant switch (pointer knobs, six ticks), and stay continuous. Every model uses every
+  clockwise; the vari-mu's threshold gives more compression clockwise;
+  the opto tube's threshold runs 0 to -40 clockwise. The FET's large left
+  knob is a plain `Threshold` and turns the threshold's way. The
+  vari-mu's attack and release look like its six-position time constant
+  switch (pointer knobs, six ticks numbered 1 to 6), and stay continuous.
+  A legend never wraps: it is set smaller, then cut. Every model uses every
   control (`spec/dsp/character.md`, "How each model uses the controls");
   a face shows how its model reads them: a stepped knob or ratio buttons
   send only the model's steps; where the model clamps a time (FET's
   attack, 0.02 to 0.8 ms) the knob travels over that part only, and a
   stored value outside it keeps its value in the window, outlined in the
   warn colour, with `→ 0.80 ms` (the value the model uses, with its unit
-  where it fits) on the line over the window in place of the end words,
+  where it fits) on the line over the window between the end words, which
+  stay so that the knob's direction reads,
   so a finger with no hover sees it; the hover gives both values and the
   range. While Auto release is
   on, the release window says `Auto` and the release is dim; the Key HP
@@ -1637,8 +1643,10 @@ of the range) does not reach it.
   face's ratio buttons and lamps and its In button show the keyboard
   focus; the compact Bus face keeps its In as a switch. The roomy face
   keeps its model's proportions at the card's width, its knobs up to
-  120 px, centred in their cells; a face beside its live part takes the
-  whole height. A face that is
+  120 px, centred in their cells, and is never narrower than its model
+  choice in one row (520 px); a face goes beside its live part only where
+  it stays roomy there, and then takes the whole height. A knob's typing
+  card opens over its window, so the controls under it stay in view. A face that is
   not roomy (a touch screen, or where the roomy face and a readable live
   part do not both fit, as at 1280 × 800) is compact: its main part in
   one row across the width, the original's meter at its side, the knobs
@@ -1650,7 +1658,7 @@ of the range) does not reach it.
   strip. A face that leaves 240 px of the width at the whole height, or a
   tall face (the vari-mu) that gets more room so, has it beside; else it
   is under the face, 40 % of the height (160 px at least), with a history
-  plot of 100 px at least (on a tablet the face's rows give the room).
+  plot of 100 px at least (the plot itself, its rows under it apart) (on a tablet the face's rows give the room).
   The history always shows; a transfer curve under 110 px goes,
   and one under 130 px has no `In · Out` words and no depth handle on the
   threshold's. A face button's words never wrap. The console EQ's face is
@@ -1740,8 +1748,8 @@ meters that the open view asks for: a closed view costs nothing.
   bar: open`), or `5 s: in shaded · out line · GR right` where that does
   not fit. No word is in the plot, so no trace covers one. A kind with no
   curve (the transient shaper) and the time, modulation and colour kinds
-  with no display have the history strip as their display, 45 % of the
-  card high (240 px at least).
+  with no display have the history strip as their display, as high as
+  the blocks under it leave.
   The current point: the curve in accent up to the input level, dashed
   lines to both axes and `In -10.0 · Out -14.0 dB` beside the dot on the
   side with more room where it fits whole, else in the plot's top left
@@ -1817,9 +1825,10 @@ meters that the open view asks for: a closed view costs nothing.
 - **Graphic EQ.** The band faders stay faders: that is what a graphic
   EQ is. `Flat` stands over the bank (then `Confirm flat: all bands to
   0 dB`, which sets the 31 bands in one request; Esc disarms); the bank
-  fills the width less the meter column and a margin at its left for the
-  gain words (outside the bank, which scrolls on a touch screen; the
-  analyser's legend is outside it too) with 18 to 64 px per band (40 px
+  fills the width less the meter column and a margin at each side, for
+  the gain words at the left and the analyser's dBFS words at the right
+  (outside the bank, which scrolls on a touch screen; the analyser's
+  legend is outside it too) with 18 to 64 px per band (40 px
   at least on a touch screen) and all the height that the `Output` block
   under it leaves, and scrolls across where the bands do not fit. Its gain
   axis is ±12 dB, a band's range. Each fader reads as a fader at every

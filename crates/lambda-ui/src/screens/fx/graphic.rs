@@ -59,12 +59,17 @@ const GAIN_LINES: [(f32, &str); 7] = [
     (6.0, ""),
     (9.0, ""),
 ];
-/// The margin at the left of the bank for the gain words.
+/// The margin at each side of the bank for the gain words (left) and the
+/// analyser's dBFS words (right).
 const AXIS: f32 = 24.0;
 /// The notches of the wheel that move a fader over its whole range.
 const NOTCHES: f32 = 48.0;
 
 /// The graphic EQ view of a running instance.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one view: Flat, the axes in their margins, the legend and the bank"
+)]
 pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool) {
     let values = values(ui, fx);
     let controls = Controls {
@@ -105,6 +110,9 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
             editable,
         );
         if flat {
+            for desc in &gains {
+                super::sent(ui, fx.id, desc, 0.0);
+            }
             let sets = gains
                 .iter()
                 .map(|desc| ParamSet {
@@ -118,9 +126,11 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
         let labels = LINE * 2.0 + space::S4;
         // The gain words in a margin of their own at the left, outside the
         // bank (which scrolls on a touch screen), so no fader covers one.
+        // The analyser's dBFS words in a margin at the right, outside the
+        // bank too.
         let area = Rect::from_min_max(
             Pos2::new(rect.left() + AXIS, rect.top() + row + space::S8),
-            rect.max,
+            Pos2::new(rect.right() - AXIS, rect.bottom()),
         );
         let height = (area.height() - labels).max(40.0);
         for (db, words) in GAIN_MARKS {
@@ -134,6 +144,20 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
                 Token::Dim,
                 AXIS,
             );
+        }
+        if super::analyser_on(ui, fx) {
+            for db in eq::ANALYSER_MARKS {
+                let y = area.top() + height * (1.0 - eq::ANALYSER.fraction(db));
+                paint_text(
+                    ui,
+                    Pos2::new(area.right() + space::S4, y),
+                    Align2::LEFT_CENTER,
+                    format!("{db:.0}"),
+                    Role::MonoSmall,
+                    Token::Faint,
+                    AXIS,
+                );
+            }
         }
         // The analyser's legend over the bank, at its right, out of the
         // scrolled part too.
@@ -164,13 +188,7 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
             bank.show(&mut child, cx);
         }
     };
-    super::frame(
-        ui,
-        cx,
-        &controls,
-        (&blocks, None),
-        (LEAST, f32::INFINITY, &mut top),
-    );
+    super::frame(ui, cx, &controls, (&blocks, None), (LEAST, &mut top));
 }
 
 /// The bank of faders over the curve.

@@ -264,14 +264,23 @@ pub fn legend(
     colour: Color32,
     width: f32,
 ) -> Rect {
-    // Shaped once (twice only where it wraps), then painted as the shadow
-    // and as the ink.
-    let words = one_line(ui, text, role, Color32::PLACEHOLDER);
-    let words = if words.size().x > width + 0.5 {
-        inked(ui, text, role, Color32::PLACEHOLDER, width)
-    } else {
-        words
-    };
+    // Shaped once (twice where it is too wide), then painted as the shadow
+    // and as the ink. Too wide, it is set smaller (to 80 %), and then cut
+    // with an ellipsis: it never wraps.
+    let mut words = one_line(ui, text, role, Color32::PLACEHOLDER);
+    if words.size().x > width + 0.5 {
+        let mut font = role.font();
+        font.size *= (width / words.size().x).max(0.8);
+        let mut job =
+            egui::text::LayoutJob::simple_singleline(text.to_owned(), font, Color32::PLACEHOLDER);
+        job.wrap = egui::text::TextWrapping {
+            max_width: width.max(1.0),
+            max_rows: 1,
+            break_anywhere: true,
+            overflow_character: Some('\u{2026}'),
+        };
+        words = ui.painter().layout_job(job);
+    }
     let rect = align.anchor_size(at, words.size());
     let painter = ui.painter();
     painter.galley_with_override_text_color(

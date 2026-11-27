@@ -144,6 +144,9 @@ const TIME_MARKS: [(f32, &str); 5] = [
     (-1.0, "-1 s"),
     (0.0, "now"),
 ];
+/// The height of a strip's rows under its plot: the time ticks and the
+/// legend (with the states, in a low strip).
+pub(super) const CHROME: f32 = 2.0 * LINE + space::S2;
 /// A strip lower than this has its states on its legend's line.
 const SHARED: f32 = 180.0;
 /// The margin at each side of the plot for its axis words.
@@ -176,10 +179,7 @@ pub(super) fn strip(
     };
     let plot = Rect::from_min_max(
         Pos2::new(rect.left() + MARGIN, rect.top() + top),
-        Pos2::new(
-            rect.right() - MARGIN,
-            rect.bottom() - 2.0 * LINE - space::S2,
-        ),
+        Pos2::new(rect.right() - MARGIN, rect.bottom() - CHROME),
     );
     if plot.height() < 20.0 || plot.width() < 40.0 {
         return;

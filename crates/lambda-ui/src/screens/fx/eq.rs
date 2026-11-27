@@ -64,6 +64,8 @@ const LEAST: f32 = 100.0;
 const FILL: (f32, f32) = (0.22, 0.42);
 /// The level axis of the analyser, in dB: a full-scale sine reads 0.
 pub(super) const ANALYSER: Axis = Axis::linear(-90.0, 0.0);
+/// The levels of the analyser's own scale, in dBFS.
+pub(super) const ANALYSER_MARKS: [f32; 2] = [-30.0, -60.0];
 /// The half width of an analyser band, as a frequency ratio.
 const ANALYSER_HALF_BAND: f32 = 1.059_253_7;
 
@@ -567,9 +569,10 @@ pub fn drawn_spectrum(ctx: &egui::Context, fx: FxId) -> (Vec<f32>, Vec<f32>) {
 
 /// The analyser behind a frequency graph, while it is on: the spectrum
 /// into the insert as a dim area, the spectrum out of it as a line, and
-/// each band's held peak (1.5 s, then falling) as a tick, with a legend in
-/// words. Each reading falls at 20 dB a second. A refused tap shows as a
-/// quiet word.
+/// each band's held peak (1.5 s, then falling) as a tick; with `legend`,
+/// its dBFS scale at the graph's right and its legend in words (else the
+/// caller draws them outside the graph). Each reading falls at 20 dB a
+/// second. A refused tap shows as a quiet word.
 #[allow(
     clippy::too_many_lines,
     reason = "the spectra, their scale, held peaks and legend"
@@ -633,8 +636,8 @@ pub(super) fn analyser(ui: &Ui, cx: &Cx<'_>, fx: &FxInstance, graph: &Graph, leg
     let shade = Token::SegmentOff.color().gamma_multiply(0.3);
     let painter = ui.painter().with_clip_rect(graph.rect);
     // Its own scale, in dBFS, at the right: the spectrum is not on the
-    // EQ's gain grid.
-    for db in [-30.0_f32, -60.0] {
+    // EQ's gain grid. (The graphic EQ has it in a margin of its own.)
+    for db in ANALYSER_MARKS.into_iter().filter(|_| legend) {
         let y = graph.at(0.0, ANALYSER.fraction(db)).y;
         painter.hline(
             (graph.rect.right() - 6.0)..=graph.rect.right(),

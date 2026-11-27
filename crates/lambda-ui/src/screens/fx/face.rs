@@ -450,7 +450,7 @@ impl Fit {
     /// The room over a knob: its legend, and under it a band for the
     /// scale's words at the top of the knob, which the legend never enters.
     const fn over(self) -> f32 {
-        LINE + if self.strip { 4.0 } else { 22.0 }
+        LINE + if self.strip { 9.0 } else { 22.0 }
     }
 
     /// The room under a knob: the scale's end words (or the value that a
@@ -767,6 +767,7 @@ fn dial_ui(
     let desc = dial.desc;
     let control = Knob {
         id: super::face_id(fx.id, desc.id),
+        pending: super::drag_id(fx.id, desc.id),
         name: &dial.legend,
         full: desc.name,
         value: value_of(controls.values, desc),
@@ -781,20 +782,14 @@ fn dial_ui(
     };
     let large = !fit.compact && d >= 56.0;
     let all = match dial.positions {
-        // A switch's positions: ticks evenly round, the end values in words.
+        // A switch's positions: ticks evenly round, numbered from 1 as on
+        // the original (the window has the value).
         Some(count) => {
-            let scale = dial_scale(dial);
             let count = count.max(2);
             (0..count)
                 .map(|index| {
                     let place = f32::from(index) / f32::from(count - 1);
-                    let end = index == 0 || index + 1 == count;
-                    let words = if end {
-                        short_number(scale.value(place))
-                    } else {
-                        String::new()
-                    };
-                    (place, words)
+                    (place, (index + 1).to_string())
                 })
                 .collect()
         }
@@ -810,7 +805,7 @@ fn dial_ui(
     } else {
         d
     };
-    let ends_fit = (cell.width() - d) / 2.0 >= ends && dial.uses.is_none();
+    let ends_fit = (cell.width() - d) / 2.0 >= ends;
     // The legend, knob and window stand in the middle of a tall cell.
     let spare = ((cell.height() - fit.over() - d - Fit::UNDER) / 2.0).max(0.0);
     let center = Pos2::new(cell.center().x, cell.top() + spare + fit.over() + d / 2.0);
@@ -835,8 +830,9 @@ fn dial_ui(
     let dial_rect = Rect::from_center_size(center, Vec2::splat(d));
     // A stepped knob has its step words (its end and middle steps in a
     // tight cell); a continuous one its end words, and on a large knob
-    // some between. Where the model uses another value, that value takes
-    // the end words' line (the hover gives the range). The words stay in
+    // some between, so its direction reads. Where the model uses another
+    // value, that value is between the end words, under the knob (the
+    // hover gives the range). The words stay in
     // the band over the knob that its legend does not enter ([`Fit::over`]).
     let widest = all.iter().map(|(_, text)| width(text)).fold(0.0, f32::max);
     let tight = (cell.width() - d) / 2.0 < widest + 8.0;
@@ -846,7 +842,8 @@ fn dial_ui(
             let shown = if end {
                 ends_fit
             } else if control.steps.is_some() {
-                !tight || index == last / 2
+                // Thinned evenly in a tight cell: every second step.
+                !tight || index % last.div_ceil(2).max(1) == 0
             } else {
                 large
             };
@@ -871,10 +868,10 @@ fn dial_ui(
             egui::Stroke::new(1.0, Token::Warn.color()),
             egui::StrokeKind::Outside,
         );
-        // On its own line over the window, so a finger with no hover sees
-        // it too: with its unit where that fits the cell.
+        // Between the end words over the window, so a finger with no hover
+        // sees it too: with its unit where that fits between them.
         let whole = format!("\u{2192} {}", Scale::fx(desc).label(used));
-        let words = if text_width(ui, &whole, Role::MonoSmall) + 4.0 <= cell.width() {
+        let words = if text_width(ui, &whole, Role::MonoSmall) + 4.0 <= d {
             whole
         } else {
             format!("\u{2192} {}", short_number(used))
@@ -918,6 +915,7 @@ fn dial_ui(
                 scale: control.scale,
                 reversed: dial.reversed,
                 legend: dial.legend.to_string(),
+                model: model_value(controls),
             };
             let param = desc.id;
             super::touch(
@@ -1140,11 +1138,16 @@ fn ratio_buttons(
         } else {
             Sense::hover()
         };
-        let response = ui.interact(
-            Density::of(ui.ctx()).hit(place),
-            Id::new(("fx-face-ratio", fx.id, index)),
-            sense,
+        // A finger's width, but no higher than its pitch: a button never
+        // takes its neighbour's tap.
+        let area = Rect::from_center_size(
+            place.center(),
+            Vec2::new(
+                Density::of(ui.ctx()).hit(place).width(),
+                pitch.max(place.height()),
+            ),
         );
+        let response = ui.interact(area, Id::new(("fx-face-ratio", fx.id, index)), sense);
         let on = index == current;
         let words = short_number(*step);
         paint_button(
@@ -1167,6 +1170,7 @@ fn ratio_buttons(
         });
         if response.clicked() && !on {
             cx.set(ParamRef::Fx(fx.id, desc.id), ParamValue::Number(*step));
+            super::sent(ui, fx.id, desc, *step);
         }
     }
 }
@@ -1243,6 +1247,7 @@ fn ratio_lamps(
         });
         if response.clicked() && (value - ratio).abs() > 1e-3 {
             cx.set(ParamRef::Fx(fx.id, desc.id), ParamValue::Number(*ratio));
+            super::sent(ui, fx.id, desc, *ratio);
         }
     }
     legend(
@@ -1264,7 +1269,7 @@ fn ratio_lamps(
         ui,
         reading,
         &value_box::ValueBox {
-            id: super::face_id(fx.id, desc.id),
+            id: super::drag_id(fx.id, desc.id),
             name: "",
             full: desc.name,
             value,
@@ -1512,9 +1517,19 @@ fn controls_of(
                 key_in,
             ],
         ),
-        // Opto tube: a row of pointer knobs.
+        // Opto tube: a row of pointer knobs; its threshold runs 0 to -40
+        // clockwise, as on the original.
         5 => (
-            vec![threshold, ratio, attack, release, makeup("Gain")],
+            vec![
+                Dial {
+                    reversed: true,
+                    ..threshold
+                },
+                ratio,
+                attack,
+                release,
+                makeup("Gain"),
+            ],
             vec![
                 auto,
                 Item::Dial(colour),
@@ -1692,7 +1707,9 @@ fn row_places(index: usize, main: Rect, fit: Fit) -> Places {
                 Pos2::new(left[0].right() - 46.0, left[0].top()),
                 Vec2::new(44.0, 22.0),
             ));
-            places.state = Some(left[0].left_center() + Vec2::new(46.0, 0.0));
+            // The state lamp (`Disabled`) under the name plate, clear of
+            // the In switch.
+            places.state = Some(left[1].left_top() + Vec2::new(5.0, 6.0));
             places.meter = Some(left[1].shrink2(Vec2::new(2.0, 2.0)));
             places.cells = columns(parts[1], &[1.0, 1.0, 1.0, 1.0, 1.0]);
         }
@@ -1816,6 +1833,16 @@ fn portrait_height(index: usize, width: f32, fit: Fit, count: usize) -> f32 {
 
 /// The width of a phone: under it a face is one column.
 pub(super) const PORTRAIT: f32 = 440.0;
+/// The least width of a face's roomy layout: its model choice in one row.
+const ROOMY_LEAST: f32 = 520.0;
+
+/// The model choice's value of the character compressor at its values
+/// (`None` for another kind): a face knob's touch slide holds while it
+/// stays.
+fn model_value(controls: &Controls<'_>) -> Option<f32> {
+    let p = Params::of(controls.fx)?;
+    Some(value_of(controls.values, p.model))
+}
 
 /// The model index of the character compressor at its values.
 fn model_index(controls: &Controls<'_>) -> usize {
@@ -1953,10 +1980,20 @@ pub(super) fn character_size(
     } else {
         (main * model.aspect + ears).min(width)
     };
+    // Never narrower than its model choice in one row needs.
     Vec2::new(
-        face_width.max(PORTRAIT.min(width)),
+        face_width.max(ROOMY_LEAST.min(width)),
         choice + main + fit.strip(),
     )
+}
+
+/// True when the character compressor's face of `size` is roomy: wide
+/// enough for its roomy layout and its model choice in one row, and not
+/// compact ([`fit_in`]).
+pub(super) fn roomy_at(ui: &Ui, controls: &Controls<'_>, size: Vec2) -> bool {
+    size.x >= ROOMY_LEAST
+        && models_fit(ui, size.x)
+        && !fit_in(ui, model_index(controls), (size.x, size.y)).compact
 }
 
 /// The least height of the character compressor's face, `width` wide, in
@@ -2430,7 +2467,7 @@ pub(super) fn console(
                         cx,
                         controls,
                         (desc, *part),
-                        (center, d, reading),
+                        (center, d, reading, half.x_range()),
                         (&look, Some(fit)),
                     );
                 }
@@ -2472,7 +2509,7 @@ pub(super) fn console(
                         cx,
                         controls,
                         (freq, *part),
-                        (center, d, reading),
+                        (center, d, reading, area.x_range()),
                         (&outer, Some(fit)),
                     );
                 }
@@ -2486,7 +2523,7 @@ pub(super) fn console(
                         cx,
                         controls,
                         (gain, *part),
-                        (center, inner, reading),
+                        (center, inner, reading, area.x_range()),
                         (&look, fit),
                     );
                 }
@@ -2549,7 +2586,7 @@ pub(super) fn console(
                 cx,
                 controls,
                 (desc, None),
-                (center, d, reading),
+                (center, d, reading, half.x_range()),
                 (&small, Some(fit)),
             );
         }
@@ -2591,7 +2628,7 @@ fn console_knob(
     cx: &mut Cx<'_>,
     controls: &Controls<'_>,
     (desc, part): (&ParamDesc, Option<usize>),
-    (center, d, reading): (Pos2, f32, Rect),
+    (center, d, reading, bounds): (Pos2, f32, Rect, egui::Rangef),
     (look, fit): (&KnobLook, Option<Fit>),
 ) {
     const INDEXES: [f32; 8] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
@@ -2605,6 +2642,7 @@ fn console_knob(
     };
     let knob = Knob {
         id: super::face_id(controls.fx.id, desc.id),
+        pending: super::drag_id(controls.fx.id, desc.id),
         name,
         full: desc.name,
         value: value_of(controls.values, desc),
@@ -2622,9 +2660,29 @@ fn console_knob(
         let all = marks(&knob, large);
         let ends_only = steps.is_none() && !large;
         let last = all.len().saturating_sub(1);
+        // Each word stays in its own section (or half), so it never meets
+        // the next knob's; the two end words show both or neither.
+        let within = |place: f32, text: &str| {
+            let at = crate::theme::hardware::at(center, d / 2.0 + 10.0, place);
+            let width = text_width(ui, text, Role::MonoSmall);
+            let (low, high) = if at.x > center.x + 3.0 {
+                (at.x, at.x + width)
+            } else if at.x < center.x - 3.0 {
+                (at.x - width, at.x)
+            } else {
+                (at.x - width / 2.0, at.x + width / 2.0)
+            };
+            low >= bounds.min && high <= bounds.max
+        };
+        let ends = within(all[0].0, &all[0].1) && within(all[last].0, &all[last].1);
         let marks: Vec<(f32, &str)> = (all.iter().enumerate())
             .map(|(index, (place, text))| {
-                let shown = !ends_only || index == 0 || index == last;
+                let end = index == 0 || index == last;
+                let shown = if end {
+                    ends
+                } else {
+                    !ends_only && within(*place, text)
+                };
                 (*place, if shown { text.as_str() } else { "" })
             })
             .collect();

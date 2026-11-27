@@ -196,13 +196,7 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
     // A disabled effect has no live part, and its view has the notice over
     // it: its display may be lower.
     let least = if fx.disabled { 90.0 } else { LEAST };
-    super::frame(
-        ui,
-        cx,
-        &controls,
-        (&blocks, None),
-        (least, f32::INFINITY, &mut top),
-    );
+    super::frame(ui, cx, &controls, (&blocks, None), (least, &mut top));
 }
 
 /// The live part of a dynamics view in `rect`: the transfer curve, square,
@@ -245,8 +239,9 @@ fn live_part(
 
 /// The least transfer curve beside a face's history.
 const LEAST_CURVE: f32 = 110.0;
-/// The least live part of a face: a history strip that reads.
-const LEAST_LIVE: f32 = 100.0;
+/// The least live part of a face: a history plot of 100 px that reads,
+/// with its rows under it.
+const LEAST_LIVE: f32 = 100.0 + history::CHROME;
 
 /// The character compressor's view: its model's face; under it (or beside
 /// it, where the face is narrow) the live part; the meters at the right.
@@ -294,11 +289,13 @@ fn character_view(
         under = size_in(ui, (face_width, room - LEAST_LIVE - space::S12));
     }
     let side_width = face_width - 360.0 - space::S16;
-    // A face goes beside only where it keeps its roomy width.
+    // A face goes beside its live part only where it stays roomy there:
+    // never compact in a column, when a roomy face fits under.
     let narrow = (face_width - under.x >= 240.0 && side_width >= 520.0)
         .then(|| size_in(ui, (side_width, room)))
-        .filter(|narrow| narrow.x * narrow.y > under.x * under.y);
-    let (size, beside) = if face_width - whole.x >= 240.0 {
+        .filter(|narrow| narrow.x * narrow.y > under.x * under.y)
+        .filter(|narrow| face::roomy_at(ui, controls, *narrow));
+    let (size, beside) = if face_width - whole.x >= 240.0 && face::roomy_at(ui, controls, whole) {
         (whole, true)
     } else if let Some(narrow) = narrow {
         (narrow, true)

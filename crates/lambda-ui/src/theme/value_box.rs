@@ -28,7 +28,7 @@
 use egui::{Align2, Color32, Id, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2};
 
 use super::knob::key_step;
-use super::rotary::{Turned, keep_pending, pending, wheel_notches};
+use super::rotary::{Turned, held, keep_pending, wheel_notches};
 use super::widgets::{
     drag_position, drag_speed, focus_outline, galley, keep_drag, open_on_enter, open_typing,
     paint_text, typed_reading, typed_reset, typing_open,
@@ -170,7 +170,7 @@ pub fn value_box(ui: &mut Ui, rect: Rect, value: &ValueBox<'_>) -> Turned {
         Sense::hover()
     };
     let response = ui.interact(density.hit(rect), value.id, sense);
-    let held = pending(ui, value.id, value.value);
+    let held = held(ui, value.id);
     let base = scale.position(held.unwrap_or(value.value));
     let position = drag_position(ui, &response, value.id, base);
     let shown = scale.value(position);
@@ -210,16 +210,14 @@ pub fn value_box(ui: &mut Ui, rect: Rect, value: &ValueBox<'_>) -> Turned {
         inner.width(),
     );
     let typed = if typing_open(ui.ctx(), typing) {
-        typing_card(
-            ui,
-            rect,
-            (typing, value.enabled),
-            &scale,
-            (shown, value.reset),
-        )
+        typing_card(ui, rect, (typing, value.enabled), &scale, (shown, false))
     } else {
         None
-    };
+    }
+    .map(|entry| match entry {
+        Entry::Typed(typed) => typed,
+        Entry::Reset => value.reset,
+    });
     let response = if value.full == value.name && value.active {
         response
     } else if value.active {
@@ -296,39 +294,25 @@ fn scale_reading_width(ui: &Ui, value: &ValueBox<'_>, position: f32) -> f32 {
         .x
 }
 
-/// The typing card of a control in `rect` while its typed value `typing` is
-/// open ([`entry`]): every effect control types in it, a value box and a
-/// face's knob alike. Returns the typed value, or `reset` for Reset.
-pub fn typing_card(
-    ui: &Ui,
-    rect: Rect,
-    (typing, enabled): (Id, bool),
-    scale: &Scale,
-    (shown, reset): (f32, f32),
-) -> Option<f32> {
-    entry(ui, rect, (typing, enabled), scale, shown).map(|entry| match entry {
-        Entry::Typed(typed) => typed,
-        Entry::Reset => reset,
-    })
-}
-
-/// What the typed entry gave in a frame.
-enum Entry {
+/// What the typing card gave in a frame.
+pub enum Entry {
     /// A typed value, in the scale's range.
     Typed(f32),
     /// Reset.
     Reset,
 }
 
-/// The typed entry of a box in `rect` while it is open: a field and Reset
-/// in a small card under the box, at least [`ENTRY`] wide, so a narrow box
-/// still has room to type.
-fn entry(
+/// The typing card of a control in `rect` while its typed value `typing` is
+/// open: a field and Reset in a small card under the control (over it,
+/// with `above`, where the card would cover the controls under it), at
+/// least [`ENTRY`] wide, so a narrow control still has room to type. Every
+/// effect control types in it, a value box and a face's knob alike.
+pub fn typing_card(
     ui: &Ui,
     rect: Rect,
     (typing, enabled): (Id, bool),
     scale: &Scale,
-    shown: f32,
+    (shown, above): (f32, bool),
 ) -> Option<Entry> {
     let density = Density::of(ui.ctx());
     let height = density.row();
@@ -338,9 +322,21 @@ fn entry(
         + space::S8 * 2.0;
     let width = rect.width().max(ENTRY);
     let mut result = None;
+    let (pivot, at) = if above {
+        (
+            Align2::LEFT_BOTTOM,
+            rect.left_top() - Vec2::new(0.0, space::S2),
+        )
+    } else {
+        (
+            Align2::LEFT_TOP,
+            rect.left_bottom() + Vec2::new(0.0, space::S2),
+        )
+    };
     egui::Area::new(typing.with("entry"))
         .order(egui::Order::Foreground)
-        .fixed_pos(rect.left_bottom() + Vec2::new(0.0, space::S2))
+        .pivot(pivot)
+        .fixed_pos(at)
         .show(ui.ctx(), |ui| {
             egui::Frame::popup(ui.style())
                 .inner_margin(space::S4)
@@ -529,11 +525,15 @@ mod tests {
             };
             let mut value = self.value;
             let output = self.ctx.run_ui(input, |ui| {
+                // As the view does: the show's value, or the value that the
+                // box sent while the engine's answer is on its way.
+                let held =
+                    crate::theme::rotary::pending(ui, Id::new("box"), value).unwrap_or(value);
                 let shown = ValueBox {
                     id: Id::new("box"),
                     name: "Gain",
                     full: "Band 2 gain",
-                    value,
+                    value: held,
                     scale: SCALE,
                     reset: 0.0,
                     enabled: true,
