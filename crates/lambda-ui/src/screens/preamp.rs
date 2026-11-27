@@ -52,12 +52,11 @@
 use std::time::Duration;
 
 use egui::{
-    Align2, EventFilter, FontId, Id, Key, LayerId, Order, Pos2, Rect, Sense, Ui, UiBuilder, Vec2,
-    WidgetInfo,
+    Align2, EventFilter, FontId, Id, Key, LayerId, Order, Pos2, Rect, Sense, Ui, Vec2, WidgetInfo,
 };
 use lambda_model::{
     Channel, ChannelId, Edit, IoChannel, Preamp, PreampTarget, PreampValue, PreampValues, Show,
-    StripRef, channel_count,
+    channel_count,
 };
 use lambda_protocol::{
     CompensationReport, DriverReport, DriverState, HostReport, HostRequest, PreampOffer,
@@ -313,35 +312,19 @@ fn high_pass_steps(offer: &PreampOffer) -> Vec<f32> {
     steps
 }
 
-/// Draws the preamp part of the strip page at `at`, `width` wide, for a
-/// channel. Returns the top of what comes under it. A bus, and a channel
-/// with no preamp, have no part.
-pub fn part(
-    ui: &mut Ui,
-    cx: &mut Cx<'_>,
-    show: &Show,
-    strip: StripRef,
-    at: Pos2,
-    width: f32,
-) -> f32 {
-    let StripRef::Channel(id) = strip else {
-        return at.y;
-    };
-    let Ok(channel) = show.channel(id) else {
-        return at.y;
-    };
-    // A channel with no preamp has only its digital trim, which the input
-    // block shows: no row.
+/// The preamp part of a channel's input card: its remote preamps' rows,
+/// then a gap. A channel with no preamp has only its digital trim, which
+/// the input card shows: no part.
+pub fn part(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, channel: &Channel) {
     let host = cx.mirror.host().map(|(report, _)| report);
     if sides(show, host, channel).is_empty() {
-        return at.y;
+        return;
     }
-    let bottom = ui.max_rect().bottom().max(at.y + ROW);
-    let rect = Rect::from_min_max(at, Pos2::new(at.x + width, bottom));
-    let mut inner = ui.new_child(UiBuilder::new().max_rect(rect));
-    inner.spacing_mut().item_spacing = Vec2::new(space::S4, space::S4);
-    rows(&mut inner, cx, show, channel);
-    inner.min_rect().bottom() + space::S10
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(space::S4, space::S4);
+        rows(ui, cx, show, channel);
+    });
+    ui.add_space(space::S12);
 }
 
 /// The preamp popover of a channel, which a click on the mixer column's

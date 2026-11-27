@@ -403,6 +403,25 @@ fn plugin(rig: &mut Rig, window: bool) -> bool {
     true
 }
 
+/// Makes a bus the mix and opens the Snare's EQ card: with `sends`, the
+/// first aux bus that the Snare sends to; else the first one that it does
+/// not send to.
+fn mix_shot(rig: &mut Rig, sends: bool) -> bool {
+    let show = rig.fake.show();
+    let snare = StripRef::Channel(rig.ids.snare);
+    let Some(bus) = (show.buses.iter())
+        .filter(|bus| bus.preset != lambda_model::BusPreset::Main)
+        .find(|bus| lambda_ui::screens::strip::find_send(&show, snare, bus.id).is_some() == sends)
+    else {
+        return false;
+    };
+    let view = rig.app.view_mut();
+    view.mix = Some(StripRef::Bus(bus.id));
+    view.insert = Some(1);
+    rig.open(Screen::Strip);
+    true
+}
+
 /// A picture: its name and how to get there from a fresh rig. A picture
 /// that returns false is not written (it does not apply to the variant).
 type Shot = (&'static str, fn(&mut Rig) -> bool);
@@ -478,7 +497,7 @@ const SHOTS: &[Shot] = &[
         rig.open(Screen::Strip);
         true
     }),
-    // A channel with a remote preamp keeps its preamp rows over the blocks.
+    // A channel with a remote preamp: its rows are in the input card.
     ("strip-preamp", |rig| {
         let kick = StripRef::Channel(rig.ids.kick);
         rig.app.view_mut().select(kick);
@@ -486,6 +505,39 @@ const SHOTS: &[Shot] = &[
         rig.open(Screen::Strip);
         true
     }),
+    // Eight inserts with an FX: the column of blocks is compact.
+    ("strip-full", |rig| {
+        let kinds = [
+            FxKind::Eq8,
+            FxKind::DeEsser,
+            FxKind::Limiter,
+            FxKind::Delay,
+            FxKind::Chorus,
+        ];
+        let strip = StripRef::Channel(rig.ids.snare);
+        for (index, kind) in (3u8..).zip(kinds) {
+            let slot = InsertSlot { strip, index };
+            let Ok(edit) = lambda_ui::edits::create_fx(&rig.fake.show(), slot, kind) else {
+                return false;
+            };
+            rig.fake.commit(lambda_model::Change::Edits(vec![edit]));
+        }
+        rig.app.view_mut().insert = Some(2);
+        rig.open(Screen::Strip);
+        true
+    }),
+    // A bus's own strip page: its input card and its own fader.
+    ("strip-bus", |rig| {
+        let mon = StripRef::Bus(rig.ids.mon);
+        rig.app.view_mut().select(mon);
+        rig.app.view_mut().insert = None;
+        rig.open(Screen::Strip);
+        true
+    }),
+    // A bus is the mix: the mix column shows the Snare's send to it.
+    ("strip-mix-send", |rig| mix_shot(rig, true)),
+    // A bus that the Snare does not send to is the mix: "+ Send".
+    ("strip-mix-no-send", |rig| mix_shot(rig, false)),
     ("strip-plugin", |rig| plugin(rig, true)),
     ("strip-plugin-parameters", |rig| plugin(rig, false)),
     ("strip-eq", |rig| {
@@ -1096,14 +1148,12 @@ mod tests {
     /// No effect editor of the screens show scrolls at 1280 x 800 with a
     /// mouse, nor on a 1024 x 768 tablet: a wheel over the editor's title
     /// moves nothing, as its graph takes the room that its controls leave.
-    /// The input popout is no effect editor; a channel with a remote
-    /// preamp has the preamp's rows over the blocks, and on the tablet its
-    /// editor scrolls.
+    /// The input cards are no effect editors.
     #[test]
     fn no_effect_editor_scrolls() {
         let mut found = Vec::new();
         let editors = (SHOTS.iter()).filter(|(name, _)| {
-            name.starts_with("strip-") && !["strip-input", "strip-preamp"].contains(name)
+            name.starts_with("strip-") && !["strip-input", "strip-bus"].contains(name)
         });
         for (name, shot) in editors {
             for variant in &VARIANTS[1..3] {

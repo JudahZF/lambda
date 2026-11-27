@@ -91,7 +91,7 @@ pub fn show(ctx: &egui::Context, cx: &mut Cx<'_>) {
             (Overlay::AddBus(form), Some(show)) => bus_form(ui, cx, show, form),
             (Overlay::FxPicker(slot), Some(show)) => fx_picker(ui, cx, show, *slot),
             (Overlay::PluginBrowser(slot), Some(show)) => plugin_browser(ui, cx, show, *slot),
-            (Overlay::AddSend(strip), Some(show)) => send_picker(ui, show, *strip),
+            (Overlay::MixPicker(strip), Some(show)) => mix_picker(ui, cx, show, *strip),
             (Overlay::AddSource(bus), Some(show)) => source_picker(ui, show, *bus),
             (Overlay::RemoveStrip(strip), Some(show)) => remove(ui, show, *strip),
             (Overlay::InputPicker(channel, side), Some(show)) => {
@@ -603,45 +603,61 @@ fn plugin_browser(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -
     outcome
 }
 
-/// The buses that `strip` does not send to yet. A click adds the send at
-/// the bus's default tap. A bus that cannot take the send ([`send_refusal`])
-/// shows disabled, with the reason.
-fn send_picker(ui: &mut Ui, show: &Show, strip: StripRef) -> Outcome {
+/// The mix picker of the strip page's mix column: "Own fader" (no mix),
+/// then each bus with what `strip` sends to it. A pick makes it the mix
+/// that the column and the mixer show (`View::mix`; a group mix ends).
+/// While a bus that `strip` sends to is the mix, "Remove send" (two
+/// steps) removes that send.
+fn mix_picker(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) -> Outcome {
     let name = object_name(Some(show), &[], strip.into());
-    popover_title(ui, "Add send", &format!("from {name}"));
+    popover_title(ui, "Mix", &format!("for {name}"));
     ui.spacing_mut().item_spacing.y = 0.0;
-    let existing: Vec<_> = show
-        .strip(strip)
-        .map(|view| view.sends().iter().map(|send| send.bus).collect())
-        .unwrap_or_default();
-    let mut outcome = Outcome::Open;
-    let targets = show
-        .buses
-        .iter()
-        .filter(|bus| StripRef::Bus(bus.id) != strip && !existing.contains(&bus.id));
-    let mut any = false;
-    for bus in targets {
-        any = true;
-        let refusal = send_refusal(show, strip, bus.id);
-        let detail = refusal.as_deref().unwrap_or(bus.preset.default_name());
-        let row = list_row(ui, &bus.name, detail, false, refusal.is_none());
-        if let Some(refusal) = &refusal {
-            row.on_hover_text(refusal);
-        } else if row.clicked() {
-            outcome = Outcome::Commit(vec![Edit::AddSend {
-                from: strip,
-                send: BusSend::new(bus.id, bus.preset.default_tap()),
-            }]);
+    let mut pick = None;
+    let current = cx.view.mix;
+    if list_row(ui, "Own fader", "No mix", current.is_none(), true).clicked() {
+        pick = Some(None);
+    }
+    for bus in &show.buses {
+        let to = StripRef::Bus(bus.id);
+        let detail = if to == strip {
+            "This strip".to_owned()
+        } else {
+            match crate::screens::strip::find_send(show, strip, bus.id) {
+                Some(send) if send.on => "Send".to_owned(),
+                Some(_) => "Send off".to_owned(),
+                None => send_refusal(show, strip, bus.id).unwrap_or_else(|| "No send".to_owned()),
+            }
+        };
+        if list_row(ui, &bus.name, &detail, current == Some(to), true).clicked() {
+            pick = Some(Some(to));
         }
     }
-    if !any {
-        text(ui, "Every bus already has a send.", Role::Body, Token::Dim);
+    if let Some(mix) = pick {
+        cx.view.group_mix = None;
+        cx.view.mix = mix;
+        return Outcome::Close;
+    }
+    if let Some(StripRef::Bus(to)) = current
+        && StripRef::Bus(to) != strip
+        && crate::screens::strip::find_send(show, strip, to).is_some()
+    {
+        ui.add_space(space::S8);
+        let bus = show.bus(to).map(|bus| bus.name.clone()).unwrap_or_default();
+        if super::inserts::two_step_row(
+            cx,
+            ui,
+            Armed::RemoveSend(strip, to),
+            &format!("Remove send to {bus}"),
+            "Confirm remove",
+        ) {
+            return Outcome::Commit(vec![Edit::RemoveSend { from: strip, to }]);
+        }
     }
     ui.add_space(space::S8);
     if action(ui, "Cancel  Esc", true, false).clicked() {
-        outcome = Outcome::Close;
+        return Outcome::Close;
     }
-    outcome
+    Outcome::Open
 }
 
 /// The strips that do not send to `bus` yet: channels, then the other

@@ -15,7 +15,7 @@ use lambda_ui::edits::{paste_settings, settings_fit};
 use lambda_ui::fake::fake_plugins;
 use lambda_ui::{FakeLink, Screen};
 use support::harness::{Harness, Painted, contains, find, last_edits, shows};
-use support::{COMP, KEYS, KICK, REVERB, VERB, VOX, demo_show};
+use support::{COMP, KEYS, KICK, MON, REVERB, VERB, VOX, demo_show};
 use uuid::Uuid;
 
 /// The Strip screen of `strip` with the input selected, so no FX page and
@@ -29,35 +29,44 @@ fn strip_page(fake: &FakeLink, strip: StripRef) -> (Harness, Vec<Painted>) {
     (ui, painted)
 }
 
-/// Spec: an open insert card takes the whole width of the strip page, so
-/// the sends and the output do not show. The card's × closes it, and so
-/// does a second click on its block; then they show again.
+/// Spec: the strip page's mix column shows with the input card and with
+/// an insert card, and follows the mix that is being mixed: the strip's
+/// own fader with no mix; picked in its head, a bus, and the strip's send
+/// to it ("+ Send" when it has none). A second click on the open insert's
+/// block shows the input card.
 #[test]
-fn the_sends_and_the_output_show_only_while_no_insert_card_is_open() {
+fn the_mix_column_always_shows_and_follows_the_mix() {
     let fake = FakeLink::new(demo_show());
     let (mut ui, painted) = strip_page(&fake, StripRef::Channel(KICK));
-    let cards = |painted: &[Painted]| shows(painted, "+ Add send") && shows(painted, "AFL");
-    assert!(cards(&painted), "the input: the sends and the output");
-
-    ui.click(find(&painted, "Comp").center());
-    let painted = ui.frames(2);
-    assert_eq!(ui.app.view_mut().insert, Some(1));
-    assert!(!shows(&painted, "+ Add send") && !shows(&painted, "AFL"));
-    let painted = ui.click_text("×");
-    assert_eq!(ui.app.view_mut().insert, None);
-    assert!(cards(&painted), "the × closed the card");
-
-    let comp = find(&painted, "Comp").center();
-    ui.click(comp);
-    // More than egui's double-click time: two clicks, not a double-click.
-    let painted = ui.frames(40);
-    assert!(!cards(&painted));
-    ui.click(find(&painted, "Comp").center());
-    let painted = ui.frames(2);
-    assert_eq!(ui.app.view_mut().insert, None);
+    let column = |painted: &[Painted], head: &str| shows(painted, head) && shows(painted, "AFL");
     assert!(
-        cards(&painted),
-        "a second click on the block closed the card"
+        column(&painted, "Own fader"),
+        "the input card and the column"
+    );
+
+    ui.click(find(&painted, "Comp").center());
+    let painted = ui.frames(40);
+    assert_eq!(ui.app.view_mut().insert, Some(1));
+    assert!(
+        column(&painted, "Own fader"),
+        "an insert card and the column"
+    );
+    ui.click(find(&painted, "Comp").center());
+    ui.frames(2);
+    assert_eq!(ui.app.view_mut().insert, None, "a second click");
+
+    let painted = ui.click_text("Own fader");
+    ui.click(find(&painted, "Aux").center());
+    let painted = ui.frames(2);
+    assert_eq!(ui.app.view_mut().mix, Some(StripRef::Bus(MON)));
+    assert_eq!(ui.app.view_mut().screen, Screen::Strip, "the page stays");
+    assert!(column(&painted, "Mix · Aux") && shows(&painted, "send"));
+
+    ui.app.view_mut().select(StripRef::Channel(VOX));
+    let painted = ui.frames(2);
+    assert!(
+        column(&painted, "Mix · Aux") && shows(&painted, "+ Send"),
+        "Vox has no send"
     );
 }
 
@@ -93,9 +102,15 @@ impl Menu {
     }
 }
 
-/// Opens the insert menu of the block that paints `label`.
+/// Opens the insert menu of the block that paints `label`: the leftmost
+/// one, as the blocks stand in a column at the left of the card.
 fn menu_of(ui: &mut Harness, label: &str) -> Menu {
-    let at = find(&ui.frames(1), label).center();
+    let painted = ui.frames(1);
+    let at = (painted.iter())
+        .filter(|line| line.text == label)
+        .map(|line| line.rect.center())
+        .min_by(|a, b| a.x.total_cmp(&b.x))
+        .unwrap_or_else(|| panic!("nothing painted {label:?}"));
     let lines = secondary_click(ui, at)
         .into_iter()
         .filter(|line| {

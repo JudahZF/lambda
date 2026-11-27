@@ -98,7 +98,8 @@ Touch sizes:
   unfolded columns have that room, so it does not flip from frame to
   frame). In a mix on a touch screen or in such a folded layout, a
   column folds its input meter and its insert summary, and a send's
-  Remove, LCR share and surround position are on the strip page; a folded
+  Remove, LCR share and surround position are in the strip page's mix
+  column (Remove also in its mix picker); a folded
   column outside a mix folds its insert slots to the summary row, with a
   mouse too. So at 1280 × 800, 1280 × 860 and 1440 × 900 every strip and
   send fader has at least 250 px of travel; 1600 × 1000 does not fold. Its room comes from the controls over it: PFL and AFL
@@ -138,8 +139,9 @@ Touch sizes:
   button at least 44 px), then Main and Cue, which jump to the page that
   holds them, and "+ Add…".
 - In touch mode the strip page shows the used insert blocks, the first
-  free one and the selected one, as the mixer folds its slots. An open
-  insert card takes the page's width, as with a mouse (§5), and a wide
+  free one and the selected one, as the mixer folds its slots, with gaps
+  that keep the touch areas of IN and the menu button apart; the mix
+  column stays at the right (§5). A wide
   effect view puts its graph (EQ) or
   curve and meters (dynamics) at the left and the controls at the right,
   so a band's Shape, Frequency, Gain and Q, or a compressor's threshold,
@@ -151,9 +153,10 @@ Touch sizes:
   under the rows.
 - On a phone a banner is two lines high and its message wraps, so it is
   not cut.
-- On a narrow strip page the nine insert blocks take two rows (the input
-  and inserts 1–4, then 5–8 under them) when a block would be narrower
-  than 72 px, so every name is readable.
+- On a phone the strip page's blocks are rows across the top, two rows
+  (the input and inserts 1–4, then 5–8 under them) when a block would be
+  narrower than 72 px, so every name is readable; the card and the mix
+  column stack under them.
 
 ### 2.2 States and actions
 
@@ -515,12 +518,12 @@ reset.
 it is: a press does not move it. A drag moves it at full speed while the
 finger (or the pointer) stays on the control, slower as it moves away to
 the side of a fader or a rotary control or above or below a slider: a
-tenth at 120 points away, as the touch-and-slide fader (§5). Shift gives
+tenth at 120 points away. Shift gives
 a tenth too. A rotary control drags up and down, 200 points for its whole
 range. A control with no travel (a very short window) does not move.
 
 **Many touches.** Each fader (a strip, a send in a mix, a DCA, a main
-bus, the cue level, the strip page's output) takes the touch that
+bus, the cue level, the strip page's mix column) takes the touch that
 starts on it and follows that finger until it lifts (`touch_drag`), so
 several faders move at the same time. egui also turns the first touch
 into the pointer; a fader that holds a touch ignores the pointer, so a
@@ -633,8 +636,9 @@ the shared paths goes to all of them, in one request:
   the copy does not fit refuses the whole paste.
 
 Nothing else gangs: pan, Pre, Remove, inserts, names and the patch act on
-their own strip. The strip page's output card, soft keys and MIDI act on
-their own target.
+their own strip. Soft keys and MIDI act on their own target. The strip
+page's mix column is a mixer column's lower part (§5), so its fader gangs
+as a column's does.
 
 ### 3.5 Gangs
 
@@ -814,8 +818,8 @@ and the source side; the input meter, with the preamp gain
 at its right in dB (`39.6`, faint while the device is offline; a stereo
 channel reads its left preamp, and the hover gives both) only where
 the input has a remote preamp. A click, a tap or Enter on the gain opens
-the channel's preamp popover: the rows of the strip page's preamp part
-(§5), with the same controls and rules, under the title `Preamp` and the
+the channel's preamp popover: the rows of the preamp part of the strip
+page's input card (§5), with the same controls and rules, under the title `Preamp` and the
 channel's name; Esc or a click outside closes it. On a main bus that the
 show meters (§5a, Loudness), one line with the short-term loudness
 (`S -23.4`, LUFS, in mono 10 px) and, for a stereo bus, a correlation bar
@@ -923,8 +927,8 @@ first; the column shows the tap), or `No send` in dim. A strip that cannot send 
 nothing there.
 
 A narrow column (under 96 px) keeps On and Pre, on a row each, and leaves
-out Remove and the `send` word; remove a send there on the strip page or on
-the bus page. A tile under 96 px leaves out its `Mix` chip; the column's
+out Remove and the `send` word; remove a send there in the strip page's
+mix picker or on the bus page. A tile under 96 px leaves out its `Mix` chip; the column's
 Mix stays.
 
 ### 4.2 DCA and mute groups
@@ -1099,14 +1103,14 @@ strip as preset…" (§5.2), "Name strips…" and Remove.
 
 Under the header, the reasons of a rejection that names the strip.
 
-Then, on a channel, the preamp part (`screens/preamp.rs`; architecture
+The input card of a channel starts with its preamp part
+(`screens/preamp.rs`; architecture
 §8.10). It shows the remote preamp of the input of the active source (A
 or B, the one in use; a stereo channel, the preamp of each side when the
 two sides have different preamps, `Preamp L` and `Preamp R`): the host report
 says which inputs each known target feeds, a driver preamp's link names
 them too, and the show holds at most one preamp per target. With none
-there is no preamp part: the channel has only its digital trim, which the
-input block shows. A driver preamp that the host does not
+there is no preamp part: the channel has only its digital trim. A driver preamp that the host does not
 report stays in the show and reads why, in warn, after its name
 (`ah-dt · 1234 · In 3`, or with the driver's title once the driver is
 installed): "Driver ah-dt is not installed", "Driver ah-dt is off" (also
@@ -1179,28 +1183,38 @@ when the device does not answer, `Offline`, the show's values in the
 faint token, and a note that the show keeps them. Each change is one
 `SetPreamp` edit, one for each linked preamp.
 
-The block row follows the signal, with no labels over it: the input block
-(trim, polarity and alignment of a channel; preset, inputs and the count of
-sources of a bus), then the eight insert blocks. An insert block shows the FX name and its gain
-reduction or state. A block 72 px wide inside or more with an EQ, graphic
-EQ or dynamics FX draws its small curve between the position and a last
-row of the name and the reading (`GR 3.2`); only an FX that is Ready has
-the curve, so every other state keeps its word. Empty positions are
-dashed. An insert block with an FX has the IN button, the insert menu and
-the drag (§5.3).
+Under the header the page has three parts: the column of blocks at the
+left (150 px), the mix column at the right (150 px), and the open card
+between them, which takes all the room there, from under the header to
+the foot of the page. On a phone (a card under 420 px wide) the blocks
+are rows across the top, as two rows when they do not fit in one, the
+card is under them and the mix column under the card; the page scrolls.
 
-The selected block opens in a popout under the row, with a caret that
-points at it. `View::insert` selects the block: `None` is the input. The
-input popout has the sends card and the output card at its right. An
-insert's popout is a card that takes the whole width and height under the
-blocks: the sends and output cards do not show while it is open. Its title
-row ends in "×", which closes the card (`View::insert` becomes `None`, the
-input popout), so the sends and the output show again; a second click on
-the open card's block does the same (the second click of a double-click
-does not). The title row of an insert card: the FX's name, `Insert 5 ·
-Ch 1` in the dim token, then the FX's own actions (§5.1), and at the right
-the state (dot and word) and "×"; the row wraps where the card is narrow.
-A hairline is under it. The
+**Blocks.** The column follows the signal, with no labels: the input
+block (trim, polarity and alignment of a channel; preset, inputs and the
+count of sources of a bus), then the eight insert blocks. An empty
+position is a thin dashed row (30 px; a touch target high in touch
+mode) with `Insert 6`, and "+ Add FX" at its right on the first one. The
+blocks with an FX share the height that is left, 80 px at most and 52 px
+at least (60 px in touch mode), so with a mouse a strip with eight FX
+fits the column at 1280 × 800; the input block keeps its three rows. A
+block 72 px high or more shows, under `Insert 2` and the state dot, the
+small curve of an EQ, graphic EQ or dynamics FX that is Ready (else its
+name), and a last row of the name and the reading (`GR 3.2`) or the
+state word. A lower block is compact: the top row has `Insert 2`, then
+the small curve (an FX that is Ready and has one) or the reading or the
+state word, then the dot; the last row has the name, the reading beside
+it when the curve took the top row and both fit, and IN. An insert
+block with an FX has the IN button, the insert menu and the drag (§5.3).
+
+**Card.** The selected block opens its card, with a caret on the card's
+left edge that points at the block. `View::insert` selects the block:
+`None` is the input card. A second click on the open insert's block, or
+a click on the input block, shows the input card (the second click of a
+double-click does not). The title row of an insert card: the FX's name,
+`Insert 5 · Ch 1` in the dim token, then the FX's own actions (§5.1),
+and the state (dot and word) at the right; the row wraps where the card
+is narrow. A hairline is under it. The
 input popout of a channel has the source, trim, polarity, the delay unit
 and alignment; a stereo channel also has its stereo mode (L/R, R/L, Mono,
 L/L, R/R, M/S, one lit) and its width (0 to 100 %), between polarity and
@@ -1238,8 +1252,8 @@ LFE; off by default). With follow pan on a post-fader send from a channel,
 a dim line says the send follows the channel, and the controls set the
 channel's position; otherwise the send's own.
 
-**Object** (`screens/object.rs`), on a channel, under its sends in the
-Sends card: the channel's direct outputs (`Direct out, post-fader: Out
+**Object** (`screens/object.rs`), on a channel, at the foot of its input
+card: the channel's direct outputs (`Direct out, post-fader: Out
 7`; with none, a dim line points to the Patch screen), then, when the show
 has renderers, a row of toggles, None and each renderer by name, one lit;
 a pick sends `SetChannelObject` with the first object number that no
@@ -1284,8 +1298,6 @@ that starts, recovers or plays its fallback. A plug-in's page
   plug-in's insert tile or block opens the window too. With no editor,
   there is no button: the page is the way to work. When the engine streams
   editors, the page is the streamed editor page below instead;
-- the touch-and-slide fader (below), when the engine shows editors on its
-  screen, at the top of the parameter list;
 - its latency reserve as a number field with Apply, then "Confirm:
   recompiles" (a new reserve recompiles the show), and under it one line:
   the latency that the rack's plug-ins report and the latency that the rack
@@ -1346,15 +1358,14 @@ back. The card:
   the picture stays sharp: at 1:1 on a normal display, at 2:1 on a 2× one
   (nearest filtering). A card that is too narrow or too short for that
   scales it down (linear filtering) to the card's width and to the height
-  under the title row less the touch-and-slide fader, never up past that:
+  under the title row, never up past that:
   the picture is never cut and the card does not scroll. Pop-ups (menus,
   drop-downs) draw over it at their place, at the same scale, and may reach
-  past it. Under it, the touch-and-slide fader. While another client holds
+  past it. While another client holds
   the editor, a dim line over the picture says so, with "Take over"; the
   picture takes no input. Only a picture says who holds it, so without one
   there is no "Take over".
-- *Open, no picture yet*: "Waiting for the editor's picture…", with no
-  fader. After 5 s without a picture, the warning token says "The engine
+- *Open, no picture yet*: "Waiting for the editor's picture…". After 5 s without a picture, the warning token says "The engine
   sent no picture of the editor in 5 s. Close this insert and open it
   again; meanwhile, its parameters are here.", then the parameter rows.
 - *Opening*: "Opening the plug-in's window…"; *Closed* (another client
@@ -1380,28 +1391,42 @@ back. The card:
 - Leaving the page, or "Parameters", stops the picture; the window stays
   open.
 
-**Touch and slide** (after the Waves eMotion LV1 mixer). One large
-horizontal fader, the full width of the page, for the parameter that the
-operator touched last: in the plug-in's window (the engine's
-`PluginLive::touched`) or on a slider of the parameter rows, whichever came
-last. It shows the parameter's name at the left and the plug-in's text with
-the unit at the right. A drag moves the value relative to where it is: at
-full speed near the fader, slower as the finger moves above or below it (a
-tenth at 120 points away), and a tenth with Shift. A stepped parameter
-snaps to its steps; an on/off parameter is a large toggle that reads the
-plug-in's text. Before anything is touched it reads: "Touch a control in
-the plug-in's window: it comes here for fine control." A write is a normal
-parameter set.
-
 When the engine could not read some values of the running plug-in
 (`PluginLive::unread`), a warn line on the plug-in page says so: "3 values
 of Comp could not be read; a scene will not store them."
 
-Beside the input popout, at the right (no insert card is open): the sends
-card (on, pre fader, remove, level and pan of each send, the surround
-controls of a send to an LCR or surround bus, and Add send) and the output
-card (pan, fader and meter, Mute, PFL, AFL). On a phone they stack under
-the input popout.
+**Mix column** (`editor::mix_column`). It always shows, with the input
+card and with an insert card, and holds the strip's part in the mix that
+is being mixed (`View::mix`, §4.1), and nothing about other buses. It is
+the lower part of the strip's mixer column (`strip::mix_part`), with
+the same rules, at 150 px: Mute, PFL and AFL, then, as the strip's role
+in the mix is:
+
+- no mix, or the strip is the mix bus: its own pan, the fader with its
+  meter and the `fader` footer;
+- a bus that the strip can send to: its send to that bus in the bus's
+  colour (On, Pre | Post, Remove with a mouse, the send pan into a stereo
+  or LCR bus, the LCR centre share or the surround position pad, the send
+  level on the fader, the `send` footer); with no send, "+ Send" adds one
+  at Off, and the fader is an inert outline;
+- a bus that feeds the strip (a send would make a loop), or another
+  channel's mix: `No send`, dim.
+
+The column does not fold as the mixer's columns do in a short window. A
+group mix shows the Member switch. Its head is a picker that names the
+mix ("Own fader", or `Mix · Drums wedge`) in the mix's colour line at the
+card's top. A click opens the mix picker (`Overlay::MixPicker`): "Own
+fader" (no mix), then every bus with what this strip sends to it
+(`Send`, `Send off`, `No send`, or why it cannot send), the current one
+marked. A pick sets `View::mix` (a group mix ends) and stays on the strip
+page; the mixer and the top bar follow. While a bus that the strip sends
+to is the mix, "Remove send to Drums wedge", then "Confirm remove",
+removes that send. A strip that is a bus works the same: its own fader
+when it is the mix or no mix is on, its send to the mix bus when it can
+send to it, `No send` when the mix bus feeds it.
+
+The channel's direct outputs and its object (renderer, number, position,
+distance; `screens/object.rs`) are at the foot of its input card.
 
 ### 5.1 Effect views
 
@@ -1493,9 +1518,9 @@ whole name is in the hover and the accessible name).
   56 px cell), and its value is a reading only: a finger that touches a
   control brings it to the **touch-and-slide fader**, a tall fader at the
   right of the meter column with the control's name at its top and its
-  reading at its foot (a tap types a value, with Reset). It moves as the
-  plug-in page's does (§5): relative, and finely with the finger far to
-  its side. Before a touch it says `Touch a control for fine control`.
+  reading at its foot (a tap types a value, with Reset). It moves
+  relative to its value, and finely with the finger far to its side
+  (§3.3, **Drags**). Before a touch it says `Touch a control for fine control`.
 
 A handle or a fader sends the same parameter set as its control; a drag
 of an EQ node sends its frequency and gain in one request. A drag in
@@ -2632,8 +2657,7 @@ an I/O channel names them so.
   values (analogue gain and digital compensation) that gain compensation
   will show (architecture §10).
 - Gangs stored in the show (the selection of many is UI state), and
-  ganged pan, Pre and inserts. The strip page's output card does not
-  gang.
+  ganged pan, Pre and inserts.
 - A drag of an FX between strips on the strip page (the mixer has it), a
   drop that shifts the inserts after it, and the disabled head of the
   plug-in page.

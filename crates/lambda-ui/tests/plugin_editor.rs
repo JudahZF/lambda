@@ -1,8 +1,8 @@
 //! The streamed plug-in editor in the plug-in page, against the fake
 //! engine: the picture from the engine's pictures, input in window pixels,
-//! the card that opens and closes the editor, the picture that fits the
-//! card, and the touch-and-slide fader. Also the screen of the Windows
-//! plug-in VM in Setup, which is the same picture.
+//! the card that opens and closes the editor and the picture that fits
+//! the card. Also the screen of the Windows plug-in VM in Setup, which is
+//! the same picture.
 
 mod support;
 
@@ -16,7 +16,7 @@ use lambda_protocol::{
 use lambda_ui::fake::fake_plugins;
 use lambda_ui::picture::Shown;
 use lambda_ui::{FakeLink, Screen};
-use support::harness::{Harness, Painted, contains, find, shows};
+use support::harness::{Harness, Painted, contains, shows};
 use support::{VOX, demo_show};
 
 /// The editor window's size in pixels: wider than the page, so the page
@@ -169,6 +169,7 @@ fn toggle_parameters(ui: &mut Harness) -> Vec<Painted> {
 
 /// Spec: the card opens the plug-in's editor when it opens, and closes it
 /// when it closes; one client holds an editor. The insert menu's
+/// While it opens, the card asks for the picture. The insert menu's
 /// "Parameters" swaps the picture for the parameter list, and "Show the
 /// editor" swaps it back. Leaving the page stops the pictures and leaves
 /// the window open.
@@ -197,6 +198,16 @@ fn the_card_opens_and_closes_the_editor_and_the_menu_shows_the_parameters() {
             .count()
     };
     assert_eq!(opens(&fake), 1, "the card opened the editor");
+    // While it opens, the card asks for the picture already: the first
+    // picture comes as soon as it exists.
+    live(&fake, id, EditorState::Opening, None);
+    let painted = ui.frames(2);
+    assert!(shows(&painted, "Opening the plug-in's window…"));
+    assert!(
+        (fake.plugin_requests().iter())
+            .any(|request| matches!(request, PluginRequest::Picture { fx, .. } if *fx == id)),
+        "the picture is asked for while the editor opens"
+    );
     live(&fake, id, EditorState::Open, None);
     let painted = ui.frames(4);
     assert!(
@@ -222,7 +233,8 @@ fn the_card_opens_and_closes_the_editor_and_the_menu_shows_the_parameters() {
     ui.open(Screen::Strip);
     assert_eq!(opens(&fake), 1, "the same card: no second open");
 
-    ui.click_text("×");
+    // A click on the input block shows the input card.
+    ui.click_text("Trim");
     assert!(
         fake.plugin_requests()
             .contains(&PluginRequest::CloseEditor(id)),
@@ -232,8 +244,8 @@ fn the_card_opens_and_closes_the_editor_and_the_menu_shows_the_parameters() {
 
 /// Spec: the editor's picture is never cut and the card never scrolls. A
 /// 1200 × 750 window shows at one point per window pixel at 2000 × 1250;
-/// at 1600 × 1000 and 1280 × 800 it scales down to fit, and the
-/// touch-and-slide fader shows whole under it.
+/// at 1280 × 800 it scales down to fit; it is whole in the card under its
+/// title row at every size.
 #[test]
 fn the_picture_fits_the_card_at_every_size() {
     const LARGE: (u16, u16) = (1200, 750);
@@ -252,72 +264,26 @@ fn the_picture_fits_the_card_at_every_size() {
         live(&fake, id, EditorState::Open, None);
         let painted = ui.frames(4);
         let rect = picture(&ui);
-        let fader = (painted.iter())
-            .find(|line| line.text.starts_with("Touch a control"))
-            .expect("the fader");
-        assert!(fader.clip.contains_rect(rect), "{place}: cut {rect:?}");
-        assert!(fader.clip.contains_rect(fader.rect), "{place}: the fader");
-        assert!(rect.bottom() < fader.rect.top(), "{place}: over the fader");
+        let title = (painted.iter())
+            .find(|line| line.text == "Insert 2 · Vox")
+            .expect("the card's title");
+        assert!(title.clip.contains_rect(rect), "{place}: cut {rect:?}");
+        assert!(rect.top() > title.rect.bottom(), "{place}: under the title");
         let natural = Vec2::new(f32::from(LARGE.0), f32::from(LARGE.1));
         if width >= 2000.0 {
             assert_eq!(rect.size(), natural, "{place}: one point per pixel");
         } else {
             let scale = rect.width() / natural.x;
-            assert!(scale < 1.0, "{place}: scaled down");
+            assert!(scale <= 1.0, "{place}: never scaled up");
+            assert!(width > 1280.0 || scale < 1.0, "{place}: scaled down");
             assert!(
                 (rect.height() / natural.y - scale).abs() < 0.01,
                 "{place}: aspect"
             );
         }
-        let title = find(&painted, "Insert 2 · Vox").center();
-        ui.scroll(title, Vec2::new(0.0, -2_000.0));
+        ui.scroll(title.rect.center(), Vec2::new(0.0, -2_000.0));
         assert_eq!(picture(&ui), rect, "{place}: the card scrolls");
     }
-}
-
-/// Spec: the touch-and-slide fader shows a hint until a parameter is
-/// touched, then follows the parameter touched last in the plug-in's
-/// window (with its name and the plug-in's text) or on a slider of the
-/// list; a drag on it sets that parameter.
-#[test]
-fn the_touch_fader_follows_the_touched_parameter_and_sets_it() {
-    let (fake, id, mut ui) = streamed();
-    let painted = ui.frames(1);
-    assert!(contains(
-        &painted,
-        "Touch a control in the plug-in's window"
-    ));
-
-    live(&fake, id, EditorState::Open, Some(1));
-    let painted = ui.frames(2);
-    assert!(shows(&painted, "Threshold") && shows(&painted, "-12.0 dB"));
-    let name = find(&painted, "Threshold");
-    let fader = Pos2::new(name.left() + 200.0, name.bottom() + 16.0);
-    ui.drag(fader, fader + Vec2::new(120.0, 0.0), 6, false);
-    ui.frames(2);
-    let value = |fake: &FakeLink, param| {
-        fake.show()
-            .fx(id)
-            .unwrap()
-            .plugin
-            .as_ref()
-            .unwrap()
-            .values
-            .0
-            .get(&PluginParamId(param))
-            .copied()
-    };
-    let threshold = value(&fake, 1).expect("the fader set Threshold");
-    assert!(threshold > 0.5, "{threshold}");
-
-    // A slider of the list makes its parameter the touched one.
-    let painted = toggle_parameters(&mut ui);
-    let mix = find(&painted, "Mix");
-    let track = Pos2::new(mix.left() + 100.0, mix.bottom() + 6.0);
-    ui.drag(track, track - Vec2::new(60.0, 0.0), 4, false);
-    let painted = ui.click_text("Show the editor");
-    assert!(shows(&painted, "Mix"), "the touched parameter is Mix");
-    assert!(value(&fake, 2).is_some_and(|mix| mix < 1.0));
 }
 
 /// The picture as the session keeps it: size and the first pixel, and one
@@ -347,9 +313,9 @@ impl SessionPicture for Harness {
 
 /// Spec: a streamed editor that failed to open shows the reason and the
 /// parameter list; on an engine that shows editors on its own screen, the
-/// touch-and-slide fader heads the parameter list and there is no switch.
+/// page lists the parameters with no fader over them and no switch.
 #[test]
-fn a_failed_editor_shows_the_parameters_and_the_screen_mode_has_the_fader() {
+fn a_failed_editor_shows_the_parameters_and_the_screen_mode_lists_them() {
     let (fake, id, mut ui) = streamed();
     live(
         &fake,
@@ -374,13 +340,12 @@ fn a_failed_editor_shows_the_parameters_and_the_screen_mode_has_the_fader() {
     let painted = ui.frames(3);
     assert!(!shows(&painted, "Parameters"), "no switch");
     assert!(shows(&painted, "Show editor") && shows(&painted, "-12.0 dB"));
-    assert!(
-        painted
-            .iter()
+    assert_eq!(
+        (painted.iter())
             .filter(|line| line.text == "Threshold")
-            .count()
-            >= 2,
-        "the fader and the row"
+            .count(),
+        1,
+        "the row, and no fader"
     );
 }
 

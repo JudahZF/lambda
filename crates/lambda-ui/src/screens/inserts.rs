@@ -166,7 +166,13 @@ pub fn open_menu(cx: &mut Cx<'_>, slot: InsertSlot, at: Pos2) {
 
 /// A menu row for a change that cannot be undone: the first click arms it
 /// and shows `confirm`; the second returns true.
-fn two_step_row(cx: &mut Cx<'_>, ui: &mut Ui, this: Armed, label: &str, confirm: &str) -> bool {
+pub(super) fn two_step_row(
+    cx: &mut Cx<'_>,
+    ui: &mut Ui,
+    this: Armed,
+    label: &str,
+    confirm: &str,
+) -> bool {
     let confirming = cx.view.armed.as_ref() == Some(&this);
     let shown = if confirming { confirm } else { label };
     if !list_row(ui, shown, "", confirming, cx.online).clicked() {

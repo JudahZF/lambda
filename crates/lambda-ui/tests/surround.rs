@@ -77,14 +77,15 @@ fn a_714_bus_meters_each_channel_with_its_label() {
     assert!(shows(&painted, "7.1.4") && shows(&painted, "LCR"));
 }
 
-/// The strip page of a channel that sends to a 5.1 bus draws the position
-/// pad with the loudspeakers, divergence, centre share and the LFE level;
-/// a click on the pad sets the channel's azimuth (the send follows the
-/// channel's pan).
+/// With a 5.1 bus as the mix, the mix column of the strip page of a
+/// channel that sends to it draws the position pad with the loudspeakers,
+/// divergence, centre share and the LFE level; a click on the pad sets the
+/// channel's azimuth (the send follows the channel's pan).
 #[test]
 fn a_send_to_a_surround_bus_has_a_position_pad() {
     let fake = FakeLink::new(room_show(BusFormat::Surround51));
     let mut ui = Harness::new(&fake);
+    ui.app.view_mut().mix = Some(StripRef::Bus(ROOM));
     let painted = strip_page(&mut ui, StripRef::Channel(KICK));
     for text in ["Position", "Divergence", "Centre share", "LFE", "Ls", "Rs"] {
         assert!(shows(&painted, text), "the send shows {text}");
@@ -115,6 +116,7 @@ fn a_send_to_a_surround_bus_has_a_position_pad() {
     // A send to an LCR bus shows the centre share and no pad.
     let fake = FakeLink::new(room_show(BusFormat::Lcr));
     let mut ui = Harness::new(&fake);
+    ui.app.view_mut().mix = Some(StripRef::Bus(ROOM));
     let painted = strip_page(&mut ui, StripRef::Channel(KICK));
     assert!(shows(&painted, "Centre share") && !shows(&painted, "Position"));
 }

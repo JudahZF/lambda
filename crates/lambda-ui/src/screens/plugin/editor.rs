@@ -1,5 +1,5 @@
-//! The streamed plug-in editor, docked in the plug-in page, and the
-//! touch-and-slide fader (`docs/ui-design.md` §5, "Plug-in editor"). The
+//! The streamed plug-in editor, docked in the plug-in page
+//! (`docs/ui-design.md` §5, "Streamed editor"). The
 //! screen of the host's Windows plug-in VM docks in Setup in the same way
 //! ([`Shown::VmScreen`]).
 //!
@@ -9,7 +9,7 @@
 //!   their place. One window pixel is a whole number of screen pixels
 //!   (`floor(pixels per point)`, at least 1), so the picture is sharp; a
 //!   card that is too small scales it down to fit its width and the height
-//!   under it less the fader, never up, so the card does not scroll. Each
+//!   under it, never up, so the card does not scroll. Each
 //!   window is one texture; only the changed rectangles upload.
 //! - **Input.** While this client holds the editor (`Picture::control`),
 //!   the pointer, the wheel and the keys go to the plug-in: the pointer and
@@ -19,39 +19,25 @@
 //!   takes it back. Lambda's own shortcuts do not fire while it has it
 //!   ([`holds_keys`]). Positions go as pixels of the editor window. A touch
 //!   is a pointer.
-//! - **Touch and slide.** One large fader for the parameter that the
-//!   operator touched last, in the plug-in's window (the engine's
-//!   `PluginLive::touched`) or on a slider of the parameter list. A drag
-//!   moves it relative to its value; Shift, or a finger far above or below
-//!   the fader, moves it finely. An on/off parameter is a large toggle, a
-//!   stepped one snaps to its steps.
 //!
 //! [`Mirror::watch_picture`]: crate::mirror::Mirror::watch_picture
 
 use egui::{
-    Align2, Color32, ColorImage, Event, Id, Key, Modifiers, PointerButton, Pos2, Rect, Sense,
+    Color32, ColorImage, Event, Id, Key, Modifiers, PointerButton, Pos2, Rect, Sense,
     TextureHandle, TextureOptions, Ui, Vec2,
 };
-use lambda_model::{FxId, ParamRef, ParamValue, PluginFx, PluginParamId};
-use lambda_protocol::{EditorButton, EditorInput, PluginParam};
+use lambda_protocol::{EditorButton, EditorInput};
 
 use crate::app::{Command, Cx};
 use crate::picture::{Shown, WindowPixels};
-use crate::theme::widgets::{paint_text, text, toggle_at};
-use crate::theme::{LINE, Role, Token, radius, space};
+use crate::theme::widgets::text;
+use crate::theme::{Role, Token, space};
 
 /// Points of wheel travel that make one notch.
 const POINTS_PER_NOTCH: f32 = 40.0;
 
-/// The height of the touch-and-slide fader.
-const FADER: f32 = 56.0;
-
 /// The least height that the picture gets when the page is short.
 const LEAST_HEIGHT: f32 = 160.0;
-
-/// Pointer distance from the fader, in points, at which a drag moves at a
-/// tenth of its speed.
-const FINE_DISTANCE: f32 = 120.0;
 
 /// The ID of the flag that says the editor has the keys.
 fn keys_id() -> Id {
@@ -149,15 +135,15 @@ pub(in crate::screens) fn docked(ui: &mut Ui, cx: &mut Cx<'_>, shown: Shown) -> 
     let sharp = pixels_per_point.floor().max(1.0) / pixels_per_point;
     let height = match shown {
         // The editor's card does not scroll: the picture takes the room
-        // under it that the touch-and-slide fader leaves.
+        // under it.
         Shown::Editor(_) => {
-            let below = ui.spacing().item_spacing.y + space::S8 + FADER;
+            let below = ui.spacing().item_spacing.y;
             // A scroll area's clip reaches past its view by this margin.
             let bottom = ui.clip_rect().bottom() - ui.visuals().clip_rect_margin;
             (bottom - ui.cursor().top() - below).floor()
         }
         // Setup scrolls: the screen takes the height that shows.
-        Shown::VmScreen => ui.clip_rect().height() - FADER - space::S16,
+        Shown::VmScreen => ui.clip_rect().height() - space::S16 * 4.0,
     };
     let room = Vec2::new(ui.available_width(), height.max(LEAST_HEIGHT));
     let scale = (sharp * natural.x)
@@ -557,151 +543,4 @@ fn keysym(key: Key, shortcut: bool) -> Option<u32> {
         _ => return None,
     };
     Some(named)
-}
-
-/// The touch-and-slide fader of plug-in `fx`: one large control for the
-/// parameter touched last, with its name and the plug-in's text. A hint
-/// before anything was touched.
-pub(super) fn touch_fader(
-    ui: &mut Ui,
-    cx: &mut Cx<'_>,
-    fx: FxId,
-    data: &PluginFx,
-    params: &[PluginParam],
-    editable: bool,
-) {
-    let touched = cx
-        .view
-        .plugins
-        .touched(fx, cx.mirror.plugin(fx).and_then(|live| live.touched));
-    let param = touched.and_then(|id| params.iter().find(|param| param.id == id));
-    let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, FADER), Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(rect, radius::TILE, Token::Surface.color());
-    painter.rect_stroke(
-        rect,
-        radius::TILE,
-        Token::Hairline.hairline(),
-        egui::StrokeKind::Inside,
-    );
-    let Some(param) = param.filter(|param| !param.read_only) else {
-        paint_text(
-            ui,
-            rect.center(),
-            Align2::CENTER_CENTER,
-            "Touch a control in the plug-in's window: it comes here for fine control.",
-            Role::Body,
-            Token::Dim,
-            rect.width() - space::S16,
-        );
-        return;
-    };
-    let value = data
-        .values
-        .0
-        .get(&param.id)
-        .copied()
-        .unwrap_or(param.default);
-    let reading = (cx.mirror.plugin(fx))
-        .and_then(|live| live.texts.get(&param.id))
-        .map_or_else(
-            || format!("{value:.2}"),
-            |(_, text)| super::with_unit(text, &param.unit),
-        );
-    let label = rect.shrink2(Vec2::new(space::S12, space::S6));
-    paint_text(
-        ui,
-        Pos2::new(label.left(), label.top() + LINE / 2.0),
-        Align2::LEFT_CENTER,
-        &param.name,
-        Role::Body,
-        Token::Dim,
-        label.width() / 2.0,
-    );
-    let id = Id::new(("plugin-touch-fader", fx, param.id));
-    let enabled = editable && cx.online;
-    if param.steps == 1 {
-        let on = value >= 0.5;
-        let toggle = Rect::from_min_max(Pos2::new(label.center().x, label.top()), label.max);
-        if toggle_at(ui, toggle, id, &reading, enabled, on, Token::Info).clicked() {
-            set(cx, fx, param.id, if on { 0.0 } else { 1.0 });
-        }
-        return;
-    }
-    paint_text(
-        ui,
-        Pos2::new(label.right(), label.top() + LINE / 2.0),
-        Align2::RIGHT_CENTER,
-        reading,
-        Role::Mono,
-        Token::Text,
-        label.width() / 2.0,
-    );
-    let track = Rect::from_min_max(
-        Pos2::new(label.left(), label.top() + LINE + space::S6),
-        label.max,
-    );
-    if let Some(target) = slide(ui, id, track, value, param.steps, enabled) {
-        set(cx, fx, param.id, target);
-    }
-}
-
-/// The track of the touch-and-slide fader in `track`, at `value`. A drag
-/// moves it relative to the value; Shift, or the pointer far above or
-/// below the track, moves it at down to a tenth of the speed. Returns the
-/// new value while it moves, snapped to `steps` when there are steps.
-fn slide(ui: &Ui, id: Id, track: Rect, value: f32, steps: u32, enabled: bool) -> Option<f32> {
-    let sense = if enabled {
-        Sense::drag()
-    } else {
-        Sense::hover()
-    };
-    let response = ui.interact(track, id, sense);
-    let drag_id = id.with("position");
-    let mut position: f32 = ui
-        .data(|data| data.get_temp(drag_id))
-        .filter(|_| response.dragged())
-        .unwrap_or(value);
-    if response.dragged() {
-        let finger = response.interact_pointer_pos().unwrap_or(track.center());
-        let away = (finger.y - track.center().y).abs() / FINE_DISTANCE;
-        let fine = ui.input(|input| input.modifiers.shift);
-        let speed = if fine {
-            0.1
-        } else {
-            1.0 / (1.0 + 9.0 * away.min(1.0))
-        };
-        position = (position + response.drag_delta().x / track.width() * speed).clamp(0.0, 1.0);
-        ui.data_mut(|data| data.insert_temp(drag_id, position));
-    }
-    let target = if steps > 1 {
-        #[allow(clippy::cast_precision_loss, reason = "step counts are small")]
-        let steps = steps as f32;
-        (position * steps).round() / steps
-    } else {
-        position
-    };
-    let painter = ui.painter();
-    let bar = Rect::from_center_size(track.center(), Vec2::new(track.width(), 8.0));
-    painter.rect_filled(bar, radius::SMALL, Token::SegmentOff.color());
-    let shown = if response.dragged() { position } else { value };
-    let fill = Rect::from_min_size(
-        bar.min,
-        Vec2::new(bar.width() * shown.clamp(0.0, 1.0), bar.height()),
-    );
-    painter.rect_filled(fill, radius::SMALL, Token::Info.color());
-    let x = bar.left() + bar.width() * shown.clamp(0.0, 1.0);
-    let thumb = Rect::from_center_size(
-        Pos2::new(x, bar.center().y),
-        Vec2::new(14.0, track.height()),
-    );
-    let token = if enabled { Token::Text } else { Token::Faint };
-    painter.rect_filled(thumb, radius::SMALL, token.color());
-    (response.dragged() && target.to_bits() != value.to_bits()).then_some(target)
-}
-
-/// A parameter set from the fader, which stays the touched parameter.
-fn set(cx: &mut Cx<'_>, fx: FxId, param: PluginParamId, value: f32) {
-    cx.set(ParamRef::Plugin(fx, param), ParamValue::Number(value));
 }

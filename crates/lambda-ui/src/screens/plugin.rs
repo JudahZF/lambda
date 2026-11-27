@@ -20,7 +20,7 @@
 //! engine's screen; while it is open, "Show editor" brings it to the front
 //! and "Close editor" closes it. When the engine streams editors
 //! (`EditorMode::Stream`), the insert card docks the plug-in's window
-//! ([`editor`]), with the touch-and-slide fader under it: the card opens
+//! ([`editor`]) in the room that the card has: the card opens
 //! the editor when it opens and closes it when it closes
 //! ([`follow_card`]); leaving the page only stops the picture. The insert
 //! menu's "Parameters" shows the parameter page in place of the editor.
@@ -50,7 +50,7 @@ use std::collections::HashMap;
 use egui::{Align2, Id, Pos2, Rect, Sense, Ui, Vec2};
 use lambda_model::{
     Edit, FxId, FxInstance, FxKind, MAX_LATENCY_RESERVE, ParamRef, ParamValue, PluginFx,
-    PluginParamId, PluginPlatform, PluginRef, Show,
+    PluginPlatform, PluginRef, Show,
 };
 use lambda_protocol::{
     EditorMode, EditorState, NoRuntime, PluginParam, PluginRequest, RackFault, RackReport,
@@ -107,12 +107,6 @@ pub struct PluginView {
     /// The plug-in whose streamed editor this client opened from a card,
     /// or holds: the card closes it when it closes.
     opened: Option<FxId>,
-    /// The parameter touched last of each instance: in its window or on a
-    /// slider of the page.
-    touched: HashMap<FxId, PluginParamId>,
-    /// The engine's touched parameter of each instance, as the page last
-    /// saw it.
-    engine_touched: HashMap<FxId, Option<PluginParamId>>,
     /// Requests that are asked for and not answered yet. `None` until the
     /// request has an ID.
     asked: Vec<(PluginRequest, Option<RequestId>)>,
@@ -151,23 +145,6 @@ impl PluginView {
         {
             self.asked.remove(index);
         }
-    }
-
-    /// The parameter of `fx` that the operator touched last: `engine`, the
-    /// engine's newest window edit, when it is new to the page, else the
-    /// last one that the page saw or moved.
-    pub fn touched(&mut self, fx: FxId, engine: Option<PluginParamId>) -> Option<PluginParamId> {
-        if self.engine_touched.insert(fx, engine) != Some(engine)
-            && let Some(param) = engine
-        {
-            self.touched.insert(fx, param);
-        }
-        self.touched.get(&fx).copied()
-    }
-
-    /// The operator moved `param` of `fx` on the page.
-    pub fn touch(&mut self, fx: FxId, param: PluginParamId) {
-        self.touched.insert(fx, param);
     }
 
     /// The IDs of the requests that wait for an answer.
@@ -674,7 +651,7 @@ fn open_button(ui: &mut Ui, cx: &mut Cx<'_>, fx: FxId, label: &str) {
 }
 
 /// The page of a plug-in whose editor the engine streams: the docked
-/// editor and the touch-and-slide fader, or the parameters when the insert
+/// editor, or the parameters when the insert
 /// menu's "Parameters" is on. The card opens the editor once when it opens
 /// ([`follow_card`]). A failed open, an editor that the stream cannot
 /// picture (open on the engine's screen), or one whose first picture does
@@ -750,13 +727,7 @@ fn streamed(ui: &mut Ui, cx: &mut Cx<'_>, fx: FxId, data: &PluginFx, state: &Edi
     }
     match state {
         EditorState::Open => match editor::docked(ui, cx, Shown::Editor(fx)) {
-            // The fader works the editor's controls: it shows with the picture only.
-            editor::Docked::Picture => {
-                ui.add_space(space::S8);
-                let params = parameter_list(ui, cx, fx).unwrap_or_default();
-                editor::touch_fader(ui, cx, fx, data, &params, true);
-            }
-            editor::Docked::Waiting => {}
+            editor::Docked::Picture | editor::Docked::Waiting => {}
             editor::Docked::Late => {
                 note(
                     ui,
@@ -773,7 +744,12 @@ fn streamed(ui: &mut Ui, cx: &mut Cx<'_>, fx: FxId, data: &PluginFx, state: &Edi
                 }
             }
         },
-        EditorState::Opening => text(ui, "Opening the plug-in's window…", Role::Body, Token::Dim),
+        EditorState::Opening => {
+            // The picture request goes now: the relay answers it with the
+            // first picture.
+            cx.mirror.watch_picture(Shown::Editor(fx));
+            text(ui, "Opening the plug-in's window…", Role::Body, Token::Dim);
+        }
         _ => {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = space::S8;
@@ -786,8 +762,7 @@ fn streamed(ui: &mut Ui, cx: &mut Cx<'_>, fx: FxId, data: &PluginFx, state: &Edi
 
 /// The generic parameters of a plug-in instance: its editor buttons on the
 /// engine's screen, its latency reserve and latency, Store state in show,
-/// and one row per visible parameter (under the touch-and-slide fader when
-/// the engine shows editors on its screen).
+/// and one row per visible parameter.
 fn parameters(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, data: &PluginFx, editable: bool) {
     let mirror = cx.mirror;
     reserve(ui, cx, fx.id, data.reserve, editable);
@@ -815,10 +790,6 @@ fn parameters(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, data: &PluginFx, ed
     let Some(params) = parameter_list(ui, cx, fx.id) else {
         return;
     };
-    if editable && mode(cx) == Some(EditorMode::Screen) {
-        editor::touch_fader(ui, cx, fx.id, data, &params, editable);
-        ui.add_space(space::S8);
-    }
     rows(ui, cx, fx.id, data, &params, editable);
 }
 
@@ -952,7 +923,6 @@ fn rows(
                 (new * steps).round() / steps
             };
             cx.set(ParamRef::Plugin(fx, param.id), ParamValue::Number(new));
-            cx.view.plugins.touch(fx, param.id);
         }
     }
 }

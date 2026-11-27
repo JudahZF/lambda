@@ -112,8 +112,9 @@ pub enum Overlay {
     /// The plug-in browser for an empty insert position: the engine's
     /// plug-in catalogue.
     PluginBrowser(InsertSlot),
-    /// The bus picker for a new send from a strip.
-    AddSend(StripRef),
+    /// The mix picker of the strip page's mix column for a strip: no mix,
+    /// or a bus, and the removal of the strip's send to the mix bus.
+    MixPicker(StripRef),
     /// The strip picker for a new send to a bus.
     AddSource(BusId),
     /// Confirms the removal of a strip.

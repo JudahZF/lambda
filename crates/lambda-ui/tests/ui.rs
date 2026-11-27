@@ -82,7 +82,7 @@ fn every_screen_and_overlay_draws() {
         (Overlay::FxPicker(slot), "Reverb"),
         (Overlay::AddChannels(NewChannels::default()), "Vocal"),
         (Overlay::AddBus(NewBus::default()), "FX return"),
-        (Overlay::AddSend(StripRef::Channel(KICK)), "Add send"),
+        (Overlay::MixPicker(StripRef::Channel(KICK)), "Own fader"),
         (
             Overlay::RemoveStrip(StripRef::Channel(KICK)),
             "Remove Kick?",
@@ -818,7 +818,8 @@ fn only_a_modifier_click_resets_a_fader() {
     ui.frames(2);
     assert_eq!(fader(), 0.0, "a modifier click resets");
 
-    // Kick's send to Main, in the strip page: the first Level track.
+    // Kick's send to Main, in the strip page's mix column with Main as the
+    // mix: a modifier click on its fader resets it too.
     let level = ParamRef::Send {
         from: StripRef::Channel(KICK),
         to: MAIN,
@@ -834,15 +835,15 @@ fn only_a_modifier_click_resets_a_fader() {
         .expect("the link is open");
     ui.modifiers = egui::Modifiers::NONE;
     ui.app.view_mut().select(StripRef::Channel(KICK));
+    ui.app.view_mut().mix = Some(StripRef::Bus(MAIN));
     let painted = ui.open(Screen::Strip);
-    let label = find(&painted, "Level");
-    // Near the right end of the track, under the label row.
-    let track = Pos2::new(label.left() + 270.0, label.center().y + 14.0);
+    // Over the column's footer: its fader.
+    let footer = find(&painted, "send");
+    let track = Pos2::new(footer.left() + 30.0, footer.top() - 120.0);
     let send_level = || fake.show().channels[0].sends[0].level_db;
     ui.click(track);
-    ui.click(track);
     ui.frames(2);
-    assert_eq!(send_level(), -30.0, "a double-click moves a send level");
+    assert_eq!(send_level(), -30.0, "one click does nothing");
     ui.modifiers = egui::Modifiers::COMMAND;
     ui.click(track);
     ui.frames(2);
@@ -878,11 +879,20 @@ fn changes_that_cannot_be_undone_need_a_second_click() {
     ui.click_text("Confirm remove");
     assert!(fake.show().fx(support::COMP).is_err());
 
-    // Kick's send to Main: the first send row (post fader: its switch
-    // names its state, "Post").
-    ui.click_in_row("Post", "Remove");
+    // Kick's send to Main, in the mix picker of the strip page's mix
+    // column while Main is the mix.
+    ui.app.view_mut().mix = Some(StripRef::Bus(MAIN));
+    let painted = ui.frames(2);
+    // The column's head, under the top bar's name of the mix.
+    let head = (painted.iter())
+        .filter(|line| line.text == "Mix · Main")
+        .map(|line| line.rect.center())
+        .max_by(|a, b| a.y.total_cmp(&b.y))
+        .expect("the column's head");
+    ui.click(head);
+    ui.click_text("Remove send to Main");
     assert_eq!(fake.show().channels[0].sends.len(), 2, "one click removes");
-    ui.click_text("Confirm");
+    ui.click_text("Confirm remove");
     assert_eq!(fake.show().channels[0].sends.len(), 1);
 
     ui.open(Screen::Setup);

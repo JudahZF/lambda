@@ -243,7 +243,15 @@ pub(super) fn header(
         let parts = part_count(fx.kind);
         if parts >= 2 {
             ui.add_space(space::S16);
-            band_choice(ui, fx, parts);
+            // One unit of its whole width: the row wraps before it, not
+            // inside it.
+            let labels = part_labels(fx.kind, parts);
+            let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+            let width =
+                34.0 + ui.spacing().item_spacing.x + choice_widths(ui, &labels).iter().sum::<f32>();
+            let size = Vec2::new(width, Density::of(ui.ctx()).row());
+            let layout = egui::Layout::left_to_right(egui::Align::Center);
+            ui.allocate_ui_with_layout(size, layout, |ui| band_choice(ui, fx, parts));
         }
         if fx.kind == FxKind::Plugin {
             ui.add_space(space::S16);

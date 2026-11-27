@@ -429,7 +429,6 @@ pub fn adding_send(mirror: &Mirror, from: StripRef, to: BusId) -> bool {
 pub fn column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: StripView<'_>, width: f32) {
     let height = ui.available_height();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-    let narrow = width < NARROW;
     // The parent's ID is in it: a main bus may show on a layer as well.
     let id = ui.id().with(("strip", view.strip));
     // Under the controls: a click on the card's free space selects the
@@ -453,7 +452,7 @@ pub fn column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: StripView<'_>, wi
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
     body.spacing_mut().item_spacing = Vec2::new(space::S4, space::S6);
-    let [input, pre, post] = peaks(cx, view.strip, view.channels);
+    let [input, _, _] = peaks(cx, view.strip, view.channels);
     chips(&mut body, cx, show, &view);
     // In a mix on a touch screen or a short window the send fader keeps
     // the room: the input meter and the insert summary fold (the fader
@@ -471,37 +470,82 @@ pub fn column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: StripView<'_>, wi
             slots(ui, cx, show, &view);
         });
     }
-    toggles(&mut body, cx, show, &view);
     // In touch mode the name tile's Mix chip is the one way into a mix: the
     // fader keeps the room.
-    if Density::of(body.ctx()) == Density::Mouse {
-        mix_toggle(&mut body, cx, show, &view);
-    }
-    let role = MixRole::of(show, cx.view.mix, view.strip);
-    let lower = Lower {
+    let mix_key = Density::of(body.ctx()) == Density::Mouse;
+    let place = MixPlace {
+        card: rect,
         inner,
         id,
+        mixer: true,
+    };
+    mix_part(&mut body, cx, show, &view, &place, mix_key);
+}
+
+/// Where [`mix_part`] draws.
+pub struct MixPlace {
+    /// The strip's card.
+    pub card: Rect,
+    /// The inside of the card.
+    pub inner: Rect,
+    /// The column's ID.
+    pub id: Id,
+    /// A mixer column, which folds in a short window; not the strip page's
+    /// mix column.
+    pub mixer: bool,
+}
+
+/// The lower part of a strip's column, in `body`: Mute, PFL and AFL (and
+/// Mix, with `mix_key`), then the strip's part in the active mix
+/// ([`MixRole`]): its own pan and fader, its send to the mix bus (or "+
+/// Send"), or "No send"; in a group mix, the Member switch. The mixer's
+/// columns and the strip page's mix column draw it.
+pub fn mix_part(
+    body: &mut Ui,
+    cx: &mut Cx<'_>,
+    show: &Show,
+    view: &StripView<'_>,
+    place: &MixPlace,
+    mix_key: bool,
+) {
+    let [_, pre, post] = peaks(cx, view.strip, view.channels);
+    toggles(body, cx, show, view);
+    if mix_key {
+        mix_toggle(body, cx, show, view);
+    }
+    let role = MixRole::of(show, cx.view.mix, view.strip);
+    let narrow = place.card.width() < NARROW;
+    let short = place.mixer && short(body.ctx());
+    let lower = Lower {
+        inner: place.inner,
+        id: place.id,
         narrow,
+        short,
+        mixer: place.mixer,
         pre: &pre,
         post: &post,
         strip: view.strip,
-        folded: folded_height(
-            body.ctx(),
-            show,
-            cx.view.mix.is_some(),
-            role,
-            narrow,
-            view.strip,
-        ),
+        folded: if place.mixer {
+            folded_height(
+                body.ctx(),
+                show,
+                cx.view.mix.is_some(),
+                role,
+                narrow,
+                view.strip,
+            )
+        } else {
+            0.0
+        },
     };
     if let Some(group) = cx.view.group_mix {
-        member_switch(&mut body, cx, show, view.strip, group, &lower);
+        member_switch(body, cx, show, view.strip, group, &lower);
         return;
     }
     match role {
-        MixRole::Own => own_controls(&mut body, cx, show, &view, &lower),
-        MixRole::Send { from, to } => send_controls(&mut body, cx, show, &view, &lower, from, to),
-        MixRole::Out => out_of_mix(&body, cx, show, &view, rect, &lower),
+        MixRole::Own => own_controls(body, cx, show, view, &lower),
+        MixRole::Send { from, to } => send_controls(body, cx, show, view, &lower, from, to),
+        MixRole::Out => out_of_mix(body, cx, show, view, place.card, &lower),
     }
 }
 
@@ -771,6 +815,10 @@ struct Lower<'a> {
     inner: Rect,
     id: Id,
     narrow: bool,
+    /// The mixer's short layout is on ([`short`]).
+    short: bool,
+    /// A mixer column: it reports its fader travel ([`report_travel`]).
+    mixer: bool,
     pre: &'a [Peak],
     post: &'a [Peak],
     strip: StripRef,
@@ -833,7 +881,9 @@ fn own_controls(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: &StripView<'_>,
     }
     let line = ui.cursor().top() + space::S4 + LINE / 2.0;
     let area = lower.fader_area(ui, cx);
-    report_travel(ui.ctx(), area.height() - lower.folded);
+    if lower.mixer {
+        report_travel(ui.ctx(), area.height() - lower.folded);
+    }
     if let Some(text) = group_mute_text(show, view.strip).filter(|_| view.mute) {
         // The clip latch keeps the right end of the line.
         let room = (lower.inner.width() - space::S24 * 2.0).max(0.0);
@@ -1435,7 +1485,7 @@ fn send_controls(
     // is on the strip page, and the send fader keeps the room.
     if !lower.narrow
         && Density::of(ui.ctx()) == Density::Mouse
-        && !short(ui.ctx())
+        && !lower.short
         && two_step(
             ui,
             &mut cx.view.armed,
@@ -1466,7 +1516,7 @@ fn send_controls(
     // In a short window the send's LCR share or surround position is on
     // the strip page only: the send fader keeps the room.
     if let Some(send) = &send
-        && !short(ui.ctx())
+        && !lower.short
     {
         crate::screens::surround::send_controls(ui, cx, show, from, send);
     }
@@ -1501,7 +1551,9 @@ fn send_fader(
         None => (f32::NEG_INFINITY, FaderLook::Absent(colour, PRESS_SEND)),
     };
     let area = lower.fader_area(ui, cx);
-    report_travel(ui.ctx(), area.height() - lower.folded);
+    if lower.mixer {
+        report_travel(ui.ctx(), area.height() - lower.folded);
+    }
     fader(
         ui,
         cx,
