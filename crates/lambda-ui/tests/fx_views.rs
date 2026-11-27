@@ -666,11 +666,12 @@ fn a_short_mouse_window_shows_the_eq_graph_and_a_block_per_band() {
     );
 }
 
-/// On a 1280 x 800 mouse screen a dynamics view puts its controls beside
-/// the curve and its meters: the compressor's Threshold, Ratio, Attack and
-/// Release sit right of the gain reduction meter, in the window.
+/// On a 1280 x 800 mouse screen a dynamics view has its live part on top
+/// (the transfer curve, and the history of its levels in its own strip
+/// with its legend out of the plot) and its blocks under it, whole and in
+/// the window: the compressor's Threshold, Ratio, Attack and Release.
 #[test]
-fn a_short_mouse_window_puts_the_dynamics_controls_beside_the_curve() {
+fn a_short_mouse_window_shows_the_dynamics_curve_history_and_blocks() {
     let (show, strip) = show_with(FxInstance::new(FX, FxKind::Compressor, Width::Mono));
     let fake = FakeLink::new(show);
     fake.set_meters(Some(METERS));
@@ -682,19 +683,24 @@ fn a_short_mouse_window_puts_the_dynamics_controls_beside_the_curve() {
     view.insert = Some(0);
     ui.open(Screen::Strip);
     let painted = ui.frames(3);
-    let reduction = (painted.iter())
-        .find(|line| line.text == "GR" && line.shown)
-        .expect("the gain reduction meter shows");
     let graph = fx::drawn_graph(&ui.ctx, FX, 0).expect("the curve").rect;
+    assert!(graph.height() > 200.0, "the curve is large: {graph:?}");
+    let legend = (painted.iter())
+        .find(|line| line.text.starts_with("Last 5 s") && line.shown)
+        .expect("the history's legend");
+    assert!(
+        legend.rect.left() > graph.right(),
+        "the history is beside the curve"
+    );
     for word in ["Threshold", "Ratio", "Attack", "Release"] {
-        let beside = (painted.iter()).any(|line| {
+        let under = (painted.iter()).any(|line| {
             line.text == word
                 && line.shown
-                && line.rect.left() > reduction.rect.right()
-                && line.rect.top() < graph.bottom()
+                && !line.cut
+                && line.rect.top() > graph.bottom()
                 && line.rect.bottom() < 800.0
         });
-        assert!(beside, "{word} is beside the curve");
+        assert!(under, "{word} is under the curve, in the window");
     }
 }
 
@@ -979,7 +985,7 @@ fn an_eq_view_draws_its_spectra_and_its_live_dynamic_curve() {
     for (drawn, sent) in into.iter().zip(&input).chain(out.iter().zip(&output)) {
         assert!((drawn - sent).abs() < 1.0, "{drawn} for {sent}");
     }
-    assert!(contains(&painted, "Spectrum: in shaded"), "the legend");
+    assert!(contains(&painted, "Spectrum (dBFS"), "the legend");
 
     let (fake, mut ui) = open(FxKind::DynamicEq, Some(METERS));
     let send = |change: f32| {
@@ -1124,7 +1130,10 @@ fn every_parameter_has_a_control_in_its_editor() {
                     (ui.widgets.iter())
                         .any(|(_, label, _)| label == desc.name || label.ends_with(current))
                 }
-                _ => control(&ui, desc.name).is_some(),
+                // A ratio of steps may be its buttons: `Ratio: 4.0:1`.
+                _ => (ui.widgets.iter()).any(|(_, label, _)| {
+                    label == desc.name || label.starts_with(&format!("{}: ", desc.name))
+                }),
             };
             if !found {
                 missing.push(format!("{kind:?} (model {model}): {}", desc.name));
@@ -1175,49 +1184,147 @@ fn an_eq_node_and_its_block_set_the_same_parameter() {
     assert!(engine_value(&fake, 34) > moved, "up raises it");
 }
 
-/// A face's stepped knob sends only its model's steps
-/// (`spec/dsp/character.md`, "Model traits"): the Bus model's ratio moves
-/// among 2, 4 and 10, the FET model's among 4, 8, 12 and 20.
+/// A face's stepped controls send only its model's steps
+/// (`spec/dsp/character.md`, "Model traits"): the Bus model's ratio knob
+/// moves among 2, 4 and 10; the FET model's ratio buttons set 4, 8, 12 and
+/// 20.
 #[test]
-fn a_stepped_face_knob_sends_only_its_models_steps() {
+fn a_faces_stepped_controls_send_only_its_models_steps() {
     let model = param_id(FxKind::CharacterCompressor, "model");
     let ratio = param_id(FxKind::CharacterCompressor, "ratio");
-    for (index, steps) in [
-        (2u8, &[2.0_f32, 4.0, 10.0][..]),
-        (3, &[4.0, 8.0, 12.0, 20.0][..]),
-    ] {
-        let mut instance = FxInstance::new(FX, FxKind::CharacterCompressor, Width::Mono);
-        instance.params.0.insert(model, f32::from(index));
-        let (fake, mut ui) = open_named(instance);
-        let knob = control(&ui, "Ratio").expect("the ratio knob");
-        let mut sent = Vec::new();
-        for travel in [-60.0, -400.0, 400.0] {
-            let before = fake.history().len();
-            ui.drag(
-                knob.center(),
-                knob.center() + Vec2::new(0.0, travel),
-                6,
-                false,
-            );
-            ui.frames(2);
-            for set in sets_since(&fake, before) {
-                if set.target == ParamRef::Fx(FX, ratio) {
-                    let ParamValue::Number(value) = set.value else {
-                        panic!("a number");
-                    };
-                    assert!(steps.contains(&value), "model {index}: {value} is a step");
-                    sent.push(value);
-                }
+    let steps = [2.0_f32, 4.0, 10.0];
+    let mut instance = FxInstance::new(FX, FxKind::CharacterCompressor, Width::Mono);
+    instance.params.0.insert(model, 2.0);
+    let (fake, mut ui) = open_named(instance);
+    let knob = control(&ui, "Ratio").expect("the bus face's ratio knob");
+    let mut sent = Vec::new();
+    for travel in [-60.0, -400.0, 400.0] {
+        let before = fake.history().len();
+        ui.drag(
+            knob.center(),
+            knob.center() + Vec2::new(0.0, travel),
+            6,
+            false,
+        );
+        ui.frames(2);
+        for set in sets_since(&fake, before) {
+            if set.target == ParamRef::Fx(FX, ratio) {
+                let ParamValue::Number(value) = set.value else {
+                    panic!("a number");
+                };
+                assert!(steps.contains(&value), "{value} is a step");
+                sent.push(value);
             }
         }
-        assert!(
-            sent.contains(&steps[steps.len() - 1]) && sent.contains(&steps[0]),
-            "model {index}: the drags reach both ends: {sent:?}"
-        );
-        let value = engine_value(&fake, ratio.0);
-        assert!(
-            steps.contains(&value),
-            "model {index}: the ratio {value} is a step"
-        );
     }
+    assert!(
+        sent.contains(&10.0) && sent.contains(&2.0),
+        "the drags reach both ends: {sent:?}"
+    );
+
+    let mut instance = FxInstance::new(FX, FxKind::CharacterCompressor, Width::Mono);
+    instance.params.0.insert(model, 3.0);
+    let (fake, mut ui) = open_named(instance);
+    for step in [8.0_f32, 20.0, 12.0] {
+        let name = format!("Ratio: {step:.1}:1");
+        let button = control(&ui, &name).unwrap_or_else(|| panic!("the FET face's {name}"));
+        ui.click(button.center());
+        ui.frames(2);
+        assert!((engine_value(&fake, ratio.0) - step).abs() < 1e-6, "{name}");
+    }
+}
+
+/// A dragged crossover stays between its neighbours
+/// (`spec/dsp/multiband.md`): a long drag of the first one to the right
+/// stops at the second.
+#[test]
+fn a_multiband_crossover_stays_between_its_neighbours() {
+    let (fake, mut ui) = open(FxKind::Multiband, None);
+    let graph = fx::drawn_graph(&ui.ctx, FX, 0).expect("the band map");
+    let handle = Pos2::new(graph.point(120.0, 0.0).x, graph.rect.center().y);
+    ui.drag(handle, handle + Vec2::new(600.0, 0.0), 8, false);
+    ui.frames(2);
+    let first = engine_value(&fake, 1);
+    let second = engine_value(&fake, 2);
+    assert!(first > 120.0, "it moves: {first}");
+    assert!(
+        first <= second,
+        "{first} stays under the next crossover {second}"
+    );
+}
+
+/// A face says the truth of its effect: `Disabled` for a disabled one (not
+/// `In`), and `Auto` in the release window while auto release sets the
+/// release.
+#[test]
+fn a_face_shows_disabled_and_auto_release() {
+    let model = param_id(FxKind::CharacterCompressor, "model");
+    let auto = param_id(FxKind::CharacterCompressor, "auto_release");
+    let ins = |disabled: bool| {
+        let mut instance = FxInstance::new(FX, FxKind::CharacterCompressor, Width::Mono);
+        instance.params.0.insert(model, 4.0);
+        instance.params.0.insert(auto, 1.0);
+        instance.disabled = disabled;
+        let (_fake, mut ui) = open_named(instance);
+        let painted = ui.frames(1);
+        let count = painted.iter().filter(|line| line.text == "In").count();
+        (painted, count)
+    };
+    let (_, enabled) = ins(false);
+    let (painted, disabled) = ins(true);
+    assert!(
+        painted.iter().any(|line| line.text == "Disabled"),
+        "the lamp says Disabled"
+    );
+    assert!(disabled < enabled, "and not In");
+    assert!(
+        painted.iter().any(|line| line.text == "Auto"),
+        "the release window says Auto"
+    );
+}
+
+/// A graphic EQ fader is a control as a value box is: named after its
+/// parameter for screen readers, with its value, and the wheel over it
+/// moves its band alone.
+#[test]
+fn a_graphic_eq_fader_is_a_named_control_that_the_wheel_moves() {
+    let (fake, mut ui) = open_named(FxInstance::new(FX, FxKind::GraphicEq, Width::Mono));
+    let desc = (FxKind::GraphicEq.params().iter())
+        .find(|desc| desc.id == ParamId(18))
+        .expect("band 18");
+    let fader = control(&ui, desc.name).expect("the fader is a named control");
+    let before = fake.history().len();
+    ui.frame(vec![Event::PointerMoved(fader.center())]);
+    ui.frame(vec![Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: Vec2::new(0.0, 2.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    ui.frames(2);
+    assert_eq!(touched(&sets_since(&fake, before)), [ParamId(18)]);
+    assert!(engine_value(&fake, 18) > 0.0, "the wheel up raises it");
+}
+
+/// With view access (or offline) an editor takes no input and says so:
+/// the key source picker reads as disabled, and the bands of an EQ that
+/// are in still show in (a band's In switch stays on, disabled).
+#[test]
+fn a_view_client_sees_the_truth_and_no_enabled_controls() {
+    let (show, strip) = show_with(FxInstance::new(FX, FxKind::Compressor, Width::Mono));
+    let fake = FakeLink::new(show);
+    fake.set_access(lambda_protocol::Access::View);
+    let mut ui = Harness::new(&fake);
+    ui.ctx.enable_accesskit();
+    ui.frames(3);
+    let view = ui.app.view_mut();
+    view.select(strip);
+    view.insert = Some(0);
+    let painted = ui.open(Screen::Strip);
+    assert!(contains(&painted, "Self"), "the key source shows");
+    assert!(control(&ui, "Self").is_none(), "and takes no input");
+    assert!(
+        control(&ui, "Threshold").is_none(),
+        "no value box takes input"
+    );
 }

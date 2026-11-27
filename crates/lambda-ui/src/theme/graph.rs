@@ -122,7 +122,9 @@ impl Graph {
 
     /// Paints the frame: the base fill, a hairline border, a grid line
     /// at each mark and its label. `x_marks` and `y_marks` are values of
-    /// the axes; `zero` gets a brighter line.
+    /// the axes; `zero` gets a brighter line. A label that would touch the
+    /// one before it is left out (its grid line stays), so a small graph
+    /// keeps its labels apart.
     pub fn paint_frame(
         &self,
         ui: &Ui,
@@ -133,12 +135,21 @@ impl Graph {
         let painter = ui.painter();
         let rect = self.rect;
         painter.rect_filled(rect, radius::SMALL, Token::Base.color());
+        let mut last_right = f32::NEG_INFINITY;
         for &(x, label) in x_marks {
             let at = self.point(x, self.y.min).x;
             if at <= rect.left() + 1.0 || at >= rect.right() - 1.0 {
                 continue;
             }
             painter.vline(at, rect.y_range(), Token::Hairline.hairline());
+            let width =
+                super::widgets::galley(ui, label, Role::MonoSmall, Token::Dim, f32::INFINITY)
+                    .size()
+                    .x;
+            if at + space::S2 < last_right + space::S6 || at + space::S2 + width > rect.right() {
+                continue;
+            }
+            last_right = at + space::S2 + width;
             paint_text(
                 ui,
                 Pos2::new(at + space::S2, rect.bottom() - space::S2),
@@ -149,17 +160,26 @@ impl Graph {
                 f32::INFINITY,
             );
         }
+        let mut last_y = f32::NEG_INFINITY;
         for &(y, label) in y_marks {
             let at = self.point(self.x.min, y).y;
             if at <= rect.top() + 1.0 || at >= rect.bottom() - 1.0 {
                 continue;
             }
+            // Labels sit over their line, about 12 px high; one too near
+            // the one before keeps only its line. The bottom row is the x
+            // labels'.
+            let crowded = (at - last_y).abs() < 14.0 || at > rect.bottom() - 14.0;
             let token = if zero == Some(y) {
                 Token::Faint
             } else {
                 Token::Hairline
             };
             painter.hline(rect.x_range(), at, token.hairline());
+            if crowded {
+                continue;
+            }
+            last_y = at;
             paint_text(
                 ui,
                 Pos2::new(rect.left() + space::S2, at - space::S2),

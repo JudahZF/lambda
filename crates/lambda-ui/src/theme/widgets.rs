@@ -457,13 +457,33 @@ pub fn cell(ui: &mut Ui, text: &str, width: f32, role: Role, token: Token) {
     }
 }
 
-/// A rounded field that shows a choice and opens a picker: its value in
-/// `token`, a hairline border that brightens on hover.
+/// A field that shows `value` and opens a list on a click, `width` wide
+/// ([`picker_at`]).
 pub fn picker(ui: &mut Ui, value: &str, token: Token, width: f32) -> Response {
     let height = Density::of(ui.ctx()).row();
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    let (id, rect) = ui.allocate_space(Vec2::new(width, height));
+    picker_at(ui, rect, id, value, token, true)
+}
+
+/// A field in `rect` that shows `value` and opens a list on a click. A
+/// field that takes no input (`enabled` false) has faint words and no
+/// border change, and says so to screen readers.
+pub fn picker_at(
+    ui: &Ui,
+    rect: Rect,
+    id: Id,
+    value: &str,
+    token: Token,
+    enabled: bool,
+) -> Response {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let response = ui.interact(Density::of(ui.ctx()).hit(rect), id, sense);
     if ui.is_rect_visible(rect) {
-        let border = if response.hovered() {
+        let border = if enabled && response.hovered() {
             Token::Dim
         } else {
             Token::Hairline
@@ -471,6 +491,7 @@ pub fn picker(ui: &mut Ui, value: &str, token: Token, width: f32) -> Response {
         let painter = ui.painter();
         painter.rect_filled(rect, radius::CONTROL, Token::Base.color());
         painter.rect_stroke(rect, radius::CONTROL, border.hairline(), StrokeKind::Inside);
+        let token = if enabled { token } else { Token::Faint };
         paint_text(
             ui,
             Pos2::new(rect.left() + space::S8, rect.center().y),
@@ -478,11 +499,11 @@ pub fn picker(ui: &mut Ui, value: &str, token: Token, width: f32) -> Response {
             value,
             Role::Body,
             token,
-            width - space::S16,
+            rect.width() - space::S16,
         );
         focus_outline(ui, &response, rect);
     }
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::ComboBox, true, value));
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::ComboBox, enabled, value));
     response
 }
 

@@ -1438,33 +1438,38 @@ too.
 | Family | Kinds | View |
 | --- | --- | --- |
 | EQ | EQ band, HP/LP filter, 4-band EQ, 8-band EQ, console EQ, dynamic EQ | Response with a node and a fill per band, analyser; a block per band under it (the console EQ: its face) |
-| Graphic EQ | Graphic EQ | Fader bank under the response, analyser |
-| Dynamics | Compressor, gate, expander, dual-threshold expander, de-esser, character compressor, transient shaper, limiter | Transfer curve, meters and blocks in one row; the character compressor has one face per model; the transient shaper has meters and controls |
+| Graphic EQ | Graphic EQ | Fader bank over the response, analyser; an Output block |
+| Dynamics | Compressor, gate, expander, dual-threshold expander, de-esser, character compressor, transient shaper, limiter | Transfer curve and the history strip on top, blocks under; the character compressor has one face per model with its curve and history under or beside it; the transient shaper has the history strip |
 | Multiband | Multiband compressor | Band map and the selected band's transfer curve; a block per band under them |
-| Reverb and delay | Reverb, gated reverb, delay | The decay or the repeats over time, meters, controls |
-| Modulation and pitch | Chorus, flanger, phaser, pitch shifter, rotary speaker | The LFO's period, or the voices' intervals; the rotary speaker meters and controls |
-| Tone and colour | Tone + saturation, bass enhancer | Meters and controls |
+| Reverb and delay | Reverb, gated reverb, delay | The decay or the repeats over time on top, blocks under |
+| Modulation and pitch | Chorus, flanger, phaser, pitch shifter, rotary speaker | The LFO's period, or the voices' intervals, on top (the rotary speaker: the history strip), blocks under |
+| Tone and colour | Tone + saturation, bass enhancer | The history strip on top, blocks under |
 | Plug-in | Plug-in | The plug-in page (§5) |
 
 The layout is a console's processing screen (after the A&H SQ, Avantis
-and dLive PEQ, dynamics and Dyn8 screens): the graph on top, and under it
-(or beside a dynamics curve) one **block** per band or section, all in
+and dLive PEQ, dynamics and Dyn8 screens), the same for every built-in
+view (`screens/fx.rs`, `frame`): the display on top (a graph, a curve and
+its history, or a display drawn from the values), the meter column at
+its right, and under them one **block** per band or section, all in
 view at once; there is no band choice. The display is the editor. Each
-view gives its graph the room that its controls leave, so the graph is the largest thing of the view, and sets
+view gives its display all the height that its blocks leave (no upper
+cap, so a large window has a large graph), and sets
 by a drag on the graph what the graph shows: an EQ band's frequency and
 gain, a threshold, a crossover. The controls are small and sit close to
 what they change. No view of an EQ, a dynamics kind or a small effect
 scrolls at 1280 × 800 with a mouse or on a 1024 × 768 tablet (on a
 channel with a remote preamp, whose rows stand over the blocks, the tablet
-view can scroll; the 8-band EQ scrolls on the tablet, as its eight band
-blocks take two rows); on a phone
-(a popout under 520 px) a view stacks, the display first, and the page
-scrolls.
+view can scroll); the 8-band EQ's eight blocks take one dense row there.
+On a phone (a popout under 520 px) a view stacks: the display 140 px
+high, so the first blocks share the first screen with it, then the
+blocks, then the meters; the page scrolls.
 
 Every view's actions are in the card's title row (§5), after the name:
 Bypass, Disable (one `SetFxDisabled` transaction), Library (the presets
 of the kind, §5.2) and Remove (two steps); a kind that takes a side-chain
-key adds its Key source and Listen (below). Under that row, the view of a disabled
+key adds its Key source and Listen (below), one unit that wraps whole.
+On a phone the row has no Library and Remove: they are in the insert's
+menu (`Library…`, `Remove`). Under that row, the view of a disabled
 built-in FX says `Disabled: it uses no DSP and adds no latency.` with
 Enable; a refusal shows on the banner. A plug-in's card and a
 placeholder have the same row; Library needs the link and a kind that the
@@ -1472,14 +1477,15 @@ engine runs. A plug-in's row also has its meters, compact: `In`, `GR`
 for a kind that reports it, and `Out`, each a 56 px bar with its reading
 (`-12.0`) and its whole name on hover. Then its page (§5).
 
-**Meters.** Beside the graph (or the controls, for a kind with no
-graph), a meter column: `In` and `Out` (the peaks before and after the
-insert, one bar per channel), and `GR` (the gain reduction, from the top)
-for a kind that reports it, each with its reading under it (`-12.0`,
-`-inf`, `4.5`) and its whole name on hover. A meter that the engine does
-not send stays dark. States read in words in the graph's top right
-corner: a gate's `Open` (success dot) or `Closed` (faint dot), the
-detector level (`Detector -30.0 dB`), a limiter's detected peak.
+**Meters.** At the right of the display in every view (of the face and
+its live part for the character compressor), a meter column: `In` and
+`Out` (the peaks before and after the insert, one bar per channel), and
+`GR` (the gain reduction, from the top) for a kind that reports it, each
+38 px wide with its reading under it (`-12.0`, `-inf`, `4.5`) and its
+whole name on hover. A meter that the engine does not send stays dark.
+States read in words in a row over the history strip (out of every plot):
+a gate's `Open` (success dot) or `Closed` (faint dot), the detector level
+(`Detector -30.0 dB`), a limiter's detected peak.
 
 **Blocks** (`screens/fx/blocks.rs`). What a graph does not set, and
 everything that it sets too, is in blocks. A band's block has the band's
@@ -1495,18 +1501,35 @@ tie a block to its node and its fill in the graph: a click on either
 selects the band (a 2 px border, a stronger fill; a larger node with a
 light ring), and a pointer over one lights the other. A section with no
 band (`Level`, `Time`, `Output`, `Key filter`, `Crossovers`; a block of
-one choice takes the choice's name, such as `Type` or `Detect`) has a
-neutral border. The blocks of a row share its width; a block puts its
+one choice takes the choice's name, such as `Type` or `Detect`; a
+de-esser's frequency and Q are its `Filter`; a multiband's knee and output
+its `Output`, apart from its `Crossovers`) has a neutral border. A
+control whose switch is off (a key filter's frequency while the filter
+is out, a delay's tempo and division while Sync is off and its time
+while Sync is on) is dim and says so on hover; it still takes a change.
+A block's layout is kept while its blocks, width and density stay. The blocks of a row share its width; a block puts its
 value boxes in as many columns as hold their whole names. Where the
 blocks would take too much height (a dynamic EQ at 1280 × 800, every
 dense view on a tablet), the boxes are two lines (the name over the
-reading) in more columns, and a band's gain change bar moves into its
-title row. A name leaves out its group's name (`Band 2 frequency` reads
-`Frequency`); where even a two-line box is too narrow, a name is short
-(`Thr`, `Att`, `Rel`; the whole name is in the hover and the accessible
-name). Kinds with no blocks (the time, modulation and colour families,
-the transient shaper, a placeholder) keep the function-group rows with a
-hairline between groups.
+reading) in more columns; a band's gain change bar moves into its title
+row, or into a row of its own under the title where the title row has no
+room (it always shows); a narrow band block's title is its number (as
+its node's) and its shapes one button that steps through them. A name
+leaves out its group's name (`Band 2 frequency` reads `Frequency`);
+where even a two-line box is too narrow, a name is short (`Thr`, `Att`,
+`Rel`; the whole name is in the hover and the accessible name). Every
+kind is in blocks: the time, modulation and colour kinds, the transient
+shaper and a placeholder (read-only) too, by function (`Mode`, `Sound`
+or `Level`, `Time`, `Output`, `Filter`, then each part of the catalogue,
+such as `Voice A` or `Horn`).
+
+**One click rule** for every control of an effect editor: a **double
+click resets** (a value box, a knob, a fader, a graph node); a click with
+no drag on a value box, or on a knob's reading window, types a value, as
+Enter does with the focus; Ctrl-click (Cmd-click) resets too. The wheel
+moves a control and its travel is kept while the engine's answer is on
+its way, so no notch is lost; a stepped control moves one step a notch
+(a trackpad's small travel adds up to a step).
 
 - A continuous parameter is a **value box** (`theme::value_box`), the one
   value control of every effect editor: a row with the name at its left,
@@ -1514,58 +1537,81 @@ hairline between groups.
   its band's colour (the accent outside a band), from the low end or from
   0 on a range across 0. A vertical drag moves it relative to where it is
   (Shift, or the pointer far to the side: finely, as **Drags** says); the
-  wheel over it moves it (Shift: finely); a double click types a value,
-  with Reset at the right of the open field (§3.3); Ctrl-click
-  (Cmd-click) resets it; Tab gives it the focus, then the arrow keys step
-  it and Enter types a value. Its accessible name is the parameter's
-  whole name, its value the number and the reading. It is 24 px high
-  (34 px with two lines), 40 px in touch mode.
+  wheel over it moves it (Shift: finely); a click types a value in a
+  small card under the box, at least 168 px wide, with Reset at its
+  right (§3.3); a double click resets it; Tab gives it the focus, then
+  the arrow keys step it and Enter types a value. Its accessible name is
+  the parameter's whole name, its value the number and the reading. It is
+  24 px high (34 px with two lines), 40 px in touch mode.
 - An on/off parameter is a lit button named after it (`High-pass`), or a
   switch (`On`, `Off`) under its name in the rows; for screen readers it
   is a check box with the parameter's whole name.
 - A choice is the segmented choice (§3), wrapping in its block; a choice
-  of more than six (a delay's divisions) is a picker field that opens its
-  list.
+  of more than six (a delay's divisions) is a picker field under its name
+  that opens its list. A picker, a face's button and a shape icon that
+  take no input (offline, view access, a placeholder) are faint and say
+  so to screen readers; what they show stays true (a band that is in
+  shows in).
 - In touch mode a finger that touches a value box (or a face's knob)
   brings it to the **touch-and-slide fader**, a tall fader at the right
   of the meter column with the control's name at its top and its reading
   at its foot (a tap types a value, with Reset); a drag on the box itself
   moves it too. The fader moves relative to its value, and finely with
-  the finger far to its side (§3.3, **Drags**). Before a touch it says
-  `Touch a control for fine control`.
+  the finger far to its side (§3.3, **Drags**). It shows only once a
+  control was touched, so before that the display has its width.
 - **Faces** (`screens/fx/face.rs`, `theme/hardware.rs`,
   `theme/knob.rs`). The character compressor and the console EQ have a
-  hardware-style face in the tradition of the A&H DEEP processors, drawn
-  as vector shapes in Lambda's own design (no picture, no product name):
-  a panel with its material and engraved legends, knobs with their caps
-  and scales, a meter, push buttons, and the In state as a lamp with its
-  word (`In`, `Bypassed`). Every control is a real parameter with its
-  real range and taper; each knob has its exact reading in a window
-  under it (a click types a value) and its whole name and value on hover.
-  A knob acts as a value box does, but a double click resets it. The
-  character compressor's model choice is over the face (a picker in a
-  compact face) and changes the face: VCA graphite with an amber LED
-  ladder; VCA VU brushed silver with a needle; Bus painted steel blue
-  with pointer knobs, a needle and stepped ratio, attack and release
-  knobs; FET black with silver knobs, green and red LEDs and a stepped
-  ratio; Opto cream with a needle; Opto tube teal enamel with cream
-  pointer knobs and an amber needle; Vari-mu hammertone grey-blue with a
-  needle; Distortion matte black with orange caps and legends, where
-  Colour reads `Drive`. Every model uses every control
-  (`spec/dsp/character.md`, "How each model uses the controls"), so every
-  face has them all; the face shows how its model reads them: a stepped
-  knob sends only the model's steps; where the model clamps a time (FET's
-  attack, 0.02 to 0.8 ms) the knob's scale is lit over that part, and a
-  value outside it has its window outlined in the warn colour with the
-  value that the model uses on hover; while Auto release is on, the
-  release window says so. The needle and the LEDs show the gain
-  reduction that the engine meters. The console EQ's face is under its
-  response graph, one section per band (High-pass, Low, Mid, High ·
-  12 kHz) with knob caps in the band's colour, stepped knobs for the
-  stepped frequencies (their words are the choice's labels), High Q, then
-  Drive and Output. On a tablet or in a card under 600 px a face is
-  compact: its scales have ticks but no words, its name plate is one row
-  and its meter a small LED ladder.
+  hardware-style face that follows the classic unit of its circuit
+  family: its control arrangement, proportions, panel finish, knob,
+  switch and meter types and places, legend style. It is Lambda's own
+  vector drawing: no picture, no maker's name, logo, model number or
+  product name; Lambda's model names stay. The original's own controls
+  are the large primary ones in the original's places; Lambda's other
+  real parameters (colour, mix, the key high-pass, and the times on a
+  unit that has none) are small knobs and buttons in a plain strip along
+  the foot of the panel. There are no dummy controls. A legend may carry
+  the original's kind of name (`Peak reduction`, `Output gain`); the hover
+  and the accessible name give the parameter's own. The faces:
+
+  | Model | Archetype | Primary controls | Meter |
+  | --- | --- | --- | --- |
+  | VCA | the 1U VCA compressor/limiter (black, rack ears) | Threshold, Compression, Output gain; Below, Over and Above lamps from the detector | LED gain-reduction row |
+  | VCA VU | its half-rack forerunner | three large knobs under a lit VU | VU |
+  | Bus | the console bus compressor (dark grey, rack ears) | Threshold, Make-up; stepped Attack, Release, Ratio; Auto; an In button (the bypass) | VU at the left |
+  | FET | the FET peak limiter (black) | two large knobs (Threshold in the input's place, Output), small Attack and Release, a column of ratio buttons 20, 12, 8, 4 | lit VU at the right |
+  | Opto | the tube opto levelling amplifier (light grey) | Gain and Peak reduction either side of a large VU | VU |
+  | Opto tube | the blue tube opto compressor | a row of pointer knobs: Threshold, Ratio, Attack, Release, Gain | VU |
+  | Vari-mu | the large vari-mu limiter (a black plate in a grey hammertone frame) | big Threshold and Output, pointer knobs for Attack, Release, Ratio | VU at the left |
+  | Distortion | the modern character VCA compressor (black) | four large cream knobs (Threshold, Attack, Release, Output); ratio lamps 1:1 to 20:1, a click on one sets it; Colour reads `Drive` | LED ladder |
+  | Console EQ | the 1970s inductor console channel EQ (blue-grey) | stepped high-pass; dual-concentric Low and Mid (frequency on the outer skirt, gain on the cap, caps in the band's colour); High Q; the 12 kHz shelf | none (the graph is over it) |
+
+  Each knob has its exact reading in a window under it (a click types a
+  value) and its whole name and value on hover; a knob's scale has words
+  at round values (1, 2, 5 and their tens), and none where the knob is
+  small. Every model uses every control (`spec/dsp/character.md`, "How
+  each model uses the controls"); a face shows how its model reads them:
+  a stepped knob or ratio buttons send only the model's steps; where the
+  model clamps a time (FET's attack, 0.02 to 0.8 ms) the knob travels over
+  that part only, and a stored value outside it has its window outlined
+  in the warn colour with `uses 0.80 ms` under it (in it, on a compact
+  face), so a finger with no hover sees it; while Auto release is on, the
+  release window says `Auto`. The VU needles and the LEDs show the gain
+  reduction that the engine meters, the needle with a VU's ballistics
+  (about 300 ms). A lamp says `In`, `Bypassed` or `Disabled`. The face
+  keeps its model's proportions at the card's width, lower where the
+  height ends but never lower than its rows of knobs need; where it does
+  not fit roomy, it is compact (on a tablet always): ticks with no words,
+  a one-row name plate. Beside it or under it, the live part: the
+  transfer curve and the history strip. A face that leaves 240 px of the
+  width at the whole height, or a tall face (the vari-mu) that gets more
+  room so, has it beside; else it is under the face, 40 % of the height
+  (160 px at least) where the face's knobs still fit, never under 60 px
+  (where there is not that room, as on a tablet with a tall face, there
+  is none, and the meter column shows the gain reduction). A face
+  button's words never wrap. The console EQ's face is under its response
+  graph; a touch on a band's knob selects the band, and the selected
+  band's title is underlined in its colour. The graph follows a face's
+  knob while it is dragged.
 
 A handle or a fader sends the same parameter set as its control; a drag
 of an EQ node sends its frequency and gain in one request. A drag in
@@ -1577,9 +1623,9 @@ Graphs have the base fill, a hairline border and grid, and labels in mono
 10 px in the dim colour. The frequency axis is logarithmic, 20 Hz to
 20 kHz, with lines at 50, 100, 200, 500, 1k, 2k, 5k and 10k. The main curve
 is 2 px in the text colour, dim when bypassed. A handle is a 7 px circle
-with its number or letter: a text ring, the accent fill when its band is
-selected, faint when its band is out (off, or its frequency choice is Off)
-or the view is read-only. The curves come from the kernels (`Response`,
+with its number or letter (an EQ band's in its band's colour, a ring when
+the band is out: off, or its frequency choice is Off); a read-only view
+keeps in and out true and only has no hover and no drag. The curves come from the kernels (`Response`,
 `Transfer`) and are computed only when a value changes; only the live
 parts move: the meters, the detector dot and current point, the
 analyser, the dynamics history, a dynamic EQ's live curve and the
@@ -1588,8 +1634,9 @@ reads without motion and without colour alone, and it comes only from
 meters that the open view asks for: a closed view costs nothing.
 
 - **EQ.** Gain axis ±24 dB, lines every 6 dB. The graph takes the width
-  less the meter column, and the height that the blocks under it leave
-  (100 px at least, 90 px on a tablet; at most half its width). Under the
+  less the meter column, and all the height that the blocks under it
+  leave (the blocks go dense to leave it at least 200 px, 160 px on a
+  tablet). A label that would touch the one before it is left out. Under the
   whole response (2 px, the text colour) each band's own response is a
   line in its colour and a fill between it and 0 dB (stronger for the
   selected band; cached as one mesh while the curves stay). A band's node
@@ -1614,28 +1661,31 @@ meters that the open view asks for: a closed view costs nothing.
   -90 dB: the spectrum into the insert as a shaded area (the segment-off
   grey), the spectrum out of it as a 1 px dim line, and each band's held
   peak (1.5 s, then falling at 20 dB/s, as every reading) as a faint
-  tick; the legend `Spectrum: in shaded · out line · held peaks ticks`.
+  tick, fainter than the EQ's curves and on its own scale (`-30`, `-60`
+  dBFS at the right edge); the legend `Spectrum (dBFS, right scale): in
+  shaded · out line · held peaks ticks` (over the graphic EQ's bank, where
+  no fader crosses it).
   `Analyser` in the view's first row turns it off and on (on at first);
   off, the view asks for no spectrum. A refused tap shows `Analyser busy`
   at the top right, in the dim colour.
-- **Dynamics.** In one row, as a console's gate and compressor screens
-  have them: the transfer graph, the meter column, then the blocks (the
-  mode, `Level`, `Time`, `Output`, `Key filter`). The graph is square,
-  -90 to +10 dBFS on both axes, lines every 20 dB and a dashed unity
-  line: the largest square (150 to 520 px, at most 40 % of the width)
-  that leaves the blocks room at its right; where they do not fit beside
-  it (a tablet), the blocks go under the graph and the meters, across.
-  On a phone the blocks go under the graph. The threshold is a dashed line across the graph
-  that drags across, the knee a light accent band around it. States in
-  the graph's corner: the detector level, a gate's `Open` or `Closed`, a
-  limiter's `True peak` (or `Detected peak` in sample mode), the largest
-  level that its gain computer read, each on a base box. Live, behind
-  the curve (`screens/fx/history.rs`, kept in the UI from the meter
-  frames while the view is open): the last 5 s of the input level as a
-  shaded area, the output as a dim line, the gain reduction as a warn
-  line from the top on the same dB scale and, for a gate, an open bar at
-  the foot; the legend on two lines, `Last 5 s: in shaded · out line`
-  and `GR from the top` (a gate: `GR from the top · foot bar: open`).
+- **Dynamics.** On top, the transfer graph and, beside it (under it in a
+  narrow place), the **history strip**; the meter column at their right;
+  the blocks under them (the mode, `Level`, `Time`, `Output`, `Key
+  filter`). The graph is square, -90 to +10 dBFS on both axes, lines every
+  20 dB and a dashed unity line, as high as the blocks leave (at most half
+  the width). The threshold is a dashed line across the graph that drags
+  across (it stops over the axis words), the knee a light accent band
+  around it. The history strip (`screens/fx/history.rs`, kept in the UI
+  from the meter frames while the view is open) is a plot of its own with
+  its own time axis (`-4 s` … `now`) and level axis (-72 to +6 dBFS): the
+  last 5 s of the input level as a shaded area, the output as a line, the
+  gain reduction as a warn line down from the top on the same dB scale
+  and, for a gate, an open bar at its foot; over it a row of the states in
+  words (the detector level, a gate's `Open` or `Closed`, a limiter's
+  `True peak` or `Detected peak`); under it its legend, `Last 5 s: input
+  shaded · output line · GR from the top` (a gate adds `foot bar: open`).
+  A kind with no curve (the transient shaper) and the time, modulation and
+  colour kinds with no display have the history strip as their display.
   The current point: the curve in accent up to the input level, dashed
   lines to both axes and `In -10.0 · Out -14.0 dB` on the side with more
   room. The `GR` meter holds its largest reduction of the last
@@ -1708,26 +1758,32 @@ meters that the open view asks for: a closed view costs nothing.
     level apart from the output, and a moving picture made in the UI
     would show nothing true.
 - **Graphic EQ.** The band faders stay faders: that is what a graphic
-  EQ is. The bank fills the popout width less the meter column with 18 to
-  36 px per band, and scrolls across when 18 px do not fit; it is as tall
-  as the row under it leaves (120 to 320 px). Its gain axis is ±15 dB. A
-  fader drags up and down; a double click, or Ctrl-click or Cmd-click,
-  resets it; its thumb is accent while hovered or dragged. The band
-  frequencies are under the bank on two staggered lines (`20`, `25`,
-  `31.5` … `1k`, `1.25k` … `20k`). Under them: `Flat`, then `Confirm
-  flat: all bands to 0 dB`, which sets the 31 bands in one request (Esc
-  disarms), and the output.
+  EQ is. `Flat` stands over the bank (then `Confirm flat: all bands to
+  0 dB`, which sets the 31 bands in one request; Esc disarms); the bank
+  fills the width less the meter column with 18 to 40 px per band (40 px
+  at least on a touch screen) and all the height that the `Output` block
+  under it leaves, and scrolls across where the bands do not fit. Its gain
+  axis is ±12 dB, a band's range. Each fader reads as a fader at every
+  value: a track, the part from 0 dB to its value lit, and a thumb with a
+  line across it, painted over the dim response curve. A fader acts as a
+  value box does: a drag up and down (Shift: finely), the wheel, a double
+  click or Ctrl-click (Cmd-click) resets it, with the focus the arrow
+  keys step it by 0.5 dB, and a touch brings it to the touch-and-slide
+  fader; its accessible name is its parameter's. The band frequencies are
+  under the bank on two staggered lines (`20`, `25`, `31.5` … `1k`,
+  `1.25k` … `20k`).
 - **Multiband.** On top, a band map, the selected band's square transfer
-  graph and the meter column side by side, 90 to 300 px tall as the
-  blocks under them leave room: the bands as regions of the frequency
-  axis in their colours, split at the crossovers, the selected one
-  stronger with a bar at its foot. Each region has its name, and its gain
-  change as a bar from the top with the reading. A crossover is a line
-  with a numbered handle that drags across; a double click resets it.
-  Under them a block per band (Bypass, threshold, ratio, attack, release,
-  gain, the gain change bar), as a console's multiband screen has a
-  column per band, and a `Crossovers` block (the crossovers, knee,
-  output). A click on a region or a block selects the band.
+  graph and the meter column side by side, as tall as the blocks under
+  them leave: the bands as regions of the frequency axis in their
+  colours, split at the crossovers, the selected one stronger with a bar
+  at its foot. Each region has its name, and its gain change as a bar
+  from the top with the reading. A crossover is a line with a numbered
+  handle that drags across, between its neighbours only
+  (`spec/dsp/multiband.md`); a double click resets it. Under them a block
+  per band (Bypass, threshold, ratio, attack, release, gain, the gain
+  change bar), as a console's multiband screen has a column per band, a
+  `Crossovers` block and an `Output` block (knee, output). A click on a
+  region or a block selects the band.
 
 While a view shows, it asks the mirror for its meters in each frame
 (`Mirror::watch`): the detail meters of its FX, and for the EQ and graphic

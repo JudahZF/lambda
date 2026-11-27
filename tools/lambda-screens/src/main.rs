@@ -30,7 +30,7 @@ struct Variant {
     touch: bool,
 }
 
-const VARIANTS: [Variant; 5] = [
+const VARIANTS: [Variant; 6] = [
     Variant {
         name: "mouse-1600x1000",
         size: Vec2::new(1600.0, 1000.0),
@@ -49,6 +49,12 @@ const VARIANTS: [Variant; 5] = [
     Variant {
         name: "phone-390x844",
         size: Vec2::new(390.0, 844.0),
+        touch: true,
+    },
+    // A phone page that is all in view: what is under the first screen.
+    Variant {
+        name: "phone-tall-390x2000",
+        size: Vec2::new(390.0, 2000.0),
         touch: true,
     },
     Variant {
@@ -374,6 +380,32 @@ fn set_params(rig: &mut Rig, kind: FxKind, sets: &[(&str, f32)]) {
     rig.fake.commit(lambda_model::Change::Sets(sets));
 }
 
+/// Sets the bypass and the disabled state of the first FX of `kind` on the
+/// Snare, as the operator's switches do. Returns true.
+fn fx_state(rig: &mut Rig, kind: FxKind, bypass: bool, disabled: bool) -> bool {
+    let show = rig.fake.show();
+    let Some(fx) = (show.fx.iter()).find(|fx| fx.kind == kind) else {
+        return false;
+    };
+    let id = fx.id;
+    rig.fake
+        .commit(lambda_model::Change::Sets(vec![lambda_model::ParamSet {
+            target: lambda_model::ParamRef::FxBypass(id),
+            value: lambda_model::ParamValue::Switch(bypass),
+            ramp: None,
+        }]));
+    if disabled {
+        rig.fake.commit(lambda_model::Change::Edits(vec![
+            lambda_model::Edit::SetFxDisabled {
+                fx: id,
+                disabled: true,
+            },
+        ]));
+    }
+    rig.frames(3);
+    true
+}
+
 /// Puts a new character compressor in the Snare's fourth insert with its
 /// model at `model` (the index of the `model` choice), and opens it.
 fn character(rig: &mut Rig, model: u8) -> bool {
@@ -652,6 +684,60 @@ const SHOTS: &[Shot] = &[
     ("strip-character-opto-tube", |rig| character(rig, 5)),
     ("strip-character-vari-mu", |rig| character(rig, 6)),
     ("strip-character-distortion", |rig| character(rig, 7)),
+    ("strip-character-bypassed", |rig| {
+        // The opto face with the effect bypassed: its lamp says so.
+        character(rig, 4) && fx_state(rig, FxKind::CharacterCompressor, true, false)
+    }),
+    ("strip-character-disabled", |rig| {
+        character(rig, 0) && fx_state(rig, FxKind::CharacterCompressor, false, true)
+    }),
+    ("strip-character-fet-auto", |rig| {
+        // Auto release on, and an attack outside the FET model's range.
+        if !character(rig, 3) {
+            return false;
+        }
+        set_params(
+            rig,
+            FxKind::CharacterCompressor,
+            &[("auto_release", 1.0), ("attack_ms", 10.0)],
+        );
+        rig.frames(3);
+        true
+    }),
+    ("strip-eq-view-access", |rig| {
+        // A View client: the editor takes no input, and shows the truth.
+        rig.fake.set_access(Access::View);
+        rig.app.view_mut().insert = Some(1);
+        rig.open(Screen::Strip);
+        true
+    }),
+    ("strip-dynamic-eq-typing", |rig| {
+        // A click on a value box in a narrow block opens its typed entry.
+        if rig.touch() || !added(rig, FxKind::DynamicEq) {
+            return false;
+        }
+        let Some(at) = rig.find("Threshold") else {
+            return false;
+        };
+        rig.click(at);
+        rig.frames(15);
+        true
+    }),
+    ("strip-multiband-gr", |rig| {
+        // Low band thresholds, so every band reduces the gain.
+        if !added(rig, FxKind::Multiband) {
+            return false;
+        }
+        let sets = [
+            ("band1_threshold_db", -50.0),
+            ("band2_threshold_db", -50.0),
+            ("band3_threshold_db", -50.0),
+            ("band4_threshold_db", -50.0),
+        ];
+        set_params(rig, FxKind::Multiband, &sets);
+        rig.frames(6);
+        true
+    }),
     ("strip-dynamic-eq", |rig| added(rig, FxKind::DynamicEq)),
     ("strip-eq-band", |rig| added(rig, FxKind::EqBand)),
     ("strip-eq8", |rig| added(rig, FxKind::Eq8)),
@@ -1237,11 +1323,6 @@ mod tests {
         });
         for (name, shot) in editors {
             for variant in &VARIANTS[1..3] {
-                // Eight band blocks need two rows, which a tablet's card
-                // does not hold under the graph: the 8-band EQ scrolls there.
-                if *name == "strip-eq8" && variant.touch {
-                    continue;
-                }
                 let mut rig = Rig::new(variant);
                 if !shot(&mut rig) {
                     continue;

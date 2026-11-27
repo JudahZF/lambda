@@ -12,17 +12,27 @@
 //! The blocks go side by side, as many in a row as fit, each as wide as
 //! its share of the row; a block puts its value boxes in as many columns
 //! as its width holds, so a wide block is low and leaves the graph room.
+//! A layout is kept while its blocks, width and density stay
+//! ([`layout`]), so a frame does not measure the words again.
+//!
+//! A control whose switch is off (a key filter's frequency while the
+//! filter is out, a delay's tempo while Sync is off) is dim, and still
+//! takes a change ([`acts`]).
 
 use std::borrow::Cow;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use egui::{Align2, Color32, Id, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2};
-use lambda_model::{FxId, ParamDesc, ParamKind, ParamRef, ParamValue};
+use lambda_model::{FxId, FxKind, ParamDesc, ParamId, ParamKind, ParamRef, ParamValue};
 
-use super::{Controls, control_name, select_part, touched_id, value_of};
+use super::{Controls, SHORT_CHOICE, control_name, select_part, touched_id, value_of};
 use crate::app::Cx;
 use crate::scale::Scale;
 use crate::theme::value_box::{self, ValueBox};
-use crate::theme::widgets::{choice, focus_outline, galley, paint_text, toggle_at, toggle_width};
+use crate::theme::widgets::{
+    choice, focus_outline, galley, list_row, paint_text, picker_at, toggle_at, toggle_width,
+};
 use crate::theme::{Density, LINE, Role, Token, radius, space};
 
 /// The space between two blocks, and between a block's edge and its cells.
@@ -57,6 +67,9 @@ pub(super) enum Switch {
 #[derive(Clone, Debug)]
 pub(super) struct Block {
     pub(super) title: Cow<'static, str>,
+    /// The title where the whole one does not fit a narrow block (a band's
+    /// number: its node has the same).
+    pub(super) short: Cow<'static, str>,
     /// The band's colour; `None` for a section with no band.
     pub(super) colour: Option<Color32>,
     /// The band (part) that the block edits, for the selection.
@@ -76,14 +89,71 @@ impl Block {
         title: impl Into<Cow<'static, str>>,
         cells: Vec<&'static ParamDesc>,
     ) -> Self {
+        let title = title.into();
         Self {
-            title: title.into(),
+            short: title.clone(),
+            title,
             colour: None,
             part: None,
             switch: None,
             cells,
             change: None,
         }
+    }
+}
+
+/// The blocks of a kind with no bands, in the order of their function
+/// ([`super::function`]): the modes (a block of one choice takes the
+/// choice's name, such as `Type`), the levels (`Level` for a dynamics kind,
+/// `Sound` for the others), the times, the output, the filters, then each
+/// part of the kind's catalogue (such as `Key filter`, `Voice A`) under its
+/// name.
+pub(super) fn sections(kind: FxKind) -> Vec<Block> {
+    let mut keyed: Vec<(u16, Block)> = Vec::new();
+    for desc in kind.params() {
+        let (order, title) = super::function(desc);
+        if let Some((_, block)) = keyed.iter_mut().find(|(key, _)| *key == order) {
+            block.cells.push(desc);
+        } else {
+            let title = title.unwrap_or(match order {
+                0 => "Mode",
+                1 if kind.family() == lambda_dsp::FxFamily::Dynamics => "Level",
+                1 => "Sound",
+                2 => "Time",
+                3 => "Output",
+                _ => "Filter",
+            });
+            keyed.push((order, Block::section(title, vec![desc])));
+        }
+    }
+    keyed.sort_by_key(|(order, _)| *order);
+    for (order, block) in &mut keyed {
+        if let ([desc], 0) = (block.cells.as_slice(), *order) {
+            block.title = control_name(desc);
+        }
+    }
+    keyed.into_iter().map(|(_, block)| block).collect()
+}
+
+/// True while `desc` of `kind` acts at `values`: false for a control whose
+/// switch is off (a key filter's frequency while the filter is out, a
+/// delay's tempo and division while Sync is off and its time while Sync is
+/// on, a release while auto release is on).
+pub(super) fn acts(kind: FxKind, desc: &ParamDesc, values: &[(ParamId, f32)]) -> bool {
+    let switch = |key: &str| {
+        (kind.params().iter())
+            .find(|desc| desc.key == key)
+            .map(|desc| value_of(values, desc) >= 0.5)
+    };
+    match desc.key {
+        "key_hp_freq_hz" => switch("key_hp_enabled") != Some(false),
+        "key_lp_freq_hz" => switch("key_lp_enabled") != Some(false),
+        // The gate's key filter is a choice; its first, `Off`, is 0.
+        "key_freq_hz" => switch("key_filter") != Some(false),
+        "tempo_bpm" | "division" => switch("sync") != Some(false),
+        "time_ms" => switch("sync") != Some(true),
+        "release_ms" => switch("auto_release") != Some(true),
+        _ => true,
     }
 }
 
@@ -183,9 +253,10 @@ fn choice_rows(ui: &Ui, labels: &[&str], width: f32) -> usize {
 /// value box (with its whole name, or its short one when `dense`) and its
 /// icon rows.
 fn least_inner(ui: &Ui, block: &Block, dense: bool) -> f32 {
+    let title_words = if dense { &block.short } else { &block.title };
     let title = galley(
         ui,
-        block.title.as_ref(),
+        title_words.as_ref(),
         Role::Strong,
         Token::Text,
         f32::INFINITY,
@@ -201,6 +272,30 @@ fn least_inner(ui: &Ui, block: &Block, dense: bool) -> f32 {
                 value_box::width(ui, &control_name(desc), &Scale::fx(desc), desc.default)
             }
             ParamKind::Toggle => toggle_width(ui, &control_name(desc)),
+            ParamKind::Choice(labels) if labels.len() > SHORT_CHOICE => {
+                (labels.iter())
+                    .map(|label| {
+                        galley(ui, *label, Role::Body, Token::Text, f32::INFINITY)
+                            .size()
+                            .x
+                    })
+                    .fold(0.0, f32::max)
+                    .max(
+                        galley(
+                            ui,
+                            control_name(desc).as_ref(),
+                            Role::Label,
+                            Token::Dim,
+                            f32::INFINITY,
+                        )
+                        .size()
+                        .x,
+                    )
+                    + space::S16 * 2.0
+            }
+            // A dense block may show its shapes as one button that steps
+            // through them.
+            ParamKind::Choice(_) if has_icons(desc) && dense => icon_width(ui),
             ParamKind::Choice(labels) if has_icons(desc) => {
                 #[allow(clippy::cast_precision_loss, reason = "a few icons")]
                 let width = icon_width(ui) * labels.len() as f32;
@@ -237,6 +332,7 @@ fn title_height(ui: &Ui) -> f32 {
 /// the height of the block's cells.
 fn cells_shape(ui: &Ui, block: &Block, inner: f32, dense: bool) -> (usize, f32) {
     let room = inner - side_meter(block, dense);
+    let bar_row = block.change.is_some() && dense && !bar_in_title(ui, block, inner);
     let row = Density::of(ui.ctx()).row();
     let values: Vec<&&ParamDesc> = (block.cells.iter())
         .filter(|desc| desc.kind == ParamKind::Continuous)
@@ -266,9 +362,14 @@ fn cells_shape(ui: &Ui, block: &Block, inner: f32, dense: bool) -> (usize, f32) 
         }
         height += part;
     };
+    if bar_row {
+        add(LINE);
+    }
     for desc in &block.cells {
         match desc.kind {
             ParamKind::Choice(_) if has_icons(desc) => add(row),
+            // A long choice is a picker field under its name.
+            ParamKind::Choice(labels) if labels.len() > SHORT_CHOICE => add(LINE + row),
             ParamKind::Choice(labels) => {
                 #[allow(clippy::cast_precision_loss, reason = "a few rows")]
                 let rows = choice_rows(ui, labels, room) as f32;
@@ -289,6 +390,25 @@ fn cells_shape(ui: &Ui, block: &Block, inner: f32, dense: bool) -> (usize, f32) 
     (columns, height)
 }
 
+/// True when a dense block `inner` wide has the room for its gain change
+/// bar in its title row, between the title and the switch; else the bar
+/// is a row of its own under the title.
+fn bar_in_title(ui: &Ui, block: &Block, inner: f32) -> bool {
+    let title = galley(
+        ui,
+        block.title.as_ref(),
+        Role::Strong,
+        Token::Text,
+        f32::INFINITY,
+    )
+    .size()
+    .x;
+    let switch = block
+        .switch
+        .map_or(0.0, |(_, switch)| toggle_width(ui, switch_words(switch)));
+    inner - title - switch - space::S8 * 2.0 >= 64.0
+}
+
 /// The height of `block` in a block `width` wide.
 fn block_height(ui: &Ui, block: &Block, width: f32, dense: bool) -> f32 {
     let (_, cells) = cells_shape(ui, block, width - GAP * 2.0, dense);
@@ -299,17 +419,40 @@ fn block_height(ui: &Ui, block: &Block, width: f32, dense: bool) -> f32 {
 /// least widths, the room of a row shared out among its blocks, the rows
 /// as high as their highest block. When that is higher than `most`, the
 /// value boxes take more columns with short names ([`Layout::dense`]).
-pub(super) fn layout(ui: &Ui, blocks: &[Block], width: f32, most: f32) -> Layout {
+pub(super) fn layout(ui: &Ui, blocks: &[Block], width: f32, most: f32) -> Arc<Layout> {
+    let mut hasher = std::hash::DefaultHasher::new();
+    for block in blocks {
+        block.title.hash(&mut hasher);
+        block.part.hash(&mut hasher);
+        block.change.hash(&mut hasher);
+        block.switch.map(|(desc, _)| desc.id).hash(&mut hasher);
+        for desc in &block.cells {
+            desc.id.hash(&mut hasher);
+        }
+    }
+    let shape = hasher.finish();
+    let density = Density::of(ui.ctx()) == Density::Touch;
+    let key = (shape, width.to_bits(), most.to_bits(), density);
+    let id = Id::new(("fx-blocks-layout", shape));
+    if let Some((_, kept)) = ui
+        .data(|data| data.get_temp::<((u64, u32, u32, bool), Arc<Layout>)>(id))
+        .filter(|(at, _)| *at == key)
+    {
+        return kept;
+    }
     let roomy = place(ui, blocks, width, false);
-    if roomy.height <= most {
-        return roomy;
-    }
-    let dense = place(ui, blocks, width, true);
-    if dense.height < roomy.height {
-        dense
-    } else {
+    let layout = Arc::new(if roomy.height <= most {
         roomy
-    }
+    } else {
+        let dense = place(ui, blocks, width, true);
+        if dense.height < roomy.height {
+            dense
+        } else {
+            roomy
+        }
+    });
+    ui.data_mut(|data| data.insert_temp(id, (key, Arc::clone(&layout))));
+    layout
 }
 
 /// The places of `blocks` in `width`, [`Layout::dense`] or not.
@@ -402,6 +545,10 @@ pub(super) fn hover(ui: &Ui, fx: FxId, part: usize) {
 /// Draws `blocks` at `origin` in the places of `layout`, and acts on their
 /// controls. `selected` is the selected band; a click on a band's block
 /// selects it.
+#[allow(
+    clippy::too_many_lines,
+    reason = "the blocks: their frames, titles, switches, bars and cells"
+)]
 pub(super) fn show(
     ui: &mut Ui,
     cx: &mut Cx<'_>,
@@ -426,7 +573,9 @@ pub(super) fn show(
             if response.clicked() {
                 select_part(ui, fx.id, part);
             }
-            if response.hovered() {
+            // The boxes in the block take the pointer; the block still
+            // lights its node while the pointer is anywhere in it.
+            if ui.rect_contains_pointer(rect) {
                 hover(ui, fx.id, part);
             }
         }
@@ -461,12 +610,27 @@ pub(super) fn show(
             (Some(colour), false) => colour,
             (None, false) => Token::Text.color(),
         };
-        let words = galley(
+        let switch_width = block.switch.map_or(0.0, |(_, switch)| {
+            toggle_width(ui, switch_words(switch)) + space::S8
+        });
+        let whole = galley(
             ui,
             block.title.as_ref(),
             Role::Strong,
             Token::Text,
-            title_row.width(),
+            f32::INFINITY,
+        );
+        let title_words = if whole.size().x + switch_width <= title_row.width() {
+            block.title.as_ref()
+        } else {
+            block.short.as_ref()
+        };
+        let words = galley(
+            ui,
+            title_words,
+            Role::Strong,
+            Token::Text,
+            title_row.width() - switch_width,
         );
         let at = Align2::LEFT_CENTER
             .anchor_size(title_row.left_center(), words.size())
@@ -483,8 +647,8 @@ pub(super) fn show(
         let colour = block.colour.unwrap_or(Token::Warn.color());
         let cells = match block.change {
             // A dense block has the bar in its title row, between the title
-            // and the switch.
-            Some(meter) if layout.dense => {
+            // and the switch, or in a row of its own under the title.
+            Some(meter) if layout.dense && bar_in_title(ui, block, inner.width()) => {
                 let switch = block
                     .switch
                     .map_or(0.0, |(_, switch)| toggle_width(ui, switch_words(switch)));
@@ -495,10 +659,13 @@ pub(super) fn show(
                         title_row.center().y + LINE / 2.0,
                     ),
                 );
-                if bar.width() > 40.0 {
-                    change_bar(ui, cx, fx.id, meter, bar, colour);
-                }
+                change_bar(ui, cx, fx.id, meter, bar, colour);
                 cells
+            }
+            Some(meter) if layout.dense => {
+                let bar = Rect::from_min_size(cells.min, Vec2::new(cells.width(), LINE));
+                change_bar(ui, cx, fx.id, meter, bar, colour);
+                Rect::from_min_max(Pos2::new(cells.left(), bar.bottom() + CELL_GAP), cells.max)
             }
             Some(meter) => {
                 let bar =
@@ -646,13 +813,66 @@ fn cells_ui(
             ParamKind::Choice(labels) if has_icons(desc) => {
                 let line =
                     Rect::from_min_size(Pos2::new(rect.left(), y), Vec2::new(rect.width(), row));
-                if let Some(picked) = icons(ui, controls, desc, labels, line, colour) {
+                #[allow(clippy::cast_precision_loss, reason = "a few icons")]
+                let fits = icon_width(ui) * labels.len() as f32 <= line.width() + space::S2;
+                let picked = if fits {
+                    icons(ui, controls, desc, labels, line, colour)
+                } else {
+                    shape_step(ui, controls, desc, labels, line, colour)
+                };
+                if let Some(picked) = picked {
                     cx.set(
                         target,
                         ParamValue::Number(f32::from(u16::try_from(picked).unwrap_or(0))),
                     );
                 }
                 y += row + CELL_GAP;
+            }
+            ParamKind::Choice(labels) if labels.len() > SHORT_CHOICE => {
+                let name =
+                    Rect::from_min_size(Pos2::new(rect.left(), y), Vec2::new(rect.width(), LINE));
+                let acting = acts(fx.kind, desc, controls.values);
+                paint_text(
+                    ui,
+                    name.left_center(),
+                    Align2::LEFT_CENTER,
+                    control_name(desc),
+                    Role::Label,
+                    Token::Dim,
+                    name.width(),
+                );
+                let place = Rect::from_min_size(
+                    Pos2::new(rect.left(), name.bottom()),
+                    Vec2::new(rect.width(), row),
+                );
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "a choice index"
+                )]
+                let index = value.round().max(0.0) as usize;
+                let current = labels.get(index).copied().unwrap_or_default();
+                let token = if acting { Token::Text } else { Token::Dim };
+                let id = Id::new(("fx-block-picker", fx.id, desc.id));
+                let field = picker_at(ui, place, id, current, token, controls.editable)
+                    .on_hover_text(desc.name);
+                let mut picked = None;
+                if controls.editable {
+                    egui::Popup::menu(&field).show(|ui| {
+                        for (at, label) in labels.iter().enumerate() {
+                            if list_row(ui, label, "", at == index, true).clicked() {
+                                picked = Some(at);
+                            }
+                        }
+                    });
+                }
+                if let Some(at) = picked.filter(|at| *at != index) {
+                    cx.set(
+                        target,
+                        ParamValue::Number(f32::from(u16::try_from(at).unwrap_or(0))),
+                    );
+                }
+                y += LINE + row + CELL_GAP;
             }
             ParamKind::Choice(labels) => {
                 #[allow(clippy::cast_precision_loss, reason = "a few rows")]
@@ -735,6 +955,7 @@ fn cells_ui(
             scale: Scale::fx(desc),
             reset: desc.default,
             enabled: controls.editable,
+            active: acts(fx.kind, desc, controls.values),
             colour,
         };
         let turned = value_box::value_box(ui, place, &shown);
@@ -789,10 +1010,13 @@ fn icons(
         );
         let on = at == index;
         let painter = ui.painter();
-        let (fill, ink) = match (on, response.hovered() && controls.editable) {
-            (true, _) => (colour, Token::Base.color()),
-            (false, true) => (Token::SegmentOff.color(), Token::Text.color()),
-            (false, false) => (Token::Base.color(), Token::Dim.color()),
+        let (fill, ink) = match (on, controls.editable, response.hovered()) {
+            (true, true, _) => (colour, Token::Base.color()),
+            // A choice that takes no input keeps its pick, faint.
+            (true, false, _) => (colour.gamma_multiply(0.35), Token::Text.color()),
+            (false, true, true) => (Token::SegmentOff.color(), Token::Text.color()),
+            (false, true, false) => (Token::Base.color(), Token::Dim.color()),
+            (false, false, _) => (Token::Base.color(), Token::Faint.color()),
         };
         painter.rect_filled(place, radius::SMALL, fill);
         painter.rect_stroke(
@@ -823,6 +1047,59 @@ fn icons(
         }
     }
     picked
+}
+
+/// A choice with icons as one button in `rect` that shows the current
+/// shape and steps to the next on a click (a narrow block's form of
+/// [`icons`]). Returns the next one when it is clicked.
+fn shape_step(
+    ui: &Ui,
+    controls: &Controls<'_>,
+    desc: &ParamDesc,
+    labels: &[&str],
+    rect: Rect,
+    colour: Color32,
+) -> Option<usize> {
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a choice index"
+    )]
+    let index = value_of(controls.values, desc).round().max(0.0) as usize;
+    let label = labels.get(index).copied().unwrap_or_default();
+    let sense = if controls.editable {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let response = ui.interact(
+        Density::of(ui.ctx()).hit(rect),
+        Id::new(("fx-icon-step", controls.fx.id, desc.id)),
+        sense,
+    );
+    let painter = ui.painter();
+    let (fill, ink) = if controls.editable {
+        (colour, Token::Base.color())
+    } else {
+        (colour.gamma_multiply(0.35), Token::Text.color())
+    };
+    painter.rect_filled(rect, radius::SMALL, fill);
+    let icon = Rect::from_center_size(
+        rect.center(),
+        Vec2::new(rect.height() * 1.1, rect.height() * 0.6),
+    );
+    if let Some(points) = icon_points(label, icon) {
+        painter.add(Shape::line(points, Stroke::new(1.5, ink)));
+    }
+    focus_outline(ui, &response, rect);
+    let spoken = format!("{}: {label}", desc.name);
+    let response = response.on_hover_text(format!("{spoken} (a click steps to the next)"));
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, controls.editable, &spoken)
+    });
+    response
+        .clicked()
+        .then(|| (index + 1) % labels.len().max(1))
 }
 
 /// The line of the icon of a filter shape named `label` in `rect`, or

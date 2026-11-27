@@ -1,46 +1,58 @@
 //! The graphic EQ view: a vertical fader for each band, with the band
-//! frequency under it, the response curve over the faders, the analyser
-//! behind them and the meters beside them; under them the controls of
-//! every band (the output) and Flat (two steps), which sets every band to
-//! 0 dB in one parameter request. The band faders stay faders: that is
-//! what a graphic EQ is.
+//! frequency under it, the response curve behind the faders, the analyser
+//! behind them and the meters beside them; Flat (two steps) over the bank,
+//! which sets every band to 0 dB in one parameter request; the output in a
+//! block under it. The band faders stay faders: that is what a graphic EQ
+//! is.
 //!
-//! The bank fills the width with bands from `MIN_BAND` to `MAX_BAND` px
-//! wide, and the height that the controls leave; where 31 bands of
-//! `MIN_BAND` do not fit, it scrolls across. A fader drags up and down
-//! (Shift: finely); a double click, or Ctrl or Cmd and a click, resets it
-//! to its default. A band's gain is its group's dB parameter.
+//! The bank fills the width with bands from [`MIN_BAND`] (a finger's width
+//! in touch mode) to [`MAX_BAND`] wide, and the height that the block
+//! leaves; where the bands do not fit, it scrolls across. A fader reads as
+//! a fader at every value: a track, and a thumb with a line across it,
+//! painted over the curve. It acts as the editors' value boxes do: a drag
+//! up and down (Shift: finely), the wheel, a double click (or Ctrl-click)
+//! resets it, and with the focus the arrow keys step it; in touch mode a
+//! touch brings it to the touch-and-slide fader. Its accessible name is its
+//! parameter's, its value the number and the reading. A band's gain is its
+//! group's dB parameter, ±12 dB (`spec/dsp/graphic_eq.md`).
 
-use egui::{Align2, Id, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use egui::{Align2, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo};
 use lambda_model::{FxInstance, ParamDesc, ParamId, ParamRef, ParamSet, ParamValue};
 use lambda_protocol::Request;
 
+use super::blocks::Block;
 use super::eq::{self, Band, point_hz};
 use super::{
-    Controls, ROW_GAP, beside_meters, drag_set, flow, flow_height, groups, in_group, keep_graph,
-    meter_column, meter_width, modifiers, rate, reset, value_of, values,
+    Controls, drag_set, in_group, keep_graph, modifiers, rate, reset, touched_id, value_of, values,
 };
 use crate::app::{Armed, Command, Cx};
+use crate::scale::Scale;
 use crate::theme::graph::{Axis, Graph};
-use crate::theme::widgets::{action_width, paint_text, two_step};
-use crate::theme::{LINE, Role, Token, radius, space};
+use crate::theme::knob::key_step;
+use crate::theme::rotary::wheel_notches;
+use crate::theme::widgets::{action_width, focus_outline, paint_text, two_step};
+use crate::theme::{Density, LINE, Role, TOUCH, Token, radius, space};
 
-/// The narrowest band before the bank scrolls, and the widest.
+/// The narrowest band before the bank scrolls, with a mouse, and the
+/// widest.
 const MIN_BAND: f32 = 18.0;
-const MAX_BAND: f32 = 36.0;
-/// The lowest and the highest bank of faders.
-const LEAST: f32 = 120.0;
-const MOST: f32 = 320.0;
-/// The gain axis of the faders and the curve, in dB.
-const GAIN: Axis = Axis::linear(-15.0, 15.0);
+const MAX_BAND: f32 = 40.0;
+/// The lowest bank of faders.
+const LEAST: f32 = 140.0;
+/// The gain axis of the faders and the curve, in dB: a band's range.
+const GAIN: Axis = Axis::linear(-12.0, 12.0);
 /// The grid lines of the gain axis.
-const GAIN_MARKS: [(f32, &str); 5] = [
-    (-12.0, "-12"),
+const GAIN_MARKS: [(f32, &str); 7] = [
+    (-9.0, "-9"),
     (-6.0, "-6"),
+    (-3.0, "-3"),
     (0.0, "0"),
+    (3.0, "+3"),
     (6.0, "+6"),
-    (12.0, "+12"),
+    (9.0, "+9"),
 ];
+/// The notches of the wheel that move a fader over its whole range.
+const NOTCHES: f32 = 48.0;
 
 /// The graphic EQ view of a running instance.
 pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool) {
@@ -51,56 +63,31 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
         editable,
     };
     let Some(curves) = eq::cached(ui, fx.id, fx.kind, &values, rate(cx)) else {
-        let groups = groups(fx.kind.params().iter(), None);
-        beside_meters(ui, cx, &controls, &groups, &[]);
+        let samples = super::history::record_levels(ui, cx, fx);
+        super::sections_view(ui, cx, &controls, (&samples, &[]));
         return;
     };
     let count = curves.band_hz.len();
     let gains: Vec<&ParamDesc> = (0..count)
         .filter_map(|band| Band::of(fx.kind, band, count).gain)
         .collect();
-    let all = groups(in_group(fx.kind, None), None);
-    let width = ui.available_width();
-    let meters = meter_width(ui, fx);
-    let flat_label = "Confirm flat: all bands to 0 dB";
-    let controls_width = width - action_width(ui, flat_label) - space::S16;
-    let labels = LINE * 2.0 + space::S4;
-    let height = (ui.available_height() - labels - ROW_GAP - flow_height(ui, &all, controls_width))
-        .clamp(LEAST, MOST);
-    #[allow(clippy::cast_precision_loss, reason = "31 bands")]
-    let bands = count.max(1) as f32;
-    let room = width - meters - space::S16;
-    let band_width = (room / bands).clamp(MIN_BAND, MAX_BAND);
-    let bank = Bank {
-        fx,
-        values: &values,
-        curves: &curves,
-        gains: &gains,
-        band_width,
-        height,
-        editable,
+    let blocks = vec![Block::section("Output", in_group(fx.kind, None).collect())];
+    let least_band = match Density::of(ui.ctx()) {
+        Density::Mouse => MIN_BAND,
+        Density::Touch => TOUCH,
     };
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        ui.vertical(|ui| {
-            ui.set_width(room);
-            if band_width * bands > room + 0.5 {
-                egui::ScrollArea::horizontal()
-                    .id_salt(("fx-geq-scroll", fx.id))
-                    .show(ui, |ui| bank.show(ui, cx));
-            } else {
-                bank.show(ui, cx);
-            }
-        });
-        ui.add_space(space::S16);
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(meters, height), Sense::hover());
-        meter_column(ui, cx, &controls, rect);
-    });
-    ui.add_space(ROW_GAP);
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
+    let mut top = |ui: &mut Ui, cx: &mut Cx<'_>, rect: Rect| {
+        // Flat over the bank, at its left.
+        let flat_label = "Confirm flat: all bands to 0 dB";
+        let row = Density::of(ui.ctx()).control();
+        let flat_rect = Rect::from_min_size(rect.min, Vec2::new(action_width(ui, flat_label), row));
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(flat_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
         let flat = two_step(
-            ui,
+            &mut child,
             &mut cx.view.armed,
             Armed::FlatGraphicEq(fx.id),
             "Flat",
@@ -118,15 +105,36 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
                 .collect();
             cx.commands.push(Command::Request(Request::Set(sets)));
         }
-        ui.add_space(space::S24);
-        ui.vertical(|ui| {
-            ui.set_width(controls_width);
-            flow(ui, cx, &controls, &all);
-        });
-    });
+        let labels = LINE * 2.0 + space::S4;
+        let area = Rect::from_min_max(
+            Pos2::new(rect.left(), rect.top() + row + space::S8),
+            rect.max,
+        );
+        #[allow(clippy::cast_precision_loss, reason = "31 bands")]
+        let bands = count.max(1) as f32;
+        let band_width = (area.width() / bands).clamp(least_band, MAX_BAND.max(least_band));
+        let bank = Bank {
+            fx,
+            values: &values,
+            curves: &curves,
+            gains: &gains,
+            band_width,
+            height: (area.height() - labels).max(40.0),
+            editable,
+        };
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
+        if band_width * bands > area.width() + 0.5 {
+            egui::ScrollArea::horizontal()
+                .id_salt(("fx-geq-scroll", fx.id))
+                .show(&mut child, |ui| bank.show(ui, cx));
+        } else {
+            bank.show(&mut child, cx);
+        }
+    };
+    super::frame(ui, cx, &controls, (&blocks, None), (LEAST, &mut top));
 }
 
-/// The bank of faders under the curve.
+/// The bank of faders over the curve.
 struct Bank<'a> {
     fx: &'a FxInstance,
     values: &'a [(ParamId, f32)],
@@ -170,30 +178,33 @@ impl Bank<'_> {
             y: GAIN,
         };
         keep_graph(ui, fx.id, 0, graph);
-        eq::analyser(ui, cx, fx, &graph);
-        for (band, (&centre, gain)) in hz.iter().zip(self.gains).enumerate() {
-            self.fader(ui, cx, &graph, band, centre, gain);
-        }
-        let token = if fx.bypass { Token::Dim } else { Token::Text };
+        // Its legend over the bank, where no fader crosses it.
+        let legend = frame.right_top() + Vec2::new(-space::S6, -LINE - space::S6);
+        eq::analyser(ui, cx, fx, &graph, Some(legend));
+        // The curve first, dim: the faders are over it.
+        let token = if fx.bypass { Token::Faint } else { Token::Dim };
         let curve = self
             .curves
             .whole
             .iter()
             .enumerate()
             .map(|(index, db)| (graph.x.fraction(point_hz(index)), GAIN.fraction(*db)));
-        graph.paint_curve(ui, curve, Stroke::new(2.0, token.color()));
+        graph.paint_curve(ui, curve, Stroke::new(1.5, token.color()));
+        for (band, (&centre, gain)) in hz.iter().zip(self.gains).enumerate() {
+            self.fader(ui, cx, &graph, (band, centre), gain);
+        }
     }
 
-    /// One band's fader, centred at `centre` Hz, and its label under the
-    /// bank: odd bands on the second line, so labels have two bands of room.
+    /// One band's fader, centred at `centre` Hz: its track, its thumb and
+    /// its label under the bank (odd bands on the second line, so labels
+    /// have two bands of room).
     fn fader(
         &self,
         ui: &Ui,
         cx: &mut Cx<'_>,
         graph: &Graph,
-        band: usize,
-        centre: f32,
-        gain: &ParamDesc,
+        (band, centre): (usize, f32),
+        gain: &'static ParamDesc,
     ) {
         let fx = self.fx;
         let x = graph.point(centre, 0.0).x;
@@ -209,42 +220,90 @@ impl Bank<'_> {
         let response = ui.interact(column, Id::new(("fx-geq-fader", fx.id, gain.id)), sense);
         let value = value_of(self.values, gain);
         let painter = ui.painter();
-        painter.vline(
-            x,
-            (graph.rect.top() + space::S6)..=(graph.rect.bottom() - space::S6),
-            Stroke::new(2.0, Token::SegmentOff.color()),
+        let track = Rect::from_center_size(
+            Pos2::new(x, graph.rect.center().y),
+            Vec2::new(4.0, graph.rect.height() - space::S8),
         );
+        painter.rect_filled(track, radius::SMALL, Token::SegmentOff.color());
+        painter.rect_stroke(
+            track,
+            radius::SMALL,
+            Token::Hairline.hairline(),
+            StrokeKind::Outside,
+        );
+        let y = graph.point(centre, value.clamp(GAIN.min, GAIN.max)).y;
+        // The part of the track from 0 dB to the value, lit.
+        let zero = graph.point(centre, 0.0).y;
+        if (y - zero).abs() > 0.5 {
+            painter.rect_filled(
+                Rect::from_x_y_ranges(track.x_range(), zero.min(y)..=zero.max(y)),
+                0.0,
+                Token::Accent.color().gamma_multiply(0.7),
+            );
+        }
         let thumb = Rect::from_center_size(
-            Pos2::new(x, graph.point(centre, value.clamp(GAIN.min, GAIN.max)).y),
-            Vec2::new((self.band_width - space::S6).max(8.0), 6.0),
+            Pos2::new(x, y),
+            Vec2::new((self.band_width - space::S4).clamp(8.0, 26.0), 12.0),
         );
-        let token = match (self.editable, response.hovered() || response.dragged()) {
-            (false, _) => Token::Faint,
-            (true, true) => Token::Accent,
-            (true, false) => Token::Text,
+        let lit =
+            self.editable && (response.hovered() || response.dragged() || response.has_focus());
+        let (fill, line) = match (self.editable, lit) {
+            (false, _) => (Token::Faint, Token::Base),
+            (true, true) => (Token::Accent, Token::AccentText),
+            (true, false) => (Token::Text, Token::Base),
         };
-        painter.rect_filled(thumb, radius::SMALL, token.color());
+        painter.rect_filled(
+            thumb.translate(Vec2::new(0.0, 1.0)),
+            radius::SMALL,
+            egui::Color32::from_black_alpha(160),
+        );
+        painter.rect_filled(thumb, radius::SMALL, fill.color());
+        painter.hline(
+            thumb.x_range(),
+            thumb.center().y,
+            Stroke::new(1.0, line.color()),
+        );
+        focus_outline(ui, &response, column);
         let label = gain.name.replace(" kHz", "k").replace(" Hz", "");
-        let line = if band.is_multiple_of(2) { 0.5 } else { 1.5 };
+        let row = if band.is_multiple_of(2) { 0.5 } else { 1.5 };
         paint_text(
             ui,
-            Pos2::new(x, graph.rect.bottom() + space::S4 + LINE * line),
+            Pos2::new(x, graph.rect.bottom() + space::S4 + LINE * row),
             Align2::CENTER_CENTER,
             label,
             Role::MonoSmall,
             Token::Dim,
             self.band_width * 2.0,
         );
-        let response = response.on_hover_text(format!("{}: {value:+.1} dB", gain.name));
+        let scale = Scale::fx(gain);
+        let response = response.on_hover_text(format!("{}: {}", gain.name, scale.label(value)));
+        response.widget_info(|| {
+            let mut info = WidgetInfo::slider(self.editable, f64::from(value), gain.name);
+            info.current_text_value = Some(scale.label(value));
+            info
+        });
         if !self.editable {
             return;
         }
+        if (response.drag_started() || response.clicked())
+            && Density::of(ui.ctx()) == Density::Touch
+        {
+            ui.data_mut(|data| data.insert_temp(touched_id(fx.id), gain.id));
+        }
         let (command, fine, _) = modifiers(ui);
+        let place = GAIN.fraction(value);
         if response.double_clicked() || (command && response.clicked()) {
             reset(cx, fx.id, &[gain]);
         } else if response.dragged() {
             let (_, up) = graph.travel(response.drag_delta() * fine);
-            drag_set(ui, cx, fx.id, gain, GAIN.value(GAIN.fraction(value) + up));
+            drag_set(ui, cx, fx.id, gain, GAIN.value(place + up));
+        } else {
+            let notches = wheel_notches(ui, response.hovered());
+            let keys = key_step(ui, &response).map_or(0.0, |step| step * 0.5);
+            let moved = notches / NOTCHES * fine + keys / 24.0 * fine;
+            if moved != 0.0 {
+                drag_set(ui, cx, fx.id, gain, GAIN.value(place + moved));
+            }
         }
     }
 }

@@ -10,7 +10,9 @@
 //!   ([`drag_speed`]).
 //! - A double click, or Ctrl-click (Cmd-click on macOS), resets it.
 //! - A click on the reading types one; with the keyboard focus, Enter does.
-//! - The wheel over it steps it; Shift steps finely.
+//! - The wheel over it moves it, a stepped control one step a notch;
+//!   Shift moves it finely. Wheel travel is kept while the engine's answer
+//!   is on its way, so no notch is lost.
 //! - Tab gives it the keyboard focus; then the arrow keys step it, and the
 //!   mixer's arrow keys do not act ([`super::rotary::holds_keys`]).
 //! - Its accessible name is the parameter's name, and its value both the
@@ -18,7 +20,9 @@
 //!
 //! A stepped control (a switch with positions, such as a ratio of 2, 4 or
 //! 10) has its steps evenly round its sweep; it moves from step to step
-//! and sends only step values.
+//! and sends only step values. A control whose
+//! scale is part of its parameter's range travels over that part only; a
+//! stored value outside it still reads as it is.
 //!
 //! In touch mode the reading is a reading only: a touched control comes
 //! to the tall touch-and-slide fader beside the view's meters
@@ -27,7 +31,7 @@
 use egui::{Align2, Id, Rect, Response, Sense, Ui, Vec2, WidgetInfo};
 
 use super::hardware::{KnobLook, paint_knob, paint_window};
-use super::rotary::{Turned, keys_id};
+use super::rotary::{Turned, keep_pending, keys_id, pending, wheel_notches, whole_notches};
 use super::widgets::{
     drag_position, drag_speed, focus_outline, galley, keep_drag, open_on_enter, paint_text,
     typed_reading, typed_reset, typing_open,
@@ -39,8 +43,8 @@ use crate::scale::Scale;
 pub const TRAVEL: f32 = 200.0;
 /// The step of an arrow key, as a part of the range; Shift: a tenth.
 const KEY_STEP: f32 = 0.01;
-/// Points of wheel travel that move a control over its whole range.
-const WHEEL: f32 = 2_000.0;
+/// The notches of the wheel that move a control over its whole range.
+const NOTCHES: f32 = 50.0;
 
 /// One rotary control's facts.
 #[derive(Clone, Copy, Debug)]
@@ -64,6 +68,9 @@ pub struct Knob<'a> {
     /// The reading of each step, for a choice (`80 Hz`); `None`: the
     /// scale's reading.
     pub words: Option<&'a [&'a str]>,
+    /// Words that the window shows in place of the reading, such as
+    /// `Auto` on a release that auto release sets.
+    pub over: Option<&'a str>,
 }
 
 impl Knob<'_> {
@@ -108,6 +115,17 @@ impl Knob<'_> {
             _ => self.scale.value(place),
         }
     }
+
+    /// The value that the control reads now: a stepped control's step, or
+    /// the stored value as it is (also outside the scale's part of the
+    /// range).
+    fn shown(&self) -> f32 {
+        if self.steps.is_some() {
+            self.value_at(self.place(self.value))
+        } else {
+            self.value
+        }
+    }
 }
 
 /// The index of the step of `steps` nearest to `value` on a log scale (a
@@ -148,23 +166,33 @@ pub fn knob(ui: &mut Ui, dial: Rect, reading: Rect, knob: &Knob<'_>, look: &Knob
     // click.
     let reset_typed = typed_reset(ui, typing, dial, knob.enabled);
     let response = ui.interact(density.hit(dial), knob.id, sense);
-    let position = drag_position(ui, &response, knob.id, knob.place(knob.value));
+    let base = pending(ui, knob.id, knob.place(knob.value));
+    let position = drag_position(ui, &response, knob.id, base);
     let reset = knob.place(knob.reset);
-    let target = if knob.enabled && !open {
+    let turned = if knob.enabled && !open {
         turn(
             ui,
             &response,
-            dial,
+            (knob.id, dial),
             position,
             reset,
             knob.steps.map(<[f32]>::len),
         )
     } else {
         None
+    };
+    if let Some((place, true)) = turned {
+        keep_pending(ui, knob.id, place);
     }
-    .or(reset_typed.then_some(reset));
+    let target = turned
+        .map(|(place, _)| place)
+        .or(reset_typed.then_some(reset));
     let now = target.unwrap_or(position);
-    let shown = knob.value_at(knob.place(knob.value));
+    let moving = target.is_some()
+        || response.dragged()
+        || (base - knob.place(knob.value)).abs() > f32::EPSILON;
+    let shown = knob.shown();
+    let current = if moving { knob.value_at(now) } else { shown };
     if !open {
         paint_knob(
             ui.painter(),
@@ -182,9 +210,11 @@ pub fn knob(ui: &mut Ui, dial: Rect, reading: Rect, knob: &Knob<'_>, look: &Knob
     } else {
         Token::Dim
     };
-    let words = knob.reading(knob.value_at(now));
-    // A choice's steps have words, which do not read back as a value.
-    let typed = if density == Density::Mouse && knob.words.is_none() {
+    let over = knob.over.filter(|_| !moving);
+    let words = over.map_or_else(|| knob.reading(current), str::to_owned);
+    // A choice's steps have words, and words over the reading (`Auto`)
+    // are no value: neither reads back.
+    let typed = if density == Density::Mouse && knob.words.is_none() && over.is_none() {
         open_on_enter(ui, &response, typing);
         let width = galley(ui, &words, Role::Mono, token, f32::INFINITY)
             .size()
@@ -197,16 +227,8 @@ pub fn knob(ui: &mut Ui, dial: Rect, reading: Rect, knob: &Knob<'_>, look: &Knob
                 Vec2::new((width + space::S4).min(reading.width()), reading.height()),
             )
         };
-        typed_reading(
-            ui,
-            typing,
-            field,
-            knob.enabled,
-            &scale,
-            knob.value_at(now),
-            token,
-        )
-        .map(|value| knob.value_at(knob.place(value)))
+        typed_reading(ui, typing, field, knob.enabled, &scale, current, token)
+            .map(|value| knob.value_at(knob.place(value)))
     } else {
         paint_text(
             ui,
@@ -234,20 +256,22 @@ pub fn knob(ui: &mut Ui, dial: Rect, reading: Rect, knob: &Knob<'_>, look: &Knob
     Turned { value, touched }
 }
 
-/// The place that this frame's input gives a rotary control in `dial` at
-/// `position`: a reset, a drag, the wheel or an arrow key. A control of
-/// `steps` steps moves a whole step for a wheel notch or an arrow key.
+/// The place that this frame's input gives a rotary control `id` in
+/// `dial` at `position`, and whether a notch or a key gave it (a place to
+/// keep while the engine answers): a reset, a drag, the wheel or an arrow
+/// key. A control of `steps` steps moves a whole step for a wheel notch or
+/// an arrow key.
 fn turn(
     ui: &Ui,
     response: &Response,
-    dial: Rect,
+    (id, dial): (Id, Rect),
     position: f32,
     reset: f32,
     steps: Option<usize>,
-) -> Option<f32> {
+) -> Option<(f32, bool)> {
     let (command, shift) = ui.input(|input| (input.modifiers.command, input.modifiers.shift));
     if response.double_clicked() || (command && response.clicked()) {
-        return Some(reset);
+        return Some((reset, false));
     }
     if response.dragged() {
         // The pointer to the side of the knob moves it finely.
@@ -255,33 +279,31 @@ fn turn(
             (pos.x - dial.center().x).abs() - dial.width() / 2.0
         });
         let delta = -response.drag_delta().y / TRAVEL * drag_speed(away, shift);
-        return Some((position + delta).clamp(0.0, 1.0));
+        return Some(((position + delta).clamp(0.0, 1.0), false));
     }
     #[allow(clippy::cast_precision_loss, reason = "a few steps")]
     let step = steps
         .filter(|count| *count > 1)
         .map(|count| 1.0 / (count - 1) as f32);
     let fine = if shift { 0.1 } else { 1.0 };
-    if response.hovered() {
-        // Shift turns a vertical wheel into a horizontal one: take both.
-        let wheel = ui.input(|input| input.smooth_scroll_delta);
-        let travel = wheel.x + wheel.y;
-        if travel != 0.0 {
-            // The wheel moves the control; the page under it does not scroll.
-            ui.ctx()
-                .input_mut(|input| input.smooth_scroll_delta = Vec2::ZERO);
-            let moved = step.map_or(travel / WHEEL * fine, |step| step * travel.signum());
-            return Some((position + moved).clamp(0.0, 1.0));
-        }
+    let notches = wheel_notches(ui, response.hovered());
+    if notches != 0.0 {
+        let moved = match step {
+            Some(step) => step * whole_notches(ui, id, notches),
+            None => notches / NOTCHES * fine,
+        };
+        return (moved != 0.0).then(|| ((position + moved).clamp(0.0, 1.0), true));
     }
-    key_step(ui, response)
-        .map(|sign| (position + sign * step.unwrap_or(KEY_STEP * fine)).clamp(0.0, 1.0))
+    key_step(ui, response).map(|sign| {
+        let moved = sign * step.unwrap_or(KEY_STEP * fine);
+        ((position + moved).clamp(0.0, 1.0), true)
+    })
 }
 
 /// The direction that an arrow key gives while `response` has the keyboard
 /// focus: Up or Right +1, Down or Left −1. The arrows then do not move the
 /// focus, and [`super::rotary::holds_keys`] is true.
-pub(super) fn key_step(ui: &Ui, response: &Response) -> Option<f32> {
+pub fn key_step(ui: &Ui, response: &Response) -> Option<f32> {
     use egui::{EventFilter, Key};
     if !response.has_focus() {
         return None;
@@ -373,6 +395,7 @@ mod tests {
                     enabled: true,
                     steps,
                     words: None,
+                    over: None,
                 };
                 if let Some(new) = rotary(ui, DIAL, READING, &knob, &LOOK).value {
                     value = new;
@@ -488,5 +511,31 @@ mod tests {
         assert_eq!(node.role(), egui::accesskit::Role::Slider);
         assert_eq!(node.numeric_value(), Some(-3.0));
         assert_eq!(node.value(), Some("-3.0 dB"));
+    }
+
+    /// One wheel notch moves a stepped control one step, and a trackpad's
+    /// small travel adds up to a step instead of moving several (or none).
+    #[test]
+    fn a_wheel_notch_moves_a_stepped_control_one_step() {
+        const STEPS: &[f32] = &[2.0, 4.0, 10.0];
+        let mut rig = Rig::new(RATIO, 2.0, Some(STEPS));
+        rig.frame(vec![Event::PointerMoved(DIAL.center())]);
+        let wheel = |unit, y| Event::MouseWheel {
+            unit,
+            delta: Vec2::new(0.0, y),
+            phase: egui::TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        };
+        rig.frame(vec![wheel(egui::MouseWheelUnit::Line, 1.0)]);
+        assert_eq!(rig.value, 4.0, "one notch: one step");
+        rig.frame(Vec::new());
+        rig.frame(vec![wheel(egui::MouseWheelUnit::Point, 15.0)]);
+        rig.frame(vec![wheel(egui::MouseWheelUnit::Point, 15.0)]);
+        assert_eq!(
+            rig.value, 4.0,
+            "a trackpad's part of a notch moves nothing yet"
+        );
+        rig.frame(vec![wheel(egui::MouseWheelUnit::Point, 15.0)]);
+        assert_eq!(rig.value, 10.0, "its parts add up to a step");
     }
 }

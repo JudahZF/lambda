@@ -69,10 +69,9 @@ use crate::scale::Scale;
 use crate::screens::{editor, library, plugin};
 use crate::theme::graph::Graph;
 use crate::theme::rotary::{self, Knob};
-use crate::theme::value_box::{self, ValueBox};
 use crate::theme::widgets::{
-    action, choice, galley, horizontal_meter, list_row, paint_state, paint_text, picker,
-    reduction_bar, reduction_meter, toggle, toggle_at, toggle_width, two_step, vertical_meter,
+    action, galley, horizontal_meter, paint_text, reduction_bar, reduction_meter, toggle, two_step,
+    vertical_meter,
 };
 use crate::theme::{Density, LINE, Role, Token, space};
 
@@ -83,17 +82,9 @@ const PLUGIN_READING: f32 = 40.0;
 /// The space between two rows of controls, and between a control row and
 /// what is over it.
 const ROW_GAP: f32 = space::S8;
-/// The space between two controls of a group.
-const CELL_GAP: f32 = space::S4;
-/// The space between two groups, with a hairline in its middle.
-fn group_gap(ui: &Ui) -> f32 {
-    match Density::of(ui.ctx()) {
-        Density::Mouse => space::S24,
-        Density::Touch => space::S16,
-    }
-}
-/// The width of one meter of the meter column, with its gap.
-const METER: f32 = 30.0;
+/// The width of one meter of the meter column, with its gap: its reading
+/// (`-11.1`) and a space from the next.
+const METER: f32 = 38.0;
 /// The most options of a choice that shows as one; a longer one (such as a
 /// delay's divisions) is a picker that opens its list.
 const SHORT_CHOICE: usize = 6;
@@ -107,18 +98,18 @@ pub const STACK: f32 = 520.0;
 pub(super) fn body(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, running: bool) {
     let editable = cx.online && running;
     if !running {
+        // A placeholder: its blocks, read-only; the engine sends nothing.
         let values = values(ui, fx);
-        let groups = groups(fx.kind.params().iter(), None);
-        flow(
-            ui,
-            cx,
-            &Controls {
-                fx,
-                values: &values,
-                editable: false,
-            },
-            &groups,
-        );
+        let controls = Controls {
+            fx,
+            values: &values,
+            editable: false,
+        };
+        let blocks = blocks::sections(fx.kind);
+        let width = ui.available_width();
+        let layout = blocks::layout(ui, &blocks, width, f32::INFINITY);
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, layout.height), Sense::hover());
+        blocks::show(ui, cx, &controls, &blocks, (rect.min, &layout), None);
         return;
     }
     // An EQ's analyser reads the signal into the insert and out of it;
@@ -146,12 +137,8 @@ pub(super) fn body(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, running: bool)
                 values: &values,
                 editable,
             };
-            let groups = groups(fx.kind.params().iter(), None);
-            if display::has_display(fx.kind) {
-                display_view(ui, cx, &controls, &groups);
-            } else {
-                beside_meters(ui, cx, &controls, &groups, &[]);
-            }
+            let samples = history::record_levels(ui, cx, fx);
+            sections_view(ui, cx, &controls, (&samples, &[]));
         }
     }
 }
@@ -209,42 +196,47 @@ pub(super) fn header(
                 disabled: !fx.disabled,
             }]);
         }
-        ui.add_space(space::S16);
-        let slot = cx.mirror.show().and_then(|show| {
-            let strip = show.fx_owner(fx.id)?;
-            let index = show
-                .strip(strip)
-                .ok()?
-                .inserts()
-                .iter()
-                .position(|at| *at == Some(fx.id))?;
-            Some(InsertSlot {
-                strip,
-                index: u8::try_from(index).ok()?,
-            })
-        });
-        let button = action(ui, "Library", editable && slot.is_some(), false)
-            .on_hover_text("Presets of this kind: a click applies one");
-        if button.clicked()
-            && let Some(slot) = slot
-        {
-            library::open(
-                cx.view,
-                Overlay::FxLibrary(slot),
-                button.rect.left_bottom() + Vec2::new(0.0, space::S6),
-                PresetFilter::Kind(fx.kind),
-                Some(PresetFx::of(fx)),
-                None,
+        // On a phone the row would take three lines: Library and Remove are
+        // in the insert's menu there.
+        let phone = ui.max_rect().width() < STACK;
+        if !phone {
+            ui.add_space(space::S16);
+            let slot = cx.mirror.show().and_then(|show| {
+                let strip = show.fx_owner(fx.id)?;
+                let index = show
+                    .strip(strip)
+                    .ok()?
+                    .inserts()
+                    .iter()
+                    .position(|at| *at == Some(fx.id))?;
+                Some(InsertSlot {
+                    strip,
+                    index: u8::try_from(index).ok()?,
+                })
+            });
+            let button = action(ui, "Library", editable && slot.is_some(), false)
+                .on_hover_text("Presets of this kind: a click applies one");
+            if button.clicked()
+                && let Some(slot) = slot
+            {
+                library::open(
+                    cx.view,
+                    Overlay::FxLibrary(slot),
+                    button.rect.left_bottom() + Vec2::new(0.0, space::S6),
+                    PresetFilter::Kind(fx.kind),
+                    Some(PresetFx::of(fx)),
+                    None,
+                );
+            }
+            remove = two_step(
+                ui,
+                &mut cx.view.armed,
+                Armed::RemoveFx(fx.id),
+                "Remove",
+                "Confirm remove",
+                cx.online,
             );
         }
-        remove = two_step(
-            ui,
-            &mut cx.view.armed,
-            Armed::RemoveFx(fx.id),
-            "Remove",
-            "Confirm remove",
-            cx.online,
-        );
         if fx.kind.takes_key() {
             ui.add_space(space::S16);
             key = dynamics::key_source(ui, cx, fx, editable);
@@ -377,40 +369,47 @@ fn level_text(db: f32) -> String {
 }
 
 /// The width of the meter column of `fx` ([`meter_column`]): the meters,
-/// and in touch mode the touch-and-slide fader.
+/// and in touch mode, once a control was touched, the touch-and-slide
+/// fader.
 fn meter_width(ui: &Ui, fx: &FxInstance) -> f32 {
     let meters = if fx.kind.reports_gain_reduction() {
         METER * 3.0
     } else {
         METER * 2.0
     };
-    if Density::of(ui.ctx()) == Density::Touch {
+    if touched_control(ui, fx).is_some() {
         meters + space::S8 + rotary::SLIDE
     } else {
         meters
     }
 }
 
+/// The continuous control of `fx` that a finger touched last, in touch
+/// mode: the touch-and-slide fader moves it.
+fn touched_control(ui: &Ui, fx: &FxInstance) -> Option<&'static ParamDesc> {
+    if Density::of(ui.ctx()) != Density::Touch {
+        return None;
+    }
+    ui.data(|data| data.get_temp::<ParamId>(touched_id(fx.id)))
+        .and_then(|id| fx.kind.params().iter().find(|desc| desc.id == id))
+        .filter(|desc| desc.kind == ParamKind::Continuous)
+}
+
 /// The meter column of a view in `rect`: the input, the gain reduction of
 /// a kind that reports it, and the output, each a vertical meter with its
 /// name over it (`In`, `GR`, `Out`) and its reading under it. A meter
 /// that the engine does not send stays dark and reads `-inf`. In touch
-/// mode the touch-and-slide fader of the control touched last stands at
-/// its right ([`rotary::slide`]).
+/// mode, once a control was touched, the touch-and-slide fader of that
+/// control stands at its right ([`rotary::slide`]).
 fn meter_column(ui: &mut Ui, cx: &mut Cx<'_>, controls: &Controls<'_>, rect: Rect) {
     let fx = controls.fx;
-    if Density::of(ui.ctx()) == Density::Touch {
+    if let Some(desc) = touched_control(ui, fx) {
         let fader = Rect::from_min_max(
             Pos2::new(rect.right() - rotary::SLIDE, rect.top()),
             rect.max,
         );
-        let touched = ui
-            .data(|data| data.get_temp::<ParamId>(touched_id(fx.id)))
-            .and_then(|id| fx.kind.params().iter().find(|desc| desc.id == id))
-            .filter(|desc| desc.kind == ParamKind::Continuous);
-        let name = touched.map(control_name).unwrap_or_default();
-        let knob = touched.map(|desc| knob(controls, desc, &name));
-        if let (Some(new), Some(desc)) = (rotary::slide(ui, fader, knob.as_ref()), touched) {
+        let name = control_name(desc);
+        if let Some(new) = rotary::slide(ui, fader, Some(&knob(controls, desc, &name))) {
             cx.set(ParamRef::Fx(fx.id, desc.id), ParamValue::Number(new));
         }
     }
@@ -500,106 +499,78 @@ fn short_level(db: f32) -> String {
     }
 }
 
-/// The meter column, then the control rows at its side: the view of a
-/// kind with no graph. `words` are states under the meters, such as a
-/// gate's `Open`.
-fn beside_meters(
+/// What draws a view's display in its rectangle ([`frame`]).
+type Display<'d> = &'d mut dyn FnMut(&mut Ui, &mut Cx<'_>, Rect);
+
+/// The height of a view's display on a phone: the graph shares the first
+/// screen with the first row of blocks.
+const PHONE_DISPLAY: f32 = 140.0;
+
+/// The frame of every view but a face's: the display on top, as high as
+/// the blocks under it leave (at least `least`), the meter column at its
+/// right, then the blocks across. `top` draws the display in its rectangle.
+/// On a phone: the display, the blocks, then the meters.
+fn frame(
     ui: &mut Ui,
     cx: &mut Cx<'_>,
     controls: &Controls<'_>,
-    groups: &[Group],
-    words: &[(Token, String)],
+    (blocks, selected): (&[blocks::Block], Option<usize>),
+    (least, top): (f32, Display<'_>),
 ) {
-    let meters = meter_width(ui, controls.fx);
-    // A phone: the meters, then the controls across under them.
-    if ui.available_width() < STACK {
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(meters, 150.0), Sense::hover());
-        meter_column(ui, cx, controls, rect);
-        ui.add_space(ROW_GAP);
-        flow(ui, cx, controls, groups);
-        state_words(ui, words);
-        return;
-    }
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        let width = ui.available_width() - meters - space::S16;
-        let height = flow_height(ui, groups, width).max(150.0);
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(meters, height), Sense::hover());
-        meter_column(ui, cx, controls, rect);
-        ui.add_space(space::S16);
-        ui.vertical(|ui| {
-            ui.set_width(width);
-            flow(ui, cx, controls, groups);
-            state_words(ui, words);
-        });
-    });
-}
-
-/// The view of a kind with a display drawn from its values
-/// ([`display`]): the display and the meters, the control rows under
-/// them; the display as high as the rows leave. On a phone: the display,
-/// the rows, then the meters.
-fn display_view(ui: &mut Ui, cx: &mut Cx<'_>, controls: &Controls<'_>, groups: &[Group]) {
     let width = ui.available_width();
     let meters = meter_width(ui, controls.fx);
     if width < STACK {
-        let height = (width * 0.6).clamp(140.0, 240.0);
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-        display::show(ui, cx, controls, rect);
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, PHONE_DISPLAY), Sense::hover());
+        top(ui, cx, rect);
         ui.add_space(ROW_GAP);
-        flow(ui, cx, controls, groups);
+        let layout = blocks::layout(ui, blocks, width, f32::INFINITY);
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, layout.height), Sense::hover());
+        blocks::show(ui, cx, controls, blocks, (rect.min, &layout), selected);
         ui.add_space(ROW_GAP);
         let (rect, _) = ui.allocate_exact_size(Vec2::new(meters, 150.0), Sense::hover());
         meter_column(ui, cx, controls, rect);
         return;
     }
-    let display_width = width - meters - space::S16;
-    let room = ui.available_height() - flow_height(ui, groups, width) - ROW_GAP;
-    // A kind with many controls (the pitch shifter's two voices) gives
-    // its display what is left, down to a strip.
-    let least = 60.0;
-    let height = room.clamp(least, (display_width * 0.45).clamp(least, 420.0));
+    let room = ui.available_height();
+    let layout = blocks::layout(ui, blocks, width, room - least - ROW_GAP);
+    let height = (room - layout.height - ROW_GAP).max(least);
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(display_width, height), Sense::hover());
-        display::show(ui, cx, controls, rect);
+        let (rect, _) = ui.allocate_exact_size(
+            Vec2::new(width - meters - space::S16, height),
+            Sense::hover(),
+        );
+        top(ui, cx, rect);
         ui.add_space(space::S16);
         let (rect, _) = ui.allocate_exact_size(Vec2::new(meters, height), Sense::hover());
         meter_column(ui, cx, controls, rect);
     });
     ui.add_space(ROW_GAP);
-    flow(ui, cx, controls, groups);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, layout.height), Sense::hover());
+    blocks::show(ui, cx, controls, blocks, (rect.min, &layout), selected);
 }
 
-/// States in words beside a dot, on one row, such as a gate's `Open`.
-fn state_words(ui: &mut Ui, words: &[(Token, String)]) {
-    if words.is_empty() {
-        return;
-    }
-    ui.horizontal(|ui| {
-        for (dot, word) in words {
-            let (rect, _) = ui.allocate_exact_size(
-                Vec2::new(
-                    galley(ui, word, Role::Body, Token::Text, f32::INFINITY)
-                        .size()
-                        .x
-                        + space::S16,
-                    LINE,
-                ),
-                Sense::hover(),
-            );
-            paint_state(
-                ui,
-                rect.left(),
-                rect.center().y,
-                *dot,
-                word,
-                Token::Text,
-                rect.width(),
-            );
-            ui.add_space(space::S12);
+/// The view of the time, modulation and colour kinds, and of a dynamics
+/// kind with no curve: its display drawn from its values on top where it
+/// has one ([`display`]), else the history of its levels
+/// ([`history::strip`]); the meters at its right; its blocks under them.
+fn sections_view(
+    ui: &mut Ui,
+    cx: &mut Cx<'_>,
+    controls: &Controls<'_>,
+    (samples, words): (&[history::Sample], &[(Token, String)]),
+) {
+    let fx = controls.fx;
+    let blocks = blocks::sections(fx.kind);
+    let shows = display::has_display(fx.kind);
+    let mut top = |ui: &mut Ui, cx: &mut Cx<'_>, rect: Rect| {
+        if shows {
+            display::show(ui, cx, controls, rect);
+        } else {
+            history::strip(ui, rect, (samples, cx.now), words);
         }
-    });
+    };
+    frame(ui, cx, controls, (&blocks, None), (120.0, &mut top));
 }
 
 /// The ID under which a control keeps the position of a drag of
@@ -622,7 +593,11 @@ fn values(ui: &Ui, fx: &FxInstance) -> Vec<(ParamId, f32)> {
         .params()
         .iter()
         .map(|desc| {
-            let ids = [handle_id(fx.id, desc.id), drag_id(fx.id, desc.id)];
+            let ids = [
+                handle_id(fx.id, desc.id),
+                drag_id(fx.id, desc.id),
+                drag_id(fx.id, desc.id).with("slide"),
+            ];
             if !dragging {
                 ui.data_mut(|data| data.remove::<f32>(ids[0]));
                 return (desc.id, fx.params.value(desc));
@@ -833,20 +808,12 @@ struct Controls<'a> {
     editable: bool,
 }
 
-/// A function group of controls, with a title for a part of the kind's
-/// catalogue (such as `Key filter`).
-#[derive(Clone, Debug)]
-struct Group {
-    title: Option<&'static str>,
-    /// The parameters: a value box, a switch or a choice by kind.
-    cells: Vec<&'static ParamDesc>,
-}
-
-/// The function of a parameter, for its group: the modes (choices), the
-/// levels, the times, the output, the filters, then each part of the
-/// catalogue other than `context` (the part that the view shows).
-fn function(desc: &ParamDesc, context: Option<ParamGroup>) -> (u16, Option<&'static str>) {
-    if let Some(group) = desc.group.filter(|group| Some(*group) != context) {
+/// The function of a parameter, for its block: the modes (choices), the
+/// levels, the times, the output, the filters (a de-esser's frequency and
+/// Q too), then each part of the kind's catalogue (such as `Key filter`).
+/// Returns the block's order and, for a part of the catalogue, its name.
+fn function(desc: &ParamDesc) -> (u16, Option<&'static str>) {
+    if let Some(group) = desc.group {
         return (100 + u16::from(group.index), Some(group.name));
     }
     if matches!(desc.kind, ParamKind::Choice(_)) {
@@ -862,225 +829,12 @@ fn function(desc: &ParamDesc, context: Option<ParamGroup>) -> (u16, Option<&'sta
         .any(starts)
     {
         3
-    } else if key.contains("cut") {
+    } else if key.contains("cut") || key == "freq_hz" || key == "q" {
         4
     } else {
         1
     };
     (order, None)
-}
-
-/// The function groups of `params` ([`function`]), in their order, each in
-/// catalogue order.
-fn groups(
-    params: impl Iterator<Item = &'static ParamDesc>,
-    context: Option<ParamGroup>,
-) -> Vec<Group> {
-    let mut keyed: Vec<(u16, Group)> = Vec::new();
-    for desc in params {
-        let (order, title) = function(desc, context);
-        match keyed.iter_mut().find(|(key, _)| *key == order) {
-            Some((_, group)) => group.cells.push(desc),
-            None => keyed.push((
-                order,
-                Group {
-                    title,
-                    cells: vec![desc],
-                },
-            )),
-        }
-    }
-    keyed.sort_by_key(|(order, _)| *order);
-    keyed.into_iter().map(|(_, group)| group).collect()
-}
-
-/// The widths of the parts of a choice of `labels`, as [`choice`] draws
-/// them.
-fn choice_widths(ui: &Ui, labels: &[&str]) -> Vec<f32> {
-    let density = Density::of(ui.ctx());
-    labels
-        .iter()
-        .map(|label| {
-            let text = galley(ui, *label, Role::Body, Token::Text, f32::INFINITY)
-                .size()
-                .x;
-            density
-                .least(Vec2::new(text + space::S10 * 2.0, density.row()))
-                .x
-        })
-        .collect()
-}
-
-/// The size of the cell of `desc` in a row `room` wide.
-fn cell_size(ui: &Ui, desc: &ParamDesc, room: f32) -> Vec2 {
-    let row = Density::of(ui.ctx()).row();
-    let words = |text: &str| {
-        galley(ui, text, Role::Label, Token::Dim, f32::INFINITY)
-            .size()
-            .x
-    };
-    // A choice is as wide as its parts, in rows where the room ends.
-    let choice_size = |name: &str, widths: &[f32]| {
-        let mut rows = 1.0_f32;
-        let mut used = 0.0;
-        let mut widest: f32 = 0.0;
-        for width in widths {
-            if used > 0.0 && used + width > room {
-                rows += 1.0;
-                widest = widest.max(used);
-                used = 0.0;
-            }
-            used += width;
-        }
-        widest = widest.max(used).max(words(name));
-        let height = LINE + space::S2 + rows * (row + space::S4) - space::S4;
-        Vec2::new(widest.min(room), height)
-    };
-    match desc.kind {
-        ParamKind::Continuous => Vec2::new(
-            value_box::width(ui, &control_name(desc), &Scale::fx(desc), desc.default).max(110.0),
-            value_box::height(ui.ctx()),
-        ),
-        ParamKind::Toggle => Vec2::new(
-            (words(&control_name(desc)) + space::S4).max(toggle_width(ui, "Off")),
-            LINE + space::S2 + row,
-        ),
-        ParamKind::Choice(labels) if labels.len() > SHORT_CHOICE => {
-            let widest = choice_widths(ui, labels).into_iter().fold(0.0, f32::max);
-            Vec2::new(
-                (widest + space::S16).max(words(&control_name(desc))),
-                LINE + space::S2 + row,
-            )
-        }
-        ParamKind::Choice(labels) => choice_size(&control_name(desc), &choice_widths(ui, labels)),
-    }
-}
-
-/// One row of a flow: the cells of each group in it, with the group's
-/// title when the group starts in the row.
-type Row = Vec<(Option<&'static str>, Vec<(&'static ParamDesc, Vec2)>)>;
-
-/// The rows of `groups` in `width`: a group goes on the row where it fits
-/// whole, else on a new row; a group wider than a row breaks at a cell.
-fn rows(ui: &Ui, groups: &[Group], width: f32) -> Vec<Row> {
-    let mut rows: Vec<Row> = vec![Vec::new()];
-    let mut used = 0.0;
-    for group in groups {
-        let cells: Vec<(&'static ParamDesc, Vec2)> = (group.cells.iter())
-            .map(|desc| (*desc, cell_size(ui, desc, width)))
-            .collect();
-        let whole: f32 = cells.iter().map(|(_, size)| size.x + CELL_GAP).sum::<f32>() - CELL_GAP;
-        let gap = if used > 0.0 { group_gap(ui) } else { 0.0 };
-        if used > 0.0 && used + gap + whole > width {
-            rows.push(Vec::new());
-            used = 0.0;
-        }
-        let mut title = group.title;
-        let mut part: Vec<(&'static ParamDesc, Vec2)> = Vec::new();
-        for (cell, size) in cells {
-            let gap = match (used > 0.0, part.is_empty()) {
-                (false, _) => 0.0,
-                (true, true) => group_gap(ui),
-                (true, false) => CELL_GAP,
-            };
-            if used > 0.0 && used + gap + size.x > width {
-                if let Some(row) = rows.last_mut() {
-                    row.push((title.take(), std::mem::take(&mut part)));
-                }
-                rows.push(Vec::new());
-                used = 0.0;
-            }
-            used += if used > 0.0 {
-                if part.is_empty() {
-                    group_gap(ui)
-                } else {
-                    CELL_GAP
-                }
-            } else {
-                0.0
-            } + size.x;
-            part.push((cell, size));
-        }
-        if let Some(row) = rows.last_mut() {
-            row.push((title, part));
-        }
-    }
-    rows.retain(|row| row.iter().any(|(_, cells)| !cells.is_empty()));
-    rows
-}
-
-/// The height of a row: its tallest cell, and a title line when a group
-/// starts in it with a title.
-fn row_height(row: &Row) -> f32 {
-    let cells = (row.iter())
-        .flat_map(|(_, cells)| cells.iter().map(|(_, size)| size.y))
-        .fold(0.0, f32::max);
-    let title = if row.iter().any(|(title, _)| title.is_some()) {
-        LINE
-    } else {
-        0.0
-    };
-    cells + title
-}
-
-/// The height of the control rows of `groups` in `width` ([`flow`]).
-fn flow_height(ui: &Ui, groups: &[Group], width: f32) -> f32 {
-    let rows = rows(ui, groups, width);
-    let count = rows.len();
-    #[allow(clippy::cast_precision_loss, reason = "a few rows")]
-    let gaps = count.saturating_sub(1) as f32 * ROW_GAP;
-    rows.iter().map(row_height).sum::<f32>() + gaps
-}
-
-/// The control rows of `groups`, as wide as the room: each group's cells
-/// side by side, a hairline between groups, a group's title over it.
-fn flow(ui: &mut Ui, cx: &mut Cx<'_>, controls: &Controls<'_>, groups: &[Group]) {
-    let width = ui.available_width();
-    for (index, row) in rows(ui, groups, width).into_iter().enumerate() {
-        if index > 0 {
-            ui.add_space(ROW_GAP);
-        }
-        let titled = row.iter().any(|(title, _)| title.is_some());
-        let height = row_height(&row);
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-        let mut x = rect.left();
-        for (part, (title, cells)) in row.iter().enumerate() {
-            if part > 0 {
-                let line = x + group_gap(ui) / 2.0;
-                ui.painter().vline(
-                    line,
-                    (rect.top() + space::S4)..=(rect.bottom() - space::S4),
-                    Token::Hairline.hairline(),
-                );
-                x += group_gap(ui);
-            }
-            let top = rect.top() + if titled { LINE } else { 0.0 };
-            if let Some(title) = title {
-                paint_text(
-                    ui,
-                    Pos2::new(x, rect.top() + LINE / 2.0),
-                    Align2::LEFT_CENTER,
-                    *title,
-                    Role::Label,
-                    Token::Text,
-                    width,
-                );
-            }
-            for (at, (cell, size)) in cells.iter().enumerate() {
-                if at > 0 {
-                    x += CELL_GAP;
-                }
-                let place = Rect::from_min_size(Pos2::new(x, top), *size);
-                let mut child = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(place)
-                        .layout(egui::Layout::top_down(egui::Align::Min)),
-                );
-                cell_ui(&mut child, cx, controls, cell, *size);
-                x += size.x;
-            }
-        }
-    }
 }
 
 /// The egui memory key of the control that a finger touched last in the
@@ -1099,118 +853,5 @@ fn knob<'a>(controls: &Controls<'_>, desc: &'static ParamDesc, name: &'a str) ->
         scale: Scale::fx(desc),
         reset: desc.default,
         enabled: controls.editable,
-    }
-}
-
-/// One cell `size` large: a value box, a switch or a choice by the
-/// parameter's kind.
-fn cell_ui(
-    ui: &mut Ui,
-    cx: &mut Cx<'_>,
-    controls: &Controls<'_>,
-    desc: &'static ParamDesc,
-    size: Vec2,
-) {
-    let fx = controls.fx;
-    let editable = controls.editable;
-    // A switch's name centres over it; a choice's starts at its left, as
-    // the choice does.
-    let name_row = |ui: &mut Ui, name: &str, centre: bool| {
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(size.x, LINE), Sense::hover());
-        let (at, align) = if centre {
-            (rect.center(), Align2::CENTER_CENTER)
-        } else {
-            (rect.left_center(), Align2::LEFT_CENTER)
-        };
-        paint_text(ui, at, align, name, Role::Label, Token::Dim, size.x);
-        ui.add_space(space::S2);
-    };
-    let name = control_name(desc);
-    let value = value_of(controls.values, desc);
-    let target = ParamRef::Fx(fx.id, desc.id);
-    match desc.kind {
-        ParamKind::Continuous => {
-            let place = Rect::from_min_size(ui.max_rect().min, size);
-            let shown = ValueBox {
-                id: drag_id(fx.id, desc.id),
-                name: &name,
-                full: desc.name,
-                value,
-                scale: Scale::fx(desc),
-                reset: desc.default,
-                enabled: editable,
-                colour: Token::Accent.color(),
-            };
-            let turned = value_box::value_box(ui, place, &shown);
-            if let Some(new) = turned.value {
-                cx.set(target, ParamValue::Number(new));
-            }
-            if turned.touched && Density::of(ui.ctx()) == Density::Touch {
-                ui.data_mut(|data| data.insert_temp(touched_id(fx.id), desc.id));
-            }
-        }
-        ParamKind::Toggle => {
-            name_row(ui, &name, true);
-            let on = value >= 0.5;
-            let row = Density::of(ui.ctx()).row();
-            let width = toggle_width(ui, "Off");
-            let rect = Rect::from_center_size(
-                Pos2::new(
-                    ui.max_rect().center().x,
-                    ui.max_rect().center().y + LINE / 2.0,
-                ),
-                Vec2::new(width, row),
-            );
-            let words = if on { "On" } else { "Off" };
-            let id = Id::new(("fx-switch", fx.id, desc.id));
-            // Named after the parameter for screen readers, not its words.
-            let switch =
-                toggle_at(ui, rect, id, words, editable, on, Token::Text).on_hover_text(desc.name);
-            switch.widget_info(|| {
-                egui::WidgetInfo::selected(egui::WidgetType::Checkbox, editable, on, desc.name)
-            });
-            if switch.clicked() {
-                cx.set(target, ParamValue::Number(if on { 0.0 } else { 1.0 }));
-            }
-        }
-        ParamKind::Choice(labels) => {
-            name_row(ui, &name, false);
-            #[allow(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "a choice index"
-            )]
-            let index = value.round().max(0.0) as usize;
-            if labels.len() > SHORT_CHOICE {
-                let current = labels.get(index).copied().unwrap_or_default();
-                let field = picker(ui, current, Token::Text, size.x);
-                let mut picked = None;
-                if editable {
-                    egui::Popup::menu(&field).show(|ui| {
-                        for (at, label) in labels.iter().enumerate() {
-                            if list_row(ui, label, "", at == index, true).clicked() {
-                                picked = Some(at);
-                            }
-                        }
-                    });
-                }
-                if let Some(at) = picked.filter(|at| *at != index) {
-                    cx.set(
-                        target,
-                        ParamValue::Number(f32::from(u16::try_from(at).unwrap_or(0))),
-                    );
-                }
-                return;
-            }
-            ui.scope(|ui| {
-                ui.set_max_width(size.x);
-                if let Some(picked) = choice(ui, labels, Some(index), editable) {
-                    cx.set(
-                        target,
-                        ParamValue::Number(f32::from(u16::try_from(picked).unwrap_or(0))),
-                    );
-                }
-            });
-        }
     }
 }

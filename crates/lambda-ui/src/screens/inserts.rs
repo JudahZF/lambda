@@ -215,6 +215,7 @@ fn compensation_row(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, fx: &FxInstance) 
 
 /// The insert menu of `slot`. Returns the overlay that shows next: the
 /// menu itself, another popover, or none when the menu closes.
+#[allow(clippy::too_many_lines, reason = "the rows of the insert menu")]
 pub fn menu(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -> Option<Overlay> {
     let strip = object_name(Some(show), &[], slot.strip.into());
     let title = format!("Insert {}", u16::from(slot.index) + 1);
@@ -247,6 +248,22 @@ pub fn menu(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -> Opti
             disabled: !fx.disabled,
         }]);
         return None;
+    }
+    // The presets of the kind: on a phone the card's title row has no
+    // Library, so it is here too.
+    if fx.kind != FxKind::Plugin {
+        let row = list_row(ui, "Library…", "Presets", false, online);
+        if row.clicked() {
+            super::library::open(
+                cx.view,
+                Overlay::FxLibrary(slot),
+                row.rect.left_bottom(),
+                lambda_protocol::PresetFilter::Kind(fx.kind),
+                Some(lambda_model::PresetFx::of(fx)),
+                None,
+            );
+            return Some(Overlay::FxLibrary(slot));
+        }
     }
     if compensation_row(ui, cx, show, fx) {
         return None;

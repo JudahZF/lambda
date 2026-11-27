@@ -56,6 +56,69 @@ pub fn holds_keys(ctx: &egui::Context) -> bool {
         .is_some_and(|id| ctx.memory(|memory| memory.has_focus(id)))
 }
 
+/// Points of trackpad travel that make one notch of a mouse wheel.
+const NOTCH: f32 = 40.0;
+/// How long the place that a notch or a key gave holds while the engine's
+/// answer is on its way, in seconds.
+const PENDING: f64 = 0.5;
+
+/// The notches of wheel travel over a control in this frame: a mouse
+/// wheel's whole notches, and a trackpad's travel in parts of a notch.
+/// Sideways travel counts too (Shift turns the wheel sideways). The page
+/// under the control does not scroll. Zero while the pointer is not over it.
+pub fn wheel_notches(ui: &Ui, hovered: bool) -> f32 {
+    if !hovered {
+        return 0.0;
+    }
+    let notches = ui.input(|input| {
+        (input.events.iter())
+            .filter_map(|event| match event {
+                egui::Event::MouseWheel { unit, delta, .. } => Some(match unit {
+                    egui::MouseWheelUnit::Line => delta.x + delta.y,
+                    egui::MouseWheelUnit::Point => (delta.x + delta.y) / NOTCH,
+                    egui::MouseWheelUnit::Page => (delta.x + delta.y) * 10.0,
+                }),
+                _ => None,
+            })
+            .sum::<f32>()
+    });
+    if notches != 0.0 {
+        ui.ctx()
+            .input_mut(|input| input.smooth_scroll_delta = Vec2::ZERO);
+    }
+    notches
+}
+
+/// Whole notches for a stepped control: `notches` added to the parts of a
+/// notch that `id` keeps from earlier frames; the rest stays kept, so a
+/// trackpad's slow travel adds up and none is lost.
+pub(super) fn whole_notches(ui: &Ui, id: Id, notches: f32) -> f32 {
+    if notches == 0.0 {
+        return 0.0;
+    }
+    let key = id.with("notches");
+    let total = ui.data(|data| data.get_temp::<f32>(key)).unwrap_or(0.0) + notches;
+    let whole = total.trunc();
+    ui.data_mut(|data| data.insert_temp(key, total - whole));
+    whole
+}
+
+/// The place of a control: `place` from the show, or the place that a
+/// notch or a key gave it in the last [`PENDING`] seconds, while the
+/// engine's answer is on its way.
+pub(super) fn pending(ui: &Ui, id: Id, place: f32) -> f32 {
+    let now = ui.input(|input| input.time);
+    ui.data(|data| data.get_temp::<(f32, f64)>(id.with("pending")))
+        .filter(|(_, at)| now - at < PENDING)
+        .map_or(place, |(kept, _)| kept)
+}
+
+/// Keeps the place that a notch or a key gave a control, for [`pending`].
+pub(super) fn keep_pending(ui: &Ui, id: Id, place: f32) {
+    let now = ui.input(|input| input.time);
+    ui.data_mut(|data| data.insert_temp(id.with("pending"), (place, now)));
+}
+
 /// The touch-and-slide fader of a touched rotary control in `rect`, a
 /// tall fader beside the meters: its name at the top, its reading at the
 /// foot (a tap types a value, with Reset), and the track between. A drag

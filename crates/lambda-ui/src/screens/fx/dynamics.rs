@@ -36,19 +36,18 @@ use lambda_model::{
     StripRef,
 };
 
-use super::blocks::{self, Block};
+use super::blocks;
 use super::history::{self, Sample};
 use super::{
-    Controls, STACK, beside_meters, curve_key, drag_by, drag_set, face, find, function, groups,
-    highest, in_group, keep_graph, level_text, meter_column, meter_width, modifiers, rate,
-    reduction, reset, value_of, values,
+    Controls, STACK, curve_key, drag_by, drag_set, face, find, in_group, keep_graph, level_text,
+    meter_column, meter_width, modifiers, rate, reset, value_of, values,
 };
 use crate::app::Cx;
 use crate::screens::notice::object_name;
 use crate::screens::patch::tap_name;
 use crate::theme::graph::{Axis, Graph, HANDLE, HandleLook, paint_handle};
 use crate::theme::widgets::{
-    galley, list_row, note, paint_state, paint_text, picker, popover, popover_title, toggle,
+    galley, list_row, note, paint_text, picker_at, popover, popover_title, toggle, toggle_width,
 };
 use crate::theme::{LINE, ROW, Role, Token, radius, space};
 
@@ -64,9 +63,8 @@ const LEVEL_MARKS: [(f32, &str); 5] = [
     (-20.0, "-20"),
     (0.0, "0"),
 ];
-/// The smallest and the largest side of the graph.
+/// The smallest side of the graph.
 const LEAST: f32 = 150.0;
-const MOST: f32 = 520.0;
 /// The radius of the detector dot.
 pub const DOT: f32 = 4.0;
 
@@ -142,13 +140,10 @@ pub(super) fn cached(
     Some(curve)
 }
 
-/// The dynamics view of a running instance: the curve and its meters at
-/// the left, the controls at the right, the curve as large as the room
-/// that the controls leave. On a phone the controls go under the curve.
-#[allow(
-    clippy::too_many_lines,
-    reason = "one view: its states, history, curve, meters and blocks"
-)]
+/// The dynamics view of a running instance: the live part on top (the
+/// transfer curve and the history strip of its levels), the meters at its
+/// right, the blocks under them. The character compressor has its face,
+/// with the live part under or beside it.
 pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool) {
     let values = values(ui, fx);
     let meter = |key: &str| {
@@ -175,151 +170,143 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
         values: &values,
         editable,
     };
-    let groups = groups(fx.kind.params().iter(), None);
-    let levels = cx.mirror.fx_levels(fx.id);
-    let samples = history::record(
-        ui,
-        fx.id,
-        Sample {
-            time: cx.now,
-            input: highest(cx, levels.map_or(&[][..], |levels| levels.input.as_slice())),
-            output: highest(
-                cx,
-                levels.map_or(&[][..], |levels| levels.output.as_slice()),
-            ),
-            reduction: reduction(cx, fx),
-            open: meter("open").map(|open| open >= 0.5),
-        },
-    );
-    if fx.kind == FxKind::CharacterCompressor {
-        character_view(ui, cx, &controls);
-        return;
-    }
-    let Some(curve) = cached(ui, (fx.id, 0), fx.kind, 0, &values, rate(cx)) else {
-        beside_meters(ui, cx, &controls, &groups, &words);
-        return;
-    };
-    let graph = TransferGraph {
+    let samples = history::record_levels(ui, cx, fx);
+    let curve = cached(ui, (fx.id, 0), fx.kind, 0, &values, rate(cx));
+    let graph = curve.as_ref().map(|curve| TransferGraph {
         fx,
         values: &values,
-        curve: &curve,
+        curve,
         group: None,
         part: 0,
         detector,
         editable,
-        history: (&samples, cx.now),
-    };
-    let blocks = control_blocks(fx.kind);
-    let width = ui.available_width();
-    let meters = meter_width(ui, fx);
-    if width < STACK {
-        let side = (width - meters - space::S12).clamp(LEAST, 320.0);
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            graph.show(ui, cx, side, &words);
-            ui.add_space(space::S12);
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(meters, side), Sense::hover());
-            meter_column(ui, cx, &controls, rect);
-        });
-        ui.add_space(space::S12);
-        let layout = blocks::layout(ui, &blocks, width, f32::INFINITY);
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, layout.height), Sense::hover());
-        blocks::show(ui, cx, &controls, &blocks, (rect.min, &layout), None);
-        return;
-    }
-    // The largest curve that leaves the blocks room beside it.
-    let room = ui.available_height();
-    let blocks_width = |side: f32| width - side - meters - space::S16 * 2.0;
-    let mut side = (width * 0.4).min(room).clamp(LEAST, MOST);
-    while side > LEAST && blocks::layout(ui, &blocks, blocks_width(side), room).height > room {
-        side -= 10.0;
-    }
-    let beside = blocks::layout(ui, &blocks, blocks_width(side), room);
-    if beside.height > room {
-        // A short card (a tablet): the blocks go under the curve, across.
-        let under = blocks::layout(ui, &blocks, width, room / 2.0);
-        let side = (room - under.height - space::S12).clamp(LEAST * 0.8, MOST);
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            graph.show(ui, cx, side, &words);
-            ui.add_space(space::S16);
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(meters, side), Sense::hover());
-            meter_column(ui, cx, &controls, rect);
-        });
-        ui.add_space(space::S12);
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, under.height), Sense::hover());
-        blocks::show(ui, cx, &controls, &blocks, (rect.min, &under), None);
-        return;
-    }
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        graph.show(ui, cx, side, &words);
-        ui.add_space(space::S16);
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(meters, side), Sense::hover());
-        meter_column(ui, cx, &controls, rect);
-        ui.add_space(space::S16);
-        let (rect, _) =
-            ui.allocate_exact_size(Vec2::new(blocks_width(side), beside.height), Sense::hover());
-        blocks::show(ui, cx, &controls, &blocks, (rect.min, &beside), None);
     });
+    let live = (graph.as_ref(), samples.as_slice(), words.as_slice());
+    if fx.kind == FxKind::CharacterCompressor {
+        character_view(ui, cx, &controls, live);
+        return;
+    }
+    if graph.is_none() {
+        super::sections_view(ui, cx, &controls, (&samples, &words));
+        return;
+    }
+    let blocks = blocks::sections(fx.kind);
+    let mut top = |ui: &mut Ui, cx: &mut Cx<'_>, rect: Rect| live_part(ui, cx, rect, live);
+    super::frame(ui, cx, &controls, (&blocks, None), (LEAST, &mut top));
 }
 
-/// The blocks of a dynamics kind, in the order of their function: the
-/// modes, the levels, the times, the output, the filters, then each part
-/// of the kind's catalogue (such as `Key filter`) under its name.
-fn control_blocks(kind: FxKind) -> Vec<Block> {
-    let mut keyed: Vec<(u16, Block)> = Vec::new();
-    for desc in kind.params() {
-        let (order, title) = function(desc, None);
-        if let Some((_, block)) = keyed.iter_mut().find(|(key, _)| *key == order) {
-            block.cells.push(desc);
-        } else {
-            let title = title.unwrap_or(match order {
-                0 => "Mode",
-                1 => "Level",
-                2 => "Time",
-                3 => "Output",
-                _ => "Filter",
-            });
-            keyed.push((order, Block::section(title, vec![desc])));
-        }
-    }
-    keyed.sort_by_key(|(order, _)| *order);
-    // A block of one choice takes the choice's name (`Type`, `Detect`).
-    for (order, block) in &mut keyed {
-        if let ([desc], 0) = (block.cells.as_slice(), *order) {
-            block.title = super::control_name(desc);
-        }
-    }
-    keyed.into_iter().map(|(_, block)| block).collect()
-}
-
-/// The character compressor's view: its model's face, and the meters at
-/// its right.
-fn character_view(ui: &mut Ui, cx: &mut Cx<'_>, controls: &Controls<'_>) {
-    let width = ui.available_width();
-    let meters = meter_width(ui, controls.fx);
-    let face_width = if width < STACK {
-        width
+/// The live part of a dynamics view in `rect`: the transfer curve, square,
+/// and the history strip of the levels beside it (under it where `rect`
+/// is narrow).
+fn live_part(
+    ui: &mut Ui,
+    cx: &mut Cx<'_>,
+    rect: Rect,
+    (graph, samples, words): (Option<&TransferGraph<'_>>, &[Sample], &[(Token, String)]),
+) {
+    let now = cx.now;
+    let Some(graph) = graph else {
+        history::strip(ui, rect, (samples, now), words);
+        return;
+    };
+    if rect.width() >= rect.height() * 1.5 {
+        let side = rect.height().min(rect.width() * 0.5);
+        let curve = Rect::from_min_size(rect.min, Vec2::splat(side));
+        graph.show(ui, cx, curve);
+        let strip = Rect::from_min_max(Pos2::new(curve.right() + space::S16, rect.top()), rect.max);
+        history::strip(ui, strip, (samples, now), words);
     } else {
-        width - meters - space::S16
-    };
-    let height = face::character_height(ui, controls, face_width);
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(face_width, height), Sense::hover());
-        face::character(ui, cx, controls, rect);
-        if width >= STACK {
-            ui.add_space(space::S16);
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(meters, height), Sense::hover());
-            meter_column(ui, cx, controls, rect);
-        }
-    });
+        let side = rect.width().min(rect.height() * 0.62);
+        let curve = Rect::from_center_size(
+            Pos2::new(rect.center().x, rect.top() + side / 2.0),
+            Vec2::splat(side),
+        );
+        graph.show(ui, cx, curve);
+        let strip =
+            Rect::from_min_max(Pos2::new(rect.left(), curve.bottom() + space::S8), rect.max);
+        history::strip(ui, strip, (samples, now), words);
+    }
+}
+
+/// The character compressor's view: its model's face; under it (or beside
+/// it, where the face is narrow) the live part; the meters at the right.
+fn character_view(
+    ui: &mut Ui,
+    cx: &mut Cx<'_>,
+    controls: &Controls<'_>,
+    live: (Option<&TransferGraph<'_>>, &[Sample], &[(Token, String)]),
+) {
+    let width = ui.available_width();
+    let room = ui.available_height();
+    let meters = meter_width(ui, controls.fx);
     if width < STACK {
+        let size = face::character_size(ui, controls, (width, f32::INFINITY));
+        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+        face::character(ui, cx, controls, rect);
+        ui.add_space(space::S12);
+        let (rect, _) =
+            ui.allocate_exact_size(Vec2::new(width, super::PHONE_DISPLAY), Sense::hover());
+        live_part(ui, cx, rect, live);
         ui.add_space(space::S12);
         let (rect, _) = ui.allocate_exact_size(Vec2::new(meters, 150.0), Sense::hover());
         meter_column(ui, cx, controls, rect);
+        return;
     }
+    let face_width = width - meters - space::S16;
+    // A face that leaves 240 px of width at the whole height has the live
+    // part beside it. Else the live part is under it: 40 % of the height
+    // (160 px at least) where the face's knobs still fit over it, at
+    // least 60 px; but a face that is narrow there (a tall model) has it
+    // beside, 360 px wide, where that gives the face more room.
+    let least_live = 60.0;
+    let size_in = |ui: &Ui, room: (f32, f32)| face::character_size(ui, controls, room);
+    let whole = size_in(ui, (face_width, room));
+    let wanted = (room * 0.4).max(160.0);
+    let mut under = size_in(ui, (face_width, room - wanted - space::S12));
+    if room - under.y - space::S12 < least_live {
+        under = size_in(ui, (face_width, room - least_live - space::S12));
+    }
+    let side_width = face_width - 360.0 - space::S16;
+    let narrow = (face_width - under.x >= 240.0 && side_width >= face::PORTRAIT)
+        .then(|| size_in(ui, (side_width, room)))
+        .filter(|narrow| narrow.x * narrow.y > under.x * under.y);
+    let (size, beside) = if face_width - whole.x >= 240.0 {
+        (whole, true)
+    } else if let Some(narrow) = narrow {
+        (narrow, true)
+    } else {
+        (under, false)
+    };
+    let height = room.max(size.y);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let (area, _) = ui.allocate_exact_size(Vec2::new(face_width, height), Sense::hover());
+        let face_rect = Rect::from_min_size(area.min, size);
+        face::character(ui, cx, controls, face_rect);
+        let live_rect = if beside {
+            Rect::from_min_max(
+                Pos2::new(face_rect.right() + space::S16, area.top()),
+                Pos2::new(
+                    area.right(),
+                    face_rect
+                        .bottom()
+                        .max(area.top() + 240.0)
+                        .min(area.bottom()),
+                ),
+            )
+        } else {
+            Rect::from_min_max(
+                Pos2::new(area.left(), face_rect.bottom() + space::S12),
+                area.max,
+            )
+        };
+        if live_rect.height() >= least_live {
+            live_part(ui, cx, live_rect, live);
+        }
+        ui.add_space(space::S16);
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(meters, height), Sense::hover());
+        meter_column(ui, cx, controls, rect);
+    });
 }
 
 /// Words on a graph at `at`, over a box of the graph's base colour so a
@@ -408,34 +395,55 @@ pub(super) fn key_source(
     let mut listening = ui
         .data(|data| data.get_temp::<u64>(listen_id))
         .is_some_and(|last| last + 1 >= pass);
-    let (label, _) = ui.allocate_exact_size(Vec2::new(28.0, ROW), Sense::hover());
-    paint_text(
-        ui,
-        label.left_center(),
-        Align2::LEFT_CENTER,
-        "Key",
-        Role::Body,
-        Token::Dim,
-        label.width(),
-    );
-    let field = picker(ui, &key_words(show, fx.key), Token::Text, KEY_PICKER)
-        .on_hover_text("The signal that the detector reads");
-    let anchor = field.rect.left_bottom() + Vec2::new(0.0, space::S6);
-    if editable && field.clicked() {
-        let open = ui.data(|data| data.get_temp::<KeyPick>(pick_id)).is_some();
-        ui.data_mut(|data| {
-            if open {
-                data.remove::<KeyPick>(pick_id);
-            } else {
-                data.insert_temp(pick_id, KeyPick::Strips);
+    // One unit: when the title row wraps, `Key` stays with its picker and
+    // Listen.
+    let spacing = ui.spacing().item_spacing.x;
+    let row = crate::theme::Density::of(ui.ctx()).row();
+    let width = 28.0 + KEY_PICKER + toggle_width(ui, "Listen") + 2.0 * spacing;
+    let layout = egui::Layout::left_to_right(egui::Align::Center);
+    let anchor = ui
+        .allocate_ui_with_layout(Vec2::new(width, row), layout, |ui| {
+            let (label, _) = ui.allocate_exact_size(Vec2::new(28.0, ROW), Sense::hover());
+            paint_text(
+                ui,
+                label.left_center(),
+                Align2::LEFT_CENTER,
+                "Key",
+                Role::Body,
+                Token::Dim,
+                label.width(),
+            );
+            let (id, place) = ui.allocate_space(Vec2::new(KEY_PICKER, row));
+            let field = picker_at(
+                ui,
+                place,
+                id,
+                &key_words(show, fx.key),
+                Token::Text,
+                editable,
+            )
+            .on_hover_text("The signal that the detector reads");
+            let anchor = field.rect.left_bottom() + Vec2::new(0.0, space::S6);
+            if editable && field.clicked() {
+                let open = ui.data(|data| data.get_temp::<KeyPick>(pick_id)).is_some();
+                ui.data_mut(|data| {
+                    if open {
+                        data.remove::<KeyPick>(pick_id);
+                    } else {
+                        data.insert_temp(pick_id, KeyPick::Strips);
+                    }
+                });
             }
-        });
-    }
-    let listen = toggle(ui, "Listen", editable, listening, Token::Warn, None)
-        .on_hover_text("Hear the key after its key filter on the cue bus while this view is open");
-    if listen.clicked() {
-        listening = !listening;
-    }
+            let listen = toggle(ui, "Listen", editable, listening, Token::Warn, None)
+                .on_hover_text(
+                    "Hear the key after its key filter on the cue bus while this view is open",
+                );
+            if listen.clicked() {
+                listening = !listening;
+            }
+            anchor
+        })
+        .inner;
     ui.data_mut(|data| {
         if listening && editable {
             data.insert_temp(listen_id, pass);
@@ -498,17 +506,13 @@ pub(super) struct TransferGraph<'a> {
     /// The detector level, in dBFS.
     pub(super) detector: Option<f32>,
     pub(super) editable: bool,
-    /// The live level history behind the curve ([`history`]) and now; an
-    /// empty one draws none.
-    pub(super) history: (&'a [Sample], f64),
 }
 
 impl TransferGraph<'_> {
-    /// Draws the graph, `size` square, with `words` (states) in its top
-    /// left corner, and acts on its handles and threshold lines.
-    pub(super) fn show(&self, ui: &mut Ui, cx: &mut Cx<'_>, size: f32, words: &[(Token, String)]) {
+    /// Draws the graph in `rect` (a square), and acts on its handles and
+    /// threshold lines.
+    pub(super) fn show(&self, ui: &mut Ui, cx: &mut Cx<'_>, rect: Rect) {
         let fx = self.fx;
-        let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
         let graph = Graph {
             rect,
             x: LEVEL,
@@ -517,7 +521,6 @@ impl TransferGraph<'_> {
         keep_graph(ui, fx.id, self.part, graph);
         graph.paint_frame(ui, &LEVEL_MARKS, &LEVEL_MARKS, None);
         let curve = self.curve;
-        self.paint_history(ui, &graph);
         self.knee(ui, &graph);
         ui.painter().with_clip_rect(rect).add(Shape::dashed_line(
             &[
@@ -586,97 +589,6 @@ impl TransferGraph<'_> {
         if let Some(db) = self.detector.filter(|db| *db >= LEVEL.min) {
             self.paint_point(ui, &graph, db.min(LEVEL.max));
         }
-        let mut y = rect.top() + space::S6 + LINE / 2.0;
-        for (dot, word) in words {
-            let width = galley(ui, word, Role::Label, Token::Text, f32::INFINITY)
-                .size()
-                .x;
-            let x = rect.right() - width - space::S16 - space::S6;
-            let back = Rect::from_min_max(
-                Pos2::new(x - space::S4, y - LINE / 2.0),
-                Pos2::new(rect.right() - space::S4, y + LINE / 2.0),
-            );
-            ui.painter().rect_filled(
-                back,
-                radius::SMALL,
-                Token::Base.color().gamma_multiply(0.85),
-            );
-            paint_state(ui, x, y, *dot, word, Token::Text, rect.width() / 2.0);
-            y += LINE + space::S2;
-        }
-    }
-
-    /// The level history behind the curve, on the same level scale: the
-    /// input as a shaded area, the output as a line, the gain reduction as
-    /// a line down from the top, a gate's open time as a bar along the
-    /// foot; time runs right to left over [`history::SPAN`] seconds. A
-    /// legend says which is which.
-    fn paint_history(&self, ui: &Ui, graph: &Graph) {
-        let (samples, now) = self.history;
-        if samples.len() < 2 {
-            return;
-        }
-        let rect = graph.rect;
-        let painter = ui.painter().with_clip_rect(rect);
-        #[allow(clippy::cast_possible_truncation, reason = "a few seconds")]
-        let span = history::SPAN as f32;
-        let x = |time: f64| {
-            #[allow(clippy::cast_possible_truncation, reason = "a few seconds")]
-            let ago = (now - time) as f32;
-            rect.right() - rect.width() * ago / span
-        };
-        let y = |db: f32| graph.point(LEVEL.min, db.clamp(LEVEL.min, LEVEL.max)).y;
-        // The input as an area: each sample's level to the next sample.
-        let shade = Token::SegmentOff.color().gamma_multiply(0.7);
-        for pair in samples.windows(2) {
-            let (left, right) = (x(pair[0].time), x(pair[1].time) + 0.5);
-            if pair[0].input > LEVEL.min {
-                painter.rect_filled(
-                    Rect::from_min_max(
-                        Pos2::new(left, y(pair[0].input)),
-                        Pos2::new(right, rect.bottom()),
-                    ),
-                    0.0,
-                    shade,
-                );
-            }
-            if pair[0].open == Some(true) {
-                painter.rect_filled(
-                    Rect::from_min_max(
-                        Pos2::new(left, rect.bottom() - 4.0),
-                        Pos2::new(right, rect.bottom()),
-                    ),
-                    0.0,
-                    Token::Success.color().gamma_multiply(0.7),
-                );
-            }
-        }
-        let output: Vec<Pos2> = (samples.iter())
-            .map(|sample| Pos2::new(x(sample.time), y(sample.output)))
-            .collect();
-        painter.add(Shape::line(output, Stroke::new(1.0, Token::Dim.color())));
-        let per_db = rect.height() / (LEVEL.max - LEVEL.min);
-        let reduction: Vec<Pos2> = (samples.iter())
-            .map(|sample| Pos2::new(x(sample.time), rect.top() + sample.reduction * per_db))
-            .collect();
-        if samples.iter().any(|sample| sample.reduction > 0.05) {
-            painter.add(Shape::line(
-                reduction,
-                Stroke::new(1.5, Token::Warn.color()),
-            ));
-        }
-        let gate = if samples.iter().any(|sample| sample.open.is_some()) {
-            "GR from the top · foot bar: open"
-        } else {
-            "GR from the top"
-        };
-        // Two short lines, so that a small graph shows them whole.
-        let at = rect.left_bottom() + Vec2::new(space::S24, -space::S16 - space::S6);
-        let width = rect.width() - space::S24 - space::S4;
-        let line = boxed(ui, at, Align2::LEFT_BOTTOM, gate, Token::Dim, width);
-        let above = Pos2::new(at.x, line.top() - 2.0);
-        let words = "Last 5 s: in shaded · out line";
-        boxed(ui, above, Align2::LEFT_BOTTOM, words, Token::Dim, width);
     }
 
     /// The current point of the curve at input `db`: the curve up to it in
@@ -773,9 +685,10 @@ impl TransferGraph<'_> {
         ui.painter()
             .with_clip_rect(graph.rect)
             .add(Shape::dashed_line(
+                // It stops over the axis words, so it hides none.
                 &[
                     Pos2::new(x, graph.rect.top()),
-                    Pos2::new(x, graph.rect.bottom()),
+                    Pos2::new(x, graph.rect.bottom() - LINE),
                 ],
                 Stroke::new(1.0, token.color()),
                 3.0,

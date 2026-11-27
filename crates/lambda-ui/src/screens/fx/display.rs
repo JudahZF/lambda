@@ -68,12 +68,9 @@ pub(super) fn show(ui: &mut Ui, cx: &mut Cx<'_>, controls: &Controls<'_>, rect: 
 /// The level axis of the decays, in dB.
 const LEVEL: Axis = Axis::linear(-72.0, 6.0);
 /// Its grid lines.
-const LEVEL_MARKS: [(f32, &str); 4] = [
-    (0.0, "0 dB"),
-    (-20.0, "-20"),
-    (-40.0, "-40"),
-    (-60.0, "-60"),
-];
+/// The 0 dB line has no words: the pre-delay's handle stands on it.
+const LEVEL_MARKS: [(f32, &str); 4] =
+    [(0.0, ""), (-20.0, "-20 dB"), (-40.0, "-40"), (-60.0, "-60")];
 /// The lowest repeat that a delay display draws, in dB.
 const REPEAT_FLOOR: f32 = -48.0;
 /// The most repeats that a delay display draws.

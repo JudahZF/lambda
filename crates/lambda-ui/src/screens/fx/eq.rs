@@ -29,9 +29,9 @@ use lambda_protocol::{FxSide, SpectrumTap, spectrum_band_hz};
 
 use super::blocks::{self, Block, Switch};
 use super::{
-    Controls, ROW_GAP, STACK, beside_meters, curve_key, drag_by, drag_set_all, face, find, groups,
-    in_group, keep_graph, meter_column, meter_width, modifiers, part_group, rate, reset,
-    select_part, selected_part, value_of, values,
+    Controls, ROW_GAP, STACK, curve_key, drag_by, drag_set_all, face, find, in_group, keep_graph,
+    meter_column, meter_width, modifiers, part_group, rate, reset, select_part, selected_part,
+    value_of, values,
 };
 use crate::app::Cx;
 use crate::theme::graph::{Axis, FREQ_MARKS, Graph, HANDLE};
@@ -227,8 +227,8 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
         editable,
     };
     let Some(curves) = cached(ui, fx.id, fx.kind, &values, rate) else {
-        let groups = groups(fx.kind.params().iter(), None);
-        beside_meters(ui, cx, &controls, &groups, &[]);
+        let samples = super::history::record_levels(ui, cx, fx);
+        super::sections_view(ui, cx, &controls, (&samples, &[]));
         return;
     };
     let count = curves.band_hz.len();
@@ -245,15 +245,22 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
     } else {
         band_blocks(fx.kind, &bands)
     };
-    let layout = blocks::layout(ui, &blocks, width, ui.available_height() * 0.45);
+    // The graph keeps at least this much; the blocks take more columns
+    // (or the face less height) to leave it.
+    let least = match crate::theme::Density::of(ui.ctx()) {
+        crate::theme::Density::Mouse => 200.0,
+        crate::theme::Density::Touch => 160.0,
+    };
+    let room = ui.available_height();
+    let layout = blocks::layout(ui, &blocks, width, room - least - ROW_GAP);
     let under = if console {
-        face::console_height(ui, width)
+        face::console_height(ui, width, room - least - ROW_GAP)
     } else {
         layout.height
     };
     // A phone: the graph across, the blocks, then the meters.
     if width < STACK {
-        let height = (width * 0.6).clamp(LEAST, 240.0);
+        let height = super::PHONE_DISPLAY;
         let selected = graph_part(ui, cx, fx, look, selected, editable, height);
         ui.add_space(ROW_GAP);
         under_graph(
@@ -269,13 +276,8 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
         return;
     }
     let graph_width = width - meters - space::S16;
-    let room = ui.available_height() - under - ROW_GAP;
-    // A tablet's card is short: the graph gives way to the blocks.
-    let least = match crate::theme::Density::of(ui.ctx()) {
-        crate::theme::Density::Mouse => LEAST,
-        crate::theme::Density::Touch => 90.0,
-    };
-    let height = room.clamp(least, (graph_width * 0.5).clamp(least, 600.0));
+    // The graph takes all the height that the blocks leave.
+    let height = (room - under - ROW_GAP).max(LEAST);
     let selected = ui
         .horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
@@ -315,7 +317,7 @@ fn under_graph(
         let colours: Vec<_> = (0..bands.len())
             .map(|band| band_colour(controls.fx.kind, bands, band))
             .collect();
-        face::console(ui, cx, controls, rect, &colours);
+        face::console(ui, cx, controls, rect, (&colours, selected));
     } else {
         blocks::show(ui, cx, controls, blocks, (rect.min, layout), Some(selected));
     }
@@ -366,6 +368,11 @@ fn band_blocks(kind: FxKind, bands: &[Band]) -> Vec<Block> {
                 .collect();
             Block {
                 title: title(band).into(),
+                short: if band.group.is_some() {
+                    (index + 1).to_string().into()
+                } else {
+                    title(band).into()
+                },
                 colour: Some(band_colour(kind, bands, index)),
                 part: Some(index),
                 switch,
@@ -405,7 +412,7 @@ fn graph_part(
     };
     keep_graph(ui, fx.id, 0, graph);
     graph.paint_frame(ui, &FREQ_MARKS, &GAIN_MARKS, Some(0.0));
-    analyser(ui, cx, fx, &graph);
+    analyser(ui, cx, fx, &graph, None);
     let curve = |points: &[f32]| {
         points
             .iter()
@@ -432,7 +439,7 @@ fn graph_part(
     if let Some(full) = &curves.full_range {
         graph.paint_curve(ui, curve(full).into_iter(), Token::Dim.hairline());
     }
-    let live = live_response(cx, fx, bands, values, rate);
+    let live = live_response(ui, cx, fx, (bands, values, rate));
     ui.data_mut(|data| data.insert_temp(live_id(fx.id), live.clone()));
     if let Some(live) = live {
         let points: Vec<Pos2> = (live.iter().enumerate())
@@ -483,14 +490,14 @@ fn graph_part(
 }
 
 /// The live whole response of a dynamic EQ: each band's gain plus the gain
-/// change that the engine meters for it now. `None` when no band changes
-/// (by 0.05 dB or more) or the kind has no such meters.
+/// change that the engine meters for it now, to 0.1 dB, kept while that
+/// stays. `None` when no band changes (by 0.05 dB or more) or the kind has
+/// no such meters.
 fn live_response(
+    ui: &Ui,
     cx: &Cx<'_>,
     fx: &FxInstance,
-    bands: &[Band],
-    values: &[(ParamId, f32)],
-    rate: SampleRate,
+    (bands, values, rate): (&[Band], &[(ParamId, f32)], SampleRate),
 ) -> Option<Vec<f32>> {
     let levels = cx.mirror.fx_levels(fx.id)?;
     let mut live = values.to_vec();
@@ -513,12 +520,25 @@ fn live_response(
     if !moved {
         return None;
     }
-    let response = Response::new(fx.kind, live.iter().copied(), rate)?;
-    Some(
-        (0..POINTS)
-            .map(|index| response.db(point_hz(index)))
-            .collect(),
-    )
+    // Kept while the changes stay within 0.1 dB, so a meter frame does not
+    // compute the response again.
+    let quantised: Vec<(ParamId, f32)> = (live.iter())
+        .map(|&(id, value)| (id, (value * 10.0).round() / 10.0))
+        .collect();
+    let key = curve_key(fx.kind, rate, quantised.iter().copied());
+    let id = Id::new(("fx-eq-live", fx.id));
+    if let Some((_, kept)) = ui
+        .data(|data| data.get_temp::<(u64, Vec<f32>)>(id))
+        .filter(|(at, _)| *at == key)
+    {
+        return Some(kept);
+    }
+    let response = Response::new(fx.kind, quantised.iter().copied(), rate)?;
+    let points: Vec<f32> = (0..POINTS)
+        .map(|index| response.db(point_hz(index)))
+        .collect();
+    ui.data_mut(|data| data.insert_temp(id, (key, points.clone())));
+    Some(points)
 }
 
 fn live_id(fx: FxId) -> Id {
@@ -544,7 +564,12 @@ pub fn drawn_spectrum(ctx: &egui::Context, fx: FxId) -> (Vec<f32>, Vec<f32>) {
 /// each band's held peak (1.5 s, then falling) as a tick, with a legend in
 /// words. Each reading falls at 20 dB a second. A refused tap shows as a
 /// quiet word.
-pub(super) fn analyser(ui: &Ui, cx: &Cx<'_>, fx: &FxInstance, graph: &Graph) {
+#[allow(
+    clippy::too_many_lines,
+    reason = "the spectra, their scale, held peaks and legend"
+)]
+pub(super) fn analyser(ui: &Ui, cx: &Cx<'_>, fx: &FxInstance, graph: &Graph, legend: Option<Pos2>) {
+    let legend_at = legend.unwrap_or(graph.rect.right_top() + Vec2::new(-space::S6, space::S4));
     if !super::analyser_on(ui, fx) {
         return;
     }
@@ -593,8 +618,27 @@ pub(super) fn analyser(ui: &Ui, cx: &Cx<'_>, fx: &FxInstance, graph: &Graph) {
             graph.x.fraction(centre),
         )
     };
-    let shade = Token::SegmentOff.color().gamma_multiply(0.6);
+    let shade = Token::SegmentOff.color().gamma_multiply(0.5);
     let painter = ui.painter().with_clip_rect(graph.rect);
+    // Its own scale, in dBFS, at the right: the spectrum is not on the
+    // EQ's gain grid.
+    for db in [-30.0_f32, -60.0] {
+        let y = graph.at(0.0, ANALYSER.fraction(db)).y;
+        painter.hline(
+            (graph.rect.right() - 6.0)..=graph.rect.right(),
+            y,
+            Stroke::new(1.0, Token::Faint.color()),
+        );
+        paint_text(
+            ui,
+            Pos2::new(graph.rect.right() - 8.0, y),
+            Align2::RIGHT_CENTER,
+            format!("{db:.0}"),
+            Role::MonoSmall,
+            Token::Faint,
+            40.0,
+        );
+    }
     for (band, db) in into.iter().enumerate() {
         let (left, right, _) = place(band);
         let top = ANALYSER.fraction(*db).clamp(0.0, 1.0);
@@ -623,9 +667,9 @@ pub(super) fn analyser(ui: &Ui, cx: &Cx<'_>, fx: &FxInstance, graph: &Graph) {
     }
     paint_text(
         ui,
-        graph.rect.right_top() + Vec2::new(-space::S6, space::S4),
+        legend_at,
         Align2::RIGHT_TOP,
-        "Spectrum: in shaded · out line · held peaks ticks",
+        "Spectrum (dBFS, right scale): in shaded · out line · held peaks ticks",
         Role::Label,
         Token::Dim,
         graph.rect.width() / 2.0,
@@ -713,8 +757,9 @@ impl BandHandle<'_> {
             ui.data_mut(|data| data.remove::<f32>(self.choice_id()));
         }
         let (colour, selected, lit) = self.look;
-        let out = band.out(values) || !self.editable;
-        let hovered = response.hovered() || response.dragged();
+        // A band's in or out is true also when the view takes no input.
+        let out = band.out(values);
+        let hovered = self.editable && (response.hovered() || response.dragged());
         if hovered {
             blocks::hover(ui, fx.id, self.index);
         }
