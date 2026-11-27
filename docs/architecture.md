@@ -40,8 +40,8 @@ Other documents:
 External: `quanta-audio-io` (AUHAL on macOS, the JACK API on Linux),
 Tunnel (`tunnel-host`, `tunnel-device`, `tunnel-types`) and, on Linux,
 Superposition's plug-in crates (section 8.9). All are pinned git revisions
-on SSH remotes. Superposition is pinned at `0153c70` on its branch `hidden-editor`
-(two commits on its `main`); the
+on SSH remotes. Superposition is pinned at `fd55127` on its branch `hidden-editor`
+(three commits on its `main`); the
 flake's Superposition input, which builds the plug-in helpers, must be at
 the same revision.
 

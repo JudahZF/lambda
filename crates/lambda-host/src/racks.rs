@@ -454,14 +454,14 @@ impl PluginSide {
 
     /// The control loop's side of the streamed editor.
     #[cfg_attr(
-        not(target_os = "linux"),
-        expect(clippy::unused_self, reason = "only Linux streams editors")
+        not(unix),
+        expect(clippy::unused_self, reason = "no plug-ins, so no streamed editor")
     )]
     pub(crate) fn editors(&self) -> Editors {
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let plugins = self.handle();
         Editors {
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             stream: (plugins.as_ref()).and_then(|plugins| plugins.stream().cloned()),
             #[cfg(target_os = "linux")]
             screen: (plugins.as_ref()).and_then(|plugins| plugins.vm_screen().cloned()),
@@ -472,12 +472,12 @@ impl PluginSide {
 /// The control loop's side of the streamed editor (architecture section
 /// 8.9, "Streamed editors"): it gives the window stream's relay the
 /// picture and input requests and the editor holders, and takes its
-/// answers. Without a stream (macOS, or no streamer) it refuses them. The
-/// screen of the Windows plug-in VM has a relay of its own, on a host with
-/// a VM.
+/// answers. The stream is the streamer's on Linux and the workers' on
+/// macOS; without one it refuses them. The screen of the Windows plug-in VM
+/// has a relay of its own, on a host with a VM.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Editors {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     stream: Option<crate::plugins::StreamHandle>,
     #[cfg(target_os = "linux")]
     screen: Option<crate::plugins::ScreenHandle>,
@@ -488,11 +488,11 @@ impl Editors {
     /// Returns the answer to send now, or `None` when it comes from
     /// [`Editors::take`].
     #[cfg_attr(
-        not(target_os = "linux"),
+        not(unix),
         expect(
             clippy::unused_self,
             clippy::unnecessary_wraps,
-            reason = "only Linux streams editors"
+            reason = "no plug-ins, so no streamed editor"
         )
     )]
     pub(crate) fn request(
@@ -501,7 +501,7 @@ impl Editors {
         id: RequestId,
         request: PluginRequest,
     ) -> Option<Response> {
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         if let Some(stream) = &self.stream {
             stream.request(client, id, request);
             return None;
@@ -537,11 +537,11 @@ impl Editors {
 
     /// `client` opened the editor of `fx`: it holds it now.
     #[cfg_attr(
-        not(target_os = "linux"),
-        expect(clippy::unused_self, reason = "only Linux streams editors")
+        not(unix),
+        expect(clippy::unused_self, reason = "no plug-ins, so no streamed editor")
     )]
     pub(crate) fn hold(&self, client: ClientId, fx: FxId) {
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         if let Some(stream) = &self.stream {
             stream.hold(client, fx);
         }
@@ -550,11 +550,11 @@ impl Editors {
 
     /// `client` went.
     #[cfg_attr(
-        not(target_os = "linux"),
-        expect(clippy::unused_self, reason = "only Linux streams editors")
+        not(unix),
+        expect(clippy::unused_self, reason = "no plug-ins, so no streamed editor")
     )]
     pub(crate) fn detached(&self, client: ClientId) {
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         if let Some(stream) = &self.stream {
             stream.detached(client);
         }
@@ -567,16 +567,13 @@ impl Editors {
 
     /// The answers that are ready: the client, its request and the answer.
     #[cfg_attr(
-        not(target_os = "linux"),
-        expect(clippy::unused_self, reason = "only Linux streams editors")
+        not(unix),
+        expect(clippy::unused_self, reason = "no plug-ins, so no streamed editor")
     )]
     pub(crate) fn take(&self) -> Vec<(ClientId, RequestId, Response)> {
-        #[cfg_attr(
-            not(target_os = "linux"),
-            expect(unused_mut, reason = "only Linux has the relays")
-        )]
+        #[cfg_attr(not(unix), expect(unused_mut, reason = "no relay"))]
         let mut answers = Vec::new();
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         answers.extend(
             self.stream
                 .iter()
@@ -600,6 +597,44 @@ mod tests {
 
     use super::*;
     use crate::paths::DataDir;
+
+    /// macOS streams editors from the workers: a client's picture request
+    /// goes to the relay of that stream, which answers it. A host that
+    /// refuses the request here shows no editor in any client.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_picture_request_reaches_the_workers_window_stream() {
+        let root = std::env::temp_dir().join(format!("lambda-editors-{}", uuid::Uuid::now_v7()));
+        let paths = Paths::open(&DataDir::At(root.clone())).unwrap();
+        // No helpers and no folder: the supervisor starts no process.
+        let side =
+            PluginSide::start(Some(root.join("helpers")), Some(Vec::new()), None, &paths).unwrap();
+        let editors = side.editors();
+        let (client, fx) = (ClientId(1), FxId::generate());
+        let picture = PluginRequest::Picture { fx, full: true };
+        assert_eq!(editors.request(client, RequestId(1), picture), None);
+        assert_eq!(
+            editors.request(client, RequestId(2), PluginRequest::StopPicture),
+            None
+        );
+        // The relay ends the waiting picture request and the stop.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut answers = Vec::new();
+        while answers.len() < 2 {
+            assert!(std::time::Instant::now() < deadline, "got {answers:?}");
+            answers.extend(editors.take());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            answers,
+            [
+                (client, RequestId(1), Response::Done),
+                (client, RequestId(2), Response::Done)
+            ]
+        );
+        drop(side);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     /// Spec (review of 14 November, finding 4): the show refers to version
     /// 1.0.0 and the supervisor runs 2.0.0 for it. A measurement is learned
