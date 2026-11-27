@@ -127,6 +127,8 @@ enum Event {
     Request(ClientId, RequestId, PluginRequest),
     /// A client opened the editor of `fx`: it holds it now.
     Hold(ClientId, FxId),
+    /// The editor of `fx` closed: nobody holds it.
+    Release(FxId),
     /// A client went.
     Detached(ClientId),
     /// The host stops.
@@ -156,6 +158,11 @@ impl StreamHandle {
     /// A client opened the editor of `fx`: from now on it holds it.
     pub fn hold(&self, client: ClientId, fx: FxId) {
         let _ = self.events.send(Event::Hold(client, fx));
+    }
+
+    /// The editor of `fx` closed, for every client: nobody holds it.
+    pub fn release(&self, fx: FxId) {
+        let _ = self.events.send(Event::Release(fx));
     }
 
     /// A client went: its pictures end and it holds no editor.
@@ -568,6 +575,11 @@ impl Relay {
             Event::Request(client, id, request) => self.request(client, id, request),
             Event::Hold(client, fx) => {
                 self.holders.insert(fx, client);
+                self.greet();
+            }
+            Event::Release(fx) => {
+                self.holders.remove(&fx);
+                self.greet();
             }
             Event::Detached(client) => {
                 self.viewers.remove(&client);
@@ -579,12 +591,14 @@ impl Relay {
     }
 
     /// With the workers' sessions: says hello on each one while a client
-    /// watches, and hangs up on each greeted one when none does.
+    /// watches or holds an open editor, and hangs up on each greeted one when
+    /// none does. A hold greets at the open, so the worker pictures the
+    /// window as soon as it is there, before the client asks for a picture.
     fn greet(&mut self) {
         if !self.workers {
             return;
         }
-        let watching = !self.viewers.is_empty();
+        let watching = !self.viewers.is_empty() || !self.holders.is_empty();
         let mut gone = Vec::new();
         for (link, session) in &mut self.links {
             if watching && !session.greeted {
@@ -1184,10 +1198,12 @@ mod tests {
 
     /// Spec (macOS): each worker connects to the host's socket and serves
     /// the session of its own editor windows. The relay says hello only
-    /// while a client watches; then the worker's picture reaches the client
-    /// as the editor's picture, and the holder's input goes back to that
-    /// worker. When no client watches, the relay hangs up. Here a fake
-    /// worker serves Superposition's session code, with no window.
+    /// while a client holds an open editor or watches a picture: already at
+    /// the open, so the worker pictures the window before the client asks.
+    /// Then the worker's picture reaches the client as the editor's picture,
+    /// and the holder's input goes back to that worker. When no client holds
+    /// or watches, the relay hangs up. Here a fake worker serves
+    /// Superposition's session code, with no window.
     #[test]
     #[allow(clippy::too_many_lines, reason = "one scenario, step by step")]
     fn a_workers_picture_reaches_the_client_and_input_goes_back() {
@@ -1229,14 +1245,14 @@ mod tests {
             }
         };
 
-        // A client opens the editor and watches: the relay greets.
+        // A client opens the editor: the relay greets. Then it watches.
         handle.hold(A, FX);
+        let hello = ClientMessage::read_from(&mut worker, &mut buffer).expect("a hello");
         handle.request(
             A,
             RequestId(1),
             PluginRequest::Picture { fx: FX, full: true },
         );
-        let hello = ClientMessage::read_from(&mut worker, &mut buffer).expect("a hello");
         let mut out = Vec::new();
         assert!(matches!(
             source.receive(hello, &mut out),
@@ -1294,7 +1310,9 @@ mod tests {
             }
         );
 
-        // Nobody watches: the relay hangs up, so the worker pictures nothing.
+        // The editor closes and nobody watches: the relay hangs up, so the
+        // worker pictures nothing.
+        handle.release(FX);
         handle.request(A, RequestId(3), PluginRequest::StopPicture);
         assert_eq!(answer(3), Response::Done);
         assert!(ClientMessage::read_from(&mut worker, &mut buffer).is_err());

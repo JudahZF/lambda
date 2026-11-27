@@ -548,6 +548,19 @@ impl Editors {
         let _ = (client, fx);
     }
 
+    /// The editor of `fx` closed: nobody holds it.
+    #[cfg_attr(
+        not(unix),
+        expect(clippy::unused_self, reason = "no plug-ins, so no streamed editor")
+    )]
+    pub(crate) fn release(&self, fx: FxId) {
+        #[cfg(unix)]
+        if let Some(stream) = &self.stream {
+            stream.release(fx);
+        }
+        let _ = fx;
+    }
+
     /// `client` went.
     #[cfg_attr(
         not(unix),

@@ -13,9 +13,9 @@
 //! the hidden editor and the window-server capture (`LAMBDA_PLUGIN_HELPERS`)
 //! and their plug-in:
 //!
-//! - `a_hidden_vstgui_editor_plays_on` and `a_hidden_editor_follows_input_soon`:
-//!   the VST3 SDK's `again.vst3` in `~/Library/Audio/Plug-Ins/VST3` (VSTGUI,
-//!   Core Graphics);
+//! - `a_hidden_vstgui_editor_plays_on`, `a_hidden_editor_follows_input_soon`
+//!   and `an_editor_opens_soon`: the VST3 SDK's `again.vst3` in
+//!   `~/Library/Audio/Plug-Ins/VST3` (VSTGUI, Core Graphics);
 //! - `a_hidden_opengl_editor_plays_on`: `ZamComp.vst3` of `LAMBDA_TEST_VST3`
 //!   (`nix develop .#plugins`; DPF, OpenGL);
 //! - `a_hidden_juce_editor_plays_on`: `FETish.vst3` in
@@ -571,5 +571,89 @@ fn a_hidden_juce_editor_plays_on() {
     hidden_editor_plays_on(
         Path::new("/Library/Audio/Plug-Ins/VST3/FETish.vst3"),
         "FETish",
+    );
+}
+
+/// Spec: an editor opens soon (architecture section 8.9, "Streamed
+/// editors"). From the open request to the first drawn picture at a client
+/// that asks for pictures once it sees `Open`, as a page does: the first open
+/// after the worker starts within 1 s (about 0.2 s for `AGain` on an M4 Pro),
+/// and each later open, 200 ms after the last close, within 300 ms (median
+/// of 5; about 60 ms, and about 735 ms when the worker waited 1 s before it
+/// connected again). The rack plays on with no new miss. It prints each time.
+#[test]
+#[ignore = "opens again.vst3's editor, hidden; needs the hidden-editor helpers"]
+fn an_editor_opens_soon() {
+    let bundle = var("HOME").join("Library/Audio/Plug-Ins/VST3/again.vst3");
+    let mut rig = Rig::start(&bundle, "AGain");
+    let start = rig.report();
+    let fx = rig.fx;
+    let stream = rig.handle.stream().unwrap().clone();
+    let mut handle = rig.handle.clone();
+    let mut times = Vec::new();
+    for _ in 0..6 {
+        let opened = Instant::now();
+        // As the control loop does for `OpenEditor`.
+        assert!(rig.handle.editor(fx, true));
+        stream.hold(CLIENT, fx);
+        rig.until("the open editor", |_| {
+            (handle.live(fx, u64::MAX)).is_some_and(|(live, _)| live.editor == EditorState::Open)
+        });
+        let mut waiting = rig.ask(PluginRequest::Picture { fx, full: true });
+        let mut rgb = Vec::new();
+        let drawn_after = loop {
+            assert!(
+                opened.elapsed() < Duration::from_secs(10),
+                "no drawn picture"
+            );
+            rig.block();
+            let mut done = false;
+            for (_, id, response) in stream.take() {
+                if id != waiting {
+                    continue;
+                }
+                if let Response::Picture(picture) = response {
+                    let editor = picture.windows[0];
+                    let size = usize::from(editor.width) * usize::from(editor.height) * 3;
+                    rgb.resize(size, 0);
+                    paint(&mut rgb, &picture);
+                    done |= drawn(&rgb);
+                }
+                waiting = rig.ask(PluginRequest::Picture { fx, full: false });
+            }
+            if done {
+                break opened.elapsed();
+            }
+        };
+        times.push(drawn_after);
+        // As the control loop does for `CloseEditor`, and a page that goes.
+        assert!(rig.handle.editor(fx, false));
+        stream.release(fx);
+        let stopped = rig.ask(PluginRequest::StopPicture);
+        let _ = rig.answer(stopped);
+        rig.until("the closed editor", |_| {
+            (handle.live(fx, u64::MAX)).is_some_and(|(live, _)| live.editor == EditorState::Closed)
+        });
+        let pause = Instant::now();
+        while pause.elapsed() < Duration::from_millis(200) {
+            rig.block();
+        }
+    }
+    let after = rig.report();
+    eprintln!("from the open request to the first drawn picture: {times:?}");
+    assert_eq!(
+        (after.misses, after.fallbacks, after.replacements),
+        (start.misses, start.fallbacks, start.replacements),
+        "an editor that opened cost the rack blocks"
+    );
+    let first = times.remove(0);
+    times.sort();
+    assert!(
+        first < Duration::from_secs(1),
+        "the first open took {first:?}"
+    );
+    assert!(
+        times[times.len() / 2] < Duration::from_millis(300),
+        "later opens took {times:?}"
     );
 }

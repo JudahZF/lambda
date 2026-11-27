@@ -40,8 +40,8 @@ Other documents:
 External: `quanta-audio-io` (AUHAL on macOS, the JACK API on Linux),
 Tunnel (`tunnel-host`, `tunnel-device`, `tunnel-types`) and, on Linux,
 Superposition's plug-in crates (section 8.9). All are pinned git revisions
-on SSH remotes. Superposition is pinned at `d58ea36` on its branch `hidden-editor`
-(four commits on its `main`); the
+on SSH remotes. Superposition is pinned at `294ebee` on its branch `hidden-editor`
+(five commits on its `main`); the
 flake's Superposition input, which builds the plug-in helpers, must be at
 the same revision.
 
@@ -3318,9 +3318,11 @@ value and the state for the activation and send nothing.
 reads each parameter's live metadata from the running instance
 (`ParameterMetadata`): the flags that the scan does not have (hidden, list,
 bypass, read-only), the value and the plug-in's display text of it (without
-the unit). It spends at most 1 ms per pass on these reads
-(`METADATA_BUDGET`), so a plug-in with thousands of parameters takes a
-fraction of a second and never holds the thread. When every parameter was
+the unit). One read takes about 1.2 ms (M4 Pro, 64 frames at 96 kHz). It
+spends at most 1 ms per pass on these reads (`METADATA_BUDGET`), so it
+never holds the thread, and 25 ms (`OPEN_METADATA_BUDGET`) while an editor
+waits to open for them: a plug-in with 1,000 parameters takes about 3.5 s,
+or about 1.3 s when its editor waits. When every parameter was
 read, `RackHost::params` gives the live list instead of the scan's. After a
 value changes (a write, a state, or a change that the plug-in reports), the
 supervisor reads that parameter again: a written value at the next pass, a
@@ -3414,9 +3416,13 @@ pictures differs.
   tracking loop (`NSTextView`, `NSSlider`) gets a release in the event
   queue with each press, so a click works there but a drag does not.
   Plug-in views draw their own controls and follow drags. The relay says
-  hello on a worker's session only while a client watches a picture, and
-  hangs up when none does (the worker connects again within 1 s), so an
-  idle worker pictures nothing. A window ID is the macOS window number,
+  hello on a worker's session only while a client holds an open editor
+  (from its `OpenEditor` to a `CloseEditor`) or watches a picture, and
+  hangs up when none does, so an idle worker pictures nothing. The hello
+  comes with the open, so the worker pictures the window as soon as it is
+  there, before the client sees `Open` and asks for a picture. After a
+  hang-up the worker connects again at once (after a failed connection, or
+  one without a hello, in 1 s), so the next open is not held up. A window ID is the macOS window number,
   unique across workers. An editor whose picture stays one flat colour for
   2 s from its first picture is one that the stream cannot picture. The
   relay then asks
@@ -4733,6 +4739,25 @@ a unit file and a README; it needs the glibc version that the README names.
   editor of FETish were checked); the window refuses the toolkit's calls
   that order it in. The flat-picture rule (`EditorState::OnScreen`) stays
   for an editor that the window server does not picture either.
+- Streamed editors that open soon (27 November 2026, section 8.9,
+  "Streamed editors" and "Live state"; the owner: "loading the plugin window
+  could be faster", now that a plug-in's card opens its editor). With
+  `FETish` and `AGain`, from the open request to the first drawn picture at
+  a client: an open within 1 s of the last close of the same worker took
+  about 735 ms, as the worker connected again only 1 s after the relay hung
+  up; now about 60 ms (`AGain`) and 135 ms (`FETish`, of which about 75 ms
+  is the plug-in attaching its view). The first open after a worker start
+  took about 230 and 450 ms, now about 200 and 285 ms: the metadata reads
+  that an open waits for were one per 9 ms (the worker's loading thread
+  slept up to 8 ms before it saw a read), now one per 1.2 ms. The other
+  first-open costs are the process's first window (about 75 ms) and its
+  first screenshot (about 80 ms). The other choices: an open that does not
+  wait for the metadata (a window edit before the last read would not be
+  known, so a scene could miss it), a dropped first screenshot while the
+  plug-in attaches its view, and a listing of the shareable content when
+  the worker starts (each saved less than 10 ms); a picture of a window
+  made when the worker starts would save the first window and screenshot
+  but costs each worker a window; and keeping closed editors open.
 - Streamed editors that keep up (27 November 2026, section 8.9, "Streamed
   editors"; the owner's report: a FabFilter Pro-Q 4 editor felt slow). For
   a window of 1200 × 750 points that changes all the time, the worker gave

@@ -104,12 +104,12 @@ Dependencies outside this repository:
 - Superposition (Linux and macOS): `sp-rack-lane`, `sp-shared-memory`,
   `sp-shared-memory-os`, `sp-supervisor` and `sp-protocol`, and on Linux
   `sp-wine`, `sp-ivshmem` and `sp-vm-agent`, for plug-in racks and the
-  Windows plug-in VM, pinned to `d58ea36` on its branch `hidden-editor` (four commits on its
+  Windows plug-in VM, pinned to `294ebee` on its branch `hidden-editor` (five commits on its
   `main`, for hidden editor windows on macOS). The package ships
   its `sp-plugin-worker`, `sp-plugin-scanner` and, on Linux, the Wine bridge
   (`nix/plugin-helpers.nix`).
 - Tunnel is pinned to `473102d` on its `main`, and Superposition to
-  `d58ea36` on `hidden-editor`. The flake's Superposition input must be at the same
+  `294ebee` on `hidden-editor`. The flake's Superposition input must be at the same
   revision as the `sp-*` crates in `Cargo.toml`, because the package
   builds Superposition's plug-in helpers from it.
 

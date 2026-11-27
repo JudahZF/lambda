@@ -158,6 +158,13 @@ const LATENCY_CHANGED: u32 = 1 << 3;
 /// The most time that one pass spends on parameter metadata reads.
 const METADATA_BUDGET: Duration = Duration::from_millis(1);
 
+/// The most time that one pass spends on parameter metadata reads while an
+/// editor waits to open for them. One read takes about 1.2 ms (M4 Pro, a
+/// rack at 64 frames and 96 kHz): with [`METADATA_BUDGET`] a pass reads one
+/// parameter, so a plug-in with 1,000 parameters could open its editor only
+/// about 3.5 s after its worker starts; with this, about 1.3 s.
+const OPEN_METADATA_BUDGET: Duration = Duration::from_millis(25);
+
 /// How often the supervisor reads the parameter feedback of a rack.
 const FEEDBACK_POLL: Duration = Duration::from_millis(50);
 
@@ -886,7 +893,14 @@ impl Supervisor {
         for rack in &mut racks {
             self.service_rack(rack, now);
         }
-        let deadline = Instant::now() + METADATA_BUDGET;
+        let waiting = (racks.iter().flat_map(|rack| &rack.plugins))
+            .any(|plugin| plugin.want == Some(true) && !plugin.complete);
+        let budget = if waiting {
+            OPEN_METADATA_BUDGET
+        } else {
+            METADATA_BUDGET
+        };
+        let deadline = Instant::now() + budget;
         for rack in &mut racks {
             read_metadata(&self.shared, rack, deadline);
         }

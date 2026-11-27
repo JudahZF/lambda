@@ -1306,8 +1306,10 @@ impl Clients {
                     return None;
                 }
                 // A follower refuses the open above, so it takes no control.
-                if let Request::Plugin(PluginRequest::OpenEditor(fx)) = &body {
-                    self.editors.hold(id, *fx);
+                match &body {
+                    Request::Plugin(PluginRequest::OpenEditor(fx)) => self.editors.hold(id, *fx),
+                    Request::Plugin(PluginRequest::CloseEditor(fx)) => self.editors.release(*fx),
+                    _ => {}
                 }
                 if let Request::Subscribe(subscribe) = &body {
                     if subscribe.midi {
