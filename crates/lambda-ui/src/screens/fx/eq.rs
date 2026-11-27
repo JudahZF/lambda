@@ -1,38 +1,41 @@
-//! The EQ view, for the EQ family: the whole response over each band's own
-//! response, a handle for each band, and the analyser behind them.
+//! The EQ view, for the EQ family, in the layout of a console's PEQ
+//! screen: the response on top, with a node and a fill in each band's
+//! colour, and under it one block per band, in the same colour, all in view
+//! at once ([`blocks`](super::blocks)).
 //!
 //! A band is the parameter group with the band's index (`Band 2`, or the
 //! console EQ's `Low`); a kind with one band has its parameters in the
 //! whole kind. In a band, the frequency is its continuous Hz parameter or
 //! its choice of frequencies (labels in Hz), the gain its `gain_db`
 //! parameter (or its only dB parameter), the Q its `q` parameter, and
-//! in/out its `enabled` parameter.
+//! in/out its `enabled` parameter (the block's In switch).
 //!
-//! The graph takes the room that the controls leave, with the meters
-//! beside it. A band's node drags: across is the frequency, up and down
-//! the gain (a band with no gain, such as a high-pass, moves across only).
-//! The wheel over a node, an Alt drag up and down, or two fingers on the
-//! graph set the Q. Shift drags finely; a double click resets the band
+//! The graph takes the room that the blocks leave, with the meters beside
+//! it. A band's node drags: across is the frequency, up and down the gain
+//! (a band with no gain, such as a high-pass, moves across only). The
+//! wheel over a node, an Alt drag up and down, or two fingers on the graph
+//! set the Q. Shift drags finely; a double click resets the band
 //! (frequency, gain and Q), and Ctrl or Cmd and a click resets the
-//! frequency and the gain. A click selects the band: its controls (the
-//! band choice, shape, frequency, gain, Q, on, and a dynamic EQ's dynamics)
-//! are one strip under the graph, and the other bands show on the graph
-//! only.
+//! frequency and the gain. A click on a node or on a block selects the
+//! band; a pointer over one lights the other. The console EQ has a
+//! hardware face in place of the blocks ([`face`](super::face)).
 
 use std::sync::Arc;
 
-use egui::{Align2, Id, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use egui::{Align2, Color32, Id, Mesh, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2};
 use lambda_dsp::{ParamGroup, Response};
 use lambda_model::{FxId, FxInstance, FxKind, ParamDesc, ParamId, ParamKind, SampleRate, Unit};
 use lambda_protocol::{FxSide, SpectrumTap, spectrum_band_hz};
 
+use super::blocks::{self, Block, Switch};
 use super::{
-    Controls, Group, ROW_GAP, STACK, beside_meters, curve_key, drag_by, drag_set_all, find, flow,
-    flow_height, groups, in_group, keep_graph, meter_column, meter_width, modifiers, part_group,
-    rate, reset, select_part, selected_part, value_of, values,
+    Controls, ROW_GAP, STACK, beside_meters, curve_key, drag_by, drag_set_all, face, find, groups,
+    in_group, keep_graph, meter_column, meter_width, modifiers, part_group, rate, reset,
+    select_part, selected_part, value_of, values,
 };
 use crate::app::Cx;
-use crate::theme::graph::{Axis, FREQ_MARKS, Graph, HANDLE, HandleLook, paint_handle};
+use crate::theme::graph::{Axis, FREQ_MARKS, Graph, HANDLE};
+use crate::theme::value_box;
 use crate::theme::widgets::paint_text;
 use crate::theme::{Role, Token, space};
 
@@ -51,8 +54,11 @@ const GAIN_MARKS: [(f32, &str); 7] = [
     (12.0, "+12"),
     (18.0, "+18"),
 ];
-/// The lowest graph: under it the controls would not show.
+/// The lowest graph: under it the blocks would not show.
 const LEAST: f32 = 100.0;
+/// The share of the fill under a band's part of the curve: a band, the
+/// selected band.
+const FILL: (f32, f32) = (0.22, 0.42);
 /// The level axis of the analyser, in dB: a full-scale sine reads 0.
 pub(super) const ANALYSER: Axis = Axis::linear(-90.0, 0.0);
 /// The half width of an analyser band, as a frequency ratio.
@@ -210,12 +216,16 @@ fn frequency_choices(desc: &ParamDesc) -> Option<&'static [&'static str]> {
         .then_some(labels)
 }
 
-/// The EQ view of a running instance: the graph and the meters, then the
-/// selected band's strip.
+/// The EQ view of a running instance: the graph and the meters, then a
+/// block for each band (or the console EQ's face).
 pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool) {
     let rate = rate(cx);
     let values = values(ui, fx);
-    let controls = Controls::new(ui, fx, &values, editable);
+    let controls = Controls {
+        fx,
+        values: &values,
+        editable,
+    };
     let Some(curves) = cached(ui, fx.id, fx.kind, &values, rate) else {
         let groups = groups(fx.kind.params().iter(), None);
         beside_meters(ui, cx, &controls, &groups, &[]);
@@ -226,30 +236,46 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
         .map(|band| Band::of(fx.kind, band, count))
         .collect();
     let selected = selected_part(ui, fx.id, count);
-    let strip = band_strip(fx.kind, &bands, selected);
     let width = ui.available_width();
     let meters = meter_width(ui, fx);
     let look = (&curves, bands.as_slice(), values.as_slice(), rate);
-    // A phone: the graph across, the band strip, then the meters.
+    let console = fx.kind == FxKind::ConsoleEq;
+    let blocks = if console {
+        Vec::new()
+    } else {
+        band_blocks(fx.kind, &bands)
+    };
+    let layout = blocks::layout(ui, &blocks, width, ui.available_height() * 0.45);
+    let under = if console {
+        face::console_height(ui, width)
+    } else {
+        layout.height
+    };
+    // A phone: the graph across, the blocks, then the meters.
     if width < STACK {
         let height = (width * 0.6).clamp(LEAST, 240.0);
         let selected = graph_part(ui, cx, fx, look, selected, editable, height);
         ui.add_space(ROW_GAP);
-        let strip = band_strip(fx.kind, &bands, selected);
-        flow(ui, cx, &controls, &strip);
+        under_graph(
+            ui,
+            cx,
+            &controls,
+            (&blocks, &layout, under),
+            (selected, width, &bands),
+        );
         ui.add_space(ROW_GAP);
         let (rect, _) = ui.allocate_exact_size(Vec2::new(meters, 150.0), Sense::hover());
         meter_column(ui, cx, &controls, rect);
         return;
     }
     let graph_width = width - meters - space::S16;
-    let room = ui.available_height() - flow_height(ui, &controls, &strip, width) - ROW_GAP;
-    // A tablet's card is short: the graph gives way to the band's strip.
+    let room = ui.available_height() - under - ROW_GAP;
+    // A tablet's card is short: the graph gives way to the blocks.
     let least = match crate::theme::Density::of(ui.ctx()) {
         crate::theme::Density::Mouse => LEAST,
         crate::theme::Density::Touch => 90.0,
     };
-    let height = room.clamp(least, (graph_width * 0.45).clamp(least, 480.0));
+    let height = room.clamp(least, (graph_width * 0.5).clamp(least, 600.0));
     let selected = ui
         .horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
@@ -266,39 +292,95 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
         })
         .inner;
     ui.add_space(ROW_GAP);
-    let strip = band_strip(fx.kind, &bands, selected);
-    flow(ui, cx, &controls, &strip);
+    under_graph(
+        ui,
+        cx,
+        &controls,
+        (&blocks, &layout, under),
+        (selected, width, &bands),
+    );
 }
 
-/// The strip of controls under the graph: the selected band's controls,
-/// then those of every band; a kind with one band has all its controls.
-fn band_strip(kind: FxKind, bands: &[Band], selected: usize) -> Vec<Group> {
-    if bands.len() < 2 {
-        return groups(kind.params().iter(), None);
+/// What goes under the graph: the blocks, or the console EQ's face.
+#[allow(clippy::type_complexity, reason = "the blocks and their layout")]
+fn under_graph(
+    ui: &mut Ui,
+    cx: &mut Cx<'_>,
+    controls: &Controls<'_>,
+    (blocks, layout, height): (&[Block], &blocks::Layout, f32),
+    (selected, width, bands): (usize, f32, &[Band]),
+) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    if controls.fx.kind == FxKind::ConsoleEq {
+        let colours: Vec<_> = (0..bands.len())
+            .map(|band| band_colour(controls.fx.kind, bands, band))
+            .collect();
+        face::console(ui, cx, controls, rect, &colours);
+    } else {
+        blocks::show(ui, cx, controls, blocks, (rect.min, layout), Some(selected));
     }
-    let group = bands[selected].group;
-    let mut strip = groups(in_group(kind, group), group);
-    // A dynamic EQ's band: its dynamics (from the threshold on) are a
-    // group of their own beside the band's filter.
-    let split = strip.iter().enumerate().find_map(|(index, group)| {
-        let at = group
-            .cells
-            .iter()
-            .position(|cell| cell.key.ends_with("threshold_db"))?;
-        (at > 0).then_some((index, at))
-    });
-    if let Some((index, at)) = split {
-        let dynamics = strip[index].cells.split_off(at);
-        strip.insert(
-            index + 1,
-            Group {
-                title: None,
-                cells: dynamics,
-            },
-        );
+}
+
+/// The colour of band `band` of `kind`: a high-pass or low-pass band has the
+/// filter colour, the others the band colours in order.
+pub(super) fn band_colour(kind: FxKind, bands: &[Band], band: usize) -> egui::Color32 {
+    let filter = kind == FxKind::HpLp
+        || bands
+            .get(band)
+            .and_then(|band| band.group)
+            .is_some_and(|group| group.name == "High-pass");
+    if filter {
+        value_box::FILTER
+    } else {
+        // The filter bands do not take a band colour.
+        let before = (0..band)
+            .filter(|at| band_colour_is_filter(kind, bands, *at))
+            .count();
+        value_box::band(band - before)
     }
-    strip.extend(groups(in_group(kind, None), None));
-    strip
+}
+
+/// True for a band of `kind` that is a cutting filter.
+fn band_colour_is_filter(kind: FxKind, bands: &[Band], band: usize) -> bool {
+    kind == FxKind::HpLp
+        || bands
+            .get(band)
+            .and_then(|band| band.group)
+            .is_some_and(|group| group.name == "High-pass")
+}
+
+/// The blocks of an EQ: one per band, in its colour, with its In switch
+/// and its controls (the shape first, then the frequency, gain and Q, then
+/// a dynamic band's dynamics), and a block for the controls of every band.
+fn band_blocks(kind: FxKind, bands: &[Band]) -> Vec<Block> {
+    let title = |band: &Band| match band.group {
+        Some(group) => group.name,
+        None if kind == FxKind::HpLp => "Filter",
+        None => "Band",
+    };
+    let mut blocks: Vec<Block> = (bands.iter().enumerate())
+        .map(|(index, band)| {
+            let switch = band.enabled.map(|enabled| (enabled, Switch::In));
+            let cells: Vec<_> = in_group(kind, band.group)
+                .filter(|desc| Some(desc.id) != band.enabled.map(|enabled| enabled.id))
+                .collect();
+            Block {
+                title: title(band).into(),
+                colour: Some(band_colour(kind, bands, index)),
+                part: Some(index),
+                switch,
+                cells,
+                change: band.change,
+            }
+        })
+        .collect();
+    if bands.len() > 1 {
+        let shared: Vec<_> = in_group(kind, None).collect();
+        if !shared.is_empty() {
+            blocks.push(Block::section("Output", shared));
+        }
+    }
+    blocks
 }
 
 /// The graph, `height` high, with its curves and handles. Returns the
@@ -331,17 +413,21 @@ fn graph_part(
             .map(|(index, db)| (point_place(index), GAIN.fraction(*db)))
             .collect::<Vec<_>>()
     };
+    let colours: Vec<Color32> = (0..count)
+        .map(|band| band_colour(fx.kind, bands, band))
+        .collect();
+    let lit = blocks::hovered(ui, fx.id);
+    ui.painter().with_clip_rect(graph.rect).add(fills(
+        ui,
+        fx.id,
+        curves,
+        &graph,
+        (&colours, selected),
+    ));
     for (band, points) in curves.bands.iter().enumerate() {
-        let token = if band == selected && count > 1 {
-            Token::Accent
-        } else {
-            Token::Faint
-        };
-        graph.paint_curve(
-            ui,
-            curve(points).into_iter(),
-            Stroke::new(1.0, token.color()),
-        );
+        let strong = band == selected || Some(band) == lit;
+        let colour = colours[band].gamma_multiply(if strong { 1.0 } else { 0.55 });
+        graph.paint_curve(ui, curve(points).into_iter(), Stroke::new(1.0, colour));
     }
     if let Some(full) = &curves.full_range {
         graph.paint_curve(ui, curve(full).into_iter(), Token::Dim.hairline());
@@ -384,7 +470,7 @@ fn graph_part(
             values,
             index,
             band,
-            selected: index == selected && count > 1,
+            look: (colours[index], index == selected, Some(index) == lit),
             editable,
             rate,
         };
@@ -570,7 +656,9 @@ struct BandHandle<'a> {
     values: &'a [(ParamId, f32)],
     index: usize,
     band: &'a Band,
-    selected: bool,
+    /// The band's colour, whether it is selected, and whether its block
+    /// has the pointer.
+    look: (Color32, bool, bool),
     editable: bool,
     rate: SampleRate,
 }
@@ -578,6 +666,10 @@ struct BandHandle<'a> {
 impl BandHandle<'_> {
     /// Draws the handle and acts on its drag. Returns true when the
     /// operator selects the band.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one node: its look, its drag, its wheel and its pinch"
+    )]
     fn show(&self, ui: &Ui, cx: &mut Cx<'_>) -> bool {
         let Self {
             fx,
@@ -620,15 +712,19 @@ impl BandHandle<'_> {
         if response.drag_started() {
             ui.data_mut(|data| data.remove::<f32>(self.choice_id()));
         }
-        let look = if self.selected {
-            HandleLook::Selected
-        } else if band.out(values) || !self.editable {
-            HandleLook::Out
-        } else {
-            HandleLook::On
-        };
-        let label = (self.index + 1).to_string();
-        paint_handle(ui, center, &label, look, response.hovered());
+        let (colour, selected, lit) = self.look;
+        let out = band.out(values) || !self.editable;
+        let hovered = response.hovered() || response.dragged();
+        if hovered {
+            blocks::hover(ui, fx.id, self.index);
+        }
+        paint_node(
+            ui,
+            center,
+            &(self.index + 1).to_string(),
+            colour,
+            (selected, out, hovered || lit),
+        );
         if !self.editable {
             return response.clicked();
         }
@@ -640,7 +736,7 @@ impl BandHandle<'_> {
         if let Some(pinch) = pinch {
             if let Some(q) = band
                 .q
-                .filter(|_| self.selected && (pinch.zoom_delta - 1.0).abs() > f32::EPSILON)
+                .filter(|_| selected && (pinch.zoom_delta - 1.0).abs() > f32::EPSILON)
             {
                 drag_by(ui, cx, fx.id, values, q, -pinch.zoom_delta.ln() / 2.0);
             }
@@ -721,4 +817,82 @@ impl BandHandle<'_> {
     fn choice_id(&self) -> Id {
         Id::new(("fx-eq-choice", self.fx.id, self.index))
     }
+}
+
+/// A band's node at `center` in `colour` with its `label`: filled when its
+/// band is in, a ring when it is out; larger with a light ring when
+/// selected; a wider ring when the pointer is on it or on its block.
+fn paint_node(
+    ui: &Ui,
+    center: Pos2,
+    label: &str,
+    colour: Color32,
+    (selected, out, lit): (bool, bool, bool),
+) {
+    let painter = ui.painter();
+    let radius = if selected { HANDLE + 2.0 } else { HANDLE };
+    if out {
+        painter.circle_filled(center, radius, Token::Surface.color());
+        painter.circle_stroke(center, radius, Stroke::new(1.0, colour.gamma_multiply(0.6)));
+    } else {
+        painter.circle_filled(center, radius, colour);
+    }
+    if selected || lit {
+        let ring = if selected {
+            Token::Text.color()
+        } else {
+            colour
+        };
+        painter.circle_stroke(
+            center,
+            radius + 2.0,
+            Stroke::new(if selected { 2.0 } else { 1.5 }, ring),
+        );
+    }
+    let ink = if out { colour } else { Token::Base.color() };
+    let words =
+        crate::theme::widgets::galley(ui, label, Role::MonoSmall, Token::Text, radius * 2.0);
+    let at = Align2::CENTER_CENTER.anchor_size(center, words.size()).min;
+    painter.galley(at, words, ink);
+}
+
+/// The fills under each band's part of the curve, between its own
+/// response and 0 dB, in its colour; the selected band's stronger. Cached
+/// as one mesh while the curves, the graph and the selection stay.
+fn fills(
+    ui: &Ui,
+    fx: FxId,
+    curves: &Curves,
+    graph: &Graph,
+    (colours, selected): (&[Color32], usize),
+) -> Shape {
+    type Cached = ((u64, Rect, usize, Vec<Color32>), Arc<Mesh>);
+    let id = Id::new(("fx-eq-fills", fx));
+    let key = (curves.key, graph.rect, selected, colours.to_vec());
+    if let Some((_, mesh)) = ui
+        .data(|data| data.get_temp::<Cached>(id))
+        .filter(|(at, _)| *at == key)
+    {
+        return Shape::Mesh(mesh);
+    }
+    let mut mesh = Mesh::default();
+    let zero = graph.at(0.0, GAIN.fraction(0.0)).y;
+    let clamp = |y: f32| y.clamp(graph.rect.top(), graph.rect.bottom());
+    for (band, points) in curves.bands.iter().enumerate() {
+        let share = if band == selected { FILL.1 } else { FILL.0 };
+        let colour = colours[band].gamma_multiply(share);
+        for (index, db) in points.iter().enumerate() {
+            let at = graph.at(point_place(index), GAIN.fraction(*db));
+            let base = u32::try_from(mesh.vertices.len()).unwrap_or(u32::MAX);
+            mesh.colored_vertex(Pos2::new(at.x, clamp(at.y)), colour);
+            mesh.colored_vertex(Pos2::new(at.x, zero), colour);
+            if index > 0 {
+                mesh.add_triangle(base - 2, base - 1, base);
+                mesh.add_triangle(base - 1, base, base + 1);
+            }
+        }
+    }
+    let mesh = Arc::new(mesh);
+    ui.data_mut(|data| data.insert_temp::<Cached>(id, (key, Arc::clone(&mesh))));
+    Shape::Mesh(mesh)
 }

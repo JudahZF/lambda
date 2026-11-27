@@ -1,9 +1,13 @@
-//! The dynamics view: the transfer curve (output level against detector
-//! level) as large as the room allows, with the unity line, the threshold
-//! as a line across the graph, the knee as a band around it, handles for
-//! the threshold and the depth, and the detector level as a moving dot.
-//! The input, gain reduction and output meters stand beside it, and the
-//! controls at its side. States read in words in the graph's corner: a
+//! The dynamics view, in the layout of a console's dynamics screen: in one
+//! row, the transfer curve (output level against detector level) with the
+//! unity line, the threshold as a line across the graph, the knee as a
+//! band around it, handles for the threshold and the depth, and the
+//! detector level as a moving dot; then the input, gain reduction and
+//! output meters; then the controls in blocks ([`blocks`](super::blocks)):
+//! the modes, the levels (threshold, ratio, knee, range), the times, the
+//! output (make-up, mix) and the key filter. The character compressor has
+//! a hardware face in place of the curve and the blocks
+//! ([`face`](super::face)). States read in words in the graph's corner: a
 //! gate's `Open` or `Closed`, the detector level, a limiter's detected
 //! peak. The transient shaper has no static curve: it gets the meters and
 //! the controls.
@@ -32,9 +36,10 @@ use lambda_model::{
     StripRef,
 };
 
+use super::blocks::{self, Block};
 use super::history::{self, Sample};
 use super::{
-    Controls, STACK, beside_meters, curve_key, drag_by, drag_set, find, flow, flow_height, groups,
+    Controls, STACK, beside_meters, curve_key, drag_by, drag_set, face, find, function, groups,
     highest, in_group, keep_graph, level_text, meter_column, meter_width, modifiers, rate,
     reduction, reset, value_of, values,
 };
@@ -140,6 +145,10 @@ pub(super) fn cached(
 /// The dynamics view of a running instance: the curve and its meters at
 /// the left, the controls at the right, the curve as large as the room
 /// that the controls leave. On a phone the controls go under the curve.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one view: its states, history, curve, meters and blocks"
+)]
 pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool) {
     let values = values(ui, fx);
     let meter = |key: &str| {
@@ -161,7 +170,11 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
     if let Some((name, db)) = detected_peak(fx, &values, meter("detected_peak_db")) {
         words.push((Token::Warn, format!("{name} {}", level_text(db))));
     }
-    let controls = Controls::new(ui, fx, &values, editable);
+    let controls = Controls {
+        fx,
+        values: &values,
+        editable,
+    };
     let groups = groups(fx.kind.params().iter(), None);
     let levels = cx.mirror.fx_levels(fx.id);
     let samples = history::record(
@@ -178,6 +191,10 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
             open: meter("open").map(|open| open >= 0.5),
         },
     );
+    if fx.kind == FxKind::CharacterCompressor {
+        character_view(ui, cx, &controls);
+        return;
+    }
     let Some(curve) = cached(ui, (fx.id, 0), fx.kind, 0, &values, rate(cx)) else {
         beside_meters(ui, cx, &controls, &groups, &words);
         return;
@@ -192,6 +209,7 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
         editable,
         history: (&samples, cx.now),
     };
+    let blocks = control_blocks(fx.kind);
     let width = ui.available_width();
     let meters = meter_width(ui, fx);
     if width < STACK {
@@ -204,34 +222,104 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
             meter_column(ui, cx, &controls, rect);
         });
         ui.add_space(space::S12);
-        flow(ui, cx, &controls, &groups);
+        let layout = blocks::layout(ui, &blocks, width, f32::INFINITY);
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, layout.height), Sense::hover());
+        blocks::show(ui, cx, &controls, &blocks, (rect.min, &layout), None);
         return;
     }
-    // The largest curve that leaves the controls room to show whole.
+    // The largest curve that leaves the blocks room beside it.
     let room = ui.available_height();
-    let controls_width = |side: f32| width - side - meters - space::S16 * 2.0;
-    let mut side = (width * 0.45).min(room).clamp(LEAST, MOST);
-    while side > LEAST && flow_height(ui, &controls, &groups, controls_width(side)) > room {
+    let blocks_width = |side: f32| width - side - meters - space::S16 * 2.0;
+    let mut side = (width * 0.4).min(room).clamp(LEAST, MOST);
+    while side > LEAST && blocks::layout(ui, &blocks, blocks_width(side), room).height > room {
         side -= 10.0;
+    }
+    let beside = blocks::layout(ui, &blocks, blocks_width(side), room);
+    if beside.height > room {
+        // A short card (a tablet): the blocks go under the curve, across.
+        let under = blocks::layout(ui, &blocks, width, room / 2.0);
+        let side = (room - under.height - space::S12).clamp(LEAST * 0.8, MOST);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            graph.show(ui, cx, side, &words);
+            ui.add_space(space::S16);
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(meters, side), Sense::hover());
+            meter_column(ui, cx, &controls, rect);
+        });
+        ui.add_space(space::S12);
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, under.height), Sense::hover());
+        blocks::show(ui, cx, &controls, &blocks, (rect.min, &under), None);
+        return;
     }
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        ui.vertical(|ui| {
-            ui.set_width(side + space::S16 + meters);
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                graph.show(ui, cx, side, &words);
-                ui.add_space(space::S16);
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(meters, side), Sense::hover());
-                meter_column(ui, cx, &controls, rect);
-            });
-        });
+        graph.show(ui, cx, side, &words);
         ui.add_space(space::S16);
-        ui.vertical(|ui| {
-            ui.set_width(controls_width(side));
-            flow(ui, cx, &controls, &groups);
-        });
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(meters, side), Sense::hover());
+        meter_column(ui, cx, &controls, rect);
+        ui.add_space(space::S16);
+        let (rect, _) =
+            ui.allocate_exact_size(Vec2::new(blocks_width(side), beside.height), Sense::hover());
+        blocks::show(ui, cx, &controls, &blocks, (rect.min, &beside), None);
     });
+}
+
+/// The blocks of a dynamics kind, in the order of their function: the
+/// modes, the levels, the times, the output, the filters, then each part
+/// of the kind's catalogue (such as `Key filter`) under its name.
+fn control_blocks(kind: FxKind) -> Vec<Block> {
+    let mut keyed: Vec<(u16, Block)> = Vec::new();
+    for desc in kind.params() {
+        let (order, title) = function(desc, None);
+        if let Some((_, block)) = keyed.iter_mut().find(|(key, _)| *key == order) {
+            block.cells.push(desc);
+        } else {
+            let title = title.unwrap_or(match order {
+                0 => "Mode",
+                1 => "Level",
+                2 => "Time",
+                3 => "Output",
+                _ => "Filter",
+            });
+            keyed.push((order, Block::section(title, vec![desc])));
+        }
+    }
+    keyed.sort_by_key(|(order, _)| *order);
+    // A block of one choice takes the choice's name (`Type`, `Detect`).
+    for (order, block) in &mut keyed {
+        if let ([desc], 0) = (block.cells.as_slice(), *order) {
+            block.title = super::control_name(desc);
+        }
+    }
+    keyed.into_iter().map(|(_, block)| block).collect()
+}
+
+/// The character compressor's view: its model's face, and the meters at
+/// its right.
+fn character_view(ui: &mut Ui, cx: &mut Cx<'_>, controls: &Controls<'_>) {
+    let width = ui.available_width();
+    let meters = meter_width(ui, controls.fx);
+    let face_width = if width < STACK {
+        width
+    } else {
+        width - meters - space::S16
+    };
+    let height = face::character_height(ui, controls, face_width);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(face_width, height), Sense::hover());
+        face::character(ui, cx, controls, rect);
+        if width >= STACK {
+            ui.add_space(space::S16);
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(meters, height), Sense::hover());
+            meter_column(ui, cx, controls, rect);
+        }
+    });
+    if width < STACK {
+        ui.add_space(space::S12);
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(meters, 150.0), Sense::hover());
+        meter_column(ui, cx, controls, rect);
+    }
 }
 
 /// Words on a graph at `at`, over a box of the graph's base colour so a

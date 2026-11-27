@@ -1,9 +1,12 @@
-//! The multiband view: the bands as regions of the frequency axis, split
+//! The multiband view, in the layout of a console's multiband screen: on
+//! top, the bands as regions of the frequency axis in their colours, split
 //! at the crossovers, each with its gain change from the detail meters as
 //! a bar from the top; beside it the selected band's transfer curve (as in
-//! the dynamics view) and the meters; under them the band's controls and
-//! those of every band in one strip. A crossover line drags across. A
-//! click on a region (or the band choice) selects the band.
+//! the dynamics view) and the meters. Under them one block per band in its
+//! colour ([`blocks`](super::blocks)), all in view, each with its Bypass
+//! switch, its controls and its gain change as a bar; then a block of the
+//! crossovers, the knee and the output. A crossover line drags across. A
+//! click on a region or a block selects the band.
 //!
 //! The crossovers are the whole kind's Hz parameters, in parameter order,
 //! as `Transfer::crossovers_hz` lists them: n crossovers split n + 1
@@ -12,14 +15,15 @@
 use egui::{Align2, Id, Pos2, Rect, Sense, Ui, Vec2};
 use lambda_model::{FxInstance, ParamDesc, ParamKind, Unit};
 
+use super::blocks::{self, Block, Switch};
 use super::dynamics::{self, TransferGraph};
 use super::{
-    Controls, ROW_GAP, STACK, drag_set, flow, flow_height, groups, in_group, keep_graph,
-    meter_column, meter_width, modifiers, part_group, rate, reset, select_part, selected_part,
-    value_of, values,
+    Controls, ROW_GAP, STACK, drag_set, in_group, keep_graph, meter_column, meter_width, modifiers,
+    part_group, rate, reset, select_part, selected_part, value_of, values,
 };
 use crate::app::Cx;
 use crate::theme::graph::{Axis, FREQ_MARKS, Graph, HANDLE, HandleLook, paint_handle};
+use crate::theme::value_box;
 use crate::theme::widgets::paint_text;
 use crate::theme::{LINE, Role, Token, space};
 
@@ -34,15 +38,18 @@ const GRAPH: (f32, f32) = (140.0, 300.0);
 /// The multiband view of a running instance.
 pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool) {
     let values = values(ui, fx);
-    let controls = Controls::new(ui, fx, &values, editable);
+    let controls = Controls {
+        fx,
+        values: &values,
+        editable,
+    };
     let crossovers: Vec<&ParamDesc> = in_group(fx.kind, None)
         .filter(|desc| desc.unit == Unit::Hz && desc.kind == ParamKind::Continuous)
         .collect();
     let count = crossovers.len() + 1;
     let selected = selected_part(ui, fx.id, count);
     let group = part_group(fx.kind, selected, count);
-    let mut strip = groups(in_group(fx.kind, group), group);
-    strip.extend(groups(in_group(fx.kind, None), None));
+    let blocks = band_blocks(fx.kind, count);
     let curve = dynamics::cached(ui, (fx.id, 1), fx.kind, selected, &values, rate(cx));
     let graph = curve.as_ref().map(|curve| TransferGraph {
         fx,
@@ -56,7 +63,8 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
     });
     let width = ui.available_width();
     let meters = meter_width(ui, fx);
-    // A phone: the map across, the band's curve, the controls, the meters.
+    let layout = blocks::layout(ui, &blocks, width, ui.available_height() * 0.5);
+    // A phone: the map across, the band's curve, the blocks, the meters.
     if width < STACK {
         let (rect, _) = ui.allocate_exact_size(Vec2::new(width, MAP.0), Sense::hover());
         if let Some(band) = band_map(ui, cx, fx, &values, &crossovers, rect, (selected, editable)) {
@@ -67,15 +75,23 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
             graph.show(ui, cx, (width * 0.7).clamp(GRAPH.0, GRAPH.1), &[]);
             ui.add_space(ROW_GAP);
         }
-        flow(ui, cx, &controls, &strip);
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, layout.height), Sense::hover());
+        blocks::show(
+            ui,
+            cx,
+            &controls,
+            &blocks,
+            (rect.min, &layout),
+            Some(selected),
+        );
         ui.add_space(ROW_GAP);
         let (rect, _) = ui.allocate_exact_size(Vec2::new(meters, 150.0), Sense::hover());
         meter_column(ui, cx, &controls, rect);
         return;
     }
     // The map, the band's curve and the meters side by side as high as the
-    // controls under them leave.
-    let room = ui.available_height() - flow_height(ui, &controls, &strip, width) - ROW_GAP;
+    // blocks under them leave.
+    let room = ui.available_height() - layout.height - ROW_GAP;
     let height = room.clamp(MAP.0, MAP.1);
     let side = if graph.is_some() { height } else { 0.0 };
     ui.horizontal_top(|ui| {
@@ -94,7 +110,46 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
         meter_column(ui, cx, &controls, rect);
     });
     ui.add_space(ROW_GAP);
-    flow(ui, cx, &controls, &strip);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, layout.height), Sense::hover());
+    blocks::show(
+        ui,
+        cx,
+        &controls,
+        &blocks,
+        (rect.min, &layout),
+        Some(selected),
+    );
+}
+
+/// The blocks of a multiband kind: one per band in its colour, with its
+/// Bypass switch, its controls and its gain change bar, then the controls
+/// of every band (the crossovers, the knee, the output).
+fn band_blocks(kind: lambda_model::FxKind, count: usize) -> Vec<Block> {
+    let mut blocks: Vec<Block> = (0..count)
+        .map(|band| {
+            let group = part_group(kind, band, count);
+            let bypass = in_group(kind, group).find(|desc| desc.key.ends_with("bypass"));
+            let change = kind
+                .meters()
+                .iter()
+                .find(|meter| {
+                    group.is_some() && meter.group == group && meter.key.ends_with("change_db")
+                })
+                .map(|meter| meter.id.0);
+            Block {
+                title: group.map_or("Band", |group| group.name).into(),
+                colour: Some(value_box::band(band)),
+                part: Some(band),
+                switch: bypass.map(|desc| (desc, Switch::Bypass)),
+                cells: in_group(kind, group)
+                    .filter(|desc| Some(desc.id) != bypass.map(|bypass| bypass.id))
+                    .collect(),
+                change,
+            }
+        })
+        .collect();
+    blocks.push(Block::section("Crossovers", in_group(kind, None).collect()));
+    blocks
 }
 
 /// The band map in `rect`: the regions of the bands, split at the
@@ -165,10 +220,29 @@ fn region_ui(
         Sense::click(),
     );
     let painter = ui.painter();
+    let colour = value_box::band(band);
+    let lit = response.hovered() || blocks::hovered(ui, fx.id) == Some(band);
+    if response.hovered() {
+        blocks::hover(ui, fx.id, band);
+    }
+    let share = if selected {
+        0.28
+    } else if lit {
+        0.2
+    } else {
+        0.12
+    };
+    painter.rect_filled(
+        region.shrink2(Vec2::new(1.0, 0.0)),
+        0.0,
+        colour.gamma_multiply(share),
+    );
     if selected {
-        painter.rect_filled(region, 0.0, Token::Accent.color().gamma_multiply(0.12));
-    } else if response.hovered() {
-        painter.rect_filled(region, 0.0, Token::HoverFill.color());
+        painter.hline(
+            region.x_range(),
+            region.bottom() - 1.5,
+            egui::Stroke::new(3.0, colour),
+        );
     }
     let group = part_group(fx.kind, band, count);
     let name = group.map_or("Band", |group| group.name);
@@ -178,7 +252,7 @@ fn region_ui(
         Align2::LEFT_TOP,
         name,
         Role::Label,
-        if selected { Token::Text } else { Token::Dim },
+        Token::Text,
         (region.width() - space::S8).max(0.0),
     );
     let change = fx
@@ -187,7 +261,7 @@ fn region_ui(
         .iter()
         .find(|meter| group.is_some() && meter.group == group && meter.key.ends_with("change_db"))
         .and_then(|meter| cx.mirror.fx_levels(fx.id)?.value(meter.id.0, cx.now));
-    if let Some(db) = change {
+    if let Some(db) = change.map(|db| if db.abs() < 0.05 { 0.0 } else { db }) {
         let bar = Rect::from_min_max(
             Pos2::new(region.center().x - 6.0, graph.point(Axis::FREQ.min, 0.0).y),
             Pos2::new(
@@ -195,7 +269,7 @@ fn region_ui(
                 graph.point(Axis::FREQ.min, db.clamp(CHANGE.min, 0.0)).y,
             ),
         );
-        painter.rect_filled(bar, 0.0, Token::Warn.color());
+        painter.rect_filled(bar, 0.0, colour);
         paint_text(
             ui,
             region.left_top() + Vec2::new(space::S6, space::S4 + LINE),

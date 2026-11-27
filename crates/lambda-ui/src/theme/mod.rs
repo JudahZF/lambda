@@ -11,7 +11,10 @@
 //! Every colour, size and font of the UI resolves through this module.
 
 pub mod graph;
+pub mod hardware;
+pub mod knob;
 pub mod rotary;
+pub mod value_box;
 pub mod widgets;
 
 use std::sync::Arc;

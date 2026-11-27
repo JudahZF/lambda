@@ -352,6 +352,51 @@ fn added(rig: &mut Rig, kind: FxKind) -> bool {
     true
 }
 
+/// Sets parameters of the first FX of `kind` in the show, by key.
+fn set_params(rig: &mut Rig, kind: FxKind, sets: &[(&str, f32)]) {
+    let show = rig.fake.show();
+    let snare = show.strip(StripRef::Channel(rig.ids.snare)).ok();
+    let on_snare =
+        |id: lambda_model::FxId| snare.is_some_and(|strip| strip.inserts().contains(&Some(id)));
+    let Some(fx) = (show.fx.iter()).find(|fx| fx.kind == kind && on_snare(fx.id)) else {
+        return;
+    };
+    let sets = (sets.iter())
+        .filter_map(|(key, value)| {
+            let desc = kind.params().iter().find(|desc| desc.key == *key)?;
+            Some(lambda_model::ParamSet {
+                target: lambda_model::ParamRef::Fx(fx.id, desc.id),
+                value: lambda_model::ParamValue::Number(*value),
+                ramp: None,
+            })
+        })
+        .collect();
+    rig.fake.commit(lambda_model::Change::Sets(sets));
+}
+
+/// Puts a new character compressor in the Snare's fourth insert with its
+/// model at `model` (the index of the `model` choice), and opens it.
+fn character(rig: &mut Rig, model: u8) -> bool {
+    if !added(rig, FxKind::CharacterCompressor) {
+        return false;
+    }
+    let show = rig.fake.show();
+    let Some(fx) = (show.fx.iter()).find(|fx| fx.kind == FxKind::CharacterCompressor) else {
+        return false;
+    };
+    let Some(desc) = (fx.kind.params().iter()).find(|desc| desc.key == "model") else {
+        return false;
+    };
+    rig.fake
+        .commit(lambda_model::Change::Sets(vec![lambda_model::ParamSet {
+            target: lambda_model::ParamRef::Fx(fx.id, desc.id),
+            value: lambda_model::ParamValue::Number(f32::from(model)),
+            ramp: None,
+        }]));
+    rig.frames(3);
+    true
+}
+
 /// The editor window of the plug-in pictures, in window pixels: as large as
 /// a big plug-in's, so the card scales it down where it does not fit.
 const PLUGIN_WINDOW: (u16, u16) = (1200, 750);
@@ -545,6 +590,21 @@ const SHOTS: &[Shot] = &[
         rig.open(Screen::Strip);
         true
     }),
+    ("strip-eq-shaped", |rig| {
+        // The 4-band EQ with each band moved, so its fills show.
+        let sets = [
+            ("band1_gain_db", 4.5),
+            ("band2_gain_db", -3.5),
+            ("band2_q", 1.6),
+            ("band3_gain_db", 2.5),
+            ("band4_shape", 2.0),
+            ("band4_gain_db", -2.0),
+        ];
+        set_params(rig, FxKind::Eq4, &sets);
+        rig.app.view_mut().insert = Some(1);
+        rig.open(Screen::Strip);
+        true
+    }),
     ("strip-compressor", |rig| {
         rig.app.view_mut().insert = Some(2);
         rig.open(Screen::Strip);
@@ -584,7 +644,27 @@ const SHOTS: &[Shot] = &[
     ("strip-character", |rig| {
         added(rig, FxKind::CharacterCompressor)
     }),
+    ("strip-character-vca", |rig| character(rig, 0)),
+    ("strip-character-vca-vu", |rig| character(rig, 1)),
+    ("strip-character-bus", |rig| character(rig, 2)),
+    ("strip-character-fet", |rig| character(rig, 3)),
+    ("strip-character-opto", |rig| character(rig, 4)),
+    ("strip-character-opto-tube", |rig| character(rig, 5)),
+    ("strip-character-vari-mu", |rig| character(rig, 6)),
+    ("strip-character-distortion", |rig| character(rig, 7)),
     ("strip-dynamic-eq", |rig| added(rig, FxKind::DynamicEq)),
+    ("strip-eq-band", |rig| added(rig, FxKind::EqBand)),
+    ("strip-eq8", |rig| added(rig, FxKind::Eq8)),
+    ("strip-expander", |rig| added(rig, FxKind::Expander)),
+    ("strip-dual-expander", |rig| {
+        added(rig, FxKind::DualExpander)
+    }),
+    ("strip-transient", |rig| added(rig, FxKind::TransientShaper)),
+    ("strip-rotary", |rig| added(rig, FxKind::Rotary)),
+    ("strip-saturation", |rig| added(rig, FxKind::ToneSaturation)),
+    ("strip-bass-enhancer", |rig| {
+        added(rig, FxKind::BassEnhancer)
+    }),
     ("strip-console-eq", |rig| added(rig, FxKind::ConsoleEq)),
     ("strip-multiband", |rig| added(rig, FxKind::Multiband)),
     ("strip-chorus", |rig| added(rig, FxKind::Chorus)),
@@ -1157,6 +1237,11 @@ mod tests {
         });
         for (name, shot) in editors {
             for variant in &VARIANTS[1..3] {
+                // Eight band blocks need two rows, which a tablet's card
+                // does not hold under the graph: the 8-band EQ scrolls there.
+                if *name == "strip-eq8" && variant.touch {
+                    continue;
+                }
                 let mut rig = Rig::new(variant);
                 if !shot(&mut rig) {
                     continue;

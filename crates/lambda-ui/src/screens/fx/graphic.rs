@@ -45,7 +45,11 @@ const GAIN_MARKS: [(f32, &str); 5] = [
 /// The graphic EQ view of a running instance.
 pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool) {
     let values = values(ui, fx);
-    let controls = Controls::new(ui, fx, &values, editable);
+    let controls = Controls {
+        fx,
+        values: &values,
+        editable,
+    };
     let Some(curves) = eq::cached(ui, fx.id, fx.kind, &values, rate(cx)) else {
         let groups = groups(fx.kind.params().iter(), None);
         beside_meters(ui, cx, &controls, &groups, &[]);
@@ -61,11 +65,8 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
     let flat_label = "Confirm flat: all bands to 0 dB";
     let controls_width = width - action_width(ui, flat_label) - space::S16;
     let labels = LINE * 2.0 + space::S4;
-    let height = (ui.available_height()
-        - labels
-        - ROW_GAP
-        - flow_height(ui, &controls, &all, controls_width))
-    .clamp(LEAST, MOST);
+    let height = (ui.available_height() - labels - ROW_GAP - flow_height(ui, &all, controls_width))
+        .clamp(LEAST, MOST);
     #[allow(clippy::cast_precision_loss, reason = "31 bands")]
     let bands = count.max(1) as f32;
     let room = width - meters - space::S16;

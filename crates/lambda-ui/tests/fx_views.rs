@@ -580,20 +580,21 @@ fn the_limiter_view_has_the_detect_choice_and_its_reading() {
     );
 }
 
-/// On a 1024 x 768 touch screen the strip page gives an open effect the
-/// room of the sends: the selected EQ band's Shape, Frequency, Gain and Q,
-/// and the compressor's Threshold, Ratio, Attack, Release and gain
-/// reduction meter (`GR`), show without a scroll.
+/// On a 1024 x 768 touch screen an open effect's main controls show whole
+/// with their names, in the window, without a scroll: every EQ band's
+/// Frequency, Gain and Q (one block per band), and the compressor's
+/// Threshold, Ratio, Attack, Release and gain reduction meter (`GR`).
 #[test]
 fn a_touch_tablet_shows_an_effects_main_controls_without_a_scroll() {
-    let cases: [(FxKind, &[&str]); 2] = [
-        (FxKind::Eq4, &["Shape", "Frequency", "Gain", "Q"]),
+    let cases: [(FxKind, &[&str], usize); 2] = [
+        (FxKind::Eq4, &["Frequency", "Gain", "Q"], 4),
         (
             FxKind::Compressor,
             &["Threshold", "Ratio", "Attack", "Release", "GR"],
+            1,
         ),
     ];
-    for (kind, words) in cases {
+    for (kind, words, count) in cases {
         let (show, strip) = show_with(FxInstance::new(FX, kind, Width::Mono));
         let fake = FakeLink::new(show);
         fake.set_meters(Some(METERS));
@@ -607,20 +608,25 @@ fn a_touch_tablet_shows_an_effects_main_controls_without_a_scroll() {
         ui.open(Screen::Strip);
         let painted = ui.frames(3);
         for word in words {
-            let whole = (painted.iter()).any(|line| {
-                line.text == *word && line.shown && !line.cut && line.rect.bottom() < 768.0
-            });
-            assert!(whole, "{kind:?}: {word} is in view");
+            let whole = (painted.iter())
+                .filter(|line| {
+                    line.text == *word && line.shown && !line.cut && line.rect.bottom() < 768.0
+                })
+                .count();
+            assert!(
+                whole >= count,
+                "{kind:?}: {word} is in view {count} times: {whole}"
+            );
         }
     }
 }
 
-/// The display is the editor: on a 1280 x 800 mouse screen the EQ's graph
-/// is the largest thing of its view, the band choice is over it, and the
-/// selected band's strip (Shape, Frequency, Gain and Q) shows whole under
-/// it, in the window.
+/// The display is the editor, in a console's PEQ layout: on a 1280 x 800
+/// mouse screen the EQ's graph is the largest thing of its view, and under
+/// it one block per band (`Band 1` to `Band 4`) shows whole with its
+/// Frequency, Gain and Q, in the window. No band choice is needed.
 #[test]
-fn a_short_mouse_window_shows_the_eq_graph_and_its_band_strip() {
+fn a_short_mouse_window_shows_the_eq_graph_and_a_block_per_band() {
     let (show, strip) = show_with(FxInstance::new(FX, FxKind::Eq4, Width::Mono));
     let fake = FakeLink::new(show);
     let mut ui = Harness::new(&fake);
@@ -633,23 +639,31 @@ fn a_short_mouse_window_shows_the_eq_graph_and_its_band_strip() {
     let painted = ui.frames(3);
     let graph = fx::drawn_graph(&ui.ctx, FX, 0).expect("the EQ graph").rect;
     assert!(graph.width() > 500.0, "the graph is wide: {graph:?}");
-    let band = (painted.iter())
-        .find(|line| line.text == "Band" && line.shown)
-        .expect("the band choice shows");
-    assert!(
-        band.rect.bottom() < graph.top(),
-        "the band choice is over the graph"
-    );
-    for word in ["Shape", "Frequency", "Gain", "Q"] {
-        let under = (painted.iter()).any(|line| {
-            line.text == word
-                && line.shown
-                && !line.cut
-                && line.rect.top() > graph.bottom()
-                && line.rect.bottom() < 800.0
-        });
-        assert!(under, "{word} is under the graph, in the window");
+    let under = |word: &str| {
+        (painted.iter())
+            .filter(|line| {
+                line.text == word
+                    && line.shown
+                    && !line.cut
+                    && line.rect.top() > graph.bottom()
+                    && line.rect.bottom() < 800.0
+                    && line.rect.left() >= graph.left()
+                    // The meter column is at the graph's right; the name
+                    // bar's tiles (`Q` of the cue) are farther.
+                    && line.rect.right() <= graph.right() + 120.0
+            })
+            .count()
+    };
+    for band in 1..=4 {
+        assert_eq!(under(&format!("Band {band}")), 1, "Band {band}'s block");
     }
+    for word in ["Frequency", "Gain", "Q"] {
+        assert_eq!(under(word), 4, "{word} of every band is under the graph");
+    }
+    assert!(
+        !painted.iter().any(|line| line.text == "Band"),
+        "no band choice"
+    );
 }
 
 /// On a 1280 x 800 mouse screen a dynamics view puts its controls beside
@@ -1046,4 +1060,164 @@ fn a_delay_view_lights_its_repeats_from_the_input() {
             .any(|bar| (bar.center().x - first.x).abs() < 1.0 && (bar.top() - first.y).abs() < 1.0),
         "the first repeat at {first:?} in {bars:?}"
     );
+}
+
+/// A UI with AccessKit on and `instance` in Vox's first insert, open, on a
+/// 1600 x 1000 window.
+fn open_named(instance: FxInstance) -> (FakeLink, Harness) {
+    let (show, strip) = show_with(instance);
+    let fake = FakeLink::new(show);
+    fake.set_meters(Some(METERS));
+    let mut ui = Harness::new(&fake);
+    ui.ctx.enable_accesskit();
+    ui.size = Vec2::new(1600.0, 1000.0);
+    ui.frames(3);
+    let view = ui.app.view_mut();
+    view.select(strip);
+    view.insert = Some(0);
+    ui.open(Screen::Strip);
+    ui.frames(2);
+    (fake, ui)
+}
+
+/// The rectangle of the enabled control named `name` in the last frame.
+fn control(ui: &Harness, name: &str) -> Option<Rect> {
+    (ui.widgets.iter())
+        .find(|(_, label, _)| label == name)
+        .map(|(_, _, rect)| *rect)
+}
+
+/// Every parameter of every kind whose editor has blocks or a face (the
+/// EQ, dynamics and multiband families; the character compressor in each
+/// of its models) has a control in its editor, so no setting is out of
+/// reach: a continuous parameter is a slider (a value box or a knob) and a
+/// switch a check box, each named after the parameter for screen readers;
+/// a choice shows its current option.
+#[test]
+fn every_parameter_has_a_control_in_its_editor() {
+    let families = [FxFamily::Eq, FxFamily::Dynamics, FxFamily::Multiband];
+    let mut instances: Vec<FxInstance> = (FxKind::KERNELS.into_iter())
+        .filter(|kind| families.contains(&kind.family()))
+        .map(|kind| FxInstance::new(FX, kind, Width::Mono))
+        .collect();
+    let model = param_id(FxKind::CharacterCompressor, "model");
+    for index in 1..8u8 {
+        let mut instance = FxInstance::new(FX, FxKind::CharacterCompressor, Width::Mono);
+        instance.params.0.insert(model, f32::from(index));
+        instances.push(instance);
+    }
+    let mut missing = Vec::new();
+    for instance in instances {
+        let kind = instance.kind;
+        let model = instance.params.0.get(&model).copied().unwrap_or(0.0);
+        let (_fake, ui) = open_named(instance.clone());
+        for desc in kind.params() {
+            let found = match desc.kind {
+                lambda_model::ParamKind::Choice(labels) => {
+                    #[allow(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        reason = "a choice index"
+                    )]
+                    let index = instance.params.value(desc).round().max(0.0) as usize;
+                    let current = labels.get(index).copied().unwrap_or_default();
+                    (ui.widgets.iter())
+                        .any(|(_, label, _)| label == desc.name || label.ends_with(current))
+                }
+                _ => control(&ui, desc.name).is_some(),
+            };
+            if !found {
+                missing.push(format!("{kind:?} (model {model}): {}", desc.name));
+            }
+        }
+    }
+    assert!(missing.is_empty(), "{}", missing.join("\n"));
+}
+
+/// A drag on an EQ band's node and a drag on its block's value box set the
+/// same parameter: band 2's node moves band 2's frequency (with its gain),
+/// and band 2's Frequency box moves that frequency alone.
+#[test]
+fn an_eq_node_and_its_block_set_the_same_parameter() {
+    let (fake, mut ui) = open_named(FxInstance::new(FX, FxKind::Eq4, Width::Mono));
+    let graph = fx::drawn_graph(&ui.ctx, FX, 0).expect("the EQ graph");
+    let curves = eq::drawn_curves(&ui.ctx, FX).expect("the curves");
+    let node = graph.point(curves.band_hz[1], 0.0);
+    let before = fake.history().len();
+    ui.drag(node, node + Vec2::new(40.0, 0.0), 4, false);
+    ui.frames(2);
+    let by_node = touched(&sets_since(&fake, before));
+    assert!(
+        by_node.contains(&ParamId(34)),
+        "the node sets band 2's frequency"
+    );
+    let moved = engine_value(&fake, 34);
+
+    ui.frames(1);
+    let field = control(&ui, "Band 2 frequency").expect("band 2's Frequency box");
+    assert!(
+        field.top() > graph.rect.bottom(),
+        "the box is in the block under the graph"
+    );
+    let before = fake.history().len();
+    ui.drag(
+        field.center(),
+        field.center() + Vec2::new(0.0, -40.0),
+        4,
+        false,
+    );
+    ui.frames(2);
+    assert_eq!(
+        touched(&sets_since(&fake, before)),
+        [ParamId(34)],
+        "the box sets it alone"
+    );
+    assert!(engine_value(&fake, 34) > moved, "up raises it");
+}
+
+/// A face's stepped knob sends only its model's steps
+/// (`spec/dsp/character.md`, "Model traits"): the Bus model's ratio moves
+/// among 2, 4 and 10, the FET model's among 4, 8, 12 and 20.
+#[test]
+fn a_stepped_face_knob_sends_only_its_models_steps() {
+    let model = param_id(FxKind::CharacterCompressor, "model");
+    let ratio = param_id(FxKind::CharacterCompressor, "ratio");
+    for (index, steps) in [
+        (2u8, &[2.0_f32, 4.0, 10.0][..]),
+        (3, &[4.0, 8.0, 12.0, 20.0][..]),
+    ] {
+        let mut instance = FxInstance::new(FX, FxKind::CharacterCompressor, Width::Mono);
+        instance.params.0.insert(model, f32::from(index));
+        let (fake, mut ui) = open_named(instance);
+        let knob = control(&ui, "Ratio").expect("the ratio knob");
+        let mut sent = Vec::new();
+        for travel in [-60.0, -400.0, 400.0] {
+            let before = fake.history().len();
+            ui.drag(
+                knob.center(),
+                knob.center() + Vec2::new(0.0, travel),
+                6,
+                false,
+            );
+            ui.frames(2);
+            for set in sets_since(&fake, before) {
+                if set.target == ParamRef::Fx(FX, ratio) {
+                    let ParamValue::Number(value) = set.value else {
+                        panic!("a number");
+                    };
+                    assert!(steps.contains(&value), "model {index}: {value} is a step");
+                    sent.push(value);
+                }
+            }
+        }
+        assert!(
+            sent.contains(&steps[steps.len() - 1]) && sent.contains(&steps[0]),
+            "model {index}: the drags reach both ends: {sent:?}"
+        );
+        let value = engine_value(&fake, ratio.0);
+        assert!(
+            steps.contains(&value),
+            "model {index}: the ratio {value} is a step"
+        );
+    }
 }

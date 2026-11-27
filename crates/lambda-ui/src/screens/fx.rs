@@ -1,25 +1,29 @@
 //! Effect views: one view for each family of FX kinds
 //! ([`FxKind::family`]).
 //!
-//! - EQ ([`eq`]): the response, a node for each band, the analyser; the
-//!   selected band's controls in one strip under it.
-//! - Graphic EQ ([`graphic`]): a fader for each band under the response.
-//! - Dynamics ([`dynamics`]): the transfer curve, its meters beside it, and
-//!   the controls at its side.
-//! - Multiband ([`multiband`]): the bands on the frequency axis, and the
-//!   transfer curve and controls of the selected band.
-//! - Every other kind and a placeholder: the meters and the controls. A
-//!   plug-in shows its generic parameter page ([`plugin::page`]).
+//! The views follow a console's processing screens: the graph on top (or a
+//! dynamics curve at the left), and one block per band or section, all in
+//! view at once ([`blocks`]).
 //!
-//! The display is the editor: what a graph can set, a drag on it sets. The
-//! controls are small and sit close to what they change: rotary controls
-//! ([`rotary`]), switches and choices in rows of function groups (the
-//! modes; the levels, such as threshold and ratio; the times; the output,
-//! such as make-up and mix; the filters; then each part of the kind's
-//! catalogue, such as `Key filter`, under its name), with a hairline
-//! between groups. Rows wrap where the width ends. A view sizes its graph
-//! to the room that its controls leave, so nothing scrolls on a laptop or
-//! a tablet; on a phone the view stacks and the page scrolls.
+//! - EQ ([`eq`]): the response with a node and a fill per band, the
+//!   analyser, and a block per band under it; the console EQ has a
+//!   hardware face under it ([`face`]).
+//! - Graphic EQ ([`graphic`]): a fader for each band under the response.
+//! - Dynamics ([`dynamics`]): the transfer curve, its meters and the blocks
+//!   in one row; the character compressor has a face per model.
+//! - Multiband ([`multiband`]): the bands on the frequency axis and the
+//!   selected band's transfer curve, a block per band under them.
+//! - Every other kind and a placeholder: the meters and the controls in
+//!   rows of function groups (the modes; the levels; the times; the
+//!   output; the filters; then each part of the kind's catalogue under its
+//!   name), with a hairline between groups. A plug-in shows its generic
+//!   parameter page ([`plugin::page`]).
+//!
+//! The display is the editor: what a graph can set, a drag on it sets.
+//! Every continuous control is a value box ([`value_box`]); a face has
+//! knobs ([`crate::theme::knob`]). A view sizes its graph to the room that
+//! its controls leave, so nothing scrolls on a laptop or a tablet; on a
+//! phone the view stacks and the page scrolls.
 //!
 //! Every view starts with the same title row ([`header`]): the name, then
 //! Bypass, Disable, Library (presets) and Remove, which needs a second
@@ -37,9 +41,11 @@
 //! settings read-only: the operator cannot hear a change, so the view
 //! keeps the values as the show holds them. Remove still works.
 
+pub mod blocks;
 pub mod display;
 pub mod dynamics;
 pub mod eq;
+pub mod face;
 pub mod graphic;
 pub mod history;
 pub mod multiband;
@@ -63,6 +69,7 @@ use crate::scale::Scale;
 use crate::screens::{editor, library, plugin};
 use crate::theme::graph::Graph;
 use crate::theme::rotary::{self, Knob};
+use crate::theme::value_box::{self, ValueBox};
 use crate::theme::widgets::{
     action, choice, galley, horizontal_meter, list_row, paint_state, paint_text, picker,
     reduction_bar, reduction_meter, toggle, toggle_at, toggle_width, two_step, vertical_meter,
@@ -102,7 +109,16 @@ pub(super) fn body(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, running: bool)
     if !running {
         let values = values(ui, fx);
         let groups = groups(fx.kind.params().iter(), None);
-        flow(ui, cx, &Controls::new(ui, fx, &values, false), &groups);
+        flow(
+            ui,
+            cx,
+            &Controls {
+                fx,
+                values: &values,
+                editable: false,
+            },
+            &groups,
+        );
         return;
     }
     // An EQ's analyser reads the signal into the insert and out of it;
@@ -125,7 +141,11 @@ pub(super) fn body(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, running: bool)
         FxFamily::Multiband => multiband::view(ui, cx, fx, editable),
         FxFamily::Time | FxFamily::Modulation | FxFamily::Colour => {
             let values = values(ui, fx);
-            let controls = Controls::new(ui, fx, &values, editable);
+            let controls = Controls {
+                fx,
+                values: &values,
+                editable,
+            };
             let groups = groups(fx.kind.params().iter(), None);
             if display::has_display(fx.kind) {
                 display_view(ui, cx, &controls, &groups);
@@ -152,8 +172,7 @@ fn keep_graph(ui: &Ui, fx: FxId, part: u8, graph: Graph) {
 /// Bypass, Disable (a transaction, which the engine admits or refuses),
 /// Library (the presets of the kind, [`library::fx_library`]), Remove (two
 /// steps); for a kind that takes a side-chain key, its source and Listen
-/// ([`dynamics::key_source`]); for a kind with bands, the choice of the
-/// band that the controls show; for a plug-in, its meters
+/// ([`dynamics::key_source`]); for a plug-in, its meters
 /// ([`plugin_meters`]). A plug-in's vendor, version and platform are the
 /// name's hover text, and its rack's fault counts a warning mark beside
 /// the state. The row wraps in a narrow card. Returns true when the
@@ -240,19 +259,6 @@ pub(super) fn header(
                 ui.data_mut(|data| data.insert_temp(analyser_id(fx.id), !on));
             }
         }
-        let parts = part_count(fx.kind);
-        if parts >= 2 {
-            ui.add_space(space::S16);
-            // One unit of its whole width: the row wraps before it, not
-            // inside it.
-            let labels = part_labels(fx.kind, parts);
-            let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
-            let width =
-                34.0 + ui.spacing().item_spacing.x + choice_widths(ui, &labels).iter().sum::<f32>();
-            let size = Vec2::new(width, Density::of(ui.ctx()).row());
-            let layout = egui::Layout::left_to_right(egui::Align::Center);
-            ui.allocate_ui_with_layout(size, layout, |ui| band_choice(ui, fx, parts));
-        }
         if fx.kind == FxKind::Plugin {
             ui.add_space(space::S16);
             plugin_meters(ui, cx, fx);
@@ -262,29 +268,6 @@ pub(super) fn header(
         dynamics::key_after(ui, cx, fx, editable, anchor);
     }
     remove
-}
-
-/// `Band` and the choice of the band of `fx` (of `parts`) that the view's
-/// controls show. A click on a band's node or region of the graph sets it
-/// too.
-fn band_choice(ui: &mut Ui, fx: &FxInstance, parts: usize) {
-    let (label, _) =
-        ui.allocate_exact_size(Vec2::new(34.0, Density::of(ui.ctx()).row()), Sense::hover());
-    paint_text(
-        ui,
-        label.left_center(),
-        Align2::LEFT_CENTER,
-        "Band",
-        Role::Body,
-        Token::Dim,
-        label.width(),
-    );
-    let labels = part_labels(fx.kind, parts);
-    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
-    let selected = selected_part(ui, fx.id, parts);
-    if let Some(part) = choice(ui, &labels, Some(selected), true) {
-        select_part(ui, fx.id, part);
-    }
 }
 
 /// True for a kind whose view has an analyser: the EQ and graphic EQ
@@ -540,7 +523,7 @@ fn beside_meters(
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         let width = ui.available_width() - meters - space::S16;
-        let height = flow_height(ui, controls, groups, width).max(150.0);
+        let height = flow_height(ui, groups, width).max(150.0);
         let (rect, _) = ui.allocate_exact_size(Vec2::new(meters, height), Sense::hover());
         meter_column(ui, cx, controls, rect);
         ui.add_space(space::S16);
@@ -571,7 +554,7 @@ fn display_view(ui: &mut Ui, cx: &mut Cx<'_>, controls: &Controls<'_>, groups: &
         return;
     }
     let display_width = width - meters - space::S16;
-    let room = ui.available_height() - flow_height(ui, controls, groups, width) - ROW_GAP;
+    let room = ui.available_height() - flow_height(ui, groups, width) - ROW_GAP;
     // A kind with many controls (the pitch shifter's two voices) gives
     // its display what is left, down to a strip.
     let least = 60.0;
@@ -848,42 +831,14 @@ struct Controls<'a> {
     fx: &'a FxInstance,
     values: &'a [(ParamId, f32)],
     editable: bool,
-    /// The step larger rotary controls ([`roomy`]).
-    large: bool,
 }
-
-impl<'a> Controls<'a> {
-    /// The controls of a view that starts at `ui`'s cursor.
-    fn new(ui: &Ui, fx: &'a FxInstance, values: &'a [(ParamId, f32)], editable: bool) -> Self {
-        Self {
-            fx,
-            values,
-            editable,
-            large: roomy(ui),
-        }
-    }
-}
-
-/// True when a view has the room for the step larger rotary controls: a
-/// mouse, and at least [`ROOMY`] of room where the view starts. The room
-/// comes from the layout, not from the knobs, so the choice holds from
-/// frame to frame.
-fn roomy(ui: &Ui) -> bool {
-    Density::of(ui.ctx()) == Density::Mouse
-        && ui.available_width() >= ROOMY.x
-        && ui.available_height() >= ROOMY.y
-}
-
-/// The least room of a view for the larger rotary controls: a 1600 × 1000
-/// window's popout has it, a 1280 × 800 one's does not.
-const ROOMY: Vec2 = Vec2::new(900.0, 480.0);
 
 /// A function group of controls, with a title for a part of the kind's
 /// catalogue (such as `Key filter`).
 #[derive(Clone, Debug)]
 struct Group {
     title: Option<&'static str>,
-    /// The parameters: a rotary control, a switch or a choice by kind.
+    /// The parameters: a value box, a switch or a choice by kind.
     cells: Vec<&'static ParamDesc>,
 }
 
@@ -956,35 +911,8 @@ fn choice_widths(ui: &Ui, labels: &[&str]) -> Vec<f32> {
         .collect()
 }
 
-/// The count of the parts (bands) of `kind` that its view selects one of:
-/// the bands of an EQ and of a multiband; 0 for other kinds.
-fn part_count(kind: FxKind) -> usize {
-    if !matches!(kind.family(), FxFamily::Eq | FxFamily::Multiband) {
-        return 0;
-    }
-    let mut indexes: Vec<u8> = (kind.params().iter())
-        .filter_map(|desc| desc.group.map(|group| group.index))
-        .collect();
-    indexes.sort_unstable();
-    indexes.dedup();
-    indexes.len()
-}
-
-/// The labels of the part choice of `count` parts of `kind`: the names of
-/// the parts (`Low`, `Mid`), or their numbers where they are `Band 1`,
-/// `Band 2` and so on.
-fn part_labels(kind: FxKind, count: usize) -> Vec<String> {
-    (0..count)
-        .map(|part| match part_group(kind, part, count) {
-            Some(group) if !group.name.starts_with("Band") => group.name.to_owned(),
-            _ => (part + 1).to_string(),
-        })
-        .collect()
-}
-
 /// The size of the cell of `desc` in a row `room` wide.
-fn cell_size(ui: &Ui, desc: &ParamDesc, room: f32, large: bool) -> Vec2 {
-    let knob = rotary::cell_size(ui, "", &Scale::fx(desc), desc.default, large);
+fn cell_size(ui: &Ui, desc: &ParamDesc, room: f32) -> Vec2 {
     let row = Density::of(ui.ctx()).row();
     let words = |text: &str| {
         galley(ui, text, Role::Label, Token::Dim, f32::INFINITY)
@@ -1009,18 +937,13 @@ fn cell_size(ui: &Ui, desc: &ParamDesc, room: f32, large: bool) -> Vec2 {
         Vec2::new(widest.min(room), height)
     };
     match desc.kind {
-        ParamKind::Continuous => rotary::cell_size(
-            ui,
-            &control_name(desc),
-            &Scale::fx(desc),
-            desc.default,
-            large,
+        ParamKind::Continuous => Vec2::new(
+            value_box::width(ui, &control_name(desc), &Scale::fx(desc), desc.default).max(110.0),
+            value_box::height(ui.ctx()),
         ),
         ParamKind::Toggle => Vec2::new(
-            (words(&control_name(desc)) + space::S4)
-                .max(toggle_width(ui, "Off"))
-                .max(knob.x * 0.8),
-            knob.y,
+            (words(&control_name(desc)) + space::S4).max(toggle_width(ui, "Off")),
+            LINE + space::S2 + row,
         ),
         ParamKind::Choice(labels) if labels.len() > SHORT_CHOICE => {
             let widest = choice_widths(ui, labels).into_iter().fold(0.0, f32::max);
@@ -1039,12 +962,12 @@ type Row = Vec<(Option<&'static str>, Vec<(&'static ParamDesc, Vec2)>)>;
 
 /// The rows of `groups` in `width`: a group goes on the row where it fits
 /// whole, else on a new row; a group wider than a row breaks at a cell.
-fn rows(ui: &Ui, large: bool, groups: &[Group], width: f32) -> Vec<Row> {
+fn rows(ui: &Ui, groups: &[Group], width: f32) -> Vec<Row> {
     let mut rows: Vec<Row> = vec![Vec::new()];
     let mut used = 0.0;
     for group in groups {
         let cells: Vec<(&'static ParamDesc, Vec2)> = (group.cells.iter())
-            .map(|desc| (*desc, cell_size(ui, desc, width, large)))
+            .map(|desc| (*desc, cell_size(ui, desc, width)))
             .collect();
         let whole: f32 = cells.iter().map(|(_, size)| size.x + CELL_GAP).sum::<f32>() - CELL_GAP;
         let gap = if used > 0.0 { group_gap(ui) } else { 0.0 };
@@ -1101,8 +1024,8 @@ fn row_height(row: &Row) -> f32 {
 }
 
 /// The height of the control rows of `groups` in `width` ([`flow`]).
-fn flow_height(ui: &Ui, controls: &Controls<'_>, groups: &[Group], width: f32) -> f32 {
-    let rows = rows(ui, controls.large, groups, width);
+fn flow_height(ui: &Ui, groups: &[Group], width: f32) -> f32 {
+    let rows = rows(ui, groups, width);
     let count = rows.len();
     #[allow(clippy::cast_precision_loss, reason = "a few rows")]
     let gaps = count.saturating_sub(1) as f32 * ROW_GAP;
@@ -1113,10 +1036,7 @@ fn flow_height(ui: &Ui, controls: &Controls<'_>, groups: &[Group], width: f32) -
 /// side by side, a hairline between groups, a group's title over it.
 fn flow(ui: &mut Ui, cx: &mut Cx<'_>, controls: &Controls<'_>, groups: &[Group]) {
     let width = ui.available_width();
-    for (index, row) in rows(ui, controls.large, groups, width)
-        .into_iter()
-        .enumerate()
-    {
+    for (index, row) in rows(ui, groups, width).into_iter().enumerate() {
         if index > 0 {
             ui.add_space(ROW_GAP);
         }
@@ -1169,7 +1089,7 @@ fn touched_id(fx: FxId) -> Id {
     Id::new(("fx-touched", fx))
 }
 
-/// The rotary control of `desc`.
+/// The touch-and-slide fader's view of the control of `desc`.
 fn knob<'a>(controls: &Controls<'_>, desc: &'static ParamDesc, name: &'a str) -> Knob<'a> {
     Knob {
         id: drag_id(controls.fx.id, desc.id),
@@ -1179,11 +1099,10 @@ fn knob<'a>(controls: &Controls<'_>, desc: &'static ParamDesc, name: &'a str) ->
         scale: Scale::fx(desc),
         reset: desc.default,
         enabled: controls.editable,
-        large: controls.large,
     }
 }
 
-/// One cell `size` large: a rotary control, a switch or a choice by the
+/// One cell `size` large: a value box, a switch or a choice by the
 /// parameter's kind.
 fn cell_ui(
     ui: &mut Ui,
@@ -1194,8 +1113,8 @@ fn cell_ui(
 ) {
     let fx = controls.fx;
     let editable = controls.editable;
-    // A switch's name centres over it, as a rotary control's does; a
-    // choice's starts at its left, as the choice does.
+    // A switch's name centres over it; a choice's starts at its left, as
+    // the choice does.
     let name_row = |ui: &mut Ui, name: &str, centre: bool| {
         let (rect, _) = ui.allocate_exact_size(Vec2::new(size.x, LINE), Sense::hover());
         let (at, align) = if centre {
@@ -1211,7 +1130,18 @@ fn cell_ui(
     let target = ParamRef::Fx(fx.id, desc.id);
     match desc.kind {
         ParamKind::Continuous => {
-            let turned = rotary::rotary(ui, &knob(controls, desc, &name));
+            let place = Rect::from_min_size(ui.max_rect().min, size);
+            let shown = ValueBox {
+                id: drag_id(fx.id, desc.id),
+                name: &name,
+                full: desc.name,
+                value,
+                scale: Scale::fx(desc),
+                reset: desc.default,
+                enabled: editable,
+                colour: Token::Accent.color(),
+            };
+            let turned = value_box::value_box(ui, place, &shown);
             if let Some(new) = turned.value {
                 cx.set(target, ParamValue::Number(new));
             }
@@ -1233,10 +1163,13 @@ fn cell_ui(
             );
             let words = if on { "On" } else { "Off" };
             let id = Id::new(("fx-switch", fx.id, desc.id));
-            if toggle_at(ui, rect, id, words, editable, on, Token::Text)
-                .on_hover_text(desc.name)
-                .clicked()
-            {
+            // Named after the parameter for screen readers, not its words.
+            let switch =
+                toggle_at(ui, rect, id, words, editable, on, Token::Text).on_hover_text(desc.name);
+            switch.widget_info(|| {
+                egui::WidgetInfo::selected(egui::WidgetType::Checkbox, editable, on, desc.name)
+            });
+            if switch.clicked() {
                 cx.set(target, ParamValue::Number(if on { 0.0 } else { 1.0 }));
             }
         }
