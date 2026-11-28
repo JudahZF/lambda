@@ -1,6 +1,7 @@
 //! Linked, feed-forward dynamics. The contract is `spec/dsp/dynamics.md`.
 
 use super::Memo;
+use crate::math::{fast_db_to_gain, fast_gain_to_db};
 use crate::{
     Kernel, KernelConfig, MeterDesc, MeterId, MeterRead, PARAM_RAMP_MS, ParamDesc, ParamId,
     SampleRate, Smoother, Unit, db_to_gain, flush_subnormal, gain_to_db,
@@ -27,11 +28,8 @@ pub struct Compressor {
     reduction: f32,
     /// The largest detector level of the last block, in dB.
     detector_db: f32,
-    /// `gain_to_db` of the peak key level.
-    peak_db: Memo,
-    /// The level in dB of the mean-square key.
-    mean_square_db: Memo,
-    /// `db_to_gain` of the wet path level.
+    /// `fast_db_to_gain` of the wet path level: it holds while the
+    /// reduction and the make-up hold.
     wet_gain: Memo,
 }
 
@@ -124,11 +122,12 @@ impl Compressor {
             // Only the level of the detector type is converted to dB.
             let level = match self.kind {
                 CompressorType::Peak | CompressorType::Punch => {
-                    self.peak_db.get(peak.max(LEVEL_FLOOR), gain_to_db)
+                    fast_gain_to_db(peak.max(LEVEL_FLOOR))
                 }
-                CompressorType::Rms | CompressorType::SlowOpto => self
-                    .mean_square_db
-                    .get(mean_square.max(LEVEL_FLOOR), |power| 10.0 * power.log10()),
+                // A power in dB is half the amplitude dB of the same value.
+                CompressorType::Rms | CompressorType::SlowOpto => {
+                    0.5 * fast_gain_to_db(mean_square.max(LEVEL_FLOOR))
+                }
             };
             self.detector_db = self.detector_db.max(level);
             let threshold = self.threshold.tick();
@@ -148,7 +147,7 @@ impl Compressor {
             self.reduction = self.reduction.max(reduction);
             let wet_gain = self
                 .wet_gain
-                .get(self.makeup.tick() - reduction, db_to_gain);
+                .get(self.makeup.tick() - reduction, fast_db_to_gain);
             let mix = self.mix.tick() * 0.01;
             // Keep a fully dry path bit-identical, including very small samples.
             if mix > 0.0 {
@@ -252,9 +251,7 @@ impl Kernel for Compressor {
             memory: ReleaseMemory::default(),
             reduction: 0.0,
             detector_db: f32::NEG_INFINITY,
-            peak_db: Memo::new(LEVEL_FLOOR, gain_to_db),
-            mean_square_db: Memo::new(LEVEL_FLOOR, |power| 10.0 * power.log10()),
-            wet_gain: Memo::new(0.0, db_to_gain),
+            wet_gain: Memo::new(0.0, fast_db_to_gain),
         };
         kernel.retime();
         kernel
@@ -341,9 +338,8 @@ pub struct Gate {
     reduction: f32,
     /// The largest key level of the last block, in dB.
     detector_db: f32,
-    /// `gain_to_db` of the key peak.
-    level_db: Memo,
-    /// `db_to_gain` of the negated reduction.
+    /// `fast_db_to_gain` of the negated reduction: it holds while the
+    /// detector is at rest.
     gain: Memo,
 }
 
@@ -417,7 +413,7 @@ impl Gate {
                 peak = peak.max(out.abs());
             }
             write_listen(&mut listen, frame, &keys[..input.len]);
-            let level = self.level_db.get(peak.max(LEVEL_FLOOR), gain_to_db);
+            let level = fast_gain_to_db(peak.max(LEVEL_FLOOR));
             self.detector_db = self.detector_db.max(level);
             let threshold = self.threshold.tick();
             let range = self.range.tick();
@@ -440,7 +436,7 @@ impl Gate {
                 .tick(if self.open { range } else { 0.0 }, f64::from(range));
             let reduction = (range - lift).max(0.0);
             self.reduction = self.reduction.max(reduction);
-            let gain = self.gain.get(-reduction, db_to_gain);
+            let gain = self.gain.get(-reduction, fast_db_to_gain);
             for channel in channels.iter_mut() {
                 channel[frame] = flush_subnormal(channel[frame] * gain);
             }
@@ -525,8 +521,7 @@ impl Kernel for Gate {
             hold_remaining: 0,
             reduction: 0.0,
             detector_db: f32::NEG_INFINITY,
-            level_db: Memo::new(LEVEL_FLOOR, gain_to_db),
-            gain: Memo::new(0.0, db_to_gain),
+            gain: Memo::new(0.0, fast_db_to_gain),
         }
     }
 
@@ -596,9 +591,8 @@ pub struct Expander {
     reduction: f32,
     /// The largest input level of the last block, in dB.
     detector_db: f32,
-    /// `gain_to_db` of the linked peak.
-    level_db: Memo,
-    /// `db_to_gain` of the negated reduction.
+    /// `fast_db_to_gain` of the negated reduction: it holds while the
+    /// detector is at rest.
     gain: Memo,
 }
 
@@ -620,7 +614,7 @@ impl Expander {
                 .samples()
                 .iter()
                 .fold(0.0_f32, |peak, key| peak.max(key.abs()));
-            let level = self.level_db.get(peak.max(LEVEL_FLOOR), gain_to_db);
+            let level = fast_gain_to_db(peak.max(LEVEL_FLOOR));
             self.detector_db = self.detector_db.max(level);
             let range = self.range.tick();
             let curve = GainComputer {
@@ -633,7 +627,7 @@ impl Expander {
             let lift = self.detector.tick(range - target, f64::from(range));
             let reduction = (range - lift).max(0.0);
             self.reduction = self.reduction.max(reduction);
-            let gain = self.gain.get(-reduction, db_to_gain);
+            let gain = self.gain.get(-reduction, fast_db_to_gain);
             for channel in channels.iter_mut() {
                 channel[frame] = flush_subnormal(channel[frame] * gain);
             }
@@ -693,8 +687,7 @@ impl Kernel for Expander {
             detector: PeakDetector::new(rate, params[3].default, params[4].default),
             reduction: 0.0,
             detector_db: f32::NEG_INFINITY,
-            level_db: Memo::new(LEVEL_FLOOR, gain_to_db),
-            gain: Memo::new(0.0, db_to_gain),
+            gain: Memo::new(0.0, fast_db_to_gain),
         }
     }
 
@@ -764,9 +757,8 @@ pub struct DualExpander {
     reduction: f32,
     /// The largest key level of the last block, in dB.
     detector_db: f32,
-    /// `gain_to_db` of the key peak.
-    level_db: Memo,
-    /// `db_to_gain` of the negated reduction.
+    /// `fast_db_to_gain` of the negated reduction: it holds while the
+    /// detector is at rest.
     gain: Memo,
 }
 
@@ -806,7 +798,7 @@ impl DualExpander {
                 peak = peak.max(out.abs());
             }
             write_listen(&mut listen, frame, &keys[..input.len]);
-            let level = self.level_db.get(peak.max(LEVEL_FLOOR), gain_to_db);
+            let level = fast_gain_to_db(peak.max(LEVEL_FLOOR));
             self.detector_db = self.detector_db.max(level);
             let curve = DualCurve::new(
                 self.upper_threshold.tick(),
@@ -835,7 +827,7 @@ impl DualExpander {
             let lift = self.detector.tick(range - target, f64::from(range));
             let reduction = (range - lift).max(0.0);
             self.reduction = self.reduction.max(reduction);
-            let gain = self.gain.get(-reduction, db_to_gain);
+            let gain = self.gain.get(-reduction, fast_db_to_gain);
             for channel in channels.iter_mut() {
                 channel[frame] = flush_subnormal(channel[frame] * gain);
             }
@@ -983,8 +975,7 @@ impl Kernel for DualExpander {
             hold_remaining: 0,
             reduction: 0.0,
             detector_db: f32::NEG_INFINITY,
-            level_db: Memo::new(LEVEL_FLOOR, gain_to_db),
-            gain: Memo::new(0.0, db_to_gain),
+            gain: Memo::new(0.0, fast_db_to_gain),
         }
     }
 
@@ -1527,7 +1518,7 @@ mod tests {
             assert_eq!(open, 1.0, "{rate:?}: the gate is open");
             let silence = vec![0.0; sine.len()];
             let [level, open, ..] = block_meters(&mut gate, &silence);
-            assert_eq!(level, gain_to_db(LEVEL_FLOOR));
+            assert_eq!(level, fast_gain_to_db(LEVEL_FLOOR));
             assert_eq!(open, 0.0, "{rate:?}: the gate closed after its hold");
             gate.reset();
             assert_eq!(block_meters(&mut gate, &[])[..2], [f32::NEG_INFINITY, 0.0]);
@@ -1585,7 +1576,11 @@ mod tests {
                     let output = constant(&mut kernel, input, rate.hz() as usize / 5);
                     let blend = mix * 0.01;
                     let expected = (1.0 - blend) + blend * db_to_gain(makeup - 7.5);
-                    assert!((output / input / expected - 1.0).abs() < 1e-6);
+                    assert!(
+                        (output / input / expected - 1.0).abs() < 2e-5,
+                        "makeup {makeup}, mix {mix}: {}",
+                        (output / input / expected - 1.0).abs()
+                    );
                     assert!((kernel.gain_reduction_db() - 7.5).abs() < 0.02);
                 }
             }

@@ -2,6 +2,7 @@
 
 use super::Memo;
 use super::dynamics::time_step;
+use crate::math::{fast_db_to_gain, fast_gain_to_db};
 use crate::true_peak::{DELAY, TAPS, interval_peak};
 use crate::{
     Kernel, KernelConfig, MeterDesc, MeterId, MeterRead, PARAM_RAMP_MS, ParamDesc, ParamId,
@@ -82,9 +83,9 @@ pub struct Limiter {
     interval: f32,
     /// The largest level that the gain computer saw in the block.
     detected_db: f32,
-    /// `gain_to_db` of the held gain: it often holds for many frames.
+    /// `fast_gain_to_db` of the held gain: it often holds for many frames.
     held_db: Memo,
-    /// `db_to_gain` of the release state: it holds while `E` holds.
+    /// `fast_db_to_gain` of the release state: it holds while `E` holds.
     release_gain: Memo,
 }
 
@@ -264,8 +265,8 @@ impl Kernel for Limiter {
             true_needed: [1.0; MAX_LOOK_AHEAD],
             interval: 0.0,
             detected_db: f32::NEG_INFINITY,
-            held_db: Memo::new(1.0, gain_to_db),
-            release_gain: Memo::new(0.0, db_to_gain),
+            held_db: Memo::new(1.0, fast_gain_to_db),
+            release_gain: Memo::new(0.0, fast_db_to_gain),
         };
         kernel.reset();
         kernel
@@ -298,16 +299,17 @@ impl Kernel for Limiter {
         let mut peak = 0.0_f32;
         let mut lowest_gain = 1.0_f32;
         let mut detected = 0.0_f32;
-        // A settled drive gives the same gain on every frame of the block.
+        // A settled drive gives the same gain on every frame of the block,
+        // with the same conversion as a moving one: block splits keep bits.
         let settled_drive = self
             .drive
             .is_settled()
-            .then(|| db_to_gain(self.drive.value()));
+            .then(|| fast_db_to_gain(self.drive.value()));
         for frame in 0..channels[0].len() {
             // Steps 1 and 2: drive and the needed gain.
             let drive = match settled_drive {
                 Some(drive) => drive,
-                None => db_to_gain(self.drive.tick()),
+                None => fast_db_to_gain(self.drive.tick()),
             };
             let mut driven = [0.0_f32; 2];
             let mut level = 0.0_f32;
@@ -340,7 +342,7 @@ impl Kernel for Limiter {
             self.frame = self.frame.wrapping_add(1);
             // Step 4: the release, in dB.
             let target = if held < 1.0 {
-                -self.held_db.get(held, gain_to_db)
+                -self.held_db.get(held, fast_gain_to_db)
             } else {
                 0.0
             };
@@ -355,7 +357,7 @@ impl Kernel for Limiter {
             }
             let recovered = if self.release > 0.0 {
                 self.release_gain
-                    .get(-(self.release as f32), db_to_gain)
+                    .get(-(self.release as f32), fast_db_to_gain)
                     .min(held)
             } else {
                 1.0
@@ -793,7 +795,7 @@ mod tests {
         let window = span + 1;
         let beta = f64::from(time_step(30.0, rate));
         let ceiling = db_to_gain(-3.0);
-        let drive = db_to_gain(6.0);
+        let drive = fast_db_to_gain(6.0);
         let mut left = noise(4_000, 2.0, 3);
         left.extend(worst_cases(rate, ceiling).into_iter().flat_map(|(_, x)| x));
         let right: Vec<f32> = left.iter().rev().copied().collect();
@@ -811,7 +813,11 @@ mod tests {
                 .iter()
                 .copied()
                 .fold(1.0, f32::min);
-            let target = f64::from(if held < 1.0 { -gain_to_db(held) } else { 0.0 });
+            let target = f64::from(if held < 1.0 {
+                -fast_gain_to_db(held)
+            } else {
+                0.0
+            });
             release = if target > release {
                 target
             } else {
@@ -821,7 +827,7 @@ mod tests {
                 release = 0.0;
             }
             let recovered = if release > 0.0 {
-                db_to_gain(-(release as f32)).min(held)
+                fast_db_to_gain(-(release as f32)).min(held)
             } else {
                 1.0
             };

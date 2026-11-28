@@ -8,7 +8,7 @@
 //! exact delay and the latency is the same for every model.
 
 use super::dynamics::{KeyFrame, high_pass_coefficient, parallel_gain, time_step, write_listen};
-use super::saturation::{HALF_BAND_ODD, PHASE_TAPS};
+use super::saturation::{PHASE_TAPS, half_band_odd_sum};
 use crate::{
     Kernel, KernelConfig, MeterDesc, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, Unit,
     db_to_gain, flush_subnormal, gain_to_db,
@@ -500,14 +500,7 @@ impl ChannelState {
         let (even, odd) = if audio.blend == 0.0 {
             (0.0, 0.0)
         } else {
-            let mut odd = 0.0;
-            for (coefficient, sample) in HALF_BAND_ODD.iter().zip(
-                self.compressed[cursor + 1..=cursor + PHASE_TAPS]
-                    .iter()
-                    .rev(),
-            ) {
-                odd += coefficient * sample;
-            }
+            let odd = half_band_odd_sum(&self.compressed[cursor + 1..=cursor + PHASE_TAPS]);
             (
                 shaper.residual(self.compressed[centre], audio.blend),
                 shaper.residual(2.0 * odd, audio.blend),
@@ -519,14 +512,7 @@ impl ChannelState {
         let residual = if self.silent == PHASE_TAPS {
             0.0
         } else {
-            let mut residual = 0.5 * self.even[centre];
-            for (coefficient, sample) in HALF_BAND_ODD
-                .iter()
-                .zip(self.odd[cursor..cursor + PHASE_TAPS].iter().rev())
-            {
-                residual += coefficient * sample;
-            }
-            residual
+            0.5 * self.even[centre] + half_band_odd_sum(&self.odd[cursor..cursor + PHASE_TAPS])
         };
         let odd = flush_subnormal(odd);
         self.odd[cursor] = odd;

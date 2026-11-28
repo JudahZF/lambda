@@ -111,7 +111,7 @@ Q = 2^24                     // the fixed-point scale of the average
 ### Drive and gain computer
 
 ```text
-d[n]   = 10^(drive_ramp[n] / 20)                  // f32
+d[n]   = fast_db_to_gain(drive_ramp[n])           // f32
 s_c[n] = flush(d[n] * x_c[n])
 a[n]   = max_c(abs(s_c[n]))
 c      = 10^(ceiling_db / 20)                     // f32, set on change
@@ -154,11 +154,11 @@ The reduction state `E` (`f64`, dB, starts at 0) follows the reduction that
 
 ```text
 H[n] = 0                                if m[n] = 1
-H[n] = -20 * log10(m[n])                otherwise, in f32
+H[n] = -fast_gain_to_db(m[n])           otherwise, in f32
 E    = H[n]                             if H[n] > E
 E    = E + beta_R * (H[n] - E)          otherwise
 E    = flush(E)
-e[n] = min(10^(-f32(E) / 20), m[n])     // f32; 1 when E = 0
+e[n] = min(fast_db_to_gain(-f32(E)), m[n]) // f32; 1 when E = 0
 ```
 
 `E >= H[n]` after each frame, so `e[n] <= m[n]` holds also in exact

@@ -325,8 +325,13 @@ The magnitude floor is `F = 1e-20`. For key samples `k_c[n]`,
 
 ```text
 v[n] = max_c(abs(k_c[n]))
-L[n] = 20 * log10(max(v[n], F))        // dBFS; silence is -400 dBFS
+L[n] = fast_gain_to_db(max(v[n], F))   // dBFS; silence is ≈ -400 dBFS
 ```
+
+Per-sample level and gain conversions in the dynamics kernels (`20 * log10`
+and `10^(x / 20)`) use the shared degree-5 minimax `fast_gain_to_db` and
+`fast_db_to_gain` polynomials (`math.rs`, within 1.2e-4 dB and 1e-5 dB of
+exact binary64 over the audio range, exact at `1.0 <-> 0 dB`, and monotonic).
 
 Compressor keys are defined below. Gate and expander use `k_c[n] = x_c[n]`.
 The floor prevents infinities in curve arithmetic. Samples above nominal full

@@ -37,10 +37,8 @@ use lambda_model::{
 use lambda_protocol::{EngineMessage, MeterTap, Request, SpectrumTap, Subscribe};
 
 /// The hash of the reference render, per `(target_os, target_arch)`.
-const GOLDEN: &[(&str, &str, u64)] = &[
-    ("linux", "x86_64", 0xa5f3_d3af_20a2_e78a),
-    ("macos", "aarch64", 0x451c_6520_9cd0_3f9c),
-];
+/// (Refresh the `macos`/`aarch64` hash on Apple Silicon after DSP spec updates.)
+const GOLDEN: &[(&str, &str, u64)] = &[("linux", "x86_64", 0x2bc0_b683_87c7_5432)];
 
 const MONO_CHANNELS: u16 = 32;
 const STEREO_CHANNELS: u16 = 4;

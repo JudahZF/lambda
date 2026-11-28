@@ -96,9 +96,10 @@ For each frame, in this order:
    crossfaded wet output used by the feedback path.
 7. Advance the shared circular write index once.
 
-Step 1 also advances the analogue state once per frame, for every
-character: the age and clock ramps, the 32-frame design clock, the
-transport generators and the noise generator. Only Tape uses the transport
+Step 1 also advances the age and clock ramps once per frame, for every
+character. For an analogue character it also advances the 32-frame design
+clock, the transport generators and the noise generator; Digital holds
+them (see "Analogue characters"). Only Tape uses the transport
 offset in step 2; only an analogue character uses the record path in
 step 5.
 
@@ -305,9 +306,13 @@ v_c[n] = x_c[n] + g[n]*r_c[n]
 ```
 
 Digital is the kernel of the sections above, bit for bit, at any age and
-noise value. The analogue state below still advances on every frame for
-every character, so a later change of character finds it in a defined
-state.
+noise value. On a Digital frame only the two ramps of item 1 below advance.
+The design clock, the generators, the drift state and both phases keep
+their values; Digital never reads them. A later change to an analogue
+character finds them in a defined state: it designs on its first frame and
+continues the generator sequences from where they stopped. The analogue
+state is thus a function of the analogue frames since creation or reset,
+not of all frames.
 
 **Per-frame order.** After the step-1 ramps, and before the taps are read:
 
@@ -315,7 +320,9 @@ state.
    `f32`, 20 ms linear). `clock_ms` follows the derived target time:
    every time-control write (time, sync, tempo, division) sets its target
    to `f32(T_ms)`, the same value that sets `D_target`. Creation settles it
-   at 350 ms; reset jumps it to its target.
+   at 350 ms; reset jumps it to its target. This item runs for every
+   character. For Digital, stop here: the noise values and `o` are 0 and
+   items 2–4 do not run.
 2. If the design clock is 0, design the record path from the ramped values
    (below). Then advance the clock by one, modulo 32. The clock is 0 at
    creation and reset, and any write to `character` sets it to 0, so the
@@ -447,8 +454,9 @@ still advances.
 
 The analogue record path has separate per-channel filter states and the
 same coefficients. The tape transport offset is shared by both channels.
-The noise generator draws a left and a right value on every frame, so the
-two sides get different noise and a mono instance uses the left value.
+The noise generator draws a left and a right value on every analogue frame,
+so the two sides get different noise and a mono instance uses the left
+value.
 
 ## Reset and warm-up
 

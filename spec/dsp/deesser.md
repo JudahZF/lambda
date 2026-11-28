@@ -131,8 +131,10 @@ L[n] = 10 log10(E[n])                 # RMS dBFS; E = 0 means −∞
 d[n] = clamp(L[n] − threshold_db[n], 0, amount_db[n])
 ```
 
-The reference computes `1 − ρ`, the energy update, the logarithm, and the
-curve in f32. When E is zero, it assigns d = 0 without evaluating a logarithm.
+The reference computes `1 − ρ`, the energy update, the logarithm
+(`0.5 * fast_gain_to_db(E[n])`), the curve, and the per-sample gain
+(`fast_db_to_gain(-r[n])`) in f32 (`math.rs` degree-5 minimax polynomials).
+When E is zero, it assigns d = 0 without evaluating a logarithm.
 There is no RMS-to-peak offset. For a sine with peak amplitude A at the band
 centre, the mean band power is A²/2, so its nominal detector level is
 `20 log10(A / sqrt(2))`, not `20 log10(A)`. The exponential average has a small

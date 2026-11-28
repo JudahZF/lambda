@@ -192,6 +192,27 @@ pub(crate) fn tangent(freq_hz: f32, rate_hz: f64) -> f64 {
     (PI * frequency / rate_hz).tan()
 }
 
+/// The coefficient design interval of a moving design ramp, in frames.
+const CONTROL_FRAMES: u32 = 16;
+
+/// Steps a design countdown for a frame. `moving` is true when a design
+/// smoother moved at the start of the frame; `settled` is true when all
+/// design smoothers have settled after the frame's tick. Returns true when
+/// the frame designs new coefficients: on a countdown of zero (the first
+/// frame of a ramp, then every 16th frame) and on the final ramp frame.
+fn control_tick(countdown: &mut u32, moving: bool, settled: bool) -> bool {
+    if !moving {
+        return false;
+    }
+    if *countdown == 0 || settled {
+        *countdown = CONTROL_FRAMES - 1;
+        true
+    } else {
+        *countdown -= 1;
+        false
+    }
+}
+
 #[derive(Debug)]
 struct Band {
     rate_hz: f64,
@@ -201,6 +222,8 @@ struct Band {
     shape_mix: [Smoother; 3],
     enabled: Smoother,
     coefficients: Coefficients,
+    /// Frames to the next coefficient design while a design ramp runs.
+    control_countdown: u32,
     state: [FilterState; 2],
 }
 
@@ -233,6 +256,7 @@ impl Band {
                 f64::from(q),
             )
             .into(),
+            control_countdown: 0,
             state: [FilterState::default(); 2],
         }
     }
@@ -248,9 +272,14 @@ impl Band {
             2 => self.frequency.set_target(value),
             3 => self.gain.set_target(value),
             4 => self.q.set_target(value),
-            5 => self.enabled.set_target(value),
-            _ => {}
+            5 => {
+                self.enabled.set_target(value);
+                return;
+            }
+            _ => return,
         }
+        // A design ramp starts or restarts: its first frame designs.
+        self.control_countdown = 0;
     }
 
     fn update_coefficients(&mut self) {
@@ -286,11 +315,10 @@ impl Band {
         self.coefficients = design.into();
     }
 
+    /// Advances every smoother one frame and designs coefficients on the
+    /// control grid of [`control_tick`].
     fn advance(&mut self) {
-        let moving = !self.frequency.is_settled()
-            || !self.gain.is_settled()
-            || !self.q.is_settled()
-            || self.shape_mix.iter().any(|mix| !mix.is_settled());
+        let moving = !self.design_is_settled();
         self.frequency.tick();
         self.gain.tick();
         self.q.tick();
@@ -298,19 +326,32 @@ impl Band {
             mix.tick();
         }
         self.enabled.tick();
-        if moving {
+        let settled = self.design_is_settled();
+        if control_tick(&mut self.control_countdown, moving, settled) {
             self.update_coefficients();
         }
+    }
+
+    /// True when no design smoother (shape, frequency, gain, Q) moves.
+    fn design_is_settled(&self) -> bool {
+        self.frequency.is_settled()
+            && self.gain.is_settled()
+            && self.q.is_settled()
+            && self.shape_mix.iter().all(Smoother::is_settled)
     }
 
     /// True when no smoother of the band moves. A frame then changes
     /// neither the smoothed values nor the coefficients.
     fn is_settled(&self) -> bool {
-        self.frequency.is_settled()
-            && self.gain.is_settled()
-            && self.q.is_settled()
-            && self.enabled.is_settled()
-            && self.shape_mix.iter().all(Smoother::is_settled)
+        self.design_is_settled() && self.enabled.is_settled()
+    }
+
+    /// True when the band output is exactly its flushed input: the gain or
+    /// the enable weight is settled at zero. The recurrence then does not
+    /// run and the state stays zero.
+    fn is_dry(&self) -> bool {
+        (self.gain.is_settled() && self.gain.value() == 0.0)
+            || (self.enabled.is_settled() && self.enabled.value() <= 0.0)
     }
 
     /// Runs the band over one block, frame by frame as in the spec order.
@@ -320,10 +361,25 @@ impl Band {
         if !self.is_settled() {
             for frame in 0..channels[0].len() {
                 self.advance();
+                if self.is_dry() {
+                    // The frame that makes the band dry clears its state.
+                    self.state = [FilterState::default(); 2];
+                    for channel in channels.iter_mut() {
+                        channel[frame] = flush_subnormal(channel[frame]);
+                    }
+                    continue;
+                }
                 let enabled = f64::from(self.enabled.value().clamp(0.0, 1.0));
                 for (state, channel) in self.state.iter_mut().zip(channels.iter_mut()) {
                     channel[frame] = band_sample(state, self.coefficients, enabled, channel[frame]);
                 }
+            }
+            return;
+        }
+        if self.is_dry() {
+            // A dry, settled band is skipped. Its state is already zero.
+            for sample in channels.iter_mut().flat_map(|channel| channel.iter_mut()) {
+                *sample = flush_subnormal(*sample);
             }
             return;
         }
@@ -362,6 +418,7 @@ impl Band {
 
     fn reset(&mut self) {
         self.state.fill(FilterState::default());
+        self.control_countdown = 0;
         self.frequency.jump(self.frequency.target());
         self.gain.jump(self.gain.target());
         self.q.jump(self.q.target());
@@ -501,6 +558,8 @@ pub struct HpLp {
     low_pass_mix: Smoother,
     fourth_order_mix: Smoother,
     coefficients: [Coefficients; 2],
+    /// Frames to the next coefficient design while a ramp runs.
+    control_countdown: u32,
     state: [[FilterState; 2]; 2],
 }
 
@@ -527,6 +586,20 @@ impl HpLp {
             Design::hp_lp(g, first_k, low_pass).into(),
             Design::hp_lp(g, 2.0 * (3.0 * PI / 8.0).cos(), low_pass).into(),
         ];
+    }
+
+    /// True when no smoother moves. Every `HpLp` smoother is a design smoother.
+    fn is_settled(&self) -> bool {
+        self.frequency.is_settled()
+            && self.low_pass_mix.is_settled()
+            && self.fourth_order_mix.is_settled()
+    }
+
+    /// True when the order weight is settled at zero (12 dB/oct). The
+    /// second section is then silent: it does not run and its state stays
+    /// zero, so a later order ramp starts it from zero.
+    fn second_is_off(&self) -> bool {
+        self.fourth_order_mix.is_settled() && self.fourth_order_mix.value() <= 0.0
     }
 }
 
@@ -558,6 +631,7 @@ impl Kernel for HpLp {
                 Design::hp_lp(g, first_k, f64::from(low_pass)).into(),
                 Design::hp_lp(g, 2.0 * (3.0 * PI / 8.0).cos(), f64::from(low_pass)).into(),
             ],
+            control_countdown: 0,
             state: [[FilterState::default(); 2]; 2],
         }
     }
@@ -567,8 +641,10 @@ impl Kernel for HpLp {
             1 => self.low_pass_mix.set_target(value),
             2 => self.fourth_order_mix.set_target(value),
             3 => self.frequency.set_target(value),
-            _ => {}
+            _ => return,
         }
+        // A ramp starts or restarts: its first frame designs.
+        self.control_countdown = 0;
     }
 
     #[allow(
@@ -576,13 +652,35 @@ impl Kernel for HpLp {
         reason = "audio is f32; recursive state stays f64"
     )]
     fn process(&mut self, channels: &mut [&mut [f32]]) {
-        let settled = self.frequency.is_settled()
-            && self.low_pass_mix.is_settled()
-            && self.fourth_order_mix.is_settled();
-        if settled {
+        if self.is_settled() {
             // No frame of this block moves a smoother or the coefficients.
-            // Both sections still run: the spec keeps the second warm at U=0.
             let [first_c, second_c] = self.coefficients;
+            if self.second_is_off() {
+                // 12 dB/oct: only the first section runs. The second
+                // section's state is already zero.
+                let sample = |state: &mut FilterState, input: f32| {
+                    flush_subnormal(state.tick(f64::from(input), first_c) as f32)
+                };
+                let [left_state, right_state] = &mut self.state[0];
+                match channels {
+                    // One loop for both channels lets their recursions overlap.
+                    [left, right] => {
+                        for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+                            *l = sample(left_state, *l);
+                            *r = sample(right_state, *r);
+                        }
+                    }
+                    _ => {
+                        for (state, channel) in [left_state, right_state].into_iter().zip(channels)
+                        {
+                            for value in channel.iter_mut() {
+                                *value = sample(state, *value);
+                            }
+                        }
+                    }
+                }
+                return;
+            }
             let fourth_order = f64::from(self.fourth_order_mix.value().clamp(0.0, 1.0));
             let sample = |state: &mut [FilterState; 2], input: f32| {
                 let first = state[0].tick(f64::from(input), first_c);
@@ -614,26 +712,37 @@ impl Kernel for HpLp {
             return;
         }
         for frame in 0..channels[0].len() {
-            let moving = !self.frequency.is_settled()
-                || !self.low_pass_mix.is_settled()
-                || !self.fourth_order_mix.is_settled();
+            let moving = !self.is_settled();
             self.frequency.tick();
             self.low_pass_mix.tick();
             let fourth_order = f64::from(self.fourth_order_mix.tick().clamp(0.0, 1.0));
-            if moving {
+            let settled = self.is_settled();
+            if control_tick(&mut self.control_countdown, moving, settled) {
                 self.update_coefficients();
+            }
+            let second_off = self.second_is_off();
+            if second_off {
+                // The frame that settles the order at 12 dB/oct clears the
+                // second section.
+                self.state[1] = [FilterState::default(); 2];
             }
             for (index, channel) in channels.iter_mut().enumerate() {
                 let first =
                     self.state[0][index].tick(f64::from(channel[frame]), self.coefficients[0]);
-                let second = self.state[1][index].tick(first, self.coefficients[1]);
-                channel[frame] = flush_subnormal((first + fourth_order * (second - first)) as f32);
+                let output = if second_off {
+                    first
+                } else {
+                    let second = self.state[1][index].tick(first, self.coefficients[1]);
+                    first + fourth_order * (second - first)
+                };
+                channel[frame] = flush_subnormal(output as f32);
             }
         }
     }
 
     fn reset(&mut self) {
         self.state.fill([FilterState::default(); 2]);
+        self.control_countdown = 0;
         self.frequency.jump(self.frequency.target());
         self.low_pass_mix.jump(self.low_pass_mix.target());
         self.fourth_order_mix.jump(self.fourth_order_mix.target());
@@ -1083,6 +1192,202 @@ mod tests {
             for size in [19, 127, MAX_BLOCK_FRAMES] {
                 assert_eq!(render(1), render(size));
             }
+        }
+    }
+
+    /// Renders a stereo kernel with parameter events at exact frame
+    /// offsets. Blocks are at most `block` frames and also end at events.
+    fn render_events<K: Kernel>(
+        rate: SampleRate,
+        events: &[(usize, u16, f32)],
+        frames: usize,
+        block: usize,
+    ) -> (K, [Vec<f32>; 2]) {
+        let mut kernel = K::new(&config(rate, Width::Stereo));
+        let mut left: Vec<f32> = (0..frames).map(|n| 0.2 * (n as f32 * 0.07).sin()).collect();
+        let mut right: Vec<f32> = (0..frames)
+            .map(|n| 0.3 * (n as f32 * 0.031).cos())
+            .collect();
+        let mut pending = events.iter().peekable();
+        let mut start = 0;
+        while start < frames {
+            while let Some(&&(_, id, value)) = pending.peek().filter(|event| event.0 == start) {
+                kernel.set_param(ParamId(id), value);
+                pending.next();
+            }
+            let next_event = pending.peek().map_or(frames, |event| event.0);
+            let end = (start + block).min(next_event);
+            kernel.process(&mut [&mut left[start..end], &mut right[start..end]]);
+            start = end;
+        }
+        (kernel, [left, right])
+    }
+
+    /// Ramps design coefficients on the 16-frame grid, the dry-band state
+    /// clear and the 12 dB/oct second-section clear all happen at frame
+    /// offsets, not at block edges.
+    #[test]
+    fn eq_events_at_any_frame_offset_are_block_independent() {
+        for rate in SampleRate::ALL {
+            let n = rate.hz() as usize / 50;
+            // Gain up, disable, enable after the band is dry, a frequency
+            // retarget mid-ramp, gain to 0 dB, then back up.
+            let band = [
+                (0, 3, 12.0),
+                (5, 2, 3_000.0),
+                (n / 3, 5, 0.0),
+                (n / 3 + n + 37, 5, 1.0),
+                (n / 3 + n + 101, 2, 200.0),
+                (3 * n, 3, 0.0),
+                (4 * n + 11, 3, -9.0),
+            ];
+            let numbered = band.map(|(frame, id, value)| (frame, 32 + id, value));
+            // 24 dB/oct, back to 12 dB/oct, then 24 dB/oct after it settles.
+            let filter = [
+                (0, 2, 1.0),
+                (3, 3, 400.0),
+                (n / 2, 2, 0.0),
+                (n / 2 + n + 29, 2, 1.0),
+                (3 * n + 5, 1, 1.0),
+            ];
+            let frames = 6 * n;
+            let reference_band = render_events::<EqBand>(rate, &band, frames, 1).1;
+            let reference_eq8 = render_events::<Eq8>(rate, &numbered, frames, 1).1;
+            let reference_filter = render_events::<HpLp>(rate, &filter, frames, 1).1;
+            for block in [7, 16, 19, 127, MAX_BLOCK_FRAMES] {
+                assert_eq!(
+                    render_events::<EqBand>(rate, &band, frames, block).1,
+                    reference_band
+                );
+                assert_eq!(
+                    render_events::<Eq8>(rate, &numbered, frames, block).1,
+                    reference_eq8
+                );
+                assert_eq!(
+                    render_events::<HpLp>(rate, &filter, frames, block).1,
+                    reference_filter
+                );
+            }
+        }
+    }
+
+    /// While a design ramp runs, coefficients change on its first frame,
+    /// every 16th frame after it and its final frame, which lands exactly
+    /// on the settled design.
+    #[test]
+    fn eq_ramp_coefficients_follow_the_control_grid() {
+        for rate in SampleRate::ALL {
+            let n = rate.hz() as usize / 50;
+            let retarget = 37;
+            let expected: Vec<usize> = (0..retarget)
+                .step_by(16)
+                .chain((retarget..retarget + n).step_by(16))
+                .chain([retarget + n - 1])
+                .collect();
+            let cfg = config(rate, Width::Mono);
+            let mut eq = EqBand::new(&cfg);
+            let mut filter = HpLp::new(&cfg);
+            eq.set_param(ParamId(3), 6.0);
+            filter.set_param(ParamId(3), 1_000.0);
+            let mut band_changes = Vec::new();
+            let mut filter_changes = Vec::new();
+            for frame in 0..retarget + n + 64 {
+                if frame == retarget {
+                    eq.set_param(ParamId(2), 5_000.0);
+                    filter.set_param(ParamId(3), 200.0);
+                }
+                let band_before = eq.bands[0].coefficients.a1;
+                let filter_before = filter.coefficients[0].a1;
+                eq.process(&mut [&mut [0.1]]);
+                filter.process(&mut [&mut [0.1]]);
+                if eq.bands[0].coefficients.a1 != band_before {
+                    band_changes.push(frame);
+                }
+                if filter.coefficients[0].a1 != filter_before {
+                    filter_changes.push(frame);
+                }
+            }
+            assert_eq!(band_changes, expected, "{rate:?} band");
+            assert_eq!(filter_changes, expected, "{rate:?} HpLp");
+            let mut settled_eq = EqBand::new(&cfg);
+            settled_eq.set_param(ParamId(2), 5_000.0);
+            settled_eq.set_param(ParamId(3), 6.0);
+            settled_eq.reset();
+            let mut settled_filter = HpLp::new(&cfg);
+            settled_filter.set_param(ParamId(3), 200.0);
+            settled_filter.reset();
+            let bits = |c: Coefficients| [c.a1, c.a2, c.a3, c.mix[0], c.mix[1], c.mix[2]];
+            assert_eq!(
+                bits(eq.bands[0].coefficients),
+                bits(settled_eq.bands[0].coefficients)
+            );
+            for (moved, settled) in filter.coefficients.iter().zip(settled_filter.coefficients) {
+                assert_eq!(bits(*moved), bits(settled));
+            }
+        }
+    }
+
+    /// A band that becomes dry clears its state, so a later enable or gain
+    /// ramp starts exactly like a band that was dry since reset.
+    #[test]
+    fn eq_dry_bands_clear_state_and_restart_cold() {
+        for rate in SampleRate::ALL {
+            let n = rate.hz() as usize / 50;
+            let cfg = config(rate, Width::Mono);
+            let input: Vec<f32> = (0..4 * n).map(|k| 0.3 * (k as f32 * 0.05).sin()).collect();
+            for (dry_id, dry_value, wet_value) in [(5, 0.0, 1.0), (3, 0.0, 12.0)] {
+                let mut warm = EqBand::new(&cfg);
+                warm.set_param(ParamId(2), 300.0);
+                warm.set_param(ParamId(3), 12.0);
+                warm.reset();
+                let mut audio = input.clone();
+                warm.process(&mut [&mut audio]);
+                warm.set_param(ParamId(dry_id), dry_value);
+                let mut audio = input.clone();
+                warm.process(&mut [&mut audio]);
+                assert_eq!(&audio[n..], &input[n..], "dry after the ramp");
+                assert!(
+                    warm.bands[0]
+                        .state
+                        .iter()
+                        .all(|state| state.ic1 == 0.0 && state.ic2 == 0.0)
+                );
+
+                let mut cold = EqBand::new(&cfg);
+                cold.set_param(ParamId(2), 300.0);
+                cold.set_param(ParamId(3), 12.0);
+                cold.set_param(ParamId(dry_id), dry_value);
+                cold.reset();
+                warm.set_param(ParamId(dry_id), wet_value);
+                cold.set_param(ParamId(dry_id), wet_value);
+                let mut expected = input.clone();
+                let mut actual = input.clone();
+                cold.process(&mut [&mut expected]);
+                warm.process(&mut [&mut actual]);
+                assert_eq!(actual, expected, "{rate:?} id {dry_id}");
+            }
+        }
+    }
+
+    /// At a settled 12 dB/oct order the second section's state is zero, so
+    /// an order ramp to 24 dB/oct starts it from zero.
+    #[test]
+    fn eq_hp_lp_second_section_is_cleared_at_twelve_db() {
+        for rate in SampleRate::ALL {
+            let n = rate.hz() as usize / 50;
+            let events = [(0, 2, 1.0), (n + 3, 2, 0.0)];
+            let (filter, _) = render_events::<HpLp>(rate, &events, 3 * n, 1);
+            assert!(filter.second_is_off());
+            assert!(
+                filter.state[0]
+                    .iter()
+                    .any(|state| state.ic1 != 0.0 && state.ic2 != 0.0)
+            );
+            assert!(
+                filter.state[1]
+                    .iter()
+                    .all(|state| state.ic1 == 0.0 && state.ic2 == 0.0)
+            );
         }
     }
 

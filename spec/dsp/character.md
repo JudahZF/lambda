@@ -315,7 +315,10 @@ v[m]    = F(e(u[m]))         if blend != 0; v[m] = 0 if blend == 0
 E[n]    = 0.5 * v[2(n-16)] + sum(q[j] * v[2(n-j-1)+1], j = 0..31)
 ```
 
-Accumulate in increasing j, as in saturation.md. The current odd sample
+Evaluate both 32-tap sums in the folded order `S` of saturation.md
+("Folded odd-phase sum"): `u[2n+1] = 2 * S(x)` with `x[j] = w[n-j]`, and
+`E[n] = 0.5 * v[2(n-16)] + S(x)` with `x[j] = v[2(n-j-1)+1]`, the folded sum
+first and the centre-tap product added last. The current odd sample
 `v[2n+1]` MUST NOT be used in `E[n]`. `E[n]` lines up with `w[n-32]`.
 
 The residual then passes a one-pole DC blocker at 5 Hz, because a biased

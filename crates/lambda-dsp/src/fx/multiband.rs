@@ -6,6 +6,7 @@ use super::Memo;
 use super::dynamics::{CurveMode, GainComputer, LEVEL_FLOOR, PeakDetector};
 use super::eq::{Coefficients, DEFAULT_Q, Design, FilterState, SHAPES, Shape, tangent};
 use crate::curve::{Band as ResponseBand, Biquad, Response};
+use crate::math::{fast_db_to_gain, fast_gain_to_db};
 use crate::meter::BAND_CHANGES;
 use crate::{
     Kernel, KernelConfig, MeterDesc, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, Unit,
@@ -139,6 +140,10 @@ macro_rules! multiband_params {
     };
 }
 
+/// The frames of the dynamic EQ control grid: a band redesigns its EQ
+/// filter on frames `0, 8, 16, …` after `new` or `reset`, at most.
+const EQ_CONTROL_FRAMES: u8 = 8;
+
 /// Splits a band ID `band * 16 + n` into a band index and `n`.
 fn band_id(id: ParamId) -> Option<(usize, u16)> {
     let number = usize::from(id.0 / 16);
@@ -148,14 +153,14 @@ fn band_id(id: ParamId) -> Option<(usize, u16)> {
 }
 
 /// The level of the loudest channel in dB, as the dynamics kernels measure
-/// it. `memo` caches the `gain_to_db` of the floored peak.
+/// it.
 #[allow(
     clippy::cast_possible_truncation,
     reason = "detector levels are f32, as in the dynamics kernels"
 )]
-fn linked_level_db(samples: impl Iterator<Item = f64>, memo: &mut Memo) -> f32 {
+fn linked_level_db(samples: impl Iterator<Item = f64>) -> f32 {
     let peak = samples.fold(0.0_f32, |peak, sample| peak.max((sample as f32).abs()));
-    memo.get(peak.max(LEVEL_FLOOR), gain_to_db)
+    fast_gain_to_db(peak.max(LEVEL_FLOOR))
 }
 
 /// One dynamic EQ band: a static EQ band whose gain also follows a detector.
@@ -181,8 +186,10 @@ struct DynamicBand {
     key_state: [FilterState; 2],
     /// The signed dynamic gain of the last frame, `E * Delta`, in dB.
     change_db: f32,
-    /// `gain_to_db` of the key peak.
-    level_db: Memo,
+    /// The frame of the EQ control grid: 0 on a grid frame.
+    control_phase: u8,
+    /// True when the shape, frequency or Q moved since the last EQ design.
+    filter_stale: bool,
 }
 
 impl DynamicBand {
@@ -213,7 +220,8 @@ impl DynamicBand {
             eq_state: [FilterState::default(); 2],
             key_state: [FilterState::default(); 2],
             change_db: 0.0,
-            level_db: Memo::new(LEVEL_FLOOR, gain_to_db),
+            control_phase: 0,
+            filter_stale: false,
         };
         band.update_filter();
         band.update_eq(band.gain.value());
@@ -349,6 +357,7 @@ impl DynamicBand {
         };
         if filter_moving {
             self.update_filter();
+            self.filter_stale = true;
         }
 
         let key = self.key;
@@ -357,7 +366,6 @@ impl DynamicBand {
                 .iter()
                 .zip(&mut self.key_state)
                 .map(|(input, state)| state.tick(f64::from(*input), key)),
-            &mut self.level_db,
         );
         let depth = range.abs();
         let curve = GainComputer {
@@ -371,16 +379,22 @@ impl DynamicBand {
             .tick(curve.reduction_db(level).min(depth), f64::from(depth));
         let dynamic = if range < 0.0 { -amount } else { amount };
         let total = gain + dynamic;
-        // Any change of the total gain needs a new design; equal values do not.
-        if filter_moving || total.to_bits() != self.applied_db.to_bits() {
+        // On a grid frame, a moved filter or any change of the total gain
+        // needs a new design; equal values do not. The grid counts frames,
+        // not blocks, so every block split gives the same designs.
+        if self.control_phase == 0
+            && (self.filter_stale || total.to_bits() != self.applied_db.to_bits())
+        {
             self.update_eq(total);
+            self.filter_stale = false;
         }
+        self.control_phase = (self.control_phase + 1) % EQ_CONTROL_FRAMES;
 
         for (samples, state) in channels.iter_mut().zip(&mut self.eq_state) {
             let dry = f64::from(samples[frame]);
             let wet = state.tick(dry, self.eq);
-            // A band that is off or at 0 dB keeps the input bits.
-            if enabled != 0.0 && total != 0.0 {
+            // A band that is off or designed for 0 dB keeps the input bits.
+            if enabled != 0.0 && self.applied_db != 0.0 {
                 samples[frame] = flush_subnormal((dry + f64::from(enabled) * (wet - dry)) as f32);
             }
         }
@@ -405,6 +419,8 @@ impl DynamicBand {
         self.eq_state = [FilterState::default(); 2];
         self.key_state = [FilterState::default(); 2];
         self.change_db = 0.0;
+        self.control_phase = 0;
+        self.filter_stale = false;
         self.update_filter();
         self.update_eq(self.gain.value());
     }
@@ -573,9 +589,8 @@ struct CompressorBand {
     detector: PeakDetector,
     /// The gain change of the last frame, `-(1 - beta) * B`, in dB.
     change_db: f32,
-    /// `gain_to_db` of the band peak.
-    level_db: Memo,
-    /// `db_to_gain` of the wet band level.
+    /// `fast_db_to_gain` of the wet band level: it holds while the
+    /// reduction and the band gain hold.
     wet_gain: Memo,
 }
 
@@ -588,8 +603,7 @@ impl CompressorBand {
             bypass: Smoother::new(params[5].default, rate, PARAM_RAMP_MS),
             detector: PeakDetector::new(rate, params[2].default, params[3].default),
             change_db: 0.0,
-            level_db: Memo::new(LEVEL_FLOOR, gain_to_db),
-            wet_gain: Memo::new(0.0, db_to_gain),
+            wet_gain: Memo::new(0.0, fast_db_to_gain),
         }
     }
 
@@ -618,7 +632,7 @@ impl CompressorBand {
         let bypass = self.bypass.tick().clamp(0.0, 1.0);
         let meter = (1.0 - bypass) * reduction;
         self.change_db = 0.0 - meter;
-        let wet = self.wet_gain.get(gain - reduction, db_to_gain);
+        let wet = self.wet_gain.get(gain - reduction, fast_db_to_gain);
         (bypass + (1.0 - bypass) * wet, meter)
     }
 
@@ -652,7 +666,7 @@ impl CompressorBand {
 
 /// The linear gain of a multiband band: the band gain less the reduction,
 /// mixed with unity by the bypass weight. [`CompressorBand::tick`] has the
-/// same law with a cached `db_to_gain`.
+/// same law with a cached `fast_db_to_gain`.
 fn band_gain(gain_db: f32, reduction_db: f32, bypass: f32) -> f32 {
     let wet = db_to_gain(gain_db - reduction_db);
     bypass + (1.0 - bypass) * wet
@@ -697,7 +711,8 @@ pub struct Multiband {
     channels: [ChannelSplit; 2],
     bands: [CompressorBand; BANDS],
     reduction: f32,
-    /// `db_to_gain` of the output trim: it holds while the trim is settled.
+    /// `fast_db_to_gain` of the output trim: it holds while the trim is
+    /// settled.
     output_gain: Memo,
 }
 
@@ -749,7 +764,7 @@ impl Kernel for Multiband {
                 CompressorBand::new(rate, &params[first..first + MULTIBAND_BAND_PARAMS])
             }),
             reduction: 0.0,
-            output_gain: Memo::new(params[4].default, db_to_gain),
+            output_gain: Memo::new(params[4].default, fast_db_to_gain),
         }
     }
 
@@ -785,7 +800,7 @@ impl Kernel for Multiband {
                 self.update_splits();
             }
             let knee = self.knee.tick();
-            let output = f64::from(self.output_gain.get(self.output.tick(), db_to_gain));
+            let output = f64::from(self.output_gain.get(self.output.tick(), fast_db_to_gain));
             let width = channels.len();
             for ((bands, split), samples) in signals
                 .iter_mut()
@@ -796,10 +811,7 @@ impl Kernel for Multiband {
             }
             let mut gains = [0.0_f64; BANDS];
             for (index, (band, gain)) in self.bands.iter_mut().zip(&mut gains).enumerate() {
-                let level = linked_level_db(
-                    signals[..width].iter().map(|bands| bands[index]),
-                    &mut band.level_db,
-                );
+                let level = linked_level_db(signals[..width].iter().map(|bands| bands[index]));
                 let (linear, reduction) = band.tick(level, knee);
                 *gain = f64::from(linear);
                 self.reduction = self.reduction.max(reduction);

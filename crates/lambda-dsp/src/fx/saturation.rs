@@ -57,6 +57,40 @@ pub(crate) const HALF_BAND_ODD: [f32; PHASE_TAPS] = [
     -8.937_776e-6,
 ];
 
+/// The folded sums use 4 lanes over the 16 symmetric pairs.
+const FOLD_LANES: usize = 4;
+
+// The fold below needs `q[j] == q[31-j]` bit for bit and whole lane groups.
+const _: () = {
+    assert!(PHASE_TAPS.is_multiple_of(2 * FOLD_LANES));
+    let mut j = 0;
+    while j < PHASE_TAPS / 2 {
+        assert!(HALF_BAND_ODD[j].to_bits() == HALF_BAND_ODD[PHASE_TAPS - 1 - j].to_bits());
+        j += 1;
+    }
+};
+
+/// The odd-phase sum `sum(q[j] * x[j], j=0..31)` of a 32-sample `window`,
+/// in the folded order of `spec/dsp/saturation.md`: pair `j` is
+/// `x[j] + x[31-j]`, lane `j % 4` accumulates pairs in increasing `j`, and
+/// the lanes combine as `(a0 + a1) + (a2 + a3)`. The pairs are symmetric,
+/// so the window may run oldest-first or newest-first.
+pub(crate) fn half_band_odd_sum(window: &[f32]) -> f32 {
+    debug_assert_eq!(window.len(), PHASE_TAPS);
+    let (low, high) = window.split_at(PHASE_TAPS / 2);
+    let mut lanes = [0.0_f32; FOLD_LANES];
+    for ((low, high), coefficients) in low
+        .chunks_exact(FOLD_LANES)
+        .zip(high.rchunks_exact(FOLD_LANES))
+        .zip(HALF_BAND_ODD.chunks_exact(FOLD_LANES))
+    {
+        for lane in 0..FOLD_LANES {
+            lanes[lane] += (low[lane] + high[FOLD_LANES - 1 - lane]) * coefficients[lane];
+        }
+    }
+    (lanes[0] + lanes[1]) + (lanes[2] + lanes[3])
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ShelfKind {
     Low,
@@ -229,13 +263,7 @@ impl ChannelState {
     /// frame `n - 16` (even phase) and the odd phase FIR, before `tanh`.
     fn phases(&self, position: usize) -> (f32, f32) {
         let newest = position + TONED_FRAMES;
-        let mut odd = 0.0;
-        for (coefficient, sample) in HALF_BAND_ODD
-            .iter()
-            .zip(self.toned[newest + 1 - PHASE_TAPS..=newest].iter().rev())
-        {
-            odd += coefficient * sample;
-        }
+        let odd = half_band_odd_sum(&self.toned[newest + 1 - PHASE_TAPS..=newest]);
         (self.toned[newest - PHASE_TAPS / 2], odd)
     }
 
@@ -298,13 +326,8 @@ impl ChannelState {
         // Keep high-rate frame 2n. The odd phase uses frame 2n-1 and older,
         // so store the current odd phase only after this convolution.
         let delayed = (cursor + PHASE_TAPS / 2) % PHASE_TAPS;
-        let mut wet = 0.5 * self.even_history[delayed];
-        for (coefficient, sample) in HALF_BAND_ODD
-            .iter()
-            .zip(self.odd_history[cursor..cursor + PHASE_TAPS].iter().rev())
-        {
-            wet += coefficient * sample;
-        }
+        let wet = 0.5 * self.even_history[delayed]
+            + half_band_odd_sum(&self.odd_history[cursor..cursor + PHASE_TAPS]);
         self.odd_history[cursor] = saturated_odd;
         self.odd_history[cursor + PHASE_TAPS] = saturated_odd;
         self.position = (self.position + 1) % TONED_FRAMES;

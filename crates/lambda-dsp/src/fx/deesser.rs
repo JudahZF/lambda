@@ -1,14 +1,16 @@
 //! The wideband de-esser kernel. See `spec/dsp/deesser.md`.
 
 use super::Memo;
+use crate::math::{fast_db_to_gain, fast_gain_to_db};
 use crate::{
     Kernel, KernelConfig, MeterDesc, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, Unit,
-    db_to_gain, flush_subnormal,
+    flush_subnormal,
 };
 
 const DETECTOR_MS: f32 = 1.0;
 /// The share of the threshold power below which the band level is surely
-/// below the threshold: 0.044 dB, far above the error of `log10` in f32.
+/// below the threshold: 0.044 dB, far above the 0.000 12 dB error of
+/// `fast_gain_to_db`.
 const QUIET_MARGIN: f64 = 0.99;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -100,19 +102,22 @@ pub struct DeEsser {
     block_reduction_db: f32,
     /// The largest band power of the last block, linear.
     block_power: f32,
-    /// `db_to_gain` of the negated reduction.
+    /// `fast_db_to_gain` of the negated reduction: it holds while the
+    /// reduction is at rest.
     gain: Memo,
 }
 
 impl DeEsser {
     /// `quiet` is a band power below which the level is surely below the
-    /// threshold, so the wanted reduction is 0 without `log10`.
+    /// threshold, so the wanted reduction is 0 without a dB conversion.
     fn gain_for_power(&mut self, power: f32, threshold_db: f32, amount_db: f32, quiet: f64) -> f32 {
         self.band_power = flush_subnormal(
             self.power_coefficient * self.band_power + (1.0 - self.power_coefficient) * power,
         );
         let desired_db = if self.band_power > 0.0 && f64::from(self.band_power) >= quiet {
-            wanted_reduction_db(10.0 * self.band_power.log10(), threshold_db, amount_db)
+            // A power in dB is half the amplitude dB of the same value.
+            let level_db = 0.5 * fast_gain_to_db(self.band_power);
+            wanted_reduction_db(level_db, threshold_db, amount_db)
         } else {
             0.0
         };
@@ -126,7 +131,7 @@ impl DeEsser {
         );
         self.block_reduction_db = self.block_reduction_db.max(self.reduction_db);
         self.block_power = self.block_power.max(self.band_power);
-        self.gain.get(-self.reduction_db, db_to_gain)
+        self.gain.get(-self.reduction_db, fast_db_to_gain)
     }
 }
 
@@ -189,7 +194,7 @@ impl Kernel for DeEsser {
             reduction_db: 0.0,
             block_reduction_db: 0.0,
             block_power: 0.0,
-            gain: Memo::new(0.0, db_to_gain),
+            gain: Memo::new(0.0, fast_db_to_gain),
         }
     }
 
@@ -209,7 +214,7 @@ impl Kernel for DeEsser {
         self.block_reduction_db = 0.0;
         self.block_power = 0.0;
         // With a settled threshold, a band power below `quiet` asks for no
-        // reduction. A moving threshold takes the `log10` path on every frame.
+        // reduction. A moving threshold takes the dB path on every frame.
         let quiet = if self.threshold.is_settled() {
             10.0_f64.powf(f64::from(self.threshold.value()) / 10.0) * QUIET_MARGIN
         } else {
@@ -283,7 +288,7 @@ impl Kernel for DeEsser {
 )]
 mod tests {
     use super::*;
-    use crate::{MAX_BLOCK_FRAMES, Width, gain_to_db};
+    use crate::{MAX_BLOCK_FRAMES, Width, db_to_gain, gain_to_db};
 
     fn configured(rate: SampleRate, width: Width, parameters: &[(u16, f32)]) -> DeEsser {
         let config = KernelConfig::new(rate, width, MAX_BLOCK_FRAMES).expect("valid test config");

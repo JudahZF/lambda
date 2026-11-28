@@ -15,6 +15,8 @@ const SWEEP_OCTAVES: f64 = 2.0;
 const MIN_BREAK_HZ: f64 = 20.0;
 const MAX_BREAK_HZ: f64 = 20_000.0;
 const MAX_FEEDBACK: f32 = 0.95;
+/// The LFO and all-pass coefficient update interval, in frames.
+const CONTROL_FRAMES: usize = 16;
 
 /// The state of one first-order all-pass stage.
 #[derive(Clone, Copy, Debug, Default)]
@@ -31,6 +33,11 @@ pub struct Phaser {
     shape: Shape,
     stages: [[Stage; MAX_STAGES]; 2],
     feedback_state: [f32; 2],
+    /// The all-pass coefficient of each channel, held between grid frames.
+    coefficients: [f32; 2],
+    /// Frames since the last control grid frame, `0..CONTROL_FRAMES`.
+    /// Zero designs new coefficients on the next frame.
+    control_phase: usize,
     phase: u32,
     step: u32,
     depth: Smoother,
@@ -94,6 +101,8 @@ impl Kernel for Phaser {
             shape: Shape::Sine,
             stages: [[Stage::default(); MAX_STAGES]; 2],
             feedback_state: [0.0; 2],
+            coefficients: [0.0; 2],
+            control_phase: 0,
             phase: 0,
             step: phase_step(0.5, rate),
             depth: Smoother::new(0.7, rate, PARAM_RAMP_MS),
@@ -128,39 +137,72 @@ impl Kernel for Phaser {
         }
     }
 
+    /// Runs in runs that end on the 16-frame control grid. The smoothers
+    /// and the LFO phase advance every frame. The all-pass coefficients
+    /// change only on a grid frame, so each channel's stage chain runs a
+    /// whole run with one coefficient.
     fn process(&mut self, channels: &mut [&mut [f32]]) {
-        for frame in 0..channels[0].len() {
-            let depth = self.depth.tick().clamp(0.0, 1.0);
-            let centre_hz = self.centre_hz.tick();
-            let feedback = self.feedback.tick().clamp(-MAX_FEEDBACK, MAX_FEEDBACK);
-            let offset = phase_offset(self.stereo_phase_deg.tick());
-            let wet_fraction = self.mix.tick().clamp(0.0, 1.0);
-            for (channel, samples) in channels.iter_mut().enumerate() {
-                let phase = if channel == 0 {
-                    self.phase
-                } else {
-                    self.phase.wrapping_add(offset)
-                };
-                let octaves = SWEEP_OCTAVES * f64::from(depth) * self.shape.value(phase);
-                let a = self.coefficient(centre_hz, octaves);
-                let dry = samples[frame];
-                let mut signal = flush_subnormal(dry + feedback * self.feedback_state[channel]);
-                for stage in &mut self.stages[channel][..self.stage_count] {
-                    let output = flush_subnormal(a * (signal - stage.output) + stage.input);
-                    stage.input = signal;
-                    stage.output = output;
-                    signal = output;
+        let frames = channels[0].len();
+        let mut start = 0;
+        while start < frames {
+            let run = (CONTROL_FRAMES - self.control_phase).min(frames - start);
+            let mut feedback = [0.0_f32; CONTROL_FRAMES];
+            let mut wet_fraction = [0.0_f32; CONTROL_FRAMES];
+            for (index, (g, m)) in feedback
+                .iter_mut()
+                .zip(&mut wet_fraction)
+                .take(run)
+                .enumerate()
+            {
+                let depth = self.depth.tick().clamp(0.0, 1.0);
+                let centre_hz = self.centre_hz.tick();
+                let offset = phase_offset(self.stereo_phase_deg.tick());
+                *g = self.feedback.tick().clamp(-MAX_FEEDBACK, MAX_FEEDBACK);
+                *m = self.mix.tick().clamp(0.0, 1.0);
+                if index == 0 && self.control_phase == 0 {
+                    for channel in 0..channels.len() {
+                        let phase = if channel == 0 {
+                            self.phase
+                        } else {
+                            self.phase.wrapping_add(offset)
+                        };
+                        let octaves = SWEEP_OCTAVES * f64::from(depth) * self.shape.value(phase);
+                        self.coefficients[channel] = self.coefficient(centre_hz, octaves);
+                    }
                 }
-                self.feedback_state[channel] = signal;
-                samples[frame] = mix(dry, signal, wet_fraction);
+                self.phase = self.phase.wrapping_add(self.step);
             }
-            self.phase = self.phase.wrapping_add(self.step);
+            self.control_phase = (self.control_phase + run) % CONTROL_FRAMES;
+            for (channel, samples) in channels.iter_mut().enumerate() {
+                let a = self.coefficients[channel];
+                let stages = &mut self.stages[channel][..self.stage_count];
+                let mut previous = self.feedback_state[channel];
+                for ((sample, &g), &m) in samples[start..start + run]
+                    .iter_mut()
+                    .zip(&feedback)
+                    .zip(&wet_fraction)
+                {
+                    let dry = *sample;
+                    let mut signal = flush_subnormal(dry + g * previous);
+                    for stage in stages.iter_mut() {
+                        let output = flush_subnormal(a * (signal - stage.output) + stage.input);
+                        stage.input = signal;
+                        stage.output = output;
+                        signal = output;
+                    }
+                    previous = signal;
+                    *sample = mix(dry, signal, m);
+                }
+                self.feedback_state[channel] = previous;
+            }
+            start += run;
         }
     }
 
     fn reset(&mut self) {
         self.stages = [[Stage::default(); MAX_STAGES]; 2];
         self.feedback_state = [0.0; 2];
+        self.control_phase = 0;
         self.phase = 0;
         for smoother in [
             &mut self.depth,
@@ -290,58 +332,96 @@ mod tests {
         }
     }
 
+    /// The 16-frame control grid counts frames, so block sizes on and off
+    /// the grid give the same audio. Reset restarts the grid.
     #[test]
     fn block_splits_and_reset_do_not_change_audio() {
         for rate in SampleRate::ALL {
             for width in Width::ALL {
-                let mut one: Phaser = make(rate, width, &[(2, 3.0)]);
-                let mut many: Phaser = make(rate, width, &[(2, 3.0)]);
-                for segment in 0..6 {
-                    let params: &[(u16, f32)] = match segment {
-                        1 => &[(1, 2.0), (4, 3_000.0), (5, -80.0), (6, 0.0)],
-                        2 => &[(1, 1.0), (8, 1.0), (7, 100.0), (3, 30.0)],
-                        3 => &[(2, 10.0), (5, 95.0), (6, 180.0), (1, 2.0)],
-                        _ => &[],
-                    };
-                    for &(id, value) in params {
-                        one.set_param(ParamId(id), value);
-                        many.set_param(ParamId(id), value);
+                for size in [7, 16, 113] {
+                    let mut one: Phaser = make(rate, width, &[(2, 3.0)]);
+                    let mut many: Phaser = make(rate, width, &[(2, 3.0)]);
+                    for segment in 0..6 {
+                        let params: &[(u16, f32)] = match segment {
+                            1 => &[(1, 2.0), (4, 3_000.0), (5, -80.0), (6, 0.0)],
+                            2 => &[(1, 1.0), (8, 1.0), (7, 100.0), (3, 30.0)],
+                            3 => &[(2, 10.0), (5, 95.0), (6, 180.0), (1, 2.0)],
+                            _ => &[],
+                        };
+                        for &(id, value) in params {
+                            one.set_param(ParamId(id), value);
+                            many.set_param(ParamId(id), value);
+                        }
+                        let input = sine(
+                            rate,
+                            width.channels(),
+                            330.0 + 100.0 * f64::from(segment),
+                            0.3,
+                            1_500,
+                        );
+                        let mut expected = input.clone();
+                        let mut actual = input;
+                        render(&mut one, &mut expected, 1);
+                        render(&mut many, &mut actual, size);
+                        assert_eq!(
+                            actual, expected,
+                            "{rate:?} {width:?} {size} segment {segment}"
+                        );
                     }
-                    let input = sine(
+                    many.reset();
+                    let mut fresh: Phaser = make(
                         rate,
-                        width.channels(),
-                        330.0 + 100.0 * f64::from(segment),
-                        0.3,
-                        1_500,
+                        width,
+                        &[
+                            (1, 2.0),
+                            (2, 10.0),
+                            (3, 30.0),
+                            (4, 3_000.0),
+                            (5, 95.0),
+                            (6, 180.0),
+                            (7, 100.0),
+                            (8, 1.0),
+                        ],
                     );
+                    let input = sine(rate, width.channels(), 500.0, 0.3, 3_000);
                     let mut expected = input.clone();
                     let mut actual = input;
-                    render(&mut one, &mut expected, 1);
-                    render(&mut many, &mut actual, 113);
-                    assert_eq!(actual, expected, "{rate:?} {width:?} segment {segment}");
+                    render(&mut fresh, &mut expected, 64);
+                    render(&mut many, &mut actual, 64);
+                    assert_eq!(actual, expected, "{rate:?} {width:?} {size} reset");
                 }
-                many.reset();
-                let mut fresh: Phaser = make(
-                    rate,
-                    width,
-                    &[
-                        (1, 2.0),
-                        (2, 10.0),
-                        (3, 30.0),
-                        (4, 3_000.0),
-                        (5, 95.0),
-                        (6, 180.0),
-                        (7, 100.0),
-                        (8, 1.0),
-                    ],
-                );
-                let input = sine(rate, width.channels(), 500.0, 0.3, 3_000);
-                let mut expected = input.clone();
-                let mut actual = input;
-                render(&mut fresh, &mut expected, 64);
-                render(&mut many, &mut actual, 64);
-                assert_eq!(actual, expected, "{rate:?} {width:?} reset");
             }
+        }
+    }
+
+    /// The all-pass coefficients change only on every 16th frame from
+    /// reset, also when a parameter changes between grid frames.
+    #[test]
+    fn coefficients_change_only_on_the_control_grid() {
+        for rate in SampleRate::ALL {
+            let mut phaser: Phaser = make(rate, Width::Stereo, &[(2, 10.0), (3, 100.0)]);
+            let mut changes = Vec::new();
+            for frame in 0..1_000 {
+                if frame == 101 {
+                    phaser.set_param(ParamId(4), 2_000.0);
+                    phaser.set_param(ParamId(8), 1.0);
+                }
+                let before = phaser.coefficients;
+                phaser.process(&mut [&mut [0.1], &mut [0.1]]);
+                if phaser
+                    .coefficients
+                    .iter()
+                    .zip(before)
+                    .any(|(a, b)| a.to_bits() != b.to_bits())
+                {
+                    changes.push(frame);
+                }
+            }
+            assert_eq!(
+                changes,
+                (0..1_000).step_by(CONTROL_FRAMES).collect::<Vec<_>>(),
+                "{rate:?}"
+            );
         }
     }
 }

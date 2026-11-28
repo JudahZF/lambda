@@ -233,8 +233,9 @@ u[2n+1] = 2 * sum(q[j] * t[n-j], j=0..31)
 v[m]    = F(tanh(u[m]))
 ```
 
-Use the zero-initialised tone history for negative n. Accumulate the odd-phase
-sum from j = 0 to 31, starting at zero, then multiply by 2.
+Use the zero-initialised tone history for negative n. Evaluate the odd-phase
+sum as `S(x)` with `x[j] = t[n-j]` (see "Folded odd-phase sum"), then multiply
+by 2.
 
 The saturation is symmetric:
 
@@ -256,9 +257,29 @@ wet[n] = sum(h[i] * v[2n-i], i=0..64)
          + sum(q[j] * v[2(n-j-1)+1], j=0..31)
 ```
 
-Start the sum with the centre-tap contribution, then add the odd contributions
-in increasing j. The current odd sample v[2n+1] is for future frames; it MUST
-NOT be used in wet[n]. No extra gain factor is applied on decimation.
+Evaluate it as `wet[n] = 0.5 * v[2(n-16)] + S(x)` with
+`x[j] = v[2(n-j-1)+1]`: first the folded odd sum, then one addition of the
+centre-tap product. The current odd sample v[2n+1] is for future frames; it
+MUST NOT be used in wet[n]. No extra gain factor is applied on decimation.
+
+### Folded odd-phase sum
+
+Both rate converters evaluate `sum(q[j] * x[j], j=0..31)` in one fixed order,
+`S(x)`. It uses the symmetry `q[31-j] = q[j]`: each pair of taps shares one
+product, and four independent lanes shorten the dependency chain.
+
+```text
+p[j]  = x[j] + x[31-j]                          // j = 0..15
+a[l]  = 0;  for i = 0..3: a[l] = a[l] + p[4*i+l] * q[4*i+l]   // l = 0..3
+S(x)  = (a[0] + a[1]) + (a[2] + a[3])
+```
+
+Every operation is one binary32 addition or multiplication, rounded on its
+own: no fused multiply-add, no wider accumulator and no other association.
+Each lane adds its pairs in increasing i. This order is normative; it is
+the same for every frame, channel and block size. A different order gives
+results that differ by a few ulps and is not bit-exact with the reference
+vectors.
 
 ### Stage two
 
