@@ -315,7 +315,7 @@ impl View<'_> {
         let pre = value_of(self.controls.values, predelay);
         let time = value_of(self.controls.values, decay);
         let damping = self.value("damping_percent", 0.0) / 100.0;
-        // Classic is brighter: its damping has half the effect.
+        // Hall 224 is brighter: its damping has half the effect.
         let scale = if (self.value("mode", 1.0) - 3.0).abs() < 0.5 {
             0.5
         } else {

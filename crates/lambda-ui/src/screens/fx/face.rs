@@ -2130,19 +2130,13 @@ pub(super) fn character(ui: &mut Ui, cx: &mut Cx<'_>, controls: &Controls<'_>, r
     } else {
         model.panel.legend
     };
-    let names = [
-        "VCA 160",
-        "VU 60",
-        "Console Bus",
-        "FET 76",
-        "Opto 2A",
-        "Blue Opto",
-        "Vari-Mu 67",
-        "Stress VCA",
-    ];
+    let plate_name = match p.model.kind {
+        ParamKind::Choice(labels) => labels.get(index).copied().unwrap_or(""),
+        _ => "",
+    };
     if let Some((at, size, beside)) = places.plate {
         let kind = if fit.compact { "" } else { "Compressor" };
-        name_plate(ui, at, (names[index], kind, beside), size, ink);
+        name_plate(ui, at, (plate_name, kind, beside), size, ink);
     }
     if let Some(at) = places
         .state

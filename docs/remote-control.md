@@ -1602,7 +1602,10 @@ mode already is so. The mode is in the show (`Show::soundcheck`, show key
 28), so a client reads it from the snapshot and the deltas. While it is on,
 a scene recall leaves channel sources as they are and a stored scene keeps
 the source from before. An engine start and a show load end it. A soft key
-can hold `SoftKeyAction::Soundcheck` (action 6).
+can hold `SoftKeyAction::Soundcheck` (action 6). A soft key can also hold
+`SoftKeyAction::TapTempo` (action 7), which is local tap-tempo state on the
+surface and sends one `Request::Set` updating `tempo_bpm` on every `Delay`
+instance in the show (without forcing `sync` on).
 
 `Request::AllSources(side)` (index 17, full access) puts the channels on
 source A or B as the engine's show is when it commits: each channel with a

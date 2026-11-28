@@ -38,12 +38,20 @@ enum Curve {
 }
 
 impl Curve {
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "choice value is checked finite and in 0..=3"
+    )]
     fn from_param(value: f32) -> Option<Self> {
-        match value {
-            0.0 => Some(Self::Constant),
-            1.0 => Some(Self::Proportional),
-            2.0 => Some(Self::Narrow),
-            3.0 => Some(Self::Hybrid),
+        if !value.is_finite() || !(0.0..=3.0).contains(&value) {
+            return None;
+        }
+        match value.round() as u8 {
+            0 => Some(Self::Constant),
+            1 => Some(Self::Proportional),
+            2 => Some(Self::Narrow),
+            3 => Some(Self::Hybrid),
             _ => None,
         }
     }

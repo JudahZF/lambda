@@ -473,7 +473,15 @@ impl Kernel for AmpCab {
             2 => self.drive.set_target(value),
             3..=5 => self.tone[usize::from(id.0 - 3)].set_target(value),
             6 => self.presence.set_target(value),
-            7 => self.cab = Self::cab_design(value.round().clamp(0.0, 4.0) as usize, self.rate_hz),
+            7 => {
+                let was_off = self.cab.is_none();
+                self.cab = Self::cab_design(value.round().clamp(0.0, 4.0) as usize, self.rate_hz);
+                if was_off && self.cab.is_some() {
+                    for channel in &mut self.channels {
+                        channel.cab = [FilterState::default(); 5];
+                    }
+                }
+            }
             8 => self.output.set_target(value),
             9 => self.mix.set_target(value / 100.0),
             _ => {}

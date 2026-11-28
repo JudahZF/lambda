@@ -340,9 +340,10 @@ struct Bank {
 }
 
 /// The bank of `blocks` (bands only) that holds the `selected` band, in a
-/// row `width` wide at the bank switch's right: the most bands in a bank
-/// (six, four or three) whose blocks are at most `most` high. `None` when
-/// no bank is lower than all the blocks.
+/// row `width` wide at the bank switch's right: the largest bank size
+/// (six, four or three) whose tallest bank is at most `most` high, falling
+/// back to three when none fits. `None` when `blocks` holds a non-band
+/// section.
 fn bank_of(ui: &Ui, blocks: &[Block], selected: usize, (width, most): (f32, f32)) -> Option<Bank> {
     if blocks.iter().any(|block| block.part.is_none()) {
         return None;
@@ -350,12 +351,18 @@ fn bank_of(ui: &Ui, blocks: &[Block], selected: usize, (width, most): (f32, f32)
     let width = width - BANK_SWITCH - blocks::GAP;
     let mut chosen = None;
     for per in [6, 4, 3] {
+        let tallest = (0..blocks.len())
+            .step_by(per)
+            .map(|start| {
+                let end = (start + per).min(blocks.len());
+                blocks::layout(ui, &blocks[start..end], width, most).height
+            })
+            .fold(0.0, f32::max);
         let first = selected / per * per;
         let shown = first..(first + per).min(blocks.len());
         let layout = blocks::layout(ui, &blocks[shown.clone()], width, most);
-        let fits = layout.height <= most;
         chosen = Some(Bank { per, shown, layout });
-        if fits {
+        if tallest <= most {
             break;
         }
     }

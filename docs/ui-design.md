@@ -2941,9 +2941,8 @@ an I/O channel names them so.
   to Superposition's tokens is copied here.
 - Undo, and Copy and Paste through the system clipboard.
 - A momentary talkback soft key (a soft key's toggle can target the
-  talkback switch, but it latches), tap tempo soft keys (the feature does
-  not exist yet), and soft keys on MIDI controllers (the MIDI map binds the
-  same actions).
+  talkback switch, but it latches), and soft keys on MIDI controllers (the
+  MIDI map binds the same actions).
 - A keyboard map of the operator's own.
 - Remote preamps: identify, a link of two preamps stored in the show,
   and the two

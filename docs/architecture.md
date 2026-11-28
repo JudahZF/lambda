@@ -4592,7 +4592,11 @@ a unit file and a README; it needs the glibc version that the README names.
   offset, like the alignment. A stereo channel has a stereo mode and width (9 November
   2026). Reverb is the eight-line FDN in
   `spec/dsp/reverb.md`; delay is the manual/tempo-sync stereo delay in
-  `spec/dsp/delay.md`. Tap tempo and incoming MIDI clock are not implemented.
+  `spec/dsp/delay.md`. Incoming MIDI clock is not implemented. Tap tempo
+  runs through `SoftKeyAction::TapTempo` (UI soft keys and Mackie F1–F8,
+  which set `tempo_bpm` on every Delay without forcing Sync on so manual
+  slap delays stay untouched) and through the Delay editor's Tap button
+  (which sets `tempo_bpm` and enables Sync on that Delay).
 - An FX kind that the engine does not run is a placeholder (section 5):
   the show keeps it with all its settings and admission does not reject
   it. A new nested wire-enum value, including a new FX kind, requires a
