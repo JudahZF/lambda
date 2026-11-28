@@ -215,14 +215,14 @@ States read from across a dark room, in words or shape and colour:
   text and border; while it waits for its second click, the fault fill).
   The two-step confirmation keeps the look of the action it confirms.
 
-The mode (`TouchMode`, Setup, first column, "Touch mode"): Auto (the
+The mode (`TouchMode`, Setup, Clients, "Touch mode"): Auto (the
 default) turns touch sizes on at the first touch of this client, and the
 web client on a touch device (`navigator.maxTouchPoints`) starts with
 them; On and Off fix it. The choice is kept for the client: the desktop
 app in `ui-touch-mode` in its data directory, the web client in the
 browser's `localStorage`. With a mouse and no touch, nothing changes.
 
-The display scale (`DisplayScale`, Setup, first column, "Display scale"):
+The display scale (`DisplayScale`, Setup, Clients, "Display scale"):
 100 % (the default), 120 %, 150 % or 200 %. It is the zoom of the egui
 context, so the text and every control grow together, and the layout has
 the window's size divided by the scale. It does not change the touch mode:
@@ -420,7 +420,7 @@ same ones. A key has a label, an optional colour and one action:
   live, as the scene action and the Mackie key do, and is off (disabled)
   while the virtual soundcheck is on.
 - Lock: the surface lock of this UI (§3.3, "Access and lock"), with the
-  PIN set in Setup, if any. `On` while locked; a hardware surface ignores
+  PIN set in Setup, Clients, if any. `On` while locked; a hardware surface ignores
   it.
 
 The soft key bar sits over the name bar on every screen, while the show
@@ -1221,42 +1221,66 @@ when the device does not answer, `Offline`, the show's values in the
 faint token, and a note that the show keeps them. Each change is one
 `SetPreamp` edit, one for each linked preamp.
 
-Under the header the page has three parts: the column of blocks at the
-left (150 px), the mix column at the right (150 px), and the open card
-between them, which takes all the room there, from under the header to
-the foot of the page. On a phone (a card under 420 px wide) the blocks
-are rows across the top, as two rows when they do not fit in one, the
-card is under them and the mix column under the card; the page scrolls.
+Under the header, after the processing screens of the A&H Avantis and
+SQ: the blocks that follow the signal, the open card, and the mix column
+at the right (150 px; 112 px under a 1200 px page), which keeps the whole
+height. On a page 900 px high or more the blocks are one row across the
+top and the card is under them, with a caret up at its block (Avantis).
+On a shorter page an effect editor needs the height: the blocks stand in
+a column at the left (112 px) and the card is beside them, with a caret
+left at its block (SQ, which keeps the channel overview beside a
+block's page). The flow follows the page height alone, so opening or
+closing a card never moves the blocks under the pointer. Under a 744 px
+page (a phone) the card is under the blocks and the mix column under the
+card; the page scrolls.
 
-**Blocks.** The column follows the signal, with no labels: the input
-block (trim, polarity and alignment of a channel; preset, inputs and the
-count of sources of a bus), then the eight insert blocks. An empty
-position is a thin dashed row (30 px; a touch target high in touch
-mode) with `Insert 6`, and "+ Add FX" at its right on the first one. The
-blocks with an FX share the height that is left, 80 px at most and 52 px
-at least (60 px in touch mode), so with a mouse a strip with eight FX
-fits the column at 1280 × 800; the input block keeps its three rows. A
-block 72 px high or more shows, under `Insert 2` and the state dot, the
+**Blocks.** The blocks follow the signal, with no labels: the input
+block, then the eight insert blocks. In the row each is 80 px high and
+72 to 180 px wide; where a block would be narrower than 72 px they take
+two rows (the input and inserts 1–4, then 5–8). In the column an empty
+position is a thin row (30 px; a touch target high in touch mode), and
+the blocks with an FX share the height that is left, 80 px at most and
+52 px at least (60 px in touch mode); a block under 72 px is compact: two
+rows, and the input block shows its first two rows over its meter. The input block of a channel shows the
+preamp gain (`Gain 38.0 dB`) where its input has a remote preamp, else
+its source (`Source In 3`), then trim and polarity, over a thin meter of
+its input level; of a bus, its preset, inputs and the count of sources.
+An empty position is a dashed block with `Insert 6`, and "+ Add FX" in
+the first one. A block shows, under `Insert 2` and the state dot, the
 small curve of an EQ, graphic EQ or dynamics FX that is Ready (else its
 name), and a last row of the name and the reading (`GR 3.2`) or the
-state word. A lower block is compact: the top row has `Insert 2`, then
-the small curve (an FX that is Ready and has one) or the reading or the
-state word, then the dot; the last row has the name, the reading beside
-it when the curve took the top row and both fit, and IN. An insert
-block with an FX has the IN button, the insert menu and the drag (§5.3).
+state word. An insert block with an FX has the IN button, the insert
+menu and the drag (§5.3).
 
 **Card.** The selected block opens its card, with a caret on the card's
-left edge that points at the block. `View::insert` selects the block:
+top edge that points up at the block. `View::insert` selects the block:
 `None` is the input card. A second click on the open insert's block, or
 a click on the input block, shows the input card (the second click of a
 double-click does not). The title row of an insert card: the FX's name,
 `Insert 5 · Ch 1` in the dim token, then the FX's own actions (§5.1),
 and the state (dot and word) at the right; the row wraps where the card
 is narrow. A hairline is under it. The
-input popout of a channel has the source, trim, polarity, the delay unit
-and alignment; a stereo channel also has its stereo mode (L/R, R/L, Mono,
-L/L, R/R, M/S, one lit) and its width (0 to 100 %), between polarity and
-the delay unit, as in the signal. A mono channel shows neither. The
+input popout of a channel has framed zones in signal order: in one row
+when the card has room for three 260 px zones and the meters (each zone
+at most 440 px wide); with room for two, the preamp model zone goes
+under the row, as wide as two zones; else stacked: **Preamp** (the preamp part above, or
+"No remote preamp: this input has digital trim only.", then the source
+A or B); **Input** (trim and alignment delay as knobs with a mouse, each
+with an accent arc from 0 and its reading, which a click types; sliders
+in touch mode; then polarity, `Ø Invert` or `Ø L` and `Ø R`, lit in info,
+and the delay unit); **Preamp model** (`spec/dsp/preamp_model.md`: the
+model, `Off | Dual-stage valve | Tube stage | Transformer`; Off says
+"Off: no colour stage and no latency. A model adds 15 frames."; with a
+model, In (lit in the accent), then the choices and switches that the
+model reads (Stage one, Stage two and Hi drive; or Voice), then its
+values as knobs, each resetting to its default: Drive, Bias, HF and
+Output; or Drive and Output; or Drive, HF and Output. Every control
+sets `ParamRef::Preamp`; a change to or from Off makes a new plan and
+the strip fades); and **Meters** (the input level and the level before
+the fader, with a mouse only). A stereo channel also has its stereo mode (L/R, R/L, Mono,
+L/L, R/R, M/S, one lit, under its label) and its width (0 to 100 %) in
+the Input zone, after the delay unit. A mono channel shows neither. The direct outputs
+and the object follow under the zones. The
 alignment scale ends at the engine's largest channel delay
 (`Capabilities::max_channel_delay_ms`: 340 ms on the PC engine, 10 ms on
 an engine that does not state one); before the capabilities arrive, at
@@ -1462,6 +1486,13 @@ to is the mix, "Remove send to Drums wedge", then "Confirm remove",
 removes that send. A strip that is a bus works the same: its own fader
 when it is the mix or no mix is on, its send to the mix bus when it can
 send to it, `No send` when the mix bus feeds it.
+
+**Pinned column** (`editor::pinned_column`). On a page 1440 px wide or
+wider, the first strip of the mixer's main section (`mixer::pinned`, §4.1)
+that is not this strip shows in a second column at the right of the mix
+column: its number and name (`M1 Main`), then its lower part
+(`strip::mix_part`) as the mixer's main section draws it. A narrower page
+or a phone does not show it: the card keeps the room.
 
 The channel's direct outputs and its object (renderer, number, position,
 distance; `screens/object.rs`) are at the foot of its input card.
@@ -2247,18 +2278,34 @@ goniometer of the selected tap while the Meters screen shows it
 
 ## 6. Setup
 
-Four sections in columns, in a view that scrolls down only: four columns
-where they fit, two on a tablet (Engine over Show, MIDI over Network),
-and on a phone one section at a time under a row of section names
-(Engine, Show, MIDI, Network). The first: the engine status,
-with the engine settings (name, workers, budget, and Apply), DSP time,
-the backends, (on a host with one) the Windows VM, and Remote clients
-with the surface lock (below; each client is two lines and "Change…"
-opens its access picker, so the list stays short). The second:
-the show, the show library, "Audio and I/O", OSC and Object renderers. The third: the MIDI
-map, the new binding, the MIDI inputs, the MIDI outputs and the Mackie
-Control surface. The fourth:
-network audio, plug-ins, the preamp drivers and the session.
+Five sections, one at a time on every width, under a row of section
+names (Show, Audio, Control, Engine, Clients), in a view that scrolls
+down only. A section's groups stand side by side across the full width,
+as many columns as fit (each at least 420 px); the rest stack in order,
+and a phone has one column. The groups, in order:
+
+- Show (the default): the running show; the show library with the
+  autosaves.
+- Audio: "Audio and I/O" with the preamps; the preamp drivers and
+  network audio.
+- Control: the MIDI map and the new binding; the MIDI inputs, the MIDI
+  outputs and the Mackie Control surface; OSC and Object renderers.
+- Engine: the engine settings (where the costs come from, name, workers,
+  budget, and Apply), the admitted load and the session; plug-ins and
+  (on a host with one) the Windows VM; Status: what the engine reports
+  (kind, rates, block, latency), DSP time and the backends.
+- Clients: touch mode, display scale and the surface lock of this
+  client; Remote clients (each client is two lines and "Change…" opens
+  its access picker, so the list stays short).
+
+The DSP budget notice's "Setup" opens Engine. A change of section ends
+what waits for a second click there (a confirmation, except "Measure
+again" from the budget notice when Engine opens; Revoke; a picked clock
+source; an import with a conflict), and MIDI learn stops while another
+section shows. A drop of a VM installer and an export or import of a
+show file work in every section. An accepted installer drop opens
+Engine; each answer of the file dialog, other than Cancel, opens Show,
+where its result, progress or confirmation shows.
 
 A MIDI map row says what the binding does in words: "Ch 1  CC 7 → Kick
 fader", "Ch 1  CC 20 → toggle bypass, Compressor on Vox insert 2", "Ch 1
@@ -2281,7 +2328,7 @@ to on" and "Set to off"; the source, a send tap and solo have "Set to"
 each value. Learn then binds the next message, or
 Add binding the message entered by hand.
 
-The Show card has the running show's name, Rename, Save, "Save as…" and
+The "Running show" card has the running show's name, Rename, Save, "Save as…" and
 "New show…". New show asks for a name and one of the four starters, each
 with one line of what it holds, and Create needs a second click: the new
 show replaces the running show. The library lists the stored shows; for
@@ -2395,7 +2442,7 @@ after it. With none: "None stored: admission does not count plug-in
 CPU." One line of help: an imported cost can refuse a show, and clearing
 one starts a new session; a learned cost only warns.
 
-Preamp drivers (`screens/setup/drivers.rs`) follow: each installed driver
+Preamp drivers (`screens/setup/drivers.rs`), in Audio under the preamps: each installed driver
 of the host report with its title, then its name and version (`ah-dt
 0.1.0`), a state with a dot (Off, Starting, Running, Stopped, "Cannot run")
 and its action. Above the list, one dim line: "A driver is a program that
@@ -2427,12 +2474,12 @@ installed. To install one, copy its folder into <data
 directory>/preamp-drivers/." Plug-ins shows the host report's
 `plugins` line above "Scan again" in warn when plug-ins do not run (the
 helper programs are missing), and the plug-in browser of the FX picker
-says so in one line in place of its list. The engine status has "Costs":
+says so in one line in place of its list. The engine settings have "Costs":
 "Estimated costs" or "Measured on this machine", and "Measure again"
 (`HostRequest::MeasureCosts`), which needs a second click ("Confirm
-measure"), as "Restart the engine", with the note "Measures how long each
-block of processing takes on this machine. Audio stops for some seconds.
-Close other heavy apps first."; the row says "Measuring on this
+measure"), as "Restart the engine"; while it is armed, the warn note
+"Measures how long each block of processing takes on this machine. Audio
+stops for some seconds. Close other heavy apps first." shows; the row says "Measuring on this
 machine…" until the new session, and a refusal gives its reason. The
 session has "Restart the engine". A
 change that starts a new session (workers, budget, a new rate, the block
@@ -2441,12 +2488,12 @@ click and says that audio stops for a moment; Esc cancels. Under each
 group, the host's answer: "Saved.", or "Not saved" with the reason.
 
 On a host with a Windows plug-in VM (`HostReport::vm`), "Windows VM"
-follows the engine status: the state (Off, Starting, Ready, Failed), the
+follows Plug-ins in Engine: the state (Off, Starting, Ready, Failed), the
 live ports (with dead port numbers when any), and a line each for a
 needed update and a running installer.
 "Restart VM" goes at once; "Reset VM" needs a second click and says that
 the plug-ins and licences on C: are deleted. "Show screen" docks the VM
-screen full-width above the Setup columns, as the plug-in page docks a
+screen full-width above the Engine section, as the plug-in page docks a
 streamed editor (section 5, "Plug-in editor"): the same picture,
 pointer, wheel and keys, with the positions in screen pixels. The client
 that shows the screen holds it; another client sees the picture and

@@ -1509,6 +1509,8 @@ impl LambdaApp {
         let request = match action {
             Some(HostAction::Notice(NoticeAction::OpenSetup)) => {
                 self.view.screen = Screen::Setup;
+                // The notice is about the engine's budget and costs.
+                screens::setup::open_section(&mut self.view, screens::setup::Section::Engine);
                 self.view.overlay = None;
                 return None;
             }

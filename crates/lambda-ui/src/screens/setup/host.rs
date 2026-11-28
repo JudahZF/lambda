@@ -141,13 +141,34 @@ pub fn interface_ok(text: &str) -> bool {
     address.parse::<Ipv4Addr>().is_ok() && prefix.parse::<u8>().is_ok_and(|prefix| prefix <= 32)
 }
 
-/// Asks for the settings once per engine.
+/// Asks for the settings once per engine, and ends a cost measurement
+/// that a new session or a refusal ended, in every section of Setup.
 pub(super) fn ask(cx: &mut Cx<'_>) {
+    let refused = measure_refused(cx).is_some();
+    let run = cx.mirror.run();
     let view = &mut cx.view.setup.host;
+    if view.measuring.is_some() && (view.measuring != run || refused) {
+        view.measuring = None;
+    }
     if cx.online && !view.asked && cx.mirror.host_settings().is_none() {
         view.asked = true;
         cx.commands
             .push(Command::Request(Request::Host(HostRequest::Read)));
+    }
+}
+
+/// Why the engine did not measure the costs, while the last tracked host
+/// request is the measurement.
+fn measure_refused(cx: &Cx<'_>) -> Option<String> {
+    let answer = (cx.view.setup.host.sent)
+        .filter(|(group, _)| *group == Group::Costs)
+        .and_then(|(_, id)| cx.mirror.host_outcome_for(id));
+    match answer {
+        Some(HostOutcome::Refused(reason)) => Some(reason.clone()),
+        Some(HostOutcome::Failed(failure)) => {
+            Some(NoticeText::of(&Notice::Failed(*failure), None).line)
+        }
+        _ => None,
     }
 }
 
@@ -953,23 +974,10 @@ fn rack_limits(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, limits: &PluginLimits)
 /// measures, the row says so; a refusal shows its reason.
 pub(super) fn costs(ui: &mut Ui, cx: &mut Cx<'_>, basis: (&str, Token)) {
     let run = cx.mirror.run();
-    let answer = (cx.view.setup.host.sent)
-        .filter(|(group, _)| *group == Group::Costs)
-        .and_then(|(_, id)| cx.mirror.host_outcome_for(id));
-    let refused = match answer {
-        Some(HostOutcome::Refused(reason)) => Some(reason.clone()),
-        Some(HostOutcome::Failed(failure)) => {
-            Some(NoticeText::of(&Notice::Failed(*failure), None).line)
-        }
-        _ => None,
-    };
-    let host = &mut cx.view.setup.host;
-    if host.measuring.is_some() && (host.measuring != run || refused.is_some()) {
-        host.measuring = None;
-    }
-    let measuring = host.measuring.is_some();
+    let refused = measure_refused(cx);
+    let measuring = cx.view.setup.host.measuring.is_some();
     let armed = AppArmed::Host(Armed::MeasureCosts);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = space::S8;
         cell(ui, "Costs", LABEL, Role::Body, Token::Dim);
         if measuring {
@@ -989,19 +997,16 @@ pub(super) fn costs(ui: &mut Ui, cx: &mut Cx<'_>, basis: (&str, Token)) {
             cx.view.setup.host.measuring = run;
         }
     });
+    ui.add_space(space::S4);
     if let Some(reason) = refused {
         note(ui, &format!("Not measured: {reason}"), Token::Warn);
-    } else if !measuring {
-        let token = if cx.view.armed == Some(armed) {
-            Token::Warn
-        } else {
-            Token::Dim
-        };
+    } else if !measuring && cx.view.armed == Some(armed) {
+        // Shown while armed only, so the idle column stays short.
         note(
             ui,
             "Measures how long each block of processing takes on this machine. Audio stops for \
              some seconds. Close other heavy apps first.",
-            token,
+            Token::Warn,
         );
     }
 }

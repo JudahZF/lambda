@@ -5,6 +5,7 @@
 
 mod support;
 
+use lambda_ui::screens::setup::Section;
 use std::net::{IpAddr, Ipv4Addr};
 use std::num::NonZeroU16;
 
@@ -80,7 +81,8 @@ fn setup_lists_the_renderers_and_their_counters() {
         last_error: Some("Connection refused (os error 111)".into()),
     }]));
     let mut ui = Harness::desktop(&fake);
-    let painted = ui.open(Screen::Setup);
+    ui.open_setup(Section::Control);
+    let painted = ui.scroll_to("Object renderers");
     assert!(shows(&painted, "Object renderers"));
     assert!(shows(&painted, "Room"));
     assert!(shows(&painted, "192.0.2.10:4001 · ADM-OSC"));
@@ -142,7 +144,7 @@ fn setup_keeps_one_confirmation_at_a_time() {
     let fake = FakeLink::new(show);
     let mut ui = Harness::new(&fake);
     ui.frames(4);
-    ui.open(Screen::Setup);
+    ui.open_setup(Section::Show);
     ui.frames(2);
     ui.click_text("Save");
     ui.frames(3);
@@ -150,20 +152,23 @@ fn setup_keeps_one_confirmation_at_a_time() {
     ui.click_in_row("running", &saved);
     ui.frames(1);
 
+    ui.open_setup(Section::Control);
+    ui.scroll_to("Object renderers");
     ui.click_text("Remove");
     let painted = ui.frames(1);
     assert!(shows(&painted, "Confirm remove"));
 
+    ui.open_setup(Section::Show);
     ui.click_text("Delete");
     let painted = ui.frames(1);
     assert!(shows(&painted, "Confirm delete"));
+    let painted = ui.open_setup(Section::Control);
     assert!(
-        !shows(&painted, "Confirm remove"),
+        shows(&painted, "Remove") && !shows(&painted, "Confirm remove"),
         "arming Delete must disarm renderer Remove"
     );
 
     ui.key(egui::Key::Escape);
-    let painted = ui.frames(1);
+    let painted = ui.open_setup(Section::Show);
     assert!(!shows(&painted, "Confirm delete"));
-    assert!(!shows(&painted, "Confirm remove"));
 }

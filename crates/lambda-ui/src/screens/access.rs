@@ -207,7 +207,7 @@ pub fn view_hint(ctx: &egui::Context, screen: Rect, access: &Access) {
         .show(|ui| {
             text(
                 ui,
-                "View only: a client with full control can change this client's access in Setup, Remote clients.",
+                "View only: a client with full control can change this client's access in Setup, Clients.",
                 Role::Body,
                 Token::Text,
             );

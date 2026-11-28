@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use egui::{Event, ImageData, Pos2, RawInput, Rect, Shape, Vec2};
 use lambda_model::{Change, Edit};
+use lambda_ui::screens::setup::Section;
 use lambda_ui::{FakeLink, HostAction, HostState, LambdaApp, Screen};
 
 use super::{FakeConnector, FakeNetwork};
@@ -100,6 +101,23 @@ impl Harness {
     pub fn open(&mut self, screen: Screen) -> Vec<Painted> {
         self.app.view_mut().screen = screen;
         self.frames(3)
+    }
+
+    /// Scrolls the view under `text` until `text` is near the top of the
+    /// window, then runs frames.
+    pub fn scroll_to(&mut self, text: &str) -> Vec<Painted> {
+        let painted = self.frames(1);
+        let at = find(&painted, text);
+        // Over the text's column, inside the window.
+        let pos = Pos2::new(at.center().x, self.size.y / 2.0);
+        self.scroll(pos, Vec2::new(0.0, 120.0 - at.top()));
+        self.frames(2)
+    }
+
+    /// Opens Setup on `section`, then runs frames.
+    pub fn open_setup(&mut self, section: Section) -> Vec<Painted> {
+        self.app.view_mut().setup.section = section;
+        self.open(Screen::Setup)
     }
 
     /// Clicks `text` in the row that `row` names, then runs frames.
@@ -347,14 +365,25 @@ pub fn find(painted: &[Painted], text: &str) -> Rect {
         .unwrap_or_else(|| panic!("nothing painted {text:?}"))
 }
 
-/// The centre of the first `text` on the line of the first `row` text.
+/// The centre of the `text` nearest a `row` text on its line: of the
+/// topmost such line that has one (a label such as `Gain` can show in more
+/// than one place).
 pub fn in_row(painted: &[Painted], row: &str, text: &str) -> Pos2 {
-    let y = find(painted, row).center().y;
-    painted
-        .iter()
-        .filter(|line| line.text == text && (line.rect.center().y - y).abs() < 4.0)
+    let mut rows: Vec<Pos2> = (painted.iter())
+        .filter(|line| line.text == row)
         .map(|line| line.rect.center())
-        .min_by(|a, b| a.x.total_cmp(&b.x))
+        .collect();
+    rows.sort_by(|a, b| (a.y, a.x).partial_cmp(&(b.y, b.x)).expect("finite"));
+    rows.into_iter()
+        .find_map(|at| {
+            // The nearest on the row: columns side by side share a row's
+            // height.
+            painted
+                .iter()
+                .filter(|line| line.text == text && (line.rect.center().y - at.y).abs() < 4.0)
+                .map(|line| line.rect.center())
+                .min_by(|a, b| (a.x - at.x).abs().total_cmp(&(b.x - at.x).abs()))
+        })
         .unwrap_or_else(|| panic!("no {text:?} in the row of {row:?}"))
 }
 

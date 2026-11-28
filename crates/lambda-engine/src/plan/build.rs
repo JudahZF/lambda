@@ -31,7 +31,7 @@ use super::rack::{Rack, RackStats};
 use super::signals::{Reads, Signals};
 use super::state::{
     Compensation, Cue, CueDelay, CueSource, External, Insert, KeyFeed, Listen, Monitor, Source,
-    StripState, Taps, linked_gain, pan_into, polarity, rising,
+    StripState, Taps, linked_gain, pan_into, polarity, rising, stage_gain,
 };
 use super::{FxCells, Layout, Meters, ParamSlot, PlanConfig, PlanId, Planar};
 
@@ -66,8 +66,6 @@ pub struct Plan {
     /// The counters of each rack, by rack index. A carried rack shares its
     /// counters with the plan before.
     rack_stats: Box<[Arc<RackStats>]>,
-    /// The racks of each layer, by layer.
-    layer_racks: Box<[Box<[usize]>]>,
     /// By source index of the layout.
     sources: Box<[AtomicRefCell<Source>]>,
     /// By key index of the layout. The keyed strip's task owns each.
@@ -89,6 +87,9 @@ pub struct Plan {
     /// By automix group index of the layout. The group's task owns each.
     automix: Box<[AtomicRefCell<GroupState>]>,
     carry: Carry,
+    /// The slots that [`Plan::install`] applies after it takes the state of
+    /// the plan in `carry` ([`install_slots`]).
+    install: Box<[u32]>,
     handover: Handover,
     meters: Meters,
     analyser: Analyser,
@@ -502,6 +503,15 @@ fn fades(
     let pairs: HashMap<usize, usize> = carry.fx.iter().copied().collect();
     let mut dry = Vec::new();
     for (o, n) in carried.iter().enumerate() {
+        // A channel's preamp model that turns on or off moves its
+        // pre-insert tap in time.
+        if let Some(n) = *n
+            && before.strips[o].heard_input != new.strips[n].heard_input
+            && matches!(before.strips[o].strip, StripRef::Channel(_))
+        {
+            mark(o, true);
+            continue;
+        }
         match n.map(|n| insert_change(before, o, new, n, &pairs, rate)) {
             None => mark(o, true),
             Some(Some(leaving)) => dry.extend(leaving),
@@ -653,6 +663,69 @@ fn source_identity(
     )
 }
 
+/// The slots that [`Plan::install`] applies when it takes the state of the
+/// plan in `carry`: each slot of a carried object (its targets may lag the
+/// show: the lead drops the records of the old plan that wait), and each
+/// slot whose value is not the one that the new object was built with (a
+/// glide, a hold, dim on talkback). A new object is already settled at its
+/// show value, so its other slots change nothing. The slots of shared
+/// state (the cue monitor, the generator and talkback, automix), and the
+/// bypass of every insert, always apply.
+fn install_slots(layout: &Layout, carry: &Carry) -> Box<[u32]> {
+    let mark = |len: usize, pairs: &[(usize, usize)]| {
+        let mut carried = vec![false; len];
+        for &(_, n) in pairs {
+            carried[n] = true;
+        }
+        carried
+    };
+    let strips = mark(layout.strips.len(), &carry.strips);
+    let sources = mark(layout.sources.len(), &carry.sources);
+    let fx = mark(layout.fx.len(), &carry.fx);
+    let cue = CueId::ALL.map(|cue| mark(layout.strips.len(), &carry.cue[cue.index()]));
+    let same = |a: &ParamValue, b: &ParamValue| match (a, b) {
+        (ParamValue::Number(a), ParamValue::Number(b)) => a.to_bits() == b.to_bits(),
+        _ => a == b,
+    };
+    let slots = layout.targets.iter().zip(&layout.values).zip(&layout.shown);
+    (0..)
+        .zip(slots)
+        .filter(|&(_, ((target, value), shown))| {
+            let carried = match *target {
+                Target::Source(s)
+                | Target::Trim(s)
+                | Target::Invert(s, _)
+                | Target::Delay(s)
+                | Target::StereoMode(s)
+                | Target::StereoWidth(s)
+                | Target::Preamp(s, _)
+                | Target::Mute(s)
+                | Target::Fader(s)
+                | Target::Pan(s)
+                | Target::FollowPan(s)
+                | Target::Position(s, _) => strips[s],
+                Target::SendLevel(s)
+                | Target::SendPan(s)
+                | Target::SendTap(s)
+                | Target::SendOn(s)
+                | Target::SendPosition(s, _)
+                | Target::SendLfe(s) => sources[s],
+                Target::Fx(f, _) => fx[f],
+                Target::Solo(c, s) => cue[c.index()][s],
+                Target::Bypass(_)
+                | Target::CueLevel(_)
+                | Target::Cue(..)
+                | Target::Generator(_)
+                | Target::Talkback(_)
+                | Target::AutomixGroup(..)
+                | Target::AutomixMember(..) => true,
+            };
+            carried || !same(value, shown)
+        })
+        .map(|(slot, _)| slot)
+        .collect()
+}
+
 impl Plan {
     /// Builds the plan of `show` from its layout. Control thread; allocates
     /// every buffer and every FX instance (`Fx::new` with the show's
@@ -699,7 +772,6 @@ impl Plan {
         let Racks {
             cells: rack_cells,
             stats: rack_stats,
-            layers: layer_racks,
         } = Racks::build(&layout, show, &carry, previous, racks);
 
         // A new strip state (used only if its strip does not carry) waits
@@ -776,7 +848,6 @@ impl Plan {
             fx,
             racks: rack_cells,
             rack_stats,
-            layer_racks,
             sources,
             keys,
             listens: [(); 2].map(|()| Listen::new(frames)),
@@ -785,6 +856,7 @@ impl Plan {
             signals: AtomicRefCell::new(signals),
             outputs,
             automix,
+            install: install_slots(&layout, &carry),
             carry,
             handover,
             meters,
@@ -1029,14 +1101,28 @@ impl Plan {
     /// this plan fades up. A cue source moves with its strip while its delay
     /// keeps its stages; a solo that starts clears its stale history.
     ///
+    /// With the state of `old`, it applies only the slots of [`install_slots`]:
+    /// a new object is already settled at its show value. Otherwise it
+    /// applies every slot.
+    ///
     /// The lead calls it once, between blocks, before
     /// [`Pool::install`](crate::exec::Pool::install). If `old` is not the
     /// plan that was built as `previous`, nothing carries over. No
     /// allocation and no free.
     pub(crate) fn install(&self, old: &Plan) {
-        if self.carry.from == Some(old.id) && old.id != self.id {
+        let carried = self.carry.from == Some(old.id) && old.id != self.id;
+        if carried {
             for &(o, n) in &self.carry.strips {
                 swap(&self.strips[n].state, &old.strips[o].state);
+                // A preamp model that turns on or off keeps the stage that
+                // this plan built; the strip fades over the change.
+                let (mut state, mut built) = (
+                    self.strips[n].state.borrow_mut(),
+                    old.strips[o].state.borrow_mut(),
+                );
+                if state.input.preamp.is_some() != built.input.preamp.is_some() {
+                    mem::swap(&mut state.input.preamp, &mut built.input.preamp);
+                }
             }
             for &(n, wait) in &self.handover.rise {
                 self.strips[n].state.borrow_mut().fade.up(wait);
@@ -1120,8 +1206,14 @@ impl Plan {
                 }
             }
         }
-        for (slot, value) in (0..).zip(&self.layout.values) {
-            self.apply(ParamSlot(slot), *value);
+        if carried {
+            for &slot in &self.install {
+                self.apply(ParamSlot(slot), self.layout.values[slot as usize]);
+            }
+        } else {
+            for (slot, value) in (0..).zip(&self.layout.values) {
+                self.apply(ParamSlot(slot), *value);
+            }
         }
     }
 
@@ -1167,6 +1259,11 @@ impl Plan {
                 let mut state = self.strips[strip].state.borrow_mut();
                 if let (Some(image), Some(mode)) = (&mut state.input.image, mode) {
                     image.set_mode(mode);
+                }
+            }
+            (Target::Preamp(strip, param), ParamValue::Number(value)) => {
+                if let Some(preamp) = &mut self.strips[strip].state.borrow_mut().input.preamp {
+                    preamp.set_param(param.0, value);
                 }
             }
             (Target::StereoWidth(strip), ParamValue::Number(percent)) => {
@@ -1288,10 +1385,9 @@ impl Plan {
     /// strip index `strip` to every source of the channel, for follow pan
     /// into surround buses. No allocation.
     fn follow(&self, strip: usize, param: Option<lambda_model::ChannelParam>, value: f32) {
-        for (plan, source) in self.layout.sources.iter().zip(&self.sources) {
-            if plan.from == strip {
-                source.borrow_mut().follow(param, value);
-            }
+        let outgoing = &self.layout.outgoing[self.layout.strips[strip].outgoing.clone()];
+        for &source in outgoing {
+            self.sources[source].borrow_mut().follow(param, value);
         }
     }
 
@@ -1422,7 +1518,7 @@ impl Plan {
 
     /// The input of a channel up to its inserts: patch input (a change of
     /// source side crossfades the old input into the new one), trim,
-    /// polarity, stereo image and alignment.
+    /// polarity, the preamp model, stereo image and alignment.
     fn channel_input(&self, index: usize, taps: &mut Taps, state: &mut StripState, analysing: u32) {
         let inputs = &self.layout.strips[index].inputs;
         let first = |side: SourceSide| inputs[side_index(side)];
@@ -1447,6 +1543,7 @@ impl Plan {
         drop(io);
         self.tap(index, MeterTap::Input, &taps.pre, analysing);
         state.input.trim(&mut taps.pre);
+        state.input.preamp(&mut taps.pre);
         state.input.image(&mut taps.pre);
         state.input.delay(&mut taps.pre);
         taps.keep_pre_insert();
@@ -1618,7 +1715,12 @@ impl Plan {
     /// and after balance on a stereo strip.
     fn post_fader(&self, index: usize, taps: &mut Taps, state: &mut StripState, analysing: u32) {
         taps.mute.record(&mut state.mute, &mut taps.post);
-        linked_gain(&mut taps.post, || state.fader.next_gain());
+        // The mute leaves every sample flushed, so a fader settled at
+        // unity (`F(x * 1) == x`) changes nothing.
+        match state.fader.settled() {
+            Some(gain) if gain.to_bits() == 1.0_f32.to_bits() => {}
+            settled => stage_gain(&mut taps.post, settled, || state.fader.next_gain()),
+        }
         pan_into(&mut state.pan, &taps.post, &mut taps.panned);
         self.tap(index, MeterTap::PostFader, taps.output(), analysing);
     }
@@ -1658,7 +1760,10 @@ impl Plan {
                 all = false;
             }
         }
-        self.racks[rack].borrow_mut().process(signal, bypass, all)
+        let mut cell = self.racks[rack].borrow_mut();
+        let held = cell.process(signal, bypass, all);
+        cell.wake();
+        held
     }
 
     /// A cue bus: the idle source through its gate, and the sum of the
@@ -1758,7 +1863,7 @@ impl Plan {
             external.mix(&self.input.borrow(), first, scratch, bus);
         }
         monitor.mono(bus);
-        linked_gain(bus, || level.next_gain());
+        stage_gain(bus, level.settled(), || level.next_gain());
         monitor.dim(bus);
         self.meters.cue(id, peaks(bus));
         if id == CueId::A {
@@ -1869,20 +1974,12 @@ impl Program for Plan {
             None => {}
         }
     }
-
-    /// Wakes the workers of the racks in `layer`, once per block.
-    fn layer_done(&self, layer: usize) {
-        for &rack in self.layer_racks.get(layer).into_iter().flatten() {
-            self.racks[rack].borrow().wake();
-        }
-    }
 }
 
 /// The racks of a new plan, before it moves into the plan.
 struct Racks {
     cells: Box<[AtomicRefCell<Rack>]>,
     stats: Box<[Arc<RackStats>]>,
-    layers: Box<[Box<[usize]>]>,
 }
 
 impl Racks {
@@ -1946,19 +2043,7 @@ impl Racks {
                 .collect();
             host.planned(&planned);
         }
-        let layers = (0..layout.layers.len())
-            .map(|layer| {
-                (layout.racks.iter().enumerate())
-                    .filter(|(_, rack)| rack.layer == layer)
-                    .map(|(i, _)| i)
-                    .collect()
-            })
-            .collect();
-        Self {
-            cells,
-            stats,
-            layers,
-        }
+        Self { cells, stats }
     }
 }
 

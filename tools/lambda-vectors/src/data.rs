@@ -133,6 +133,8 @@ pub(crate) enum Operation {
     Fold,
     #[n(16)]
     Automix,
+    #[n(17)]
+    PreampModel,
 }
 
 #[derive(Clone, Debug, Encode, Decode)]

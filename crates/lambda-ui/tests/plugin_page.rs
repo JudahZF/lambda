@@ -11,6 +11,7 @@ use lambda_protocol::{
     RackTime, StoredCost,
 };
 use lambda_ui::fake::fake_plugins;
+use lambda_ui::screens::setup::Section;
 use lambda_ui::{FakeLink, Screen};
 use support::harness::{Harness, Painted, contains, find, shows};
 use support::{VOX, demo_show};
@@ -187,7 +188,13 @@ fn the_editor_buttons_need_the_capability_and_an_editor() {
     assert!(shows(&ui.frames(2), "The plug-in did not open its window."));
 
     // More than egui's triple-click time after the last click.
-    let block = find(&ui.frames(40), "Insert 2").center();
+    // The blocks stand in a column beside the open card: the leftmost
+    // `Insert 2` is the block, not the card's.
+    let block = (ui.frames(40).iter())
+        .filter(|line| line.text == "Insert 2")
+        .map(|line| line.rect.center())
+        .min_by(|a, b| a.x.total_cmp(&b.x))
+        .expect("the block");
     let before = fake.plugin_requests().len();
     ui.double_click(block);
     assert_eq!(
@@ -442,7 +449,7 @@ fn the_plugin_page_shows_the_stored_costs_and_warns_for_a_learned_one() {
     assert!(!contains(&painted, "CPU cost not measured"));
 }
 
-/// Spec (review of 14 November, finding 2): Setup, Plug-ins lists each
+/// Spec (review of 14 November, finding 2): Setup, Engine, Plug-ins lists each
 /// stored cost with its kind; "Clear" of a plug-in sends
 /// `ClearPluginCosts` with its class ID on the second click, then reads
 /// the settings again, and the list is empty after it.
@@ -470,7 +477,7 @@ fn setup_lists_the_stored_costs_and_clears_them_on_a_second_click() {
     fake.set_host_settings(settings);
     let mut ui = support::harness::Harness::new(&fake);
     ui.frames(4);
-    ui.open(Screen::Setup);
+    ui.open_setup(Section::Engine);
     let painted = ui.frames(2);
     assert!(shows(&painted, "Glue Compressor 1.2.0 · Native"));
     assert!(shows(

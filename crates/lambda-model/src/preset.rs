@@ -124,7 +124,7 @@ impl PresetFx {
 /// The input values and the pan of a channel. CDDL `preset-input`. A
 /// recall onto a mono channel leaves out the values that only a stereo
 /// channel has: right polarity, stereo mode and stereo width.
-#[derive(Clone, Copy, Debug, PartialEq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
 #[cbor(map)]
 pub struct PresetInput {
     /// Key 0: trim, dB.
@@ -151,6 +151,10 @@ pub struct PresetInput {
     /// Key 5: the stereo width in percent, 0 to 100. Absent while 100.
     #[cbor(n(5), with = "crate::cbor::full_width", has_nil)]
     pub stereo_width: f32,
+    /// Key 6: the preamp model values, as `Channel` key 38. Absent while
+    /// empty (every value at its default: off).
+    #[cbor(n(6), skip_if = "crate::cbor::is_default")]
+    pub preamp: crate::fx::ParamValues,
 }
 
 impl PresetInput {
@@ -163,6 +167,7 @@ impl PresetInput {
             pan: channel.pan,
             stereo_mode: channel.stereo_mode,
             stereo_width: channel.stereo_width,
+            preamp: channel.preamp.clone(),
         }
     }
 }
@@ -279,7 +284,14 @@ impl Preset {
                     let valid = range::TRIM_DB.contains(&input.trim_db)
                         && range::ALIGN_MS.contains(&input.align_ms)
                         && range::PAN.contains(&input.pan)
-                        && range::STEREO_WIDTH.contains(&input.stereo_width);
+                        && range::STEREO_WIDTH.contains(&input.stereo_width)
+                        && input.preamp.0.iter().all(|(id, value)| {
+                            (crate::PREAMP_PARAMS.iter()).any(|desc| {
+                                desc.id == *id
+                                    && crate::param::ValueSpec::fx(desc)
+                                        .accepts(crate::ParamValue::Number(*value))
+                            })
+                        });
                     if !valid {
                         return Err(PresetError::Input);
                     }
@@ -561,6 +573,7 @@ mod tests {
                 pan: -30.0,
                 stereo_mode: StereoMode::MidSide,
                 stereo_width: 40.0,
+                preamp: crate::fx::ParamValues::default(),
             }),
             label: Some(PresetLabel {
                 name: "Vox".into(),
@@ -676,6 +689,7 @@ mod tests {
                 pan: 0.0,
                 stereo_mode: StereoMode::LeftRight,
                 stereo_width: 100.0,
+                preamp: crate::fx::ParamValues::default(),
             }),
             label: None,
         }));

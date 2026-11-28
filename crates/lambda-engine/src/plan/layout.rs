@@ -4,15 +4,16 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::time::Duration;
 
+use lambda_dsp::preamp_model::PreampModel;
 use lambda_dsp::{BusFormat, FxKind, ParamId, SampleRate, Width};
 use lambda_model::{
-    AlignmentGroupId, AutomixGroupParam, AutomixMemberParam, BusId, BusParam, ChannelParam, CueId,
-    CueParam, CueSource, DirectTap, FxId, FxInstance, GeneratorParam, OutputSource, ParamRef,
-    ParamValue, PluginFx, PluginPlatform, PluginRef, PreFaderPoint, SendParam, Show, Signal,
-    SourceSide, StripRef, TalkbackParam, Tap,
+    AlignmentGroupId, AutomixGroupParam, AutomixMemberParam, BusId, BusParam, Channel,
+    ChannelParam, CueId, CueParam, CueSource, DirectTap, FxId, FxInstance, GeneratorParam,
+    OutputSource, ParamRef, ParamValue, PluginFx, PluginPlatform, PluginRef, PreFaderPoint,
+    SendParam, Show, Signal, SourceSide, StripRef, TalkbackParam, Tap,
 };
 
-use crate::cost::{Op, OpCount, TaskCost, WideOp};
+use crate::cost::{CostModel, Op, OpCount, TaskCost, WideOp};
 use crate::rack::{RackHost, RackKey, RackRuntime, RuntimeKind};
 
 use super::automix::{AutomixPlan, automix_plans};
@@ -55,6 +56,9 @@ pub struct Layout {
     pub(crate) vm_ports: usize,
     /// Every bus source, by bus, then in source order.
     pub(super) sources: Vec<SourcePlan>,
+    /// The source indices of [`Layout::sources`] by sending strip
+    /// ([`StripPlan::outgoing`]), each strip's in source order.
+    pub(super) outgoing: Vec<usize>,
     /// Every side-chain key that runs, by keyed strip, then in insert
     /// order.
     pub(super) keys: Vec<KeyPlan>,
@@ -76,8 +80,13 @@ pub struct Layout {
     pub(super) slots: HashMap<ParamRef, ParamSlot>,
     /// The target of each slot, in slot order.
     pub(super) targets: Vec<Target>,
-    /// The show value of each slot, in slot order.
+    /// The value of each slot that the plan installs, in slot order: the
+    /// show value, or a value that acts now in its place
+    /// ([`Layout::set_value`], [`Layout::set_talker`]).
     pub(super) values: Vec<ParamValue>,
+    /// The show value of each slot, in slot order: the value that a new
+    /// object of the plan is built with.
+    pub(super) shown: Vec<ParamValue>,
 }
 
 /// One channel or bus of a layout.
@@ -95,6 +104,8 @@ pub(super) struct StripPlan {
     pub(super) racks: Range<usize>,
     /// The sources of a bus in [`Layout::sources`]. Empty for a channel.
     pub(super) sources: Range<usize>,
+    /// The sources that this strip sends, in [`Layout::outgoing`].
+    pub(super) outgoing: Range<usize>,
     /// The first input channel of source A and source B of a channel. `None`
     /// if the side is not patched or does not fit in the I/O.
     pub(super) inputs: [Option<usize>; 2],
@@ -109,10 +120,11 @@ pub(super) struct StripPlan {
     /// fills use `latency`.
     pub(super) aligned: u32,
     /// The latency that alignment counts at the pre-insert tap, in frames:
-    /// 0 for a channel, the arrival latency of its sources for a bus.
+    /// for a channel, that of its preamp model (0 while off); for a bus,
+    /// the arrival latency of its sources.
     pub(super) input_latency: u32,
-    /// The real latency at the pre-insert tap, in frames: 0 for a channel;
-    /// for a bus, the real latency of its latest source after its
+    /// The real latency at the pre-insert tap, in frames: for a channel,
+    /// its input latency; for a bus, the real latency of its latest source after its
     /// compensation delay. It is over `input_latency` when an
     /// uncompensated FX lies upstream.
     pub(super) heard_input: u32,
@@ -355,7 +367,10 @@ pub(super) enum Job {
     /// The output patch entries with these indices that are not cue entries.
     Outputs(Range<usize>),
     /// The members of the automix group with this index in
-    /// [`Layout::automix`].
+    /// [`Layout::automix`]. One task: the group's pass needs every
+    /// member's detector of the block, and each member's gain comes before
+    /// the rest of its strip, so a split would add two barriers per
+    /// automix level and change the costs that admission prices.
     Automix(usize),
 }
 
@@ -399,6 +414,8 @@ pub(super) enum Target {
     AutomixGroup(usize, AutomixGroupParam),
     /// A value of the automix member at this strip index.
     AutomixMember(usize, AutomixMemberParam),
+    /// A value of the preamp model of the channel at this strip index.
+    Preamp(usize, ParamId),
 }
 
 impl Layout {
@@ -420,6 +437,7 @@ impl Layout {
     /// latency or DSP cost. A disabled FX instance is not in the layout:
     /// its position is empty; a disabled plug-in stays in its rack as a
     /// slot that is off ([`RackPlan::off`]).
+    #[allow(clippy::too_many_lines, reason = "one call per layout step, in order")]
     pub fn new(show: &Show, config: PlanConfig, supported: crate::FxKinds) -> Self {
         let channels = show.channels.len();
         let views: Vec<_> = show.strips().collect();
@@ -460,6 +478,7 @@ impl Layout {
         let level = levels(channels, &feeds, &keys, &automix);
 
         let (sources, source_index) = source_plans(show, channels, &taps, &arrival, &mut strips);
+        let outgoing = outgoing(&sources, &mut strips);
 
         let mut outputs = patch(show, config, &index, &mut strips);
         let cues = CueId::ALL.map(|cue| {
@@ -481,8 +500,6 @@ impl Layout {
         let latency = compensate_outputs(&mut outputs, &mut strips, &mut groups, config);
         let signals = signal_plans(show, config, &index, &mut strips);
 
-        let layers = layers(channels, &level, signals.runs(), cues, &outputs, &automix);
-        set_rack_layers(&layers, &automix, &mut racks);
         let fx_index = fx.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
         let (slots, targets, values) = slot_table(
             show,
@@ -504,10 +521,27 @@ impl Layout {
             rate: config.rate,
             block: u32::from(config.block.get()),
         };
+        let model = CostModel::estimate(config.rate, config.block);
+        let weight = |job: &Job| model.task_ns(&job_cost(job, &plans, cues));
+        // A plain mono channel: its strip and its input copy.
+        let plain =
+            (model.op_ns(Op::Strip(Width::Mono))).saturating_add(model.op_ns(Op::IoChannel));
+        let budget = plain.saturating_mul(u64::try_from(BATCH_CHANNELS).unwrap_or(u64::MAX));
+        let layers = layers(
+            channels,
+            &level,
+            signals.runs(),
+            cues,
+            &outputs,
+            &automix,
+            weight,
+            budget,
+        );
         let mut costs: Vec<Vec<TaskCost>> = (layers.iter())
             .map(|layer| (layer.iter().map(|job| job_cost(job, &plans, cues))).collect())
             .collect();
         costs.push(vec![assembly_cost(&outputs)]);
+        set_rack_layers(&layers, &automix, &mut racks);
 
         Self {
             config,
@@ -519,6 +553,7 @@ impl Layout {
             racks,
             vm_ports: 0,
             sources,
+            outgoing,
             keys,
             outputs,
             groups,
@@ -529,6 +564,7 @@ impl Layout {
             layers,
             slots,
             targets,
+            shown: values.clone(),
             values,
         }
     }
@@ -632,7 +668,15 @@ fn strip_plans(
         let start = fx.len();
         let first_rack = racks.len();
         let strip = strips.len();
-        let mut latency = 0_u32;
+        // A channel's preamp model is before its pre-insert tap: its
+        // latency is the channel's input latency.
+        let input = match view.strip_ref() {
+            StripRef::Channel(id) if show.channel(id).is_ok_and(Channel::preamp_model_on) => {
+                PreampModel::LATENCY
+            }
+            _ => 0,
+        };
+        let mut latency = input;
         let mut excluded = 0_u32;
         let mut run = Run::default();
         for instance in (view.inserts().iter().flatten()).filter_map(|id| show.fx(*id).ok()) {
@@ -684,11 +728,12 @@ fn strip_plans(
             inserts: start..fx.len(),
             racks: first_rack..racks.len(),
             sources: 0..0,
+            outgoing: 0..0,
             inputs: [None; 2],
             latency,
             aligned: latency - excluded,
-            input_latency: 0,
-            heard_input: 0,
+            input_latency: input,
+            heard_input: input,
             cue_delay: 0,
             pre_insert: false,
             sends: !view.sends().is_empty(),
@@ -869,6 +914,23 @@ fn source_plans(
         strips[plan].sources = start..sources.len();
     }
     (sources, source_index)
+}
+
+/// The source indices by sending strip, each strip's in source order, and
+/// the range of each strip in it ([`StripPlan::outgoing`]): so a change of
+/// a channel's pan reaches its own sends without a search of every source.
+fn outgoing(sources: &[SourcePlan], strips: &mut [StripPlan]) -> Vec<usize> {
+    let mut outgoing: Vec<usize> = (0..sources.len()).collect();
+    outgoing.sort_by_key(|&source| sources[source].from);
+    let mut start = 0;
+    for (index, strip) in strips.iter_mut().enumerate() {
+        let sends = (outgoing[start..].iter())
+            .take_while(|&&source| sources[source].from == index)
+            .count();
+        strip.outgoing = start..start + sends;
+        start += sends;
+    }
+    outgoing
 }
 
 /// Sets the layer of each rack: the layer of its strip's task.
@@ -1183,6 +1245,17 @@ fn signal_plans(
 /// each cue bus in `cues` beside the output batches. Without
 /// keys, signals and automix groups that is the channels, then one layer
 /// per bus depth. `level` is by strip index.
+///
+/// `weight` estimates the time of a job ([`CostModel::estimate`]). A batch
+/// takes channels of its run while it weighs at most `budget` (the weight
+/// of [`BATCH_CHANNELS`] plain mono channels), and at least one: so plain
+/// channels batch by
+/// [`BATCH_CHANNELS`], and a channel with costly inserts gets a task of its
+/// own. The jobs of each layer run heaviest first (a stable order), so
+/// that the longest tasks start first. The task order of a layer does not
+/// change the audio: its tasks are independent, and each bus sums its
+/// sources in its own fixed order.
+#[allow(clippy::too_many_arguments, reason = "the facts that the layers read")]
 fn layers(
     channels: usize,
     level: &[usize],
@@ -1190,6 +1263,8 @@ fn layers(
     cues: [Option<CuePlan>; 2],
     outputs: &[OutputPlan],
     automix: &[AutomixPlan],
+    weight: impl Fn(&Job) -> u64,
+    budget: u64,
 ) -> Vec<Vec<Job>> {
     let mut layers = Vec::new();
     let deepest = level.iter().copied().max().unwrap_or(0);
@@ -1209,11 +1284,18 @@ fn layers(
             let run = (start..channels)
                 .find(|&channel| !batched(channel, at))
                 .unwrap_or(channels);
-            jobs.extend(
-                (start..run)
-                    .step_by(BATCH_CHANNELS)
-                    .map(|batch| Job::Channels(batch..(batch + BATCH_CHANNELS).min(run))),
-            );
+            let mut batch = start;
+            let mut load = 0_u64;
+            for channel in start..run {
+                let cost = weight(&Job::Channels(channel..channel + 1));
+                if channel > batch && load.saturating_add(cost) > budget {
+                    jobs.push(Job::Channels(batch..channel));
+                    batch = channel;
+                    load = 0;
+                }
+                load = load.saturating_add(cost);
+            }
+            jobs.push(Job::Channels(batch..run));
             start = run;
         }
         jobs.extend(
@@ -1247,6 +1329,9 @@ fn layers(
         .collect();
     if !last.is_empty() {
         layers.push(last);
+    }
+    for layer in &mut layers {
+        layer.sort_by_cached_key(|job| std::cmp::Reverse(weight(job)));
     }
     layers
 }
@@ -1348,6 +1433,9 @@ fn slot_table(
             }
             ParamRef::AutomixMember(channel, param) => {
                 Target::AutomixMember(member(channel)?, param)
+            }
+            ParamRef::Preamp(channel, param) => {
+                Target::Preamp(strip(StripRef::Channel(channel))?, param)
             }
         })
     };
@@ -1470,6 +1558,10 @@ fn job_cost(job: &Job, plans: &Plans<'_>, cues: [Option<CuePlan>; 2]) -> TaskCos
         add(ops, Op::IoChannel, strip.width.channels());
         if strip.width == Width::Stereo {
             add(ops, Op::StereoImage, 1);
+        }
+        // Only a channel's preamp model gives it input latency.
+        if strip.heard_input > 0 {
+            add(ops, Op::PreampModel(strip.width), 1);
         }
     };
     match job {

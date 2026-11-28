@@ -344,6 +344,13 @@ pub enum ParamRef {
     /// A monitor parameter of Cue B.
     #[n(18)]
     CueB(#[n(0)] CueParam),
+    /// A value of a channel's preamp model stage, by the parameter ID of
+    /// [`PREAMP_PARAMS`](crate::PREAMP_PARAMS).
+    #[n(19)]
+    Preamp(
+        #[n(0)] ChannelId,
+        #[cbor(n(1), with = "crate::cbor::param_id")] ParamId,
+    ),
 }
 
 /// A parameter group, for scene scope and recall safes. CDDL
@@ -479,6 +486,7 @@ impl ParamRef {
                 | ChannelParam::StereoWidth
                 | ChannelParam::Align,
             )
+            | Self::Preamp(..)
             | Self::Bus(
                 _,
                 BusParam::Trim | BusParam::InvertLeft | BusParam::InvertRight | BusParam::Delay,
@@ -862,6 +870,13 @@ impl Show {
                 (Number(fx.params.value(desc)), ValueSpec::fx(desc))
             }
             ParamRef::FxBypass(id) => (Switch(self.fx(id)?.bypass), ValueSpec::Switch),
+            ParamRef::Preamp(id, param) => {
+                let channel = self.channel(id)?;
+                let desc = (crate::PREAMP_PARAMS.iter())
+                    .find(|desc| desc.id == param)
+                    .ok_or_else(no_param)?;
+                (Number(channel.preamp.value(desc)), ValueSpec::fx(desc))
+            }
             ParamRef::Plugin(id, param) => {
                 let plugin = self.fx(id)?.plugin.as_ref().ok_or_else(no_param)?;
                 let value = plugin.values.0.get(&param).copied().unwrap_or(0.0);
@@ -1044,6 +1059,9 @@ impl Show {
                     base.push(ChannelParam::Distance);
                 }
                 params.extend(base.into_iter().map(|p| ParamRef::Channel(id, p)));
+                params.extend(
+                    (crate::PREAMP_PARAMS.iter()).map(|desc| ParamRef::Preamp(id, desc.id)),
+                );
                 if self.automix_of(id).is_some() {
                     params.extend(
                         [
@@ -1123,7 +1141,7 @@ impl Show {
     /// strip holds.
     pub fn owner(&self, target: &ParamRef) -> Option<StripRef> {
         match *target {
-            ParamRef::Channel(id, _) | ParamRef::AutomixMember(id, _) => {
+            ParamRef::Channel(id, _) | ParamRef::AutomixMember(id, _) | ParamRef::Preamp(id, _) => {
                 Some(StripRef::Channel(id))
             }
             ParamRef::Bus(id, _) => Some(StripRef::Bus(id)),
@@ -1166,6 +1184,15 @@ impl Show {
             (Some(Slot::Tap(slot)), ParamValue::Tap(v)) => *slot = v,
             (Some(Slot::Solo(slot)), ParamValue::Solo(v)) => *slot = v,
             _ => {}
+        }
+        // A preamp value at its default leaves the map, so a channel at the
+        // defaults has none (`Channel` key 38 absent) and compares equal.
+        if let ParamRef::Preamp(id, param) = *target
+            && let Some(channel) = self.channels.iter_mut().find(|ch| ch.id == id)
+            && let Some(desc) = crate::PREAMP_PARAMS.iter().find(|desc| desc.id == param)
+            && channel.preamp.0.get(&param) == Some(&desc.default)
+        {
+            channel.preamp.0.remove(&param);
         }
     }
 
@@ -1292,6 +1319,11 @@ impl Show {
                     AutomixGroupParam::Threshold => Slot::Number(&mut group.threshold_db),
                     AutomixGroupParam::NomStep => Slot::Number(&mut group.nom_step_db),
                 }
+            }
+            ParamRef::Preamp(id, param) => {
+                let channel = self.channels.iter_mut().find(|ch| ch.id == id)?;
+                let desc = (crate::PREAMP_PARAMS.iter()).find(|desc| desc.id == param)?;
+                Slot::Number(channel.preamp.0.entry(param).or_insert(desc.default))
             }
             ParamRef::AutomixMember(channel, param) => {
                 let member = self.automix_member_mut(channel)?;

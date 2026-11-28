@@ -61,6 +61,9 @@ use tunnel_types::Instant;
 use super::CHANNELS;
 use crate::audio::PlanarBlock;
 
+// The receive path scales by `1 / FULL_SCALE`: exact only for a power of 2.
+const _: () = assert!(FULL_SCALE.to_bits() == 8_388_608.0_f32.to_bits());
+
 /// The largest block: 1 ms at 96 kHz.
 pub(super) const MAX_BLOCK: usize = 96;
 
@@ -496,9 +499,8 @@ impl BlockThread {
     /// One block at media time `time`.
     fn block(&mut self, time: u64) {
         let frames = block_frames(self.rate);
-        for samples in &mut self.input {
-            samples[..frames].fill(0.0);
-        }
+        // The inputs that a receive writes in whole; the others are silent.
+        let mut written = [false; CHANNELS as usize];
         for stream in &mut self.receives {
             let current = stream.rate == self.rate;
             let receiver = &mut stream.receiver;
@@ -512,9 +514,12 @@ impl BlockThread {
                     }
                 },
             );
-            if current {
-                stream.present(time, frames, &mut self.input);
+            if current && stream.present(time, frames, &mut self.input) {
+                written[stream.input..stream.input + stream.channels].fill(true);
             }
+        }
+        for (samples, _) in (self.input.iter_mut().zip(written)).filter(|(_, written)| !written) {
+            samples[..frames].fill(0.0);
         }
         self.process(frames);
         let ramp = block_frames(self.rate) * RAMP_MS;
@@ -580,28 +585,32 @@ impl BlockThread {
 
 impl RxStream {
     /// Writes the frames for media times `time` to `time + frames − 1`
-    /// into its inputs, and publishes the counters.
-    fn present(&mut self, time: u64, frames: usize, input: &mut [[f32; MAX_BLOCK]]) {
+    /// into its inputs, silence for a frame that it does not have, and
+    /// publishes the counters. Returns true if it wrote its inputs: false
+    /// if they are not AES67 inputs.
+    fn present(&mut self, time: u64, frames: usize, input: &mut [[f32; MAX_BLOCK]]) -> bool {
         let Some(channels) = input.get_mut(self.input..self.input + self.channels) else {
-            return;
+            return false;
         };
         for (k, time) in (time..).take(frames).enumerate() {
-            if let Some(frame) = self.receiver.present(MediaTime(time)) {
-                for (channel, &sample) in channels.iter_mut().zip(frame) {
-                    // Exact: a 24-bit value fits in the f32 mantissa.
-                    #[expect(
-                        clippy::cast_precision_loss,
-                        reason = "24-bit values are exact in f32"
-                    )]
-                    let value = sample as f32;
-                    channel[k] = value / FULL_SCALE;
-                }
+            let frame = self.receiver.present(MediaTime(time)).unwrap_or_default();
+            for (channel, &sample) in channels.iter_mut().zip(frame) {
+                // Exact: a 24-bit value fits in the f32 mantissa.
+                #[expect(clippy::cast_precision_loss, reason = "24-bit values are exact in f32")]
+                let value = sample as f32;
+                // FULL_SCALE is 2^23 (asserted above): the product is the
+                // exact quotient.
+                channel[k] = value * (1.0 / FULL_SCALE);
+            }
+            for channel in channels.iter_mut().skip(frame.len()) {
+                channel[k] = 0.0;
             }
         }
         let counters = self.receiver.counters();
         self.counters.received.store(counters.received, Relaxed);
         self.counters.lost.store(counters.lost, Relaxed);
         self.counters.late.store(counters.late, Relaxed);
+        true
     }
 }
 

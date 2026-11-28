@@ -318,6 +318,20 @@ call. They match Tunnel `docs/architecture.md` section 10.
   and the width ramps, so neither recompiles or clicks. A mono channel has
   neither. Admission prices them as one `Op::StereoImage` per stereo
   channel, whatever the values, so a change needs no admission.
+- A channel has a **preamp model** stage after polarity and before the
+  stereo image (`spec/dsp/preamp_model.md`): Off, Dual-stage valve, Tube
+  stage or Transformer, with its values (`Channel` key 38,
+  `ParamRef::Preamp`, the Input scene group). Off, it has no kernel, no
+  latency and no cost. On, it runs 2× oversampled with a latency of 15
+  frames, which is the channel's **input latency**: the pre-insert tap and
+  every tap after it are 15 frames later, and the compiler aligns buses,
+  outputs, keys and direct outputs to it as it does insert latency. A
+  change between Off and a model moves that latency, so it builds a new
+  plan, as a send tap that moves the alignment does, and the strip fades
+  with its pre-insert tap; a new plan that carries the strip keeps the
+  stage that it built. Between two models, In and every other value are
+  real-time crossfades and ramps. Admission prices one
+  `Op::PreampModel(width)` per channel whose model is on.
 - **Click-free switches** (`spec/dsp/base.md`, "Engine switches"). No
   parameter steps the audio. Trim, fader, mute, pan, send level, pan,
   on/off and LFE level, positions, width, delays, bypass, cue level, dim,
@@ -349,12 +363,13 @@ call. They match Tunnel `docs/architecture.md` section 10.
 - A channel **direct output** (`OutputSource::Direct`) sends one channel to
   outputs at the channel's width. It is never panned. Its tap
   (`DirectTap`) is one of:
-  - `PreInsert`: after trim, polarity and alignment, before the inserts;
+  - `PreInsert`: after trim, polarity, the preamp model, the stereo image
+    and alignment, before the inserts;
   - `PreFader`: after the inserts, before mute and fader;
   - `PostFader`: after mute and fader, before pan.
 
-  A pre-insert tap has no insert latency; the other taps have the channel's
-  insert latency. The output task delays each direct output to the latency
+  A pre-insert tap has no insert latency, only the channel's input
+  latency (its preamp model); the other taps have both. The output task delays each direct output to the latency
   of its alignment group, as it does for a bus output, from the latency of
   the tap that it uses: a pre-insert direct output is not padded for the
   inserts. The tap is in the patch, so a change of it is an edit and a new
@@ -647,7 +662,9 @@ call. They match Tunnel `docs/architecture.md` section 10.
   streams. With the AES67 clock, the declared latency includes the receive
   delay D, and a new D publishes new capabilities.
 - The compiler turns the model into a plan of **task layers**. Layer 0 holds
-  channel batches (`BATCH_CHANNELS`, 8 channels per task). Then there is one
+  cost-weighted channel batches (up to the cost of `BATCH_CHANNELS` plain mono
+  channels per task; a heavy channel gets its own task), sorted heaviest first
+  within each layer. Then there is one
   layer per bus depth: buses fed only by channels, then buses fed by those
   buses. A strip with a side-chain key moves to a later layer than its key
   strip ("Side-chain keys" below). The last layer holds parallel tasks: the cue bus task (only if an
@@ -662,8 +679,7 @@ call. They match Tunnel `docs/architecture.md` section 10.
 - After each layer, the thread that completes it runs
   `Program::layer_done` once: the last worker at the layer's barrier (after
   it opens the barrier), or the lead after the last layer, before it builds
-  the output block. The hook must not block. Plug-in racks use it to wake
-  their workers (section 5.1).
+  the output block. The hook must not block.
 - The pool (`lambda_engine::exec`) does not know what a task does: it runs
   any `Program` (layer sizes, worker count, `run(task)`). `Pool::install`
   swaps the program between blocks and gives the old one back to be freed
@@ -686,8 +702,8 @@ call. They match Tunnel `docs/architecture.md` section 10.
   - **Scheduling.** The compiler gives each strip a level: a channel is at
     level 0, a bus at level 1 or more and one more than each strip that
     sends to it, and a strip with a keyed instance one more than each key
-    strip. Layer L holds the channels of level L (runs of channels in show
-    order, in batches of `BATCH_CHANNELS`) and the buses of level L; an
+    strip. Layer L holds the channels of level L (cost-weighted batches in show
+    order) and the buses of level L; an
     empty level has no layer. So a key strip's task ends in an earlier
     layer, and the keyed strip's task reads the key tap as a bus task reads
     its sources. A channel keyed from a channel runs in a second channel
@@ -793,11 +809,10 @@ code.
   plug-in that runs is a slot of its run that is off ("Slots that are off"
   below); a run whose plug-ins are all disabled is no rack. The strip
   task runs the rack at its insert position: it reads the rack output of
-  the last block (`RackLane::read`), then publishes this block's input
-  (`RackLane::publish`) with the bypass of each plug-in. It touches only
-  memory. After the strip's layer, the thread that completes the layer
-  wakes the rack's workers once (`RackLane::wake`). The worker window runs
-  from that wake to the read in the same layer of the next block.
+  the last block (`RackLane::read`), publishes this block's input
+  (`RackLane::publish`) with the bypass of each plug-in, and wakes the rack's
+  workers once (`RackLane::wake`) directly from that strip task. The worker
+  window runs from that wake to the read in the same layer of the next block.
 - The host supplies each rack's lane (bank pair and wake) through
   `RackHost::open`, and receives plug-in values (`set_value`, also each
   ramp step), states (`set_state`) and state saves (`save_state`) on the
@@ -3581,7 +3596,7 @@ imported cost. Clients read every stored cost in the host settings
 (`PluginLimits::costs`); `HostRequest::ClearPluginCosts` clears the costs
 of one class ID, or of all, and starts a new session when an imported cost
 went. A refusal by an imported cost says where to clear it (Setup,
-Plug-ins).
+Engine, Plug-ins).
 
 `lambda-engine serve` prints the count of each kind. The host report
 names the plug-ins with no imported cost in each rack

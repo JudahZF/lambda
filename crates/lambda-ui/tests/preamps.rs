@@ -17,6 +17,7 @@ use lambda_protocol::{
     ClockReport, CompensationReport, GainSpan, HighPassRange, HostReport, InputOffset, InputReport,
     PreampOffer, PreampReport,
 };
+use lambda_ui::screens::setup::Section;
 use lambda_ui::{FakeLink, Screen};
 use support::harness::{Harness, Painted, contains, find, in_row, shows};
 use support::{KEYS, KICK, VOX, demo_show};
@@ -196,7 +197,12 @@ fn a_channel_with_no_preamp_has_no_row_and_a_split_input_is_shared() {
     assert!(shows(&painted, "39.6"), "the mixer reads the gain");
 
     let painted = open(&mut ui, VOX);
-    assert!(!shows(&painted, "Preamp") && !shows(&painted, "Gain"));
+    assert!(
+        shows(
+            &painted,
+            "No remote preamp: this input has digital trim only."
+        ) && !shows(&painted, "Gain")
+    );
 }
 
 /// A click on 48V does nothing; a press held for a second switches
@@ -336,7 +342,7 @@ fn the_setup_owner_switch_sends_the_owner_list() {
     fake.send_host(report(Some(VALUES)));
     let mut ui = Harness::new(&fake);
     ui.frames(4);
-    let painted = ui.open(Screen::Setup);
+    let painted = ui.open_setup(Section::Audio);
     assert!(shows(&painted, "Preamps") && shows(&painted, "Stage 2"));
     ui.click(find(&painted, "Owner").center());
     ui.frames(2);

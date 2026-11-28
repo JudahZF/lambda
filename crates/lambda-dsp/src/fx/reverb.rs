@@ -343,10 +343,27 @@ pub struct Reverb {
     phases: [u32; LINES],
     phase_steps: [u32; LINES],
     coefficient_clock: u8,
+    /// The mode and the size, decay, damping and bass decay bits of the last
+    /// absorption design. The design depends on nothing else.
+    designed: Option<(Mode, [u32; 4])>,
 }
 
 impl Reverb {
     fn update_absorption(&mut self) {
+        let key = (
+            self.mode,
+            [
+                self.size_percent.value(),
+                self.decay_ms.value(),
+                self.damping_percent.value(),
+                self.bass_decay.value(),
+            ]
+            .map(f32::to_bits),
+        );
+        if self.designed == Some(key) {
+            return;
+        }
+        self.designed = Some(key);
         let size = f64::from(self.size_percent.value()) * 0.01;
         let rt60_seconds = f64::from(self.decay_ms.value()) * 0.001;
         let damping = f64::from(self.damping_percent.value()) * 0.01;
@@ -589,6 +606,7 @@ impl Kernel for Reverb {
                 (MODULATION_HZ[i] * 4_294_967_296.0 / rate).round() as u32
             }),
             coefficient_clock: 0,
+            designed: None,
         };
         reverb.update_absorption();
         reverb

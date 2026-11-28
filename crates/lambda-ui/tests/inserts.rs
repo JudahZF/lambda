@@ -70,6 +70,26 @@ fn the_mix_column_always_shows_and_follows_the_mix() {
     );
 }
 
+/// Spec: on a wide strip page the pinned main strip's column shows beside
+/// the strip's own mix column, at its right; on a 1280 px page the card
+/// keeps the room and it does not.
+#[test]
+fn a_wide_strip_page_shows_the_pinned_main_fader() {
+    let fake = FakeLink::new(demo_show());
+    let mut ui = Harness::new(&fake);
+    ui.size = Vec2::new(1600.0, 900.0);
+    ui.frames(4);
+    ui.app.view_mut().select(StripRef::Channel(KICK));
+    ui.app.view_mut().insert = None;
+    let painted = ui.open(Screen::Strip);
+    let pinned = find(&painted, "M1 Main");
+    assert!(pinned.left() > find(&painted, "Own fader").right());
+
+    ui.size = Vec2::new(1280.0, 800.0);
+    let painted = ui.frames(3);
+    assert!(!shows(&painted, "M1 Main"));
+}
+
 /// A secondary click at `pos`, then frames.
 fn secondary_click(ui: &mut Harness, pos: Pos2) -> Vec<Painted> {
     let button = |pressed| Event::PointerButton {
@@ -102,22 +122,36 @@ impl Menu {
     }
 }
 
-/// Opens the insert menu of the block that paints `label`: the leftmost
-/// one, as the blocks stand in a column at the left of the card.
+/// Opens the insert menu of the block that paints `label`. The card can
+/// paint the same words (an empty position's title), and the blocks stand
+/// over the card or beside it, so each place that paints them is tried
+/// until one opens the menu (it has Copy, Paste FX or Remove).
 fn menu_of(ui: &mut Harness, label: &str) -> Menu {
     let painted = ui.frames(1);
-    let at = (painted.iter())
+    let places: Vec<Pos2> = (painted.iter())
         .filter(|line| line.text == label)
         .map(|line| line.rect.center())
-        .min_by(|a, b| a.x.total_cmp(&b.x))
-        .unwrap_or_else(|| panic!("nothing painted {label:?}"));
-    let lines = secondary_click(ui, at)
-        .into_iter()
-        .filter(|line| {
-            line.rect.left() >= at.x && line.rect.right() <= at.x + 360.0 && line.rect.top() >= at.y
-        })
         .collect();
-    Menu { lines }
+    assert!(!places.is_empty(), "nothing painted {label:?}");
+    for at in places {
+        let lines: Vec<Painted> = secondary_click(ui, at)
+            .into_iter()
+            .filter(|line| {
+                line.rect.left() >= at.x
+                    && line.rect.right() <= at.x + 360.0
+                    && line.rect.top() >= at.y
+            })
+            .collect();
+        let menu = Menu { lines };
+        if ["Copy", "Paste FX", "Remove"]
+            .iter()
+            .any(|word| menu.shows(word))
+        {
+            return menu;
+        }
+        ui.key(egui::Key::Escape);
+    }
+    panic!("no insert menu at {label:?}");
 }
 
 /// Clicks `text` in the menu of the block that paints `label`, then runs

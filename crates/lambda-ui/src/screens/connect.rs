@@ -203,7 +203,7 @@ fn address(ui: &mut Ui, cx: &mut Cx<'_>, target: &mut Option<Target>) {
         ("A pairing code is six digits.", Token::Warn)
     } else {
         (
-            "The first time, connect without a code. The engine then shows a six-digit code: in its window, or in the terminal that runs lambda-engine serve. Enter the code here and connect again. That code lets this client only view; the engine's operator can give it more, or make a code for a mix in Setup, Remote clients.",
+            "The first time, connect without a code. The engine then shows a six-digit code: in its window, or in the terminal that runs lambda-engine serve. Enter the code here and connect again. That code lets this client only view; the engine's operator can give it more, or make a code for a mix in Setup, Clients.",
             Token::Dim,
         )
     };

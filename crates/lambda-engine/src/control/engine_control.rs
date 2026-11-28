@@ -1716,10 +1716,11 @@ impl EngineControl {
             .collect()
     }
 
-    /// True if `set` is a send tap change that moves the alignment
-    /// (architecture section 5, "Pre-fader point"): it needs a new plan,
-    /// not a record for the old one.
-    /// A set that keeps the tap changes nothing and needs none.
+    /// True if `set` moves the alignment, so it needs a new plan, not a
+    /// record for the old one: a send tap change that moves the send in
+    /// time (architecture section 5, "Pre-fader point"), or a preamp model
+    /// that turns on or off (its latency comes or goes). A set that keeps
+    /// the value changes nothing and needs none.
     fn retaps(&self, set: &ParamSet) -> bool {
         match set.target {
             ParamRef::Send {
@@ -1730,7 +1731,22 @@ impl EngineControl {
                 self.show.known_value(&set.target) != Some(set.value)
                     && (self.plans.back()).is_some_and(|plan| plan.tap_moves_alignment(from, to))
             }
+            ParamRef::Preamp(channel, param) if param == lambda_model::PREAMP_PARAMS[0].id => {
+                let on = |value: Option<ParamValue>| matches!(value, Some(ParamValue::Number(model)) if model != 0.0);
+                on(self.show.known_value(&set.target)) != on(Some(set.value))
+                    && self.show.channel(channel).is_ok()
+            }
             _ => false,
+        }
+    }
+
+    /// The object that a set which [`Self::retaps`] moves in time: the
+    /// sending strip, or the channel of a preamp model.
+    pub(super) fn retapped(set: &ParamSet) -> Option<StripRef> {
+        match set.target {
+            ParamRef::Send { from, .. } => Some(from),
+            ParamRef::Preamp(channel, _) => Some(StripRef::Channel(channel)),
+            _ => None,
         }
     }
 
@@ -1753,10 +1769,7 @@ impl EngineControl {
         };
         let retaps: Vec<StripRef> = (sets.iter())
             .filter(|set| self.retaps(set))
-            .filter_map(|set| match set.target {
-                ParamRef::Send { from, .. } => Some(from),
-                _ => None,
-            })
+            .filter_map(Self::retapped)
             .collect();
         let replan = !retaps.is_empty() && self.restart().is_none();
         let previous_capabilities = replan.then(|| self.capabilities());

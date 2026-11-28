@@ -139,6 +139,7 @@ pub use validate::MAX_TEXT_BYTES;
 /// The `lambda-dsp` types that the model uses in its public API.
 pub use lambda_dsp::base::StereoMode;
 pub use lambda_dsp::generator::GeneratorKind;
+pub use lambda_dsp::preamp_model::{PARAMS as PREAMP_PARAMS, PreampModelKind};
 pub use lambda_dsp::{
     BusFormat, FxKind, ParamDesc, ParamId, ParamKind, SampleRate, Taper, Unit, Width,
 };

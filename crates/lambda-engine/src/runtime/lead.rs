@@ -13,6 +13,7 @@ use lambda_model::VIRTUAL_BASE;
 use rtrb::{Consumer, Producer};
 
 use super::gain::{GainAt, GainState, INPUT_GAINS_PER_BLOCK, InputGain};
+use super::io::BlockSlots;
 use super::{RING_BLOCKS, Shared};
 use crate::exec::{Pool, Priority};
 use crate::plan::{MeterTx, ParamRecord, Plan, PlanId};
@@ -23,8 +24,10 @@ pub(super) struct Rings {
     pub(super) returns: Producer<Arc<Plan>>,
     pub(super) params: Consumer<ParamRecord>,
     pub(super) gains: Consumer<InputGain>,
-    pub(super) input: Vec<Consumer<f32>>,
-    pub(super) output: Vec<Producer<f32>>,
+    /// The input blocks, from the I/O side.
+    pub(super) input: Arc<BlockSlots>,
+    /// The output blocks, to the I/O side.
+    pub(super) output: Arc<BlockSlots>,
     /// One per analyser slot.
     pub(super) spectrum: Vec<Producer<f32>>,
     /// One per meter slot.
@@ -116,8 +119,8 @@ impl Lead {
             published: 0,
             analysing: false,
             hold: None,
-            gains: vec![GainState::UNITY; rings.input.len()],
-            pending: vec![None; rings.input.len()],
+            gains: vec![GainState::UNITY; rings.input.channels()],
+            pending: vec![None; rings.input.channels()],
             rings,
             virtual_io: None,
             virtual_inputs: 0,
@@ -140,17 +143,27 @@ impl Lead {
     }
 
     /// The loop of [`Lead::run`], without the final drop. Real-time.
+    ///
+    /// Before each park it sets `Shared::clocked` to whether it ran a block
+    /// since the last park: while the I/O side drives it, the senders of
+    /// parameter and input gain records do not wake it, and the next block
+    /// applies their records. A lead with no clock clears it, so those
+    /// senders wake it at once.
     pub(super) fn serve(&mut self) {
         // `set` fails only if this lead served before, on this thread.
         let _ = self.shared.lead.set(thread::current());
         // Pair with the sender fences: registration must precede checking work.
         fence(SeqCst);
+        let mut ran = false;
         loop {
             match self.step() {
-                Step::Ran => {}
+                Step::Ran => ran = true,
                 // A wake that comes before the park makes the park return
                 // at once, so no block is missed.
-                Step::Idle => thread::park(),
+                Step::Idle => {
+                    self.shared.clocked.store(mem::take(&mut ran), Relaxed);
+                    thread::park();
+                }
                 Step::Stopped => return,
             }
         }
@@ -159,6 +172,8 @@ impl Lead {
     /// Runs one block if a full input block is ready, else returns at once.
     /// For one block, in order:
     ///
+    /// 0. If an input block is ready, wake the pool helpers
+    ///    ([`Pool::wake_helpers`]), so that they wake during steps 1 to 3.
     /// 1. Install every plan in the plan ring, in order, while the return
     ///    ring has room: `new.install(&current)`, `pool.install(new)`, push
     ///    the old plan into the return ring, update `installed`. A plan that
@@ -190,6 +205,11 @@ impl Lead {
             return Step::Stopped;
         }
         let start = Instant::now();
+        // Only the lead takes input blocks, so a block that is ready now
+        // still is after the steps below.
+        if self.shared.captured.load(Acquire) != self.taken {
+            self.pool.wake_helpers();
+        }
         self.install_plans();
         self.apply_params();
         if self.shared.captured.load(Acquire) == self.taken {
@@ -274,7 +294,7 @@ impl Lead {
         }
     }
 
-    /// Copies one input block from the input rings into the plan, then
+    /// Copies one input block from its input slot into the plan, then
     /// applies the input gain records whose frame is in or before this
     /// block, each from its frame.
     ///
@@ -291,13 +311,22 @@ impl Lead {
     /// runtime does not have is dropped.
     fn take_input(&mut self) {
         let mut input = self.current.input_mut();
-        for (ring, channel) in self.rings.input.iter_mut().zip(input.iter_mut()) {
-            // The block counters guarantee a whole block; silence if not.
-            if ring.pop_entire_slice(channel).is_err() {
-                channel.fill(0.0);
+        let frames = self.current.config().block.frames();
+        let channels = self.rings.input.channels();
+        // The block counters guarantee that the I/O side has released the
+        // slot; silence if not.
+        match self.rings.input.read(self.taken) {
+            Some(slot) => {
+                for (from, to) in slot.chunks_exact(frames).zip(input.iter_mut()) {
+                    to.copy_from_slice(from);
+                }
+            }
+            None => {
+                for channel in input.iter_mut().take(channels) {
+                    channel.fill(0.0);
+                }
             }
         }
-        let frames = self.current.config().block.frames();
         let start = self.taken * frames as u64;
         let end = start + frames as u64;
         let shared = &*self.shared;
@@ -371,9 +400,9 @@ impl Lead {
         self.shared.taken.store(self.taken, Release);
     }
 
-    /// Copies the plan's output block into the output rings and the
+    /// Copies the plan's output block into its output slot and the
     /// virtual outputs that are in use. The virtual outputs get every
-    /// block, also one that the full output rings drop.
+    /// block, also one that the full output slots drop.
     fn publish_output(&mut self) {
         let shared = &*self.shared;
         let output = self.current.output();
@@ -389,14 +418,20 @@ impl Lead {
             virtual_io.end();
         }
         // Like the input side: fewer than `RING_BLOCKS` waiting blocks means
-        // room in every ring.
+        // that the slot is free.
         if self.published - shared.played.load(Acquire) >= RING_BLOCKS as u64 {
             return;
         }
-        for (ring, channel) in self.rings.output.iter_mut().zip(output.iter()) {
-            let pushed = ring.push_entire_slice(channel);
-            debug_assert!(pushed.is_ok(), "the block counters guarantee room");
+        let slot = self.rings.output.write(self.published);
+        debug_assert!(slot.is_some(), "the block counters guarantee a free slot");
+        let Some(mut slot) = slot else {
+            return;
+        };
+        let frames = self.rings.output.frames();
+        for (to, from) in slot.chunks_exact_mut(frames).zip(output.iter()) {
+            to.copy_from_slice(from);
         }
+        drop(slot);
         drop(output);
         self.published += 1;
         shared.published.store(self.published, Release);

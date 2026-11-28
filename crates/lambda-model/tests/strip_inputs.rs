@@ -267,3 +267,46 @@ fn documents_without_the_new_keys_load_with_the_defaults() {
     let back = lambda_model::load_show(&cbor::encode(&show)).unwrap();
     assert_eq!(back, show);
 }
+
+/// A channel's preamp model values are parameters by stage ID, in the
+/// Input scene group: they take their ranges (a choice a whole number),
+/// refuse an unknown ID, are absent from the document at their defaults,
+/// and round-trip once set.
+#[test]
+fn preamp_model_values_are_input_parameters_by_stage_id() {
+    let Strips { mut show, mono, .. } = strips();
+    let preamp = |id| ParamRef::Preamp(mono, lambda_model::ParamId(id));
+    let number = ParamValue::Number;
+    assert_eq!(preamp(1).group(), Some(ParamGroup::Input));
+    assert!(
+        show.strip_params(lambda_model::StripRef::Channel(mono))
+            .contains(&preamp(10))
+    );
+    assert!(!show.channels[0].preamp_model_on());
+    let empty = cbor::encode(&show.channels[0]);
+    assert_eq!(empty[0], 0xa0 + 14, "key 38 is absent while empty");
+
+    for refused in [
+        set(preamp(1), number(4.0)),
+        set(preamp(1), number(1.5)),
+        set(preamp(3), number(31.0)),
+        set(preamp(11), number(0.0)),
+    ] {
+        assert!(show.check_set(&refused).is_err(), "{refused:?}");
+    }
+    show.apply_sets(&[set(preamp(1), number(2.0)), set(preamp(3), number(18.0))])
+        .expect("valid values");
+    assert!(show.channels[0].preamp_model_on());
+    assert_eq!(show.param(&preamp(3)).unwrap().0, number(18.0));
+    let back = lambda_model::load_show(&cbor::encode(&show)).unwrap();
+    assert_eq!(back, show);
+
+    show.channels[0]
+        .preamp
+        .0
+        .insert(lambda_model::ParamId(11), 1.0);
+    assert!(matches!(
+        show.validate(),
+        Err(ModelError::NoSuchParam(ParamRef::Preamp(_, _)))
+    ));
+}

@@ -24,9 +24,9 @@ use crate::plan::BlockFrames;
 /// (28 November 2026): the 12-band EQ kind (28) is new, the reverb has wet
 /// cuts, and a keyed multiband compressor splits its key too; a version 8
 /// table has no cost for the first and too low a cost for the others.
-/// Version 10 (28 November 2026): the vocal tuner (29), harmoniser (30)
-/// and amp with cabinet (31) kinds are new; a version 9 table has no cost
-/// for them. A table of an older version does not decode, so the host
+/// Version 10 (28 November 2026): the vocal tuner (29), harmoniser (30),
+/// amp with cabinet (31) and preamp model ops are new; a version 9 table has
+/// no cost for them. A table of an older version does not decode, so the host
 /// measures again.
 const FORMAT_VERSION: u16 = 10;
 
@@ -148,6 +148,12 @@ impl CostModel {
         // root, a division, a noise floor, a gate and three ramps per frame.
         for (width, ns) in [(Width::Mono, 60), (Width::Stereo, 65)] {
             ops.insert(Op::Automix(width), FIXED_NS + frames * ns);
+        }
+        // Not measured on the reference machine: a guess from tone +
+        // saturation, whose half-band filters are twice as long, and two
+        // valve stages.
+        for (width, ns) in [(Width::Mono, 200), (Width::Stereo, 420)] {
+            ops.insert(Op::PreampModel(width), FIXED_NS + frames * ns);
         }
         Self {
             basis: BudgetBasis::Estimate,
@@ -380,6 +386,7 @@ impl StoredOp {
             Op::Generator => (6, Width::Mono, 0),
             Op::Talkback => (7, Width::Mono, 0),
             Op::Automix(width) => (8, width, 0),
+            Op::PreampModel(width) => (9, width, 0),
         };
         Some(Self {
             tag,
@@ -412,6 +419,7 @@ impl StoredOp {
             (6, 0) if width == Width::Mono => Ok(Op::Generator),
             (7, 0) if width == Width::Mono => Ok(Op::Talkback),
             (8, 0) => Ok(Op::Automix(width)),
+            (9, 0) => Ok(Op::PreampModel(width)),
             _ => Err(CalibrationError::Format("invalid op code".into())),
         }
     }

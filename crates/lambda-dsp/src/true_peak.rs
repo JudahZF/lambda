@@ -93,6 +93,7 @@ pub const fn phases(rate: SampleRate) -> &'static [usize] {
 /// The largest magnitude of the interpolated points between `x[n - 6]`
 /// and `x[n - 5]`, for the `phases` given. `sample(k)` is `x[n - k]`, for
 /// `k` from 0 to 11.
+#[inline]
 pub fn interval_peak(phases: &[usize], sample: impl Fn(usize) -> f32) -> f32 {
     let mut peak = 0.0_f32;
     for &phase in phases {
@@ -137,8 +138,15 @@ impl TruePeak {
         }
     }
 
+    /// Moves the newest position back one place, with a wrap instead of a
+    /// division.
+    #[inline]
     fn push(&mut self, x: f32) {
-        self.newest = (self.newest + TAPS - 1) % TAPS;
+        self.newest = if self.newest == 0 {
+            TAPS - 1
+        } else {
+            self.newest - 1
+        };
         self.history[self.newest] = x;
         self.history[self.newest + TAPS] = x;
     }

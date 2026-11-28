@@ -70,6 +70,9 @@ pub enum Op {
     /// costlier mode (the pass costs the same per member at any member
     /// count). Its alignment pad is an [`Op::Source`] with its stages.
     Automix(Width),
+    /// The preamp model stage of one channel whose model is on, at its
+    /// width, in its costlier model.
+    PreampModel(Width),
     /// An op on a bus with more than two channels, for that many channels.
     /// It has no entry in the cost table: [`CostModel::op_ns`] prices it at
     /// the count times the per-channel cost of the op, the larger of its

@@ -195,9 +195,10 @@ flushed, except in the DynamicEq dry case below.
 TPT SVF section, with one state pair per channel and per use. In this
 document `v1` is its band-pass and `v2` its low-pass value.
 
-`level(s_0, s_1) = 20 * log10(max(max_c(abs(f32(s_c))), F))`, over the
+`level(s_0, s_1) = fast_gain_to_db(max(max_c(abs(f32(s_c))), F))`, over the
 channels of the instance. Each value is rounded to binary32 before the
-magnitude.
+magnitude. Per-sample `10^(x / 20)` gain conversions use `fast_db_to_gain`
+(`math.rs`, degree-5 minimax polynomial, exact at `0 dB -> 1.0`).
 
 `C(L; T, r, W) = (1 - 1/r) * K(L - T, W)` is the compressor curve of
 dynamics.md, section Shared static gain computer, with the knee function
@@ -247,16 +248,17 @@ through zero, so the move stays continuous.
 **EQ section.** Design one section with the band design of eq.md, section
 Band design and shape morph, at gain `G_tot`, the same weights, g0 and Q.
 This includes the override: if `G_tot` is exactly 0, the output mix is
-`[1, 0, 0]`. Design again when the filter moved this frame or when `G_tot`
-differs from the gain of the last design (any bit difference). The
-reference stores the last design gain to detect this.
+`[1, 0, 0]`. Redesign only on the frame-counted 8-frame control grid (frames
+`0, 8, 16, …` after construction or `reset`, independent of block size), and
+only when the filter moved since the last design or `G_tot` differs from the
+gain of the last design (`applied_db`, any bit difference).
 
 **Band output.** For each channel, with running sample s (binary32) and
 smoothed enabled weight E clamped to 0..1:
 
 ```text
 y = EQ_c(f64(s))                 // always update the state
-if E != 0 and G_tot != 0:
+if E != 0 and applied_db != 0:
     s = flush(f32(s + E * (y - s)))
 else:
     s unchanged                  // keep the input bits

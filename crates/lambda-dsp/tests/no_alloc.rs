@@ -9,6 +9,7 @@ use lambda_dsp::base::{
     Polarity, Send, StereoImage, StereoMode, balance_gains, delay_samples, pan_gains, sum_into,
 };
 use lambda_dsp::generator::Generator;
+use lambda_dsp::preamp_model::{self, PreampModel};
 use lambda_dsp::{
     Fx, FxKind, Kernel, KernelConfig, MAX_BLOCK_FRAMES, MAX_METERS, ParamDesc, ParamId, Response,
     SampleRate, Transfer, Width,
@@ -234,6 +235,34 @@ fn direct_base_primitives_are_allocation_free_at_control_endpoints() {
                 send.reset();
                 meter.reset();
             });
+        }
+    }
+}
+
+/// The preamp model of a channel: every parameter value, process and
+/// reset do not allocate.
+#[test]
+fn preamp_model_is_allocation_free() {
+    for rate in SampleRate::ALL {
+        for width in Width::ALL {
+            let mut preamp = PreampModel::new(rate, width.channels());
+            let mut left = [0.0; MAX_BLOCK_FRAMES];
+            let mut right = [0.0; MAX_BLOCK_FRAMES];
+            for model in 0..4_u8 {
+                preamp.set_param(1, f32::from(model));
+                check_parameters(&preamp_model::PARAMS, |id, value, frames| {
+                    preamp.set_param(id.0, value);
+                    left[..frames].fill(0.25);
+                    right[..frames].fill(-0.125);
+                    if width == Width::Mono {
+                        preamp.process_mono(&mut left[..frames]);
+                    } else {
+                        preamp.process_stereo(&mut left[..frames], &mut right[..frames]);
+                    }
+                    black_box((&left, &right));
+                });
+            }
+            assert_no_alloc(|| preamp.reset());
         }
     }
 }

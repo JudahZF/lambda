@@ -331,21 +331,24 @@ impl Virtual {
         };
         let shown = self.playing;
         let mut peaks = [0.0_f32; PLAYER_TRACKS as usize];
-        for (index, sample) in chunk.into_iter().enumerate() {
-            let (frame, track) = (from + index / tracks, index % tracks);
-            if track == 0 {
-                self.gain = if target {
-                    (self.gain + self.step).min(1.0)
-                } else {
-                    (self.gain - self.step).max(0.0)
-                };
+        // Interleaved frames: the chunk holds `count` whole frames.
+        let mut samples = chunk.into_iter();
+        for frame in from..from + count {
+            self.gain = if target {
+                (self.gain + self.step).min(1.0)
+            } else {
+                (self.gain - self.step).max(0.0)
+            };
+            for (track, sample) in (0..tracks).zip(&mut samples) {
+                let value = sample * self.gain;
+                if track < shown {
+                    self.play[track * frames + frame] = value;
+                }
+                peaks[track] = peaks[track].max(value.abs());
             }
-            let value = sample * self.gain;
-            if track < shown {
-                self.play[track * frames + frame] = value;
-            }
-            peaks[track] = peaks[track].max(value.abs());
         }
+        // Commits the read: every sample was taken.
+        drop(samples);
         for (peak, value) in feed.stats.peaks.iter().zip(peaks) {
             peak.fetch_max(value.to_bits(), Relaxed);
         }
@@ -386,10 +389,9 @@ impl Virtual {
         let tracks = take.tracks;
         match take.ring.write_chunk_uninit(frames * tracks) {
             Ok(chunk) => {
-                let samples = (0..frames * tracks).map(|index| {
-                    let (frame, track) = (index / tracks, index % tracks);
-                    record[track * frames + frame]
-                });
+                let record = &*record;
+                let samples = (0..frames)
+                    .flat_map(|frame| (0..tracks).map(move |track| record[track * frames + frame]));
                 chunk.fill_from_iter(samples);
                 stats.frames.fetch_add(frames as u64, Relaxed);
             }

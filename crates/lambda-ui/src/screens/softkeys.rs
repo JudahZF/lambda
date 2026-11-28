@@ -974,7 +974,7 @@ fn target_picker(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, draft: &mut SoftKey,
         ),
         Kind::Lock => note(
             ui,
-            "Locks this screen, with the PIN set in Setup, if any. Each UI locks on its own; a hardware surface ignores the key.",
+            "Locks this screen, with the PIN set in Setup, Clients, if any. Each UI locks on its own; a hardware surface ignores the key.",
             Token::Dim,
         ),
         Kind::Tap => note(

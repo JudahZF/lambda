@@ -1937,3 +1937,128 @@ fn reordering_nom_members_keeps_the_last_microphone() {
     let open = nom_open(&mut rig, None, 20);
     assert_eq!(open, [StripRef::Channel(channels[2])]);
 }
+
+/// A new strip takes the value that its plan installs in place of the
+/// show's (a glide or a hold, [`Layout::set_value`]): the install applies
+/// that slot, though it skips the slots of new objects that hold their
+/// show value.
+#[test]
+fn a_new_strip_takes_an_installed_value_that_is_not_the_show_value() {
+    use lambda_model::{ChannelParam, ParamRef, ParamValue};
+
+    let mut show = new_show();
+    add_channel(&mut show, Width::Mono, 0);
+    let config = plan_config(2, 1);
+    let mut rig = Rig::new(compile(1, &show, config, 1, None), 1);
+    let StripRef::Channel(id) = add_channel(&mut show, Width::Mono, 1) else {
+        unreachable!("a channel")
+    };
+    show.patch.outputs.push(OutputPatch {
+        source: OutputSource::Direct {
+            channel: id,
+            tap: DirectTap::PostFader,
+        },
+        output: IoChannel(0),
+        group: None,
+    });
+    show.validate().expect("valid show");
+    let mut layout = Layout::new(&show, config, crate::FxKinds::ALL);
+    let fader = ParamRef::Channel(id, ChannelParam::Fader);
+    layout.set_value(&fader, ParamValue::Number(-20.0));
+    rig.switch(Plan::build(
+        PlanId(2),
+        layout,
+        &show,
+        1,
+        Some(&rig.plan),
+        None,
+    ));
+    let mut input = Planar::new(2, usize::from(FRAMES));
+    input.channel_mut(1).fill(1.0);
+    let output = (0..40).map(|_| rig.block(&input)).last().expect("blocks");
+    let level = output.channel(0)[usize::from(FRAMES) - 1];
+    assert!((level - 0.1).abs() < 1e-4, "{level}");
+}
+
+/// Turns the preamp model of `strip` on (a dual-stage valve) with In off:
+/// the stage is then exactly its 15-frame delay.
+fn preamp_on_in_off(show: &mut Show, strip: StripRef) {
+    let StripRef::Channel(id) = strip else {
+        panic!("a channel");
+    };
+    let channel = show
+        .channels
+        .iter_mut()
+        .find(|ch| ch.id == id)
+        .expect("channel");
+    channel.preamp.0.insert(ParamId(1), 1.0);
+    channel.preamp.0.insert(ParamId(2), 0.0);
+}
+
+/// A channel's preamp model is its input latency: the channel's taps are
+/// 15 frames later, the compiler aligns a dry channel on the same bus to
+/// it, and the declared latency grows by it.
+#[test]
+fn a_preamp_model_is_input_latency_that_alignment_compensates() {
+    let mut show = new_show();
+    let coloured = add_channel(&mut show, Width::Mono, 0);
+    let dry = add_channel(&mut show, Width::Mono, 0);
+    let bus = add_bus(&mut show, Width::Mono, Some(0));
+    preamp_on_in_off(&mut show, coloured);
+    add_send(&mut show, coloured, bus, Tap::PostFader, 0.0, 0.0);
+    add_send(&mut show, dry, bus, Tap::PostFader, 0.0, 0.0);
+
+    let layout = Layout::new(&show, plan_config(1, 1), crate::FxKinds::ALL);
+    assert_eq!(
+        (layout.strips[0].input_latency, layout.strips[0].latency),
+        (15, 15)
+    );
+    assert_eq!(layout.latency(), 15);
+    let mut rig = Rig::new(Plan::build(PlanId(1), layout, &show, 1, None, None), 1);
+    let mut input = Planar::new(1, usize::from(FRAMES));
+    input.channel_mut(0)[3] = 0.5;
+    let output = rig.block(&input);
+    for (frame, sample) in output.channel(0).iter().enumerate() {
+        let expected = if frame == 18 { 1.0 } else { 0.0 };
+        assert!((sample - expected).abs() < 1e-6, "frame {frame}: {sample}");
+    }
+}
+
+/// A new plan that turns a channel's preamp model on carries the strip
+/// and keeps the stage that it built: after the strip's fade an impulse
+/// lands 15 frames later; a plan that turns it off drops the stage and the
+/// latency.
+#[test]
+fn a_plan_that_turns_the_preamp_model_on_or_off_swaps_the_stage() {
+    let mut show = new_show();
+    let strip = add_channel(&mut show, Width::Mono, 0);
+    let bus = add_bus(&mut show, Width::Mono, Some(0));
+    add_send(&mut show, strip, bus, Tap::PostFader, 0.0, 0.0);
+    let config = plan_config(1, 1);
+    let frames = usize::from(FRAMES);
+    let silence = Planar::new(1, frames);
+    let mut impulse = Planar::new(1, frames);
+    impulse.channel_mut(0)[3] = 0.5;
+    let arrival = |rig: &mut Rig| {
+        for _ in 0..64 {
+            rig.block(&silence);
+        }
+        let output = rig.block(&impulse);
+        output
+            .channel(0)
+            .iter()
+            .position(|sample| sample.abs() > 1e-6)
+    };
+    let mut rig = Rig::new(compile(1, &show, config, 1, None), 1);
+    assert_eq!(arrival(&mut rig), Some(3));
+
+    preamp_on_in_off(&mut show, strip);
+    let on = compile(2, &show, config, 1, Some(&rig.plan));
+    rig.switch(on);
+    assert_eq!(arrival(&mut rig), Some(18), "the stage delays by 15 frames");
+
+    show.channels[0].preamp.0.clear();
+    let off = compile(3, &show, config, 1, Some(&rig.plan));
+    rig.switch(off);
+    assert_eq!(arrival(&mut rig), Some(3));
+}

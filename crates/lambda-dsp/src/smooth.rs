@@ -52,6 +52,7 @@ impl Smoother {
     }
 
     /// Advances one frame and returns the new value.
+    #[inline]
     pub fn tick(&mut self) -> f32 {
         match self.remaining {
             0 => {}
@@ -122,9 +123,14 @@ pub enum Blend<T> {
 }
 
 impl<T: Copy + PartialEq> Crossfade<T> {
-    /// A switch settled at `value`.
+    /// A switch settled at `value`, with the 5 ms tap crossfade.
     pub fn new(value: T, rate: SampleRate) -> Self {
-        let frames = crate::base::ramp_frames(rate, crate::base::DELAY_CROSSFADE_MS);
+        Self::with_ms(value, rate, crate::base::DELAY_CROSSFADE_MS)
+    }
+
+    /// A switch settled at `value`, with a crossfade of `fade_ms`.
+    pub fn with_ms(value: T, rate: SampleRate, fade_ms: f32) -> Self {
+        let frames = crate::base::ramp_frames(rate, fade_ms).max(1);
         Self {
             current: value,
             destination: value,
@@ -142,11 +148,20 @@ impl<T: Copy + PartialEq> Crossfade<T> {
 
     /// The state of every next frame while no request comes. `None` while
     /// a fade runs or waits.
+    #[inline]
     pub fn settled(&self) -> Option<T> {
         (self.elapsed == self.frames && self.requested == self.current).then_some(self.current)
     }
 
+    /// Ends any fade and settles on the last requested state.
+    pub fn settle(&mut self) {
+        self.current = self.requested;
+        self.destination = self.requested;
+        self.elapsed = self.frames;
+    }
+
     /// Advances one frame.
+    #[inline]
     pub fn advance(&mut self) -> Blend<T> {
         if self.elapsed == self.frames && self.requested != self.current {
             self.destination = self.requested;
@@ -175,6 +190,7 @@ impl<T: Copy> Blend<T> {
         clippy::cast_possible_truncation,
         reason = "audio samples use f32 precision"
     )]
+    #[inline]
     pub fn mix(self, mut read: impl FnMut(T) -> f32) -> f32 {
         match self {
             Self::Settled(state) => read(state),

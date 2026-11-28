@@ -413,8 +413,9 @@ impl Rack {
         }
     }
 
-    /// Wakes the workers if this block published. Runs after the strip's
-    /// layer.
+    /// Wakes the workers if this block published. The strip task calls it
+    /// right after [`Rack::process`], on its own worker, so the wakes of
+    /// one layer do not wait for each other on one thread.
     pub(super) fn wake(&self) {
         if self.published
             && let Some(lane) = &self.lane
@@ -676,6 +677,14 @@ impl Rack {
                 self.mix = 0.0;
             }
             self.play_dry(signal);
+            return;
+        }
+        // Faded in, and no bypass share: every frame plays the wet signal.
+        let unbypassed = self.unbypassed.settled();
+        if self.mix >= 1.0 && unbypassed.is_some_and(|share| share >= 1.0) {
+            for (output, wet) in signal.iter_mut().zip(self.wet.iter()) {
+                output.copy_from_slice(wet);
+            }
             return;
         }
         let step = 1.0 / f32::from(FADE_FRAMES);

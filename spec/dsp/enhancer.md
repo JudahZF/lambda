@@ -94,7 +94,8 @@ g    = (1 - M) + M * g_out * 10^(G_dB / 20)
 y_c  = x_c * g
 ```
 
-`10^(x/20)` is `db_to_gain` (binary32 `powf`). At the defaults, `G_dB` is
+`10^(x/20)` in the per-sample path is `fast_db_to_gain` (`math.rs` degree-5
+minimax polynomial, exact at `0 dB -> 1.0`). At the defaults, `G_dB` is
 ±0, so `g = 0 + 1 * 1 * 1 = 1` and `y_c = x_c` bit for bit.
 
 Behaviour, for checking:

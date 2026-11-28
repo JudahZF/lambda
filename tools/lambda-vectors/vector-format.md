@@ -19,7 +19,8 @@ nix develop -c cargo test -p lambda-vectors
 Both commands accept an optional directory after the command. The default is
 this `spec/vectors` directory, resolved from the tool's manifest, not the current
 working directory. `generate` replaces every CBOR file (one per kernel, the base operations, the
-channel delay of the PC engine, the signal generator, the bus formats and the automixer) and this
+channel delay of the PC engine, the signal generator, the bus formats, the automixer and the
+preamp model) and this
 document. It
 does not delete other files. `check` renders in memory, compares every byte,
 and fails on missing, changed or unexpected `.cbor` files. It also checks this
@@ -52,7 +53,7 @@ Do not interpret these byte strings as CBOR floating-point arrays.
 | Key | Value |
 | --- | --- |
 | 0 | Format version, currently 1 |
-| 1 | Kind code: 0 base (`base.cbor` and `channel_delay.cbor`); 1..27 the `FxKind` wire code; 256 the signal generator; 257 the bus formats (`panner.cbor`); 258 the automixer (`automix.cbor`). 256 to 258 are not FX kinds |
+| 1 | Kind code: 0 base (`base.cbor` and `channel_delay.cbor`); 1..27 the `FxKind` wire code; 256 the signal generator; 257 the bus formats (`panner.cbor`); 258 the automixer (`automix.cbor`); 259 the preamp model of a channel (`preamp_model.cbor`). 256 to 259 are not FX kinds |
 | 2 | Human-readable kind name |
 | 3 | DSP spec path relative to the Lambda workspace |
 | 4 | Array of case maps |
@@ -122,6 +123,7 @@ are zero-based. A ramp's first affected frame uses its first step.
 | 14 | Panner gains of a bus format; 1 = format code (the channel count), 2 = azimuth °, 3 = elevation °, 4 = divergence 0..1, 5 = centre share 0..1, 6 = LCR pan −1..+1. One input frame of 1.0; one output plane per channel holding its gain. In `panner.cbor` |
 | 15 | Fold to stereo; 1 = format code. Input planes are the bus channels in order; output planes are Lo and Ro. In `panner.cbor` |
 | 16 | Automix group; 1 = member count N, 2 = mode (0 gain sharing, 1 NOM), 3 = NOM threshold dB, 4 = NOM step dB, 10 + i = sides of member i (1 or 2), 30 + i = weight of member i in dB, 50 + i = 1 if member i takes part, 70 + i = 1 if member i is a chair. Input and output planes are the sides of every member in member order. Each member starts with its weight and participation settled and its gate closed; events set IDs 30 + i, 50 + i and 70 + i. In `automix.cbor` (`spec/dsp/automix.md`) |
+| 17 | Preamp model of a channel; IDs are `preamp_model::PARAMS` (`spec/dsp/preamp_model.md`). Make a new stage, set every listed parameter in table order, then reset. Blocks repeat 1, 31, 480, 512 frames, cut at events. In `preamp_model.cbor` |
 
 The generator cases start from a new generator (off, sine, 1 kHz, -20 dBFS,
 noise at its seed `0x6C616D62`, key 11). Set every listed parameter in table

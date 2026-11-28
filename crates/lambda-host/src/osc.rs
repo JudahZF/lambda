@@ -194,6 +194,7 @@ fn arg(target: &ParamRef) -> Option<Arg> {
         | ParamRef::Plugin(..)
         | ParamRef::AutomixGroup(..)
         | ParamRef::AutomixMember(..)
+        | ParamRef::Preamp(..)
         | ParamRef::Cue(_)
         | ParamRef::SoloB(_)
         | ParamRef::CueLevelB
@@ -534,6 +535,7 @@ pub fn feedback(show: &Show, target: ParamRef) -> Option<OscMessage> {
         ParamRef::Plugin(..)
         | ParamRef::AutomixGroup(..)
         | ParamRef::AutomixMember(..)
+        | ParamRef::Preamp(..)
         | ParamRef::SoloB(_)
         | ParamRef::CueLevelB
         | ParamRef::CueB(_) => {

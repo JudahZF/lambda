@@ -10,6 +10,8 @@
 //!   for views ([`Fx::meters`]).
 //! - Shared helpers: [`SampleRate`], [`Width`], [`KernelConfig`],
 //!   [`Smoother`], [`db_to_gain`], [`gain_to_db`], [`flush_subnormal`].
+//! - [`preamp_model::PreampModel`] is the colour stage of a channel strip
+//!   (`spec/dsp/preamp_model.md`).
 //! - [`generator::Generator`] is the signal generator: sine, white or pink
 //!   noise.
 //! - [`automix::Member`] and [`automix::Sum`] are the gain-sharing
@@ -33,6 +35,7 @@ pub mod loudness;
 mod math;
 mod meter;
 mod param;
+pub mod preamp_model;
 mod smooth;
 pub mod surround;
 pub mod true_peak;

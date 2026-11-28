@@ -75,7 +75,8 @@ fn a_stereo_channel_sets_its_stereo_mode_and_a_mono_one_has_none() {
     let mut ui = Harness::new(&fake);
     let painted = open_input(&mut ui, StripRef::Channel(KEYS));
     assert!(shows(&painted, "Stereo mode") && shows(&painted, "Width"));
-    ui.click_in_row("Stereo mode", "M/S");
+    ui.click(find(&painted, "M/S").center());
+    ui.frames(2);
     let keys = fake.show().channel(KEYS).cloned().expect("the channel");
     assert_eq!(keys.stereo_mode, StereoMode::MidSide);
 
@@ -95,7 +96,7 @@ fn a_delay_reads_in_each_unit_and_takes_a_typed_value_in_metres() {
     let fake = FakeLink::new(show);
     let mut ui = Harness::new(&fake);
     let painted = open_input(&mut ui, StripRef::Channel(KICK));
-    in_row(&painted, "Alignment", "100 ms");
+    over_name(&painted, "Delay", "100 ms");
     // 100 ms at 48 kHz, and at 343.42 m/s (20 °C).
     for (unit, reading) in [
         ("samples", "4800 samples"),
@@ -103,12 +104,14 @@ fn a_delay_reads_in_each_unit_and_takes_a_typed_value_in_metres() {
         ("m", "34.3 m"),
     ] {
         let painted = ui.click_in_row("Delay unit", unit);
-        in_row(&painted, "Alignment", reading);
+        over_name(&painted, "Delay", reading);
     }
     let painted = ui.frames(30);
     in_row(&painted, "Air temperature", "20 °C");
 
-    ui.double_click(in_row(&painted, "Alignment", "34.3 m"));
+    // A click on a knob's reading types a value.
+    ui.click(over_name(&painted, "Delay", "34.3 m"));
+    ui.frames(2);
     ui.type_text("10");
     ui.key(egui::Key::Enter);
     let align = fake.show().channel(KICK).expect("the channel").align_ms;
@@ -120,7 +123,26 @@ fn a_delay_reads_in_each_unit_and_takes_a_typed_value_in_metres() {
     ui.app.view_mut().delay.temperature_c = 30.0;
     let painted = open_input(&mut ui, StripRef::Channel(KICK));
     // 29.12 ms at 349.48 m/s (30 °C).
-    in_row(&painted, "Alignment", "10.2 m");
+    over_name(&painted, "Delay", "10.2 m");
+}
+
+/// The centre of `reading` in the window over the name of the input
+/// card's knob `name`.
+fn over_name(painted: &[Painted], name: &str, reading: &str) -> Pos2 {
+    let names: Vec<Pos2> = (painted.iter())
+        .filter(|line| line.text == name)
+        .map(|line| line.rect.center())
+        .collect();
+    painted
+        .iter()
+        .filter(|line| line.text == reading)
+        .map(|line| line.rect.center())
+        .find(|at| {
+            names.iter().any(|below| {
+                (below.x - at.x).abs() < 4.0 && (0.0..40.0).contains(&(below.y - at.y))
+            })
+        })
+        .unwrap_or_else(|| panic!("no {reading:?} over {name:?}"))
 }
 
 /// Finding U7 (round 7): an exclusive choice has the choice look, never a

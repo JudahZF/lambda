@@ -181,7 +181,9 @@ y[n] = flush((1 − W_D) dry[n] + W_D (1 / c) wet[n])
 
 The flat shelves of saturation.md are exact: the reference passes their
 coefficients `b0 = 1, b1 = 0, a1 = 0`. The FIR is the 65-tap half-band of
-saturation.md with the same normative coefficients and sum order.
+saturation.md with the same normative coefficients and sum order: the folded
+odd-phase sum `S` ("Folded odd-phase sum"), with the decimator's centre-tap
+product added after `S`.
 
 The wet path is `tanh(c x) / c`, so its small-signal gain is 1 at every
 drive: drive changes the colour, not the level of quiet signals. A sine of
@@ -282,7 +284,7 @@ noise for 3 s; and reset.
 
 ## Calibration cost
 
-The transformer stage runs at every setting: two 32-tap FIR sums and two
-`tanh` per channel and frame. The worst case is every stage active and
-ramping (one `tan`, `pow` and division per band per frame). Admission MUST
-use that cost.
+The transformer stage runs at every setting: two folded 32-tap FIR sums (16
+multiplies each) and two `tanh` per channel and frame. The worst case is
+every stage active and ramping (one `tan`, `pow` and division per band per
+frame). Admission MUST use that cost.

@@ -330,7 +330,8 @@ impl BusSend {
 /// A mono or stereo input strip. CDDL `channel`.
 ///
 /// The base operations run in a fixed order: source A or B, trim, polarity,
-/// stereo mode and width (stereo only), alignment delay, inserts, mute,
+/// the preamp model, stereo mode and width (stereo only), alignment delay,
+/// inserts, mute,
 /// fader, pan or balance, sends. Pan places
 /// a mono channel; on a stereo channel the same value is the balance.
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
@@ -408,9 +409,22 @@ pub struct Channel {
     /// Absent: none.
     #[n(37)]
     pub object: Option<ChannelObject>,
+    /// Key 38: the values of the preamp model stage, after polarity and
+    /// before the stereo image, by the parameter IDs of
+    /// [`PREAMP_PARAMS`](crate::PREAMP_PARAMS). A value that the map does
+    /// not hold has its default; model 0 is off. Absent while empty.
+    #[cbor(n(38), skip_if = "crate::cbor::is_default")]
+    pub preamp: crate::fx::ParamValues,
 }
 
 impl Channel {
+    /// True if the preamp model stage runs: its model (parameter 1) is not
+    /// `Off`. Off, it has no kernel and no latency.
+    pub fn preamp_model_on(&self) -> bool {
+        let model = &crate::PREAMP_PARAMS[0];
+        self.preamp.value(model) != 0.0
+    }
+
     /// Resets the values that only a stereo channel uses: right polarity,
     /// stereo mode and stereo width. An edit that makes a channel mono
     /// calls it, so the channel stays valid.
@@ -443,6 +457,7 @@ impl Channel {
             stereo_width: 100.0,
             position: Position::DEFAULT,
             object: None,
+            preamp: crate::fx::ParamValues::default(),
         }
     }
 

@@ -320,7 +320,7 @@ engine. To remove a driver, delete its folder.
 
 ### 2.7 Turn it on in Setup
 
-On the Setup screen, "Preamp drivers" (the fourth column) lists each
+On the Setup screen, "Preamp drivers" (in the Audio section) lists each
 installed package:
 
 1. The row shows the title, the name and the version (`Acme SB8`,
@@ -346,7 +346,7 @@ with the reason, and has "Start again".
 A driver does not know where the box's audio enters the engine. The
 operator tells the show:
 
-1. Setup, "Audio and I/O", "Preamps" lists each input of the box:
+1. Setup, Audio, "Audio and I/O", "Preamps" lists each input of the box:
    `Acme SB8 · Stage left · Mic 1`.
 2. Turn "Owner" on for the inputs that this engine controls
    (`HostChange::PreampOwner`). Without an owner the host changes nothing.

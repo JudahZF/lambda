@@ -10,6 +10,9 @@ use crate::{
 
 pub(crate) const PHASE_TAPS: usize = 32;
 pub(crate) const LATENCY_FRAMES: usize = 32;
+/// The toned input frames that a [`ChannelState`] keeps: enough to rebuild
+/// both phase histories (the 32 odd phases use 63 toned frames).
+const TONED_FRAMES: usize = 2 * PHASE_TAPS;
 const STAGES: &[&str] = &["Single Triode", "Dual Stage"];
 /// The corner of both stage-two coupling high-passes, in Hz.
 const COUPLING_HZ: f64 = 10.0;
@@ -54,6 +57,40 @@ pub(crate) const HALF_BAND_ODD: [f32; PHASE_TAPS] = [
     -8.937_776e-6,
 ];
 
+/// The folded sums use 4 lanes over the 16 symmetric pairs.
+const FOLD_LANES: usize = 4;
+
+// The fold below needs `q[j] == q[31-j]` bit for bit and whole lane groups.
+const _: () = {
+    assert!(PHASE_TAPS.is_multiple_of(2 * FOLD_LANES));
+    let mut j = 0;
+    while j < PHASE_TAPS / 2 {
+        assert!(HALF_BAND_ODD[j].to_bits() == HALF_BAND_ODD[PHASE_TAPS - 1 - j].to_bits());
+        j += 1;
+    }
+};
+
+/// The odd-phase sum `sum(q[j] * x[j], j=0..31)` of a 32-sample `window`,
+/// in the folded order of `spec/dsp/saturation.md`: pair `j` is
+/// `x[j] + x[31-j]`, lane `j % 4` accumulates pairs in increasing `j`, and
+/// the lanes combine as `(a0 + a1) + (a2 + a3)`. The pairs are symmetric,
+/// so the window may run oldest-first or newest-first.
+pub(crate) fn half_band_odd_sum(window: &[f32]) -> f32 {
+    debug_assert_eq!(window.len(), PHASE_TAPS);
+    let (low, high) = window.split_at(PHASE_TAPS / 2);
+    let mut lanes = [0.0_f32; FOLD_LANES];
+    for ((low, high), coefficients) in low
+        .chunks_exact(FOLD_LANES)
+        .zip(high.rchunks_exact(FOLD_LANES))
+        .zip(HALF_BAND_ODD.chunks_exact(FOLD_LANES))
+    {
+        for lane in 0..FOLD_LANES {
+            lanes[lane] += (low[lane] + high[FOLD_LANES - 1 - lane]) * coefficients[lane];
+        }
+    }
+    (lanes[0] + lanes[1]) + (lanes[2] + lanes[3])
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ShelfKind {
     Low,
@@ -96,12 +133,12 @@ pub(crate) fn shelf_coefficients(kind: ShelfKind, gain_db: f32, k: f64) -> Shelf
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct ShelfState {
+pub(crate) struct ShelfState {
     memory: f32,
 }
 
 impl ShelfState {
-    fn process(&mut self, input: f32, coefficients: ShelfCoefficients) -> f32 {
+    pub(crate) fn process(&mut self, input: f32, coefficients: ShelfCoefficients) -> f32 {
         let output = flush_subnormal(coefficients.b0 * input + self.memory);
         self.memory = flush_subnormal(coefficients.b1 * input - coefficients.a1 * output);
         output
@@ -178,36 +215,103 @@ pub(crate) struct FrameControls {
     pub(crate) stage_two_curve: StageTwoCurve,
 }
 
-#[derive(Clone, Debug, Default)]
+/// The signal state of one channel: the tone shelves, the 2x oversampler
+/// and the dry delay.
+///
+/// The rings that a FIR reads are stored twice (frame `f` at `f % n` and
+/// `f % n + n`), so each FIR window is one slice, in tap order.
+#[derive(Clone, Debug)]
 pub(crate) struct ChannelState {
     bass: ShelfState,
     treble: ShelfState,
-    input_history: [f32; PHASE_TAPS],
+    /// The toned stage-one input of the last 64 frames, twice.
+    toned: [f32; 2 * TONED_FRAMES],
     even_history: [f32; PHASE_TAPS],
-    odd_history: [f32; PHASE_TAPS],
+    /// The odd phase of the last 32 frames, twice.
+    odd_history: [f32; 2 * PHASE_TAPS],
     dry_history: [f32; LATENCY_FRAMES],
-    cursor: usize,
+    /// The frame count modulo 64. The 32-frame rings use it modulo 32.
+    position: usize,
+    /// The newest frames, at most 32, whose phase histories are not yet
+    /// written. A dry frame defers them; the next wet frame writes them.
+    stale: usize,
+    /// The newest frames, at most 64, with a finite toned input and finite
+    /// phases.
+    finite: usize,
     stage_two: StageTwoState,
 }
 
+impl Default for ChannelState {
+    fn default() -> Self {
+        Self {
+            bass: ShelfState::default(),
+            treble: ShelfState::default(),
+            toned: [0.0; 2 * TONED_FRAMES],
+            even_history: [0.0; PHASE_TAPS],
+            odd_history: [0.0; 2 * PHASE_TAPS],
+            dry_history: [0.0; LATENCY_FRAMES],
+            position: 0,
+            stale: 0,
+            finite: TONED_FRAMES,
+            stage_two: StageTwoState::default(),
+        }
+    }
+}
+
 impl ChannelState {
+    /// The upsampler at the frame at ring `position`: the toned input of
+    /// frame `n - 16` (even phase) and the odd phase FIR, before `tanh`.
+    fn phases(&self, position: usize) -> (f32, f32) {
+        let newest = position + TONED_FRAMES;
+        let odd = half_band_odd_sum(&self.toned[newest + 1 - PHASE_TAPS..=newest]);
+        (self.toned[newest - PHASE_TAPS / 2], odd)
+    }
+
+    /// Writes the phase histories of the stale frames, as a wet frame with
+    /// stage two off writes them.
+    fn rebuild(&mut self) {
+        for age in 1..=self.stale {
+            let position = (self.position + TONED_FRAMES - age) % TONED_FRAMES;
+            let (even, odd) = self.phases(position);
+            let cursor = position % PHASE_TAPS;
+            self.even_history[cursor] = flush_subnormal(even.tanh());
+            let odd = flush_subnormal((2.0 * odd).tanh());
+            self.odd_history[cursor] = odd;
+            self.odd_history[cursor + PHASE_TAPS] = odd;
+        }
+        self.stale = 0;
+    }
+
     pub(crate) fn process(&mut self, input: f32, controls: FrameControls) -> f32 {
-        let dry = self.dry_history[self.cursor];
-        self.dry_history[self.cursor] = flush_subnormal(input);
+        let cursor = self.position % PHASE_TAPS;
+        let dry = self.dry_history[cursor];
+        self.dry_history[cursor] = flush_subnormal(input);
 
         let driven = input * controls.drive_gain;
         let bass = self.bass.process(driven, controls.bass);
         let toned = self.treble.process(bass, controls.treble);
-        self.input_history[self.cursor] = toned;
+        self.toned[self.position] = toned;
+        self.toned[self.position + TONED_FRAMES] = toned;
+        self.finite = if toned.is_finite() {
+            (self.finite + 1).min(TONED_FRAMES)
+        } else {
+            0
+        };
+
+        // At mix 0 with stage two off the output is `dry` exactly: every
+        // toned input and phase of the last 64 frames is finite, so the wet
+        // term is a signed zero. The phase histories wait for a wet frame,
+        // which rebuilds them from the toned inputs.
+        if controls.mix == 0.0 && controls.stage_two_blend <= 0.0 && self.finite == TONED_FRAMES {
+            self.stage_two = StageTwoState::default();
+            self.stale = (self.stale + 1).min(PHASE_TAPS);
+            self.position = (self.position + 1) % TONED_FRAMES;
+            return dry;
+        }
+        self.rebuild();
 
         // At high-rate frame 2n, only the centre tap meets a nonzero input.
-        let delayed = (self.cursor + PHASE_TAPS / 2) % PHASE_TAPS;
-        let even = self.input_history[delayed];
-        let mut odd = 0.0;
-        for (tap, coefficient) in HALF_BAND_ODD.iter().enumerate() {
-            let index = (self.cursor + PHASE_TAPS - tap) % PHASE_TAPS;
-            odd += coefficient * self.input_history[index];
-        }
+        let (even, odd) = self.phases(self.position);
         let mut saturated_even = flush_subnormal(even.tanh());
         let mut saturated_odd = flush_subnormal((2.0 * odd).tanh());
         if controls.stage_two_blend > 0.0 {
@@ -217,17 +321,21 @@ impl ChannelState {
         } else {
             self.stage_two = StageTwoState::default();
         }
-        self.even_history[self.cursor] = saturated_even;
+        self.even_history[cursor] = saturated_even;
 
         // Keep high-rate frame 2n. The odd phase uses frame 2n-1 and older,
         // so store the current odd phase only after this convolution.
-        let mut wet = 0.5 * self.even_history[delayed];
-        for (tap, coefficient) in HALF_BAND_ODD.iter().enumerate() {
-            let index = (self.cursor + PHASE_TAPS - 1 - tap) % PHASE_TAPS;
-            wet += coefficient * self.odd_history[index];
+        let delayed = (cursor + PHASE_TAPS / 2) % PHASE_TAPS;
+        let wet = 0.5 * self.even_history[delayed]
+            + half_band_odd_sum(&self.odd_history[cursor..cursor + PHASE_TAPS]);
+        self.odd_history[cursor] = saturated_odd;
+        self.odd_history[cursor + PHASE_TAPS] = saturated_odd;
+        self.position = (self.position + 1) % TONED_FRAMES;
+        // Stage-two state can hold a NaN after the toned input is finite
+        // again. A phase that is not finite keeps the next frames wet.
+        if !(saturated_even.is_finite() && saturated_odd.is_finite()) {
+            self.finite = 0;
         }
-        self.odd_history[self.cursor] = saturated_odd;
-        self.cursor = (self.cursor + 1) % PHASE_TAPS;
 
         flush_subnormal((1.0 - controls.mix) * dry + controls.mix * controls.output_gain * wet)
     }
@@ -732,7 +840,7 @@ mod tests {
                     let state = &kernel.channels[0];
                     assert!(
                         state
-                            .input_history
+                            .toned
                             .iter()
                             .chain(&state.even_history)
                             .chain(&state.odd_history)

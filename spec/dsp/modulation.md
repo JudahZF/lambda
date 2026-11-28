@@ -341,14 +341,23 @@ use stale state. At depth 0, mix 50% and feedback 0, Soft and Vintage are
 
 ### Phaser
 
-Per frame, with the ramped `d`, `fc` (centre, Hz), `g`, `m`, and `N` the
-stage count:
+Smoothers (`d`, `fc`, `g`, `m`, stereo phase offset) and the LFO phase `p`
+advance every frame. The all-pass coefficients `a_c` update on a frame-counted
+16-frame control grid: frame `0` after construction or `reset`, then every
+16th frame (`frame % 16 == 0`), independent of `process` block size. Between
+grid frames, each channel holds its last `a_c`. On a grid frame:
 
 ```text
 octaves_c = 2 * f64(d) * shape(p_c)
 f_c = clamp(f64(fc) * 2^octaves_c, 20, 20000)
 t_c = tan(pi * f_c / Fs)
 a_c = f32((t_c - 1) / (t_c + 1))
+```
+
+Then on every frame, with the held `a_c` and the frame's `g`, `m`, and stage
+count `N`:
+
+```text
 s = flush(x_c + g * z_c)
 for i in 0..N:
     y = flush(a_c * (s - y1[i]) + x1[i])

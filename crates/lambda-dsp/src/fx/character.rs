@@ -8,7 +8,7 @@
 //! exact delay and the latency is the same for every model.
 
 use super::dynamics::{KeyFrame, high_pass_coefficient, parallel_gain, time_step, write_listen};
-use super::saturation::{HALF_BAND_ODD, PHASE_TAPS};
+use super::saturation::{PHASE_TAPS, half_band_odd_sum};
 use crate::{
     Kernel, KernelConfig, MeterDesc, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, Unit,
     db_to_gain, flush_subnormal, gain_to_db,
@@ -439,17 +439,39 @@ struct FrameAudio {
     dc: f32,
 }
 
-#[derive(Clone, Debug, Default)]
+/// The signal state of one channel. The rings that a FIR reads are stored
+/// twice (frame `f` at `f % 32` and `f % 32 + 32`), so each FIR window is
+/// one slice, in tap order.
+#[derive(Clone, Debug)]
 struct ChannelState {
     key_input: f32,
     key_output: f32,
     /// The compressed signal: the interpolator input and the 32-frame delay.
-    compressed: [f32; PHASE_TAPS],
+    compressed: [f32; 2 * PHASE_TAPS],
     even: [f32; PHASE_TAPS],
-    odd: [f32; PHASE_TAPS],
+    odd: [f32; 2 * PHASE_TAPS],
     dry: [f32; PHASE_TAPS],
+    /// The newest frames, at most 32, whose even and odd phases are both 0.
+    /// The decimator output of 32 such frames is exactly +0.
+    silent: usize,
     dc_input: f32,
     dc_output: f32,
+}
+
+impl Default for ChannelState {
+    fn default() -> Self {
+        Self {
+            key_input: 0.0,
+            key_output: 0.0,
+            compressed: [0.0; 2 * PHASE_TAPS],
+            even: [0.0; PHASE_TAPS],
+            odd: [0.0; 2 * PHASE_TAPS],
+            dry: [0.0; PHASE_TAPS],
+            silent: PHASE_TAPS,
+            dc_input: 0.0,
+            dc_output: 0.0,
+        }
+    }
 }
 
 impl ChannelState {
@@ -470,27 +492,36 @@ impl ChannelState {
         let dry = self.dry[cursor];
         self.dry[cursor] = flush_subnormal(input);
         let delayed = self.compressed[cursor];
-        self.compressed[cursor] = flush_subnormal(input * audio.gain);
+        let compressed = flush_subnormal(input * audio.gain);
+        self.compressed[cursor] = compressed;
+        self.compressed[cursor + PHASE_TAPS] = compressed;
 
         // Interpolate only when the residual can be nonzero.
         let (even, odd) = if audio.blend == 0.0 {
             (0.0, 0.0)
         } else {
-            let mut odd = 0.0;
-            for (tap, coefficient) in HALF_BAND_ODD.iter().enumerate() {
-                odd += coefficient * self.compressed[(cursor + PHASE_TAPS - tap) % PHASE_TAPS];
-            }
+            let odd = half_band_odd_sum(&self.compressed[cursor + 1..=cursor + PHASE_TAPS]);
             (
                 shaper.residual(self.compressed[centre], audio.blend),
                 shaper.residual(2.0 * odd, audio.blend),
             )
         };
-        self.even[cursor] = flush_subnormal(even);
-        let mut residual = 0.5 * self.even[centre];
-        for (tap, coefficient) in HALF_BAND_ODD.iter().enumerate() {
-            residual += coefficient * self.odd[(cursor + PHASE_TAPS - 1 - tap) % PHASE_TAPS];
-        }
-        self.odd[cursor] = flush_subnormal(odd);
+        let even = flush_subnormal(even);
+        self.even[cursor] = even;
+        // Stored zeros are +0, so 32 silent frames give a sum of +0 terms.
+        let residual = if self.silent == PHASE_TAPS {
+            0.0
+        } else {
+            0.5 * self.even[centre] + half_band_odd_sum(&self.odd[cursor..cursor + PHASE_TAPS])
+        };
+        let odd = flush_subnormal(odd);
+        self.odd[cursor] = odd;
+        self.odd[cursor + PHASE_TAPS] = odd;
+        self.silent = if even == 0.0 && odd == 0.0 {
+            (self.silent + 1).min(PHASE_TAPS)
+        } else {
+            0
+        };
 
         let blocked = flush_subnormal(
             audio.dc * (residual - self.dc_input) + (2.0 * audio.dc - 1.0) * self.dc_output,

@@ -842,7 +842,8 @@ impl Gone {
                     from: StripRef::Channel(id),
                     ..
                 }
-                | ParamRef::AutomixMember(id, _),
+                | ParamRef::AutomixMember(id, _)
+                | ParamRef::Preamp(id, _),
             )
             | (Self::AutomixMember(gone), ParamRef::AutomixMember(id, _)) => gone == id,
             (Self::Strip(StripRef::Bus(gone)), ParamRef::Bus(id, _))

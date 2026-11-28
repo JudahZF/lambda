@@ -13,6 +13,7 @@ use lambda_dsp::base::{
     AlignmentDelay, COMPENSATION_STAGE_MS, GainStage, MAX_ALIGNMENT_MS, MAX_BUS_DELAY_MS, Mute,
     Pan, Polarity, Send, StereoImage, delay_samples, sum_into,
 };
+use lambda_dsp::preamp_model::PreampModel;
 use lambda_dsp::surround::{SurroundPan, fold};
 use lambda_dsp::{
     BusFormat, Crossfade, Fx, KernelConfig, MAX_BUS_CHANNELS, ParamId, SampleRate, Width,
@@ -103,7 +104,7 @@ impl MuteGains {
     pub(super) fn record(&mut self, mute: &mut Mute, post: &mut Planar) {
         self.settled = mute.settled();
         if self.settled.is_some() || self.frames.is_empty() {
-            linked_gain(post, || mute.next_gain());
+            stage_gain(post, self.settled, || mute.next_gain());
             return;
         }
         let mut frames = self.frames.iter_mut();
@@ -145,6 +146,9 @@ impl MuteGains {
 pub(super) struct InputStage {
     pub(super) trim: GainStage,
     pub(super) polarity: [Crossfade<Polarity>; 2],
+    /// The preamp model of a channel, after polarity and before the stereo
+    /// image. `None` while its model is off, and for a bus.
+    pub(super) preamp: Option<PreampModel>,
     /// The stereo mode and width of a stereo channel, after polarity and
     /// before the delay. `None` for a mono channel and a bus.
     pub(super) image: Option<StereoImage>,
@@ -167,6 +171,7 @@ impl InputStage {
         Self {
             trim: GainStage::new(rate, trim_db),
             polarity: invert.map(|invert| Crossfade::new(polarity(invert), rate)),
+            preamp: None,
             image: None,
             delay: (0..channels)
                 .map(|_| {
@@ -182,7 +187,7 @@ impl InputStage {
     /// Applies the linked trim, then the polarity of each side, in place.
     /// A surround bus has one polarity for every channel: the left one.
     pub(super) fn trim(&mut self, signal: &mut Planar) {
-        linked_gain(signal, || self.trim.next_gain());
+        stage_gain(signal, self.trim.settled(), || self.trim.next_gain());
         let shared = signal.channels() > 2;
         let side_of = |index: usize| if shared { 0 } else { index.min(1) };
         for (side, switch) in self.polarity.iter_mut().enumerate() {
@@ -206,6 +211,19 @@ impl InputStage {
                     }
                 }
             }
+        }
+    }
+
+    /// Applies the preamp model of a channel, in place.
+    pub(super) fn preamp(&mut self, signal: &mut Planar) {
+        let Some(preamp) = &mut self.preamp else {
+            return;
+        };
+        let mut sides = signal.iter_mut();
+        match (sides.next(), sides.next()) {
+            (Some(left), Some(right)) => preamp.process_stereo(left, right),
+            (Some(mono), None) => preamp.process_mono(mono),
+            _ => {}
         }
     }
 
@@ -384,6 +402,14 @@ impl StripState {
             channel.align_ms,
             MAX_ALIGNMENT_MS,
         );
+        if channel.preamp_model_on() {
+            let mut preamp = PreampModel::new(rate, channel.width.channels());
+            for desc in &lambda_model::PREAMP_PARAMS {
+                preamp.set_param(desc.id.0, channel.preamp.value(desc));
+            }
+            preamp.reset();
+            input.preamp = Some(preamp);
+        }
         if channel.width == Width::Stereo {
             let mut image = StereoImage::new(rate);
             image.set_mode(channel.stereo_mode);
@@ -451,7 +477,8 @@ impl StripState {
 #[derive(Debug)]
 pub(super) struct Insert {
     /// The kernel, or on a surround bus the kernel of the first group.
-    pub(super) fx: Option<Fx>,
+    /// Boxed: a kernel is kilobytes, and an install swaps inserts.
+    pub(super) fx: Option<Box<Fx>>,
     /// The kernels of the other groups of a surround bus, in group order.
     more: Box<[Fx]>,
     /// The channel groups of a surround bus, in channel order; empty on a
@@ -468,8 +495,10 @@ pub(super) struct Insert {
     /// True once the next plan has no place for the instance: it crosses
     /// to dry, whatever the bypass.
     leaving: bool,
-    /// Last applied targets. They carry with the kernel and do not restart equal ramps.
-    params: Box<[(ParamId, f32)]>,
+    /// Last applied targets, by [`ParamId`] number; `None` for a number that
+    /// the kind does not have. They carry with the kernel and do not
+    /// restart equal ramps.
+    params: Box<[Option<f32>]>,
     /// One per channel; empty for a kind with no latency.
     hold: Box<[Compensation]>,
     dry: Planar,
@@ -541,20 +570,21 @@ impl Insert {
                 .collect()
         };
         let keyed = !groups.is_empty() && instance.kind.takes_key();
+        let descs = instance.kind.params();
+        let numbers = descs.iter().map(|desc| usize::from(desc.id.0) + 1).max();
+        let mut params = vec![None; numbers.unwrap_or(0)].into_boxed_slice();
+        for desc in descs {
+            params[usize::from(desc.id.0)] = Some(instance.params.value(desc));
+        }
         Self {
-            fx: Some(fx),
+            fx: Some(Box::new(fx)),
             more,
             groups,
             fold: keyed.then(|| Planar::new(2, frames)),
             bypass: instance.bypass,
             wet,
             leaving: false,
-            params: instance
-                .kind
-                .params()
-                .iter()
-                .map(|desc| (desc.id, instance.params.value(desc)))
-                .collect(),
+            params,
             hold,
             dry: Planar::new(channels, frames),
         }
@@ -579,10 +609,15 @@ impl Insert {
     /// Sets a changed target without restarting an equal target's smoother.
     /// Every group of a surround bus takes it.
     pub(super) fn set_param(&mut self, param: ParamId, value: f32) {
-        if let Some((_, applied)) = self.params.iter_mut().find(|(id, _)| *id == param)
+        if let Some(Some(applied)) = self.params.get_mut(usize::from(param.0))
             && applied.to_bits() != value.to_bits()
         {
-            for fx in self.fx.iter_mut().chain(self.more.iter_mut()) {
+            for fx in self
+                .fx
+                .as_deref_mut()
+                .into_iter()
+                .chain(self.more.iter_mut())
+            {
                 fx.set_param(param, value);
             }
             *applied = value;
@@ -603,7 +638,13 @@ impl Insert {
     /// last gives the instance's gain reduction, and a meter that keeps
     /// its latest value reads the group that acts most.
     pub(super) fn metered(&self) -> impl Iterator<Item = &Fx> {
-        let kernels = || self.fx.iter().chain(self.more.iter()).enumerate();
+        let kernels = || {
+            self.fx
+                .as_deref()
+                .into_iter()
+                .chain(self.more.iter())
+                .enumerate()
+        };
         let worst = kernels()
             .max_by(|(_, a), (_, b)| a.gain_reduction_db().total_cmp(&b.gain_reduction_db()))
             .map(|(index, _)| index);
@@ -631,6 +672,9 @@ impl Insert {
         key: Option<&Planar>,
         listen: Option<&mut Planar>,
     ) {
+        // A kind with no latency keeps no dry history: while the insert
+        // plays wet, this block's dry copy is never read.
+        let wet = (self.wet.settled()).is_some_and(|share| share.to_bits() == 1.0_f32.to_bits());
         let Self {
             fx,
             more,
@@ -641,11 +685,13 @@ impl Insert {
             ..
         } = self;
         let Some(fx) = fx else { return };
-        for (dry, input) in dry.iter_mut().zip(signal.iter()) {
-            dry.copy_from_slice(input);
-        }
-        for (channel, hold) in dry.iter_mut().zip(hold.iter_mut()) {
-            hold.process(channel);
+        if !(wet && hold.is_empty()) {
+            for (dry, input) in dry.iter_mut().zip(signal.iter()) {
+                dry.copy_from_slice(input);
+            }
+            for (channel, hold) in dry.iter_mut().zip(hold.iter_mut()) {
+                hold.process(channel);
+            }
         }
         let key = match (key, folded) {
             (None, Some(folded)) => {
@@ -686,7 +732,7 @@ impl Insert {
             let mut outputs = outputs;
             for (group, kernel) in groups
                 .iter()
-                .zip(std::iter::once(&mut *fx).chain(more.iter_mut()))
+                .zip(std::iter::once(&mut **fx).chain(more.iter_mut()))
             {
                 let listen = outputs.take();
                 match (group.len(), sides.next()) {
@@ -1148,7 +1194,11 @@ impl Source {
         let channels = signal.channels();
         let mono_signal = channels == 1;
         let before_mute = tap == Tap::PreFader;
-        scratch.fill(0.0);
+        // The copy writes the first `channels`; the rest of the shared
+        // scratch may hold a wider source of the bus before.
+        for side in scratch.iter_mut().skip(channels) {
+            side.fill(0.0);
+        }
         for (side, source) in scratch.iter_mut().zip(signal) {
             side.copy_from_slice(source);
             if before_mute {
@@ -1162,23 +1212,38 @@ impl Source {
             delay.process(side);
         }
         // Keep the delay filled while off, and mix the complete fade-out.
-        let mut audible = false;
         let Self {
             mute, switch, hold, ..
         } = self;
-        linked_gain(scratch, || {
-            let gain = mute.next_gain() * switch.next_gain();
-            if *hold > 0 {
-                *hold -= 1;
-                if *hold == 0 {
-                    switch.set_muted(false);
+        let gate = match (mute.settled(), switch.settled()) {
+            _ if *hold > 0 => None,
+            (Some(on), Some(open)) => Some(on * open),
+            _ => None,
+        };
+        match gate {
+            // A settled gate is the same gain on every frame, and its ramps
+            // do not move: an off send adds nothing, and an on send leaves
+            // the delayed samples as they are (the delay flushes them, so
+            // `F(x * 1) == x`).
+            Some(gain) if gain.to_bits() == 0.0_f32.to_bits() => return,
+            Some(gain) if gain.to_bits() == 1.0_f32.to_bits() => {}
+            _ => {
+                let mut audible = false;
+                linked_gain(scratch, || {
+                    let gain = mute.next_gain() * switch.next_gain();
+                    if *hold > 0 {
+                        *hold -= 1;
+                        if *hold == 0 {
+                            switch.set_muted(false);
+                        }
+                    }
+                    audible |= gain > 0.0;
+                    gain
+                });
+                if !audible {
+                    return;
                 }
             }
-            audible |= gain > 0.0;
-            gain
-        });
-        if !audible {
-            return;
         }
         if let Some(wide) = &mut self.wide {
             let follows = follows && wide.channel;
@@ -1232,6 +1297,15 @@ impl Wide {
     ) {
         let frames = signal.frames();
         if channels > 2 && channels == bus.channels() {
+            // A settled gain: the same sum, a channel at a time.
+            if let Some(gain) = send.gain.settled() {
+                for (out, side) in bus.iter_mut().zip(signal.iter()) {
+                    for (out, sample) in out.iter_mut().zip(side) {
+                        *out += flush_subnormal(sample * gain);
+                    }
+                }
+                return;
+            }
             for frame in 0..frames {
                 let gain = send.gain.next_gain();
                 for (out, side) in bus.iter_mut().zip(signal.iter()) {
@@ -1664,36 +1738,55 @@ impl Monitor {
         {
             return;
         }
-        linked_gain(bus, || self.dim.next_gain());
+        stage_gain(bus, self.dim.settled(), || self.dim.next_gain());
     }
 }
 
 /// The stereo compensation delay of one cue source.
 #[derive(Debug)]
-pub(super) struct CueDelay([Compensation; 2]);
+pub(super) struct CueDelay {
+    lines: [Compensation; 2],
+    /// The delay asked for last, in frames.
+    frames: u32,
+    /// True while the lines are as a reset leaves them: no block went in
+    /// and the delay did not change since. A reset then has nothing to do,
+    /// so a first solo does not clear every stage.
+    clean: bool,
+}
 
 impl CueDelay {
     /// A delay of `frames`, settled. Allocates.
     pub(super) fn new(rate: SampleRate, frames: u32) -> Self {
-        Self([
-            Compensation::new(rate, frames),
-            Compensation::new(rate, frames),
-        ])
+        Self {
+            lines: [
+                Compensation::new(rate, frames),
+                Compensation::new(rate, frames),
+            ],
+            frames,
+            clean: true,
+        }
     }
 
     /// Sets the delay. A change crossfades.
     pub(super) fn set(&mut self, frames: u32) {
-        self.0.iter_mut().for_each(|side| side.set(frames));
+        if frames != self.frames {
+            self.frames = frames;
+            self.clean = false;
+        }
+        self.lines.iter_mut().for_each(|side| side.set(frames));
     }
 
-    /// Clears the delay lines.
+    /// Clears the delay lines and ends any crossfade.
     pub(super) fn reset(&mut self) {
-        self.0.iter_mut().for_each(Compensation::reset);
+        if !self.clean {
+            self.lines.iter_mut().for_each(Compensation::reset);
+            self.clean = true;
+        }
     }
 
     /// The longest delay that the lines hold, in frames.
     fn capacity(&self) -> usize {
-        self.0[0].capacity()
+        self.lines[0].capacity()
     }
 
     /// Writes `signal` into `scratch` (stereo), passes it through `shape`,
@@ -1720,7 +1813,8 @@ impl CueDelay {
             }
         }
         shape(scratch);
-        for (out, delay) in scratch.iter_mut().zip(&mut self.0) {
+        self.clean = false;
+        for (out, delay) in scratch.iter_mut().zip(&mut self.lines) {
             delay.process(out);
         }
     }
@@ -1821,6 +1915,22 @@ pub(super) const fn polarity(invert: bool) -> Polarity {
     }
 }
 
+/// [`linked_gain`] for a stage that may be `settled` at a gain: then the
+/// same `F(x * gain)` on each sample, a channel at a time, so that the loop
+/// vectorizes. A settled stage gives its settled gain on every frame and
+/// does not move, so the result is bit-identical.
+pub(super) fn stage_gain(signal: &mut Planar, settled: Option<f32>, next: impl FnMut() -> f32) {
+    let Some(gain) = settled else {
+        linked_gain(signal, next);
+        return;
+    };
+    for side in signal.iter_mut() {
+        for sample in side {
+            *sample = flush_subnormal(*sample * gain);
+        }
+    }
+}
+
 /// Applies one gain per frame from `next` to every side of `signal` in
 /// place: a stereo-linked trim, mute, fader or cue level.
 pub(super) fn linked_gain(signal: &mut Planar, mut next: impl FnMut() -> f32) {
@@ -1881,18 +1991,36 @@ pub(super) fn pan_into(pan: &mut Pan, signal: &Planar, panned: &mut Planar) {
     let mut sides = signal.iter();
     match (sides.next(), sides.next()) {
         (Some(left), Some(right)) => {
-            let frames = left.iter().zip(right).zip(out_left).zip(out_right);
-            for (((left, right), out_left), out_right) in frames {
-                let [left_gain, right_gain] = pan.next_gains(Width::Stereo);
-                *out_left = flush_subnormal(left * left_gain);
-                *out_right = flush_subnormal(right * right_gain);
+            if let Some([left_gain, right_gain]) = pan.settled(Width::Stereo) {
+                for (&sample, out) in left.iter().zip(out_left) {
+                    *out = flush_subnormal(sample * left_gain);
+                }
+                for (&sample, out) in right.iter().zip(out_right) {
+                    *out = flush_subnormal(sample * right_gain);
+                }
+            } else {
+                let frames = left.iter().zip(right).zip(out_left).zip(out_right);
+                for (((left, right), out_left), out_right) in frames {
+                    let [left_gain, right_gain] = pan.next_gains(Width::Stereo);
+                    *out_left = flush_subnormal(left * left_gain);
+                    *out_right = flush_subnormal(right * right_gain);
+                }
             }
         }
         (Some(mono), None) => {
-            for ((sample, out_left), out_right) in mono.iter().zip(out_left).zip(out_right) {
-                let [left_gain, right_gain] = pan.next_gains(Width::Mono);
-                *out_left = flush_subnormal(sample * left_gain);
-                *out_right = flush_subnormal(sample * right_gain);
+            if let Some([left_gain, right_gain]) = pan.settled(Width::Mono) {
+                for (&sample, out) in mono.iter().zip(out_left) {
+                    *out = flush_subnormal(sample * left_gain);
+                }
+                for (&sample, out) in mono.iter().zip(out_right) {
+                    *out = flush_subnormal(sample * right_gain);
+                }
+            } else {
+                for ((sample, out_left), out_right) in mono.iter().zip(out_left).zip(out_right) {
+                    let [left_gain, right_gain] = pan.next_gains(Width::Mono);
+                    *out_left = flush_subnormal(sample * left_gain);
+                    *out_right = flush_subnormal(sample * right_gain);
+                }
             }
         }
         _ => {}
@@ -2017,7 +2145,7 @@ mod tests {
             signal.channel_mut(2).fill(0.9);
             insert.process(&mut signal, None, None);
         }
-        let first = insert.fx.as_ref().map(Fx::gain_reduction_db);
+        let first = insert.fx.as_deref().map(Fx::gain_reduction_db);
         assert_eq!(first, Some(0.0), "L and R are silent");
         let reduction = insert.metered().last().map(Fx::gain_reduction_db);
         assert!(reduction.is_some_and(|db| db > 6.0), "{reduction:?}");

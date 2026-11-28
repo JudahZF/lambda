@@ -541,10 +541,7 @@ impl EngineControl {
     ) -> Result<(), Response> {
         let retaps: Vec<ObjectRef> = (end.iter())
             .filter(|set| self.retaps(set))
-            .filter_map(|set| match set.target {
-                ParamRef::Send { from, .. } => Some(ObjectRef::from(from)),
-                _ => None,
-            })
+            .filter_map(|set| Self::retapped(set).map(ObjectRef::from))
             .collect();
         if retaps.is_empty() {
             return Ok(());

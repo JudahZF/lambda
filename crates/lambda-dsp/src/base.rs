@@ -74,6 +74,7 @@ impl Ramp {
         clippy::cast_possible_truncation,
         reason = "audio gains use f32 precision"
     )]
+    #[inline]
     pub(crate) fn tick(&mut self) -> f32 {
         if self.elapsed < self.frames {
             self.elapsed += 1;
@@ -100,6 +101,11 @@ impl Ramp {
     /// True while no ramp runs.
     pub(crate) const fn is_settled(&self) -> bool {
         self.elapsed >= self.frames
+    }
+
+    /// The frames until the ramp ends: 0 while settled.
+    const fn remaining(&self) -> usize {
+        self.frames.saturating_sub(self.elapsed) as usize
     }
 
     /// The value of the last frame.
@@ -133,6 +139,21 @@ fn linear_gain(db: f32) -> Option<f32> {
     }
 }
 
+/// Applies `y = F(x * g)` in place, with `g` the next gain of `ramp` for each
+/// frame. Frames after the ramp ends share its one settled gain, so that
+/// loop has no ramp state and can vectorize. The result is bit for bit that
+/// of a `tick` per frame.
+fn apply_ramp(ramp: &mut Ramp, samples: &mut [f32]) {
+    let (moving, settled) = samples.split_at_mut(ramp.remaining().min(samples.len()));
+    for sample in moving {
+        *sample = flush_subnormal(*sample * flush_subnormal(ramp.tick()));
+    }
+    let gain = flush_subnormal(ramp.value());
+    for sample in settled {
+        *sample = flush_subnormal(*sample * gain);
+    }
+}
+
 /// A shared linear gain for trim, fader or send. The maximum is +24 dB.
 #[derive(Debug)]
 pub struct GainStage {
@@ -159,6 +180,7 @@ impl GainStage {
     }
 
     /// Advances one frame. Use this gain on both sides of a stereo frame.
+    #[inline]
     pub fn next_gain(&mut self) -> f32 {
         let gain = self.gain.tick();
         flush_subnormal(gain)
@@ -166,9 +188,7 @@ impl GainStage {
 
     /// Applies the gain to a mono block in place.
     pub fn process(&mut self, samples: &mut [f32]) {
-        for sample in samples {
-            *sample = flush_subnormal(*sample * self.next_gain());
-        }
+        apply_ramp(&mut self.gain, samples);
     }
 
     /// The gain of every next frame while no new target comes. `None`
@@ -203,6 +223,7 @@ impl Polarity {
         }
     }
 
+    #[inline]
     fn apply(self, sample: f32) -> f32 {
         match self {
             Self::Normal => sample,
@@ -252,9 +273,15 @@ impl AlignmentDelay {
         self.history.len() - 1
     }
 
-    fn tap(&self, delay: usize) -> f32 {
-        let index = (self.write + self.history.len() - delay) % self.history.len();
-        self.history[index]
+    /// The ring slot of tap `delay` (at most the ring length − 1), with a
+    /// wrap instead of a division.
+    #[inline]
+    fn tap_index(&self, delay: usize) -> usize {
+        if self.write >= delay {
+            self.write - delay
+        } else {
+            self.write + self.history.len() - delay
+        }
     }
 
     /// Writes one sample and returns the delayed sample. Zero delay is direct.
@@ -272,24 +299,77 @@ impl AlignmentDelay {
             self.elapsed += 1;
             if self.elapsed == self.fade_frames {
                 self.current = self.destination;
-                self.tap(self.current)
+                self.history[self.tap_index(self.current)]
             } else {
-                let old = f64::from(self.tap(self.current));
-                let new = f64::from(self.tap(self.destination));
+                let old = f64::from(self.history[self.tap_index(self.current)]);
+                let new = f64::from(self.history[self.tap_index(self.destination)]);
                 let alpha = f64::from(self.elapsed) / f64::from(self.fade_frames);
                 (old + (new - old) * alpha) as f32
             }
         } else {
-            self.tap(self.current)
+            self.history[self.tap_index(self.current)]
         };
-        self.write = (self.write + 1) % self.history.len();
+        self.write += 1;
+        if self.write == self.history.len() {
+            self.write = 0;
+        }
         flush_subnormal(output)
     }
 
-    /// Processes a mono block in place.
+    /// Processes a mono block in place. A fade, or a request that starts
+    /// one, runs frame by frame; the settled rest of the block runs in
+    /// slices. The result is bit for bit that of `process_sample`.
     pub fn process(&mut self, samples: &mut [f32]) {
-        for sample in samples {
-            *sample = self.process_sample(*sample);
+        let mut start = 0;
+        while start < samples.len()
+            && (self.elapsed < self.fade_frames || self.requested != self.current)
+        {
+            samples[start] = self.process_sample(samples[start]);
+            start += 1;
+        }
+        self.process_settled(&mut samples[start..]);
+    }
+
+    /// Processes a block at the settled tap `D` as whole-slice ring writes
+    /// and tap reads. Each chunk stops where the write or the read slot
+    /// wraps. The ring holds flushed samples, so a tap needs no flush.
+    fn process_settled(&mut self, mut samples: &mut [f32]) {
+        let len = self.history.len();
+        let delay = self.current;
+        // The slots from the read slot to the write slot, going forward.
+        let gap = len - delay;
+        while !samples.is_empty() {
+            let write = self.write;
+            let read = self.tap_index(delay);
+            let frames = samples.len().min(len - write).min(len - read);
+            let (chunk, rest) = std::mem::take(&mut samples).split_at_mut(frames);
+            if frames <= gap {
+                // Write all, then read all: a read of frame `i` is of frame
+                // `i - D`, which no write of this chunk overwrote.
+                let slots = &mut self.history[write..write + frames];
+                for (slot, &sample) in slots.iter_mut().zip(&*chunk) {
+                    *slot = flush_subnormal(sample);
+                }
+                chunk.copy_from_slice(&self.history[read..read + frames]);
+            } else {
+                // Here `read = write + gap`: frame `i` reads the old sample of
+                // slot `write + gap + i` before frame `i + gap` overwrites it.
+                let window = &mut self.history[write..write + gap + frames];
+                // The chunk takes the old samples; the window takes the inputs.
+                chunk.swap_with_slice(&mut window[gap..]);
+                window.copy_within(gap.., 0);
+                // The last `gap` slots are not written: they keep their samples.
+                window[frames..].copy_from_slice(&chunk[frames - gap..]);
+                for slot in &mut window[..frames] {
+                    *slot = flush_subnormal(*slot);
+                }
+            }
+            self.write = if write + frames == len {
+                0
+            } else {
+                write + frames
+            };
+            samples = rest;
         }
     }
 
@@ -502,6 +582,7 @@ impl Mute {
     }
 
     /// Advances one frame. Use this gain on both sides of a stereo frame.
+    #[inline]
     pub fn next_gain(&mut self) -> f32 {
         let gain = self.gain.tick();
         flush_subnormal(gain)
@@ -515,9 +596,7 @@ impl Mute {
 
     /// Applies the mute to a mono block in place.
     pub fn process(&mut self, samples: &mut [f32]) {
-        for sample in samples {
-            *sample = flush_subnormal(*sample * self.next_gain());
-        }
+        apply_ramp(&mut self.gain, samples);
     }
 
     /// Jumps to the requested mute state without a ramp.
@@ -588,7 +667,23 @@ impl Pan {
         }
     }
 
+    /// The frames until [`Pan::next_gains`] for `source_width` stops
+    /// changing its gains: 0 while settled at that width.
+    fn moving_frames(&self, source_width: Width) -> usize {
+        self.position
+            .remaining()
+            .max(usize::from(self.source_width != source_width))
+    }
+
+    /// The gains of every next frame for `source_width` while no new target
+    /// comes, or `None` while the ramp moves or the source width changes.
+    #[inline]
+    pub fn settled(&self, source_width: Width) -> Option<[f32; 2]> {
+        (self.moving_frames(source_width) == 0).then_some(self.gains)
+    }
+
     /// Advances one frame, using mono pan or stereo balance for the source width.
+    #[inline]
     pub fn next_gains(&mut self, source_width: Width) -> [f32; 2] {
         if self.position.elapsed < self.position.frames || self.source_width != source_width {
             let position = self.position.tick();
@@ -629,19 +724,41 @@ impl Send {
         }
     }
 
+    /// The frames until the gain and the pan for `source_width` are both
+    /// settled, at most `frames`. After them every frame has the same gains,
+    /// so the rest of a block can run with constant gains.
+    fn moving_frames(&self, source_width: Width, frames: usize) -> usize {
+        (self.gain.gain.remaining())
+            .max(self.pan.moving_frames(source_width))
+            .min(frames)
+    }
+
     /// Adds a mono source into equal-length left and right destination buffers.
+    #[inline]
     pub fn add_mono(&mut self, source: &[f32], left: &mut [f32], right: &mut [f32]) {
         debug_assert_eq!(source.len(), left.len());
         debug_assert_eq!(source.len(), right.len());
-        for ((&sample, left), right) in source.iter().zip(left).zip(right) {
+        let moving = self.moving_frames(Width::Mono, source.len());
+        let (source_moving, source) = source.split_at(moving);
+        let (left_moving, left) = left.split_at_mut(moving);
+        let (right_moving, right) = right.split_at_mut(moving);
+        for ((&sample, left), right) in source_moving.iter().zip(left_moving).zip(right_moving) {
             let scaled = sample * self.gain.next_gain();
             let [left_gain, right_gain] = self.pan.next_gains(Width::Mono);
+            *left += scaled * left_gain;
+            *right += scaled * right_gain;
+        }
+        let gain = flush_subnormal(self.gain.gain.value());
+        let [left_gain, right_gain] = self.pan.gains;
+        for ((&sample, left), right) in source.iter().zip(left).zip(right) {
+            let scaled = sample * gain;
             *left += scaled * left_gain;
             *right += scaled * right_gain;
         }
     }
 
     /// Adds a stereo source into equal-length left and right destination buffers.
+    #[inline]
     pub fn add_stereo(
         &mut self,
         source_left: &[f32],
@@ -652,11 +769,27 @@ impl Send {
         debug_assert_eq!(source_left.len(), source_right.len());
         debug_assert_eq!(source_left.len(), left.len());
         debug_assert_eq!(source_left.len(), right.len());
-        for (((&source_left, &source_right), left), right) in
-            source_left.iter().zip(source_right).zip(left).zip(right)
+        let moving = self.moving_frames(Width::Stereo, source_left.len());
+        let (source_left_moving, source_left) = source_left.split_at(moving);
+        let (source_right_moving, source_right) = source_right.split_at(moving);
+        let (left_moving, left) = left.split_at_mut(moving);
+        let (right_moving, right) = right.split_at_mut(moving);
+        for (((&source_left, &source_right), left), right) in source_left_moving
+            .iter()
+            .zip(source_right_moving)
+            .zip(left_moving)
+            .zip(right_moving)
         {
             let gain = self.gain.next_gain();
             let [left_gain, right_gain] = self.pan.next_gains(Width::Stereo);
+            *left += (source_left * gain) * left_gain;
+            *right += (source_right * gain) * right_gain;
+        }
+        let gain = flush_subnormal(self.gain.gain.value());
+        let [left_gain, right_gain] = self.pan.gains;
+        for (((&source_left, &source_right), left), right) in
+            source_left.iter().zip(source_right).zip(left).zip(right)
+        {
             *left += (source_left * gain) * left_gain;
             *right += (source_right * gain) * right_gain;
         }
@@ -671,6 +804,7 @@ impl Send {
 
 /// Adds `source * gain` to an equal-length destination, without fused operations.
 /// The engine must call this once per source in a fixed source order.
+#[inline]
 pub fn sum_into(source: &[f32], gain: f32, destination: &mut [f32]) {
     debug_assert_eq!(source.len(), destination.len());
     for (&source, destination) in source.iter().zip(destination) {
@@ -703,11 +837,23 @@ impl PeakMeter {
 
     /// Accumulates equal-length planar channels at the meter's width.
     pub fn accumulate(&mut self, channels: &[&[f32]]) {
+        // `F` is monotonic on magnitudes, so `F(max |x|)` equals
+        // `max F(|x|)`, bit for bit. `max` skips NaN and every magnitude is
+        // at least +0, so eight running maxima in any order give the same
+        // result, and that loop can vectorize.
+        const LANES: usize = 8;
         debug_assert!(channels.len() <= self.channels);
         for (peak, samples) in self.peaks.iter_mut().zip(channels) {
-            for &sample in *samples {
-                *peak = peak.max(flush_subnormal(sample.abs()));
+            let mut lanes = [0.0_f32; LANES];
+            let mut chunks = samples.chunks_exact(LANES);
+            for chunk in &mut chunks {
+                for (lane, &sample) in lanes.iter_mut().zip(chunk) {
+                    *lane = lane.max(sample.abs());
+                }
             }
+            let tail = (chunks.remainder().iter()).fold(0.0_f32, |m, sample| m.max(sample.abs()));
+            let largest = lanes.into_iter().fold(tail, f32::max);
+            *peak = peak.max(flush_subnormal(largest));
         }
     }
 
@@ -1408,6 +1554,202 @@ mod tests {
                     assert_eq!(right, [0.0; 8]);
                 }
                 assert_eq!(whole.meter.read_and_reset(), [0.0; 2]);
+            }
+        }
+    }
+
+    /// Block sizes for the block-path checks: 1 to `MAX_BLOCK_FRAMES`,
+    /// with sizes at and next to the ramp and ring lengths.
+    const BLOCKS: [usize; 14] = [1, 2, 3, 5, 31, 64, 127, 240, 241, 480, 481, 512, 1023, 1024];
+
+    /// A test signal with the edge values of `F`: subnormals, values just
+    /// under and at the floor, `-0` and NaN.
+    fn edge_signal(frames: u16) -> Vec<f32> {
+        (0..frames)
+            .map(|n| match n % 97 {
+                0 => f32::MIN_POSITIVE / 2.0,
+                1 => -0.0,
+                2 => -9.9e-21,
+                3 => crate::SUBNORMAL_FLOOR,
+                4 => f32::NAN,
+                _ => (f32::from(n) * 0.37).sin(),
+            })
+            .collect()
+    }
+
+    fn bits(samples: &[f32]) -> Vec<u32> {
+        samples.iter().map(|sample| sample.to_bits()).collect()
+    }
+
+    /// Splits `0..frames` into blocks of the sizes of `blocks`, in turn.
+    fn partition(frames: usize, blocks: &[usize]) -> Vec<std::ops::Range<usize>> {
+        let mut ranges = Vec::new();
+        let mut start = 0;
+        for &size in blocks.iter().cycle() {
+            if start == frames {
+                break;
+            }
+            let end = (start + size).min(frames);
+            ranges.push(start..end);
+            start = end;
+        }
+        ranges
+    }
+
+    /// The block path of the delay (slices while settled) gives the outputs
+    /// and the ring contents of `process_sample`, bit for bit. It covers
+    /// zero, small and full delays, rings shorter than a block, every wrap,
+    /// edge values, and fades and queued requests across block edges.
+    #[test]
+    fn block_delay_is_bit_identical_to_frame_by_frame() {
+        let rate = SampleRate::Hz48000;
+        let input = edge_signal(4096);
+        // Rings of 1, 6, 481 and 16 321 slots.
+        for max_ms in [0.0, 0.1, COMPENSATION_STAGE_MS, MAX_ALIGNMENT_MS] {
+            let maximum = AlignmentDelay::new(rate, max_ms).max_delay_samples();
+            let delays = [0, 1, 2, maximum / 2, maximum.saturating_sub(1), maximum];
+            // A request every 150 frames queues behind the 240-frame fade.
+            for period in [150, 900] {
+                let mixed = [1, 1023, 7, 481, 2, 240, 1024, 64];
+                for blocks in BLOCKS
+                    .map(|size| vec![size])
+                    .into_iter()
+                    .chain([mixed.to_vec()])
+                {
+                    let mut block = AlignmentDelay::new(rate, max_ms);
+                    let mut frame = AlignmentDelay::new(rate, max_ms);
+                    let mut output = input.clone();
+                    let mut reference = input.clone();
+                    for range in partition(input.len(), &blocks) {
+                        let delay = delays[(range.start / period) % delays.len()];
+                        block.set_delay_samples(delay);
+                        frame.set_delay_samples(delay);
+                        block.process(&mut output[range.clone()]);
+                        for sample in &mut reference[range] {
+                            *sample = frame.process_sample(*sample);
+                        }
+                    }
+                    let case = format!("{max_ms} ms, period {period}, blocks {blocks:?}");
+                    assert_eq!(bits(&output), bits(&reference), "{case}");
+                    assert_eq!(bits(&block.history), bits(&frame.history), "{case}");
+                    assert_eq!(
+                        (block.write, block.current, block.elapsed),
+                        (frame.write, frame.current, frame.elapsed),
+                        "{case}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A gain or mute block (one settled gain after the ramp) is bit for
+    /// bit a `next_gain` per frame, for ramps that cross block edges.
+    #[test]
+    fn ramped_gain_blocks_are_bit_identical_to_frame_by_frame() {
+        let rate = SampleRate::Hz48000;
+        let input = edge_signal(4096);
+        for blocks in BLOCKS {
+            let mut gain = [GainStage::new(rate, 0.0), GainStage::new(rate, 0.0)];
+            let mut mute = [Mute::new(rate), Mute::new(rate)];
+            let mut output = input.clone();
+            let mut reference = input.clone();
+            for range in partition(input.len(), &[blocks]) {
+                // A new target every 700 frames: the 480- and 240-frame
+                // ramps cross block edges and some retarget mid-ramp. A
+                // repeated target is no command.
+                let db = [-6.0, 24.0, f32::NEG_INFINITY, 0.0][(range.start / 700) % 4];
+                for (gain, mute) in gain.iter_mut().zip(&mut mute) {
+                    gain.set_gain_db(db);
+                    mute.set_muted(db < 0.0);
+                }
+                gain[0].process(&mut output[range.clone()]);
+                mute[0].process(&mut output[range.clone()]);
+                for sample in &mut reference[range] {
+                    *sample = flush_subnormal(*sample * gain[1].next_gain());
+                    *sample = flush_subnormal(*sample * mute[1].next_gain());
+                }
+            }
+            assert_eq!(bits(&output), bits(&reference), "blocks {blocks}");
+        }
+    }
+
+    /// A send block (constant gains once the gain and pan settle) adds bit
+    /// for bit what the frame-by-frame rule adds, through ramps, a source
+    /// width change and edge values.
+    #[test]
+    fn send_blocks_are_bit_identical_to_frame_by_frame() {
+        let rate = SampleRate::Hz48000;
+        let source_left = edge_signal(4096);
+        let source_right: Vec<f32> = source_left.iter().map(|sample| -0.5 * sample).collect();
+        for blocks in BLOCKS {
+            let mut send = Send::new(rate);
+            let mut reference = Send::new(rate);
+            let start = vec![-0.0; source_left.len()];
+            let (mut left, mut right) = (start.clone(), start.clone());
+            let (mut expected_left, mut expected_right) = (start.clone(), start);
+            for range in partition(source_left.len(), &[blocks]) {
+                let phase = range.start / 1000;
+                for send in [&mut send, &mut reference] {
+                    send.gain.set_gain_db([-6.0, 3.0, 0.0, -20.0][phase % 4]);
+                    send.pan.set_position([0.5, -1.0, 0.25, 1.0][phase % 4]);
+                }
+                let width = if phase % 2 == 0 {
+                    Width::Mono
+                } else {
+                    Width::Stereo
+                };
+                let r = range.clone();
+                if width == Width::Mono {
+                    send.add_mono(&source_left[r.clone()], &mut left[r.clone()], &mut right[r]);
+                } else {
+                    let (source_l, source_r) = (&source_left[r.clone()], &source_right[r.clone()]);
+                    send.add_stereo(source_l, source_r, &mut left[r.clone()], &mut right[r]);
+                }
+                for frame in range {
+                    let gain = reference.gain.next_gain();
+                    let [left_gain, right_gain] = reference.pan.next_gains(width);
+                    let (l, r) = match width {
+                        Width::Mono => (source_left[frame], source_left[frame]),
+                        Width::Stereo => (source_left[frame], source_right[frame]),
+                    };
+                    expected_left[frame] += (l * gain) * left_gain;
+                    expected_right[frame] += (r * gain) * right_gain;
+                }
+            }
+            assert_eq!(bits(&left), bits(&expected_left), "blocks {blocks}");
+            assert_eq!(bits(&right), bits(&expected_right), "blocks {blocks}");
+        }
+    }
+
+    /// The block peak (`F` once, of the largest magnitude) equals the
+    /// per-sample rule `P = max(P, F(|x|))`, bit for bit, for every length
+    /// around the lane width and for edge values.
+    #[test]
+    fn block_peak_is_bit_identical_to_the_per_sample_rule() {
+        let edges = [
+            f32::MIN_POSITIVE / 2.0,
+            -9.9e-21,
+            crate::SUBNORMAL_FLOOR,
+            -0.0,
+            f32::NAN,
+            f32::NEG_INFINITY,
+            -1.25,
+            0.5,
+        ];
+        for length in 0..40 {
+            for offset in 0..edges.len() {
+                let samples: Vec<f32> = (0..length)
+                    .map(|n| {
+                        edges[(n + offset) % edges.len()] * if n % 3 == 0 { 1.0 } else { 1e-3 }
+                    })
+                    .collect();
+                let mut meter = PeakMeter::new(Width::Mono);
+                meter.peaks[0] = 1e-3;
+                meter.accumulate(&[&samples]);
+                let reference = samples.iter().fold(1e-3_f32, |peak, sample| {
+                    peak.max(flush_subnormal(sample.abs()))
+                });
+                assert_eq!(meter.peaks[0].to_bits(), reference.to_bits(), "{samples:?}");
             }
         }
     }

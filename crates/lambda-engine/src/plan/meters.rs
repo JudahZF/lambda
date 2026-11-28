@@ -3,7 +3,8 @@
 //!
 //! A peak cell holds the bits of a non-negative `f32`. For non-negative
 //! values the bit order is the number order, so `fetch_max` on the bits is a
-//! maximum of the values: no lock, no compare loop. A meter value of a
+//! maximum of the values: no lock, no compare loop. A relaxed load first
+//! skips the `fetch_max` when the cell already holds as much. A meter value of a
 //! kernel can be negative, so its cell holds [`ordered`] bits instead.
 //!
 //! Detail meters of an FX instance and the output meters run only while a
@@ -83,9 +84,9 @@ impl FxCells {
                 continue;
             }
             match desc.read {
-                MeterRead::Max => cell.fetch_max(ordered(*value), Relaxed),
-                MeterRead::Last => cell.swap(ordered(*value), Relaxed),
-            };
+                MeterRead::Max => raise(cell, ordered(*value)),
+                MeterRead::Last => cell.store(ordered(*value), Relaxed),
+            }
         }
     }
 
@@ -363,7 +364,17 @@ impl Meters {
 /// ignored, so the bit order stays the number order.
 fn accumulate(cell: &AtomicU32, value: f32) {
     if value > 0.0 {
-        cell.fetch_max(value.to_bits(), Relaxed);
+        raise(cell, value.to_bits());
+    }
+}
+
+/// `fetch_max` that first reads the cell: most blocks do not raise a peak,
+/// and a plain load costs much less than the read-modify-write. A reset by
+/// the control thread between the load and a skip leaves the value in the
+/// period that the reset read, which holds a value at least as large.
+fn raise(cell: &AtomicU32, bits: u32) {
+    if bits > cell.load(Relaxed) {
+        cell.fetch_max(bits, Relaxed);
     }
 }
 

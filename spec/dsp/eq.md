@@ -120,31 +120,39 @@ or a discrete switch at their midpoint.
 The PC reference uses this order for every frame:
 
 1. Advance all relevant smoothers once.
-2. Recompute coefficients from the new smoothed values if any design
-   smoother was moving at the start of the frame. This includes its final
-   frame. Keep the coefficients cached once all design smoothers settle.
-   A change of enable alone does not need new filter coefficients.
-3. Run the filter recurrence separately for each channel.
+2. Recompute coefficients on a frame-counted 16-frame control grid whenever any
+   design smoother was moving at the start of the frame: on the first frame of
+   a design ramp (after any accepted design `set_param` or `reset`), every 16th
+   frame while a design smoother moves, and on the final settling frame when
+   all design smoothers settle. Keep the coefficients cached once all design
+   smoothers settle. A change of enable alone does not need new filter
+   coefficients.
+3. Run the filter recurrence separately for each channel, skipping dry bands
+   and an off second `HpLp` section as specified below.
 4. Form the filtered output and any dry/wet or order mix.
 5. Round the output to binary32 and flush values below the flush floor.
 
 `EqBand` runs one band. `Eq4`, `Eq8` and `Eq12` run bands 1 through 4, 8
 or 12 in order.
 Each band rounds and flushes its output before passing it to the next band.
-A disabled band still processes its filter state. This keeps its state warm
-for a later enable ramp. Flat bands also update their filter state.
+When a band's enable weight is settled at `0`, or its gain is settled at `0` dB
+with no cut shape active or moving, the band is dry: its filter recurrence is
+skipped, its state is zeroed when entering the dry state and kept at zero, and
+only the binary32 subnormal flush applies to its output. A later gain, enable,
+or cut ramp starts cleanly from zero state.
 
-`HpLp` always runs two sections in series. Its first section receives the
-input. Its second section receives the first section's output, before any
-binary32 rounding. The order mix selects the first output at U=0 and the
-second output at U=1. The second section runs even at U=0, so an order
-change does not start a cold section. Only the final mixed output is rounded
-to binary32.
+`HpLp` runs its first section on the input. When the order weight `U` is
+settled at `0` (12 dB/oct), the second section is skipped and its state is
+zeroed and kept at zero; only the first section's output is rounded and
+flushed. Otherwise (`U > 0` or the slope smoother is moving), the second
+section receives the first section's output before any binary32 rounding, the
+order mix selects `y1 + U (y2 − y1)`, and only the final mixed output is
+rounded to binary32.
 
-The PC processing order and coefficient update clock MUST NOT depend on the
-size of a `process` call. The PC reference updates per sample, not on a block
-or sub-block grid. Splitting the same input and parameter events into different
-valid block sizes gives identical PC output.
+The PC processing order and 16-frame coefficient update clock MUST NOT depend
+on the size of a `process` call. The grid counts processed frames from each
+ramp start or reset, not input block edges. Splitting the same input and
+parameter events into different valid block sizes gives identical PC output.
 
 Qubit MAY design coefficients in control software and load its active/shadow
 banks on a coarser clock. It does not need per-sample `tan`, power, square-root,
@@ -259,13 +267,15 @@ normalized weighted sum of g, k, m0, m1, and m2 across the shapes. Compute
 not three filters in parallel. Intermediate shape responses need not be
 RBJ band responses. The endpoints MUST match them.
 
-If the smoothed G is exactly zero and no cut shape has a positive weight,
-override the final output mix with `[1,0,0]`. Still compute g/k and update
-the state. This makes a flat band exactly transparent, including during a
-change between bell and shelf shapes, except for the output flush below F.
-A cut is not transparent at 0 dB. A morph between a band shape and a cut
-blends the rows as above. For `EqBand`, `Eq4` and `Eq8` no cut has a
-weight, so the rule is unchanged.
+If the smoothed G is exactly zero while a ramp still moves and no cut shape has
+a positive weight, override the final output mix with `[1,0,0]`. Once gain is
+settled at zero with no cut shape active or moving (or enable is settled at
+zero), the band is dry: skip the recurrence and keep its state at zero. This
+makes a flat or disabled band transparent, including during a change between
+bell and shelf shapes, except for the output flush below F. A cut is not
+transparent at 0 dB. A morph between a band shape and a cut blends the rows as
+above. For `EqBand`, `Eq4` and `Eq8` no cut has a weight, so the rule is
+unchanged.
 
 After the SVF output y, apply the band's clamped enable weight E:
 
@@ -273,8 +283,8 @@ After the SVF output y, apply the band's clamped enable weight E:
 band_output = x + E (y − x)
 ```
 
-Round and flush `band_output`. E=0 is dry; E=1 is the filtered signal.
-No branch clears or freezes state when E reaches zero.
+Round and flush `band_output`. E=0 is dry; E=1 is the filtered signal. When
+gain or enable settles to zero, clear the band's state to zero.
 
 ### RBJ reference and shelf Q convention
 

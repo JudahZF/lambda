@@ -1,9 +1,11 @@
 //! The transient shaper.
 
 use super::one_pole;
+use crate::fx::Memo;
+use crate::math::fast_db_to_gain;
 use crate::{
     Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, Unit,
-    db_to_gain, flush_subnormal,
+    flush_subnormal,
 };
 
 /// The attack time of the fast and the sustain followers, in ms.
@@ -60,6 +62,9 @@ pub struct TransientShaper {
     window: Follower,
     hold: Follower,
     reduction: f32,
+    /// `fast_db_to_gain` of the shape: it holds at 0 dB while attack and
+    /// sustain are 0 dB.
+    shape_gain: Memo,
 }
 
 impl Kernel for TransientShaper {
@@ -93,7 +98,7 @@ impl Kernel for TransientShaper {
             sustain: Smoother::new(params[1].default, rate, PARAM_RAMP_MS),
             output: Smoother::new(params[3].default, rate, PARAM_RAMP_MS),
             mix: Smoother::new(params[4].default, rate, PARAM_RAMP_MS),
-            output_gain: db_to_gain(params[3].default),
+            output_gain: fast_db_to_gain(params[3].default),
             fast_attack: one_pole(FAST_ATTACK_MS, rate),
             fast_release: one_pole(FAST_RELEASE_MS, rate),
             window_attack: one_pole(params[2].default, rate),
@@ -102,6 +107,7 @@ impl Kernel for TransientShaper {
             window: Follower::default(),
             hold: Follower::default(),
             reduction: 0.0,
+            shape_gain: Memo::new(0.0, fast_db_to_gain),
         }
     }
 
@@ -133,12 +139,13 @@ impl Kernel for TransientShaper {
             let attack_db = self.attack.tick();
             let sustain_db = self.sustain.tick();
             if !self.output.is_settled() {
-                self.output_gain = db_to_gain(self.output.tick());
+                self.output_gain = fast_db_to_gain(self.output.tick());
             }
             let mix = self.mix.tick() / 100.0;
             let shape_db = attack_db * shortfall(window, fast) + sustain_db * shortfall(fast, hold);
             reduction = reduction.max(-shape_db);
-            let gain = (1.0 - mix) + mix * self.output_gain * db_to_gain(shape_db);
+            let shape_gain = self.shape_gain.get(shape_db, fast_db_to_gain);
+            let gain = (1.0 - mix) + mix * self.output_gain * shape_gain;
             for channel in &mut channels[..self.channel_count] {
                 channel[frame] *= gain;
             }
@@ -155,7 +162,7 @@ impl Kernel for TransientShaper {
         self.sustain.jump(self.sustain.target());
         self.output.jump(self.output.target());
         self.mix.jump(self.mix.target());
-        self.output_gain = db_to_gain(self.output.value());
+        self.output_gain = fast_db_to_gain(self.output.value());
     }
 
     fn gain_reduction_db(&self) -> f32 {

@@ -1,7 +1,9 @@
 //! The look-ahead peak limiter. The contract is `spec/dsp/limiter.md`.
 
+use super::Memo;
 use super::dynamics::time_step;
-use crate::true_peak::{DELAY, interval_peak};
+use crate::math::{fast_db_to_gain, fast_gain_to_db};
+use crate::true_peak::{DELAY, TAPS, interval_peak};
 use crate::{
     Kernel, KernelConfig, MeterDesc, MeterId, MeterRead, PARAM_RAMP_MS, ParamDesc, ParamId,
     SUBNORMAL_FLOOR, SampleRate, Smoother, Unit, db_to_gain, flush_subnormal, gain_to_db,
@@ -81,6 +83,10 @@ pub struct Limiter {
     interval: f32,
     /// The largest level that the gain computer saw in the block.
     detected_db: f32,
+    /// `fast_gain_to_db` of the held gain: it often holds for many frames.
+    held_db: Memo,
+    /// `fast_db_to_gain` of the release state: it holds while `E` holds.
+    release_gain: Memo,
 }
 
 /// The sliding minimum of the needed gain: a monotonic deque of (frame,
@@ -109,14 +115,22 @@ impl MinWindow {
     /// `span` is below the capacity.
     fn push(&mut self, frame: u32, value: f32, span: u32) -> f32 {
         let capacity = self.capacity;
+        // `head < capacity` and `len <= capacity`, so one subtraction wraps.
+        let wrap = |index: usize| {
+            if index >= capacity {
+                index - capacity
+            } else {
+                index
+            }
+        };
         while self.len > 0 && frame.wrapping_sub(self.entries[self.head].0) > span {
-            self.head = (self.head + 1) % capacity;
+            self.head = wrap(self.head + 1);
             self.len -= 1;
         }
-        while self.len > 0 && self.entries[(self.head + self.len - 1) % capacity].1 >= value {
+        while self.len > 0 && self.entries[wrap(self.head + self.len - 1)].1 >= value {
             self.len -= 1;
         }
-        self.entries[(self.head + self.len) % capacity] = (frame, value);
+        self.entries[wrap(self.head + self.len)] = (frame, value);
         self.len += 1;
         self.entries[self.head].1
     }
@@ -165,15 +179,18 @@ impl Limiter {
         let mut interval = 0.0_f32;
         let mut sample = 0.0_f32;
         for (audio, newest) in self.audio.iter().zip(driven).take(channels) {
-            let at = |k: usize| {
+            // `window[k]` is `s[n - k]`. `cursor < span` and `k < TAPS <= span`,
+            // so one subtraction wraps the index.
+            let window: [f32; TAPS] = std::array::from_fn(|k| {
                 if k == 0 {
                     newest
                 } else {
-                    audio[(self.cursor + span - k) % span]
+                    let index = self.cursor + span - k;
+                    audio[if index >= span { index - span } else { index }]
                 }
-            };
-            interval = interval.max(interval_peak(&ALL_PHASES, at));
-            sample = sample.max(at(DELAY).abs());
+            });
+            interval = interval.max(interval_peak(&ALL_PHASES, |k| window[k]));
+            sample = sample.max(window[DELAY].abs());
         }
         let level = sample.max(self.interval).max(interval);
         self.interval = interval;
@@ -248,6 +265,8 @@ impl Kernel for Limiter {
             true_needed: [1.0; MAX_LOOK_AHEAD],
             interval: 0.0,
             detected_db: f32::NEG_INFINITY,
+            held_db: Memo::new(1.0, fast_gain_to_db),
+            release_gain: Memo::new(0.0, fast_db_to_gain),
         };
         kernel.reset();
         kernel
@@ -280,9 +299,18 @@ impl Kernel for Limiter {
         let mut peak = 0.0_f32;
         let mut lowest_gain = 1.0_f32;
         let mut detected = 0.0_f32;
+        // A settled drive gives the same gain on every frame of the block,
+        // with the same conversion as a moving one: block splits keep bits.
+        let settled_drive = self
+            .drive
+            .is_settled()
+            .then(|| fast_db_to_gain(self.drive.value()));
         for frame in 0..channels[0].len() {
             // Steps 1 and 2: drive and the needed gain.
-            let drive = db_to_gain(self.drive.tick());
+            let drive = match settled_drive {
+                Some(drive) => drive,
+                None => fast_db_to_gain(self.drive.tick()),
+            };
             let mut driven = [0.0_f32; 2];
             let mut level = 0.0_f32;
             for (sample, channel) in driven.iter_mut().zip(channels.iter()) {
@@ -313,7 +341,11 @@ impl Kernel for Limiter {
             let held = self.window.push(self.frame, entering, span);
             self.frame = self.frame.wrapping_add(1);
             // Step 4: the release, in dB.
-            let target = if held < 1.0 { -gain_to_db(held) } else { 0.0 };
+            let target = if held < 1.0 {
+                -self.held_db.get(held, fast_gain_to_db)
+            } else {
+                0.0
+            };
             let target = f64::from(target);
             if target > self.release {
                 self.release = target;
@@ -324,7 +356,9 @@ impl Kernel for Limiter {
                 self.release = 0.0;
             }
             let recovered = if self.release > 0.0 {
-                db_to_gain(-(self.release as f32)).min(held)
+                self.release_gain
+                    .get(-(self.release as f32), fast_db_to_gain)
+                    .min(held)
             } else {
                 1.0
             };
@@ -332,14 +366,24 @@ impl Kernel for Limiter {
             let quantum = (recovered * Q as f32) as u32;
             let oldest = std::mem::replace(&mut self.averaged[self.average_cursor], quantum);
             self.sum = self.sum + u64::from(quantum) - u64::from(oldest);
-            self.average_cursor = (self.average_cursor + 1) % window;
+            self.average_cursor += 1;
+            if self.average_cursor == window {
+                self.average_cursor = 0;
+            }
             let average = (self.sum as f64 / window_q) as f32;
             // Step 6: the applied gain is at most the needed gain of the
             // frame that leaves the delay. Its true-peak gain entered L - D
             // frames ago; it is 1 for a sample frame, so Sample mode keeps
             // its bits.
+            // `cursor < L` and `D < L`: one subtraction wraps the index.
+            let guard = self.cursor + DELAY;
+            let guard = if guard >= self.look_ahead {
+                guard - self.look_ahead
+            } else {
+                guard
+            };
             let leaving = std::mem::replace(&mut self.needed[self.cursor], needed)
-                .min(self.true_needed[(self.cursor + DELAY) % self.look_ahead]);
+                .min(self.true_needed[guard]);
             self.true_needed[self.cursor] = true_needed;
             let gain = average.min(leaving);
             lowest_gain = lowest_gain.min(gain);
@@ -349,7 +393,10 @@ impl Kernel for Limiter {
                 let delayed = std::mem::replace(slot, driven[index]);
                 channel[frame] = flush_subnormal(gain * delayed);
             }
-            self.cursor = (self.cursor + 1) % self.look_ahead;
+            self.cursor += 1;
+            if self.cursor == self.look_ahead {
+                self.cursor = 0;
+            }
         }
         self.reduction = if lowest_gain < 1.0 {
             -gain_to_db(lowest_gain)
@@ -748,7 +795,7 @@ mod tests {
         let window = span + 1;
         let beta = f64::from(time_step(30.0, rate));
         let ceiling = db_to_gain(-3.0);
-        let drive = db_to_gain(6.0);
+        let drive = fast_db_to_gain(6.0);
         let mut left = noise(4_000, 2.0, 3);
         left.extend(worst_cases(rate, ceiling).into_iter().flat_map(|(_, x)| x));
         let right: Vec<f32> = left.iter().rev().copied().collect();
@@ -766,7 +813,11 @@ mod tests {
                 .iter()
                 .copied()
                 .fold(1.0, f32::min);
-            let target = f64::from(if held < 1.0 { -gain_to_db(held) } else { 0.0 });
+            let target = f64::from(if held < 1.0 {
+                -fast_gain_to_db(held)
+            } else {
+                0.0
+            });
             release = if target > release {
                 target
             } else {
@@ -776,7 +827,7 @@ mod tests {
                 release = 0.0;
             }
             let recovered = if release > 0.0 {
-                db_to_gain(-(release as f32)).min(held)
+                fast_db_to_gain(-(release as f32)).min(held)
             } else {
                 1.0
             };
