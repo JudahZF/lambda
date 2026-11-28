@@ -6,6 +6,7 @@ mod support;
 use egui::Pos2;
 use lambda_model::{InsertSlot, StripRef};
 use lambda_protocol::{ClockReport, HostReport, InputReport};
+use lambda_ui::screens::setup::Section;
 use lambda_ui::{FakeLink, Overlay, Screen};
 use support::harness::{Harness, contains, find, shows};
 use support::{KICK, demo_show};
@@ -44,7 +45,7 @@ fn setup_and_the_plugin_browser_say_why_plugins_do_not_run() {
     });
     let mut ui = Harness::new(&fake);
     ui.frames(4);
-    let painted = ui.open(Screen::Setup);
+    let painted = ui.open_setup(Section::Engine);
     assert!(contains(
         &painted,
         "Plug-ins do not run: the helper programs"

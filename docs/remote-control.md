@@ -56,7 +56,7 @@ headless engine, `serve` prints the access with the code and how to get
 another: run `lambda-engine pair` (full control) or `pair --mix BUS` (see
 "Pairing on a service") and give the client the new code that it prints.
 A client with full control also makes a code for any access in Setup,
-Remote clients ("New code"). A client that has a code connects with it and
+Clients, Remote clients ("New code"). A client that has a code connects with it and
 does not ask for one.
 
 ### Client access
@@ -118,7 +118,7 @@ The server has no show, so it cannot tell the strips that feed a mix
 client's buses from the others: a mix client may meter any strip.
 
 A refused request changes nothing and gets `Failed(ViewOnly)` or
-`Failed(MixOnly)`. In Setup, Remote clients ("Show remote clients", full
+`Failed(MixOnly)`. In Setup, Clients, Remote clients ("Show remote clients", full
 access only) lists each paired client with its name, access and when it
 was last seen in this run of the engine, each with "Change…" (which opens
 its access picker and Apply) and Revoke; under the list, "A new client"
@@ -130,7 +130,7 @@ name.
 
 ### Surface lock
 
-Lock (in Setup, under Remote clients, on the Connect screen, and as a soft key) blocks every
+Lock (in Setup, Clients, above Remote clients, on the Connect screen, and as a soft key) blocks every
 control of that one UI until the operator unlocks it, with an optional PIN
 that only that UI keeps, in memory. Meters run on and the screen says
 "Locked". Without a PIN, Unlock needs two presses. The lock guards against
@@ -298,7 +298,7 @@ three directories. A client token is a bearer
 credential and must not appear in logs, URLs, HTTP headers, or crash reports.
 
 The server loads token digests at startup. To revoke a client, use Revoke in
-Setup, Remote clients: the server removes its files and closes its sessions
+Setup, Clients, Remote clients: the server removes its files and closes its sessions
 at once. Without a client with full control, stop the server, remove its
 `.token` and `.access` files, and start the server again. If all clients
 must be revoked, remove all of them while the server is stopped. Do not delete the TLS identity merely to revoke a token.

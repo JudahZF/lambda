@@ -3,6 +3,7 @@
 
 mod support;
 
+use lambda_ui::screens::setup::Section;
 use std::num::NonZeroU8;
 
 use egui::{Event, Pos2};
@@ -116,7 +117,7 @@ fn every_screen_and_overlay_draws() {
         tunnel: Some(TunnelCounters { late: 0, lost: 3 }),
         aes67: None,
     }));
-    let screens: [(Screen, &[&str]); 5] = [
+    let screens: [(Screen, &[&str]); 4] = [
         (
             Screen::Patch,
             &[
@@ -131,19 +132,6 @@ fn every_screen_and_overlay_draws() {
         (
             Screen::Scenes,
             &["Store", "No scenes yet.", "Scope", "Cue lists"],
-        ),
-        (
-            Screen::Setup,
-            &[
-                "PC engine",
-                "Worker 1",
-                "Deadline misses",
-                "Tunnel lost",
-                "fake-device",
-                "MIDI map",
-                "UDP port",
-                "Learn",
-            ],
         ),
         (
             Screen::Network,
@@ -165,6 +153,27 @@ fn every_screen_and_overlay_draws() {
             ],
         ),
     ];
+    // Each section from its top, or from the heading of a part lower down.
+    let sections: [(Section, Option<&str>, &[&str]); 4] = [
+        (
+            Section::Engine,
+            Some("Status"),
+            &["PC engine", "Worker 1", "Deadline misses", "Tunnel lost"],
+        ),
+        (Section::Audio, None, &["fake-device"]),
+        (Section::Control, None, &["MIDI map", "Learn"]),
+        (Section::Control, Some("OSC"), &["UDP port"]),
+    ];
+    for (section, heading, texts) in sections {
+        let mut painted = ui.open_setup(section);
+        if let Some(heading) = heading {
+            painted = ui.scroll_to(heading);
+        }
+        for text in texts {
+            assert!(contains(&painted, text), "Setup {section:?} lacks {text:?}");
+        }
+    }
+
     for (screen, texts) in screens {
         let painted = ui.open(screen);
         assert!(contains(&painted, screen.label()), "no tab for {screen:?}");
@@ -361,7 +370,7 @@ fn scene_editor_stores_scopes_and_recalls() {
 fn midi_learn_binds_the_next_message() {
     let fake = FakeLink::new(demo_show());
     let mut ui = Harness::new(&fake);
-    ui.open(Screen::Setup);
+    ui.open_setup(Section::Control);
     let pattern = |cc| MidiPattern {
         channel: MidiChannel::new(0).expect("channel 1"),
         message: MidiMessage::ControlChange(U7::new(cc).expect("a CC number")),
@@ -439,7 +448,7 @@ fn the_host_report_shows_as_notices() {
         Some(HostAction::Notice(NoticeAction::RestartEngine))
     );
 
-    let setup = ui.open(Screen::Setup);
+    let setup = ui.open_setup(Section::Control);
     assert!(contains(&setup, "Learn hears only the inputs that run"));
     assert!(contains(&setup, "Learn binds the next MIDI message"));
 
@@ -895,7 +904,7 @@ fn changes_that_cannot_be_undone_need_a_second_click() {
     ui.click_text("Confirm remove");
     assert_eq!(fake.show().channels[0].sends.len(), 1);
 
-    ui.open(Screen::Setup);
+    ui.open_setup(Section::Audio);
     ui.click_text("fake-device");
     assert_eq!(fake.show().clock, ClockSource::Tunnel, "one click switches");
     let painted = ui.frames(1);
@@ -1091,7 +1100,7 @@ fn setup_offers_the_aes67_clock_and_shows_ptp() {
     let fake = FakeLink::new(demo_show());
     fake.set_aes67(false);
     let mut ui = Harness::new(&fake);
-    let painted = ui.open(Screen::Setup);
+    let painted = ui.open_setup(Section::Audio);
     assert!(
         !contains(&painted, "AES67"),
         "the engine does not run AES67"
@@ -1099,7 +1108,7 @@ fn setup_offers_the_aes67_clock_and_shows_ptp() {
 
     let fake = FakeLink::new(demo_show());
     let mut ui = Harness::new(&fake);
-    ui.open(Screen::Setup);
+    ui.open_setup(Section::Audio);
     let painted = ui.click_in_row("PTP domain 0", "AES67");
     assert_eq!(fake.show().clock, ClockSource::Tunnel, "one click switches");
     assert!(contains(
@@ -1371,7 +1380,7 @@ fn the_runtime_badge_and_the_vm_section_follow_the_host_report() {
     let fake = FakeLink::new(show);
     let mut ui = Harness::new(&fake);
     ui.frames(4);
-    assert!(!contains(&ui.open(Screen::Setup), "Windows VM"));
+    assert!(!contains(&ui.open_setup(Section::Engine), "Windows VM"));
 
     fake.send_host(HostReport {
         clock: ClockReport::Running,
@@ -1419,7 +1428,7 @@ fn the_runtime_badge_and_the_vm_section_follow_the_host_report() {
     assert!(contains(&strip, "No runtime"));
     assert!(contains(&strip, "Does not run: its VM port is dead"));
 
-    let setup = ui.open(Screen::Setup);
+    let setup = ui.open_setup(Section::Engine);
     for text in ["Windows VM", "Ready", "1 of 2 live", "Update needed"] {
         assert!(contains(&setup, text), "Setup lacks {text:?}");
     }

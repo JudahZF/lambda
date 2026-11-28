@@ -15,6 +15,7 @@ use lambda_protocol::{
 };
 use lambda_ui::fake::fake_plugins;
 use lambda_ui::picture::Shown;
+use lambda_ui::screens::setup::Section;
 use lambda_ui::{FakeLink, Screen};
 use support::harness::{Harness, Painted, contains, shows};
 use support::{VOX, demo_show};
@@ -442,7 +443,7 @@ fn setup_shows_the_vm_screen_and_sends_its_input_to_the_guest() {
     let mut ui = Harness::new(&fake);
     ui.frames(4);
     fake.send_host(vm_report());
-    ui.open(Screen::Setup);
+    ui.open_setup(Section::Engine);
     assert!(ui.images.is_empty(), "the screen shows on request only");
     let screen_requests = |fake: &FakeLink| -> Vec<ScreenRequest> {
         (fake.host_requests().into_iter())
@@ -545,16 +546,24 @@ fn a_dropped_installer_goes_to_the_vm_in_chunks() {
     let fake = FakeLink::new(demo_show());
     let mut ui = Harness::new(&fake);
     ui.frames(4);
-    ui.open(Screen::Setup);
+    ui.open_setup(Section::Show);
     ui.dropped = vec![installer()];
     ui.frames(3);
     assert!(installs(&fake).is_empty(), "no VM: no VM section");
 
     fake.send_host(vm_report());
-    let painted = ui.frames(2);
+    let painted = ui.open_setup(Section::Engine);
     assert!(contains(&painted, "drop its installer"));
+    // A drop on another section of Setup goes to the VM too.
+    ui.open_setup(Section::Show);
     ui.dropped = vec![installer()];
-    let painted = ui.frames(2);
+    ui.frames(1);
+    assert_eq!(
+        ui.app.view_mut().setup.section,
+        Section::Engine,
+        "Engine opens"
+    );
+    let painted = ui.frames(1);
     assert!(
         contains(&painted, "Sending Setup.exe"),
         "the progress shows"

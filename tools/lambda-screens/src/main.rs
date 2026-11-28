@@ -19,6 +19,7 @@ use lambda_protocol::Access;
 use lambda_ui::screens::patch::PatchMode;
 use lambda_ui::screens::personal::SendGroup;
 use lambda_ui::screens::scenes::{SceneTab, ScopeOf};
+use lambda_ui::screens::setup::Section;
 use lambda_ui::{
     Connector, DisplayScale, EngineLink, FakeLink, FoundEngine, HostNotice, HostState, LambdaApp,
     NoticeLevel, Overlay, PairingCode, PairingRequest, SavedEngine, Screen, TouchMode,
@@ -1029,16 +1030,16 @@ const SHOTS: &[Shot] = &[
         rig.open(Screen::Recorder);
         true
     }),
-    ("setup-1", |rig| setup_page(rig, 0)),
-    ("setup-2", |rig| setup_page(rig, 1)),
-    ("setup-3", |rig| setup_page(rig, 2)),
-    ("setup-4", |rig| setup_page(rig, 3)),
-    ("setup-right", |rig| {
-        rig.open(Screen::Setup);
-        let at = Pos2::new(rig.size.x / 2.0, rig.size.y / 2.0);
-        rig.scroll(at, Vec2::new(-4000.0, 0.0));
-        true
+    ("setup-show", |rig| setup_page(rig, Section::Show, 0)),
+    ("setup-audio", |rig| setup_page(rig, Section::Audio, 0)),
+    ("setup-audio-2", |rig| setup_page(rig, Section::Audio, 1)),
+    ("setup-control", |rig| setup_page(rig, Section::Control, 0)),
+    ("setup-control-2", |rig| {
+        setup_page(rig, Section::Control, 1)
     }),
+    ("setup-engine", |rig| setup_page(rig, Section::Engine, 0)),
+    ("setup-engine-2", |rig| setup_page(rig, Section::Engine, 1)),
+    ("setup-clients", |rig| setup_page(rig, Section::Clients, 0)),
     ("popover-monitor", |rig| {
         rig.overlay(Screen::Mixer, Overlay::Monitor);
         true
@@ -1233,21 +1234,16 @@ fn warnings(rig: &mut Rig) {
     rig.open(Screen::Mixer);
 }
 
-/// Setup, scrolled down by `page` window heights; the first page opens the
-/// remote clients.
-fn setup_page(rig: &mut Rig, page: u8) -> bool {
+/// `section` of Setup, scrolled down by `page` window heights. Clients
+/// opens the remote clients.
+fn setup_page(rig: &mut Rig, section: Section, page: u8) -> bool {
+    rig.app.view_mut().setup.section = section;
     rig.open(Screen::Setup);
-    // Open the remote clients: scroll down to them first on a short window.
-    let at = Pos2::new(rig.size.x / 2.0, rig.size.y / 2.0);
-    for _ in 0..6 {
-        if rig.find("Show remote clients").is_some() {
-            break;
-        }
-        rig.scroll(at, Vec2::new(0.0, -300.0));
+    if section == Section::Clients {
+        rig.click_text("Show remote clients");
     }
-    rig.click_text("Show remote clients");
-    rig.scroll(at, Vec2::new(0.0, 10_000.0));
     if page > 0 {
+        let at = Pos2::new(rig.size.x / 2.0, rig.size.y / 2.0);
         let step = (rig.size.y - 140.0) * f32::from(page);
         rig.scroll(at, Vec2::new(0.0, -step));
     }

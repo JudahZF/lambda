@@ -3573,7 +3573,7 @@ imported cost. Clients read every stored cost in the host settings
 (`PluginLimits::costs`); `HostRequest::ClearPluginCosts` clears the costs
 of one class ID, or of all, and starts a new session when an imported cost
 went. A refusal by an imported cost says where to clear it (Setup,
-Plug-ins).
+Engine, Plug-ins).
 
 `lambda-engine serve` prints the count of each kind. The host report
 names the plug-ins with no imported cost in each rack

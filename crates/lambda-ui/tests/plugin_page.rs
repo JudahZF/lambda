@@ -11,6 +11,7 @@ use lambda_protocol::{
     RackTime, StoredCost,
 };
 use lambda_ui::fake::fake_plugins;
+use lambda_ui::screens::setup::Section;
 use lambda_ui::{FakeLink, Screen};
 use support::harness::{Harness, Painted, contains, find, shows};
 use support::{VOX, demo_show};
@@ -442,7 +443,7 @@ fn the_plugin_page_shows_the_stored_costs_and_warns_for_a_learned_one() {
     assert!(!contains(&painted, "CPU cost not measured"));
 }
 
-/// Spec (review of 14 November, finding 2): Setup, Plug-ins lists each
+/// Spec (review of 14 November, finding 2): Setup, Engine, Plug-ins lists each
 /// stored cost with its kind; "Clear" of a plug-in sends
 /// `ClearPluginCosts` with its class ID on the second click, then reads
 /// the settings again, and the list is empty after it.
@@ -470,7 +471,7 @@ fn setup_lists_the_stored_costs_and_clears_them_on_a_second_click() {
     fake.set_host_settings(settings);
     let mut ui = support::harness::Harness::new(&fake);
     ui.frames(4);
-    ui.open(Screen::Setup);
+    ui.open_setup(Section::Engine);
     let painted = ui.frames(2);
     assert!(shows(&painted, "Glue Compressor 1.2.0 · Native"));
     assert!(shows(

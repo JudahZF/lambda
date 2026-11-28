@@ -1,6 +1,11 @@
-//! Setup: engine status and capabilities, the Windows plug-in VM, the
-//! running show and the show library, the clock source, the MIDI map and
-//! the OSC settings.
+//! Setup: five sections, one at a time under a row of section names
+//! ([`Section`]), each with its groups side by side across the width. Show: the running show, the show library and the
+//! autosaves. Audio: the clock source, the preamps, the preamp drivers and
+//! network audio. Control: the MIDI map, MIDI ports, the control surface,
+//! OSC and the object renderers. Engine: the engine settings and costs,
+//! plug-ins, the Windows plug-in VM, the session and the engine's status.
+//! Clients: this client's touch mode, display scale and surface lock, and
+//! the remote clients.
 //!
 //! The show name, the clock source, the rate, the MIDI map and OSC are part
 //! of the show, so each change is a transaction. A new clock source, a new
@@ -9,8 +14,8 @@
 //! sources, with the rate, the block size and the channels; with the AES67
 //! clock it shows the PTP state, the grandmaster and the offset from it.
 //! The remote preamps follow, with the owner switch of each target, the
-//! link of a driver preamp and "Move to…" ([`preamps`]). The installed
-//! preamp driver packages ([`drivers`]) come after the plug-ins.
+//! link of a driver preamp and "Move to…" ([`preamps`]), then the installed
+//! preamp driver packages ([`drivers`]).
 //! The host settings ([`host`]) are host requests: the engine name,
 //! workers and budget, the block size, the MIDI inputs and outputs, the network audio
 //! interfaces, a new plug-in scan and a new session. The show library uses show
@@ -19,10 +24,12 @@
 //! autosaves of the running show can load in its place. New show makes a
 //! show from a starter in place of the running show; like Load and Delete,
 //! it needs a confirmation. MIDI learn binds the next MIDI message that the
-//! engine's inputs receive; the host report says if they run.
+//! engine's inputs receive while Control shows; the host report says if
+//! they run.
 //! The VM shows on a host that has one: its state, its live ports, a needed
 //! update and a running installer, with Restart and Reset. Reset deletes
-//! the plug-ins and licences on C:, so it needs a second click.
+//! the plug-ins and licences on C:, so it needs a second click. An installer
+//! dropped on the window goes to the VM in any section.
 
 mod drivers;
 pub mod host;
@@ -48,7 +55,7 @@ use lambda_protocol::{
     ScreenRequest, ShowEntry, ShowRequest, VmRequest, VmState,
 };
 
-use crate::app::{Armed, Command, Cx};
+use crate::app::{Armed, Command, Cx, View};
 use crate::edits::{MessageKind, MidiControl, NewBinding, ParamUse, bind, uses};
 use crate::install::{InstallSource, Installer};
 use crate::link::{FileAnswer, FileKind, FileLink};
@@ -62,10 +69,10 @@ use crate::theme::widgets::{
 };
 use crate::theme::{LINE, Role, Token, space};
 
-/// The width of the engine and clock columns.
+/// The width of a status row and of a narrow form.
 const COLUMN: f32 = 320.0;
-/// The width of the MIDI column: a binding row is wider.
-const MIDI_COLUMN: f32 = 440.0;
+/// The narrowest column of a section: a MIDI binding row fits.
+const NARROWEST: f32 = 420.0;
 /// The width of a label in a status row.
 const LABEL: f32 = 128.0;
 /// The width of a load bar.
@@ -105,7 +112,7 @@ pub struct SetupView {
     pub vm_screen: bool,
     /// The paired clients and the access to give.
     pub remote: remote::RemoteView,
-    /// The section that a phone shows.
+    /// The section that shows.
     pub section: Section,
 }
 
@@ -198,6 +205,16 @@ enum Transfer {
     Confirm(Box<Import>),
     /// The show file goes to the engine, chunk by chunk.
     Import(Box<Import>),
+}
+
+/// What an answer of the file dialog did.
+enum Answered {
+    /// A result of the export or import shows in the library.
+    Outcome,
+    /// The first chunk request of an import.
+    Import(ShowRequest),
+    /// An import waits for its confirmation.
+    Confirm,
 }
 
 /// A show file to import.
@@ -354,12 +371,8 @@ impl ShowLibrary {
     }
 
     /// Takes the answer of the file dialog, and hands a complete export to
-    /// it. Returns the first chunk request of an import.
-    fn follow_files(
-        &mut self,
-        files: Option<&mut (dyn FileLink + '_)>,
-        armed: &mut Option<Armed>,
-    ) -> Option<ShowRequest> {
+    /// it. Returns what the answer did, if it did more than cancel.
+    fn follow_files(&mut self, files: Option<&mut (dyn FileLink + '_)>) -> Option<Answered> {
         let files = files?;
         if let Some(Transfer::Export {
             file, bytes, total, ..
@@ -381,18 +394,23 @@ impl ShowLibrary {
             FileAnswer::Saved(place) => {
                 self.outcome = Some((format!("Exported to {place}."), false));
             }
-            FileAnswer::Cancelled => self.outcome = None,
+            FileAnswer::Cancelled => {
+                self.outcome = None;
+                return None;
+            }
             FileAnswer::Failed(why) => self.outcome = Some((format!("{why}."), true)),
             FileAnswer::Opened { name, bytes } => match self.check(&name, bytes) {
                 Err(why) => self.outcome = Some((why, true)),
-                Ok(import) if import.conflict.is_empty() => return Some(self.start_import(import)),
+                Ok(import) if import.conflict.is_empty() => {
+                    return Some(Answered::Import(self.start_import(import)));
+                }
                 Ok(import) => {
-                    *armed = Some(Armed::ImportShow);
                     self.transfer = Some(Transfer::Confirm(Box::new(import)));
+                    return Some(Answered::Confirm);
                 }
             },
         }
-        None
+        Some(Answered::Outcome)
     }
 
     /// Checks a file to import as the engine will, so the operator learns
@@ -464,67 +482,71 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
         text(ui, "No show yet.", Role::Body, Token::Dim);
         return;
     };
-    learn(cx, show);
     host::ask(cx);
-    // Four columns where they fit; two on a tablet; on a phone one
-    // section at a time, under a row of section names. The view scrolls
-    // down only.
+    library_ask(cx);
+    if let Some(report) = cx.mirror.vm() {
+        let free = report.state == VmState::Ready && !report.installing;
+        install_drop(ui, cx, free);
+    }
+    // One section at a time, under a row of section names, in one column.
+    // The view scrolls down only.
     let width = ui.available_width();
-    let four = space::S16 * 2.0 + COLUMN * 3.0 + MIDI_COLUMN + space::S24 * 3.0;
-    let two = space::S16 * 2.0 + MIDI_COLUMN * 2.0 + space::S24;
-    if width < two {
-        ui.add_space(space::S8);
-        // The picker has a row of its own: the sections scroll under it.
-        let height = crate::theme::Density::of(ui.ctx()).row();
-        let (row, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
-        let mut picker = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(row.with_min_x(row.left() + space::S16))
-                .layout(egui::Layout::left_to_right(egui::Align::Min)),
-        );
+    ui.add_space(space::S8);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(space::S16);
         let labels = Section::ALL.map(Section::label);
         let at = Section::ALL
             .iter()
             .position(|section| *section == cx.view.setup.section);
-        if let Some(index) = crate::theme::widgets::choice(&mut picker, &labels, at, true) {
-            cx.view.setup.section = Section::ALL[index];
+        if let Some(index) = crate::theme::widgets::choice(ui, &labels, at, true) {
+            open_section(cx.view, Section::ALL[index]);
         }
-        ui.add_space(space::S8);
+    });
+    ui.add_space(space::S8);
+    let section = cx.view.setup.section;
+    // Learn binds only while its form shows.
+    if section != Section::Control {
+        cx.view.setup.learning = false;
     }
+    learn(cx, show);
+    let vm_screen =
+        section == Section::Engine && cx.view.setup.vm_screen && cx.mirror.vm().is_some();
+    // The section's groups side by side across the width, as many columns
+    // as fit; the rest stack in order.
+    let groups = section.groups();
+    let room = width - space::S16 * 2.0;
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a few columns"
+    )]
+    let fit =
+        (((room + space::S24) / (NARROWEST + space::S24)).floor() as usize).clamp(1, groups.len());
+    #[allow(clippy::cast_precision_loss, reason = "a few columns")]
+    let column = (room - space::S24 * (fit - 1) as f32) / fit as f32;
     egui::ScrollArea::vertical()
+        .id_salt(("setup", section.label()))
         .auto_shrink(false)
         .show(ui, |ui| {
-            if cx.view.setup.vm_screen && cx.mirror.vm().is_some() {
+            if vm_screen {
                 vm_screen_panel(ui, cx);
                 ui.add_space(space::S16);
             }
             ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
                 ui.add_space(space::S16);
-                ui.spacing_mut().item_spacing.x = space::S24;
-                if width >= four {
-                    for section in Section::ALL {
-                        ui.vertical(|ui| {
-                            ui.set_width(section.width());
-                            section_body(ui, cx, show, section);
-                        });
+                for (index, stack) in groups.chunks(groups.len().div_ceil(fit)).enumerate() {
+                    if index > 0 {
+                        ui.add_space(space::S24);
                     }
-                } else if width >= two {
-                    let column = (width - space::S16 * 2.0 - space::S24) / 2.0;
-                    for pair in [
-                        [Section::Engine, Section::Show],
-                        [Section::Midi, Section::Network],
-                    ] {
-                        ui.vertical(|ui| {
-                            ui.set_width(column);
-                            for section in pair {
-                                section_body(ui, cx, show, section);
-                            }
-                        });
-                    }
-                } else {
                     ui.vertical(|ui| {
-                        ui.set_width(width - space::S16 * 2.0);
-                        section_body(ui, cx, show, cx.view.setup.section);
+                        ui.set_width(column);
+                        for group in stack {
+                            for part in *group {
+                                draw(ui, cx, show, *part);
+                            }
+                        }
                     });
                 }
             });
@@ -532,75 +554,144 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
         });
 }
 
-/// A part of the Setup screen: a column where they fit, a choice on a
-/// phone.
+/// Shows `section` of Setup. What waits for a second click in the section
+/// that goes (a confirmation, Revoke, a picked clock source, an import
+/// with a conflict) would wait out of sight for one click, so it ends.
+/// An arm of "Measure again" stays when Engine, its place, opens.
+pub fn open_section(view: &mut View, section: Section) {
+    if view.setup.section == section {
+        return;
+    }
+    view.setup.section = section;
+    // "Measure again" is in Engine, where the budget notice's Setup goes:
+    // an arm from the notice stays in sight there.
+    let measure = view.armed == Some(Armed::Host(host::Armed::MeasureCosts));
+    if !(measure && section == Section::Engine) {
+        view.armed = None;
+    }
+    view.setup.remote.revoke = None;
+    view.setup.clock = None;
+    // Show is where an import's confirmation shows.
+    if section != Section::Show && matches!(view.setup.library.transfer, Some(Transfer::Confirm(_)))
+    {
+        view.setup.library.transfer = None;
+    }
+}
+
+/// A part of the Setup screen. One shows at a time.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Section {
-    /// The engine, the plug-in VM, the remote clients and touch mode.
+    /// The running show, the show library and the autosaves.
     #[default]
-    Engine,
-    /// The running show, the show library, audio and I/O, OSC and the
-    /// object renderers.
     Show,
-    /// The MIDI map, MIDI ports and the control surface.
-    Midi,
-    /// The network, plug-ins, preamp drivers and the host restart.
-    Network,
+    /// Audio and I/O with the clock, the preamps, the preamp drivers and
+    /// network audio.
+    Audio,
+    /// The MIDI map, MIDI ports, the control surface, OSC and the object
+    /// renderers.
+    Control,
+    /// The engine settings and costs, plug-ins, the plug-in VM, the
+    /// session, then the engine's status.
+    Engine,
+    /// This client's touch mode, display scale and surface lock, then the
+    /// remote clients.
+    Clients,
 }
 
 impl Section {
     /// Every section, in screen order.
-    pub const ALL: [Self; 4] = [Self::Engine, Self::Show, Self::Midi, Self::Network];
+    pub const ALL: [Self; 5] = [
+        Self::Show,
+        Self::Audio,
+        Self::Control,
+        Self::Engine,
+        Self::Clients,
+    ];
 
     /// Its name in the section picker.
-    const fn label(self) -> &'static str {
+    pub const fn label(self) -> &'static str {
         match self {
-            Self::Engine => "Engine",
             Self::Show => "Show",
-            Self::Midi => "MIDI",
-            Self::Network => "Network",
+            Self::Audio => "Audio",
+            Self::Control => "Control",
+            Self::Engine => "Engine",
+            Self::Clients => "Clients",
         }
     }
 
-    /// Its column's width where the four fit.
-    const fn width(self) -> f32 {
+    /// Its groups of parts, in screen order: a column each where they fit.
+    const fn groups(self) -> &'static [&'static [Part]] {
         match self {
-            Self::Midi => MIDI_COLUMN,
-            _ => COLUMN,
+            Self::Show => &[&[Part::RunningShow], &[Part::Library]],
+            Self::Audio => &[&[Part::AudioIo], &[Part::Drivers, Part::Network]],
+            Self::Control => &[
+                &[Part::MidiMap, Part::NewBinding],
+                &[Part::MidiInputs, Part::MidiOutputs, Part::Surface],
+                &[Part::Osc, Part::Renderers],
+            ],
+            Self::Engine => &[
+                &[Part::Engine, Part::Session],
+                &[Part::Plugins, Part::Vm],
+                &[Part::Status],
+            ],
+            Self::Clients => &[
+                &[Part::TouchMode, Part::DisplayScale, Part::SurfaceLock],
+                &[Part::Remote],
+            ],
         }
     }
 }
 
-/// The settings of `section`, top to bottom.
-fn section_body(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, section: Section) {
-    match section {
-        Section::Engine => {
-            engine(ui, cx, show);
-            vm(ui, cx);
-            remote::list(ui, cx, show);
-            touch_mode(ui, cx);
-            display_scale(ui, cx);
-        }
-        Section::Show => {
-            running_show(ui, cx, show);
-            library(ui, cx, show);
-            audio_io(ui, cx, show);
-            osc(ui, cx, show);
-            renderers::list(ui, cx, show);
-        }
-        Section::Midi => {
-            midi_map(ui, cx, show);
-            new_binding(ui, cx, show);
-            host::midi_ports(ui, cx, host::Direction::Inputs);
-            host::midi_ports(ui, cx, host::Direction::Outputs);
-            surface::show(ui, cx);
-        }
-        Section::Network => {
-            host::network(ui, cx, show);
-            host::plugins(ui, cx, show);
-            drivers::list(ui, cx);
-            host::restart(ui, cx);
-        }
+/// One headed part of a section.
+#[derive(Clone, Copy)]
+enum Part {
+    RunningShow,
+    Library,
+    AudioIo,
+    Drivers,
+    Network,
+    MidiMap,
+    NewBinding,
+    MidiInputs,
+    MidiOutputs,
+    Surface,
+    Osc,
+    Renderers,
+    Engine,
+    Session,
+    Plugins,
+    Vm,
+    Status,
+    TouchMode,
+    DisplayScale,
+    SurfaceLock,
+    Remote,
+}
+
+/// Draws `part`.
+fn draw(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, part: Part) {
+    match part {
+        Part::RunningShow => running_show(ui, cx, show),
+        Part::Library => library(ui, cx, show),
+        Part::AudioIo => audio_io(ui, cx, show),
+        Part::Drivers => drivers::list(ui, cx),
+        Part::Network => host::network(ui, cx, show),
+        Part::MidiMap => midi_map(ui, cx, show),
+        Part::NewBinding => new_binding(ui, cx, show),
+        Part::MidiInputs => host::midi_ports(ui, cx, host::Direction::Inputs),
+        Part::MidiOutputs => host::midi_ports(ui, cx, host::Direction::Outputs),
+        Part::Surface => surface::show(ui, cx),
+        Part::Osc => osc(ui, cx, show),
+        Part::Renderers => renderers::list(ui, cx, show),
+        Part::Engine => engine(ui, cx, show),
+        Part::Session => host::restart(ui, cx),
+        Part::Plugins => host::plugins(ui, cx, show),
+        Part::Vm => vm(ui, cx),
+        Part::Status => engine_status(ui, cx, show),
+        Part::TouchMode => touch_mode(ui, cx),
+        Part::DisplayScale => display_scale(ui, cx),
+        Part::SurfaceLock => crate::screens::access::lock_section(ui, &mut cx.view.surface),
+        Part::Remote => remote::list(ui, cx, show),
     }
 }
 
@@ -666,7 +757,8 @@ fn status(ui: &mut Ui, label: &str, value: &str, token: Token) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S8;
         cell(ui, label, LABEL, Role::Body, Token::Dim);
-        cell(ui, value, COLUMN - LABEL - space::S8, Role::Body, token);
+        let room = ui.available_width();
+        cell(ui, value, room, Role::Body, token);
     });
 }
 
@@ -688,13 +780,8 @@ fn load(ui: &mut Ui, label: &str, share: f64, value: &str) {
             if warn { Token::Warn } else { Token::Text }.color(),
         );
         let token = if warn { Token::Warn } else { Token::Text };
-        cell(
-            ui,
-            value,
-            COLUMN - LABEL - BAR - space::S16,
-            Role::Body,
-            token,
-        );
+        let room = ui.available_width();
+        cell(ui, value, room, Role::Body, token);
     });
 }
 
@@ -703,8 +790,8 @@ fn micros(ns: u32) -> String {
     format!("{:.0} µs", f64::from(ns) / 1_000.0)
 }
 
-/// The engine status: capabilities, the engine settings, admitted load,
-/// telemetry, backends.
+/// The engine settings: where the costs come from, name, workers and
+/// budget, then the admitted load.
 fn engine(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     section(ui, "Engine");
     let mirror = cx.mirror;
@@ -712,6 +799,31 @@ fn engine(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         text(ui, "No capabilities yet.", Role::Body, Token::Dim);
         return;
     };
+    let basis = match caps.budget.basis {
+        BudgetBasis::Estimate => ("Estimated costs", Token::Warn),
+        BudgetBasis::Measured => ("Measured on this machine", Token::Text),
+    };
+    host::costs(ui, cx, basis);
+    host::engine(ui, cx, show, caps);
+    if let Some(admitted) = mirror.load().filter(|load| load.budget_ns > 0) {
+        ui.add_space(space::S8);
+        let share = f64::from(admitted.used_ns) / f64::from(admitted.budget_ns);
+        load(
+            ui,
+            "Admitted",
+            share,
+            &format!("{:.0}% of budget", share * 100.0),
+        );
+    }
+}
+
+/// What the engine reports and does not take a change: capabilities,
+/// telemetry and backends.
+fn engine_status(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
+    let Some(caps) = cx.mirror.capabilities() else {
+        return;
+    };
+    section(ui, "Status");
     let hz = show.rate.hz();
     let ms = |samples: u32| f64::from(samples) * 1_000.0 / f64::from(hz);
     let kind = match caps.kind {
@@ -743,21 +855,6 @@ fn engine(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         &format!("{} samples, {:.2} ms", caps.latency, ms(caps.latency)),
         Token::Text,
     );
-    let basis = match caps.budget.basis {
-        BudgetBasis::Estimate => ("Estimated costs", Token::Warn),
-        BudgetBasis::Measured => ("Measured on this machine", Token::Text),
-    };
-    host::costs(ui, cx, basis);
-    host::engine(ui, cx, show, caps);
-    if let Some(admitted) = mirror.load().filter(|load| load.budget_ns > 0) {
-        let share = f64::from(admitted.used_ns) / f64::from(admitted.budget_ns);
-        load(
-            ui,
-            "Admitted",
-            share,
-            &format!("{:.0}% of budget", share * 100.0),
-        );
-    }
     telemetry(ui, cx, caps, ms(block));
     section(ui, "Backends");
     if caps.backends.is_empty() {
@@ -776,12 +873,9 @@ fn engine(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     }
 }
 
-/// An installer for the VM: the file that the operator drops on the window
-/// goes to the engine, which runs it in the VM when `free` (the VM is ready
-/// and runs no other installer). Shows how far the upload is.
-fn install(ui: &mut Ui, cx: &mut Cx<'_>, free: bool) {
+/// How far the upload of a VM installer is, or how to start one.
+fn install(ui: &mut Ui, cx: &Cx<'_>) {
     let megabytes = |bytes: u64| bytes.div_ceil(1024 * 1024);
-    let dropped = ui.input(|input| input.raw.dropped_files.first().cloned());
     if let Some(progress) = cx.mirror.install() {
         let line = format!(
             "Sending {}: {} of {} MB",
@@ -791,13 +885,6 @@ fn install(ui: &mut Ui, cx: &mut Cx<'_>, free: bool) {
         );
         note(ui, &line, Token::Text);
         ui.ctx().request_repaint();
-        if dropped.is_some() {
-            cx.commands.push(Command::Note(Notice::Note {
-                title: "Install",
-                line: "An installer is already being sent.".to_owned(),
-                refused: true,
-            }));
-        }
         return;
     }
     note(
@@ -806,9 +893,24 @@ fn install(ui: &mut Ui, cx: &mut Cx<'_>, free: bool) {
          this window. It runs on the VM screen.",
         Token::Dim,
     );
-    let Some(file) = dropped else {
+}
+
+/// An installer for the VM: the file that the operator drops on the window,
+/// in any section of Setup, goes to the engine, which runs it in the VM
+/// when `free` (the VM is ready and runs no other installer). Engine then
+/// shows, with the upload's progress.
+fn install_drop(ui: &Ui, cx: &mut Cx<'_>, free: bool) {
+    let Some(file) = ui.input(|input| input.raw.dropped_files.first().cloned()) else {
         return;
     };
+    if cx.mirror.install().is_some() {
+        cx.commands.push(Command::Note(Notice::Note {
+            title: "Install",
+            line: "An installer is already being sent.".to_owned(),
+            refused: true,
+        }));
+        return;
+    }
     if !(free && cx.online) {
         cx.commands.push(Command::Note(Notice::Note {
             title: "Install",
@@ -842,6 +944,8 @@ fn install(ui: &mut Ui, cx: &mut Cx<'_>, free: bool) {
         _ => return,
     };
     (cx.commands).push(Command::Install(Installer { name, source }));
+    // The upload's progress shows under the VM.
+    open_section(cx.view, Section::Engine);
 }
 
 /// Full-width docked VM screen at the top of Setup so guest desktops,
@@ -973,7 +1077,7 @@ fn vm(ui: &mut Ui, cx: &mut Cx<'_>) {
         Token::Dim,
     );
     host::outcome(ui, cx, host::Group::Vm);
-    install(ui, cx, report.state == VmState::Ready && !report.installing);
+    install(ui, cx);
     if take {
         let open = HostRequest::VmScreen(ScreenRequest::Open);
         cx.commands.push(Command::Request(Request::Host(open)));
@@ -1030,7 +1134,7 @@ fn telemetry(ui: &mut Ui, cx: &Cx<'_>, caps: &Capabilities, block_ms: f64) {
 /// The running show: its name, Rename, Save and Save as to the library,
 /// and New show.
 fn running_show(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
-    section(ui, "Show");
+    section(ui, "Running show");
     let online = cx.online;
     let setup = &mut cx.view.setup;
     if let Some(draft) = &mut setup.show_name {
@@ -1186,18 +1290,6 @@ fn library(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     section(ui, "Show library");
     let online = cx.online;
     let library = &mut cx.view.setup.library;
-    if let Some(first) = library.follow_files(cx.files.as_deref_mut(), &mut cx.view.armed) {
-        cx.commands.push(Command::Show(first));
-    }
-    let library = &mut cx.view.setup.library;
-    if online && library.waiting.is_none() {
-        if library.entries.is_none() {
-            cx.commands.push(Command::Show(ShowRequest::List));
-        } else if library.autosaves.is_none() {
-            cx.commands.push(Command::Show(ShowRequest::Autosaves));
-        }
-    }
-    let library = &mut cx.view.setup.library;
     let Some(entries) = &library.entries else {
         let message = if online {
             "Reading the library."
@@ -1257,6 +1349,29 @@ fn library(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     }
     transfer(ui, cx);
     autosaves(ui, cx);
+}
+
+/// Follows an export or import through the operator's files, and asks for
+/// the library and the autosaves, in any section of Setup.
+fn library_ask(cx: &mut Cx<'_>) {
+    // An answer of the dialog (other than Cancel) shows in the library:
+    // the result, the import's progress or its confirmation.
+    if let Some(answered) = (cx.view.setup.library).follow_files(cx.files.as_deref_mut()) {
+        open_section(cx.view, Section::Show);
+        match answered {
+            Answered::Outcome => {}
+            Answered::Import(first) => cx.commands.push(Command::Show(first)),
+            Answered::Confirm => cx.view.armed = Some(Armed::ImportShow),
+        }
+    }
+    let library = &cx.view.setup.library;
+    if cx.online && library.waiting.is_none() {
+        if library.entries.is_none() {
+            cx.commands.push(Command::Show(ShowRequest::List));
+        } else if library.autosaves.is_none() {
+            cx.commands.push(Command::Show(ShowRequest::Autosaves));
+        }
+    }
 }
 
 /// The actions of the library: Load, Rename, Delete and Export of the

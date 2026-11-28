@@ -83,7 +83,11 @@ pub fn controls(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, channel: &Channel) {
     text(ui, "Object", Role::Label, Token::Dim);
     direct_outputs(ui, show, channel);
     if show.renderers.is_empty() {
-        note(ui, "No object renderer: add one in Setup.", Token::Dim);
+        note(
+            ui,
+            "No object renderer: add one in Setup, Control.",
+            Token::Dim,
+        );
         return;
     }
     let id = Id::new(("object", channel.id));

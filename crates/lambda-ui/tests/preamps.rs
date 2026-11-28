@@ -17,6 +17,7 @@ use lambda_protocol::{
     ClockReport, CompensationReport, GainSpan, HighPassRange, HostReport, InputOffset, InputReport,
     PreampOffer, PreampReport,
 };
+use lambda_ui::screens::setup::Section;
 use lambda_ui::{FakeLink, Screen};
 use support::harness::{Harness, Painted, contains, find, in_row, shows};
 use support::{KEYS, KICK, VOX, demo_show};
@@ -336,7 +337,7 @@ fn the_setup_owner_switch_sends_the_owner_list() {
     fake.send_host(report(Some(VALUES)));
     let mut ui = Harness::new(&fake);
     ui.frames(4);
-    let painted = ui.open(Screen::Setup);
+    let painted = ui.open_setup(Section::Audio);
     assert!(shows(&painted, "Preamps") && shows(&painted, "Stage 2"));
     ui.click(find(&painted, "Owner").center());
     ui.frames(2);

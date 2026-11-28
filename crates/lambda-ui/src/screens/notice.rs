@@ -668,7 +668,7 @@ pub fn reason_text(reason: &Reason) -> String {
             format!("Plug-in platform: not qualified at {needed}-frame blocks")
         }
         Limit::RackWindow => format!(
-            "Plug-in rack time: needs {:.3} ms per block, the rack has {:.3} ms. Lower the rack time in Setup, Plug-ins",
+            "Plug-in rack time: needs {:.3} ms per block, the rack has {:.3} ms. Lower the rack time in Setup, Engine, Plug-ins",
             ms(needed),
             ms(available)
         ),
@@ -680,7 +680,7 @@ pub fn reason_text(reason: &Reason) -> String {
             format!("Plug-in VM: needs {needed} VM racks, the VM has {available} ports")
         }
         Limit::PluginCost => format!(
-            "Plug-in CPU: the imported costs need {:.3} ms per block, the rack has {:.3} ms. Use a larger block or fewer plug-ins in this rack, or clear the imported cost in Setup, Plug-ins",
+            "Plug-in CPU: the imported costs need {:.3} ms per block, the rack has {:.3} ms. Use a larger block or fewer plug-ins in this rack, or clear the imported cost in Setup, Engine, Plug-ins",
             ms(needed),
             ms(available)
         ),
@@ -768,7 +768,7 @@ impl NoticeText {
                         "The upload stopped for too long and was dropped. Send it again."
                     }
                     Failure::ViewOnly => {
-                        "This client may only view. A client with full control can change its access in Setup, Remote clients."
+                        "This client may only view. A client with full control can change its access in Setup, Clients."
                     }
                     Failure::MixOnly => {
                         "This client may change only the sends into its mix and the mix's fader and mute."
@@ -1167,7 +1167,7 @@ fn subsystem_notices(report: &HostReport, show: Option<&Show>, notices: &mut Vec
                     Some(format!("{name} stopped: {why}."))
                 }
                 lambda_protocol::DriverState::Changed => Some(format!(
-                    "{name} changed on disk: turn it on again in Setup."
+                    "{name} changed on disk: turn it on again in Setup, Audio."
                 )),
                 _ => None,
             }
@@ -1176,7 +1176,7 @@ fn subsystem_notices(report: &HostReport, show: Option<&Show>, notices: &mut Vec
     if let Some(first) = driver_issues.first() {
         let extra = match driver_issues.len() - 1 {
             0 => String::new(),
-            n => format!(" (+{n} more in Setup)"),
+            n => format!(" (+{n} more in Setup, Audio)"),
         };
         notices.push(HostNotice {
             level: NoticeLevel::Warn,
@@ -1195,7 +1195,7 @@ fn subsystem_notices(report: &HostReport, show: Option<&Show>, notices: &mut Vec
         let last = first.last_error.as_deref().unwrap_or("unknown");
         let extra = match renderer_errors.len() - 1 {
             0 => String::new(),
-            n => format!(" (+{n} more in Setup)"),
+            n => format!(" (+{n} more in Setup, Control)"),
         };
         notices.push(HostNotice {
             level: NoticeLevel::Warn,
@@ -1213,7 +1213,7 @@ fn vm_notice(vm: &lambda_protocol::VmReport) -> Option<HostNotice> {
             level: NoticeLevel::Fault,
             title: "Windows VM",
             message:
-                "The Windows VM failed. VM plug-ins pass dry audio until you restart it in Setup."
+                "The Windows VM failed. VM plug-ins pass dry audio until you restart it in Setup, Engine."
                     .to_owned(),
             actions: Vec::new(),
         });
@@ -1234,7 +1234,7 @@ fn vm_notice(vm: &lambda_protocol::VmReport) -> Option<HostNotice> {
             level: NoticeLevel::Warn,
             title: "Windows VM",
             message: format!(
-                "VM port{} {} dead. Restart the VM in Setup to free them.",
+                "VM port{} {} dead. Restart the VM in Setup, Engine to free them.",
                 if ports.len() == 1 { "" } else { "s" },
                 ports.join(", ")
             ),

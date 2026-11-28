@@ -19,12 +19,11 @@ use egui::Ui;
 use lambda_model::{Edit, IoChannel, Preamp, PreampId, PreampTarget, Show};
 use lambda_protocol::{DriverReport, HostChange, HostReport, OfferFault, PreampReport};
 
-use super::LABEL;
 use super::host::{Group, outcome, send};
 use crate::app::Cx;
 use crate::screens::patch::{active_backend, io_label, port_label, port_names};
 use crate::screens::preamp::{driver_why, target_name};
-use crate::theme::widgets::{action, cell, list_row, note, picker, text, toggle};
+use crate::theme::widgets::{action, list_row, note, picker, section, text, toggle};
 use crate::theme::{LINE, Role, Token, space};
 
 /// The width of the link picker.
@@ -98,8 +97,7 @@ pub(super) fn list(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     if reports.is_empty() && unknown.is_empty() && bad.is_empty() {
         return;
     }
-    ui.add_space(space::S8);
-    text(ui, "Preamps", Role::Title, Token::Text);
+    section(ui, "Preamps");
     let owners = cx
         .mirror
         .host_settings()
@@ -126,7 +124,6 @@ pub(super) fn list(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         });
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = space::S8;
-            cell(ui, "", LABEL, Role::Body, Token::Dim);
             if action(ui, "Remove from show", cx.online, false).clicked() {
                 cx.transact(vec![Edit::RemovePreamp(preamp.id)]);
             }
@@ -199,7 +196,6 @@ fn target_rows(
     let preamp = show.preamp_for(&report.target);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S8;
-        cell(ui, "", LABEL, Role::Body, Token::Dim);
         if let Some(owners) = owners {
             let owned = owners.contains(&report.target);
             if toggle(ui, "Owner", cx.online, owned, Token::Text, None)
@@ -331,7 +327,6 @@ fn link_rows(
     let open = cx.view.setup.preamps.link == Some(preamp.id);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S8;
-        cell(ui, "", LABEL, Role::Body, Token::Dim);
         text(ui, "Feeds", Role::Body, Token::Dim);
         let (value, token) = if preamp.link.is_empty() {
             ("Not linked".to_owned(), Token::Dim)

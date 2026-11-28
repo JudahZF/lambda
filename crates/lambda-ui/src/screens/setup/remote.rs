@@ -1,5 +1,5 @@
 //! "Remote clients" on the Setup screen: the engine's paired clients, a
-//! pairing code for a new one, and the surface lock.
+//! pairing code for a new one.
 //!
 //! The section opens on "Show remote clients": only then does it read the
 //! list (`ClientsRequest::List`), and again every 10 s while it is open.
@@ -17,7 +17,7 @@ use lambda_protocol::{Access, ClientsRequest, HostRequest, PairedClient, PairedI
 
 use super::host::{Group, outcome, send_request};
 use crate::app::{Command, Cx};
-use crate::screens::access::{lock_section, pick_access, refused, words};
+use crate::screens::access::{pick_access, refused, words};
 use crate::theme::widgets::{action, note, section, text, two_step};
 use crate::theme::{Role, Token, space};
 
@@ -72,8 +72,8 @@ const fn ms(now: f64) -> u64 {
 }
 
 /// The section: closed, Show remote clients; open, each client with its
-/// own access picker and Apply, then a code for a new client. Then the
-/// surface lock. Only full access sees the paired clients.
+/// own access picker and Apply, then a code for a new client. Only full
+/// access sees the paired clients.
 pub(super) fn list(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     section(ui, "Remote clients");
     let list = Request::Host(HostRequest::Clients(ClientsRequest::List));
@@ -84,7 +84,7 @@ pub(super) fn list(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     } else {
         "Show remote clients"
     };
-    if action(ui, label, denied.is_none(), view.open)
+    if action(ui, label, denied.is_none(), false)
         .on_hover_text("The clients paired with this engine and what each may change")
         .on_disabled_hover_text(denied.as_deref().unwrap_or_default())
         .clicked()
@@ -95,7 +95,6 @@ pub(super) fn list(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     if view.open && denied.is_none() {
         clients(ui, cx, show, list);
     }
-    lock_section(ui, &mut cx.view.surface);
 }
 
 /// The open list: each client, then a code for a new client.

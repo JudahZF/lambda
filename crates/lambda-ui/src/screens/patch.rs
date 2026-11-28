@@ -434,7 +434,7 @@ fn backend_line(ui: &mut Ui, cx: &Cx<'_>, show: &Show) {
         }
         None => note(
             ui,
-            "The engine has no I/O for the show's clock source. Choose a clock source on Setup.",
+            "The engine has no I/O for the show's clock source. Choose a clock source in Setup, Audio.",
             Token::Warn,
         ),
     }
@@ -1064,7 +1064,7 @@ fn receives(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     if !matches!(show.clock, ClockSource::Aes67 { .. }) {
         note(
             ui,
-            "The AES67 streams run only with the AES67 clock. Choose it on Setup.",
+            "The AES67 streams run only with the AES67 clock. Choose it in Setup, Audio.",
             Token::Warn,
         );
     }

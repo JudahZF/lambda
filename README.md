@@ -26,7 +26,7 @@ through the control protocol. The repository was spelled `lamda` until
   A3), the host's AES67 I/O on Linux (phase A4) and the UI (A5: receives,
   sends and the receive delay on the Patch screen, the AES67 clock and PTP
   state on Setup) are done. The AES67 interface and the PTP master settings
-  are on Setup → Network audio and on the command line. The checks with
+  are on Setup → Audio → Network audio and on the command line. The checks with
   real devices (A6) are not done.
 - [Faults and console features plan](plans/2026-11-13-lambda-faults-and-console-features-plan.html)
  : the known plug-in and
@@ -204,7 +204,7 @@ runs (not measured).
 
 A show can also use more Core Audio devices at the same time, for example
 an interface, the built-in microphone and a loopback device. The show's
-device is the clock. Turn the others on in Setup, "Audio and I/O", "More
+device is the clock. Turn the others on in Setup, Audio, "Audio and I/O", "More
 devices" (a host setting, `HostChange::Devices`). Core Audio joins them to
 the clock device and keeps them in time with it. Their channels come after
 the clock device's channels, in the order in which you turned them on, and
@@ -294,7 +294,7 @@ pair on the Connect screen as in the desktop: connect without a code, read
 the code at the engine (`lambda-engine pair` on a service), enter it and
 connect again. Such a code pairs a client that only views; for more, make
 the code first with `lambda-engine pair --mix BUS` (a monitor mix) or
-`pair` (full control), or in Setup, Remote clients
+`pair` (full control), or in Setup, Clients, Remote clients
 ([docs/remote-control.md](docs/remote-control.md), "Client access"). The
 browser keeps its token in `localStorage`. To work on the
 client on loopback only (no DNS-SD, no other interface), use the
@@ -351,7 +351,7 @@ nix develop -c cargo run -p lambda-engine-bin -- plugins check DIR --report repo
   block times of a `plugins check` JSON report of this machine as imported
   plug-in costs; `--plugin-costs-force REPORT` takes a report of another
   machine and marks its costs foreign). `serve` prints the qualification
-  table, the count of imported and learned costs and the plug-in notes. The Setup screen, "Plug-ins", changes the rack
+  table, the count of imported and learned costs and the plug-in notes. The Setup screen, Engine, "Plug-ins", changes the rack
   time of each row and the worker cap too, and "Reset to measured values"
   puts the default rows back; both write the same plug-in settings file.
   The host saves these options in
@@ -371,7 +371,7 @@ nix develop -c cargo run -p lambda-engine-bin -- plugins check DIR --report repo
 - `--fake-preamps N` (on `serve` and the desktop) is a development option:
   N fake remote preamps with Phonon's ranges on the first N inputs, so
   the preamp controls can be tried with no hardware (not saved). Make the
-  engine the owner on Setup → "Audio and I/O" → Preamps, and add each
+  engine the owner on Setup → Audio → Preamps, and add each
   preamp to the show there.
 - `serve --phonon-draft on` is a development option: on the Tunnel clock,
   the host controls Phonon preamps over the Tunnel product channel with
@@ -383,7 +383,7 @@ nix develop -c cargo run -p lambda-engine-bin -- plugins check DIR --report repo
   ([docs/preamp-drivers.md](docs/preamp-drivers.md)). A driver is a
   package folder in `<data directory>/preamp-drivers/<name>/`: its
   `driver.json` and its program. The host finds a new folder within 2 s.
-  A driver is off until the operator turns it on in Setup, "Preamp
+  A driver is off until the operator turns it on in Setup, Audio, "Preamp
   drivers", and it runs only while its files are as they were then. A
   driver is a program with the engine's rights: install only drivers that
   you trust. `tools/preamp-driver-example` is an example to install and
@@ -424,12 +424,12 @@ native VST3 bundles in `~/.vst3` of the engine's user (on the appliance,
 `/var/lib/lambda/.vst3`), or in a folder of `VST3_PATH`. Run Windows
 installers in the engine's Wine prefix, `<data directory>/plugins/wine`:
 `WINEPREFIX=/var/lib/lambda/plugins/wine $SUPERPOSITION_WINE setup.exe` as
-the engine's user. Then press Setup → Plug-ins → Scan again (or restart
+the engine's user. Then press Setup → Engine → Plug-ins → Scan again (or restart
 the engine, which scans at start). Running racks keep playing during the
 scan. Licence managers such as iLok may not run under Wine.
 
 On an appliance with the Windows plug-in VM (`services.lambda-engine.pluginVm`),
-Windows plug-ins that are installed in the VM run there. Setup → Windows VM
+Windows plug-ins that are installed in the VM run there. Setup → Engine → Windows VM
 shows the VM's state, restarts and resets it, and shows its screen. To
 install a plug-in or a licence manager, drop its installer on the Setup
 screen of a client: it runs on the VM screen.
@@ -450,7 +450,7 @@ scanner process, so a plug-in can show a licence window or contact its
 licence service at that time. The engine needs Superposition's helpers:
 build them and point `LAMBDA_PLUGIN_HELPERS` at them, or put them beside
 the binary. Without them the engine scans nothing and blames no plug-in,
-and Setup, Plug-ins says why. There is no app bundle yet.
+and Setup, Engine, Plug-ins says why. There is no app bundle yet.
 
 ```sh
 nix build .#plugin-helpers -o result-helpers
@@ -496,7 +496,7 @@ plug-in that runs alone in a rack gets a learned cost from the running
 engine after 20 000 blocks: the lowest of the last 5 sessions. It is
 advisory: it never refuses a show, and the plug-in page warns when the
 rack needs more than its window with it. A plug-in with no cost is
-admitted; the plug-in page says "not measured". Setup, "Plug-ins", lists
+admitted; the plug-in page says "not measured". Setup, Engine, "Plug-ins", lists
 the stored costs and clears them. The page also shows the rack's time for
 a block as a part of its window, and warns above 70 %.
 
@@ -512,7 +512,7 @@ template (HP/LP, gate, 4-band EQ and compressor; only the EQ is in, flat),
 four monitor auxes, and a reverb and a delay return. The channel faders
 start at off: raise the fader of channel 1 and input 1 plays on outputs 1
 and 2. Use the desktop UI, or a remote UI,
-to build the show. Setup → New show makes a new show from one of four
+to build the show. Setup → Show → New show makes a new show from one of four
 starters (Empty, Main only, Front of house, Monitors). To use the
 Tunnel clock, set the Tunnel interfaces, select Tunnel as the show's clock
 source, and adopt the engine into a Tunnel system.
@@ -589,7 +589,7 @@ state. Back it up with care: it contains credentials. Two engines on one
 machine need separate data directories and separate ports. A running show
 that does not load at a start does not stop the engine: it moves to
 `shows/damaged/`, the newest autosave that loads runs (else a new show),
-and the UI says so until an operator dismisses it. Setup → Show library
+and the UI says so until an operator dismisses it. Setup → Show → Show library
 exports a stored show to a file and imports one, also in the web client.
 [Architecture section 8.6](docs/architecture.md#86-data-directory) lists the
 layout.
@@ -724,7 +724,7 @@ Verified by tests on Linux (x86_64):
   phone. Not built: a drag to reorder cues (Up, Down and Move to… do it),
   an undo of a capture.
 - Object positions to a renderer (package E2): the show names object
-  renderers (ADM-OSC v1.0, an IP address and port; Setup, "Object
+  renderers (ADM-OSC v1.0, an IP address and port; Setup, Control, "Object
   renderers"), and a channel names one object of one renderer (its strip
   page: direct output, renderer, object number, the position pad and the
   distance). The host sends each object's position as `/adm/obj/<n>/aed`
@@ -772,7 +772,7 @@ Verified by tests on Linux (x86_64):
   Each start runs a hashed copy of the package, and the host lists, reads
   and hashes packages on a worker, not on its control thread. A driver
   preamp is linked to the engine inputs that it feeds on Setup,
-  "Preamps". An independent review found 12 defects and the documents
+  Audio, "Preamps". An independent review found 12 defects and the documents
   phase 3 gaps; all 15 are fixed, each with a test. Checked
   on Linux with the example driver (`tools/preamp-driver-example`, one
   simulated box in the shape of an Allen & Heath DT): each driver rule as
@@ -876,7 +876,7 @@ Verified by tests on Linux (x86_64):
   A/B for a channel with a B patch), Flip (the sends of the selected mix
   on the faders), banks and layers, the LCD, the two-digit and timecode
   displays, meters, scenes on the transport keys, soft keys on F1 to F8,
-  the device query and the Logic Control handshake. Setup → "Mackie
+  the device query and the Logic Control handshake. Setup → Control → "Mackie
   Control surface" sets the units, their order and ports, and Rec. HUI is
   not supported.
 - All 128 Tunnel inputs and outputs in a simulated system at 96 kHz, at

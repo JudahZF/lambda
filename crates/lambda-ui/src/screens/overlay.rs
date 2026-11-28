@@ -576,7 +576,7 @@ fn plugin_browser(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -
         _ if plugins_unavailable(cx).is_some() => {
             note(
                 ui,
-                "Plug-ins do not run: the helper programs are missing. Setup, Plug-ins says \
+                "Plug-ins do not run: the helper programs are missing. Setup, Engine, Plug-ins says \
                  what to do.",
                 Token::Warn,
             );

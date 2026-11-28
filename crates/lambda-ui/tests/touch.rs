@@ -7,6 +7,7 @@ mod support;
 use egui::{Event, Pos2, TouchDeviceId, TouchId, TouchPhase, Vec2};
 use lambda_model::{Ramp, RecallScope, SceneId, StripRef};
 use lambda_protocol::{DspTime, EngineMessage, Telemetry};
+use lambda_ui::screens::setup::Section;
 use lambda_ui::{FakeLink, Screen, TouchMode};
 use support::harness::{Harness, Painted, shows};
 use support::{KEYS, MON, VOX, demo_show};
@@ -519,7 +520,7 @@ type Step = (
 );
 
 /// The places of the walk, with the gang and the channel of the popovers.
-fn steps(gang: lambda_model::GangId, kick: lambda_model::ChannelId) -> [Step; 16] {
+fn steps(gang: lambda_model::GangId, kick: lambda_model::ChannelId) -> [Step; 20] {
     use lambda_ui::Overlay;
     use lambda_ui::screens::patch::PatchMode;
     [
@@ -559,7 +560,33 @@ fn steps(gang: lambda_model::GangId, kick: lambda_model::ChannelId) -> [Step; 16
         }),
         ("scenes", Screen::Scenes, Scroll::Both, None, &|_| {}),
         ("recorder", Screen::Recorder, Scroll::Down, None, &|_| {}),
-        ("setup", Screen::Setup, Scroll::Both, None, &|_| {}),
+        ("setup show", Screen::Setup, Scroll::Down, None, &|view| {
+            view.setup.section = Section::Show;
+        }),
+        ("setup audio", Screen::Setup, Scroll::Down, None, &|view| {
+            view.setup.section = Section::Audio;
+        }),
+        (
+            "setup control",
+            Screen::Setup,
+            Scroll::Down,
+            None,
+            &|view| {
+                view.setup.section = Section::Control;
+            },
+        ),
+        ("setup engine", Screen::Setup, Scroll::Down, None, &|view| {
+            view.setup.section = Section::Engine;
+        }),
+        (
+            "setup clients",
+            Screen::Setup,
+            Scroll::Down,
+            None,
+            &|view| {
+                view.setup.section = Section::Clients;
+            },
+        ),
         (
             "monitor",
             Screen::Mixer,
@@ -599,8 +626,8 @@ fn steps(gang: lambda_model::GangId, kick: lambda_model::ChannelId) -> [Step; 16
 /// its layer rail,
 /// and with a typed level open (its Reset); the strip page with an EQ and
 /// with a compressor; Meters; the Patch list, matrix (with the Play and
-/// Rec groups) and routing; Scenes; the Recorder with files; Setup with
-/// the remote clients open; the Monitor, automixer, gang and preamp
+/// Rec groups) and routing; Scenes; the Recorder with files; each Setup
+/// section, with the remote clients open; the Monitor, automixer, gang and preamp
 /// popovers; and a Mix client's personal mix.
 #[test]
 fn show_time_controls_are_touch_size_on_a_tablet_and_a_phone() {
@@ -633,7 +660,7 @@ fn show_time_controls_are_touch_size_on_a_tablet_and_a_phone() {
             if place == "mixer" {
                 base = controls(&ui);
             }
-            if place == "setup"
+            if place == "setup clients"
                 && let Some(line) = (painted.iter()).find(|line| line.text == "Show remote clients")
                 && line.rect.right() <= size.x
             {
@@ -695,9 +722,7 @@ fn show_time_controls_are_touch_size_on_a_tablet_and_a_phone() {
 fn the_display_scale_of_setup_zooms_the_ui() {
     let fake = preamp_fake();
     let mut ui = Harness::new(&fake);
-    // Tall, so the foot of Setup's first column shows without a scroll.
-    ui.size = Vec2::new(1600.0, 2400.0);
-    ui.open(Screen::Setup);
+    ui.open_setup(Section::Clients);
     ui.click_text("150 %");
     assert_eq!(ui.app.display_scale(), lambda_ui::DisplayScale::X150);
     assert!((ui.ctx.pixels_per_point() - 1.5).abs() < f32::EPSILON);

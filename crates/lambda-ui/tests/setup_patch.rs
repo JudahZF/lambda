@@ -7,10 +7,12 @@ mod support;
 use egui::Pos2;
 use lambda_model::{
     Bus, BusId, BusPreset, BusProfile, Change, Channel, ChannelId, ClockSource, Edit, InputPatch,
-    IoChannel, SampleRate, Show, ShowId, SourceSide, Width,
+    IoChannel, MidiChannel, MidiMessage, MidiPattern, SampleRate, Show, ShowId, SourceSide, U7,
+    Width,
 };
 use lambda_protocol::{Backend, BackendKind, ExtraDevice, HostChange, HostRequest, RackPlatform};
 use lambda_ui::fake::LOCAL_DEVICE;
+use lambda_ui::screens::setup::Section;
 use lambda_ui::{FakeLink, Screen};
 use support::harness::{Harness, Painted, contains, find, shows};
 use uuid::Uuid;
@@ -59,19 +61,21 @@ fn setup_sends_a_host_change_for_a_changed_setting() {
     let fake = FakeLink::new(local_show());
     let mut ui = Harness::new(&fake);
     ui.frames(4);
-    let painted = ui.open(Screen::Setup);
+    ui.open(Screen::Setup);
     ui.frames(4);
     assert_eq!(fake.host_requests(), [HostRequest::Read], "one read");
-    for words in [
-        "Audio and I/O",
-        "MIDI inputs",
-        "X-Touch",
-        "MIDI outputs",
-        "Lamps",
-        "Network audio",
-        "Scan again",
+    for (section, words) in [
+        (Section::Audio, &["Audio and I/O", "Network audio"][..]),
+        (Section::Engine, &["Scan again"]),
+        (
+            Section::Control,
+            &["MIDI inputs", "X-Touch", "MIDI outputs", "Lamps"],
+        ),
     ] {
-        assert!(contains(&painted, words), "Setup lacks {words:?}");
+        let painted = ui.open_setup(section);
+        for words in words {
+            assert!(contains(&painted, words), "Setup lacks {words:?}");
+        }
     }
     let painted = ui.frames(1);
     let row = find(&painted, "X-Touch");
@@ -100,7 +104,7 @@ fn a_rate_change_asks_first() {
     let fake = FakeLink::new(local_show());
     let mut ui = Harness::new(&fake);
     ui.frames(4);
-    ui.open(Screen::Setup);
+    ui.open_setup(Section::Audio);
     let painted = ui.click_text("Use 96 kHz");
     assert_eq!(fake.show().rate, SampleRate::Hz48000, "one click asks");
     assert!(contains(
@@ -502,7 +506,7 @@ fn more_devices_append_in_order_and_ask_first() {
     fake.set_host_settings(settings);
     let mut ui = Harness::new(&fake);
     ui.frames(4);
-    ui.open(Screen::Setup);
+    ui.open_setup(Section::Audio);
     let painted = ui.frames(2);
     for words in [
         "More devices",
@@ -527,7 +531,12 @@ fn more_devices_append_in_order_and_ask_first() {
     let below = find(&painted, "More devices");
     let apply = painted
         .iter()
-        .filter(|line| line.text == "Apply" && line.rect.top() > below.top())
+        // In the same column: another group's Apply may stand beside it.
+        .filter(|line| {
+            line.text == "Apply"
+                && line.rect.top() > below.top()
+                && (line.rect.left() - below.left()).abs() < 40.0
+        })
         .min_by(|a, b| a.rect.top().total_cmp(&b.rect.top()))
         .expect("the Apply of the devices")
         .rect
@@ -603,7 +612,7 @@ fn the_rack_times_show_and_an_edit_sends_the_change() {
     let fake = FakeLink::new(local_show());
     let mut ui = Harness::new(&fake);
     ui.frames(4);
-    ui.open(Screen::Setup);
+    ui.open_setup(Section::Engine);
     let painted = ui.frames(2);
     for words in [
         "Native, 64 frames",
@@ -625,7 +634,12 @@ fn the_rack_times_show_and_an_edit_sends_the_change() {
     let below = find(&painted, "Native, 128 frames");
     let apply = painted
         .iter()
-        .filter(|line| line.text == "Apply" && line.rect.top() > below.top())
+        // In the same column: another group's Apply may stand beside it.
+        .filter(|line| {
+            line.text == "Apply"
+                && line.rect.top() > below.top()
+                && (line.rect.left() - below.left()).abs() < 40.0
+        })
         .min_by(|a, b| a.rect.top().total_cmp(&b.rect.top()))
         .expect("the Apply of the plug-in limits")
         .rect
@@ -670,7 +684,7 @@ fn a_cut_mackie_port_row_has_one_hover() {
     fake.set_host_settings(settings);
     let mut ui = Harness::new(&fake);
     ui.frames(4);
-    ui.open(Screen::Setup);
+    ui.open_setup(Section::Control);
     let painted = ui.click_text("Edit");
     let why = "Another unit of the surface uses this port.";
     assert!(
@@ -730,7 +744,7 @@ fn esc_disarms_start_revoke_and_automix_remove() {
         "Start"
     );
 
-    ui.open(Screen::Setup);
+    ui.open_setup(Section::Clients);
     ui.click_text("Show remote clients");
     let painted = ui.click_text("Revoke");
     assert!(contains(&painted, "Confirm revoke"));
@@ -756,4 +770,65 @@ fn esc_disarms_start_revoke_and_automix_remove() {
     let painted = ui.frames(2);
     assert!(shows(&painted, "Remove group"), "Automix");
     assert!(!contains(&painted, "Confirm remove"), "Automix");
+}
+
+/// Setup shows one section at a time, so a click on another section in the
+/// picker ends what waits for a second click (an arm, a picked clock
+/// source), which would wait out of sight, and stops MIDI learn (its form
+/// no longer shows), also for a message in the frame of the click.
+#[test]
+fn a_new_section_disarms_its_confirmation_and_stops_learn() {
+    let fake = FakeLink::new(support::demo_show());
+    let mut ui = Harness::new(&fake);
+    ui.frames(4);
+    ui.open_setup(Section::Engine);
+    let painted = ui.click_text("Restart the engine");
+    assert!(shows(&painted, "Confirm restart"));
+    ui.click_text("Show");
+    let painted = ui.click_text("Engine");
+    assert!(shows(&painted, "Restart the engine"));
+    assert!(!contains(&painted, "Confirm restart"), "the arm went");
+    // "Measure again" too, with no budget notice to show it.
+    let painted = ui.click_text("Measure again");
+    assert!(shows(&painted, "Confirm measure"));
+    ui.click_text("Show");
+    let painted = ui.click_text("Engine");
+    assert!(
+        !contains(&painted, "Confirm measure"),
+        "the measure arm went"
+    );
+
+    // A picked clock source waits for Switch on its own, not as an arm.
+    ui.click_text("Audio");
+    let painted = ui.click_text("fake-device");
+    assert!(contains(&painted, "Audio stops while the engine restarts"));
+    ui.click_text("Show");
+    let painted = ui.click_text("Audio");
+    assert!(
+        !contains(&painted, "Audio stops while the engine restarts"),
+        "the pick went"
+    );
+
+    ui.click_text("Control");
+    ui.click_text("Fader");
+    ui.click_text("Learn");
+    assert!(ui.app.view_mut().setup.learning);
+    // A MIDI message in the frame of the click on Audio binds nothing.
+    let audio = find(&ui.frames(1), "Audio").center();
+    let button = |pressed| egui::Event::PointerButton {
+        pos: audio,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    ui.frame(vec![egui::Event::PointerMoved(audio)]);
+    ui.frame(vec![button(true)]);
+    fake.send_midi(MidiPattern {
+        channel: MidiChannel::new(0).expect("channel 1"),
+        message: MidiMessage::ControlChange(U7::new(7).expect("a CC number")),
+    });
+    ui.frame(vec![button(false)]);
+    ui.frames(2);
+    assert!(!ui.app.view_mut().setup.learning, "learn stopped");
+    assert!(fake.show().midi.0.is_empty(), "nothing bound");
 }

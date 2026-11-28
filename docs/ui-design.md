@@ -215,14 +215,14 @@ States read from across a dark room, in words or shape and colour:
   text and border; while it waits for its second click, the fault fill).
   The two-step confirmation keeps the look of the action it confirms.
 
-The mode (`TouchMode`, Setup, first column, "Touch mode"): Auto (the
+The mode (`TouchMode`, Setup, Clients, "Touch mode"): Auto (the
 default) turns touch sizes on at the first touch of this client, and the
 web client on a touch device (`navigator.maxTouchPoints`) starts with
 them; On and Off fix it. The choice is kept for the client: the desktop
 app in `ui-touch-mode` in its data directory, the web client in the
 browser's `localStorage`. With a mouse and no touch, nothing changes.
 
-The display scale (`DisplayScale`, Setup, first column, "Display scale"):
+The display scale (`DisplayScale`, Setup, Clients, "Display scale"):
 100 % (the default), 120 %, 150 % or 200 %. It is the zoom of the egui
 context, so the text and every control grow together, and the layout has
 the window's size divided by the scale. It does not change the touch mode:
@@ -420,7 +420,7 @@ same ones. A key has a label, an optional colour and one action:
   live, as the scene action and the Mackie key do, and is off (disabled)
   while the virtual soundcheck is on.
 - Lock: the surface lock of this UI (§3.3, "Access and lock"), with the
-  PIN set in Setup, if any. `On` while locked; a hardware surface ignores
+  PIN set in Setup, Clients, if any. `On` while locked; a hardware surface ignores
   it.
 
 The soft key bar sits over the name bar on every screen, while the show
@@ -2175,18 +2175,34 @@ goniometer of the selected tap while the Meters screen shows it
 
 ## 6. Setup
 
-Four sections in columns, in a view that scrolls down only: four columns
-where they fit, two on a tablet (Engine over Show, MIDI over Network),
-and on a phone one section at a time under a row of section names
-(Engine, Show, MIDI, Network). The first: the engine status,
-with the engine settings (name, workers, budget, and Apply), DSP time,
-the backends, (on a host with one) the Windows VM, and Remote clients
-with the surface lock (below; each client is two lines and "Change…"
-opens its access picker, so the list stays short). The second:
-the show, the show library, "Audio and I/O", OSC and Object renderers. The third: the MIDI
-map, the new binding, the MIDI inputs, the MIDI outputs and the Mackie
-Control surface. The fourth:
-network audio, plug-ins, the preamp drivers and the session.
+Five sections, one at a time on every width, under a row of section
+names (Show, Audio, Control, Engine, Clients), in a view that scrolls
+down only. A section's groups stand side by side across the full width,
+as many columns as fit (each at least 420 px); the rest stack in order,
+and a phone has one column. The groups, in order:
+
+- Show (the default): the running show; the show library with the
+  autosaves.
+- Audio: "Audio and I/O" with the preamps; the preamp drivers and
+  network audio.
+- Control: the MIDI map and the new binding; the MIDI inputs, the MIDI
+  outputs and the Mackie Control surface; OSC and Object renderers.
+- Engine: the engine settings (where the costs come from, name, workers,
+  budget, and Apply), the admitted load and the session; plug-ins and
+  (on a host with one) the Windows VM; Status: what the engine reports
+  (kind, rates, block, latency), DSP time and the backends.
+- Clients: touch mode, display scale and the surface lock of this
+  client; Remote clients (each client is two lines and "Change…" opens
+  its access picker, so the list stays short).
+
+The DSP budget notice's "Setup" opens Engine. A change of section ends
+what waits for a second click there (a confirmation, except "Measure
+again" from the budget notice when Engine opens; Revoke; a picked clock
+source; an import with a conflict), and MIDI learn stops while another
+section shows. A drop of a VM installer and an export or import of a
+show file work in every section. An accepted installer drop opens
+Engine; each answer of the file dialog, other than Cancel, opens Show,
+where its result, progress or confirmation shows.
 
 A MIDI map row says what the binding does in words: "Ch 1  CC 7 → Kick
 fader", "Ch 1  CC 20 → toggle bypass, Compressor on Vox insert 2", "Ch 1
@@ -2209,7 +2225,7 @@ to on" and "Set to off"; the source, a send tap and solo have "Set to"
 each value. Learn then binds the next message, or
 Add binding the message entered by hand.
 
-The Show card has the running show's name, Rename, Save, "Save as…" and
+The "Running show" card has the running show's name, Rename, Save, "Save as…" and
 "New show…". New show asks for a name and one of the four starters, each
 with one line of what it holds, and Create needs a second click: the new
 show replaces the running show. The library lists the stored shows; for
@@ -2323,7 +2339,7 @@ after it. With none: "None stored: admission does not count plug-in
 CPU." One line of help: an imported cost can refuse a show, and clearing
 one starts a new session; a learned cost only warns.
 
-Preamp drivers (`screens/setup/drivers.rs`) follow: each installed driver
+Preamp drivers (`screens/setup/drivers.rs`), in Audio under the preamps: each installed driver
 of the host report with its title, then its name and version (`ah-dt
 0.1.0`), a state with a dot (Off, Starting, Running, Stopped, "Cannot run")
 and its action. Above the list, one dim line: "A driver is a program that
@@ -2355,12 +2371,12 @@ installed. To install one, copy its folder into <data
 directory>/preamp-drivers/." Plug-ins shows the host report's
 `plugins` line above "Scan again" in warn when plug-ins do not run (the
 helper programs are missing), and the plug-in browser of the FX picker
-says so in one line in place of its list. The engine status has "Costs":
+says so in one line in place of its list. The engine settings have "Costs":
 "Estimated costs" or "Measured on this machine", and "Measure again"
 (`HostRequest::MeasureCosts`), which needs a second click ("Confirm
-measure"), as "Restart the engine", with the note "Measures how long each
-block of processing takes on this machine. Audio stops for some seconds.
-Close other heavy apps first."; the row says "Measuring on this
+measure"), as "Restart the engine"; while it is armed, the warn note
+"Measures how long each block of processing takes on this machine. Audio
+stops for some seconds. Close other heavy apps first." shows; the row says "Measuring on this
 machine…" until the new session, and a refusal gives its reason. The
 session has "Restart the engine". A
 change that starts a new session (workers, budget, a new rate, the block
@@ -2369,12 +2385,12 @@ click and says that audio stops for a moment; Esc cancels. Under each
 group, the host's answer: "Saved.", or "Not saved" with the reason.
 
 On a host with a Windows plug-in VM (`HostReport::vm`), "Windows VM"
-follows the engine status: the state (Off, Starting, Ready, Failed), the
+follows Plug-ins in Engine: the state (Off, Starting, Ready, Failed), the
 live ports (with dead port numbers when any), and a line each for a
 needed update and a running installer.
 "Restart VM" goes at once; "Reset VM" needs a second click and says that
 the plug-ins and licences on C: are deleted. "Show screen" docks the VM
-screen full-width above the Setup columns, as the plug-in page docks a
+screen full-width above the Engine section, as the plug-in page docks a
 streamed editor (section 5, "Plug-in editor"): the same picture,
 pointer, wheel and keys, with the positions in screen pixels. The client
 that shows the screen holds it; another client sees the picture and

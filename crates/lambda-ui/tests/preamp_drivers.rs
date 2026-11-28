@@ -14,6 +14,7 @@ use lambda_protocol::{
     BadOffer, ClockReport, DriverReport, DriverSettings, DriverState, DriverValue, GainSpan,
     HostChange, HostReport, HostRequest, InputReport, OfferFault, PreampOffer, PreampReport,
 };
+use lambda_ui::screens::setup::Section;
 use lambda_ui::{FakeLink, Screen};
 use support::harness::{Harness, Painted, contains, find, in_row, last_edits, shows};
 use support::{KICK, VOX, demo_show};
@@ -140,16 +141,14 @@ fn dt_preamp(id: PreampId, input: u16, link: Vec<IoChannel>) -> Preamp {
     }
 }
 
-/// Opens Setup with the host settings read, and no plug-in limits, so
-/// that the driver list is on the screen.
+/// Opens the Audio section of Setup with the host settings read.
 fn open_setup(fake: &FakeLink, drivers: Vec<DriverSettings>) -> (Harness, Vec<Painted>) {
     let mut settings = fake.host_settings();
-    settings.plugins = None;
     settings.drivers = drivers;
     fake.set_host_settings(settings);
     let mut ui = Harness::new(fake);
     ui.frames(4);
-    let painted = ui.open(Screen::Setup);
+    let painted = ui.open_setup(Section::Audio);
     (ui, painted)
 }
 
@@ -209,7 +208,8 @@ fn the_driver_list_draws_each_state_with_its_words_and_actions() {
         on: Some(lambda_protocol::PackageHash([1; 32])),
         values: Vec::new(),
     };
-    let (mut ui, painted) = open_setup(&fake, vec![stopped]);
+    let (mut ui, _) = open_setup(&fake, vec![stopped]);
+    let painted = ui.scroll_to("Preamp drivers");
     assert!(shows(&painted, "Preamp drivers"));
     assert!(shows(
         &painted,
