@@ -1,7 +1,8 @@
 //! Effect views on the strip page: every curve view draws for every kind
 //! of its family, handles and faders send only their parameters, the
 //! drawn curves are the kernel's, meters move the detector dot, and a
-//! view subscribes to its meters only while it shows.
+//! view subscribes to its meters only while it shows. Faces and displays
+//! fit every screen, read their live meters, and rest when disabled.
 
 mod support;
 
@@ -16,7 +17,7 @@ use lambda_protocol::{
 };
 use lambda_ui::screens::fx::{self, dynamics, eq};
 use lambda_ui::{FakeLink, LinkState, Screen};
-use support::harness::{Harness, contains};
+use support::harness::{Harness, contains, shows};
 use support::{KEYS, VOX, demo_show};
 
 /// The FX of the tests, in Vox's first insert (mono) or Keys' (stereo).
@@ -873,7 +874,7 @@ fn a_delay_repeat_drag_sets_the_feedback() {
 /// description that names its values, as the controls read them.
 #[test]
 fn each_display_names_its_values() {
-    let cases: [(FxKind, &[&str]); 7] = [
+    let cases: [(FxKind, &[&str]); 12] = [
         (
             FxKind::Reverb,
             &["20.0 ms", "1.80 s", "-60 dB", "damping 50%"],
@@ -886,6 +887,37 @@ fn each_display_names_its_values() {
         (
             FxKind::PitchShift,
             &["+0.09 st", "-0.09 st", "60% left", "60% right"],
+        ),
+        (
+            FxKind::Rotary,
+            &["speed Slow", "0.8 Hz", "0.7 Hz", "90° apart", "balance 0%"],
+        ),
+        (
+            FxKind::BassEnhancer,
+            &[
+                "up to 100 Hz",
+                "at 50 Hz",
+                "2nd 200 Hz",
+                "4th 400 Hz",
+                "0.0 dB",
+            ],
+        ),
+        (
+            FxKind::TransientShaper,
+            &["attack 0.0 dB", "15.0 ms", "sustain 0.0 dB"],
+        ),
+        (
+            FxKind::VocalTuner,
+            &["Natural mode", "C Chromatic", "no live pitch"],
+        ),
+        (
+            FxKind::Harmoniser,
+            &[
+                "AutoKey in C Major",
+                "voice 1 +2 steps at 50% left",
+                "voice 2 -3 steps at 50% right",
+                "voice 3 off",
+            ],
         ),
     ];
     for (kind, words) in cases {
@@ -1071,12 +1103,22 @@ fn a_delay_view_lights_its_repeats_from_the_input() {
 /// A UI with AccessKit on and `instance` in Vox's first insert, open, on a
 /// 1600 x 1000 window.
 fn open_named(instance: FxInstance) -> (FakeLink, Harness) {
+    open_on(instance, (Vec2::new(1600.0, 1000.0), false))
+}
+
+/// A UI with AccessKit on and `instance` in Vox's first insert, open, on a
+/// window of `size`, in touch mode when `touch`. The engine sends FX
+/// meters.
+fn open_on(instance: FxInstance, (size, touch): (Vec2, bool)) -> (FakeLink, Harness) {
     let (show, strip) = show_with(instance);
     let fake = FakeLink::new(show);
     fake.set_meters(Some(METERS));
     let mut ui = Harness::new(&fake);
     ui.ctx.enable_accesskit();
-    ui.size = Vec2::new(1600.0, 1000.0);
+    if touch {
+        ui.app.view_mut().touch = lambda_ui::TouchMode::On;
+    }
+    ui.size = size;
     ui.frames(3);
     let view = ui.app.view_mut();
     view.select(strip);
@@ -1095,7 +1137,8 @@ fn control(ui: &Harness, name: &str) -> Option<Rect> {
 
 /// Every parameter of every kind whose editor has blocks or a face (the
 /// EQ, dynamics and multiband families; the character compressor in each
-/// of its models) has a control in its editor, so no setting is out of
+/// of its models; the Valve Preamp and the Amp + Cab) has a control in its
+/// editor, so no setting is out of
 /// reach: a continuous parameter is a slider (a value box or a knob) and a
 /// switch a check box, each named after the parameter for screen readers;
 /// a choice shows its current option.
@@ -1104,6 +1147,7 @@ fn every_parameter_has_a_control_in_its_editor() {
     let families = [FxFamily::Eq, FxFamily::Dynamics, FxFamily::Multiband];
     let mut instances: Vec<FxInstance> = (FxKind::KERNELS.into_iter())
         .filter(|kind| families.contains(&kind.family()))
+        .chain([FxKind::ToneSaturation, FxKind::AmpCab])
         .map(|kind| FxInstance::new(FX, kind, Width::Mono))
         .collect();
     let model = param_id(FxKind::CharacterCompressor, "model");
@@ -1671,4 +1715,555 @@ fn every_face_keeps_its_model_choice_and_one_line_legends() {
             }
         }
     }
+}
+
+/// The screens that an editor must fit: a 1280 x 800 laptop, a 1600 x
+/// 1000 desktop (mouse), and a 1024 x 768 touch tablet.
+const SCREENS: [(Vec2, bool); 3] = [
+    (Vec2::new(1280.0, 800.0), false),
+    (Vec2::new(1600.0, 1000.0), false),
+    (Vec2::new(1024.0, 768.0), true),
+];
+
+/// A meter frame for the test FX: `level` dBFS into it and out of it, and
+/// the detail meters `values` (`(id, value)`).
+fn detail_frame(level: f32, values: &[(u16, f32)]) -> MeterFrame {
+    MeterFrame {
+        fx: vec![FxMeters {
+            fx: FX,
+            input: vec![level],
+            output: vec![level],
+            values: (values.iter())
+                .map(|&(id, value)| FxMeter { id, value })
+                .collect(),
+            plugin: None,
+        }],
+        ..MeterFrame::default()
+    }
+}
+
+/// The accessible name of the first enabled widget whose name starts with
+/// `start`.
+fn named(ui: &Harness, start: &str) -> String {
+    (ui.widgets.iter())
+        .map(|(_, label, _)| label)
+        .find(|label| label.starts_with(start))
+        .unwrap_or_else(|| panic!("no widget named {start}…"))
+        .clone()
+}
+
+/// The accessible description of the effect's display.
+fn display_words(ui: &Harness) -> String {
+    (ui.widgets.iter())
+        .find(|(role, ..)| *role == egui::accesskit::Role::Image)
+        .map(|(_, label, _)| label.clone())
+        .expect("a described display")
+}
+
+/// The Valve Preamp and Amp + Cab faces fit every screen: the plate, each
+/// legend whole on one line in the window, and every knob and choice
+/// button a named control.
+#[test]
+fn the_colour_faces_fit_every_screen_with_one_line_legends() {
+    let faces: [(FxKind, &str, &[&str], &[&str]); 2] = [
+        (
+            FxKind::ToneSaturation,
+            "Valve Preamp",
+            &[
+                "Drive", "Bass", "Treble", "Stage 2", "Stages", "Output", "Mix",
+            ],
+            &[
+                "Drive",
+                "Bass",
+                "Treble",
+                "Stage two drive",
+                "Output",
+                "Mix",
+                "Stages: Single Triode",
+                "Stages: Dual Stage",
+            ],
+        ),
+        (
+            FxKind::AmpCab,
+            "Amp + Cab",
+            &[
+                "Amp", "Drive", "Bass", "Mid", "Treble", "Presence", "Output", "Cab", "Mix",
+            ],
+            &[
+                "Drive",
+                "Presence",
+                "Output",
+                "Mix",
+                "Amp: Clean",
+                "Amp: Bass",
+                "Cab: Off",
+                "Cab: 4x10 Bass",
+            ],
+        ),
+    ];
+    for (kind, plate, legends, controls) in faces {
+        for screen in SCREENS {
+            let (_fake, mut ui) = open_on(FxInstance::new(FX, kind, Width::Mono), screen);
+            let painted = ui.frames(1);
+            let at = format!("{kind:?} at {screen:?}");
+            assert!(
+                painted.iter().any(|line| line.text == plate && line.shown),
+                "{at}: the plate"
+            );
+            for legend in legends {
+                let lines: Vec<_> = (painted.iter())
+                    .filter(|line| line.text == *legend)
+                    .collect();
+                assert!(!lines.is_empty(), "{at}: {legend} shows");
+                for line in lines {
+                    assert!(
+                        line.shown && !line.cut && line.rect.height() < 24.0,
+                        "{at}: {legend} is whole on one line: {:?}",
+                        line.rect
+                    );
+                    assert!(
+                        line.rect.bottom() <= screen.0.y,
+                        "{at}: {legend} in the window"
+                    );
+                }
+            }
+            for name in controls {
+                let rect = control(&ui, name).unwrap_or_else(|| panic!("{at}: {name}"));
+                assert!(rect.bottom() <= screen.0.y, "{at}: {name} in the window");
+            }
+        }
+    }
+}
+
+/// The Valve Preamp's tube glows with the live input and the drive: a
+/// faint heater glow with no input, more at -6 dBFS in, more again with
+/// more drive. A disabled preamp's tube is cold, also while the engine
+/// still sends levels.
+#[test]
+fn the_valve_tube_glows_with_its_input_and_drive_and_is_cold_when_disabled() {
+    let drive = param_id(FxKind::ToneSaturation, "drive_db");
+    let glow = |words: &str| -> f32 {
+        let percent = words
+            .strip_prefix("Tube glow ")
+            .and_then(|rest| rest.split('%').next())
+            .unwrap_or_else(|| panic!("a glow in {words:?}"));
+        percent.parse().expect("a percentage")
+    };
+    let glow_at = |drive_db: f32| {
+        let mut instance = FxInstance::new(FX, FxKind::ToneSaturation, Width::Mono);
+        instance.params.0.insert(drive, drive_db);
+        let (fake, mut ui) = open_named(instance);
+        let rest = named(&ui, "Tube");
+        assert!(rest.ends_with("no input"), "{rest}");
+        // The glow eases to its level.
+        for _ in 0..90 {
+            fake.send_meters(detail_frame(-6.0, &[]));
+            ui.frames(1);
+        }
+        let live = named(&ui, "Tube");
+        assert!(live.contains("input -6.0 dBFS"), "{live}");
+        assert!(glow(&live) > glow(&rest), "{rest} -> {live}");
+        glow(&live)
+    };
+    let low = glow_at(0.0);
+    let high = glow_at(24.0);
+    assert!(high > low + 5.0, "more drive, more glow: {low} -> {high}");
+
+    let mut instance = FxInstance::new(FX, FxKind::ToneSaturation, Width::Mono);
+    instance.disabled = true;
+    let (fake, mut ui) = open_named(instance);
+    for _ in 0..10 {
+        fake.send_meters(detail_frame(-6.0, &[]));
+        ui.frames(1);
+    }
+    assert_eq!(named(&ui, "Tube"), "Tube: disabled, cold");
+}
+
+/// The Amp + Cab's drive LEDs read the engine's `Drive level` meter, and
+/// have no live value while the amp is disabled.
+#[test]
+fn the_amp_drive_leds_follow_the_drive_level_meter() {
+    let (fake, mut ui) = open_named(FxInstance::new(FX, FxKind::AmpCab, Width::Mono));
+    assert_eq!(named(&ui, "Drive level"), "Drive level: no live value");
+    fake.send_meters(detail_frame(-12.0, &[(1, 3.0)]));
+    ui.frames(2);
+    assert_eq!(
+        named(&ui, "Drive level"),
+        "Drive level: 3.0 dBFS into the amp's stages"
+    );
+
+    let mut instance = FxInstance::new(FX, FxKind::AmpCab, Width::Mono);
+    instance.disabled = true;
+    let (fake, mut ui) = open_named(instance);
+    fake.send_meters(detail_frame(-12.0, &[(1, 3.0)]));
+    ui.frames(2);
+    assert_eq!(named(&ui, "Drive level"), "Drive level: no live value");
+}
+
+/// Each control of a colour face sends its own parameter: the Valve
+/// Preamp's Stages button and Drive knob; the Amp + Cab's Amp and Cab
+/// buttons and Presence knob.
+#[test]
+fn the_colour_face_controls_set_their_parameters() {
+    let cases: [(FxKind, &str, &str, f32); 3] = [
+        (FxKind::ToneSaturation, "Stages: Dual Stage", "stages", 1.0),
+        (FxKind::AmpCab, "Amp: Lead", "amp", 2.0),
+        (FxKind::AmpCab, "Cab: 4x12 Stack", "cab", 3.0),
+    ];
+    for (kind, button, key, value) in cases {
+        let (fake, mut ui) = open_named(FxInstance::new(FX, kind, Width::Mono));
+        let id = param_id(kind, key);
+        let before = fake.history().len();
+        ui.click(control(&ui, button).expect("the button").center());
+        ui.frames(2);
+        assert_eq!(touched(&sets_since(&fake, before)), [id], "{button}");
+        assert!((engine_value(&fake, id.0) - value).abs() < 1e-6, "{button}");
+    }
+    for (kind, knob, key) in [
+        (FxKind::ToneSaturation, "Drive", "drive_db"),
+        (FxKind::AmpCab, "Presence", "presence_db"),
+    ] {
+        let (fake, mut ui) = open_named(FxInstance::new(FX, kind, Width::Mono));
+        let id = param_id(kind, key);
+        let start = engine_value(&fake, id.0);
+        let rect = control(&ui, knob).expect("the knob");
+        let before = fake.history().len();
+        ui.drag(
+            rect.center(),
+            rect.center() + Vec2::new(0.0, -60.0),
+            6,
+            false,
+        );
+        ui.frames(2);
+        assert_eq!(touched(&sets_since(&fake, before)), [id], "{kind:?} {knob}");
+        assert!(
+            engine_value(&fake, id.0) > start + 1.0,
+            "{kind:?}: up raises {knob}"
+        );
+    }
+}
+
+/// The reverb's display names what shapes the decay besides its length:
+/// the early reflections, the bass decay and the wet cuts.
+#[test]
+fn the_reverb_display_names_its_early_reflections_bass_decay_and_cuts() {
+    let mut instance = FxInstance::new(FX, FxKind::Reverb, Width::Mono);
+    for (key, value) in [
+        ("early_percent", 60.0),
+        ("bass_decay", 1.6),
+        ("low_cut_hz", 120.0),
+        ("high_cut_hz", 8_000.0),
+    ] {
+        instance
+            .params
+            .0
+            .insert(param_id(FxKind::Reverb, key), value);
+    }
+    let (_fake, ui) = open_named(instance);
+    let words = display_words(&ui);
+    for part in [
+        "the lows fall to -60 dB in",
+        "early reflections from",
+        "wet low cut 120 Hz",
+        "high cut",
+    ] {
+        assert!(words.contains(part), "{part} in {words:?}");
+    }
+}
+
+/// The rotary's speed buttons set the speed, and a drag of its balance
+/// handle (`B`) to the right moves the balance to the horn.
+#[test]
+fn the_rotary_speed_buttons_and_balance_handle_set_their_parameters() {
+    let (fake, mut ui) = open_named(FxInstance::new(FX, FxKind::Rotary, Width::Mono));
+    let speed = param_id(FxKind::Rotary, "speed");
+    ui.click_text("Fast");
+    assert!((engine_value(&fake, speed.0) - 1.0).abs() < 1e-6, "Fast");
+    let (before, after) = display_drag(
+        FxKind::Rotary,
+        |graph| graph.point(0.0, 0.5),
+        Vec2::new(40.0, 0.0),
+        "balance_percent",
+    );
+    assert!(after > before, "{before} to {after}");
+}
+
+/// A drag of the sub synth's `F` to the right raises the frequency; a drag
+/// of its `S` up from the floor turns the sub on.
+#[test]
+fn the_sub_synth_handles_set_the_frequency_and_the_sub() {
+    let (before, after) = display_drag(
+        FxKind::BassEnhancer,
+        |graph| graph.point(100.0, 15.0),
+        Vec2::new(40.0, 0.0),
+        "freq_hz",
+    );
+    assert!(after > before, "{before} to {after}");
+    let (before, after) = display_drag(
+        FxKind::BassEnhancer,
+        |graph| graph.point(50.0, -32.0),
+        Vec2::new(0.0, -60.0),
+        "sub_db",
+    );
+    assert!(before == f32::NEG_INFINITY, "the sub starts off");
+    assert!(after.is_finite() && after > -32.0, "and goes on: {after}");
+}
+
+/// The transient shaper's `A` sets the attack up and the attack time
+/// across; its `S` sets the sustain up.
+#[test]
+fn the_transient_shaper_handles_set_attack_time_and_sustain() {
+    // At the defaults (no gain change, 15 ms) the test hit falls 60 dB in
+    // 400 ms.
+    let fall = |ms: f32| -60.0 * ms / 400.0;
+    let attack = |graph: &lambda_ui::theme::graph::Graph| graph.point(15.0, fall(15.0));
+    let (before, after) = display_drag(
+        FxKind::TransientShaper,
+        attack,
+        Vec2::new(0.0, -40.0),
+        "attack_db",
+    );
+    assert!(after > before, "attack {before} to {after}");
+    let (before, after) = display_drag(
+        FxKind::TransientShaper,
+        attack,
+        Vec2::new(40.0, 0.0),
+        "attack_time_ms",
+    );
+    assert!(after > before, "attack time {before} to {after}");
+    let (before, after) = display_drag(
+        FxKind::TransientShaper,
+        |graph| {
+            let tail = graph.x.max * 0.7;
+            graph.point(tail, fall(tail))
+        },
+        Vec2::new(0.0, -40.0),
+        "sustain_db",
+    );
+    assert!(after > before, "sustain {before} to {after}");
+}
+
+/// The vocal tuner reads its live pitch from the detail meters: the
+/// detected and target notes and the correction, in words and on the
+/// display. An unvoiced input rests at `Unvoiced`; a disabled tuner has no
+/// live pitch.
+#[test]
+fn the_vocal_tuner_reads_its_live_note_and_cents() {
+    let (fake, mut ui) = open_named(FxInstance::new(FX, FxKind::VocalTuner, Width::Mono));
+    fake.send_meters(detail_frame(-12.0, &[(1, 61.3), (2, 62.0), (3, 30.0)]));
+    let painted = ui.frames(2);
+    let words = display_words(&ui);
+    assert!(
+        words.contains("now C#4 → D4, a correction of +30 cents"),
+        "{words}"
+    );
+    assert!(shows(&painted, "C#4 → D4"), "the readout");
+    assert!(shows(&painted, "+30¢"), "the cents");
+
+    fake.send_meters(detail_frame(-60.0, &[(1, 0.0), (2, 0.0), (3, 0.0)]));
+    let painted = ui.frames(2);
+    assert!(display_words(&ui).contains("now no voice"));
+    assert!(shows(&painted, "Unvoiced"));
+    // The meter's scale reads -50¢ and +50¢; no correction shows.
+    assert!(
+        (painted.iter())
+            .filter(|line| line.text.ends_with('¢'))
+            .all(|line| line.text == "-50¢" || line.text == "+50¢"),
+        "no cents"
+    );
+
+    let mut instance = FxInstance::new(FX, FxKind::VocalTuner, Width::Mono);
+    instance.disabled = true;
+    let (fake, mut ui) = open_named(instance);
+    fake.send_meters(detail_frame(-12.0, &[(1, 61.3), (2, 62.0), (3, 30.0)]));
+    let painted = ui.frames(2);
+    assert!(display_words(&ui).contains("now no live pitch"));
+    assert!(!contains(&painted, "C#4"), "no live note");
+}
+
+/// The harmoniser names the note that each voice sings from the detected
+/// input note (`spec/dsp/harmoniser.md`): in `AutoKey`, C4 in C major gives
+/// E4 two scale steps up and G3 three down; in Fixed, D4 and A3 (two and
+/// three semitones). Unvoiced, the voices show their intervals alone.
+#[test]
+fn the_harmoniser_names_each_voices_note_from_the_live_input() {
+    let mode = param_id(FxKind::Harmoniser, "mode");
+    for (fixed, voices) in [
+        (
+            false,
+            ["voice 1 +2 steps (E4) at 50% left", "voice 2 -3 steps (G3)"],
+        ),
+        (
+            true,
+            ["voice 1 +2 st (D4) at 50% left", "voice 2 -3 st (A3)"],
+        ),
+    ] {
+        let mut instance = FxInstance::new(FX, FxKind::Harmoniser, Width::Mono);
+        instance
+            .params
+            .0
+            .insert(mode, if fixed { 1.0 } else { 0.0 });
+        let (fake, mut ui) = open_named(instance);
+        fake.send_meters(detail_frame(-12.0, &[(1, 60.0)]));
+        let painted = ui.frames(2);
+        let words = display_words(&ui);
+        assert!(words.contains("input C4"), "{words}");
+        for voice in voices {
+            assert!(words.contains(voice), "{voice} in {words:?}");
+        }
+        let first = if fixed {
+            "V1 +2 → D4"
+        } else {
+            "V1 +2 → E4"
+        };
+        assert!(shows(&painted, first), "{first} on the display");
+
+        fake.send_meters(detail_frame(-60.0, &[(1, 0.0)]));
+        let painted = ui.frames(2);
+        assert!(display_words(&ui).contains("input —"));
+        assert!(shows(&painted, "V1 +2"), "the interval alone");
+    }
+}
+
+/// The Delay's Tap button sets the tempo from the second tap: two taps
+/// 0.5 s apart send 120 BPM and turn Sync on in the same request; a third
+/// tap sends the tempo alone, as Sync is on.
+#[test]
+fn the_delay_tap_button_sets_the_tempo_and_turns_sync_on() {
+    let (fake, mut ui) = open_named(FxInstance::new(FX, FxKind::Delay, Width::Mono));
+    let tempo = param_id(FxKind::Delay, "tempo_bpm");
+    let sync = param_id(FxKind::Delay, "sync");
+    assert!(engine_value(&fake, sync.0) < 0.5, "Sync starts off");
+    let tap = control(&ui, "Tap").expect("the Tap button").center();
+    // A click takes three frames: 27 more make the gap 0.5 s.
+    let tap_once = |ui: &mut Harness| {
+        let before = fake.history().len();
+        ui.click(tap);
+        ui.frames(27);
+        (fake.history().into_iter().skip(before))
+            .filter_map(|delta| match delta.change {
+                Change::Sets(sets) => Some(sets),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(tap_once(&mut ui).is_empty(), "one tap sets nothing");
+    let requests = tap_once(&mut ui);
+    assert_eq!(requests.len(), 1, "one request: {requests:?}");
+    assert_eq!(touched(&requests[0]), [sync, tempo]);
+    assert!((engine_value(&fake, tempo.0) - 120.0).abs() < 0.05);
+    assert!(engine_value(&fake, sync.0) > 0.5, "Sync goes on");
+    let requests = tap_once(&mut ui);
+    assert_eq!(requests.len(), 1, "one request: {requests:?}");
+    assert_eq!(touched(&requests[0]), [tempo], "Sync is on already");
+    assert!((engine_value(&fake, tempo.0) - 120.0).abs() < 0.05);
+}
+
+/// The graphic EQ's Curve choice sets the curve, and the drawn response
+/// follows it: with band 18 up 9 dB, Proportional Q draws another curve
+/// than Constant Q, and it is the kernel's.
+#[test]
+fn the_graphic_eq_curve_choice_changes_the_drawn_curve() {
+    let curve = param_id(FxKind::GraphicEq, "curve");
+    let mut instance = FxInstance::new(FX, FxKind::GraphicEq, Width::Mono);
+    instance.params.0.insert(ParamId(18), 9.0);
+    let (fake, mut ui) = open_named(instance);
+    let constant = eq::drawn_curves(&ui.ctx, FX)
+        .expect("the curves")
+        .whole
+        .clone();
+    let before = fake.history().len();
+    ui.click(
+        control(&ui, "Proportional Q")
+            .expect("the curve choice")
+            .center(),
+    );
+    ui.frames(3);
+    assert_eq!(touched(&sets_since(&fake, before)), [curve]);
+    assert!((engine_value(&fake, curve.0) - 1.0).abs() < 1e-6);
+    let proportional = eq::drawn_curves(&ui.ctx, FX)
+        .expect("the curves")
+        .whole
+        .clone();
+    assert!(
+        (constant.iter().zip(&proportional)).any(|(a, b)| (a - b).abs() > 0.1),
+        "the curve changes"
+    );
+    let show = fake.show();
+    let fx = show.fx(FX).expect("the graphic EQ");
+    let values = (fx.kind.params().iter()).map(|desc| (desc.id, fx.params.value(desc)));
+    let response = Response::new(fx.kind, values, show.rate).expect("a response");
+    for (index, db) in proportional.iter().enumerate() {
+        let expected = response.db(eq::point_hz(index));
+        assert!(
+            (db - expected).abs() < 1e-4,
+            "point {index}: {db} against {expected}"
+        );
+    }
+}
+
+/// The painted band nodes (`1` to `12`) in the EQ graph, by label.
+fn eq12_nodes(ui: &Harness, painted: &[support::harness::Painted]) -> Vec<(String, Rect)> {
+    let graph = fx::drawn_graph(&ui.ctx, FX, 0).expect("the EQ graph");
+    (painted.iter())
+        .filter(|line| graph.rect.expand(2.0).contains(line.rect.center()))
+        // Plain numbers only: the gain axis has `+6` and `+12`.
+        .filter(|line| line.text.bytes().all(|byte| byte.is_ascii_digit()))
+        .filter(|line| line.text.parse::<u8>().is_ok_and(|n| (1..=12).contains(&n)))
+        .map(|line| (line.text.clone(), line.rect))
+        .collect()
+}
+
+/// The bands whose blocks show in the window, by their Frequency control
+/// (a narrow block's title is its number alone).
+fn eq12_blocks(ui: &Harness) -> Vec<u8> {
+    (1..=12)
+        .filter(|band| {
+            control(ui, &format!("Band {band} frequency"))
+                .is_some_and(|rect| rect.bottom() <= ui.size.y)
+        })
+        .collect()
+}
+
+/// The 12-band EQ draws all twelve band nodes on its graph on every
+/// screen. On a mouse screen all twelve blocks show; on the touch tablet
+/// the blocks show a bank of six, and the bank follows the bank switch and
+/// a click on a node.
+#[test]
+fn the_eq12_draws_twelve_nodes_and_banks_its_blocks_on_a_tablet() {
+    for screen in SCREENS {
+        let (_fake, mut ui) = open_on(FxInstance::new(FX, FxKind::Eq12, Width::Mono), screen);
+        let painted = ui.frames(1);
+        let mut nodes: Vec<String> = eq12_nodes(&ui, &painted)
+            .into_iter()
+            .map(|(label, _)| label)
+            .collect();
+        nodes.sort_by_key(|label| label.parse::<u8>().unwrap_or_default());
+        nodes.dedup();
+        let all: Vec<String> = (1..=12).map(|n: u8| n.to_string()).collect();
+        assert_eq!(nodes, all, "{screen:?}: every node");
+        let (_, touch) = screen;
+        if touch {
+            assert_eq!(eq12_blocks(&ui), [1, 2, 3, 4, 5, 6], "{screen:?}");
+            assert!(control(&ui, "1–6").is_some() && control(&ui, "7–12").is_some());
+        } else {
+            assert_eq!(
+                eq12_blocks(&ui),
+                (1..=12).collect::<Vec<u8>>(),
+                "{screen:?}"
+            );
+            assert!(!shows(&painted, "7–12"), "{screen:?}: no bank switch");
+        }
+    }
+
+    let (_fake, mut ui) = open_on(FxInstance::new(FX, FxKind::Eq12, Width::Mono), SCREENS[2]);
+    ui.click(control(&ui, "7–12").expect("the bank switch").center());
+    let painted = ui.frames(2);
+    assert_eq!(eq12_blocks(&ui), [7, 8, 9, 10, 11, 12], "the second bank");
+    let (_, node) = (eq12_nodes(&ui, &painted).into_iter())
+        .find(|(label, _)| label == "3")
+        .expect("node 3");
+    ui.click(node.center());
+    ui.frames(2);
+    assert_eq!(eq12_blocks(&ui), [1, 2, 3, 4, 5, 6], "node 3's bank");
 }

@@ -1,8 +1,10 @@
 //! The graphic EQ view: a vertical fader for each band, with the band
 //! frequency under it, the response curve behind the faders, the analyser
 //! behind them and the meters beside them; Flat (two steps) over the bank,
-//! which sets every band to 0 dB in one parameter request; the output in a
-//! block under it. The band faders stay faders: that is what a graphic EQ
+//! which sets every band to 0 dB in one parameter request, and the Curve
+//! choice beside it (the shape of every band, which the curve follows; in
+//! the Output block where the row does not hold it); the output in a block
+//! under the bank. The band faders stay faders: that is what a graphic EQ
 //! is.
 //!
 //! The bank fills the width with bands from [`MIN_BAND`] (a finger's width
@@ -17,7 +19,7 @@
 //! group's dB parameter, ±12 dB (`spec/dsp/graphic_eq.md`).
 
 use egui::{Align2, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo};
-use lambda_model::{FxInstance, ParamDesc, ParamId, ParamRef, ParamSet, ParamValue};
+use lambda_model::{FxInstance, ParamDesc, ParamId, ParamKind, ParamRef, ParamSet, ParamValue};
 use lambda_protocol::Request;
 
 use super::blocks::Block;
@@ -26,9 +28,10 @@ use super::{Controls, drag_set, in_group, keep_graph, modifiers, rate, reset, va
 use crate::app::{Armed, Command, Cx};
 use crate::scale::Scale;
 use crate::theme::graph::{Axis, Graph};
+use crate::theme::hardware::text_width;
 use crate::theme::knob::key_step;
 use crate::theme::rotary::wheel_notches;
-use crate::theme::widgets::{action_width, focus_outline, paint_text, two_step};
+use crate::theme::widgets::{action_width, choice, focus_outline, paint_text, two_step};
 use crate::theme::{Density, LINE, Role, TOUCH, Token, radius, space};
 
 /// The narrowest band before the bank scrolls, with a mouse, and the
@@ -86,14 +89,33 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
     let gains: Vec<&ParamDesc> = (0..count)
         .filter_map(|band| Band::of(fx.kind, band, count).gain)
         .collect();
-    let blocks = vec![Block::section("Output", in_group(fx.kind, None).collect())];
     let least_band = match Density::of(ui.ctx()) {
         Density::Mouse => MIN_BAND,
         Density::Touch => TOUCH,
     };
+    // The curve choice stands beside Flat where the row holds both; else
+    // it is in the Output block.
+    let flat_label = "Confirm flat: all bands to 0 dB";
+    let top_width = if ui.available_width() < super::STACK {
+        ui.available_width()
+    } else {
+        ui.available_width() - super::meter_width(ui, fx) - space::S16
+    };
+    let curve = (fx.kind.params().iter())
+        .find(|desc| desc.key == "curve")
+        .and_then(|desc| match desc.kind {
+            ParamKind::Choice(labels) => Some((desc, labels)),
+            _ => None,
+        })
+        .filter(|(_, labels)| {
+            action_width(ui, flat_label) + space::S8 + choice_width(ui, labels) <= top_width
+        });
+    let cells = in_group(fx.kind, None)
+        .filter(|desc| curve.is_none_or(|(curve, _)| curve.id != desc.id))
+        .collect();
+    let blocks = vec![Block::section("Output", cells)];
     let mut top = |ui: &mut Ui, cx: &mut Cx<'_>, rect: Rect| {
         // Flat over the bank, at its left.
-        let flat_label = "Confirm flat: all bands to 0 dB";
         let row = Density::of(ui.ctx()).control();
         let flat_rect = Rect::from_min_size(rect.min, Vec2::new(action_width(ui, flat_label), row));
         let mut child = ui.new_child(
@@ -123,13 +145,61 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
                 .collect();
             cx.commands.push(Command::Request(Request::Set(sets)));
         }
+        // The curve beside Flat: the shape of every band's bell, which
+        // the response behind the faders follows.
+        let mut used = action_width(ui, flat_label);
+        if let Some((desc, labels)) = curve {
+            let place = Rect::from_min_max(
+                Pos2::new(rect.left() + used + space::S8, rect.top()),
+                Pos2::new(rect.right(), rect.top() + row),
+            );
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(place)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "a choice index"
+            )]
+            let index = value_of(&values, desc).round().max(0.0) as usize;
+            if let Some(picked) = choice(&mut child, labels, Some(index), editable) {
+                #[allow(clippy::cast_precision_loss, reason = "a choice index")]
+                let value = picked as f32;
+                cx.set(ParamRef::Fx(fx.id, desc.id), ParamValue::Number(value));
+                super::sent(ui, fx.id, desc, value);
+            }
+            used += space::S8 + child.min_rect().width();
+        }
         let labels = LINE * 2.0 + space::S4;
+        // The analyser's legend at the right of the top row; under it where
+        // the row has no room left for it.
+        let legend_room = rect.width() - used - space::S16;
+        let legend_under = super::analyser_on(ui, fx)
+            && text_width(ui, eq::ANALYSER_SHORT, Role::Label) > legend_room;
+        let (legend_at, legend_room, legend_line) = if legend_under {
+            (
+                Pos2::new(rect.right(), rect.top() + row + space::S4),
+                rect.width(),
+                LINE + space::S4,
+            )
+        } else {
+            (
+                Pos2::new(rect.right(), rect.top() + space::S4),
+                legend_room,
+                0.0,
+            )
+        };
         // The gain words in a margin of their own at the left, outside the
         // bank (which scrolls on a touch screen), so no fader covers one.
         // The analyser's dBFS words in a margin at the right, outside the
         // bank too.
         let area = Rect::from_min_max(
-            Pos2::new(rect.left() + AXIS, rect.top() + row + space::S8),
+            Pos2::new(
+                rect.left() + AXIS,
+                rect.top() + row + space::S8 + legend_line,
+            ),
             Pos2::new(rect.right() - AXIS, rect.bottom()),
         );
         let height = (area.height() - labels).max(40.0);
@@ -161,12 +231,7 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
         }
         // The analyser's legend over the bank, at its right, out of the
         // scrolled part too.
-        eq::analyser_legend(
-            ui,
-            fx,
-            Pos2::new(rect.right(), rect.top() + space::S4),
-            rect.width() - action_width(ui, flat_label) - space::S16,
-        );
+        eq::analyser_legend(ui, fx, legend_at, legend_room);
         #[allow(clippy::cast_precision_loss, reason = "31 bands")]
         let bands = count.max(1) as f32;
         let band_width = (area.width() / bands).clamp(least_band, MAX_BAND.max(least_band));
@@ -189,6 +254,22 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
         }
     };
     super::frame(ui, cx, &controls, (&blocks, None), (LEAST, &mut top));
+}
+
+/// The width of a [`choice`] of `labels` in one row.
+fn choice_width(ui: &Ui, labels: &[&str]) -> f32 {
+    let density = Density::of(ui.ctx());
+    (labels.iter())
+        .map(|label| {
+            let text =
+                crate::theme::widgets::galley(ui, *label, Role::Body, Token::Text, f32::INFINITY)
+                    .size()
+                    .x;
+            density
+                .least(Vec2::new(text + space::S10 * 2.0, density.row()))
+                .x
+        })
+        .sum()
 }
 
 /// The bank of faders over the curve.

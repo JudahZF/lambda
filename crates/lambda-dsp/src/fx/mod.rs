@@ -18,7 +18,7 @@ pub mod limiter;
 pub mod modulation;
 pub mod multiband;
 pub mod pitch;
-mod pitch_detect;
+pub mod pitch_detect;
 pub mod reverb;
 pub mod rotary;
 pub mod saturation;

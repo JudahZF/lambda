@@ -1475,13 +1475,13 @@ too.
 
 | Family | Kinds | View |
 | --- | --- | --- |
-| EQ | EQ band, HP/LP filter, 4-band EQ, 8-band EQ, console EQ, dynamic EQ | Response with a node and a fill per band, analyser; a block per band under it (the console EQ: its face) |
-| Graphic EQ | Graphic EQ | Fader bank over the response, analyser; an Output block |
-| Dynamics | Compressor, gate, expander, dual-threshold expander, de-esser, character compressor, transient shaper, limiter | Transfer curve and the history strip on top, blocks under; the character compressor has one face per model with its curve and history under or beside it; the transient shaper has the history strip |
+| EQ | EQ band, HP/LP filter, 4-band EQ, 8-band EQ, 12-band EQ, console EQ, dynamic EQ | Response with a node and a fill per band, analyser; a block per band under it (the console EQ: its face; the 12-band EQ on a tablet: a bank of bands at a time) |
+| Graphic EQ | Graphic EQ | Fader bank over the response, analyser; Flat and the Curve choice over it; an Output block |
+| Dynamics | Compressor, gate, expander, dual-threshold expander, de-esser, character compressor, transient shaper, limiter | Transfer curve and the history strip on top, blocks under; the character compressor has one face per model with its curve and history under or beside it; the transient shaper has its hit display |
 | Multiband | Multiband compressor | Band map and the selected band's transfer curve; a block per band under them |
 | Reverb and delay | Reverb, gated reverb, delay | The decay or the repeats over time on top, blocks under |
-| Modulation and pitch | Chorus, flanger, phaser, pitch shifter, rotary speaker | The LFO's period, or the voices' intervals, on top (the rotary speaker: the history strip), blocks under |
-| Tone and colour | Tone + saturation, bass enhancer | The history strip on top, blocks under |
+| Modulation and pitch | Chorus, flanger, phaser, pitch shifter, Rotary 122, Vocal Tuner, Harmoniser | The LFO's period, the voices' intervals, the rotors, the live pitch or the harmony voices on top, blocks under |
+| Tone and colour | Valve Preamp, Sub Synth, Amp + Cab | The Valve Preamp and the Amp + Cab: a face, with the history strip under or beside it; the Sub Synth: its band map on top, blocks under |
 | Plug-in | Plug-in | The plug-in page (§5) |
 
 The layout is a console's processing screen (after the A&H SQ, Avantis
@@ -1497,7 +1497,8 @@ gain, a threshold, a crossover. The controls are small and sit close to
 what they change. No view of an EQ, a dynamics kind or a small effect
 scrolls at 1280 × 800 with a mouse or on a 1024 × 768 tablet (on a
 channel with a remote preamp, whose rows stand over the blocks, the tablet
-view can scroll); the 8-band EQ's eight blocks take one dense row there.
+view can scroll); the 8-band EQ's eight blocks take one dense row there,
+and the 12-band EQ's blocks show a bank of six.
 On a phone (a popout under 520 px) a view stacks: the display 140 px
 high, so the first blocks share the first screen with it, then the
 blocks, then the meters; the page scrolls.
@@ -1505,7 +1506,8 @@ blocks, then the meters; the page scrolls.
 Every view's actions are in the card's title row (§5), after the name:
 Bypass, Disable (one `SetFxDisabled` transaction), Library (the presets
 of the kind, §5.2) and Remove (two steps); a kind that takes a side-chain
-key adds its Key source and Listen (below), one unit that wraps whole.
+key adds its Key source and Listen (below), one unit that wraps whole;
+the Delay adds `Tap` (below, **Displays from the values**, Delay).
 On a phone the row has no Library and Remove: they are in the insert's
 menu (`Library…`, `Remove`). Under that row, the view of a disabled
 built-in FX says `Disabled: it uses no DSP and adds no latency.` with
@@ -1556,8 +1558,9 @@ its node's) and its shapes one button that steps through them. A name
 leaves out its group's name (`Band 2 frequency` reads `Frequency`);
 where even a two-line box is too narrow, a name is short (`Thr`, `Att`,
 `Rel`; the whole name is in the hover and the accessible name). Every
-kind is in blocks: the time, modulation and colour kinds, the transient
-shaper and a placeholder (read-only) too, by function (`Mode`, `Sound`
+kind is in blocks or on a face (the Valve Preamp and the Amp + Cab have
+every control on their face): the time, modulation and colour kinds, the
+transient shaper and a placeholder (read-only) too, by function (`Mode`, `Sound`
 or `Level`, `Time`, `Filter`, each part of the catalogue, such as
 `Voice A` or `Horn`, then `Output` last). A switch that does nothing now
 (the delay's noise in its digital character) is dim and says why on
@@ -1641,6 +1644,8 @@ of the range) does not reach it.
   | Vari-mu | the large vari-mu limiter (a black plate in a grey hammertone frame) | big Threshold and Output, pointer knobs for Attack and Release (the original has no ratio control: Ratio is in the strip) | VU at the left |
   | Distortion | the modern character VCA compressor (black) | four large cream knobs (Threshold, Attack, Release, Output); ratio lamps 1:1 to 20:1, a click on one sets it, and the exact ratio in a value box at their right that moves it between them; Colour reads `Drive` | LED ladder |
   | Console EQ | the 1970s inductor console channel EQ (blue-grey) | stepped high-pass; dual-concentric Low and Mid (frequency on the outer skirt, gain on the cap, caps in the band's colour; on a touch screen two knobs side by side, as a finger cannot take the ring); High Q; the 12 kHz shelf | none (the graph is over it) |
+  | Valve Preamp | a two-stage tube preamp (warm brown, brass-capped knobs) | Drive, Bass, Treble, Stage 2 (dim with one triode); the Stages buttons under a glass tube; Output and Mix in the strip | the tube: its heater and plate glow with the live input level and the drive |
+  | Amp + Cab | a classic amp head (brushed gold plate, black skirted knobs) | the Amp model buttons; Drive, Bass, Mid, Treble, Presence, Output; the Cab buttons and Mix in the strip | ten drive LEDs, -24 to +18 dBFS (green, amber from 0, red from +6), from the `Drive level` meter |
 
   Each knob has its exact reading in a window under it (a click opens the
   typing card) and its whole name and value on hover. Its scale always
@@ -1707,6 +1712,23 @@ of the range) does not reach it.
   and the selected band's title is underlined in its colour. The graph
   follows a face's knob while it is dragged or turned.
 
+  The Valve Preamp and the Amp + Cab (`face::colour_view`) have no curve:
+  the history strip is under the face, or beside it where the face leaves
+  240 px of the width; the meters are at the right. As the character
+  compressor's face, the face takes what a history plot of 100 px leaves,
+  keeps its proportions at the width, and is compact where a roomy face
+  does not fit the height (a one-row plate, no words under it). On a
+  phone it stacks: the plate, the side part (the tube and Stages, or the
+  Amp buttons and the LEDs), then the knobs two in a row. A choice is a
+  row of push buttons, the current one lit; each button's accessible name
+  is `Name: option` (`Cab: 4x12 Stack`), and where the whole words need
+  more rows than the room holds, a button has the first word of its
+  option (`Single`). The tube and the LEDs each have an accessible
+  description with the live value (`Tube glow 40%: input -6.0 dBFS, drive
+  12.0 dB`; `Drive level: 3.0 dBFS into the amp's stages`). A tube with no
+  input, or bypassed, keeps a faint heater glow; a disabled face is dark:
+  `Tube: disabled, cold`, the LEDs off.
+
 A handle or a fader sends the same parameter set as its control; a drag
 of an EQ node sends its frequency and gain in one request. A drag in
 progress, of a handle or a control, shows over the show's value and the
@@ -1745,7 +1767,13 @@ meters that the open view asks for: a closed view costs nothing.
   (frequency, gain and Q); Ctrl-click or Cmd-click resets its frequency
   and gain. Under the graph, a block per band (its shapes, frequency,
   gain and Q; a dynamic EQ's threshold, ratio, range, attack and release
-  too) and an `Output` block for the controls of every band. The dynamic
+  too) and an `Output` block for the controls of every band. Where the
+  blocks of more than eight bands do not fit under a graph of most of its
+  least height (the 12-band EQ on a 1024 × 768 tablet), they show a bank
+  at a time: six bands (else four, else three), with a bank switch at
+  their left (`1–6`, `7–12`). The bank follows the selected band, so a
+  click on a node shows its block, and a bank button selects its first
+  band. The graph always has every node. The dynamic
   EQ adds its full-range response as a dim line, each band's gain change
   as a warn bar from its node and in its block, and, while a band moves
   by 0.05 dB or more, the live response (each band's gain plus its
@@ -1785,9 +1813,9 @@ meters that the open view asks for: a closed view costs nothing.
   output line · GR (dB, right scale) from the top` (a gate adds `foot
   bar: open`), or `5 s: in shaded · out line · GR right` where that does
   not fit. No word is in the plot, so no trace covers one. A kind with no
-  curve (the transient shaper) and the time, modulation and colour kinds
-  with no display have the history strip as their display, as high as
-  the blocks under it leave.
+  curve and no display would have the history strip as its display, as
+  high as the blocks under it leave; the Valve Preamp and the Amp + Cab
+  have it beside or under their face.
   The current point: the curve in accent up to the input level, dashed
   lines to both axes and `In -10.0 · Out -14.0 dB` beside the dot on the
   side with more room where it fits whole, else in the plot's top left
@@ -1828,7 +1856,14 @@ meters that the open view asks for: a closed view costs nothing.
   - Reverb: the level over time, 0 to -60 dB and below: the pre-delay as
     a light gap, then a straight fall (in dB) to -60 dB at the decay time
     after it; the highs as a dashed line that falls in the decay times
-    1 − 0.9 × damping (half the effect in Classic mode), with `highs`. `P`
+    1 − 0.9 × damping (half the effect in Classic mode), with `highs`;
+    where the bass decay is not 1, the lows as a dashed warn line that
+    falls in the decay times the bass decay, with `lows` (the time axis
+    holds the longer fall). The eight early reflections are accent ticks
+    at their delays after the pre-delay (by the size) and at their levels
+    (by the early level; Ambience has its tap bank at full level, and the
+    early level adds to it), with `early`. The wet cuts that act are in
+    words at the top right (`Wet low cut 120 Hz · high cut 8.00 kHz`). `P`
     drags the pre-delay, `D` (at -60 dB) the decay.
   - Gated reverb: the gap, the gate open at 0 dB, then the release to
     -60 dB. `P`, `G` (where the gate closes) and `R` (the release) drag
@@ -1842,7 +1877,11 @@ meters that the open view asks for: a closed view costs nothing.
     carries now, in dBFS on the same axis: the input level of that
     repeat's time ago (from the view's 5 s history) at the repeat's level,
     the filters and the drive not counted; `Inner bars: the repeats now, in
-    dBFS`.
+    dBFS`. `Tap` in the title row sets the tempo from the second tap of a
+    count (`lambda_model::TapEstimator`: taps at most 2.5 s apart, the mean
+    of the last four gaps, 30 to 300 BPM) and, when Sync is off, turns
+    Sync on in the same request, so the repeats follow the taps at once.
+    It is lit while a count goes on; its hover gives the tapped tempo.
   - Chorus, flanger, phaser: one period of the LFO (its length in words on
     the time axis) at its shape and depth, -100 % to +100 %, the left side
     solid and the right side dashed at its phase (`L solid · R dashed`).
@@ -1853,16 +1892,56 @@ meters that the open view asks for: a closed view costs nothing.
   - Pitch shifter: each voice (`A`, `B`) at its interval (up, ±12
     semitones, with the fine cents) and its pan (across, `L`, `C`, `R`),
     with its interval in words, faint when its level is off.
-  - The rotary speaker, the tone and saturation, the bass enhancer and the
-    transient shaper have no parameter picture that would be true: they
-    show the meters and the controls.
-  - The reverbs and the modulation effects have no live picture beyond
-    their meters: the engine does not send an LFO's phase or a tail's
-    level apart from the output, and a moving picture made in the UI
-    would show nothing true.
+  - Rotary 122: the rotors seen from above, the horn over the drum, each
+    with its rate in words (`Horn · 0.8 Hz`, `Drum · stopped`), arrows
+    round it for the speed (one at Slow, three at Fast, none at Stop; dim
+    while bypassed or disabled), bright by its share of the balance, and
+    the two mics in front at their spread. At the right: the `Speed`
+    buttons (Slow, Fast, Stop; one lit), and a bar each for `Balance`
+    (Drum to Horn, handle `B`) and `Mic spread` (Together to 180°, handle
+    `S`), with their readings.
+  - Sub Synth: a band map, 12 Hz to 1.5 kHz (log) by -36 to +18 dB: the
+    bass band up to the frequency shaded, its edge a line (`band`); the
+    sub an octave under it as a bar (`Sub`); the 2nd, 3rd and 4th
+    harmonics as bars at their shares of the harmonics level (-6, -9 and
+    -16.5 dB); the dry level as a dashed line (`Dry 0.0 dB`). A level that
+    is off is an outline at the floor (`Sub off`). `F` drags the frequency
+    across; `S`, `H` (on the 2nd harmonic) and `D` drag their levels up and
+    down, and down to the floor is off.
+  - Transient shaper: a test hit's level over time, -60 to +30 dB: the hit
+    as it comes in (dashed; it falls 60 dB in 400 ms) and as it goes out
+    (solid; `in dashed · out solid`). The attack gain starts at the onset
+    and falls with the attack time; the sustain gain grows on the tail.
+    `A` (one attack time after the onset) drags the attack up and down and
+    the attack time across; `S` (on the tail) drags the sustain. The live
+    gain change from the `GR` meter is in words at the top right (`Live
+    cut 2.5 dB`).
+  - Vocal Tuner: the live pitch from its detail meters, large: the
+    detected note and the target note (`C#4 → D4`); the mode and the key
+    at the top left (`Natural · C Chromatic`); the correction on a bar from
+    -50 to +50 cents with its reading (`+30¢`); and one octave of keys,
+    the scale's notes tinted, the root marked and the target note lit.
+    With no voice it reads `Unvoiced`; with no live value (disabled, or no
+    meters) `—`. No handles.
+  - Harmoniser: each voice (`1` to `4`) at its interval (up: scale steps
+    in AutoKey, semitones in Fixed, ±12) and its pan (across), faint when
+    its level is off, with the note that it sings while the input is
+    voiced (`V1 +2 → E4`); the mode, the key and the input note at the top
+    right (`AutoKey in C Major · In C4`). The notes follow the kernel's
+    scale rules (`lambda_dsp::fx::pitch_detect`, `spec/dsp/harmoniser.md`).
+    No handles.
+  - The reverbs, the LFO effects and the Rotary 122 have no live picture
+    beyond their meters: the engine does not send an LFO's or a rotor's
+    phase or a tail's level apart from the output, and a moving picture
+    made in the UI would show nothing true.
 - **Graphic EQ.** The band faders stay faders: that is what a graphic
   EQ is. `Flat` stands over the bank (then `Confirm flat: all bands to
-  0 dB`, which sets the 31 bands in one request; Esc disarms); the bank
+  0 dB`, which sets the 31 bands in one request; Esc disarms), and beside
+  it the `Curve` choice (Constant Q, Proportional Q, Digi-Q, Hybrid: the
+  shape of every band, `spec/dsp/graphic_eq.md`), which the response
+  follows; where the row does not hold both, the curve is in the `Output`
+  block. Where the analyser's legend has no room left in that row, it is
+  on a line under it. The bank
   fills the width less the meter column and a margin at each side, for
   the gain words at the left and the analyser's dBFS words at the right
   (outside the bank, which scrolls on a touch screen; the analyser's

@@ -28,7 +28,7 @@
 //! Every view starts with the same title row ([`header`]): the name, then
 //! Bypass, Disable, Library (presets) and Remove, which needs a second
 //! click; a kind that takes a side-chain key adds its Key source and
-//! Listen, a plug-in its meters. A control or a handle sends the
+//! Listen, the Delay its Tap button ([`tap_button`]), a plug-in its meters. A control or a handle sends the
 //! same parameter set; a drag in progress shows over the show's value. In
 //! touch mode the control touched last comes to a tall touch-and-slide
 //! fader beside the meters ([`rotary::slide`]).
@@ -58,7 +58,7 @@ use egui::{Align2, Id, Pos2, Rect, Sense, Ui, Vec2};
 use lambda_dsp::{FxFamily, ParamGroup};
 use lambda_model::{
     Edit, FxId, FxInstance, FxKind, InsertSlot, ParamDesc, ParamId, ParamKind, ParamRef, ParamSet,
-    ParamValue, PresetFx, SampleRate,
+    ParamValue, PresetFx, SampleRate, TAP_TIMEOUT, TapEstimator, tempo_set,
 };
 use lambda_protocol::{FxSide, PresetFilter, SpectrumTap};
 
@@ -139,7 +139,11 @@ pub(super) fn body(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, running: bool)
                 editable,
             };
             let samples = history::record_levels(ui, cx, fx);
-            sections_view(ui, cx, &controls, (&samples, &[]));
+            if face::has_colour_face(fx.kind) {
+                face::colour_view(ui, cx, &controls, &samples);
+            } else {
+                sections_view(ui, cx, &controls, (&samples, &[]));
+            }
         }
     }
 }
@@ -160,8 +164,8 @@ fn keep_graph(ui: &Ui, fx: FxId, part: u8, graph: Graph) {
 /// Bypass, Disable (a transaction, which the engine admits or refuses),
 /// Library (the presets of the kind, [`library::fx_library`]), Remove (two
 /// steps); for a kind that takes a side-chain key, its source and Listen
-/// ([`dynamics::key_source`]); for a plug-in, its meters
-/// ([`plugin_meters`]). A plug-in's vendor, version and platform are the
+/// ([`dynamics::key_source`]); for the Delay, Tap ([`tap_button`]); for a
+/// plug-in, its meters ([`plugin_meters`]). A plug-in's vendor, version and platform are the
 /// name's hover text, and its rack's fault counts a warning mark beside
 /// the state. The row wraps in a narrow card. Returns true when the
 /// operator confirms the removal.
@@ -247,6 +251,10 @@ pub(super) fn header(
             ui.add_space(gap);
             key = dynamics::key_source(ui, cx, fx, editable);
         }
+        if fx.kind == FxKind::Delay {
+            ui.add_space(gap);
+            tap_button(ui, cx, fx, editable);
+        }
         // On a touch screen the face's model picker is here, so the face
         // keeps its height for its live part.
         if fx.kind == FxKind::CharacterCompressor && Density::of(ui.ctx()) == Density::Touch {
@@ -272,6 +280,55 @@ pub(super) fn header(
         dynamics::key_after(ui, cx, fx, editable, anchor);
     }
     remove
+}
+
+/// The Delay editor's Tap button. From the second tap of a count it sets
+/// the tempo of `fx` ([`tempo_set`]) and, when Sync is off, turns Sync on
+/// in the same request, so the delay follows the taps at once. It is lit
+/// while a count goes on, and its hover gives the tapped tempo. Its
+/// [`TapEstimator`] lives in the egui memory of the view.
+fn tap_button(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool) {
+    let id = Id::new(("fx-tap", fx.id));
+    let (mut tap, tapped) = ui
+        .data(|data| data.get_temp::<(TapEstimator, Option<f32>)>(id))
+        .unwrap_or_default();
+    let counting = tap.counting(cx.now);
+    let hover = tapped.map_or_else(
+        || "Tap tempo: tap two or more times; Sync goes on".to_owned(),
+        |bpm| format!("Tap tempo: {bpm:.1} BPM tapped"),
+    );
+    let response = toggle(ui, "Tap", editable, counting, Token::Accent, None).on_hover_text(hover);
+    if counting {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs_f64(TAP_TIMEOUT));
+    }
+    if !response.clicked() {
+        return;
+    }
+    let bpm = tap.tap(cx.now);
+    ui.data_mut(|data| data.insert_temp(id, (tap, bpm.or(tapped))));
+    let Some(bpm) = bpm else {
+        return;
+    };
+    let mut sets = vec![tempo_set(fx.id, bpm)];
+    let find = |key: &str| (fx.kind.params().iter()).find(|desc| desc.key == key);
+    if let Some(tempo) = find("tempo_bpm") {
+        sent(ui, fx.id, tempo, bpm);
+    }
+    if let Some(sync) = find("sync")
+        && fx.params.value(sync) < 0.5
+    {
+        sent(ui, fx.id, sync, 1.0);
+        sets.push(ParamSet {
+            target: ParamRef::Fx(fx.id, sync.id),
+            value: ParamValue::Number(1.0),
+            ramp: None,
+        });
+    }
+    cx.commands
+        .push(crate::app::Command::Request(lambda_protocol::Request::Set(
+            sets,
+        )));
 }
 
 /// True for a kind whose view has an analyser: the EQ and graphic EQ

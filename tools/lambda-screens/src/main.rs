@@ -738,6 +738,25 @@ const SHOTS: &[Shot] = &[
     ("strip-limiter", |rig| open_insert(rig, "Main", 1)),
     ("strip-reverb", |rig| open_insert(rig, "Hall", 0)),
     ("strip-delay", |rig| open_insert(rig, "Delay", 0)),
+    // A reverb with early reflections, a long bass decay and both wet
+    // cuts: the display draws and names each.
+    ("strip-reverb-shaped", |rig| {
+        if !added(rig, FxKind::Reverb) {
+            return false;
+        }
+        set_params(
+            rig,
+            FxKind::Reverb,
+            &[
+                ("early_percent", 60.0),
+                ("bass_decay", 1.6),
+                ("low_cut_hz", 120.0),
+                ("high_cut_hz", 8_000.0),
+            ],
+        );
+        rig.frames(2);
+        true
+    }),
     ("strip-character", |rig| {
         added(rig, FxKind::CharacterCompressor)
     }),
@@ -839,6 +858,7 @@ const SHOTS: &[Shot] = &[
     ("strip-dynamic-eq", |rig| added(rig, FxKind::DynamicEq)),
     ("strip-eq-band", |rig| added(rig, FxKind::EqBand)),
     ("strip-eq8", |rig| added(rig, FxKind::Eq8)),
+    ("strip-eq12", |rig| added(rig, FxKind::Eq12)),
     ("strip-expander", |rig| added(rig, FxKind::Expander)),
     ("strip-dual-expander", |rig| {
         added(rig, FxKind::DualExpander)

@@ -241,7 +241,7 @@ fn live_part(
 const LEAST_CURVE: f32 = 110.0;
 /// The least live part of a face: a history plot of 100 px that reads,
 /// with its rows under it.
-const LEAST_LIVE: f32 = 100.0 + history::CHROME;
+pub(super) const LEAST_LIVE: f32 = 100.0 + history::CHROME;
 
 /// The character compressor's view: its model's face; under it (or beside
 /// it, where the face is narrow) the live part; the meters at the right.

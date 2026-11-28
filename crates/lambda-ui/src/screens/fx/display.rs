@@ -27,16 +27,21 @@
 //! one request a frame; a double click, or Ctrl or Cmd and a click, resets
 //! it.
 
-use egui::{Align2, Id, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2, WidgetInfo, WidgetType};
-use lambda_model::{FxKind, ParamDesc};
+use egui::{
+    Align2, Id, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, WidgetInfo, WidgetType,
+};
+use lambda_dsp::fx::pitch_detect::{
+    CHROMATIC, MAJOR, ROOTS, nearest_note, scale_named, scale_step,
+};
+use lambda_model::{FxKind, ParamDesc, ParamKind, ParamRef, ParamValue};
 
 use super::history::{self, Sample};
 use super::{Controls, drag_set, highest, keep_graph, modifiers, reset, value_of};
 use crate::app::Cx;
 use crate::scale::Scale;
 use crate::theme::graph::{Axis, Graph, HANDLE, HandleLook, handle_area, paint_handle};
-use crate::theme::widgets::paint_text;
-use crate::theme::{Role, Token, space};
+use crate::theme::widgets::{paint_text, toggle_at};
+use crate::theme::{LINE, Role, Token, radius, space};
 
 /// True if `kind` has a display here.
 pub(super) fn has_display(kind: FxKind) -> bool {
@@ -49,6 +54,11 @@ pub(super) fn has_display(kind: FxKind) -> bool {
             | FxKind::Flanger
             | FxKind::Phaser
             | FxKind::PitchShift
+            | FxKind::Rotary
+            | FxKind::BassEnhancer
+            | FxKind::TransientShaper
+            | FxKind::VocalTuner
+            | FxKind::Harmoniser
     )
 }
 
@@ -61,6 +71,11 @@ pub(super) fn show(ui: &mut Ui, cx: &mut Cx<'_>, controls: &Controls<'_>, rect: 
         FxKind::Delay => view.delay(ui, cx),
         FxKind::Chorus | FxKind::Flanger | FxKind::Phaser => view.lfo(ui),
         FxKind::PitchShift => view.pitch(ui),
+        FxKind::Rotary => view.rotary(ui, cx),
+        FxKind::BassEnhancer => view.bass(ui, cx),
+        FxKind::TransientShaper => view.transient(ui, cx),
+        FxKind::VocalTuner => view.tuner(ui, cx),
+        FxKind::Harmoniser => view.harmoniser(ui, cx),
         _ => {}
     }
 }
@@ -71,6 +86,39 @@ const LEVEL: Axis = Axis::linear(-72.0, 6.0);
 /// The 0 dB line has no words: the pre-delay's handle stands on it.
 const LEVEL_MARKS: [(f32, &str); 4] =
     [(0.0, ""), (-20.0, "-20 dB"), (-40.0, "-40"), (-60.0, "-60")];
+/// The reverb's eight early-reflection taps: their base delay in frames at
+/// 48 kHz (at size 100 %) and their gain (`spec/dsp/reverb.md`, "Ambience
+/// early reflections and late gain"; the left side's magnitudes).
+const EARLY_TAPS: [(f32, f32); 8] = [
+    (149.0, 0.17),
+    (251.0, 0.145),
+    (379.0, 0.125),
+    (509.0, 0.105),
+    (661.0, 0.09),
+    (829.0, 0.075),
+    (1_013.0, 0.065),
+    (1_231.0, 0.055),
+];
+/// The sub synth's frequency axis, in Hz: from under the lowest sub to
+/// over the highest 4th harmonic.
+const SUB_FREQ: Axis = Axis {
+    min: 12.0,
+    max: 1_500.0,
+    log: true,
+};
+/// The sub synth's level axis, in dB.
+const SUB_LEVEL: Axis = Axis::linear(-36.0, 18.0);
+/// The level of a sub synth handle whose level is off, a little over the
+/// floor so it stays whole; a drag down to it turns the level off.
+const SUB_OFF: f32 = -32.0;
+/// The harmonics of the sub synth: their order, their share of the
+/// harmonics level and their name (`spec/dsp/enhancer.md`).
+const HARMONICS: [(f32, f32, &str); 3] =
+    [(2.0, 0.5, "2nd"), (3.0, 0.35, "3rd"), (4.0, 0.15, "4th")];
+/// The transient display's level axis, in dB.
+const TRANSIENT_LEVEL: Axis = Axis::linear(-60.0, 30.0);
+/// The time in which the transient display's hit falls by 60 dB, in ms.
+const PULSE_MS: f32 = 400.0;
 /// The lowest repeat that a delay display draws, in dB.
 const REPEAT_FLOOR: f32 = -48.0;
 /// The most repeats that a delay display draws.
@@ -253,7 +301,12 @@ impl View<'_> {
         );
     }
 
-    /// The reverb's decay: the gap, the fall, the highs' fall.
+    /// The reverb's decay: the gap, the early reflections, the fall, the
+    /// highs' and the lows' falls, and the wet cuts in words.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one display: its words, its traces and its two handles"
+    )]
     fn reverb(&self, ui: &Ui, cx: &mut Cx<'_>) {
         let (Some(predelay), Some(decay)) = (self.param("predelay_ms"), self.param("decay_ms"))
         else {
@@ -269,21 +322,81 @@ impl View<'_> {
             1.0
         };
         let highs = time * (1.0 - 0.9 * damping * scale);
+        let bass = self.value("bass_decay", 1.0);
+        let lows = time * bass;
+        let early = self.value("early_percent", 0.0);
+        let ambience = (self.value("mode", 1.0) - 4.0).abs() < 0.5;
+        // Ambience has its tap bank at full level, and the early level adds
+        // to it; another mode has the taps at the early level alone.
+        let tap_gain = if ambience {
+            1.0 + early / 100.0
+        } else {
+            early / 100.0
+        };
+        let size = self.value("size_percent", 100.0) / 100.0;
+        let taps: Vec<(f32, f32)> = if tap_gain > 0.0 {
+            (EARLY_TAPS.iter())
+                .map(|(frames, gain)| {
+                    (pre + frames / 48.0 * size, 20.0 * (gain * tap_gain).log10())
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let damping_words = self
             .param("damping_percent")
             .map_or_else(String::new, |desc| {
                 format!(" (damping {})", reading(desc, damping * 100.0))
             });
+        let lows_words = match self.param("bass_decay") {
+            Some(desc) if (bass - 1.0).abs() > 0.005 => format!(
+                "; the lows fall to -60 dB in {} (bass decay {})",
+                reading(decay, lows),
+                reading(desc, bass)
+            ),
+            _ => String::new(),
+        };
+        let early_words = match (taps.first(), taps.last(), self.param("early_percent")) {
+            (Some((first, _)), Some((last, _)), Some(desc)) => format!(
+                "; early reflections from {} to {} after the pre-delay ({})",
+                time_words(first - pre),
+                time_words(last - pre),
+                if ambience && early <= 0.0 {
+                    "Ambience".to_owned()
+                } else {
+                    reading(desc, early)
+                },
+            ),
+            _ => String::new(),
+        };
+        let mut cuts = Vec::new();
+        if let Some(desc) = self.param("low_cut_hz") {
+            let hz = value_of(self.controls.values, desc);
+            if hz > 0.0 {
+                cuts.push(format!("low cut {}", reading(desc, hz)));
+            }
+        }
+        if let Some(desc) = self.param("high_cut_hz") {
+            let hz = value_of(self.controls.values, desc);
+            if hz < desc.max - 0.5 {
+                cuts.push(format!("high cut {}", reading(desc, hz)));
+            }
+        }
+        let cut_words = if cuts.is_empty() {
+            String::new()
+        } else {
+            format!("; wet {}", cuts.join(", "))
+        };
         self.describe(
             ui,
             &format!(
-                "Reverb decay: level over time: a pre-delay of {}, then a fall to -60 dB at {} after it; the highs fall to -60 dB in {}{damping_words}.",
+                "Reverb decay: level over time: a pre-delay of {}, then a fall to -60 dB at {} after it; the highs fall to -60 dB in {}{damping_words}{lows_words}{early_words}{cut_words}.",
                 reading(predelay, pre),
                 reading(decay, time),
                 reading(decay, highs),
             ),
         );
-        let x = self.time_axis(ui, pre + time * 72.0 / 60.0);
+        let x = self.time_axis(ui, pre + time.max(lows) * 72.0 / 60.0);
         let graph = Graph {
             rect: self.rect,
             x,
@@ -306,16 +419,31 @@ impl View<'_> {
             ]
         };
         let painter = ui.painter().with_clip_rect(graph.rect);
-        let highs_line: Vec<Pos2> = fall(highs)
-            .into_iter()
-            .map(|(across, up)| graph.at(across, up))
-            .collect();
-        painter.add(Shape::dashed_line(
-            &highs_line,
-            Stroke::new(1.5, Token::Info.color()),
-            5.0,
-            3.0,
-        ));
+        let dashed = |length: f32, token: Token| {
+            let line: Vec<Pos2> = fall(length)
+                .into_iter()
+                .map(|(across, up)| graph.at(across, up))
+                .collect();
+            painter.add(Shape::dashed_line(
+                &line,
+                Stroke::new(1.5, token.color()),
+                5.0,
+                3.0,
+            ));
+        };
+        dashed(highs, Token::Info);
+        if !lows_words.is_empty() {
+            dashed(lows, Token::Warn);
+        }
+        // Each early reflection is a tick from the floor to its level.
+        for (at, db) in &taps {
+            let top = graph.point(*at, db.max(LEVEL.min));
+            painter.vline(
+                top.x,
+                top.y..=graph.rect.bottom(),
+                Stroke::new(1.5, Token::Accent.color()),
+            );
+        }
         graph.paint_curve(ui, fall(time).into_iter(), self.stroke());
         Self::word(
             ui,
@@ -324,6 +452,33 @@ impl View<'_> {
             Align2::RIGHT_TOP,
             "highs",
         );
+        if !lows_words.is_empty() {
+            Self::word(
+                ui,
+                &graph,
+                graph.point(pre + lows, -60.0) + Vec2::new(space::S4, space::S4),
+                Align2::LEFT_TOP,
+                "lows",
+            );
+        }
+        if let Some((at, db)) = (taps.iter()).max_by(|a, b| a.1.total_cmp(&b.1)) {
+            Self::word(
+                ui,
+                &graph,
+                graph.point(*at, *db) + Vec2::new(space::S6, 0.0),
+                Align2::LEFT_BOTTOM,
+                "early",
+            );
+        }
+        if !cuts.is_empty() {
+            Self::word(
+                ui,
+                &graph,
+                graph.rect.right_top() + Vec2::new(-space::S6, space::S4),
+                Align2::RIGHT_TOP,
+                &format!("Wet {}", cuts.join(" · ")),
+            );
+        }
         Self::word(
             ui,
             &graph,
@@ -871,6 +1026,849 @@ impl View<'_> {
             );
         }
     }
+
+    /// The value of the live detail meter `key` of the effect: none while
+    /// the effect is disabled, the engine sends none, or it is not a number.
+    fn meter(&self, cx: &Cx<'_>, key: &str) -> Option<f32> {
+        let fx = self.controls.fx;
+        let id = (fx.kind.meters().iter())
+            .find(|meter| meter.key == key)?
+            .id
+            .0;
+        super::levels(cx, fx)?
+            .value(id, cx.now)
+            .filter(|value| value.is_finite())
+    }
+
+    /// The index and the label of the choice `key` at its value.
+    fn choice(&self, key: &str) -> (usize, &'static str) {
+        let Some(desc) = self.param(key) else {
+            return (0, "");
+        };
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a choice index"
+        )]
+        let index = value_of(self.controls.values, desc).round().max(0.0) as usize;
+        match desc.kind {
+            ParamKind::Choice(labels) if !labels.is_empty() => {
+                let index = index.min(labels.len() - 1);
+                (index, labels[index])
+            }
+            _ => (index, ""),
+        }
+    }
+
+    /// The display's ground: the base fill and a hairline border.
+    fn ground(&self, ui: &Ui) {
+        let painter = ui.painter();
+        painter.rect_filled(self.rect, radius::SMALL, Token::Base.color());
+        painter.rect_stroke(
+            self.rect,
+            radius::SMALL,
+            Token::Hairline.hairline(),
+            StrokeKind::Inside,
+        );
+    }
+
+    /// The rotary speaker seen from above: the horn (small, top) and the
+    /// drum (large, under it) with their speed, the two mics at their
+    /// spread, and at the right the speed buttons and the balance (`B`)
+    /// and spread (`S`) bars.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one display: its words, two rotors, the speed buttons and two bars"
+    )]
+    fn rotary(&self, ui: &Ui, cx: &mut Cx<'_>) {
+        let (Some(speed_desc), Some(balance_desc), Some(spread_desc)) = (
+            self.param("speed"),
+            self.param("balance_percent"),
+            self.param("spread_percent"),
+        ) else {
+            return;
+        };
+        let values = self.controls.values;
+        let (speed, speed_word) = self.choice("speed");
+        let speed = speed.min(2);
+        let balance = value_of(values, balance_desc);
+        let spread = value_of(values, spread_desc);
+        let b = (balance / 100.0).clamp(-1.0, 1.0);
+        let gains = [(1.0 + b).min(1.0), (1.0 - b).min(1.0)];
+        let rates = [ROTOR_HZ[0][speed], ROTOR_HZ[1][speed]];
+        let apart = 180.0 * (spread / 100.0).clamp(0.0, 1.0);
+        self.describe(
+            ui,
+            &format!(
+                "Rotary: speed {speed_word}: the horn turns at {:.1} Hz and the drum at {:.1} Hz; the mics {apart:.0}° apart (spread {}); balance {}: the horn at {:.0}%, the drum at {:.0}%.",
+                rates[0],
+                rates[1],
+                reading(spread_desc, spread),
+                reading(balance_desc, balance),
+                gains[0] * 100.0,
+                gains[1] * 100.0,
+            ),
+        );
+        self.ground(ui);
+        let rect = self.rect;
+        let panel_width = (rect.width() * 0.42).clamp(150.0, 300.0);
+        let rotors = Rect::from_min_max(
+            rect.min,
+            Pos2::new(rect.right() - panel_width, rect.bottom()),
+        )
+        .shrink(space::S8);
+        let panel = Rect::from_min_max(Pos2::new(rect.right() - panel_width, rect.top()), rect.max)
+            .shrink(space::S8);
+        // The horn over the drum, each with its arrows over it and its
+        // mics and their words under it: the two take 3.4 drum radii and
+        // 56 px of rings.
+        let drum_radius = ((rotors.height() - 56.0) / 3.4)
+            .min(rotors.width() * 0.22)
+            .max(8.0);
+        let horn_radius = drum_radius * 0.7;
+        let x = rotors.left() + drum_radius + 22.0;
+        let horn = Pos2::new(x, rotors.top() + horn_radius + 6.0);
+        let drum = Pos2::new(x, rotors.bottom() - drum_radius - 22.0);
+        let live = !self.controls.fx.bypass && !self.controls.fx.disabled;
+        for (index, (centre, radius)) in [(horn, horn_radius), (drum, drum_radius)]
+            .into_iter()
+            .enumerate()
+        {
+            paint_rotor(
+                ui,
+                (centre, radius),
+                (index == 0, gains[index]),
+                (speed, live),
+                spread,
+            );
+            let name = if index == 0 { "Horn" } else { "Drum" };
+            let words = if rates[index] > 0.0 {
+                format!("{name} · {:.1} Hz", rates[index])
+            } else {
+                format!("{name} · stopped")
+            };
+            paint_text(
+                ui,
+                centre + Vec2::new(radius + 24.0, 0.0),
+                Align2::LEFT_CENTER,
+                words,
+                Role::Label,
+                Token::Text,
+                rotors.right() - centre.x - radius - 24.0,
+            );
+        }
+        // The speed: one lit button each.
+        let row = crate::theme::Density::of(ui.ctx()).row();
+        let gap = space::S4;
+        paint_text(
+            ui,
+            panel.left_top(),
+            Align2::LEFT_TOP,
+            "Speed",
+            Role::Label,
+            Token::Dim,
+            panel.width(),
+        );
+        let top = panel.top() + LINE;
+        let width = (panel.width() - 2.0 * gap) / 3.0;
+        for (index, label) in ["Slow", "Fast", "Stop"].into_iter().enumerate() {
+            #[allow(clippy::cast_precision_loss, reason = "three buttons")]
+            let left = panel.left() + (width + gap) * index as f32;
+            let button = Rect::from_min_size(Pos2::new(left, top), Vec2::new(width, row));
+            let on = speed == index;
+            let response = toggle_at(
+                ui,
+                button,
+                Id::new(("fx-display-speed", self.controls.fx.id, index)),
+                label,
+                self.controls.editable,
+                on,
+                Token::Accent,
+            )
+            .on_hover_text(format!("Speed: {label}"));
+            if response.clicked() && !on {
+                #[allow(clippy::cast_precision_loss, reason = "a choice index")]
+                let value = index as f32;
+                cx.set(
+                    ParamRef::Fx(self.controls.fx.id, speed_desc.id),
+                    ParamValue::Number(value),
+                );
+                super::sent(ui, self.controls.fx.id, speed_desc, value);
+            }
+        }
+        // The balance and the spread: a bar each, with its handle.
+        let bars = Rect::from_min_max(Pos2::new(panel.left(), top + row + gap), panel.max);
+        let pitch = (bars.height() / 2.0).min(3.0 * LINE + 12.0);
+        let id = self.controls.fx.id;
+        let mut first = None;
+        for (index, (desc, value, label, ends, axis)) in [
+            (
+                balance_desc,
+                balance,
+                "B",
+                ["Drum", "Horn"],
+                Axis::linear(-100.0, 100.0),
+            ),
+            (
+                spread_desc,
+                spread,
+                "S",
+                ["Together", "180°"],
+                Axis::linear(0.0, 100.0),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            #[allow(clippy::cast_precision_loss, reason = "two bars")]
+            let top = bars.top() + pitch * index as f32;
+            let name = if index == 0 { "Balance" } else { "Mic spread" };
+            paint_text(
+                ui,
+                Pos2::new(bars.left(), top),
+                Align2::LEFT_TOP,
+                name,
+                Role::Label,
+                Token::Dim,
+                bars.width() / 2.0,
+            );
+            paint_text(
+                ui,
+                Pos2::new(bars.right(), top),
+                Align2::RIGHT_TOP,
+                reading(desc, value),
+                Role::Mono,
+                Token::Text,
+                bars.width() / 2.0,
+            );
+            let track = Rect::from_min_size(
+                Pos2::new(bars.left() + HANDLE, top + LINE + 2.0),
+                Vec2::new(bars.width() - 2.0 * HANDLE, 2.0 * HANDLE + 2.0),
+            );
+            let graph = Graph {
+                rect: track,
+                x: axis,
+                y: Axis::linear(0.0, 1.0),
+            };
+            let rail = Rect::from_center_size(track.center(), Vec2::new(track.width(), 3.0));
+            ui.painter()
+                .rect_filled(rail, radius::SMALL, Token::SegmentOff.color());
+            let middle = graph.point(f32::midpoint(axis.min, axis.max), 0.5).x;
+            ui.painter().vline(
+                middle,
+                (track.top() + 3.0)..=(track.bottom() - 3.0),
+                Token::Faint.hairline(),
+            );
+            for (end, align) in ends.into_iter().zip([Align2::LEFT_TOP, Align2::RIGHT_TOP]) {
+                let at = if align == Align2::LEFT_TOP {
+                    track.left_bottom()
+                } else {
+                    track.right_bottom()
+                };
+                paint_text(
+                    ui,
+                    at,
+                    align,
+                    end,
+                    Role::MonoSmall,
+                    Token::Dim,
+                    track.width() / 2.0,
+                );
+            }
+            let center = graph.point(value, 0.5);
+            if let Some((across, _)) = self.handle(ui, cx, &graph, (center, label, &[]), desc, true)
+            {
+                drag_set(ui, cx, id, desc, axis.value(axis.fraction(value) + across));
+            }
+            if index == 0 {
+                first = Some(graph);
+            }
+        }
+        if let Some(graph) = first {
+            keep_graph(ui, id, 0, graph);
+        }
+    }
+
+    /// The sub synth's band map: the bass band up to the frequency (`F`),
+    /// the sub an octave under it, the 2nd to 4th harmonics over it, each a
+    /// bar at its level (`S`, `H`), and the dry level as a dashed line
+    /// (`D`). A level that is off has no bar.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one display: its words, its bars and its four handles"
+    )]
+    fn bass(&self, ui: &Ui, cx: &mut Cx<'_>) {
+        let (Some(freq), Some(sub), Some(harmonics), Some(dry)) = (
+            self.param("freq_hz"),
+            self.param("sub_db"),
+            self.param("harmonics_db"),
+            self.param("dry_db"),
+        ) else {
+            return;
+        };
+        let values = self.controls.values;
+        let (hz, sub_db, harm_db, dry_db) = (
+            value_of(values, freq),
+            value_of(values, sub),
+            value_of(values, harmonics),
+            value_of(values, dry),
+        );
+        let harmonic_words: Vec<String> = HARMONICS
+            .iter()
+            .map(|(order, _, name)| format!("{name} {:.0} Hz", hz * order))
+            .collect();
+        self.describe(
+            ui,
+            &format!(
+                "Sub Synth: the bass band up to {}; the sub an octave under it, at {:.0} Hz, at {}; the harmonics ({}) from {}; the dry signal at {}.",
+                reading(freq, hz),
+                hz / 2.0,
+                reading(sub, sub_db),
+                harmonic_words.join(", "),
+                reading(harmonics, harm_db),
+                reading(dry, dry_db),
+            ),
+        );
+        let graph = Graph {
+            rect: self.rect,
+            x: SUB_FREQ,
+            y: SUB_LEVEL,
+        };
+        graph.paint_frame(
+            ui,
+            &[
+                (20.0, "20 Hz"),
+                (50.0, "50"),
+                (100.0, "100"),
+                (200.0, "200"),
+                (500.0, "500"),
+                (1_000.0, "1k"),
+            ],
+            &[(12.0, "+12"), (0.0, "0 dB"), (-12.0, "-12"), (-24.0, "-24")],
+            Some(0.0),
+        );
+        keep_graph(ui, self.controls.fx.id, 0, graph);
+        let painter = ui.painter().with_clip_rect(graph.rect);
+        let cutoff = graph.point(hz, 0.0).x;
+        painter.rect_filled(
+            Rect::from_min_max(
+                graph.rect.left_top(),
+                Pos2::new(cutoff, graph.rect.bottom()),
+            ),
+            0.0,
+            Token::HoverFill.color().gamma_multiply(0.35),
+        );
+        painter.vline(
+            cutoff,
+            graph.rect.y_range(),
+            Stroke::new(1.5, Token::Accent.color()),
+        );
+        Self::word(
+            ui,
+            &graph,
+            Pos2::new(cutoff - space::S4, graph.rect.bottom() - space::S16),
+            Align2::RIGHT_BOTTOM,
+            "band",
+        );
+        if dry_db.is_finite() {
+            let y = graph.point(hz, dry_db).y;
+            painter.add(Shape::dashed_line(
+                &[
+                    Pos2::new(graph.rect.left(), y),
+                    Pos2::new(graph.rect.right(), y),
+                ],
+                Stroke::new(1.5, Token::Dim.color()),
+                5.0,
+                3.0,
+            ));
+        }
+        Self::word(
+            ui,
+            &graph,
+            Pos2::new(
+                graph.rect.right() - 3.0 * HANDLE,
+                graph.point(hz, dry_db.max(SUB_LEVEL.min)).y - space::S4,
+            ),
+            Align2::RIGHT_BOTTOM,
+            &format!("Dry {}", reading(dry, dry_db)),
+        );
+        let token = if self.controls.fx.bypass {
+            Token::Dim
+        } else {
+            Token::Text
+        };
+        // One bar at `at` Hz up to `db`, its name over it; an outline at
+        // the floor where the level is off.
+        let bar = |at: f32, db: f32, name: &str, colour: Token| {
+            let x = graph.point(at, 0.0).x;
+            if db.is_finite() {
+                let top = graph
+                    .point(at, db)
+                    .y
+                    .clamp(graph.rect.top(), graph.rect.bottom());
+                let bar = Rect::from_min_max(
+                    Pos2::new(x - 5.0, top),
+                    Pos2::new(x + 5.0, graph.rect.bottom()),
+                );
+                painter.rect_filled(bar, 1.0, colour.color());
+                Self::word(
+                    ui,
+                    &graph,
+                    Pos2::new(x, top - space::S2),
+                    Align2::CENTER_BOTTOM,
+                    name,
+                );
+            } else {
+                let rest = Rect::from_min_max(
+                    Pos2::new(x - 5.0, graph.rect.bottom() - 8.0),
+                    Pos2::new(x + 5.0, graph.rect.bottom()),
+                );
+                painter.rect_stroke(rest, 1.0, Token::Faint.hairline(), StrokeKind::Inside);
+                Self::word(
+                    ui,
+                    &graph,
+                    Pos2::new(x, rest.top() - space::S2),
+                    Align2::CENTER_BOTTOM,
+                    &format!("{name} off"),
+                );
+            }
+        };
+        bar(hz / 2.0, sub_db, "Sub", Token::Info);
+        for (order, share, name) in HARMONICS {
+            bar(hz * order, harm_db + 20.0 * share.log10(), name, token);
+        }
+        // `H` stands on the 2nd harmonic: its bar is the harmonics level
+        // less 6 dB.
+        let second = 20.0 * HARMONICS[0].1.log10();
+        let floor = SUB_OFF;
+        let id = self.controls.fx.id;
+        let centers = [
+            graph.point(hz, 15.0),
+            graph.point(hz / 2.0, sub_db.max(floor)),
+            graph.point(hz * 2.0, (harm_db + second).max(floor)),
+            graph.point(1_250.0, dry_db.max(floor)),
+        ];
+        if let Some((across, _)) =
+            self.handle(ui, cx, &graph, (centers[0], "F", &centers), freq, true)
+        {
+            drag_set(
+                ui,
+                cx,
+                id,
+                freq,
+                SUB_FREQ.value(SUB_FREQ.fraction(hz) + across),
+            );
+        }
+        for (center, label, desc, value, offset) in [
+            (centers[1], "S", sub, sub_db, 0.0),
+            (centers[2], "H", harmonics, harm_db, second),
+            (centers[3], "D", dry, dry_db, 0.0),
+        ] {
+            if let Some((_, up)) =
+                self.handle(ui, cx, &graph, (center, label, &centers), desc, true)
+            {
+                let start = SUB_LEVEL.fraction((value + offset).max(floor));
+                let moved = SUB_LEVEL.value(start + up);
+                // Down to the floor is off.
+                let new = if moved <= floor + 0.5 {
+                    desc.min
+                } else {
+                    moved - offset
+                };
+                drag_set(ui, cx, id, desc, new);
+            }
+        }
+    }
+
+    /// The transient shaper's envelope: a drum hit as it comes in (dashed)
+    /// and as it goes out (solid). The attack gain starts at the attack and
+    /// falls with the attack time (`A`, one attack time after the onset);
+    /// the sustain gain grows on the tail (`S`). The live gain change is in
+    /// words at the top right.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one display: its words, two traces and two handles"
+    )]
+    fn transient(&self, ui: &Ui, cx: &mut Cx<'_>) {
+        let (Some(attack), Some(sustain), Some(time)) = (
+            self.param("attack_db"),
+            self.param("sustain_db"),
+            self.param("attack_time_ms"),
+        ) else {
+            return;
+        };
+        let values = self.controls.values;
+        let (a, s, t) = (
+            value_of(values, attack),
+            value_of(values, sustain),
+            value_of(values, time).max(0.1),
+        );
+        // The sustain's growth time: the illustration's, slower than the
+        // attack's fall.
+        let grow = (4.0 * t).max(40.0);
+        let pulse = |ms: f32| -60.0 * ms / PULSE_MS;
+        let gain = |ms: f32| a * (-ms / t).exp() + s * (1.0 - (-ms / grow).exp());
+        self.describe(
+            ui,
+            &format!(
+                "Transient shaper: a hit's level over time, dashed as it comes in and solid as it goes out: the attack {} falls with the attack time {} (to {:+.1} dB after one attack time); the sustain {} grows on the tail.",
+                reading(attack, a),
+                reading(time, t),
+                a / std::f32::consts::E,
+                reading(sustain, s),
+            ),
+        );
+        let x = self.time_axis(ui, (8.0 * t).max(300.0));
+        let graph = Graph {
+            rect: self.rect,
+            x,
+            y: TRANSIENT_LEVEL,
+        };
+        self.frame(
+            ui,
+            &graph,
+            &[
+                (24.0, "+24"),
+                (12.0, "+12"),
+                (0.0, "0 dB"),
+                (-24.0, "-24"),
+                (-48.0, "-48"),
+            ],
+        );
+        let points = |shaped: bool| {
+            let mut line = vec![(0.0, 0.0)];
+            line.extend((0..=96u8).map(|step| {
+                let ms = x.max * f32::from(step) / 96.0;
+                let db = pulse(ms) + if shaped { gain(ms) } else { 0.0 };
+                (x.fraction(ms), TRANSIENT_LEVEL.fraction(db))
+            }));
+            line
+        };
+        let original: Vec<Pos2> = points(false)
+            .into_iter()
+            .map(|(across, up)| graph.at(across, up))
+            .collect();
+        ui.painter()
+            .with_clip_rect(graph.rect)
+            .add(Shape::dashed_line(
+                &original,
+                Stroke::new(1.5, Token::Info.color()),
+                5.0,
+                3.0,
+            ));
+        graph.paint_curve(ui, points(true).into_iter(), self.stroke());
+        Self::word(
+            ui,
+            &graph,
+            graph.rect.left_bottom() + Vec2::new(space::S4, -space::S16),
+            Align2::LEFT_BOTTOM,
+            "in dashed · out solid",
+        );
+        // The live gain change, from the engine's reduction meter.
+        if super::levels(cx, self.controls.fx).is_some() {
+            let cut = super::reduction(cx, self.controls.fx);
+            Self::word(
+                ui,
+                &graph,
+                graph.rect.right_top() + Vec2::new(-space::S6, space::S4),
+                Align2::RIGHT_TOP,
+                &format!("Live cut {cut:.1} dB"),
+            );
+        }
+        let id = self.controls.fx.id;
+        let tail = x.max * 0.7;
+        let a_at = pulse(t) + gain(t);
+        let s_at = pulse(tail) + gain(tail);
+        let centers = [graph.point(t, a_at), graph.point(tail, s_at)];
+        if let Some((across, up)) =
+            self.handle(ui, cx, &graph, (centers[0], "A", &centers), attack, true)
+        {
+            let lifted = TRANSIENT_LEVEL.value(TRANSIENT_LEVEL.fraction(a_at) + up) - a_at;
+            let mut moves = Vec::new();
+            if up.abs() > f32::EPSILON {
+                moves.push((attack, a + lifted * std::f32::consts::E));
+            }
+            if across.abs() > f32::EPSILON {
+                moves.push((time, x.value(x.fraction(t) + across)));
+            }
+            super::drag_set_all(ui, cx, id, &moves);
+        }
+        if let Some((_, up)) =
+            self.handle(ui, cx, &graph, (centers[1], "S", &centers), sustain, true)
+        {
+            let lifted = TRANSIENT_LEVEL.value(TRANSIENT_LEVEL.fraction(s_at) + up) - s_at;
+            let share = (1.0 - (-tail / grow).exp()).max(0.1);
+            drag_set(ui, cx, id, sustain, s + lifted / share);
+        }
+    }
+
+    /// The vocal tuner's live pitch: the detected note and the target note
+    /// in large words, the correction on a meter from -50 to +50 cents,
+    /// and an octave of keys with the root's scale tinted and the target
+    /// note lit. With no voice (or no live value) it rests.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one display: its words, the readout, the meter and the keys"
+    )]
+    fn tuner(&self, ui: &Ui, cx: &Cx<'_>) {
+        let (_, mode) = self.choice("mode");
+        let (root, root_word) = self.choice("root");
+        let (_, scale_word) = self.choice("scale");
+        let classes = scale_named(scale_word).unwrap_or(CHROMATIC);
+        let live = super::levels(cx, self.controls.fx).is_some();
+        let detected = self.meter(cx, "detected_midi").filter(|midi| *midi > 0.5);
+        let target = detected.and(self.meter(cx, "target_midi").filter(|midi| *midi > 0.5));
+        let cents = detected.and(self.meter(cx, "correction_cents"));
+        #[allow(clippy::cast_possible_truncation, reason = "a MIDI note")]
+        let note = |midi: f32| midi.round() as i32;
+        let readout = match detected {
+            Some(midi) => format!(
+                "{} \u{2192} {}",
+                note_name(note(midi)),
+                target.map_or_else(|| "\u{2014}".to_owned(), |midi| note_name(note(midi)))
+            ),
+            None if live => "Unvoiced".to_owned(),
+            None => "\u{2014}".to_owned(),
+        };
+        let cents_words = cents.map_or_else(String::new, |cents| format!("{cents:+.0}\u{a2}"));
+        let live_words = match (detected, cents) {
+            (Some(_), Some(cents)) => format!("{readout}, a correction of {cents:+.0} cents"),
+            (Some(_), None) => readout.clone(),
+            (None, _) if live => "no voice".to_owned(),
+            (None, _) => "no live pitch".to_owned(),
+        };
+        self.describe(
+            ui,
+            &format!("Vocal Tuner: {mode} mode, {root_word} {scale_word}; now {live_words}."),
+        );
+        self.ground(ui);
+        let rect = self.rect.shrink(space::S8);
+        let token = if detected.is_some() {
+            Token::Text
+        } else {
+            Token::Dim
+        };
+        // The readout, large, with the key under it.
+        let mut font = Role::Wordmark.font();
+        font.size = (rect.height() * 0.2).clamp(16.0, 30.0);
+        let readout_rect = ui.painter().text(
+            Pos2::new(rect.center().x, rect.top()),
+            Align2::CENTER_TOP,
+            &readout,
+            font,
+            token.color(),
+        );
+        paint_text(
+            ui,
+            rect.left_top(),
+            Align2::LEFT_TOP,
+            format!("{mode} · {root_word} {scale_word}"),
+            Role::Label,
+            Token::Dim,
+            rect.width() / 3.0,
+        );
+        // The cents meter: -50 to +50, the bar from 0 to the correction.
+        let meter = Rect::from_min_size(
+            Pos2::new(rect.left() + 40.0, readout_rect.bottom() + space::S8),
+            Vec2::new((rect.width() - 80.0).max(40.0), 10.0),
+        );
+        let cents_axis = Axis::linear(-50.0, 50.0);
+        let at = |value: f32| {
+            meter.left() + meter.width() * cents_axis.fraction(value.clamp(-50.0, 50.0))
+        };
+        let painter = ui.painter();
+        painter.rect_filled(meter, radius::SMALL, Token::SegmentOff.color());
+        for (value, words) in [
+            (-50.0, "-50\u{a2}"),
+            (-25.0, ""),
+            (0.0, "0"),
+            (25.0, ""),
+            (50.0, "+50\u{a2}"),
+        ] {
+            painter.vline(
+                at(value),
+                (meter.bottom())..=(meter.bottom() + 4.0),
+                Token::Dim.hairline(),
+            );
+            if !words.is_empty() {
+                paint_text(
+                    ui,
+                    Pos2::new(at(value), meter.bottom() + 4.0),
+                    Align2::CENTER_TOP,
+                    words,
+                    Role::MonoSmall,
+                    Token::Dim,
+                    60.0,
+                );
+            }
+        }
+        if let Some(cents) = cents {
+            let (from, to) = (at(0.0), at(cents));
+            painter.rect_filled(
+                Rect::from_x_y_ranges(from.min(to)..=from.max(to), meter.y_range()),
+                radius::SMALL,
+                Token::Accent.color(),
+            );
+            painter.vline(
+                to,
+                (meter.top() - 3.0)..=(meter.bottom() + 3.0),
+                Stroke::new(2.0, Token::Text.color()),
+            );
+            paint_text(
+                ui,
+                Pos2::new(meter.right() + space::S6, meter.center().y),
+                Align2::LEFT_CENTER,
+                &cents_words,
+                Role::Mono,
+                Token::Text,
+                40.0,
+            );
+        }
+        // The keys of one octave from C.
+        let keys_top = meter.bottom() + LINE + space::S8;
+        let keys = Rect::from_min_max(
+            Pos2::new(rect.left(), keys_top),
+            Pos2::new(rect.right(), rect.bottom() - LINE),
+        );
+        if keys.height() >= 16.0 {
+            let lit = target.map(|midi| note(midi).rem_euclid(12));
+            paint_keys(ui, keys, (classes, root), lit);
+            paint_text(
+                ui,
+                Pos2::new(keys.left(), rect.bottom()),
+                Align2::LEFT_BOTTOM,
+                format!(
+                    "{root_word} {scale_word}: the scale's keys tinted, the root marked, the target note lit"
+                ),
+                Role::Label,
+                Token::Dim,
+                keys.width(),
+            );
+        }
+    }
+
+    /// The harmoniser's voices at their interval (up: scale steps in
+    /// `AutoKey`, semitones in `Fixed`) and their pan (across), dim when a
+    /// voice is off, with the note that each one sings while the input is
+    /// voiced; the mode, the key and the input note at the top right.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one display: its words, its frame and four voices"
+    )]
+    fn harmoniser(&self, ui: &Ui, cx: &Cx<'_>) {
+        let (mode, mode_word) = self.choice("mode");
+        let auto = mode == 0;
+        let (root, root_word) = self.choice("root");
+        let (_, scale_word) = self.choice("scale");
+        let classes = scale_named(scale_word).unwrap_or(MAJOR);
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_possible_wrap,
+            reason = "a pitch class and a MIDI note"
+        )]
+        let (root, rounded) = (root as i32, |midi: f32| midi.round() as i32);
+        let detected = self.meter(cx, "detected_midi").filter(|midi| *midi > 0.5);
+        // The input note that the voices move from (`spec/dsp/harmoniser.md`).
+        let held = detected.map(|midi| {
+            if auto {
+                nearest_note(classes, root, midi)
+            } else {
+                rounded(midi)
+            }
+        });
+        let unit = if auto { "steps" } else { "st" };
+        let voices: Vec<(usize, i32, f32, bool)> = (1..=4usize)
+            .map(|n| {
+                let interval = rounded(self.value(&format!("voice{n}_interval"), 0.0));
+                let pan = self.value(&format!("voice{n}_pan_percent"), 0.0);
+                let on = self.value(&format!("voice{n}_level_db"), 0.0).is_finite();
+                (n, interval, pan, on)
+            })
+            .collect();
+        let sung = |interval: i32| {
+            held.map(|note| {
+                if auto {
+                    scale_step(classes, root, note, interval)
+                } else {
+                    note + interval
+                }
+            })
+        };
+        let key_words = if auto {
+            format!("{mode_word} in {root_word} {scale_word}")
+        } else {
+            mode_word.to_owned()
+        };
+        let input_words =
+            detected.map_or_else(|| "\u{2014}".to_owned(), |midi| note_name(rounded(midi)));
+        let voice_words: Vec<String> = voices
+            .iter()
+            .map(|(n, interval, pan, on)| {
+                if !on {
+                    return format!("voice {n} off");
+                }
+                let side = match pan {
+                    pan if *pan < -0.5 => format!("{:.0}% left", -pan),
+                    pan if *pan > 0.5 => format!("{pan:.0}% right"),
+                    _ => "centre".to_owned(),
+                };
+                let note = sung(*interval)
+                    .map_or_else(String::new, |note| format!(" ({})", note_name(note)));
+                format!("voice {n} {interval:+} {unit}{note} at {side}")
+            })
+            .collect();
+        self.describe(
+            ui,
+            &format!(
+                "Harmoniser: {key_words}, input {input_words}: {}.",
+                voice_words.join("; ")
+            ),
+        );
+        let graph = Graph {
+            rect: self.rect,
+            x: Axis::linear(-110.0, 110.0),
+            y: Axis::linear(-14.5, 14.5),
+        };
+        let top_words = format!("+12 {unit}");
+        let low_words = format!("-12 {unit}");
+        graph.paint_frame(
+            ui,
+            &[(-100.0, "L"), (0.0, "C"), (100.0, "R")],
+            &[
+                (12.0, top_words.as_str()),
+                (7.0, "+7"),
+                (0.0, "0"),
+                (-7.0, "-7"),
+                (-12.0, low_words.as_str()),
+            ],
+            Some(0.0),
+        );
+        keep_graph(ui, self.controls.fx.id, 0, graph);
+        Self::word(
+            ui,
+            &graph,
+            graph.rect.right_top() + Vec2::new(-space::S6, space::S4),
+            Align2::RIGHT_TOP,
+            &format!("{key_words} · In {input_words}"),
+        );
+        #[allow(clippy::cast_precision_loss, reason = "an interval of at most 12")]
+        for (n, interval, pan, on) in voices {
+            let center = graph.point(pan, (interval as f32).clamp(-12.5, 12.5));
+            let look = if on { HandleLook::On } else { HandleLook::Out };
+            paint_handle(ui, center, &n.to_string(), look, false);
+            let note = sung(interval)
+                .map_or_else(String::new, |note| format!(" \u{2192} {}", note_name(note)));
+            paint_text(
+                ui,
+                center + Vec2::new(HANDLE + space::S4, 0.0),
+                Align2::LEFT_CENTER,
+                format!("V{n} {interval:+}{note}"),
+                Role::MonoSmall,
+                if on { Token::Text } else { Token::Faint },
+                graph.rect.width(),
+            );
+        }
+    }
 }
 
 /// The shape of an LFO, as the kernels draw it: from 0 at the start of a
@@ -896,5 +1894,189 @@ impl Wave {
                 }
             }
         }
+    }
+}
+
+/// The rotor rates of the rotary speaker at Slow, Fast and Stop, in Hz:
+/// the horn's, then the drum's (`spec/dsp/rotary.md`).
+const ROTOR_HZ: [[f32; 3]; 2] = [[0.8, 6.7, 0.0], [0.7, 5.9, 0.0]];
+
+/// A rotor of the rotary speaker seen from above at `centre`, `radius`
+/// across: its housing, its body at the angle after a reset (the horn's
+/// two bells, the drum's baffle), bright by its `gain` in the balance;
+/// arrows round it for its speed (one at Slow, three at Fast, none at
+/// Stop; dim while the effect does not act); and the two mics in front of
+/// it at their `spread` (in %), the arc between them in the info colour.
+fn paint_rotor(
+    ui: &Ui,
+    (centre, radius): (Pos2, f32),
+    (horn, gain): (bool, f32),
+    (speed, live): (usize, bool),
+    spread: f32,
+) {
+    use std::f32::consts::{FRAC_PI_2, PI, TAU};
+    let painter = ui.painter();
+    painter.circle_stroke(centre, radius, Token::Faint.hairline());
+    let body = Token::Text
+        .color()
+        .gamma_multiply(0.2 + 0.6 * gain.clamp(0.0, 1.0));
+    if horn {
+        // The horn: a tube across with a bell at each end (one is the
+        // dummy that balances it).
+        let along = Vec2::X * radius;
+        let across = Vec2::Y * radius;
+        painter.line_segment(
+            [centre - along * 0.7, centre + along * 0.7],
+            Stroke::new(3.0, body),
+        );
+        for (end, size) in [(1.0, 0.32), (-1.0, 0.2)] {
+            let tip = centre + along * 0.95 * end;
+            painter.add(Shape::convex_polygon(
+                vec![
+                    tip + across * size,
+                    tip - across * size,
+                    centre + along * 0.55 * end,
+                ],
+                body,
+                Stroke::NONE,
+            ));
+        }
+    } else {
+        // The drum: a half disc, its baffle, at a quarter turn.
+        let points: Vec<Pos2> = (0..=16u8)
+            .map(|step| {
+                let angle = PI * f32::from(step) / 16.0;
+                centre + radius * 0.85 * Vec2::angled(angle)
+            })
+            .collect();
+        painter.add(Shape::convex_polygon(points, body, Stroke::NONE));
+    }
+    let arrows = [1usize, 3, 0][speed.min(2)];
+    let colour = if live {
+        Token::Accent.color()
+    } else {
+        Token::Dim.color()
+    };
+    for arrow in 0..arrows {
+        #[allow(clippy::cast_precision_loss, reason = "three arrows")]
+        let start = -FRAC_PI_2 + TAU * arrow as f32 / 3.0;
+        let ring = radius + 5.0;
+        let arc: Vec<Pos2> = (0..=10u8)
+            .map(|step| centre + ring * Vec2::angled(start + 0.9 * f32::from(step) / 10.0))
+            .collect();
+        let end = start + 0.9;
+        let tip = centre + ring * Vec2::angled(end);
+        let ahead = Vec2::angled(end + FRAC_PI_2);
+        let out = Vec2::angled(end);
+        painter.add(Shape::line(arc, Stroke::new(1.5, colour)));
+        painter.add(Shape::convex_polygon(
+            vec![tip + ahead * 5.0, tip + out * 3.5, tip - out * 3.5],
+            colour,
+            Stroke::NONE,
+        ));
+    }
+    // The mics in front (down): left at +phi, right at -phi from the
+    // front, phi a quarter turn at 100 %.
+    let phi = FRAC_PI_2 * (spread / 100.0).clamp(0.0, 1.0);
+    let ring = radius + 12.0;
+    let arc: Vec<Pos2> = (0..=16u8)
+        .map(|step| {
+            let angle = FRAC_PI_2 - phi + 2.0 * phi * f32::from(step) / 16.0;
+            centre + ring * Vec2::angled(angle)
+        })
+        .collect();
+    painter.add(Shape::line(arc, Stroke::new(1.5, Token::Info.color())));
+    for (side, angle) in [("L", FRAC_PI_2 + phi), ("R", FRAC_PI_2 - phi)] {
+        let mic = centre + ring * Vec2::angled(angle);
+        painter.circle_filled(mic, 3.5, Token::Info.color());
+        paint_text(
+            ui,
+            centre + (ring + 9.0) * Vec2::angled(angle),
+            Align2::CENTER_CENTER,
+            side,
+            Role::MonoSmall,
+            Token::Info,
+            20.0,
+        );
+    }
+}
+
+/// The name of the MIDI note `note`: `A4` for 69.
+fn note_name(note: i32) -> String {
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a pitch class"
+    )]
+    let class = ROOTS[note.rem_euclid(12) as usize];
+    format!("{class}{}", note.div_euclid(12) - 1)
+}
+
+/// One octave of keys from C in `rect`: the notes of `scale` on `root`
+/// tinted, the root marked with a dot, and the pitch class `lit` filled
+/// with the accent.
+fn paint_keys(ui: &Ui, rect: Rect, (scale, root): (&[i32], usize), lit: Option<i32>) {
+    // The white keys' classes, and each black key's class with the white
+    // key that it stands after.
+    const WHITE: [i32; 7] = [0, 2, 4, 5, 7, 9, 11];
+    const BLACK: [(i32, f32); 5] = [(1, 1.0), (3, 2.0), (6, 4.0), (8, 5.0), (10, 6.0)];
+    #[allow(
+        clippy::cast_possible_wrap,
+        clippy::cast_possible_truncation,
+        reason = "a pitch class"
+    )]
+    let root = root as i32;
+    let in_scale = |class: i32| (scale.iter()).any(|step| (root + step).rem_euclid(12) == class);
+    let painter = ui.painter();
+    let width = rect.width() / 7.0;
+    let fill = |class: i32, black: bool| {
+        if lit == Some(class) {
+            Token::Accent.color()
+        } else if in_scale(class) {
+            Token::Info
+                .color()
+                .gamma_multiply(if black { 0.7 } else { 0.45 })
+        } else if black {
+            Token::Base.color()
+        } else {
+            Token::SegmentOff.color()
+        }
+    };
+    let mut places = Vec::new();
+    for (index, class) in WHITE.iter().enumerate() {
+        #[allow(clippy::cast_precision_loss, reason = "seven keys")]
+        let key = Rect::from_min_size(
+            Pos2::new(rect.left() + width * index as f32, rect.top()),
+            Vec2::new(width - 1.0, rect.height()),
+        );
+        painter.rect_filled(key, radius::SMALL, fill(*class, false));
+        painter.rect_stroke(
+            key,
+            radius::SMALL,
+            Token::Hairline.hairline(),
+            StrokeKind::Inside,
+        );
+        places.push((*class, Pos2::new(key.center().x, key.bottom() - 7.0)));
+    }
+    for (class, after) in BLACK {
+        let key = Rect::from_center_size(
+            Pos2::new(
+                rect.left() + width * after,
+                rect.top() + rect.height() * 0.3,
+            ),
+            Vec2::new(width * 0.6, rect.height() * 0.6),
+        );
+        painter.rect_filled(key, radius::SMALL, fill(class, true));
+        painter.rect_stroke(
+            key,
+            radius::SMALL,
+            Token::Faint.hairline(),
+            StrokeKind::Inside,
+        );
+        places.push((class, Pos2::new(key.center().x, key.bottom() - 6.0)));
+    }
+    if let Some((_, at)) = places.iter().find(|(class, _)| *class == root) {
+        painter.circle_filled(*at, 3.0, Token::Text.color());
+        painter.circle_stroke(*at, 3.0, Stroke::new(1.0, Token::Base.color()));
     }
 }

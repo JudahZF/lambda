@@ -19,6 +19,11 @@
 //! frequency and the gain. A click on a node or on a block selects the
 //! band; a pointer over one lights the other. The console EQ has a
 //! hardware face in place of the blocks ([`face`](super::face)).
+//!
+//! Where the blocks of more than eight bands do not fit under a usable
+//! graph (twelve bands on a touch tablet), the blocks show a bank of bands
+//! at a time (`1–6`, `7–12`), with a switch at their left. The bank follows the selected band, so a click on
+//! a node shows its block.
 
 use std::sync::Arc;
 
@@ -257,7 +262,20 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
         crate::theme::Density::Touch => 160.0,
     };
     let room = ui.available_height();
-    let layout = blocks::layout(ui, &blocks, width, room - least - ROW_GAP);
+    let mut layout = blocks::layout(ui, &blocks, width, room - least - ROW_GAP);
+    // Bands that do not fit over a graph of most of its least (twelve
+    // bands on a touch tablet) show a bank at a time.
+    let most = room - least * 0.8 - ROW_GAP;
+    let bank = (!console && width >= STACK && count > 8 && layout.height > most)
+        .then(|| bank_of(ui, &blocks, selected, (width, most)))
+        .flatten();
+    let blocks = match &bank {
+        Some(bank) => {
+            layout = Arc::clone(&bank.layout);
+            blocks[bank.shown.clone()].to_vec()
+        }
+        None => blocks,
+    };
     let under = if console {
         face::console_height(ui, width, room - least - ROW_GAP)
     } else {
@@ -272,7 +290,7 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
             ui,
             cx,
             &controls,
-            (&blocks, &layout, under),
+            (&blocks, &layout, under, None),
             (selected, width, &bands),
         );
         ui.add_space(ROW_GAP);
@@ -303,29 +321,105 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
         ui,
         cx,
         &controls,
-        (&blocks, &layout, under),
+        (&blocks, &layout, under, bank.as_ref()),
         (selected, width, &bands),
     );
 }
 
-/// What goes under the graph: the blocks, or the console EQ's face.
-#[allow(clippy::type_complexity, reason = "the blocks and their layout")]
+/// The width of the bank switch of an EQ whose blocks show a bank of bands
+/// at a time.
+const BANK_SWITCH: f32 = 64.0;
+
+/// The bank of band blocks that an EQ view shows.
+struct Bank {
+    /// The bands in a bank.
+    per: usize,
+    /// The blocks of the bank of the selected band.
+    shown: std::ops::Range<usize>,
+    layout: Arc<blocks::Layout>,
+}
+
+/// The bank of `blocks` (bands only) that holds the `selected` band, in a
+/// row `width` wide at the bank switch's right: the most bands in a bank
+/// (six, four or three) whose blocks are at most `most` high. `None` when
+/// no bank is lower than all the blocks.
+fn bank_of(ui: &Ui, blocks: &[Block], selected: usize, (width, most): (f32, f32)) -> Option<Bank> {
+    if blocks.iter().any(|block| block.part.is_none()) {
+        return None;
+    }
+    let width = width - BANK_SWITCH - blocks::GAP;
+    let mut chosen = None;
+    for per in [6, 4, 3] {
+        let first = selected / per * per;
+        let shown = first..(first + per).min(blocks.len());
+        let layout = blocks::layout(ui, &blocks[shown.clone()], width, most);
+        let fits = layout.height <= most;
+        chosen = Some(Bank { per, shown, layout });
+        if fits {
+            break;
+        }
+    }
+    chosen
+}
+
+/// The bank switch in the left of `rect`: one button per bank of `count`
+/// bands (`1–6`, `7–12`), the shown bank lit. A click selects the first
+/// band of its bank, so the bank follows the selection (a node's too).
+fn bank_switch(ui: &Ui, fx: FxId, bank: &Bank, (rect, count): (Rect, usize)) {
+    let banks = count.div_ceil(bank.per.max(1));
+    let row = crate::theme::Density::of(ui.ctx()).row();
+    #[allow(clippy::cast_precision_loss, reason = "a few banks")]
+    let pitch = (rect.height() / banks.max(1) as f32).min(row + space::S4);
+    for index in 0..banks {
+        let first = index * bank.per;
+        let last = (first + bank.per).min(count);
+        #[allow(clippy::cast_precision_loss, reason = "a few banks")]
+        let button = Rect::from_min_size(
+            Pos2::new(rect.left(), rect.top() + pitch * index as f32),
+            Vec2::new(BANK_SWITCH, pitch - space::S4),
+        );
+        let label = format!("{}\u{2013}{last}", first + 1);
+        let on = bank.shown.start == first;
+        let response = crate::theme::widgets::toggle_at(
+            ui,
+            button,
+            Id::new(("fx-eq-bank", fx, index)),
+            &label,
+            true,
+            on,
+            Token::Accent,
+        )
+        .on_hover_text(format!("Bands {} to {last}", first + 1));
+        if response.clicked() && !on {
+            select_part(ui, fx, first);
+        }
+    }
+}
+
+/// What goes under the graph: the blocks (a bank of them with the bank
+/// switch at their left, [`bank_of`]), or the console EQ's face.
+#[allow(clippy::type_complexity, reason = "the blocks, their layout and bank")]
 fn under_graph(
     ui: &mut Ui,
     cx: &mut Cx<'_>,
     controls: &Controls<'_>,
-    (blocks, layout, height): (&[Block], &blocks::Layout, f32),
+    (blocks, layout, height, bank): (&[Block], &blocks::Layout, f32, Option<&Bank>),
     (selected, width, bands): (usize, f32, &[Band]),
 ) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let mut at = rect.min;
     if controls.fx.kind == FxKind::ConsoleEq {
         let colours: Vec<_> = (0..bands.len())
             .map(|band| band_colour(controls.fx.kind, bands, band))
             .collect();
         face::console(ui, cx, controls, rect, (&colours, selected));
-    } else {
-        blocks::show(ui, cx, controls, blocks, (rect.min, layout), Some(selected));
+        return;
     }
+    if let Some(bank) = bank {
+        bank_switch(ui, controls.fx.id, bank, (rect, bands.len()));
+        at.x += BANK_SWITCH + blocks::GAP;
+    }
+    blocks::show(ui, cx, controls, blocks, (at, layout), Some(selected));
 }
 
 /// The colour of band `band` of `kind`: a high-pass or low-pass band has the
@@ -692,6 +786,9 @@ pub(super) fn analyser(ui: &Ui, cx: &Cx<'_>, fx: &FxInstance, graph: &Graph, leg
     }
 }
 
+/// The analyser legend where the whole one does not fit its room.
+pub(super) const ANALYSER_SHORT: &str = "Spectrum dBFS: in shaded · out line";
+
 /// The analyser's legend, its right top at `at`, in `room`: a short one
 /// where the whole one does not fit. Nothing while the analyser is off.
 pub(super) fn analyser_legend(ui: &Ui, fx: &FxInstance, at: Pos2, room: f32) {
@@ -702,7 +799,7 @@ pub(super) fn analyser_legend(ui: &Ui, fx: &FxInstance, at: Pos2, room: f32) {
     let words = if text_width(ui, long, Role::Label) <= room {
         long
     } else {
-        "Spectrum dBFS: in shaded · out line"
+        ANALYSER_SHORT
     };
     paint_text(
         ui,

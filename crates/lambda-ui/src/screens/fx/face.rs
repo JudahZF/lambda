@@ -36,9 +36,11 @@
 
 use std::borrow::Cow;
 
-use egui::{Align2, Color32, Id, Pos2, Rect, Sense, Ui, Vec2};
-use lambda_model::{FxInstance, ParamDesc, ParamKind, ParamRef, ParamValue};
+use egui::{Align2, Color32, Id, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use lambda_model::{FxInstance, FxKind, ParamDesc, ParamKind, ParamRef, ParamValue};
 
+use super::dynamics::LEAST_LIVE;
+use super::history;
 use super::{Controls, control_name, handle_id, reduction, select_part, value_of};
 use crate::app::Cx;
 use crate::scale::Scale;
@@ -1303,22 +1305,7 @@ fn strip_ui(
     model: (&Panel, &KnobLook, Color32),
 ) {
     let (panel, look, lit) = model;
-    let painter = ui.painter();
-    painter.rect_filled(
-        rect,
-        crate::theme::radius::SMALL,
-        Color32::from_black_alpha(46),
-    );
-    painter.hline(
-        rect.x_range(),
-        rect.top(),
-        egui::Stroke::new(1.0, Color32::from_black_alpha(120)),
-    );
-    painter.hline(
-        rect.x_range(),
-        rect.top() + 1.0,
-        egui::Stroke::new(1.0, Color32::from_white_alpha(20)),
-    );
+    paint_strip(ui, rect);
     let ink = panel.legend;
     #[allow(clippy::cast_precision_loss, reason = "a few items")]
     let pitch = rect.width() / items.len().max(1) as f32;
@@ -1365,6 +1352,26 @@ fn strip_ui(
             }
         }
     }
+}
+
+/// The plain band of a strip along the foot of a panel, in `rect`.
+fn paint_strip(ui: &Ui, rect: Rect) {
+    let painter = ui.painter();
+    painter.rect_filled(
+        rect,
+        crate::theme::radius::SMALL,
+        Color32::from_black_alpha(46),
+    );
+    painter.hline(
+        rect.x_range(),
+        rect.top(),
+        egui::Stroke::new(1.0, Color32::from_black_alpha(120)),
+    );
+    painter.hline(
+        rect.x_range(),
+        rect.top() + 1.0,
+        egui::Stroke::new(1.0, Color32::from_white_alpha(20)),
+    );
 }
 
 /// The places of a face's parts in its main part.
@@ -2719,6 +2726,731 @@ fn console_turned(
         if desc.kind == ParamKind::Continuous && Density::of(ui.ctx()) == Density::Touch {
             let param = desc.id;
             super::touch(ui, fx.id, super::Touched { param, face: None });
+        }
+    }
+}
+
+/// A bespoke face of a colour kind: the valve preamp or the amp and cab.
+struct ColourFace {
+    /// The name on the plate, and the words under it on a roomy face.
+    name: &'static str,
+    kind: &'static str,
+    /// The panel's width over the height of its main part.
+    aspect: f32,
+    panel: Panel,
+    knob: KnobLook,
+    small: KnobLook,
+    /// The lit colour of lamps and buttons.
+    lit: Color32,
+}
+
+/// The valve preamp: a warm brown panel with brass-capped knobs.
+const VALVE: ColourFace = ColourFace {
+    name: "Valve Preamp",
+    kind: "Two-stage tube preamp",
+    aspect: 3.6,
+    panel: Panel {
+        top: rgb(0x4A, 0x2E, 0x22),
+        foot: rgb(0x36, 0x21, 0x18),
+        brushed: None,
+        legend: rgb(0xF3, 0xE6, 0xC8),
+        scale: rgb(0xFB, 0xBF, 0x24),
+    },
+    knob: KnobLook {
+        body: rgb(0x1C, 0x15, 0x12),
+        cap: rgb(0xC9, 0xA4, 0x6A),
+        pointer: rgb(0x1A, 0x12, 0x0E),
+        shape: KnobShape::Fluted,
+    },
+    small: KnobLook {
+        body: rgb(0x1C, 0x15, 0x12),
+        cap: rgb(0x2E, 0x24, 0x1E),
+        pointer: rgb(0xF3, 0xE6, 0xC8),
+        shape: KnobShape::Round,
+    },
+    lit: rgb(0xF5, 0x9E, 0x0B),
+};
+
+/// The amp and cab: a classic amp head's brushed gold plate with black
+/// skirted knobs.
+const AMP: ColourFace = ColourFace {
+    name: "Amp + Cab",
+    kind: "Amp head and cabinet",
+    aspect: 4.6,
+    panel: Panel {
+        top: rgb(0xC9, 0xAE, 0x6B),
+        foot: rgb(0xA9, 0x8E, 0x50),
+        brushed: Some(Color32::from_rgba_premultiplied(0, 0, 0, 10)),
+        legend: rgb(0x1E, 0x19, 0x10),
+        scale: rgb(0x8B, 0x1E, 0x12),
+    },
+    knob: KnobLook {
+        body: rgb(0x12, 0x12, 0x12),
+        cap: rgb(0x1E, 0x1E, 0x1E),
+        pointer: rgb(0xF4, 0xF4, 0xF4),
+        shape: KnobShape::Skirted,
+    },
+    small: BLACK_KNOB,
+    lit: rgb(0xF0, 0x3A, 0x2E),
+};
+
+/// The steps of the amp's drive LEDs, in dBFS into its stages, from the
+/// foot up.
+const DRIVE_LEDS: [(f32, &str); 10] = [
+    (-24.0, "-24"),
+    (-18.0, "-18"),
+    (-12.0, "-12"),
+    (-6.0, "-6"),
+    (-3.0, "-3"),
+    (0.0, "0"),
+    (3.0, "+3"),
+    (6.0, "+6"),
+    (12.0, "+12"),
+    (18.0, "+18"),
+];
+
+/// The face of `kind`, for a kind that has a bespoke colour face.
+fn colour_face(kind: FxKind) -> Option<&'static ColourFace> {
+    match kind {
+        FxKind::ToneSaturation => Some(&VALVE),
+        FxKind::AmpCab => Some(&AMP),
+        _ => None,
+    }
+}
+
+/// True for a kind with a bespoke colour face ([`colour_view`]).
+pub(super) fn has_colour_face(kind: FxKind) -> bool {
+    colour_face(kind).is_some()
+}
+
+/// The least height of a colour face's main part: its row of knobs, or
+/// its side column (the plate over the tube or the amp buttons).
+fn colour_least(fit: Fit) -> f32 {
+    (fit.over() + fit.least_primary() + Fit::UNDER).max(LINE + 92.0) + 2.0 * fit.pad()
+}
+
+/// The fit of a colour face in a room `width` by `height`: the width's
+/// ([`Fit::of`]), and compact also where a roomy face would not fit the
+/// height.
+fn colour_fit(ui: &Ui, (width, height): (f32, f32)) -> Fit {
+    let fit = Fit::of(ui, width);
+    if !fit.compact && colour_least(fit) + fit.strip() > height {
+        Fit {
+            compact: true,
+            ..fit
+        }
+    } else {
+        fit
+    }
+}
+
+/// The height of a colour face's main part on a phone: the plate, the
+/// side row (the tube and the stages, or the amp buttons and the LEDs),
+/// then its knobs two in a row.
+fn colour_portrait(fit: Fit, knobs: usize) -> f32 {
+    #[allow(clippy::cast_precision_loss, reason = "a few rows")]
+    let rows = knobs.div_ceil(2) as f32;
+    2.0 * fit.pad() + 30.0 + 96.0 + rows * portrait_cell(fit)
+}
+
+/// The size of the colour face of `kind` in a room `width` by `height`:
+/// its proportions at the width, lower where the height ends; never lower
+/// than its row of knobs needs. A compact face takes the whole width.
+pub(super) fn colour_size(ui: &Ui, kind: FxKind, (width, height): (f32, f32)) -> Vec2 {
+    let Some(face) = colour_face(kind) else {
+        return Vec2::ZERO;
+    };
+    let fit = colour_fit(ui, (width, height));
+    if width < PORTRAIT {
+        let knobs = if face.name == VALVE.name { 4 } else { 6 };
+        return Vec2::new(width, colour_portrait(fit, knobs) + fit.strip());
+    }
+    let least = colour_least(fit);
+    let main = (width / face.aspect)
+        .min((height - fit.strip()).max(least))
+        .max(least);
+    let face_width = if fit.compact {
+        width
+    } else {
+        (main * face.aspect).min(width).max(ROOMY_LEAST.min(width))
+    };
+    Vec2::new(face_width, main + fit.strip())
+}
+
+/// The view of a kind with a colour face: the face; under it (or beside
+/// it, where the face leaves 240 px of width) the history of its levels
+/// ([`history::strip`]); the meters at the right. As the character
+/// compressor's view, the face takes what the history leaves over
+/// [`LEAST_LIVE`], and is compact where a roomy face does not fit.
+pub(super) fn colour_view(
+    ui: &mut Ui,
+    cx: &mut Cx<'_>,
+    controls: &Controls<'_>,
+    samples: &[history::Sample],
+) {
+    let kind = controls.fx.kind;
+    let width = ui.available_width();
+    let room = ui.available_height();
+    let meters = super::meter_width(ui, controls.fx);
+    if width < super::STACK {
+        let size = colour_size(ui, kind, (width, f32::INFINITY));
+        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+        colour(ui, cx, controls, rect);
+        ui.add_space(space::S12);
+        let (rect, _) =
+            ui.allocate_exact_size(Vec2::new(width, super::PHONE_DISPLAY), Sense::hover());
+        history::strip(ui, rect, (samples, cx.now), &[]);
+        ui.add_space(space::S12);
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(meters, 150.0), Sense::hover());
+        super::meter_column(ui, cx, controls, rect);
+        return;
+    }
+    let face_width = width - meters - space::S16;
+    let size = colour_size(ui, kind, (face_width, room - LEAST_LIVE - space::S12));
+    let beside = face_width - size.x >= 240.0;
+    let height = room.max(size.y);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let (area, _) = ui.allocate_exact_size(Vec2::new(face_width, height), Sense::hover());
+        let face_rect = Rect::from_min_size(area.min, size);
+        colour(ui, cx, controls, face_rect);
+        let live = if beside {
+            Rect::from_min_max(
+                Pos2::new(face_rect.right() + space::S16, area.top()),
+                area.max,
+            )
+        } else {
+            Rect::from_min_max(
+                Pos2::new(area.left(), face_rect.bottom() + space::S12),
+                area.max,
+            )
+        };
+        if live.height() >= 60.0 {
+            history::strip(ui, live, (samples, cx.now), &[]);
+        }
+        ui.add_space(space::S16);
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(meters, height), Sense::hover());
+        super::meter_column(ui, cx, controls, rect);
+    });
+}
+
+/// The colour face of the kind of `controls` in `rect` ([`colour_size`]):
+/// its panel, plate, live indicator, controls and strip.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one face: its plate, side part, knobs and strip"
+)]
+fn colour(ui: &mut Ui, cx: &mut Cx<'_>, controls: &Controls<'_>, rect: Rect) {
+    let Some(face) = colour_face(controls.fx.kind) else {
+        return;
+    };
+    let fit = colour_fit(ui, (rect.width(), rect.height()));
+    let portrait = rect.width() < PORTRAIT;
+    let panel = paint_panel(ui, rect, &face.panel, false);
+    // The panel has screws in its corners: its parts keep clear.
+    let main = Rect::from_min_max(
+        panel.min + Vec2::new(10.0, 6.0),
+        Pos2::new(panel.right() - 10.0, panel.bottom() - fit.strip()),
+    )
+    .shrink(fit.pad());
+    let strip = Rect::from_min_max(
+        Pos2::new(panel.left() + fit.pad(), panel.bottom() - fit.strip()),
+        Pos2::new(panel.right() - fit.pad(), panel.bottom() - 4.0),
+    );
+    let ink = face.panel.legend;
+    // The plate, then the side part and the knobs: a phone stacks them.
+    let (side, knobs) = if portrait {
+        let parts = rows_at(main, &[30.0, 96.0]);
+        name_plate(ui, parts[0].min, (face.name, "", false), 17.0, ink);
+        (parts[1], parts[2])
+    } else {
+        let parts = columns(main, &[0.24, 0.76]);
+        let size = if fit.compact { 17.0 } else { 22.0 };
+        let words = if fit.compact { "" } else { face.kind };
+        let plate = name_plate(ui, parts[0].min, (face.name, words, false), size, ink);
+        let under = Rect::from_min_max(
+            Pos2::new(parts[0].left(), plate.bottom() + space::S4),
+            Pos2::new(parts[0].right() - space::S8, parts[0].bottom()),
+        );
+        (under, parts[1])
+    };
+    let mut strip = Rect::from_min_max(strip.min, Pos2::new(strip.right() - 90.0, strip.bottom()));
+    state_lamp(
+        ui,
+        Pos2::new(strip.right() + 14.0, strip.center().y),
+        controls.fx,
+        ink,
+    );
+    let find = |key: &str| (controls.fx.kind.params().iter()).find(|desc| desc.key == key);
+    let mut dials = Vec::new();
+    if face.name == VALVE.name {
+        valve_side(ui, cx, controls, side, face);
+        let single = find("stages").is_some_and(|desc| value_of(controls.values, desc) < 0.5);
+        for (key, legend) in [
+            ("drive_db", "Drive"),
+            ("bass_db", "Bass"),
+            ("treble_db", "Treble"),
+            ("stage_two_drive_db", "Stage 2"),
+        ] {
+            if let Some(desc) = find(key) {
+                let mut dial = Dial::new(desc, legend);
+                // Stage two does not run with one triode.
+                dial.active = !(single && key == "stage_two_drive_db");
+                dials.push(dial);
+            }
+        }
+    } else {
+        amp_side(ui, cx, controls, side, (face, portrait));
+        for key in [
+            "drive_db",
+            "bass_db",
+            "mid_db",
+            "treble_db",
+            "presence_db",
+            "output_db",
+        ] {
+            if let Some(desc) = find(key) {
+                dials.push(Dial::new(desc, control_name(desc)));
+            }
+        }
+        // The cab choice at the strip's left, the mix in what is left.
+        if let Some(cab) = find("cab") {
+            let width = (strip.width() * 0.7).min(strip.width() - 90.0);
+            let cabs = Rect::from_min_size(strip.min, Vec2::new(width, strip.height()));
+            // One band under the cab buttons and the mix.
+            paint_strip(ui, cabs);
+            choice_buttons(
+                ui,
+                cx,
+                controls,
+                (cabs.shrink2(Vec2::new(space::S6, 3.0)), cab, "Cab"),
+                (ink, face.lit),
+            );
+            strip = Rect::from_min_max(Pos2::new(cabs.right(), strip.top()), strip.max);
+        }
+    }
+    let cells = if portrait {
+        let cell = Vec2::new(knobs.width() / 2.0, portrait_cell(fit));
+        (0..dials.len())
+            .map(|at| {
+                #[allow(clippy::cast_precision_loss, reason = "a few cells")]
+                let place = Pos2::new(
+                    knobs.left() + cell.x * (at % 2) as f32,
+                    knobs.top() + cell.y * (at / 2) as f32,
+                );
+                Rect::from_min_size(place, cell)
+            })
+            .collect()
+    } else {
+        columns(knobs, &vec![1.0; dials.len()])
+    };
+    let most = if fit.compact { 60.0 } else { 100.0 };
+    for (dial, cell) in dials.iter().zip(&cells) {
+        let d = diameter(fit, cell.size(), (fit.least_primary(), most));
+        dial_ui(
+            ui,
+            cx,
+            controls,
+            (*cell, d, fit),
+            dial,
+            (&face.knob, &face.panel, ink),
+        );
+    }
+    let items: Vec<Item> = ["output_db", "mix_percent"]
+        .into_iter()
+        .filter(|key| face.name == VALVE.name || *key == "mix_percent")
+        .filter_map(find)
+        .map(|desc| Item::Dial(Dial::new(desc, control_name(desc)).small()))
+        .collect();
+    strip_ui(
+        ui,
+        cx,
+        controls,
+        (strip, fit),
+        &items,
+        (&face.panel, &face.small, face.lit),
+    );
+}
+
+/// `rect` cut down into rows of the given heights, the rest last.
+fn rows_at(rect: Rect, heights: &[f32]) -> Vec<Rect> {
+    let mut top = rect.top();
+    let mut parts: Vec<Rect> = heights
+        .iter()
+        .map(|height| {
+            let part = Rect::from_min_size(
+                Pos2::new(rect.left(), top),
+                Vec2::new(rect.width(), *height),
+            );
+            top += height;
+            part
+        })
+        .collect();
+    parts.push(Rect::from_min_max(Pos2::new(rect.left(), top), rect.max));
+    parts
+}
+
+/// The valve preamp's side part in `rect`: the tube, whose glow follows
+/// the live level into it and the drive (dark while the effect is
+/// disabled, a faint heater glow while it rests), and the Stages switch
+/// under it.
+fn valve_side(ui: &Ui, cx: &mut Cx<'_>, controls: &Controls<'_>, rect: Rect, face: &ColourFace) {
+    let fx = controls.fx;
+    let find = |key: &str| (fx.kind.params().iter()).find(|desc| desc.key == key);
+    // The Stages buttons in two rows of whole words where the tube keeps
+    // 56 px, else in one row.
+    let switch_height = if rect.height() - LINE - 2.0 * CHOICE_ROW >= 56.0 {
+        LINE + 2.0 * CHOICE_ROW
+    } else {
+        LINE + CHOICE_ROW
+    };
+    let parts = rows_at(rect, &[(rect.height() - switch_height).max(20.0)]);
+    let (tube, switch) = (parts[0], parts[1]);
+    // The drive into the tube: stage one, and stage two when it runs.
+    let value = |key: &str| find(key).map_or(0.0, |desc| value_of(controls.values, desc));
+    let dual = value("stages") >= 0.5;
+    let drive = value("drive_db")
+        + if dual {
+            value("stage_two_drive_db")
+        } else {
+            0.0
+        };
+    let input = super::levels(cx, fx).map(|levels| super::highest(cx, &levels.input));
+    let id = Id::new(("fx-face-tube", fx.id));
+    let warmth = if fx.disabled {
+        ui.data_mut(|data| data.remove::<(f32, f64)>(id));
+        0.0
+    } else {
+        let level = input.map_or(0.0, |db| ((db + 48.0) / 48.0).clamp(0.0, 1.0));
+        let heat = (0.35 + 0.65 * (drive / 48.0).clamp(0.0, 1.0)) * level;
+        // A running tube's heater glows a little with no signal.
+        let target = if fx.bypass { 0.12 } else { 0.12 + 0.88 * heat };
+        needle(ui, id, target * 100.0) / 100.0
+    };
+    paint_tube(ui, tube, warmth);
+    let words = match input {
+        _ if fx.disabled => "Tube: disabled, cold".to_owned(),
+        Some(db) if db > super::FLOOR_DB => format!(
+            "Tube glow {:.0}%: input {db:.1} dBFS, drive {drive:.1} dB",
+            warmth * 100.0
+        ),
+        _ => format!("Tube glow {:.0}%: no input", warmth * 100.0),
+    };
+    ui.interact(tube, id, Sense::hover())
+        .on_hover_text(&words)
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Image, true, &words));
+    if let Some(stages) = find("stages") {
+        choice_buttons(
+            ui,
+            cx,
+            controls,
+            (switch, stages, "Stages"),
+            (face.panel.legend, face.lit),
+        );
+    }
+}
+
+/// A glass tube in `rect`, its heater and plate glowing by `warmth` (0
+/// cold to 1 hot).
+fn paint_tube(ui: &Ui, rect: Rect, warmth: f32) {
+    let warmth = warmth.clamp(0.0, 1.0);
+    let height = rect.height().min(rect.width() * 1.6);
+    let width = height * 0.5;
+    let glass = Rect::from_center_size(rect.center(), Vec2::new(width, height));
+    let painter = ui.painter();
+    let glow = rgb(0xFF, 0x8A, 0x2B);
+    if warmth > 0.15 {
+        painter.circle_filled(
+            glass.center() + Vec2::new(0.0, height * 0.08),
+            width * 0.9,
+            glow.gamma_multiply(0.18 * warmth),
+        );
+    }
+    // The base and its pins.
+    let base = Rect::from_min_max(
+        Pos2::new(glass.left() + width * 0.08, glass.bottom() - height * 0.16),
+        Pos2::new(glass.right() - width * 0.08, glass.bottom()),
+    );
+    painter.rect_filled(base, 3.0, rgb(0x18, 0x14, 0x12));
+    let body = Rect::from_min_max(glass.min, Pos2::new(glass.right(), base.top() + 2.0));
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a radius of 0 to 255 px"
+    )]
+    let top = (width / 2.0).clamp(0.0, 255.0) as u8;
+    let round = egui::CornerRadius {
+        nw: top,
+        ne: top,
+        sw: 2,
+        se: 2,
+    };
+    painter.rect_filled(
+        body,
+        round,
+        Color32::from_rgba_premultiplied(14, 12, 10, 220),
+    );
+    // The plate: a grey box in the glass, lit from inside.
+    let plate = Rect::from_center_size(
+        body.center() + Vec2::new(0.0, height * 0.04),
+        Vec2::new(width * 0.56, height * 0.42),
+    );
+    painter.rect_filled(plate, 2.0, rgb(0x55, 0x52, 0x4E));
+    painter.rect_filled(
+        plate.shrink2(Vec2::new(plate.width() * 0.3, 2.0)),
+        1.0,
+        Color32::from_black_alpha(160),
+    );
+    // The heater: a line in the plate's slot, from dull red to orange.
+    let heater = Rect::from_center_size(plate.center(), Vec2::new(2.5, plate.height() * 0.8));
+    let dull = rgb(0x4A, 0x14, 0x08);
+    let hot = Color32::from_rgb(
+        lerp(dull.r(), glow.r(), warmth),
+        lerp(dull.g(), glow.g(), warmth),
+        lerp(dull.b(), glow.b(), warmth),
+    );
+    painter.rect_filled(heater, 1.0, hot);
+    if warmth > 0.05 {
+        painter.circle_filled(
+            plate.center(),
+            width * 0.3,
+            glow.gamma_multiply(0.3 * warmth),
+        );
+    }
+    // The glass: an outline and a highlight down one side.
+    painter.rect_stroke(
+        body,
+        round,
+        Stroke::new(1.0, Color32::from_white_alpha(70)),
+        egui::StrokeKind::Inside,
+    );
+    painter.line_segment(
+        [
+            body.left_top() + Vec2::new(width * 0.2, height * 0.12),
+            body.left_bottom() + Vec2::new(width * 0.2, -height * 0.1),
+        ],
+        Stroke::new(1.5, Color32::from_white_alpha(40)),
+    );
+}
+
+/// The channel `from` to `to` at `amount` (0 to 1).
+fn lerp(from: u8, to: u8, amount: f32) -> u8 {
+    let value = f32::from(from) + (f32::from(to) - f32::from(from)) * amount.clamp(0.0, 1.0);
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a colour channel in 0 to 255"
+    )]
+    let value = value.round().clamp(0.0, 255.0) as u8;
+    value
+}
+
+/// The amp's side part in `rect`: the Amp model buttons and, beside them,
+/// the drive LEDs: the live level into the amp's stages (the `Drive
+/// level` meter), dark while the effect is disabled.
+fn amp_side(
+    ui: &Ui,
+    cx: &mut Cx<'_>,
+    controls: &Controls<'_>,
+    rect: Rect,
+    (face, portrait): (&ColourFace, bool),
+) {
+    let fx = controls.fx;
+    let ink = face.panel.legend;
+    let leds_width = if portrait { rect.width() * 0.4 } else { 48.0 };
+    let parts = columns(rect, &[rect.width() - leds_width, leds_width]);
+    if let Some(amp) = (fx.kind.params().iter()).find(|desc| desc.key == "amp") {
+        choice_buttons(ui, cx, controls, (parts[0], amp, "Amp"), (ink, face.lit));
+    }
+    let drive = (fx.kind.meters().iter())
+        .find(|meter| meter.key == "drive_level_db")
+        .and_then(|meter| super::levels(cx, fx)?.value(meter.id.0, cx.now))
+        .filter(|db| db.is_finite());
+    let leds = parts[1].shrink2(Vec2::new(space::S4, 0.0));
+    legend(
+        ui,
+        leds.center_top(),
+        Align2::CENTER_TOP,
+        "Drive",
+        Role::Label,
+        ink,
+        leds.width() + 8.0,
+    );
+    let column = Rect::from_min_max(Pos2::new(leds.left(), leds.top() + LINE), leds.max);
+    paint_led_column(ui, column, drive.unwrap_or(f32::NEG_INFINITY), ink);
+    let words = drive.map_or_else(
+        || "Drive level: no live value".to_owned(),
+        |db| format!("Drive level: {db:.1} dBFS into the amp's stages"),
+    );
+    ui.interact(leds, Id::new(("fx-face-drive", fx.id)), Sense::hover())
+        .on_hover_text(&words)
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Image, true, &words));
+}
+
+/// A column of LEDs in `rect`, one per step of [`DRIVE_LEDS`] from the
+/// foot up, lit when `db` reaches the step: green, then amber from 0
+/// dBFS, red from +6. Numbers at the left of every other LED, where they
+/// fit.
+fn paint_led_column(ui: &Ui, rect: Rect, db: f32, ink: Color32) {
+    let painter = ui.painter();
+    #[allow(clippy::cast_precision_loss, reason = "ten LEDs")]
+    let pitch = rect.height() / DRIVE_LEDS.len() as f32;
+    let led = (pitch * 0.32).clamp(2.0, 5.0);
+    let x = rect.right() - led - 3.0;
+    let numbers = pitch * 2.0 >= 10.0 && rect.width() >= 30.0;
+    for (index, (step, words)) in DRIVE_LEDS.iter().enumerate() {
+        #[allow(clippy::cast_precision_loss, reason = "ten LEDs")]
+        let y = rect.bottom() - pitch * (index as f32 + 0.5);
+        let colour = if *step >= 6.0 {
+            rgb(0xF0, 0x3A, 0x2E)
+        } else if *step >= 0.0 {
+            rgb(0xF5, 0x9E, 0x0B)
+        } else {
+            rgb(0x3D, 0xD6, 0x5A)
+        };
+        paint_lamp(
+            painter,
+            Pos2::new(x, y),
+            led * 2.0,
+            (db >= *step - 0.05, colour),
+        );
+        if numbers && index % 2 == 0 {
+            legend(
+                ui,
+                Pos2::new(x - led - 4.0, y),
+                Align2::RIGHT_CENTER,
+                words,
+                Role::MonoSmall,
+                ink,
+                rect.width() - 2.0 * led - 6.0,
+            );
+        }
+    }
+}
+
+/// The height of a row of [`choice_buttons`].
+const CHOICE_ROW: f32 = 26.0;
+
+/// The choice `desc` as push buttons in `rect` under its `name`: one per
+/// option, as many in a row as fit, the current one lit. A click sets an
+/// option; each button's accessible name is `Name: option`. Where the
+/// whole words need more rows than `rect` holds, each button has the
+/// first word of its option (`Single` for `Single Triode`).
+#[allow(
+    clippy::too_many_lines,
+    reason = "one control: its legend, its rows and its buttons"
+)]
+fn choice_buttons(
+    ui: &Ui,
+    cx: &mut Cx<'_>,
+    controls: &Controls<'_>,
+    (rect, desc, name): (Rect, &ParamDesc, &str),
+    (ink, lit): (Color32, Color32),
+) {
+    let ParamKind::Choice(labels) = desc.kind else {
+        return;
+    };
+    let fx = controls.fx;
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a choice index"
+    )]
+    let current = value_of(controls.values, desc).round().max(0.0) as usize;
+    legend(
+        ui,
+        rect.left_top(),
+        Align2::LEFT_TOP,
+        name,
+        Role::Label,
+        ink,
+        rect.width(),
+    );
+    let area = Rect::from_min_max(Pos2::new(rect.left(), rect.top() + LINE), rect.max);
+    let count = labels.len().max(1);
+    // As many in a row as fit at their widest words, the rows even.
+    let lines_of = |words: &[&str]| {
+        let widest = (words.iter())
+            .map(|words| text_width(ui, words, Role::Label) + 26.0)
+            .fold(0.0, f32::max);
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a few buttons"
+        )]
+        let fit = ((area.width() / widest).floor() as usize).clamp(1, count);
+        count.div_ceil(fit)
+    };
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a few rows"
+    )]
+    let room = ((area.height() + 4.0) / CHOICE_ROW).floor().max(1.0) as usize;
+    let short: Vec<&str> = (labels.iter())
+        .map(|label| label.split(' ').next().unwrap_or(label))
+        .collect();
+    let (words, lines) = if lines_of(labels) <= room {
+        (labels.to_vec(), lines_of(labels))
+    } else {
+        let lines = lines_of(&short);
+        (short, lines)
+    };
+    let across = count.div_ceil(lines);
+    #[allow(clippy::cast_precision_loss, reason = "a few buttons")]
+    let (pitch_x, pitch_y) = (
+        area.width() / across as f32,
+        (area.height() / lines as f32).min(30.0),
+    );
+    let height = (pitch_y - 4.0).clamp(14.0, 24.0);
+    for (index, label) in labels.iter().enumerate() {
+        #[allow(clippy::cast_precision_loss, reason = "a few buttons")]
+        let cell = Rect::from_min_size(
+            Pos2::new(
+                area.left() + pitch_x * (index % across) as f32,
+                area.top() + pitch_y * (index / across) as f32,
+            ),
+            Vec2::new(pitch_x, pitch_y),
+        );
+        let place = Rect::from_center_size(cell.center(), Vec2::new(pitch_x - 4.0, height));
+        let sense = if controls.editable {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        // A finger's size, but never into a neighbour's cell.
+        let hit = Density::of(ui.ctx())
+            .hit(place)
+            .intersect(cell.expand2(Vec2::new(0.0, 2.0)));
+        let response = ui.interact(
+            hit,
+            Id::new(("fx-face-choice", fx.id, desc.id, index)),
+            sense,
+        );
+        let on = index == current;
+        paint_button(
+            ui,
+            place,
+            words[index],
+            (on, controls.editable, response.hovered()),
+            lit,
+        );
+        crate::theme::widgets::focus_outline(ui, &response, place);
+        let spoken = format!("{}: {label}", desc.name);
+        let response = response.on_hover_text(&spoken);
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::RadioButton,
+                controls.editable,
+                on,
+                &spoken,
+            )
+        });
+        if response.clicked() && !on {
+            #[allow(clippy::cast_precision_loss, reason = "a choice index")]
+            let value = index as f32;
+            cx.set(ParamRef::Fx(fx.id, desc.id), ParamValue::Number(value));
+            super::sent(ui, fx.id, desc, value);
         }
     }
 }
