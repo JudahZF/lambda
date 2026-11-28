@@ -34,6 +34,9 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as in RFC 2119
 | [pitch.md](pitch.md) | Pitch shifter and doubler (PC only) | `PitchShift` (24) |
 | [rotary.md](rotary.md) | Rotary 122: a rotary speaker (PC only) | `Rotary` (25) |
 | [limiter.md](limiter.md) | Look-ahead peak limiter (PC only) | `Limiter` (27) |
+| [vocal_tuner.md](vocal_tuner.md) | Vocal Tuner: live pitch correction to a key and scale, with the shared pitch detector, scales and shifter (PC only) | `VocalTuner` (29) |
+| [harmoniser.md](harmoniser.md) | Harmoniser: four scale-aware or fixed harmony voices (PC only) | `Harmoniser` (30) |
+| [amp_cab.md](amp_cab.md) | Amp + Cab: a 2× oversampled guitar and bass amp with cabinets (PC only) | `AmpCab` (31) |
 | [meters.md](meters.md) | Loudness (BS.1770-4, EBU R 128, Tech 3342), true peak (annex 2) and correlation meters of metered taps; not kernels, control thread (PC only) | none |
 | [generator.md](generator.md) | Signal generator (sine, white and pink noise) and talkback, sources of buses | none |
 | [automix.md](automix.md) | Gain-sharing automatic microphone mixer of a group of channels, a stage of the channel strip (PC only) | none |

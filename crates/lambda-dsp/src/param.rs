@@ -194,4 +194,11 @@ impl ParamDesc {
         self.group = Some(ParamGroup { name, index });
         self
     }
+
+    /// The same parameter with allowed values `step` apart, from `min`.
+    #[must_use]
+    pub const fn with_step(mut self, step: f32) -> Self {
+        self.step = Some(step);
+        self
+    }
 }

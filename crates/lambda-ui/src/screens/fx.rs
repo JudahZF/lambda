@@ -86,8 +86,9 @@ const ROW_GAP: f32 = space::S8;
 /// (`-11.1`) and a space from the next.
 const METER: f32 = 38.0;
 /// The most options of a choice that shows as one; a longer one (such as a
-/// delay's divisions) is a picker that opens its list.
-const SHORT_CHOICE: usize = 6;
+/// delay's divisions or a harmoniser's scales) is a picker that opens its
+/// list.
+const SHORT_CHOICE: usize = 5;
 /// The width from which a view puts its controls beside its graph; under
 /// it (a phone) the view stacks.
 pub const STACK: f32 = 520.0;
@@ -580,6 +581,9 @@ type Display<'d> = &'d mut dyn FnMut(&mut Ui, &mut Cx<'_>, Rect);
 /// The height of a view's display on a phone: the graph shares the first
 /// screen with the first row of blocks.
 const PHONE_DISPLAY: f32 = 140.0;
+/// The share of its least height that a display keeps when the blocks
+/// under it do not fit.
+const SHRUNK_DISPLAY: f32 = 0.8;
 
 /// The frame of every view but a face's: the display on top, as high as
 /// the blocks under it leave (at least `least`), the meter column at its
@@ -608,7 +612,14 @@ fn frame(
         return;
     }
     let room = ui.available_height();
-    let layout = blocks::layout(ui, blocks, width, room - least - ROW_GAP);
+    let mut least = least;
+    let mut layout = blocks::layout(ui, blocks, width, room - least - ROW_GAP);
+    // Blocks that do not fit over a display of `least` take a fifth of it,
+    // so a view with many parts (four harmony voices) does not scroll.
+    if layout.height > room - least - ROW_GAP {
+        least *= SHRUNK_DISPLAY;
+        layout = blocks::layout(ui, blocks, width, room - least - ROW_GAP);
+    }
     let height = (room - layout.height - ROW_GAP).max(least);
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;

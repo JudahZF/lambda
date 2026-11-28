@@ -3,6 +3,7 @@
 //! Each kernel module owns its kernel types and their parameter lists. The
 //! table in this file maps each [`FxKind`] to its kernel type.
 
+pub mod amp_cab;
 pub mod character;
 pub mod console_eq;
 pub mod deesser;
@@ -12,13 +13,16 @@ pub mod enhancer;
 pub mod eq;
 pub mod gated_reverb;
 pub mod graphic_eq;
+pub mod harmoniser;
 pub mod limiter;
 pub mod modulation;
 pub mod multiband;
 pub mod pitch;
+mod pitch_detect;
 pub mod reverb;
 pub mod rotary;
 pub mod saturation;
+pub mod vocal_tuner;
 
 use crate::{FxKind, Kernel, KernelConfig, MeterDesc, ParamDesc, ParamId, SampleRate};
 
@@ -195,6 +199,9 @@ kernels! {
     BassEnhancer => enhancer::BassEnhancer,
     Limiter => limiter::Limiter,
     Eq12 => eq::Eq12,
+    VocalTuner => vocal_tuner::VocalTuner,
+    Harmoniser => harmoniser::Harmoniser,
+    AmpCab => amp_cab::AmpCab,
 }
 
 impl Fx {

@@ -72,6 +72,12 @@ pub enum FxKind {
     Limiter = 27,
     /// Twelve EQ bands: bells, shelves and 12 dB/oct cuts.
     Eq12 = 28,
+    /// Live monophonic vocal pitch correction to a key and scale.
+    VocalTuner = 29,
+    /// A four-voice vocal harmoniser: scale-aware or fixed intervals.
+    Harmoniser = 30,
+    /// A guitar and bass amplifier with a cabinet.
+    AmpCab = 31,
 }
 
 /// A family of FX kinds: kinds that an operator finds together and that a
@@ -90,10 +96,10 @@ pub enum FxFamily {
     Multiband,
     /// Reverbs and delays.
     Time,
-    /// Modulation and pitch: chorus, flanger, phaser, pitch shifter and
-    /// rotary speaker.
+    /// Modulation and pitch: chorus, flanger, phaser, pitch shifter,
+    /// rotary speaker, vocal tuner and harmoniser.
     Modulation,
-    /// Tone and colour: saturation and bass enhancement.
+    /// Tone and colour: saturation, bass enhancement and the amp.
     Colour,
     /// A hosted plug-in.
     Plugin,
@@ -129,7 +135,7 @@ impl FxFamily {
 
 impl FxKind {
     /// Every kind, in wire-code order.
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 31] = [
         Self::EqBand,
         Self::HpLp,
         Self::Eq4,
@@ -158,11 +164,14 @@ impl FxKind {
         Self::BassEnhancer,
         Self::Limiter,
         Self::Eq12,
+        Self::VocalTuner,
+        Self::Harmoniser,
+        Self::AmpCab,
     ];
 
     /// Every kind with a kernel in this crate, in wire-code order: all
     /// kinds but [`FxKind::Plugin`].
-    pub const KERNELS: [Self; 27] = [
+    pub const KERNELS: [Self; 30] = [
         Self::EqBand,
         Self::HpLp,
         Self::Eq4,
@@ -190,6 +199,9 @@ impl FxKind {
         Self::BassEnhancer,
         Self::Limiter,
         Self::Eq12,
+        Self::VocalTuner,
+        Self::Harmoniser,
+        Self::AmpCab,
     ];
 
     /// The name shown to operators.
@@ -223,6 +235,9 @@ impl FxKind {
             Self::BassEnhancer => "Sub Synth",
             Self::Limiter => "Limiter",
             Self::Eq12 => "12-band EQ",
+            Self::VocalTuner => "Vocal Tuner",
+            Self::Harmoniser => "Harmoniser",
+            Self::AmpCab => "Amp + Cab",
         }
     }
 
@@ -247,10 +262,14 @@ impl FxKind {
             | Self::Limiter => FxFamily::Dynamics,
             Self::Multiband => FxFamily::Multiband,
             Self::Reverb | Self::GatedReverb | Self::Delay => FxFamily::Time,
-            Self::Chorus | Self::Flanger | Self::Phaser | Self::PitchShift | Self::Rotary => {
-                FxFamily::Modulation
-            }
-            Self::ToneSaturation | Self::BassEnhancer => FxFamily::Colour,
+            Self::Chorus
+            | Self::Flanger
+            | Self::Phaser
+            | Self::PitchShift
+            | Self::Rotary
+            | Self::VocalTuner
+            | Self::Harmoniser => FxFamily::Modulation,
+            Self::ToneSaturation | Self::BassEnhancer | Self::AmpCab => FxFamily::Colour,
             Self::Plugin => FxFamily::Plugin,
         }
     }

@@ -2216,6 +2216,9 @@ pub fn fx_label<'a>(ui: &Ui, fx: &'a FxInstance, role: Role, width: f32) -> &'a 
         FxKind::Rotary => "Rot 122",
         FxKind::BassEnhancer => "Sub synth",
         FxKind::Limiter => "Limiter",
+        FxKind::VocalTuner => "Tuner",
+        FxKind::Harmoniser => "Harm",
+        FxKind::AmpCab => "Amp",
     }
 }
 

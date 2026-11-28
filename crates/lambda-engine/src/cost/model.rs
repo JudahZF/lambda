@@ -23,9 +23,12 @@ use crate::plan::BlockFrames;
 /// table that was measured there can be many times too high. Version 9
 /// (28 November 2026): the 12-band EQ kind (28) is new, the reverb has wet
 /// cuts, and a keyed multiband compressor splits its key too; a version 8
-/// table has no cost for the first and too low a cost for the others. A
-/// table of an older version does not decode, so the host measures again.
-const FORMAT_VERSION: u16 = 9;
+/// table has no cost for the first and too low a cost for the others.
+/// Version 10 (28 November 2026): the vocal tuner (29), harmoniser (30)
+/// and amp with cabinet (31) kinds are new; a version 9 table has no cost
+/// for them. A table of an older version does not decode, so the host
+/// measures again.
+const FORMAT_VERSION: u16 = 10;
 
 /// A stored calibration could not be read.
 #[derive(Debug, thiserror::Error)]
@@ -120,6 +123,13 @@ impl CostModel {
                     // channel and frame for the 4× detector. A guess, not
                     // measured on the reference machine.
                     FxKind::Limiter => [150, 220],
+                    // Not measured on the reference machine: timed beside
+                    // the pitch shifter (tuner, harmoniser with all four
+                    // voices on) and the valve preamp (amp), at 48 kHz and
+                    // 16 to 256 frames, and scaled by their table ratios.
+                    FxKind::VocalTuner => [380, 390],
+                    FxKind::Harmoniser => [700, 720],
+                    FxKind::AmpCab => [480, 1_100],
                     // Plug-ins run in worker processes; v1 does not cost them.
                     FxKind::Plugin => [0, 0],
                 });

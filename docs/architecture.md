@@ -4589,7 +4589,7 @@ a unit file and a README; it needs the glibc version that the README names.
 - An FX kind that the engine does not run is a placeholder (section 5):
   the show keeps it with all its settings and admission does not reject
   it. A new nested wire-enum value, including a new FX kind, requires a
-  protocol major version. `FxKind::Plugin` (12) and the kinds 13 to 27
+  protocol major version. `FxKind::Plugin` (12) and the kinds 13 to 31
   were added before the first release.
 - The native FX library covers the Allen & Heath Avantis set, DEEP models
   included, by function and circuit family, not by product emulation
@@ -4629,6 +4629,19 @@ a unit file and a README; it needs the glibc version that the README names.
   keeps its mode through the delay, so True peak going on ramps the gain
   as an attack (at most 0.033 dB per frame on the spec's sine, where the
   first version stepped 0.23 dB). The vectors did not change.
+- Vocal and guitar kinds (28 November 2026): `VocalTuner` (code 29) and
+  `Harmoniser` (30), in the Modulation family, and `AmpCab` (31), in the
+  Colour family, all PC only (`spec/dsp/vocal_tuner.md`,
+  `spec/dsp/harmoniser.md`, `spec/dsp/amp_cab.md`). The tuner and the
+  harmoniser share one YIN pitch detector at a 12 kHz analysis rate. It
+  spreads its analysis over the frames of each 5.33 ms hop, one lag per
+  frame, so its cost is the same on every frame and block size; one burst
+  per hop made the 16-frame p99 13 times the median. Both report 0 frames
+  of latency, as the pitch shifter does: the dry path is not delayed and
+  the wet path carries the shifter window. The amp reuses the valve
+  preamp's half-band pair, so its latency is 32 frames at both rates for
+  every amp, cab and mix. A stored calibration table of format 9 has no
+  cost for them and does not load (format 10); the host measures again.
 - Loudness, true-peak and correlation meters (14 November 2026, plan D1,
   decision 6): the show names at most 4 metered taps (show key 24, edits
   72 and 73, model errors 62 and 63; gaps before them for parallel work),

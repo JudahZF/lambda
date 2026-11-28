@@ -856,6 +856,9 @@ const SHOTS: &[Shot] = &[
     ("strip-gated-reverb", |rig| added(rig, FxKind::GatedReverb)),
     ("strip-flanger", |rig| added(rig, FxKind::Flanger)),
     ("strip-phaser", |rig| added(rig, FxKind::Phaser)),
+    ("strip-vocal-tuner", |rig| added(rig, FxKind::VocalTuner)),
+    ("strip-harmoniser", |rig| added(rig, FxKind::Harmoniser)),
+    ("strip-amp-cab", |rig| added(rig, FxKind::AmpCab)),
     ("fx-picker", |rig| {
         let slot = InsertSlot {
             strip: StripRef::Channel(rig.ids.snare),

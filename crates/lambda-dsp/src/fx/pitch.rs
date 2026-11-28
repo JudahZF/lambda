@@ -155,6 +155,84 @@ fn tap_weight(phase: f64) -> f64 {
     }
 }
 
+/// Two crossfaded taps whose pitch ratio may change on every frame: the
+/// shifter of the vocal kinds (`spec/dsp/vocal_tuner.md`, "Shifter"). It
+/// follows the tap sweep, tap gains and hold of [`PitchShift`], with the
+/// sweep step set from the ratio of each frame.
+#[derive(Debug)]
+pub(crate) struct Shifter {
+    /// The sweep phase of tap 0, in `0..1`.
+    phase: f64,
+    /// 1 holds the sweep and fades to one tap; used at a ratio of exactly 1.
+    hold: Smoother,
+    /// The tap that a hold keeps: true for tap 0.
+    hold_tap0: bool,
+}
+
+impl Shifter {
+    /// A shifter in the reset state: held on tap 0 at phase 0.5.
+    pub(crate) fn new(rate: SampleRate) -> Self {
+        Self {
+            phase: 0.5,
+            hold: Smoother::new(1.0, rate, PARAM_RAMP_MS),
+            hold_tap0: true,
+        }
+    }
+
+    /// Requests the hold when `unity` (the ratio is exactly 1) and the
+    /// sweep otherwise. A request that does not change the hold target
+    /// does nothing.
+    #[allow(clippy::float_cmp, reason = "hold targets are exactly 0 or 1")]
+    pub(crate) fn set_unity(&mut self, unity: bool) {
+        let hold = if unity { 1.0 } else { 0.0 };
+        if hold != self.hold.target() {
+            if hold == 1.0 && self.hold.value() == 0.0 {
+                self.hold_tap0 = tap_weight(self.phase) >= 0.5;
+            }
+            self.hold.set_target(hold);
+        }
+    }
+
+    /// Advances one frame: reads the two taps at `delay` frames plus their
+    /// sweep positions in a window of `window` frames, then moves the
+    /// sweep for `ratio`, unless held.
+    #[allow(clippy::cast_possible_truncation, reason = "tap weights are in 0..=1")]
+    pub(crate) fn tick(&mut self, line: &DelayLine, window: f64, delay: f64, ratio: f64) -> f32 {
+        let hold = self.hold.tick().clamp(0.0, 1.0);
+        let phase0 = self.phase;
+        let phase1 = if phase0 >= 0.5 {
+            phase0 - 0.5
+        } else {
+            phase0 + 0.5
+        };
+        let free = tap_weight(phase0) as f32;
+        let kept = if self.hold_tap0 { 1.0 } else { 0.0 };
+        let weight0 = free + hold * (kept - free);
+        let weight1 = 1.0 - weight0;
+        let out = weight0 * line.read(delay + window * phase0)
+            + weight1 * line.read(delay + window * phase1);
+        if hold == 0.0 {
+            let next = self.phase + (1.0 - ratio) / window;
+            let next = next - next.floor();
+            self.phase = if next >= 1.0 { 0.0 } else { next };
+        }
+        out
+    }
+
+    /// Returns to the reset state; the hold jumps to its target.
+    pub(crate) fn reset(&mut self) {
+        self.phase = 0.5;
+        self.hold_tap0 = true;
+        self.hold.jump(self.hold.target());
+    }
+
+    /// The current hold ramp value: 1 is one tap at a fixed delay.
+    #[cfg(test)]
+    pub(crate) fn hold_value(&self) -> f32 {
+        self.hold.value()
+    }
+}
+
 /// One shifted voice: two crossfaded taps, a level and a pan.
 #[derive(Debug)]
 struct Voice {

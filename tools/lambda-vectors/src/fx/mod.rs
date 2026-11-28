@@ -3,6 +3,7 @@
 //! The kinds from wire code 13 on keep their points, checks and extra
 //! cases in one submodule per spec family.
 
+mod amp_cab;
 mod character;
 mod dynamics_extra;
 mod enhancer;
@@ -12,6 +13,7 @@ mod limiter;
 mod modulation;
 mod multiband;
 mod pitch;
+mod vocal;
 
 use lambda_dsp::{Fx, FxKind, KernelConfig, MAX_BLOCK_FRAMES, SampleRate, Width};
 
@@ -62,6 +64,9 @@ pub(crate) fn render(kind: FxKind) -> Result<(String, Bundle), Error> {
         FxKind::TransientShaper => ("transient_shaper", "enhancer.md"),
         FxKind::BassEnhancer => ("bass_enhancer", "enhancer.md"),
         FxKind::Limiter => ("limiter", "limiter.md"),
+        FxKind::VocalTuner => ("vocal_tuner", "vocal_tuner.md"),
+        FxKind::Harmoniser => ("harmoniser", "harmoniser.md"),
+        FxKind::AmpCab => ("amp_cab", "amp_cab.md"),
     };
     let mut cases = Vec::new();
     for rate in SampleRate::ALL {
@@ -325,6 +330,8 @@ fn points(kind: FxKind) -> Vec<Point> {
         FxKind::GatedReverb => gated_reverb::points(kind),
         FxKind::TransientShaper | FxKind::BassEnhancer => enhancer::points(kind),
         FxKind::Limiter => limiter::points(),
+        FxKind::VocalTuner | FxKind::Harmoniser => vocal::points(kind),
+        FxKind::AmpCab => amp_cab::points(),
         FxKind::Delay => vec![
             (
                 "integer_1ms",
@@ -462,6 +469,8 @@ fn checks(kind: FxKind, changes: &[(u16, f32)]) -> Vec<Check> {
         FxKind::GatedReverb => gated_reverb::checks(kind, changes),
         FxKind::TransientShaper | FxKind::BassEnhancer => enhancer::checks(kind, changes),
         FxKind::Limiter => limiter::checks(changes),
+        FxKind::VocalTuner | FxKind::Harmoniser => vocal::checks(kind, changes),
+        FxKind::AmpCab => amp_cab::checks(changes),
     }
 }
 
@@ -609,6 +618,8 @@ fn special_cases(
             enhancer::special_cases(kind, rate, width, cases)
         }
         FxKind::Limiter => limiter::special_cases(rate, width, cases),
+        FxKind::VocalTuner | FxKind::Harmoniser => vocal::special_cases(kind, rate, width, cases),
+        FxKind::AmpCab => amp_cab::special_cases(rate, width, cases),
     }
 }
 
@@ -1250,6 +1261,8 @@ fn automation_points(kind: FxKind) -> Option<AutomationPoint> {
         FxKind::GatedReverb => return gated_reverb::automation(kind),
         FxKind::TransientShaper | FxKind::BassEnhancer => return enhancer::automation(kind),
         FxKind::Limiter => return Some(limiter::automation()),
+        FxKind::VocalTuner | FxKind::Harmoniser => return vocal::automation(kind),
+        FxKind::AmpCab => return Some(amp_cab::automation()),
 
         FxKind::Compressor => (
             vec![],
