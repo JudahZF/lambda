@@ -15,7 +15,7 @@ use atomic_refcell::AtomicRefCell;
 
 use super::priority::{self, Priority, RealTime};
 use super::telemetry::Telemetry;
-use super::{Program, Task, WorkerHooks};
+use super::{CachePadded, Program, Task, WorkerHooks};
 
 /// The low bits of a block call hold the active worker count.
 const ACTIVE_BITS: u32 = 16;
@@ -25,6 +25,15 @@ const ACTIVE_MASK: u64 = (1 << ACTIVE_BITS) - 1;
 /// priority, more workers than free cores would otherwise stall a layer for
 /// a whole time slice.
 const SPINS_BEFORE_YIELD: u32 = 1 << 12;
+
+/// The longest time that a helper waits awake for a block that the lead
+/// has announced ([`Pool::wake_helpers`]) before it sleeps again. The
+/// block normally comes after the lead's serial work, a few microseconds;
+/// this bound only stops a helper from spinning when it does not.
+const WARM_WAIT: Duration = Duration::from_micros(250);
+
+/// Spins between two clock reads in a warm wait.
+const SPINS_PER_CLOCK_READ: u32 = 1 << 6;
 
 /// How to start a pool.
 #[derive(Clone, Copy, Debug)]
@@ -60,24 +69,30 @@ pub enum StartError {
 /// A wait ended because the pool stops or a worker panicked.
 struct Aborted;
 
-/// State that the lead and the helpers share.
+/// State that the lead and the helpers share. Each atomic that workers
+/// write or spin on has its own cache lines ([`CachePadded`]), so that the
+/// task claims of one worker do not slow the barrier spins of another.
 struct Shared<P> {
     /// The program. The lead writes it only between blocks.
     program: AtomicRefCell<Arc<P>>,
     /// The block call: a sequence number above [`ACTIVE_BITS`] and the active
     /// worker count below. One value, so that a helper reads a consistent
     /// pair.
-    call: AtomicU64,
+    call: CachePadded<AtomicU64>,
+    /// The sequence number of the next block call that the lead has
+    /// announced ([`Pool::wake_helpers`]). A helper that wakes and finds
+    /// this above the call that it saw waits awake for the call.
+    announced: CachePadded<AtomicU64>,
     /// The next unclaimed task of the current layer.
-    claim: AtomicUsize,
+    claim: CachePadded<AtomicUsize>,
     /// Workers at the current barrier.
-    arrived: AtomicUsize,
+    arrived: CachePadded<AtomicUsize>,
     /// Increments when a barrier opens.
-    generation: AtomicUsize,
+    generation: CachePadded<AtomicUsize>,
     /// Helpers that finished the block.
-    finished: AtomicUsize,
-    stop: AtomicBool,
-    panicked: AtomicBool,
+    finished: CachePadded<AtomicUsize>,
+    stop: CachePadded<AtomicBool>,
+    panicked: CachePadded<AtomicBool>,
     telemetry: Arc<Telemetry>,
 }
 
@@ -93,6 +108,9 @@ pub struct Pool<P: Program> {
     priorities: Vec<Priority>,
     size: u16,
     sequence: u64,
+    /// The active worker count of the last block (of the installed program
+    /// before the first one): the helpers that [`Pool::wake_helpers`] wakes.
+    active: usize,
 }
 
 impl<P: Program> Pool<P> {
@@ -110,22 +128,25 @@ impl<P: Program> Pool<P> {
     ) -> Result<Self, StartError> {
         let size = config.workers.get();
         let helpers = usize::from(size) - 1;
+        let active = program.workers().clamp(1, usize::from(size));
         let mut pool = Self {
             shared: Arc::new(Shared {
                 program: AtomicRefCell::new(program),
-                call: AtomicU64::new(0),
-                claim: AtomicUsize::new(0),
-                arrived: AtomicUsize::new(0),
-                generation: AtomicUsize::new(0),
-                finished: AtomicUsize::new(0),
-                stop: AtomicBool::new(false),
-                panicked: AtomicBool::new(false),
+                call: CachePadded::default(),
+                announced: CachePadded::default(),
+                claim: CachePadded::default(),
+                arrived: CachePadded::default(),
+                generation: CachePadded::default(),
+                finished: CachePadded::default(),
+                stop: CachePadded::default(),
+                panicked: CachePadded::default(),
                 telemetry: Arc::new(Telemetry::new(usize::from(size))),
             }),
             helpers: Vec::with_capacity(helpers),
             priorities: Vec::with_capacity(helpers),
             size,
             sequence: 0,
+            active,
         };
         let hooks = Arc::new(hooks);
         for worker in 1..=helpers {
@@ -160,6 +181,21 @@ impl<P: Program> Pool<P> {
         std::mem::replace(&mut *self.shared.program.borrow_mut(), program)
     }
 
+    /// Announces the next block to the helpers that the last block used, and
+    /// wakes them. Call it when the next [`Pool::run_block`] is certain,
+    /// before the serial work that comes first: the helpers then wake while
+    /// the lead works, and wait awake (for at most a short time) for the
+    /// block. [`Pool::run_block`] still wakes every helper that its program
+    /// needs, so the block runs correctly without this call, or after it
+    /// when the program changes. No allocation, no lock.
+    pub fn wake_helpers(&self) {
+        self.shared.announced.store(self.sequence + 1, Release);
+        let helpers = self.active.min(self.helpers.len() + 1) - 1;
+        for helper in &self.helpers[..helpers] {
+            helper.thread().unpark();
+        }
+    }
+
     /// Runs one block of the installed program. It wakes the helpers that
     /// the program needs, runs tasks on the calling thread, and returns when
     /// every task of the last layer has finished and the lead has run
@@ -175,6 +211,7 @@ impl<P: Program> Pool<P> {
         let start = Instant::now();
         let program = shared.program.borrow();
         let active = program.workers().clamp(1, usize::from(self.size));
+        self.active = active;
 
         // The helpers sleep, so the lead alone writes the block state.
         shared.claim.store(0, Relaxed);
@@ -250,7 +287,9 @@ impl<P: Program> Shared<P> {
             }
             let call = self.call.load(Acquire);
             if call == seen {
-                thread::park();
+                if !self.wait_announced(seen) {
+                    thread::park();
+                }
                 continue;
             }
             seen = call;
@@ -268,6 +307,35 @@ impl<P: Program> Shared<P> {
             if run.is_err() || !ran {
                 self.panicked.store(true, Release);
                 return;
+            }
+        }
+    }
+
+    /// Waits awake for a new block call if the lead has announced one after
+    /// `seen`, for at most [`WARM_WAIT`]. Returns true if the call changed.
+    /// Returns false at once if no block is announced: then the helper
+    /// sleeps.
+    fn wait_announced(&self, seen: u64) -> bool {
+        if self.announced.load(Acquire) <= seen >> ACTIVE_BITS {
+            return false;
+        }
+        let start = Instant::now();
+        let mut spins: u32 = 0;
+        loop {
+            if self.call.load(Acquire) != seen {
+                return true;
+            }
+            if self.stop.load(Relaxed) || self.panicked.load(Relaxed) {
+                return false;
+            }
+            spins = spins.wrapping_add(1);
+            if spins.is_multiple_of(SPINS_PER_CLOCK_READ) && start.elapsed() > WARM_WAIT {
+                return false;
+            }
+            if spins < SPINS_BEFORE_YIELD {
+                hint::spin_loop();
+            } else {
+                thread::yield_now();
             }
         }
     }

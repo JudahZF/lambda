@@ -1,12 +1,69 @@
-//! The I/O side: the host's audio callback end of the runtime.
+//! The I/O side: the host's audio callback end of the runtime, and the
+//! block slots between it and the lead.
 
-use std::iter;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 
-use rtrb::{Consumer, Producer};
+use atomic_refcell::{AtomicRef, AtomicRefCell, AtomicRefMut};
 
 use super::{RING_BLOCKS, Shared};
+use crate::exec::CachePadded;
+
+/// One direction of I/O between the I/O side and the lead: [`RING_BLOCKS`]
+/// planar blocks of every channel, allocated at start. Block `n` goes in
+/// slot `n % RING_BLOCKS`.
+///
+/// The block counters in [`Shared`] are the head and tail: the writer
+/// fills the slot of block `n` only while fewer than [`RING_BLOCKS`]
+/// blocks wait, and publishes `n + 1` after it releases the slot; the
+/// reader takes the slot only after it reads that count, and publishes
+/// that it took the block after it releases the slot. So the two sides
+/// never borrow one slot at once. A borrow that fails anyway (a bug)
+/// reads as silence or drops the block; it does not wait or panic.
+pub(super) struct BlockSlots {
+    channels: usize,
+    frames: usize,
+    /// Each slot holds `channels` channels of `frames` samples, in order.
+    slots: [CachePadded<AtomicRefCell<Box<[f32]>>>; RING_BLOCKS],
+}
+
+impl BlockSlots {
+    /// Silent slots of `channels` channels of `frames` frames. Allocates.
+    pub(super) fn new(channels: usize, frames: usize) -> Self {
+        Self {
+            channels,
+            frames,
+            slots: std::array::from_fn(|_| {
+                CachePadded(AtomicRefCell::new(vec![0.0; channels * frames].into()))
+            }),
+        }
+    }
+
+    /// The channel count.
+    pub(super) fn channels(&self) -> usize {
+        self.channels
+    }
+
+    /// The frames of each channel. At least 1.
+    pub(super) fn frames(&self) -> usize {
+        self.frames
+    }
+
+    /// The slot of block `block` to write, or `None` if the reader holds it.
+    pub(super) fn write(&self, block: u64) -> Option<AtomicRefMut<'_, Box<[f32]>>> {
+        self.slot(block).try_borrow_mut().ok()
+    }
+
+    /// The slot of block `block` to read, or `None` if the writer holds it.
+    pub(super) fn read(&self, block: u64) -> Option<AtomicRef<'_, Box<[f32]>>> {
+        self.slot(block).try_borrow().ok()
+    }
+
+    fn slot(&self, block: u64) -> &AtomicRefCell<Box<[f32]>> {
+        // `RING_BLOCKS` is small, so the remainder fits in `usize`.
+        &self.slots[usize::try_from(block % RING_BLOCKS as u64).unwrap_or(0)]
+    }
+}
 
 /// Per-channel access to a host audio block. Accessors must not allocate or wait.
 /// Output channels are numbered `0..output_channels()`; a missing channel is skipped.
@@ -37,10 +94,10 @@ impl IoBlock for (&[&[f32]], &mut [&mut [f32]]) {
 /// The I/O callback's end of the runtime. Move it into the host's audio
 /// callback (JACK, AUHAL or the Tunnel network thread).
 pub struct IoSide {
-    /// One input ring per input channel.
-    input: Vec<Producer<f32>>,
-    /// One output ring per output channel.
-    output: Vec<Consumer<f32>>,
+    /// The input blocks, to the lead.
+    input: Arc<BlockSlots>,
+    /// The output blocks, from the lead.
+    output: Arc<BlockSlots>,
     shared: Arc<Shared>,
     frames: usize,
     /// Input blocks written. The I/O side owns `Shared::captured`.
@@ -54,16 +111,15 @@ pub struct IoSide {
 
 impl IoSide {
     pub(super) fn new(
-        input: Vec<Producer<f32>>,
-        output: Vec<Consumer<f32>>,
+        input: Arc<BlockSlots>,
+        output: Arc<BlockSlots>,
         shared: Arc<Shared>,
-        frames: usize,
     ) -> Self {
         Self {
+            frames: input.frames(),
             input,
             output,
             shared,
-            frames,
             captured: 0,
             played: 0,
             started: false,
@@ -86,12 +142,12 @@ impl IoSide {
     /// Runs one I/O block. The host's I/O callback calls it once per block
     /// with an [`IoBlock`] of [`IoSide::frames`] frames per channel.
     ///
-    /// It copies `input` (block N) into the input rings, copies block N−1
-    /// from the output rings into `output`, and wakes the lead. If block N−1
+    /// It copies `input` (block N) into the input slots, copies block N−1
+    /// from the output slots into `output`, and wakes the lead. If block N−1
     /// is not ready, it writes silence and counts an underrun (not on the
-    /// first call, when no block N−1 exists). If the output rings hold more
+    /// first call, when no block N−1 exists). If the output slots hold more
     /// than one block (the lead caught up after an underrun), it drops the
-    /// older block, so the latency stays at one block. If the input rings
+    /// older block, so the latency stays at one block. If the input slots
     /// have no room, it drops the input block and counts an overrun.
     /// Missing or extra channels and wrong slice lengths read as silence and
     /// are ignored. After [`RuntimeLink::stop`](super::RuntimeLink::stop) it
@@ -125,25 +181,30 @@ impl IoSide {
         self.process(&mut block)
     }
 
-    /// Writes one input block into every input ring, or counts an overrun
-    /// if the lead has not taken the older blocks.
+    /// Writes one input block into its input slot, or counts an overrun if
+    /// the lead has not taken the older blocks.
     fn capture(&mut self, block: &impl IoBlock) {
         let shared = &*self.shared;
-        // The lead commits its ring reads before it publishes `taken`, so
-        // fewer than `RING_BLOCKS` waiting blocks means room in every ring.
+        // The lead releases a slot before it publishes `taken`, so fewer
+        // than `RING_BLOCKS` waiting blocks means that the slot is free.
         if self.captured - shared.taken.load(Acquire) >= RING_BLOCKS as u64 {
             shared.overruns.fetch_add(1, Relaxed);
             return;
         }
-        for (index, ring) in self.input.iter_mut().enumerate() {
-            let written = match block.input(index) {
-                Some(samples) if samples.len() == self.frames => ring.push_entire_slice(samples),
-                _ => ring.write_chunk_uninit(self.frames).map(|chunk| {
-                    chunk.fill_from_iter(iter::repeat(0.0));
-                }),
-            };
-            debug_assert!(written.is_ok(), "the block counters guarantee room");
+        let frames = self.frames;
+        let slot = self.input.write(self.captured);
+        debug_assert!(slot.is_some(), "the block counters guarantee a free slot");
+        let Some(mut slot) = slot else {
+            shared.overruns.fetch_add(1, Relaxed);
+            return;
+        };
+        for (index, channel) in slot.chunks_exact_mut(frames).enumerate() {
+            match block.input(index) {
+                Some(samples) if samples.len() == frames => channel.copy_from_slice(samples),
+                _ => channel.fill(0.0),
+            }
         }
+        drop(slot);
         self.captured += 1;
         shared.captured.store(self.captured, Release);
     }
@@ -163,25 +224,23 @@ impl IoSide {
             }
         } else {
             let frames = self.frames;
-            for (index, ring) in self.output.iter_mut().enumerate() {
-                for _ in 1..ready {
-                    discard(ring, frames);
-                }
-                // The block counters guarantee a whole block; silence if not.
-                let copied = match block.output(index) {
-                    Some(samples) if samples.len() == frames => {
-                        ring.pop_entire_slice(samples).is_ok()
-                    }
-                    _ => false,
+            // Only the newest block plays: the older ones are dropped. The
+            // block counters guarantee that the lead does not hold its
+            // slot; silence if it does.
+            let newest = self.output.read(published - 1);
+            for index in 0..self.output.channels() {
+                let Some(samples) = block.output(index) else {
+                    continue;
                 };
-                if !copied {
-                    if let Some(samples) = block.output(index) {
-                        samples.fill(0.0);
+                match &newest {
+                    Some(slot) if samples.len() == frames => {
+                        samples.copy_from_slice(&slot[index * frames..(index + 1) * frames]);
                     }
-                    discard(ring, frames);
+                    _ => samples.fill(0.0),
                 }
             }
-            silence(block, self.output.len());
+            drop(newest);
+            silence(block, self.output.channels());
             self.played = published;
             shared.played.store(published, Release);
         }
@@ -196,12 +255,5 @@ fn silence(block: &mut impl IoBlock, first: usize) {
         if let Some(channel) = block.output(index) {
             channel.fill(0.0);
         }
-    }
-}
-
-/// Drops `samples` samples from the front of `ring`.
-fn discard(ring: &mut Consumer<f32>, samples: usize) {
-    if let Ok(chunk) = ring.read_chunk(samples) {
-        chunk.commit_all();
     }
 }

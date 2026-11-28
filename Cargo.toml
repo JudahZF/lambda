@@ -69,6 +69,15 @@ miniz_oxide = "=0.8.9"
 eframe = "0.34.1"
 egui = "0.34.1"
 
+# One codegen unit and thin LTO let the small per-sample helpers of
+# `lambda-dsp` inline into the engine. `panic` stays "unwind": the DSP pool
+# (`lambda-engine/src/exec/pool.rs`) catches a worker panic with
+# `catch_unwind`, and "abort" would end the process instead.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"

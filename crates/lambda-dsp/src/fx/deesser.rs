@@ -1,11 +1,15 @@
 //! The wideband de-esser kernel. See `spec/dsp/deesser.md`.
 
+use super::Memo;
 use crate::{
     Kernel, KernelConfig, MeterDesc, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, Unit,
     db_to_gain, flush_subnormal,
 };
 
 const DETECTOR_MS: f32 = 1.0;
+/// The share of the threshold power below which the band level is surely
+/// below the threshold: 0.044 dB, far above the error of `log10` in f32.
+const QUIET_MARGIN: f64 = 0.99;
 
 #[derive(Clone, Copy, Debug, Default)]
 struct BandState {
@@ -96,14 +100,18 @@ pub struct DeEsser {
     block_reduction_db: f32,
     /// The largest band power of the last block, linear.
     block_power: f32,
+    /// `db_to_gain` of the negated reduction.
+    gain: Memo,
 }
 
 impl DeEsser {
-    fn gain_for_power(&mut self, power: f32, threshold_db: f32, amount_db: f32) -> f32 {
+    /// `quiet` is a band power below which the level is surely below the
+    /// threshold, so the wanted reduction is 0 without `log10`.
+    fn gain_for_power(&mut self, power: f32, threshold_db: f32, amount_db: f32, quiet: f64) -> f32 {
         self.band_power = flush_subnormal(
             self.power_coefficient * self.band_power + (1.0 - self.power_coefficient) * power,
         );
-        let desired_db = if self.band_power > 0.0 {
+        let desired_db = if self.band_power > 0.0 && f64::from(self.band_power) >= quiet {
             wanted_reduction_db(10.0 * self.band_power.log10(), threshold_db, amount_db)
         } else {
             0.0
@@ -118,7 +126,7 @@ impl DeEsser {
         );
         self.block_reduction_db = self.block_reduction_db.max(self.reduction_db);
         self.block_power = self.block_power.max(self.band_power);
-        db_to_gain(-self.reduction_db)
+        self.gain.get(-self.reduction_db, db_to_gain)
     }
 }
 
@@ -181,6 +189,7 @@ impl Kernel for DeEsser {
             reduction_db: 0.0,
             block_reduction_db: 0.0,
             block_power: 0.0,
+            gain: Memo::new(0.0, db_to_gain),
         }
     }
 
@@ -199,6 +208,13 @@ impl Kernel for DeEsser {
     fn process(&mut self, channels: &mut [&mut [f32]]) {
         self.block_reduction_db = 0.0;
         self.block_power = 0.0;
+        // With a settled threshold, a band power below `quiet` asks for no
+        // reduction. A moving threshold takes the `log10` path on every frame.
+        let quiet = if self.threshold.is_settled() {
+            10.0_f64.powf(f64::from(self.threshold.value()) / 10.0) * QUIET_MARGIN
+        } else {
+            0.0
+        };
         for frame in 0..channels[0].len() {
             let update_band = !self.frequency.is_settled() || !self.q.is_settled();
             let update_attack = !self.attack.is_settled();
@@ -224,7 +240,7 @@ impl Kernel for DeEsser {
                 let detected = self.bands[channel].process(samples[frame], self.coefficients);
                 power = power.max(detected * detected);
             }
-            let gain = self.gain_for_power(power, threshold, amount);
+            let gain = self.gain_for_power(power, threshold, amount, quiet);
             for samples in channels.iter_mut() {
                 samples[frame] = flush_subnormal(samples[frame] * gain);
             }
@@ -476,14 +492,14 @@ mod tests {
                 kernel.band_power = 0.25;
                 let target_db = 10.0 * 0.25_f64.log10() + 20.0;
                 for _ in 0..attack_frames {
-                    kernel.gain_for_power(0.25, -20.0, 24.0);
+                    kernel.gain_for_power(0.25, -20.0, 24.0, 0.0);
                 }
                 let expected = target_db * (1.0 - (-f64::from(attack_frames) / tau_attack).exp());
                 assert!((f64::from(kernel.reduction_db) - expected).abs() < 0.01);
                 let before_release = f64::from(kernel.reduction_db);
                 kernel.band_power = 0.0;
                 for _ in 0..release_frames {
-                    kernel.gain_for_power(0.0, -20.0, 24.0);
+                    kernel.gain_for_power(0.0, -20.0, 24.0, 0.0);
                 }
                 let expected = before_release * (-f64::from(release_frames) / tau_release).exp();
                 assert!((f64::from(kernel.reduction_db) - expected).abs() < 0.01);

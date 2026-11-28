@@ -2,6 +2,7 @@
 
 use std::f64::consts::SQRT_2;
 
+use super::Memo;
 use super::dynamics::{CurveMode, GainComputer, LEVEL_FLOOR, PeakDetector};
 use super::eq::{Coefficients, DEFAULT_Q, Design, FilterState, SHAPES, Shape, tangent};
 use crate::curve::{Band as ResponseBand, Biquad, Response};
@@ -146,14 +147,15 @@ fn band_id(id: ParamId) -> Option<(usize, u16)> {
         .then(|| (number - 1, id.0 % 16))
 }
 
-/// The level of the loudest channel in dB, as the dynamics kernels measure it.
+/// The level of the loudest channel in dB, as the dynamics kernels measure
+/// it. `memo` caches the `gain_to_db` of the floored peak.
 #[allow(
     clippy::cast_possible_truncation,
     reason = "detector levels are f32, as in the dynamics kernels"
 )]
-fn linked_level_db(samples: impl Iterator<Item = f64>) -> f32 {
+fn linked_level_db(samples: impl Iterator<Item = f64>, memo: &mut Memo) -> f32 {
     let peak = samples.fold(0.0_f32, |peak, sample| peak.max((sample as f32).abs()));
-    gain_to_db(peak.max(LEVEL_FLOOR))
+    memo.get(peak.max(LEVEL_FLOOR), gain_to_db)
 }
 
 /// One dynamic EQ band: a static EQ band whose gain also follows a detector.
@@ -179,6 +181,8 @@ struct DynamicBand {
     key_state: [FilterState; 2],
     /// The signed dynamic gain of the last frame, `E * Delta`, in dB.
     change_db: f32,
+    /// `gain_to_db` of the key peak.
+    level_db: Memo,
 }
 
 impl DynamicBand {
@@ -209,6 +213,7 @@ impl DynamicBand {
             eq_state: [FilterState::default(); 2],
             key_state: [FilterState::default(); 2],
             change_db: 0.0,
+            level_db: Memo::new(LEVEL_FLOOR, gain_to_db),
         };
         band.update_filter();
         band.update_eq(band.gain.value());
@@ -283,26 +288,65 @@ impl DynamicBand {
         self.eq = design.into();
     }
 
+    /// True when no smoother of the band moves. Every frame of a block
+    /// then reads the same values.
+    fn is_settled(&self) -> bool {
+        self.shape_mix.iter().all(Smoother::is_settled)
+            && [
+                &self.frequency,
+                &self.gain,
+                &self.q,
+                &self.enabled,
+                &self.threshold,
+                &self.ratio,
+                &self.range,
+            ]
+            .iter()
+            .all(|smoother| smoother.is_settled())
+    }
+
     /// Processes one frame of every channel in place. The key filter reads
     /// `inputs`, the kernel input. Returns the dynamic cut for the meter.
+    /// `settled` is [`DynamicBand::is_settled`] at the start of the block:
+    /// the frame then skips the smoother ticks, which change nothing.
     #[allow(
         clippy::cast_possible_truncation,
         reason = "audio is f32; recursive state stays f64"
     )]
-    fn tick(&mut self, inputs: &[f32], channels: &mut [&mut [f32]], frame: usize) -> f32 {
-        let filter_moving = !self.frequency.is_settled()
-            || !self.q.is_settled()
-            || self.shape_mix.iter().any(|mix| !mix.is_settled());
-        self.frequency.tick();
-        self.q.tick();
-        for mix in &mut self.shape_mix {
-            mix.tick();
-        }
-        let gain = self.gain.tick();
-        let enabled = self.enabled.tick().clamp(0.0, 1.0);
-        let threshold = self.threshold.tick();
-        let ratio = self.ratio.tick();
-        let range = self.range.tick();
+    fn tick(
+        &mut self,
+        settled: bool,
+        inputs: &[f32],
+        channels: &mut [&mut [f32]],
+        frame: usize,
+    ) -> f32 {
+        let (filter_moving, gain, enabled, threshold, ratio, range) = if settled {
+            (
+                false,
+                self.gain.value(),
+                self.enabled.value().clamp(0.0, 1.0),
+                self.threshold.value(),
+                self.ratio.value(),
+                self.range.value(),
+            )
+        } else {
+            let filter_moving = !self.frequency.is_settled()
+                || !self.q.is_settled()
+                || self.shape_mix.iter().any(|mix| !mix.is_settled());
+            self.frequency.tick();
+            self.q.tick();
+            for mix in &mut self.shape_mix {
+                mix.tick();
+            }
+            (
+                filter_moving,
+                self.gain.tick(),
+                self.enabled.tick().clamp(0.0, 1.0),
+                self.threshold.tick(),
+                self.ratio.tick(),
+                self.range.tick(),
+            )
+        };
         if filter_moving {
             self.update_filter();
         }
@@ -313,6 +357,7 @@ impl DynamicBand {
                 .iter()
                 .zip(&mut self.key_state)
                 .map(|(input, state)| state.tick(f64::from(*input), key)),
+            &mut self.level_db,
         );
         let depth = range.abs();
         let curve = GainComputer {
@@ -422,12 +467,13 @@ impl Kernel for DynamicEq {
     fn process(&mut self, channels: &mut [&mut [f32]]) {
         self.reduction = 0.0;
         let mut inputs = [0.0_f32; 2];
+        let settled = self.bands.each_ref().map(DynamicBand::is_settled);
         for frame in 0..channels[0].len() {
             for (input, samples) in inputs.iter_mut().zip(channels.iter()) {
                 *input = samples[frame];
             }
-            for band in &mut self.bands {
-                let cut = band.tick(&inputs[..channels.len()], channels, frame);
+            for (band, settled) in self.bands.iter_mut().zip(settled) {
+                let cut = band.tick(settled, &inputs[..channels.len()], channels, frame);
                 self.reduction = self.reduction.max(cut);
             }
         }
@@ -527,6 +573,10 @@ struct CompressorBand {
     detector: PeakDetector,
     /// The gain change of the last frame, `-(1 - beta) * B`, in dB.
     change_db: f32,
+    /// `gain_to_db` of the band peak.
+    level_db: Memo,
+    /// `db_to_gain` of the wet band level.
+    wet_gain: Memo,
 }
 
 impl CompressorBand {
@@ -538,6 +588,8 @@ impl CompressorBand {
             bypass: Smoother::new(params[5].default, rate, PARAM_RAMP_MS),
             detector: PeakDetector::new(rate, params[2].default, params[3].default),
             change_db: 0.0,
+            level_db: Memo::new(LEVEL_FLOOR, gain_to_db),
+            wet_gain: Memo::new(0.0, db_to_gain),
         }
     }
 
@@ -566,7 +618,8 @@ impl CompressorBand {
         let bypass = self.bypass.tick().clamp(0.0, 1.0);
         let meter = (1.0 - bypass) * reduction;
         self.change_db = 0.0 - meter;
-        (band_gain(gain, reduction, bypass), meter)
+        let wet = self.wet_gain.get(gain - reduction, db_to_gain);
+        (bypass + (1.0 - bypass) * wet, meter)
     }
 
     /// The settled static law of the band, for a knee of `knee` dB.
@@ -598,7 +651,8 @@ impl CompressorBand {
 }
 
 /// The linear gain of a multiband band: the band gain less the reduction,
-/// mixed with unity by the bypass weight.
+/// mixed with unity by the bypass weight. [`CompressorBand::tick`] has the
+/// same law with a cached `db_to_gain`.
 fn band_gain(gain_db: f32, reduction_db: f32, bypass: f32) -> f32 {
     let wet = db_to_gain(gain_db - reduction_db);
     bypass + (1.0 - bypass) * wet
@@ -643,6 +697,8 @@ pub struct Multiband {
     channels: [ChannelSplit; 2],
     bands: [CompressorBand; BANDS],
     reduction: f32,
+    /// `db_to_gain` of the output trim: it holds while the trim is settled.
+    output_gain: Memo,
 }
 
 impl Multiband {
@@ -693,6 +749,7 @@ impl Kernel for Multiband {
                 CompressorBand::new(rate, &params[first..first + MULTIBAND_BAND_PARAMS])
             }),
             reduction: 0.0,
+            output_gain: Memo::new(params[4].default, db_to_gain),
         }
     }
 
@@ -728,7 +785,7 @@ impl Kernel for Multiband {
                 self.update_splits();
             }
             let knee = self.knee.tick();
-            let output = f64::from(db_to_gain(self.output.tick()));
+            let output = f64::from(self.output_gain.get(self.output.tick(), db_to_gain));
             let width = channels.len();
             for ((bands, split), samples) in signals
                 .iter_mut()
@@ -739,7 +796,10 @@ impl Kernel for Multiband {
             }
             let mut gains = [0.0_f64; BANDS];
             for (index, (band, gain)) in self.bands.iter_mut().zip(&mut gains).enumerate() {
-                let level = linked_level_db(signals[..width].iter().map(|bands| bands[index]));
+                let level = linked_level_db(
+                    signals[..width].iter().map(|bands| bands[index]),
+                    &mut band.level_db,
+                );
                 let (linear, reduction) = band.tick(level, knee);
                 *gain = f64::from(linear);
                 self.reduction = self.reduction.max(reduction);

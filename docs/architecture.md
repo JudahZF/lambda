@@ -647,7 +647,9 @@ call. They match Tunnel `docs/architecture.md` section 10.
   streams. With the AES67 clock, the declared latency includes the receive
   delay D, and a new D publishes new capabilities.
 - The compiler turns the model into a plan of **task layers**. Layer 0 holds
-  channel batches (`BATCH_CHANNELS`, 8 channels per task). Then there is one
+  cost-weighted channel batches (up to the cost of `BATCH_CHANNELS` plain mono
+  channels per task; a heavy channel gets its own task), sorted heaviest first
+  within each layer. Then there is one
   layer per bus depth: buses fed only by channels, then buses fed by those
   buses. A strip with a side-chain key moves to a later layer than its key
   strip ("Side-chain keys" below). The last layer holds parallel tasks: the cue bus task (only if an
@@ -662,8 +664,7 @@ call. They match Tunnel `docs/architecture.md` section 10.
 - After each layer, the thread that completes it runs
   `Program::layer_done` once: the last worker at the layer's barrier (after
   it opens the barrier), or the lead after the last layer, before it builds
-  the output block. The hook must not block. Plug-in racks use it to wake
-  their workers (section 5.1).
+  the output block. The hook must not block.
 - The pool (`lambda_engine::exec`) does not know what a task does: it runs
   any `Program` (layer sizes, worker count, `run(task)`). `Pool::install`
   swaps the program between blocks and gives the old one back to be freed
@@ -685,8 +686,8 @@ call. They match Tunnel `docs/architecture.md` section 10.
   - **Scheduling.** The compiler gives each strip a level: a channel is at
     level 0, a bus at level 1 or more and one more than each strip that
     sends to it, and a strip with a keyed instance one more than each key
-    strip. Layer L holds the channels of level L (runs of channels in show
-    order, in batches of `BATCH_CHANNELS`) and the buses of level L; an
+    strip. Layer L holds the channels of level L (cost-weighted batches in show
+    order) and the buses of level L; an
     empty level has no layer. So a key strip's task ends in an earlier
     layer, and the keyed strip's task reads the key tap as a bus task reads
     its sources. A channel keyed from a channel runs in a second channel
@@ -792,11 +793,10 @@ code.
   plug-in that runs is a slot of its run that is off ("Slots that are off"
   below); a run whose plug-ins are all disabled is no rack. The strip
   task runs the rack at its insert position: it reads the rack output of
-  the last block (`RackLane::read`), then publishes this block's input
-  (`RackLane::publish`) with the bypass of each plug-in. It touches only
-  memory. After the strip's layer, the thread that completes the layer
-  wakes the rack's workers once (`RackLane::wake`). The worker window runs
-  from that wake to the read in the same layer of the next block.
+  the last block (`RackLane::read`), publishes this block's input
+  (`RackLane::publish`) with the bypass of each plug-in, and wakes the rack's
+  workers once (`RackLane::wake`) directly from that strip task. The worker
+  window runs from that wake to the read in the same layer of the next block.
 - The host supplies each rack's lane (bank pair and wake) through
   `RackHost::open`, and receives plug-in values (`set_value`, also each
   ramp step), states (`set_state`) and state saves (`save_state`) on the

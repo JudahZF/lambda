@@ -107,6 +107,9 @@ struct Analog {
     wow_step: u32,
     flutter_phase: u32,
     flutter_step: u32,
+    /// The character and the age and clock bits of the last design. The
+    /// design depends on nothing else.
+    designed: Option<(Character, [u32; 2])>,
 }
 
 impl Analog {
@@ -142,6 +145,7 @@ impl Analog {
             wow_step: step(WOW_HZ),
             flutter_phase: FLUTTER_PHASE_SEED,
             flutter_step: step(FLUTTER_HZ),
+            designed: None,
         }
     }
 
@@ -151,6 +155,14 @@ impl Analog {
         reason = "gains and scales are finite and fit f32"
     )]
     fn update(&mut self, character: Character, rate_hz: f64) {
+        let key = (
+            character,
+            [self.age_percent.value(), self.clock_ms.value()].map(f32::to_bits),
+        );
+        if self.designed == Some(key) {
+            return;
+        }
+        self.designed = Some(key);
         let age = f64::from(self.age_percent.value()) * 0.01;
         match character {
             Character::Digital => return,
@@ -197,17 +209,18 @@ impl Analog {
         }
         let u = uniform(&mut self.drift_seed);
         self.drift = flush_subnormal(self.drift + self.drift_coefficient * (u - self.drift));
-        let random = (self.drift_scale * self.drift).clamp(-2.0, 2.0);
-        let wow = parabolic_sine(self.wow_phase);
-        let flutter = parabolic_sine(self.flutter_phase);
-        self.wow_phase = self.wow_phase.wrapping_add(self.wow_step);
-        self.flutter_phase = self.flutter_phase.wrapping_add(self.flutter_step);
-        let noise = [uniform(&mut self.noise_seed), uniform(&mut self.noise_seed)];
+        // Only tape reads the transport; the other characters only advance it.
         let offset = if character == Character::Tape {
+            let random = (self.drift_scale * self.drift).clamp(-2.0, 2.0);
+            let wow = parabolic_sine(self.wow_phase);
+            let flutter = parabolic_sine(self.flutter_phase);
             self.wow_frames * (0.7 * wow + 0.3 * f64::from(random)) + self.flutter_frames * flutter
         } else {
             0.0
         };
+        self.wow_phase = self.wow_phase.wrapping_add(self.wow_step);
+        self.flutter_phase = self.flutter_phase.wrapping_add(self.flutter_step);
+        let noise = [uniform(&mut self.noise_seed), uniform(&mut self.noise_seed)];
         (noise, offset)
     }
 
@@ -414,7 +427,12 @@ impl Delay {
         );
         let whole = delay_frames.floor() as usize;
         let fraction = (delay_frames - whole as f64) as f32;
-        let newer = (self.write + self.buffer.len() - whole) % self.buffer.len();
+        // `write < len` and `whole < len`: one subtraction wraps the index.
+        let newer = if self.write >= whole {
+            self.write - whole
+        } else {
+            self.write + self.buffer.len() - whole
+        };
         let near = self.buffer[newer][channel];
         if fraction > 0.0 {
             let older = if newer == 0 {

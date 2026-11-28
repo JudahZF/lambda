@@ -52,6 +52,7 @@ impl Smoother {
     }
 
     /// Advances one frame and returns the new value.
+    #[inline]
     pub fn tick(&mut self) -> f32 {
         match self.remaining {
             0 => {}
@@ -142,11 +143,13 @@ impl<T: Copy + PartialEq> Crossfade<T> {
 
     /// The state of every next frame while no request comes. `None` while
     /// a fade runs or waits.
+    #[inline]
     pub fn settled(&self) -> Option<T> {
         (self.elapsed == self.frames && self.requested == self.current).then_some(self.current)
     }
 
     /// Advances one frame.
+    #[inline]
     pub fn advance(&mut self) -> Blend<T> {
         if self.elapsed == self.frames && self.requested != self.current {
             self.destination = self.requested;
@@ -175,6 +178,7 @@ impl<T: Copy> Blend<T> {
         clippy::cast_possible_truncation,
         reason = "audio samples use f32 precision"
     )]
+    #[inline]
     pub fn mix(self, mut read: impl FnMut(T) -> f32) -> f32 {
         match self {
             Self::Settled(state) => read(state),

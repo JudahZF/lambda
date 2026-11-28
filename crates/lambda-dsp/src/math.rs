@@ -7,12 +7,14 @@
 pub const SUBNORMAL_FLOOR: f32 = 1e-20;
 
 /// Converts decibels to a linear gain. `f32::NEG_INFINITY` gives 0.0.
+#[inline]
 pub fn db_to_gain(db: f32) -> f32 {
     10.0_f32.powf(db / 20.0)
 }
 
 /// Converts a linear gain to decibels. Uses the magnitude; 0.0 gives
 /// `f32::NEG_INFINITY`.
+#[inline]
 pub fn gain_to_db(gain: f32) -> f32 {
     20.0 * gain.abs().log10()
 }
@@ -21,6 +23,7 @@ pub fn gain_to_db(gain: f32) -> f32 {
 ///
 /// Apply it to recursive state (filter histories, envelopes, feedback
 /// paths) once per sample or once per block, as the kernel spec says.
+#[inline]
 pub fn flush_subnormal(x: f32) -> f32 {
     if x.abs() < SUBNORMAL_FLOOR { 0.0 } else { x }
 }

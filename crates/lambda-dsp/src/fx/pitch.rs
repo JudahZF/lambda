@@ -73,12 +73,19 @@ pub(crate) fn hermite([before, x0, x1, x2]: [f32; 4], u: f32) -> f32 {
     ((c3 * u + c2) * u + c1) * u + x0
 }
 
+/// The magnitude below which every stored sample keeps a Hermite read
+/// finite: the read is at most about 10 times the largest point.
+const TAME_LIMIT: f32 = 1e36;
+
 /// A mono circular line with a power-of-two length and Hermite reads.
 #[derive(Debug)]
 pub(crate) struct DelayLine {
     buffer: Vec<f32>,
     mask: usize,
     newest: usize,
+    /// The newest pushes, at most the length, below [`TAME_LIMIT`]. At the
+    /// length, every read of the line is finite.
+    tame: usize,
 }
 
 impl DelayLine {
@@ -90,13 +97,20 @@ impl DelayLine {
             buffer: vec![0.0; len],
             mask: len - 1,
             newest: 0,
+            tame: len,
         }
     }
 
     /// Writes the newest sample, flushed. It is at delay 0.
     pub(crate) fn push(&mut self, sample: f32) {
         self.newest = (self.newest + 1) & self.mask;
-        self.buffer[self.newest] = flush_subnormal(sample);
+        let sample = flush_subnormal(sample);
+        self.buffer[self.newest] = sample;
+        self.tame = if sample.abs() < TAME_LIMIT {
+            (self.tame + 1).min(self.buffer.len())
+        } else {
+            0
+        };
     }
 
     fn at(&self, delay: usize) -> f32 {
@@ -135,6 +149,7 @@ impl DelayLine {
     pub(crate) fn clear(&mut self) {
         self.buffer.fill(0.0);
         self.newest = 0;
+        self.tame = self.buffer.len();
     }
 }
 
@@ -222,8 +237,28 @@ impl Voice {
         let kept = if self.hold_tap0 { 1.0 } else { 0.0 };
         let weight0 = free + hold * (kept - free);
         let weight1 = 1.0 - weight0;
-        let out = weight0 * line.read(delay + window_frames * phase0)
-            + weight1 * line.read(delay + window_frames * phase1);
+        let read0 = || line.read(delay + window_frames * phase0);
+        let read1 = || line.read(delay + window_frames * phase1);
+        // A tap of weight 0 adds a signed zero when every read is finite. It
+        // changes the sum only if the other term is -0, so only then is it read.
+        let finite = line.tame == line.buffer.len();
+        let out = if finite && weight1 == 0.0 {
+            let near = weight0 * read0();
+            if near == 0.0 && near.is_sign_negative() {
+                near + weight1 * read1()
+            } else {
+                near
+            }
+        } else if finite && weight0 == 0.0 {
+            let far = weight1 * read1();
+            if far == 0.0 && far.is_sign_negative() {
+                weight0 * read0() + far
+            } else {
+                far
+            }
+        } else {
+            weight0 * read0() + weight1 * read1()
+        };
         if hold == 0.0 {
             let next = self.phase + self.step;
             let next = next - next.floor();

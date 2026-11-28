@@ -303,19 +303,55 @@ impl Band {
         }
     }
 
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "audio is f32; recursive state stays f64"
-    )]
-    fn process_sample(&mut self, channel: usize, input: f32) -> f32 {
-        let dry = f64::from(input);
-        let wet = self.state[channel].tick(dry, self.coefficients);
+    /// True when no smoother of the band moves. A frame then changes
+    /// neither the smoothed values nor the coefficients.
+    fn is_settled(&self) -> bool {
+        self.frequency.is_settled()
+            && self.gain.is_settled()
+            && self.q.is_settled()
+            && self.enabled.is_settled()
+            && self.shape_mix.iter().all(Smoother::is_settled)
+    }
+
+    /// Runs the band over one block, frame by frame as in the spec order.
+    /// Bands are independent, so the series runs band after band. A settled
+    /// band skips the smoother ticks and keeps its coefficients in locals.
+    fn process_block(&mut self, channels: &mut [&mut [f32]]) {
+        if !self.is_settled() {
+            for frame in 0..channels[0].len() {
+                self.advance();
+                let enabled = f64::from(self.enabled.value().clamp(0.0, 1.0));
+                for (state, channel) in self.state.iter_mut().zip(channels.iter_mut()) {
+                    channel[frame] = band_sample(state, self.coefficients, enabled, channel[frame]);
+                }
+            }
+            return;
+        }
+        let coefficients = self.coefficients;
         let enabled = f64::from(self.enabled.value().clamp(0.0, 1.0));
-        flush_subnormal((dry + enabled * (wet - dry)) as f32)
+        match channels {
+            [left, right] => {
+                let [mut l_state, mut r_state] = self.state;
+                for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+                    *l = band_sample(&mut l_state, coefficients, enabled, *l);
+                    *r = band_sample(&mut r_state, coefficients, enabled, *r);
+                }
+                self.state = [l_state, r_state];
+            }
+            _ => {
+                for (state, channel) in self.state.iter_mut().zip(channels.iter_mut()) {
+                    let mut local = *state;
+                    for sample in channel.iter_mut() {
+                        *sample = band_sample(&mut local, coefficients, enabled, *sample);
+                    }
+                    *state = local;
+                }
+            }
+        }
     }
 
     /// The settled response: the section mixed with the dry input by the
-    /// enable weight, as in [`Band::process_sample`].
+    /// enable weight, as in [`band_sample`].
     fn response(&self) -> ResponseBand {
         let enabled = f64::from(self.enabled.value().clamp(0.0, 1.0));
         ResponseBand {
@@ -335,6 +371,23 @@ impl Band {
         }
         self.update_coefficients();
     }
+}
+
+/// One band sample: the section output mixed with the dry input by the
+/// enable weight, rounded to binary32 and flushed.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "audio is f32; recursive state stays f64"
+)]
+fn band_sample(
+    state: &mut FilterState,
+    coefficients: Coefficients,
+    enabled: f64,
+    input: f32,
+) -> f32 {
+    let dry = f64::from(input);
+    let wet = state.tick(dry, coefficients);
+    flush_subnormal((dry + enabled * (wet - dry)) as f32)
 }
 
 // Concrete types keep the closed catalogue small. All band counts share the
@@ -387,13 +440,8 @@ macro_rules! equalizer {
             }
 
             fn process(&mut self, channels: &mut [&mut [f32]]) {
-                for frame in 0..channels[0].len() {
-                    for band in &mut self.bands {
-                        band.advance();
-                        for (index, channel) in channels.iter_mut().enumerate() {
-                            channel[frame] = band.process_sample(index, channel[frame]);
-                        }
-                    }
+                for band in &mut self.bands {
+                    band.process_block(channels);
                 }
             }
 
@@ -528,6 +576,43 @@ impl Kernel for HpLp {
         reason = "audio is f32; recursive state stays f64"
     )]
     fn process(&mut self, channels: &mut [&mut [f32]]) {
+        let settled = self.frequency.is_settled()
+            && self.low_pass_mix.is_settled()
+            && self.fourth_order_mix.is_settled();
+        if settled {
+            // No frame of this block moves a smoother or the coefficients.
+            // Both sections still run: the spec keeps the second warm at U=0.
+            let [first_c, second_c] = self.coefficients;
+            let fourth_order = f64::from(self.fourth_order_mix.value().clamp(0.0, 1.0));
+            let sample = |state: &mut [FilterState; 2], input: f32| {
+                let first = state[0].tick(f64::from(input), first_c);
+                let second = state[1].tick(first, second_c);
+                flush_subnormal((first + fourth_order * (second - first)) as f32)
+            };
+            match channels {
+                [left, right] => {
+                    let [mut l_state, mut r_state] = [
+                        [self.state[0][0], self.state[1][0]],
+                        [self.state[0][1], self.state[1][1]],
+                    ];
+                    for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+                        *l = sample(&mut l_state, *l);
+                        *r = sample(&mut r_state, *r);
+                    }
+                    self.state = [[l_state[0], r_state[0]], [l_state[1], r_state[1]]];
+                }
+                _ => {
+                    for (index, channel) in channels.iter_mut().enumerate() {
+                        let mut local = [self.state[0][index], self.state[1][index]];
+                        for value in channel.iter_mut() {
+                            *value = sample(&mut local, *value);
+                        }
+                        [self.state[0][index], self.state[1][index]] = local;
+                    }
+                }
+            }
+            return;
+        }
         for frame in 0..channels[0].len() {
             let moving = !self.frequency.is_settled()
                 || !self.low_pass_mix.is_settled()

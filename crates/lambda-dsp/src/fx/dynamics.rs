@@ -1,5 +1,6 @@
 //! Linked, feed-forward dynamics. The contract is `spec/dsp/dynamics.md`.
 
+use super::Memo;
 use crate::{
     Kernel, KernelConfig, MeterDesc, MeterId, MeterRead, PARAM_RAMP_MS, ParamDesc, ParamId,
     SampleRate, Smoother, Unit, db_to_gain, flush_subnormal, gain_to_db,
@@ -26,6 +27,12 @@ pub struct Compressor {
     reduction: f32,
     /// The largest detector level of the last block, in dB.
     detector_db: f32,
+    /// `gain_to_db` of the peak key level.
+    peak_db: Memo,
+    /// The level in dB of the mean-square key.
+    mean_square_db: Memo,
+    /// `db_to_gain` of the wet path level.
+    wet_gain: Memo,
 }
 
 /// The detector type of a [`Compressor`].
@@ -110,15 +117,18 @@ impl Compressor {
         self.detector_db = f32::NEG_INFINITY;
         for frame in 0..channels[0].len() {
             let input = KeyFrame::read(channels, key, frame);
-            let peak_db = self.key.level_db(input.samples());
+            let peak = self.key.filter(input.samples());
             let keys = &self.key.keys[..input.len];
             write_listen(&mut listen, frame, keys);
             let mean_square = self.mean_square.tick(keys);
+            // Only the level of the detector type is converted to dB.
             let level = match self.kind {
-                CompressorType::Peak | CompressorType::Punch => peak_db,
-                CompressorType::Rms | CompressorType::SlowOpto => {
-                    10.0 * mean_square.max(LEVEL_FLOOR).log10()
+                CompressorType::Peak | CompressorType::Punch => {
+                    self.peak_db.get(peak.max(LEVEL_FLOOR), gain_to_db)
                 }
+                CompressorType::Rms | CompressorType::SlowOpto => self
+                    .mean_square_db
+                    .get(mean_square.max(LEVEL_FLOOR), |power| 10.0 * power.log10()),
             };
             self.detector_db = self.detector_db.max(level);
             let threshold = self.threshold.tick();
@@ -136,7 +146,9 @@ impl Compressor {
                 CompressorType::Punch => fast.max(self.memory.tick(target)),
             };
             self.reduction = self.reduction.max(reduction);
-            let wet_gain = db_to_gain(self.makeup.tick() - reduction);
+            let wet_gain = self
+                .wet_gain
+                .get(self.makeup.tick() - reduction, db_to_gain);
             let mix = self.mix.tick() * 0.01;
             // Keep a fully dry path bit-identical, including very small samples.
             if mix > 0.0 {
@@ -240,6 +252,9 @@ impl Kernel for Compressor {
             memory: ReleaseMemory::default(),
             reduction: 0.0,
             detector_db: f32::NEG_INFINITY,
+            peak_db: Memo::new(LEVEL_FLOOR, gain_to_db),
+            mean_square_db: Memo::new(LEVEL_FLOOR, |power| 10.0 * power.log10()),
+            wet_gain: Memo::new(0.0, db_to_gain),
         };
         kernel.retime();
         kernel
@@ -326,6 +341,10 @@ pub struct Gate {
     reduction: f32,
     /// The largest key level of the last block, in dB.
     detector_db: f32,
+    /// `gain_to_db` of the key peak.
+    level_db: Memo,
+    /// `db_to_gain` of the negated reduction.
+    gain: Memo,
 }
 
 /// The key filter of a [`Gate`].
@@ -370,14 +389,20 @@ impl Gate {
     ) {
         self.reduction = 0.0;
         self.detector_db = f32::NEG_INFINITY;
+        let damping = if self.key_mode == KeyFilter::BandPass {
+            SVF_BAND_DAMPING
+        } else {
+            SVF_BUTTERWORTH_DAMPING
+        };
+        // A settled frequency gives the same coefficients on every frame.
+        let settled = self
+            .key
+            .warp
+            .is_settled()
+            .then(|| self.key.coefficients(damping));
         for frame in 0..channels[0].len() {
             // The filter runs in every mode, so a mode change starts from warm state.
-            let damping = if self.key_mode == KeyFilter::BandPass {
-                SVF_BAND_DAMPING
-            } else {
-                SVF_BUTTERWORTH_DAMPING
-            };
-            let coefficients = self.key.coefficients(damping);
+            let coefficients = settled.unwrap_or_else(|| self.key.coefficients(damping));
             let input = KeyFrame::read(channels, key, frame);
             let mut keys = [0.0_f32; 2];
             let mut peak = 0.0_f32;
@@ -392,7 +417,7 @@ impl Gate {
                 peak = peak.max(out.abs());
             }
             write_listen(&mut listen, frame, &keys[..input.len]);
-            let level = gain_to_db(peak.max(LEVEL_FLOOR));
+            let level = self.level_db.get(peak.max(LEVEL_FLOOR), gain_to_db);
             self.detector_db = self.detector_db.max(level);
             let threshold = self.threshold.tick();
             let range = self.range.tick();
@@ -415,7 +440,7 @@ impl Gate {
                 .tick(if self.open { range } else { 0.0 }, f64::from(range));
             let reduction = (range - lift).max(0.0);
             self.reduction = self.reduction.max(reduction);
-            let gain = db_to_gain(-reduction);
+            let gain = self.gain.get(-reduction, db_to_gain);
             for channel in channels.iter_mut() {
                 channel[frame] = flush_subnormal(channel[frame] * gain);
             }
@@ -500,6 +525,8 @@ impl Kernel for Gate {
             hold_remaining: 0,
             reduction: 0.0,
             detector_db: f32::NEG_INFINITY,
+            level_db: Memo::new(LEVEL_FLOOR, gain_to_db),
+            gain: Memo::new(0.0, db_to_gain),
         }
     }
 
@@ -569,6 +596,10 @@ pub struct Expander {
     reduction: f32,
     /// The largest input level of the last block, in dB.
     detector_db: f32,
+    /// `gain_to_db` of the linked peak.
+    level_db: Memo,
+    /// `db_to_gain` of the negated reduction.
+    gain: Memo,
 }
 
 impl Expander {
@@ -585,7 +616,11 @@ impl Expander {
         for frame in 0..channels[0].len() {
             let input = KeyFrame::read(channels, key, frame);
             write_listen(&mut listen, frame, input.samples());
-            let level = linked_level_db(input.samples());
+            let peak = input
+                .samples()
+                .iter()
+                .fold(0.0_f32, |peak, key| peak.max(key.abs()));
+            let level = self.level_db.get(peak.max(LEVEL_FLOOR), gain_to_db);
             self.detector_db = self.detector_db.max(level);
             let range = self.range.tick();
             let curve = GainComputer {
@@ -598,7 +633,7 @@ impl Expander {
             let lift = self.detector.tick(range - target, f64::from(range));
             let reduction = (range - lift).max(0.0);
             self.reduction = self.reduction.max(reduction);
-            let gain = db_to_gain(-reduction);
+            let gain = self.gain.get(-reduction, db_to_gain);
             for channel in channels.iter_mut() {
                 channel[frame] = flush_subnormal(channel[frame] * gain);
             }
@@ -658,6 +693,8 @@ impl Kernel for Expander {
             detector: PeakDetector::new(rate, params[3].default, params[4].default),
             reduction: 0.0,
             detector_db: f32::NEG_INFINITY,
+            level_db: Memo::new(LEVEL_FLOOR, gain_to_db),
+            gain: Memo::new(0.0, db_to_gain),
         }
     }
 
@@ -727,6 +764,10 @@ pub struct DualExpander {
     reduction: f32,
     /// The largest key level of the last block, in dB.
     detector_db: f32,
+    /// `gain_to_db` of the key peak.
+    level_db: Memo,
+    /// `db_to_gain` of the negated reduction.
+    gain: Memo,
 }
 
 impl DualExpander {
@@ -740,10 +781,20 @@ impl DualExpander {
     ) {
         self.reduction = 0.0;
         self.detector_db = f32::NEG_INFINITY;
+        // A settled frequency gives the same coefficients on every frame.
+        let settled = |svf: &mut KeySvf| {
+            svf.warp
+                .is_settled()
+                .then(|| svf.coefficients(SVF_BUTTERWORTH_DAMPING))
+        };
+        let settled_high_pass = settled(&mut self.key_high_pass);
+        let settled_low_pass = settled(&mut self.key_low_pass);
         for frame in 0..channels[0].len() {
             // Both filters run while off, so switching one on starts from warm state.
-            let high_pass = self.key_high_pass.coefficients(SVF_BUTTERWORTH_DAMPING);
-            let low_pass = self.key_low_pass.coefficients(SVF_BUTTERWORTH_DAMPING);
+            let high_pass = settled_high_pass
+                .unwrap_or_else(|| self.key_high_pass.coefficients(SVF_BUTTERWORTH_DAMPING));
+            let low_pass = settled_low_pass
+                .unwrap_or_else(|| self.key_low_pass.coefficients(SVF_BUTTERWORTH_DAMPING));
             let input = KeyFrame::read(channels, key, frame);
             let mut keys = [0.0_f32; 2];
             let mut peak = 0.0_f32;
@@ -755,7 +806,7 @@ impl DualExpander {
                 peak = peak.max(out.abs());
             }
             write_listen(&mut listen, frame, &keys[..input.len]);
-            let level = gain_to_db(peak.max(LEVEL_FLOOR));
+            let level = self.level_db.get(peak.max(LEVEL_FLOOR), gain_to_db);
             self.detector_db = self.detector_db.max(level);
             let curve = DualCurve::new(
                 self.upper_threshold.tick(),
@@ -784,7 +835,7 @@ impl DualExpander {
             let lift = self.detector.tick(range - target, f64::from(range));
             let reduction = (range - lift).max(0.0);
             self.reduction = self.reduction.max(reduction);
-            let gain = db_to_gain(-reduction);
+            let gain = self.gain.get(-reduction, db_to_gain);
             for channel in channels.iter_mut() {
                 channel[frame] = flush_subnormal(channel[frame] * gain);
             }
@@ -932,6 +983,8 @@ impl Kernel for DualExpander {
             hold_remaining: 0,
             reduction: 0.0,
             detector_db: f32::NEG_INFINITY,
+            level_db: Memo::new(LEVEL_FLOOR, gain_to_db),
+            gain: Memo::new(0.0, db_to_gain),
         }
     }
 
@@ -1103,11 +1156,6 @@ fn hold_frames(milliseconds: f32, rate: SampleRate) -> u32 {
     (f64::from(milliseconds) * f64::from(rate.hz()) / 1_000.0).round() as u32
 }
 
-fn linked_level_db(keys: &[f32]) -> f32 {
-    let peak = keys.iter().fold(0.0_f32, |peak, key| peak.max(key.abs()));
-    gain_to_db(peak.max(LEVEL_FLOOR))
-}
-
 /// The detector input of one frame: the side-chain key channels, or the
 /// audio channels when there is no key. At most two channels.
 #[derive(Clone, Copy, Debug)]
@@ -1185,8 +1233,8 @@ impl KeyHighPass {
     }
 
     /// Filters and blends one frame of key samples into `keys` and returns
-    /// their linked peak level in dB.
-    fn level_db(&mut self, samples: &[f32]) -> f32 {
+    /// their linked peak magnitude.
+    fn filter(&mut self, samples: &[f32]) -> f32 {
         let coefficient = self.coefficient.tick();
         let enabled = self.enabled.tick();
         let mut peak = 0.0_f32;
@@ -1207,7 +1255,7 @@ impl KeyHighPass {
             *last = key;
             peak = peak.max(key.abs());
         }
-        gain_to_db(peak.max(LEVEL_FLOOR))
+        peak
     }
 
     fn reset(&mut self) {
@@ -1923,7 +1971,7 @@ mod tests {
                 let mut output_energy = 0.0;
                 for index in 0..frames {
                     let input = [(0.5 * (index as f64 * phase_step).sin()) as f32];
-                    key.level_db(&input);
+                    key.filter(&input);
                     if index >= frames / 2 {
                         input_energy += f64::from(input[0]).powi(2);
                         output_energy += f64::from(key.state[0].output).powi(2);

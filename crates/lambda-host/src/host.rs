@@ -2506,23 +2506,107 @@ fn new_show() -> Show {
 
 /// The default pool size: the cores that this thread may use, less one for
 /// the I/O thread and the OS. On Linux, [`PluginSide::start`] has removed
-/// the plug-in cores. macOS has no plug-in cores: with `plugins` (the
-/// supervisor runs), one more performance core stays free for the plug-in
-/// workers.
+/// the plug-in cores, and SMT siblings count as one core
+/// ([`physical_cores`]): two DSP workers on one core share its execution
+/// units and both miss their deadline. macOS has no plug-in cores: with
+/// `plugins` (the supervisor runs), one more performance core stays free
+/// for the plug-in workers.
 fn pool_size(plugins: bool) -> NonZeroU16 {
+    let parallel = thread::available_parallelism()
+        .ok()
+        .map(std::num::NonZeroUsize::get);
     let cores = quanta_audio_io::performance_cores()
         .map(usize::from)
         .or_else(|| {
-            thread::available_parallelism()
-                .ok()
-                .map(std::num::NonZeroUsize::get)
+            // Available parallelism also has the cgroup CPU quota.
+            physical_cores().map(|cores| parallel.map_or(cores, |parallel| cores.min(parallel)))
         })
+        .or(parallel)
         .unwrap_or(1);
     let workers = usize::from(plugins && cfg!(target_os = "macos"));
     u16::try_from(cores.saturating_sub(1 + workers))
         .ok()
         .and_then(NonZeroU16::new)
         .unwrap_or(NonZeroU16::MIN)
+}
+
+/// The physical cores that this thread may use: its CPUs, with the SMT
+/// siblings of a core (`thread_siblings_list` in sysfs) counted once.
+/// `None` if the affinity or sysfs cannot be read.
+#[cfg(target_os = "linux")]
+fn physical_cores() -> Option<usize> {
+    use rustix::thread::{CpuSet, sched_getaffinity};
+    let allowed = sched_getaffinity(None).ok()?;
+    let cpus: Vec<usize> = (0..CpuSet::MAX_CPU)
+        .filter(|cpu| allowed.is_set(*cpu))
+        .collect();
+    count_cores(&cpus, |cpu| {
+        let path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
+        parse_cpu_list(&std::fs::read_to_string(path).ok()?)
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn physical_cores() -> Option<usize> {
+    None
+}
+
+/// The cores of `cpus`: each CPU counts unless a lower CPU of `cpus` is
+/// one of its `siblings`. `None` if the siblings of a CPU are unknown.
+#[cfg(any(target_os = "linux", test))]
+fn count_cores(cpus: &[usize], siblings: impl Fn(usize) -> Option<Vec<usize>>) -> Option<usize> {
+    let mut cores = 0;
+    for &cpu in cpus {
+        let first = siblings(cpu)?
+            .into_iter()
+            .filter(|sibling| cpus.contains(sibling))
+            .min()
+            .unwrap_or(cpu);
+        cores += usize::from(first >= cpu);
+    }
+    (cores > 0).then_some(cores)
+}
+
+/// Parses a Linux CPU list such as `0-3,8,10-11`. `None` if it is not one.
+#[cfg(any(target_os = "linux", test))]
+fn parse_cpu_list(text: &str) -> Option<Vec<usize>> {
+    let mut cpus = Vec::new();
+    for range in text.trim().split(',') {
+        let (first, last) = range.split_once('-').unwrap_or((range, range));
+        let (first, last) = (first.parse::<usize>().ok()?, last.parse::<usize>().ok()?);
+        if first > last {
+            return None;
+        }
+        cpus.extend(first..=last);
+    }
+    Some(cpus)
+}
+
+#[cfg(test)]
+mod pool_size_tests {
+    use super::{count_cores, parse_cpu_list};
+
+    #[test]
+    fn cpu_lists_parse_and_smt_siblings_count_once() {
+        assert_eq!(
+            parse_cpu_list("0-2,8,10-11\n"),
+            Some(vec![0, 1, 2, 8, 10, 11])
+        );
+        assert_eq!(parse_cpu_list("5"), Some(vec![5]));
+        for bad in ["", "a", "3-1", "1,", "1--2"] {
+            assert_eq!(parse_cpu_list(bad), None, "{bad:?}");
+        }
+        // Four cores with two threads each: CPU n and n + 4 share a core.
+        let siblings = |cpu: usize| Some(vec![cpu % 4, cpu % 4 + 4]);
+        assert_eq!(count_cores(&(0..8).collect::<Vec<_>>(), siblings), Some(4));
+        // Without CPU 1, its sibling 5 still counts for that core; with
+        // only 4 and 5, each is its own core's first.
+        assert_eq!(count_cores(&[0, 2, 3, 4, 5, 6, 7], siblings), Some(4));
+        assert_eq!(count_cores(&[4, 5], siblings), Some(2));
+        // Unknown siblings: no count.
+        assert_eq!(count_cores(&[0, 1], |_| None), None);
+        assert_eq!(count_cores(&[], siblings), None);
+    }
 }
 
 #[cfg(test)]

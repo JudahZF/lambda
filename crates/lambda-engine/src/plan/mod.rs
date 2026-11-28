@@ -12,8 +12,11 @@
 //!
 //! The plan implements [`Program`](crate::exec::Program):
 //!
-//! - Layer 0: channel batches of [`BATCH_CHANNELS`] channels per task, and
-//!   the signals task while a bus reads the generator or talkback: it
+//! - Layer 0: channel batches, and the signals task while a bus reads the
+//!   generator or talkback. A batch holds the channels of a run that weigh
+//!   at most [`BATCH_CHANNELS`] plain mono channels by the estimated op
+//!   costs, and at least one channel. The tasks of every layer run
+//!   heaviest first. The signals task
 //!   renders the generator and takes the talkback input through its level
 //!   and on stages, once per block, into buffers that it owns. A
 //!   channel task runs: patch input (source A or B), trim, polarity,
@@ -48,6 +51,8 @@
 //!
 //! Rules:
 //!
+//! - A strip task wakes the workers of each rack of the strip once it has
+//!   published the rack's input, on its own worker.
 //! - A task writes only buffers that it owns. Shared buffers and FX state
 //!   sit in `AtomicRefCell`; the layer schedule rules out conflicts, and a
 //!   conflict panics (a bug).
@@ -169,13 +174,15 @@ pub use analyser::{
     METER_HEADER, METER_RING, METER_TAPS, MeterRx, MeterSource, MeterTx, SPECTRUM_TAPS, TapSource,
     meter_rings,
 };
-pub use buffer::Planar;
+pub use buffer::{Channels, ChannelsMut, Planar};
 pub use build::Plan;
 pub use layout::Layout;
 pub(crate) use layout::RackPlan;
 pub use meters::{FxCells, MeteredFx, Meters};
 
-/// The number of channels in one layer-0 task.
+/// The batch weight of one layer-0 task, in plain mono channels: a batch
+/// takes channels while their estimated cost is at most this many plain
+/// mono channels, and at least one channel.
 pub const BATCH_CHANNELS: usize = 8;
 
 /// The most output patch entries in one output task of the last layer.

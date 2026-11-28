@@ -9,10 +9,13 @@
 //!   layers.
 //! - After each layer, [`Program::layer_done`] runs once on the thread that
 //!   completes the layer: the last worker at its barrier, or the lead after
-//!   the last layer. Plug-in racks use it to wake their workers.
+//!   the last layer.
 //! - The program reaches the helpers through a slot that only the lead
 //!   writes, between blocks. [`Pool::install`] gives the old program back,
 //!   so that the caller can free it off the real-time path.
+//!
+//! - [`Pool::wake_helpers`] wakes the helpers early, before the lead's
+//!   serial work for a block, so their wake latency overlaps that work.
 //!
 //! The pool does not know what a task does. Programs share buffers between
 //! tasks through `AtomicRefCell`: the layer schedule guarantees that borrows
@@ -25,6 +28,22 @@ mod telemetry;
 pub use pool::{Pool, PoolConfig, StartError};
 pub use priority::{Period, Priority, Promotion, RealTime, promote};
 pub use telemetry::{Telemetry, TelemetryReading};
+
+/// A value on its own 128 bytes: two cache lines on x86 (whose adjacent
+/// line prefetcher pulls lines in pairs) and one on Apple Silicon. Atomics
+/// that different threads write go in one each, so that a write by one
+/// thread does not invalidate the line that another thread spins on.
+#[derive(Debug, Default)]
+#[repr(align(128))]
+pub(crate) struct CachePadded<T>(pub(crate) T);
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
 
 /// One task of a program: a layer and the index of the task in it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

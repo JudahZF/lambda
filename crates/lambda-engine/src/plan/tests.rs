@@ -1937,3 +1937,45 @@ fn reordering_nom_members_keeps_the_last_microphone() {
     let open = nom_open(&mut rig, None, 20);
     assert_eq!(open, [StripRef::Channel(channels[2])]);
 }
+
+/// A new strip takes the value that its plan installs in place of the
+/// show's (a glide or a hold, [`Layout::set_value`]): the install applies
+/// that slot, though it skips the slots of new objects that hold their
+/// show value.
+#[test]
+fn a_new_strip_takes_an_installed_value_that_is_not_the_show_value() {
+    use lambda_model::{ChannelParam, ParamRef, ParamValue};
+
+    let mut show = new_show();
+    add_channel(&mut show, Width::Mono, 0);
+    let config = plan_config(2, 1);
+    let mut rig = Rig::new(compile(1, &show, config, 1, None), 1);
+    let StripRef::Channel(id) = add_channel(&mut show, Width::Mono, 1) else {
+        unreachable!("a channel")
+    };
+    show.patch.outputs.push(OutputPatch {
+        source: OutputSource::Direct {
+            channel: id,
+            tap: DirectTap::PostFader,
+        },
+        output: IoChannel(0),
+        group: None,
+    });
+    show.validate().expect("valid show");
+    let mut layout = Layout::new(&show, config, crate::FxKinds::ALL);
+    let fader = ParamRef::Channel(id, ChannelParam::Fader);
+    layout.set_value(&fader, ParamValue::Number(-20.0));
+    rig.switch(Plan::build(
+        PlanId(2),
+        layout,
+        &show,
+        1,
+        Some(&rig.plan),
+        None,
+    ));
+    let mut input = Planar::new(2, usize::from(FRAMES));
+    input.channel_mut(1).fill(1.0);
+    let output = (0..40).map(|_| rig.block(&input)).last().expect("blocks");
+    let level = output.channel(0)[usize::from(FRAMES) - 1];
+    assert!((level - 0.1).abs() < 1e-4, "{level}");
+}

@@ -22,6 +22,37 @@ pub mod saturation;
 
 use crate::{FxKind, Kernel, KernelConfig, MeterDesc, ParamDesc, ParamId, SampleRate};
 
+/// A one-entry cache of a pure `f32` function, keyed on the input bits.
+///
+/// A hit returns the stored output, which has the bits of a new call. Each
+/// instance caches one function only; the caller passes that function on
+/// every call.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Memo {
+    input: u32,
+    output: f32,
+}
+
+impl Memo {
+    /// A cache that holds `f(input)`.
+    pub(crate) fn new(input: f32, f: impl FnOnce(f32) -> f32) -> Self {
+        Self {
+            input: input.to_bits(),
+            output: f(input),
+        }
+    }
+
+    /// `f(input)`, from the cache if the input bits are the last ones.
+    #[inline]
+    pub(crate) fn get(&mut self, input: f32, f: impl FnOnce(f32) -> f32) -> f32 {
+        if input.to_bits() != self.input {
+            self.input = input.to_bits();
+            self.output = f(input);
+        }
+        self.output
+    }
+}
+
 /// One FX instance of any kind.
 ///
 /// Create it on the control thread; call the other methods on a DSP worker.

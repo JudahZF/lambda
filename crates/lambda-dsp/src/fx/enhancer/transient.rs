@@ -1,6 +1,7 @@
 //! The transient shaper.
 
 use super::one_pole;
+use crate::fx::Memo;
 use crate::{
     Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, Unit,
     db_to_gain, flush_subnormal,
@@ -60,6 +61,9 @@ pub struct TransientShaper {
     window: Follower,
     hold: Follower,
     reduction: f32,
+    /// `db_to_gain` of the shape: it holds at 0 dB while attack and
+    /// sustain are 0 dB.
+    shape_gain: Memo,
 }
 
 impl Kernel for TransientShaper {
@@ -102,6 +106,7 @@ impl Kernel for TransientShaper {
             window: Follower::default(),
             hold: Follower::default(),
             reduction: 0.0,
+            shape_gain: Memo::new(0.0, db_to_gain),
         }
     }
 
@@ -138,7 +143,8 @@ impl Kernel for TransientShaper {
             let mix = self.mix.tick() / 100.0;
             let shape_db = attack_db * shortfall(window, fast) + sustain_db * shortfall(fast, hold);
             reduction = reduction.max(-shape_db);
-            let gain = (1.0 - mix) + mix * self.output_gain * db_to_gain(shape_db);
+            let shape_gain = self.shape_gain.get(shape_db, db_to_gain);
+            let gain = (1.0 - mix) + mix * self.output_gain * shape_gain;
             for channel in &mut channels[..self.channel_count] {
                 channel[frame] *= gain;
             }

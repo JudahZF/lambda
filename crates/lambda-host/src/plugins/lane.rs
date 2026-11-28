@@ -279,10 +279,23 @@ impl RackLane for Lane {
             self.latency = latency;
         }
         if let Some(wet) = lane.consume(block) {
-            for (channel, side) in output.iter_mut().enumerate().take(channels) {
-                for (frame, sample) in side.iter_mut().enumerate() {
-                    *sample = wet[frame * 2 + channel];
+            // The wet block is interleaved stereo: read it frame by frame,
+            // in order.
+            let frames = wet.chunks_exact(2);
+            let mut sides = output.iter_mut().take(channels);
+            match (sides.next(), sides.next()) {
+                (Some(left), Some(right)) => {
+                    for ((left, right), frame) in left.iter_mut().zip(right).zip(frames) {
+                        *left = frame[0];
+                        *right = frame[1];
+                    }
                 }
+                (Some(mono), None) => {
+                    for (sample, frame) in mono.iter_mut().zip(frames) {
+                        *sample = frame[0];
+                    }
+                }
+                _ => {}
             }
             let timing = lane.completion_timing();
             let time = (timing.is_valid() && timing.worker_claimed_tick != 0).then(|| {

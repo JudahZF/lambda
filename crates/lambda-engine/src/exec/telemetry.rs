@@ -4,15 +4,26 @@
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
+use super::CachePadded;
+
 /// Block and worker times of a pool.
 #[derive(Debug)]
 pub struct Telemetry {
     blocks: AtomicU64,
     last_block_ns: AtomicU64,
     peak_block_ns: AtomicU64,
-    /// Total task time of each worker. Index 0 is the lead.
-    busy_ns: Box<[AtomicU64]>,
-    peak_busy_ns: Box<[AtomicU64]>,
+    /// The times of each worker, each on its own cache lines: every worker
+    /// writes its entry at the end of each block. Index 0 is the lead.
+    workers: Box<[CachePadded<WorkerTimes>]>,
+}
+
+/// The times of one worker. Only that worker writes them.
+#[derive(Debug, Default)]
+struct WorkerTimes {
+    /// Total task time.
+    busy_ns: AtomicU64,
+    /// The longest task time of one block since the last read.
+    peak_busy_ns: AtomicU64,
 }
 
 /// One read of [`Telemetry`].
@@ -38,17 +49,16 @@ impl Telemetry {
             blocks: AtomicU64::new(0),
             last_block_ns: AtomicU64::new(0),
             peak_block_ns: AtomicU64::new(0),
-            busy_ns: (0..workers).map(|_| AtomicU64::new(0)).collect(),
-            peak_busy_ns: (0..workers).map(|_| AtomicU64::new(0)).collect(),
+            workers: (0..workers).map(|_| CachePadded::default()).collect(),
         }
     }
 
     /// Adds task time to a worker. Only that worker calls it.
     pub(super) fn add_busy(&self, worker: usize, busy: Duration) {
-        if let Some(total) = self.busy_ns.get(worker) {
+        if let Some(times) = self.workers.get(worker) {
             let ns = nanos(busy);
-            total.fetch_add(ns, Relaxed);
-            self.peak_busy_ns[worker].fetch_max(ns, Relaxed);
+            times.busy_ns.fetch_add(ns, Relaxed);
+            times.peak_busy_ns.fetch_max(ns, Relaxed);
         }
     }
 
@@ -67,15 +77,11 @@ impl Telemetry {
             blocks: self.blocks.load(Relaxed),
             last_block: Duration::from_nanos(self.last_block_ns.load(Relaxed)),
             peak_block: Duration::from_nanos(self.peak_block_ns.swap(0, Relaxed)),
-            peak_busy: self
-                .peak_busy_ns
-                .iter()
-                .map(|ns| Duration::from_nanos(ns.swap(0, Relaxed)))
+            peak_busy: (self.workers.iter())
+                .map(|times| Duration::from_nanos(times.peak_busy_ns.swap(0, Relaxed)))
                 .collect(),
-            busy: self
-                .busy_ns
-                .iter()
-                .map(|ns| Duration::from_nanos(ns.load(Relaxed)))
+            busy: (self.workers.iter())
+                .map(|times| Duration::from_nanos(times.busy_ns.load(Relaxed)))
                 .collect(),
         }
     }

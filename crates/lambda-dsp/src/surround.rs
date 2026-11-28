@@ -624,7 +624,11 @@ impl SurroundPan {
     /// Advances one frame and returns the gains of a mono source (index 0)
     /// or of the two sides of a stereo source. A width change takes the
     /// gains of the current values at once.
+    #[inline]
     pub fn next_gains(&mut self, stereo: bool) -> &[Gains; 2] {
+        if self.settled(stereo) {
+            return &self.gains;
+        }
         if self.stereo == Some(stereo) && self.step < self.length {
             self.step += 1;
             self.gains = if self.step == self.length {
@@ -746,6 +750,7 @@ fn set(ramp: &mut Ramp, value: f32, low: f32, high: f32) {
 /// `sample(k)` is channel `k` (`spec/dsp/base.md`, "Fold to stereo"). LFE
 /// is dropped. A mono frame plays on both sides; a stereo frame is
 /// unchanged.
+#[inline]
 pub fn fold_frame(format: BusFormat, sample: impl Fn(usize) -> f32) -> [f32; 2] {
     let speakers = format.speakers();
     if speakers.len() == 1 {
@@ -771,17 +776,49 @@ pub fn fold_frame(format: BusFormat, sample: impl Fn(usize) -> f32) -> [f32; 2] 
 
 /// Writes the fold to stereo of the planar `channels` of a bus of `format`
 /// into `left` and `right` (equal lengths). A missing channel reads 0.
+///
+/// It runs channel by channel over the block. Each frame gets the same
+/// operations in the same order as [`fold_frame`], so the result is bit for
+/// bit the same.
 pub fn fold(format: BusFormat, channels: &[&[f32]], left: &mut [f32], right: &mut [f32]) {
-    for (frame, (left, right)) in left.iter_mut().zip(right.iter_mut()).enumerate() {
-        let [l, r] = fold_frame(format, |k| {
-            channels
-                .get(k)
-                .and_then(|channel| channel.get(frame))
-                .copied()
-                .unwrap_or(0.0)
-        });
-        *left = l;
-        *right = r;
+    debug_assert_eq!(left.len(), right.len());
+    let channel = |k: usize| channels.get(k).copied().unwrap_or_default();
+    let speakers = format.speakers();
+    copy_padded(channel(0), left);
+    copy_padded(channel(usize::from(speakers.len() > 1)), right);
+    for (k, speaker) in speakers.iter().enumerate().skip(2) {
+        let samples = channel(k);
+        match speaker.side {
+            Side::Centre => {
+                add_folded(samples, left);
+                add_folded(samples, right);
+            }
+            Side::Left => add_folded(samples, left),
+            Side::Right => add_folded(samples, right),
+            Side::Lfe => {}
+        }
+    }
+}
+
+/// Copies `source` into `destination`; frames past the end of `source` are 0.
+fn copy_padded(source: &[f32], destination: &mut [f32]) {
+    let frames = source.len().min(destination.len());
+    let (head, tail) = destination.split_at_mut(frames);
+    head.copy_from_slice(&source[..frames]);
+    tail.fill(0.0);
+}
+
+/// Adds `FOLD_GAIN * x` to each frame of `destination`, with `x = 0` past
+/// the end of `source`. The product and the sum round separately.
+fn add_folded(source: &[f32], destination: &mut [f32]) {
+    let frames = source.len().min(destination.len());
+    let (head, tail) = destination.split_at_mut(frames);
+    for (destination, &sample) in head.iter_mut().zip(source) {
+        *destination += FOLD_GAIN * sample;
+    }
+    // A missing sample still adds `+0`: it turns a `-0` sum into `+0`.
+    for destination in tail {
+        *destination += FOLD_GAIN * 0.0;
     }
 }
 
@@ -1005,5 +1042,47 @@ mod tests {
         let gains = *pan.next_gains(false);
         assert!(pan.settled(false));
         alone(&gains[0], BusFormat::Surround51, "R");
+    }
+
+    /// The block fold (channel by channel) is bit for bit the frame fold of
+    /// every format, with `-0`, NaN, a short channel and missing channels.
+    #[test]
+    fn the_block_fold_is_bit_identical_to_the_frame_fold() {
+        let frames = 37_u16;
+        let signal = |k: u16| -> Vec<f32> {
+            (0..frames)
+                .map(|n| match (n + k) % 11 {
+                    0 => -0.0,
+                    1 => f32::NAN,
+                    2 => f32::MIN_POSITIVE / 2.0,
+                    _ => (f32::from(n * 7 + k) * 0.21).sin() * if k == 0 { 0.0 } else { 1.0 },
+                })
+                .collect()
+        };
+        let all: Vec<Vec<f32>> = (0..12).map(signal).collect();
+        for format in BusFormat::ALL {
+            // Every channel, one short channel, and the last channels missing.
+            let short = all[1][..20].to_vec();
+            let mut sets: Vec<Vec<&[f32]>> = vec![all.iter().map(Vec::as_slice).collect()];
+            sets.push(sets[0].clone());
+            sets[1][1] = &short;
+            sets.push(sets[0][..format.channels().saturating_sub(2).max(1)].to_vec());
+            for channels in &sets {
+                let channels = &channels[..channels.len().min(format.channels())];
+                let mut left = vec![1.0; usize::from(frames)];
+                let mut right = left.clone();
+                fold(format, channels, &mut left, &mut right);
+                for frame in 0..usize::from(frames) {
+                    let [l, r] = fold_frame(format, |k| {
+                        (channels.get(k))
+                            .and_then(|channel| channel.get(frame))
+                            .copied()
+                            .unwrap_or(0.0)
+                    });
+                    assert_eq!(left[frame].to_bits(), l.to_bits(), "{format:?} {frame}");
+                    assert_eq!(right[frame].to_bits(), r.to_bits(), "{format:?} {frame}");
+                }
+            }
+        }
     }
 }

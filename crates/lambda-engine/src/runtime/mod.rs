@@ -12,7 +12,8 @@
 //!   parameter records, takes old plans back to drop them, and reads the
 //!   counters.
 //!
-//! Rings (all `rtrb`, single producer, single consumer):
+//! Rings (single producer, single consumer; all `rtrb` but the I/O
+//! slots):
 //!
 //! | Ring | From | To | Item | Capacity |
 //! | --- | --- | --- | --- | --- |
@@ -20,17 +21,24 @@
 //! | return | lead | control | `Arc<Plan>` | [`PLAN_RING`] |
 //! | parameter | control | lead | [`ParamRecord`] | [`PARAM_RING`] |
 //! | input gain | control | lead | [`InputGain`] | [`INPUT_GAIN_RING`] |
-//! | input, one per clock channel | I/O | lead | `f32` | 2 blocks |
-//! | output, one per clock channel | lead | I/O | `f32` | 2 blocks |
+//! | input slots, every clock channel | I/O | lead | planar block | 2 blocks |
+//! | output slots, every clock channel | lead | I/O | planar block | 2 blocks |
 //! | spectrum, one per analyser slot | lead | control | `f32` | [`SPECTRUM_RING`] |
 //! | meter, one per meter slot | lead | control | `f32` (L, R) | [`METER_RING`](crate::plan::METER_RING) |
 //!
 //! The plan's channels from `VIRTUAL_BASE` (the host's virtual devices)
-//! have no ring: the lead copies them itself ([`VirtualIo`]).
+//! have no slot: the lead copies them itself ([`VirtualIo`]).
 //!
-//! The I/O rings move whole blocks only. Shared block counters tell
-//! each side how many whole blocks wait, so that all channels stay in step
-//! and a configuration with no input or no output channel still runs.
+//! The I/O slots ([`io::BlockSlots`]) hold whole blocks of every channel.
+//! Shared block counters are their head and tail: they tell each side how
+//! many whole blocks wait, so that all channels stay in step and a
+//! configuration with no input or no output channel still runs.
+//!
+//! Wakes: the I/O side wakes the lead at every block. Plan, return and
+//! stop wake it too. Parameter and input gain records wake it only while
+//! it does not run blocks (no clock, `Shared::clocked`) or when their ring
+//! is full: else the next block applies them, and a flood of records does
+//! not wake the real-time thread once per record.
 //!
 //! Real-time rules (architecture section 4) apply to [`IoSide::process`],
 //! [`Lead::step`] and [`Lead::run`]: no allocation, no free, no lock, no
@@ -67,6 +75,7 @@ use crate::plan::{
 };
 
 pub use gain::{GainAt, INPUT_GAIN_RING, INPUT_GAINS_PER_BLOCK, InputGain, MAX_INPUT_GAIN_DB};
+use io::BlockSlots;
 pub use io::{IoBlock, IoSide};
 pub use lead::{Lead, Step, VirtualIo};
 
@@ -80,8 +89,8 @@ pub const PARAM_RING: usize = 4096;
 /// thread drains the rings at every tick; a full ring drops a block.
 pub const SPECTRUM_RING: usize = 16_384;
 
-/// Blocks that each I/O ring holds. The I/O side keeps one block of
-/// latency; the second block absorbs a late lead.
+/// Blocks that each direction of I/O holds. The I/O side keeps one block
+/// of latency; the second block absorbs a late lead.
 const RING_BLOCKS: usize = 2;
 
 /// State that the I/O side, the lead and the control thread share. Atomics
@@ -93,6 +102,9 @@ struct Shared {
     /// The lead thread, set when [`Lead::run`] starts. The I/O side unparks
     /// it.
     lead: OnceLock<Thread>,
+    /// True while the I/O side drives the lead: it ran a block since its
+    /// last park. Only the lead writes it ([`Lead::run`]).
+    clocked: AtomicBool,
     /// The ID of the plan that the lead runs.
     installed: AtomicU64,
     /// Input blocks that the I/O side wrote, all channels. Only the I/O
@@ -199,14 +211,9 @@ impl RuntimeLink {
     /// The parameter ring is full: the record comes back. Keep it and send
     /// it again later.
     pub fn send_param(&mut self, record: ParamRecord) -> Result<(), ParamRecord> {
-        self.params
-            .push(record)
-            .map_err(|PushError::Full(record)| record)?;
-        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-        if let Some(lead) = self.shared.lead.get() {
-            lead.unpark();
-        }
-        Ok(())
+        let sent = self.params.push(record);
+        self.wake_for_record(sent.is_err());
+        sent.map_err(|PushError::Full(record)| record)
     }
 
     /// Sends one input gain record. The lead applies the records of one
@@ -222,14 +229,22 @@ impl RuntimeLink {
     ///
     /// The input gain ring is full: the record comes back.
     pub fn send_input_gain(&mut self, gain: InputGain) -> Result<(), InputGain> {
-        self.gains
-            .push(gain)
-            .map_err(|PushError::Full(gain)| gain)?;
+        let sent = self.gains.push(gain);
+        self.wake_for_record(sent.is_err());
+        sent.map_err(|PushError::Full(gain)| gain)
+    }
+
+    /// Wakes the lead after a parameter or input gain record, unless the
+    /// I/O side drives it: then its next block applies the record. A full
+    /// ring always wakes it, so that a lead whose clock stopped still
+    /// drains the ring.
+    fn wake_for_record(&self, full: bool) {
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-        if let Some(lead) = self.shared.lead.get() {
+        if (full || !self.shared.clocked.load(Relaxed))
+            && let Some(lead) = self.shared.lead.get()
+        {
             lead.unpark();
         }
-        Ok(())
     }
 
     /// Takes every plan that the lead returned and drops it here. Returns
@@ -297,9 +312,9 @@ impl RuntimeLink {
 }
 
 /// Starts the runtime with `plan` installed. Starts the pool helpers (see
-/// [`Pool::start`]) and makes every ring: one I/O ring per channel of
-/// `clock`, the clock's own channels, at most the plan's. The plan's other
-/// channels (the host's virtual devices) have no ring. The block size and
+/// [`Pool::start`]) and makes every ring, and the I/O slots of every
+/// channel of `clock`: the clock's own channels, at most the plan's. The
+/// plan's other channels (the host's virtual devices) have no slot. The block size and
 /// I/O channel counts come from `plan.config()` and stay fixed: to change
 /// them, the host stops this runtime and starts a new one.
 ///
@@ -319,6 +334,7 @@ pub fn start<H: WorkerHooks>(
     let shared = Arc::new(Shared {
         stop: AtomicBool::new(false),
         lead: OnceLock::new(),
+        clocked: AtomicBool::new(false),
         installed: AtomicU64::new(plan.id().0),
         captured: AtomicU64::new(0),
         taken: AtomicU64::new(0),
@@ -340,12 +356,14 @@ pub fn start<H: WorkerHooks>(
         .map(|_| RingBuffer::new(SPECTRUM_RING))
         .unzip();
     let (meters_tx, meters_rx) = meter_rings();
-    let (input_tx, input_rx): (Vec<_>, Vec<_>) = (0..clock.inputs.min(config.io.inputs))
-        .map(|_| RingBuffer::new(RING_BLOCKS * frames))
-        .unzip();
-    let (output_tx, output_rx): (Vec<_>, Vec<_>) = (0..clock.outputs.min(config.io.outputs))
-        .map(|_| RingBuffer::new(RING_BLOCKS * frames))
-        .unzip();
+    let input = Arc::new(BlockSlots::new(
+        usize::from(clock.inputs.min(config.io.inputs)),
+        frames,
+    ));
+    let output = Arc::new(BlockSlots::new(
+        usize::from(clock.outputs.min(config.io.outputs)),
+        frames,
+    ));
     let pool = Pool::start(pool, hooks, Arc::clone(&plan))?;
     let link = RuntimeLink {
         config,
@@ -358,7 +376,7 @@ pub fn start<H: WorkerHooks>(
         shared: Arc::clone(&shared),
         telemetry: Arc::clone(pool.telemetry()),
     };
-    let io = IoSide::new(input_tx, output_rx, Arc::clone(&shared), frames);
+    let io = IoSide::new(Arc::clone(&input), Arc::clone(&output), Arc::clone(&shared));
     let lead = Lead::new(
         pool,
         plan,
@@ -367,8 +385,8 @@ pub fn start<H: WorkerHooks>(
             returns: returns_tx,
             params: params_rx,
             gains: gains_rx,
-            input: input_rx,
-            output: output_tx,
+            input,
+            output,
             spectrum: spectrum_tx,
             meters: meters_tx,
         },

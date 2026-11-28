@@ -63,6 +63,10 @@ struct Rotor {
     brake: f64,
     rate_hz: f64,
     phase: f64,
+    /// `[cos, sin]` of the angle at the bits of `angle_phase`: a stopped
+    /// rotor keeps its angle.
+    angle: [f64; 2],
+    angle_phase: u64,
     line: DelayLine,
 }
 
@@ -86,8 +90,12 @@ impl Rotor {
         }
         let next = self.phase + self.rate_hz / rate_hz;
         self.phase = next - next.floor();
-        let (sin, cos) = (TAU * self.phase).sin_cos();
-        [cos, sin]
+        if self.phase.to_bits() != self.angle_phase {
+            let (sin, cos) = (TAU * self.phase).sin_cos();
+            self.angle = [cos, sin];
+            self.angle_phase = self.phase.to_bits();
+        }
+        self.angle
     }
 
     /// The sample at one mic. `facing` is the cosine of the angle between
@@ -257,6 +265,8 @@ impl Kernel for Rotary {
             brake: 0.0,
             rate_hz: 0.0,
             phase: 0.0,
+            angle: [1.0, 0.0],
+            angle_phase: 0.0_f64.to_bits(),
             line: DelayLine::new(
                 ((model.base_delay_ms + model.doppler_ms) * frames_per_ms).ceil() as usize,
             ),
