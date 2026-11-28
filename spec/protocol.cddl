@@ -1733,6 +1733,10 @@ channel = {
   ? 18 => bool,                               ; solo-safe: solo in place never mutes it;
                                               ; absent: false
   ? 37 => channel-object,                     ; absent: none
+  ? 38 => param-values,                       ; the preamp model stage, by the parameter
+                                              ; IDs of spec/dsp/preamp_model.md; a value
+                                              ; it does not hold has its default; model 0
+                                              ; is off; absent: empty
 }
 
 ; How a stereo channel reads its input sides. mid-side: left is mid, right is side.
@@ -2060,6 +2064,8 @@ preset-input = {
                                               ; absent: left-right (encoders leave it out)
   ? 5 => f32,                                 ; stereo width, %, 0..100, a stereo channel only
                                               ; takes it; absent: 100 (encoders leave out 100)
+  ? 6 => param-values,                        ; the preamp model values, as channel key 38;
+                                              ; absent: empty (off)
 }
 
 preset-label = {
@@ -2119,6 +2125,8 @@ param-ref = [0, channel-id, channel-param]
           / [16, strip-ref]                      ; SoloB: the solo on Cue B
           / [17]                                 ; CueLevelB
           / [18, cue-param]                      ; CueB: a monitor value of Cue B
+          / [19, channel-id, param-id]           ; Preamp: a value of the channel's preamp
+                                                 ; model stage (spec/dsp/preamp_model.md)
 
 param-value = [0, f32]                        ; Number
             / [1, bool]                       ; Switch

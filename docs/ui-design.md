@@ -1221,18 +1221,27 @@ when the device does not answer, `Offline`, the show's values in the
 faint token, and a note that the show keeps them. Each change is one
 `SetPreamp` edit, one for each linked preamp.
 
-Under the header, as on the processing screens of the A&H Avantis and
-SQ: one row of blocks across the page that follows the signal, the open
-card under it, and the mix column at the right (150 px; 112 px under a
-1200 px page), which keeps the whole height. The card takes all the room
-under the blocks, to the foot of the page. Under a 744 px page (a phone)
-the card is under the blocks and the mix column under the card; the page
-scrolls.
+Under the header, after the processing screens of the A&H Avantis and
+SQ: the blocks that follow the signal, the open card, and the mix column
+at the right (150 px; 112 px under a 1200 px page), which keeps the whole
+height. On a page 900 px high or more the blocks are one row across the
+top and the card is under them, with a caret up at its block (Avantis).
+On a shorter page an effect editor needs the height: the blocks stand in
+a column at the left (112 px) and the card is beside them, with a caret
+left at its block (SQ, which keeps the channel overview beside a
+block's page). The flow follows the page height alone, so opening or
+closing a card never moves the blocks under the pointer. Under a 744 px
+page (a phone) the card is under the blocks and the mix column under the
+card; the page scrolls.
 
-**Blocks.** The row follows the signal, with no labels: the input block,
-then the eight insert blocks, each 80 px high and 72 to 180 px wide.
-Where a block would be narrower than 72 px they take two rows (the input
-and inserts 1–4, then 5–8). The input block of a channel shows the
+**Blocks.** The blocks follow the signal, with no labels: the input
+block, then the eight insert blocks. In the row each is 80 px high and
+72 to 180 px wide; where a block would be narrower than 72 px they take
+two rows (the input and inserts 1–4, then 5–8). In the column an empty
+position is a thin row (30 px; a touch target high in touch mode), and
+the blocks with an FX share the height that is left, 80 px at most and
+52 px at least (60 px in touch mode); a block under 72 px is compact: two
+rows, and the input block shows its first two rows over its meter. The input block of a channel shows the
 preamp gain (`Gain 38.0 dB`) where its input has a remote preamp, else
 its source (`Source In 3`), then trim and polarity, over a thin meter of
 its input level; of a bus, its preset, inputs and the count of sources.
@@ -1251,17 +1260,26 @@ double-click does not). The title row of an insert card: the FX's name,
 `Insert 5 · Ch 1` in the dim token, then the FX's own actions (§5.1),
 and the state (dot and word) at the right; the row wraps where the card
 is narrow. A hairline is under it. The
-input popout of a channel has framed zones in signal order, side by side
-when the card has room for two 260 px zones and the meters (each zone at
-most 440 px wide), else stacked: **Preamp** (the preamp part above, or
+input popout of a channel has framed zones in signal order: in one row
+when the card has room for three 260 px zones and the meters (each zone
+at most 440 px wide); with room for two, the preamp model zone goes
+under the row, as wide as two zones; else stacked: **Preamp** (the preamp part above, or
 "No remote preamp: this input has digital trim only.", then the source
 A or B); **Input** (trim and alignment delay as knobs with a mouse, each
 with an accent arc from 0 and its reading, which a click types; sliders
 in touch mode; then polarity, `Ø Invert` or `Ø L` and `Ø R`, lit in info,
-and the delay unit); and **Meters** (the input level and the level
-before the fader, with a mouse only). A stereo channel also has its stereo mode (L/R, R/L, Mono,
-L/L, R/R, M/S, one lit) and its width (0 to 100 %) in the Input zone,
-after the delay unit. A mono channel shows neither. The direct outputs
+and the delay unit); **Preamp model** (`spec/dsp/preamp_model.md`: the
+model, `Off | Dual-stage valve | Tube stage | Transformer`; Off says
+"Off: no colour stage and no latency. A model adds 15 frames."; with a
+model, In (lit in the accent), then the choices and switches that the
+model reads (Stage one, Stage two and Hi drive; or Voice), then its
+values as knobs, each resetting to its default: Drive, Bias, HF and
+Output; or Drive and Output; or Drive, HF and Output. Every control
+sets `ParamRef::Preamp`; a change to or from Off makes a new plan and
+the strip fades); and **Meters** (the input level and the level before
+the fader, with a mouse only). A stereo channel also has its stereo mode (L/R, R/L, Mono,
+L/L, R/R, M/S, one lit, under its label) and its width (0 to 100 %) in
+the Input zone, after the delay unit. A mono channel shows neither. The direct outputs
 and the object follow under the zones. The
 alignment scale ends at the engine's largest channel delay
 (`Capabilities::max_channel_delay_ms`: 340 ms on the PC engine, 10 ms on

@@ -284,6 +284,15 @@ impl Show {
                 spec.check(target, value)?;
             }
         }
+        // The checks above cover every known preamp value; an ID that the
+        // stage does not have is no parameter.
+        for ch in &self.channels {
+            if let Some(id) = (ch.preamp.0.keys())
+                .find(|id| !crate::PREAMP_PARAMS.iter().any(|desc| desc.id == **id))
+            {
+                return Err(ModelError::NoSuchParam(ParamRef::Preamp(ch.id, *id)));
+            }
+        }
         for ch in self.channels.iter().filter(|ch| ch.width == Width::Mono) {
             let stereo_only = [
                 (ch.invert[1], ChannelParam::InvertRight),

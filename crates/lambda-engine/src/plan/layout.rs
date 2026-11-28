@@ -4,12 +4,13 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::time::Duration;
 
+use lambda_dsp::preamp_model::PreampModel;
 use lambda_dsp::{BusFormat, FxKind, ParamId, SampleRate, Width};
 use lambda_model::{
-    AlignmentGroupId, AutomixGroupParam, AutomixMemberParam, BusId, BusParam, ChannelParam, CueId,
-    CueParam, CueSource, DirectTap, FxId, FxInstance, GeneratorParam, OutputSource, ParamRef,
-    ParamValue, PluginFx, PluginPlatform, PluginRef, PreFaderPoint, SendParam, Show, Signal,
-    SourceSide, StripRef, TalkbackParam, Tap,
+    AlignmentGroupId, AutomixGroupParam, AutomixMemberParam, BusId, BusParam, Channel,
+    ChannelParam, CueId, CueParam, CueSource, DirectTap, FxId, FxInstance, GeneratorParam,
+    OutputSource, ParamRef, ParamValue, PluginFx, PluginPlatform, PluginRef, PreFaderPoint,
+    SendParam, Show, Signal, SourceSide, StripRef, TalkbackParam, Tap,
 };
 
 use crate::cost::{CostModel, Op, OpCount, TaskCost, WideOp};
@@ -119,10 +120,11 @@ pub(super) struct StripPlan {
     /// fills use `latency`.
     pub(super) aligned: u32,
     /// The latency that alignment counts at the pre-insert tap, in frames:
-    /// 0 for a channel, the arrival latency of its sources for a bus.
+    /// for a channel, that of its preamp model (0 while off); for a bus,
+    /// the arrival latency of its sources.
     pub(super) input_latency: u32,
-    /// The real latency at the pre-insert tap, in frames: 0 for a channel;
-    /// for a bus, the real latency of its latest source after its
+    /// The real latency at the pre-insert tap, in frames: for a channel,
+    /// its input latency; for a bus, the real latency of its latest source after its
     /// compensation delay. It is over `input_latency` when an
     /// uncompensated FX lies upstream.
     pub(super) heard_input: u32,
@@ -412,6 +414,8 @@ pub(super) enum Target {
     AutomixGroup(usize, AutomixGroupParam),
     /// A value of the automix member at this strip index.
     AutomixMember(usize, AutomixMemberParam),
+    /// A value of the preamp model of the channel at this strip index.
+    Preamp(usize, ParamId),
 }
 
 impl Layout {
@@ -664,7 +668,15 @@ fn strip_plans(
         let start = fx.len();
         let first_rack = racks.len();
         let strip = strips.len();
-        let mut latency = 0_u32;
+        // A channel's preamp model is before its pre-insert tap: its
+        // latency is the channel's input latency.
+        let input = match view.strip_ref() {
+            StripRef::Channel(id) if show.channel(id).is_ok_and(Channel::preamp_model_on) => {
+                PreampModel::LATENCY
+            }
+            _ => 0,
+        };
+        let mut latency = input;
         let mut excluded = 0_u32;
         let mut run = Run::default();
         for instance in (view.inserts().iter().flatten()).filter_map(|id| show.fx(*id).ok()) {
@@ -720,8 +732,8 @@ fn strip_plans(
             inputs: [None; 2],
             latency,
             aligned: latency - excluded,
-            input_latency: 0,
-            heard_input: 0,
+            input_latency: input,
+            heard_input: input,
             cue_delay: 0,
             pre_insert: false,
             sends: !view.sends().is_empty(),
@@ -1422,6 +1434,9 @@ fn slot_table(
             ParamRef::AutomixMember(channel, param) => {
                 Target::AutomixMember(member(channel)?, param)
             }
+            ParamRef::Preamp(channel, param) => {
+                Target::Preamp(strip(StripRef::Channel(channel))?, param)
+            }
         })
     };
     let mut slots = HashMap::new();
@@ -1543,6 +1558,10 @@ fn job_cost(job: &Job, plans: &Plans<'_>, cues: [Option<CuePlan>; 2]) -> TaskCos
         add(ops, Op::IoChannel, strip.width.channels());
         if strip.width == Width::Stereo {
             add(ops, Op::StereoImage, 1);
+        }
+        // Only a channel's preamp model gives it input latency.
+        if strip.heard_input > 0 {
+            add(ops, Op::PreampModel(strip.width), 1);
         }
     };
     match job {

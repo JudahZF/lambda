@@ -2056,6 +2056,12 @@ mod presets {
                         pan: 25.0,
                         stereo_mode: lambda_model::StereoMode::MidSide,
                         stereo_width: 50.0,
+                        // A dual-stage valve at 18 dB of drive.
+                        preamp: lambda_model::ParamValues(
+                            [(1, 1.0), (3, 18.0)]
+                                .map(|(id, value)| (lambda_model::ParamId(id), value))
+                                .into(),
+                        ),
                     }),
                     label: Some(PresetLabel {
                         name: "Vox".into(),

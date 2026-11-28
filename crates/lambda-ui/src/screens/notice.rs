@@ -263,6 +263,16 @@ pub fn param_name(show: Option<&Show>, target: ParamRef) -> String {
             };
             format!("{} {what}", name(ObjectRef::Channel(id)))
         }
+        ParamRef::Preamp(id, param) => {
+            let what = (lambda_model::PREAMP_PARAMS.iter())
+                .find(|desc| desc.id == param)
+                .map_or("value", |desc| desc.name);
+            format!(
+                "{} preamp model {}",
+                name(ObjectRef::Channel(id)),
+                what.to_lowercase()
+            )
+        }
     }
 }
 

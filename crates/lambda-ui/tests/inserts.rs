@@ -122,24 +122,36 @@ impl Menu {
     }
 }
 
-/// Opens the insert menu of the block that paints `label`: the topmost
-/// one, as the blocks stand in a row over the card.
+/// Opens the insert menu of the block that paints `label`. The card can
+/// paint the same words (an empty position's title), and the blocks stand
+/// over the card or beside it, so each place that paints them is tried
+/// until one opens the menu (it has Copy, Paste FX or Remove).
 fn menu_of(ui: &mut Harness, label: &str) -> Menu {
     let painted = ui.frames(1);
-    let at = (painted.iter())
+    let places: Vec<Pos2> = (painted.iter())
         .filter(|line| line.text == label)
         .map(|line| line.rect.center())
-        // The blocks are a row over the card, which can paint the same
-        // words (an empty position's title).
-        .min_by(|a, b| (a.y, a.x).partial_cmp(&(b.y, b.x)).expect("finite"))
-        .unwrap_or_else(|| panic!("nothing painted {label:?}"));
-    let lines = secondary_click(ui, at)
-        .into_iter()
-        .filter(|line| {
-            line.rect.left() >= at.x && line.rect.right() <= at.x + 360.0 && line.rect.top() >= at.y
-        })
         .collect();
-    Menu { lines }
+    assert!(!places.is_empty(), "nothing painted {label:?}");
+    for at in places {
+        let lines: Vec<Painted> = secondary_click(ui, at)
+            .into_iter()
+            .filter(|line| {
+                line.rect.left() >= at.x
+                    && line.rect.right() <= at.x + 360.0
+                    && line.rect.top() >= at.y
+            })
+            .collect();
+        let menu = Menu { lines };
+        if ["Copy", "Paste FX", "Remove"]
+            .iter()
+            .any(|word| menu.shows(word))
+        {
+            return menu;
+        }
+        ui.key(egui::Key::Escape);
+    }
+    panic!("no insert menu at {label:?}");
 }
 
 /// Clicks `text` in the menu of the block that paints `label`, then runs

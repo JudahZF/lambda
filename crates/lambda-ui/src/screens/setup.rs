@@ -1922,6 +1922,12 @@ fn param_text(show: &Show, target: ParamRef) -> (String, String) {
             lambda_model::AutomixMemberParam::Chair => "automix chair",
         }
         .to_owned(),
+        ParamRef::Preamp(_, param) => (lambda_model::PREAMP_PARAMS.iter())
+            .find(|desc| desc.id == param)
+            .map_or_else(
+                || "preamp model".to_owned(),
+                |desc| format!("preamp model {}", desc.name.to_lowercase()),
+            ),
     };
     let whose = match target {
         ParamRef::Fx(id, _) | ParamRef::FxBypass(id) | ParamRef::Plugin(id, _) => {

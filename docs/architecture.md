@@ -318,6 +318,20 @@ call. They match Tunnel `docs/architecture.md` section 10.
   and the width ramps, so neither recompiles or clicks. A mono channel has
   neither. Admission prices them as one `Op::StereoImage` per stereo
   channel, whatever the values, so a change needs no admission.
+- A channel has a **preamp model** stage after polarity and before the
+  stereo image (`spec/dsp/preamp_model.md`): Off, Dual-stage valve, Tube
+  stage or Transformer, with its values (`Channel` key 38,
+  `ParamRef::Preamp`, the Input scene group). Off, it has no kernel, no
+  latency and no cost. On, it runs 2× oversampled with a latency of 15
+  frames, which is the channel's **input latency**: the pre-insert tap and
+  every tap after it are 15 frames later, and the compiler aligns buses,
+  outputs, keys and direct outputs to it as it does insert latency. A
+  change between Off and a model moves that latency, so it builds a new
+  plan, as a send tap that moves the alignment does, and the strip fades
+  with its pre-insert tap; a new plan that carries the strip keeps the
+  stage that it built. Between two models, In and every other value are
+  real-time crossfades and ramps. Admission prices one
+  `Op::PreampModel(width)` per channel whose model is on.
 - **Click-free switches** (`spec/dsp/base.md`, "Engine switches"). No
   parameter steps the audio. Trim, fader, mute, pan, send level, pan,
   on/off and LFE level, positions, width, delays, bypass, cue level, dim,
@@ -349,12 +363,13 @@ call. They match Tunnel `docs/architecture.md` section 10.
 - A channel **direct output** (`OutputSource::Direct`) sends one channel to
   outputs at the channel's width. It is never panned. Its tap
   (`DirectTap`) is one of:
-  - `PreInsert`: after trim, polarity and alignment, before the inserts;
+  - `PreInsert`: after trim, polarity, the preamp model, the stereo image
+    and alignment, before the inserts;
   - `PreFader`: after the inserts, before mute and fader;
   - `PostFader`: after mute and fader, before pan.
 
-  A pre-insert tap has no insert latency; the other taps have the channel's
-  insert latency. The output task delays each direct output to the latency
+  A pre-insert tap has no insert latency, only the channel's input
+  latency (its preamp model); the other taps have both. The output task delays each direct output to the latency
   of its alignment group, as it does for a bus output, from the latency of
   the tap that it uses: a pre-insert direct output is not padded for the
   inserts. The tap is in the patch, so a change of it is an edit and a new

@@ -75,7 +75,8 @@ fn a_stereo_channel_sets_its_stereo_mode_and_a_mono_one_has_none() {
     let mut ui = Harness::new(&fake);
     let painted = open_input(&mut ui, StripRef::Channel(KEYS));
     assert!(shows(&painted, "Stereo mode") && shows(&painted, "Width"));
-    ui.click_in_row("Stereo mode", "M/S");
+    ui.click(find(&painted, "M/S").center());
+    ui.frames(2);
     let keys = fake.show().channel(KEYS).cloned().expect("the channel");
     assert_eq!(keys.stereo_mode, StereoMode::MidSide);
 

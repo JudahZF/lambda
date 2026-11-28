@@ -11,6 +11,7 @@ use lambda_dsp::base::{
     Pan, PeakMeter, Polarity, Send, StereoImage, StereoMode, sum_into,
 };
 use lambda_dsp::generator::{Generator, GeneratorKind, MAX_LEVEL_DB, MIN_LEVEL_DB};
+use lambda_dsp::preamp_model::PreampModel;
 use lambda_dsp::{Fx, FxKind, KernelConfig, ParamKind, SampleRate, Width, flush_subnormal};
 
 use super::{CostModel, Op};
@@ -92,6 +93,10 @@ fn measure_table(
             )
         });
         ops.insert(Op::Automix(width), automix.into_iter().max().unwrap_or(0));
+        ops.insert(
+            Op::PreampModel(width),
+            PreampWorkload::costliest(rate, block, width, warmup, samples),
+        );
         for kind in FxKind::KERNELS {
             let Some(kernel) = KernelConfig::new(rate, width, block.frames()) else {
                 unreachable!("BlockFrames guarantees a valid KernelConfig");
@@ -527,6 +532,70 @@ impl Workload for StereoImageWorkload {
     }
 }
 
+/// The preamp model of a channel in one model (its code), driven hard
+/// with both valve stages on. Moving: drive and output ramp every block.
+struct PreampWorkload {
+    width: Width,
+    signal: Vec<f32>,
+    audio: Audio,
+    preamp: PreampModel,
+}
+
+impl PreampWorkload {
+    fn new(rate: SampleRate, block: BlockFrames, width: Width, model: f32) -> Self {
+        let mut preamp = PreampModel::new(rate, width.channels());
+        for (id, value) in [(1, model), (3, 24.0), (5, 2.0), (7, 1.0)] {
+            preamp.set_param(id, value);
+        }
+        preamp.reset();
+        Self {
+            width,
+            signal: signal(block),
+            audio: Audio::new(block),
+            preamp,
+        }
+    }
+}
+
+impl PreampWorkload {
+    /// The cost of the costliest model at `width`, in ns.
+    fn costliest(
+        rate: SampleRate,
+        block: BlockFrames,
+        width: Width,
+        warmup: usize,
+        samples: usize,
+    ) -> u64 {
+        [1.0, 2.0, 3.0]
+            .map(|model| measure(&mut Self::new(rate, block, width, model), warmup, samples))
+            .into_iter()
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+impl Workload for PreampWorkload {
+    fn prepare(&mut self, index: usize, moving: bool) {
+        self.audio.refill(&self.signal);
+        if moving {
+            let alternate = index.is_multiple_of(2);
+            self.preamp.set_param(3, if alternate { 6.0 } else { 24.0 });
+            self.preamp
+                .set_param(10, if alternate { -6.0 } else { 0.0 });
+        }
+    }
+
+    fn run(&mut self) {
+        match self.width {
+            Width::Mono => self.preamp.process_mono(&mut self.audio.left),
+            Width::Stereo => self
+                .preamp
+                .process_stereo(&mut self.audio.left, &mut self.audio.right),
+        }
+        black_box((&self.audio.left, &self.audio.right));
+    }
+}
+
 struct SourceWorkload {
     width: Width,
     use_send: bool,
@@ -807,6 +876,7 @@ mod tests {
             assert!(model.op_ns(Op::BusInput(width)) > 0);
             assert!(model.op_ns(Op::Source(width)) > 0);
             assert!(model.op_ns(Op::Automix(width)) > 0);
+            assert!(model.op_ns(Op::PreampModel(width)) > 0);
             for kind in FxKind::KERNELS {
                 assert!(model.op_ns(Op::Fx(kind, width)) > 0);
             }
@@ -822,7 +892,7 @@ mod tests {
         let stored: StoredOps = minicbor::decode(&bytes).unwrap();
         assert_eq!(
             stored.ops.len(),
-            Width::ALL.len() * (FxKind::KERNELS.len() + 4) + 4
+            Width::ALL.len() * (FxKind::KERNELS.len() + 5) + 4
         );
         assert_eq!(CostModel::decode(&bytes).unwrap(), model);
     }

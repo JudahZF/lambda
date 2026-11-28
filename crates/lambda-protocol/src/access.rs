@@ -240,7 +240,8 @@ fn mix_param(buses: &[BusId], target: &ParamRef) -> bool {
         | ParamRef::Generator(_)
         | ParamRef::Talkback(_)
         | ParamRef::AutomixGroup(..)
-        | ParamRef::AutomixMember(..) => false,
+        | ParamRef::AutomixMember(..)
+        | ParamRef::Preamp(..) => false,
     }
 }
 

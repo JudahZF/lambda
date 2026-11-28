@@ -99,12 +99,12 @@ pub(crate) fn shelf_coefficients(kind: ShelfKind, gain_db: f32, k: f64) -> Shelf
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct ShelfState {
+pub(crate) struct ShelfState {
     memory: f32,
 }
 
 impl ShelfState {
-    fn process(&mut self, input: f32, coefficients: ShelfCoefficients) -> f32 {
+    pub(crate) fn process(&mut self, input: f32, coefficients: ShelfCoefficients) -> f32 {
         let output = flush_subnormal(coefficients.b0 * input + self.memory);
         self.memory = flush_subnormal(coefficients.b1 * input - coefficients.a1 * output);
         output

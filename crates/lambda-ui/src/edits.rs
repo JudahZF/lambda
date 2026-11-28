@@ -1296,7 +1296,7 @@ impl Changes {
 
     /// Sets the input values and the pan of `channel` to `input`. Right
     /// polarity, stereo mode and stereo width go to a stereo channel only.
-    fn set_input(&mut self, channel: &Channel, input: PresetInput) {
+    fn set_input(&mut self, channel: &Channel, input: &PresetInput) {
         let param = |param| ParamRef::Channel(channel.id, param);
         self.set(param(ChannelParam::Trim), ParamValue::Number(input.trim_db));
         self.set(
@@ -1322,6 +1322,12 @@ impl Changes {
             ParamValue::Number(input.align_ms),
         );
         self.set(param(ChannelParam::Pan), ParamValue::Number(input.pan));
+        for desc in &lambda_model::PREAMP_PARAMS {
+            self.set(
+                ParamRef::Preamp(channel.id, desc.id),
+                ParamValue::Number(input.preamp.value(desc)),
+            );
+        }
     }
 }
 
@@ -1483,8 +1489,8 @@ pub fn paste_strip(
             changes.put_insert(show, InsertSlot { strip, index }, *current, fx)?;
         }
     }
-    if let (true, StripRef::Channel(id), Some(input)) = (recall.input, strip, copy.input) {
-        changes.set_input(show.channel(id)?, input);
+    if let (true, StripRef::Channel(id), Some(input)) = (recall.input, strip, copy.input.clone()) {
+        changes.set_input(show.channel(id)?, &input);
     }
     if let (true, Some(label)) = (recall.label, &copy.label) {
         if label.name != target.name() {
@@ -1574,7 +1580,7 @@ pub fn reset_strip(show: &Show, strip: StripRef) -> Result<Vec<ParamSet>, ModelE
         StripRef::Channel(id) => {
             let channel = show.channel(id)?;
             let fresh = Channel::new(id, "", channel.width);
-            changes.set_input(channel, PresetInput::of(&fresh));
+            changes.set_input(channel, &PresetInput::of(&fresh));
         }
         StripRef::Bus(id) => {
             let bus = show.bus(id)?;

@@ -615,6 +615,22 @@ const SHOTS: &[Shot] = &[
         rig.open(Screen::Strip);
         true
     }),
+    // A dual-stage valve on Kick In: the input card's preamp model zone.
+    ("strip-preamp-model", |rig| {
+        let kick = StripRef::Channel(rig.ids.kick);
+        let sets = [(1, 1.0), (3, 16.0), (5, 2.0), (6, 70.0)]
+            .map(|(id, value)| lambda_model::ParamSet {
+                target: lambda_model::ParamRef::Preamp(rig.ids.kick, lambda_model::ParamId(id)),
+                value: lambda_model::ParamValue::Number(value),
+                ramp: None,
+            })
+            .to_vec();
+        rig.fake.commit(lambda_model::Change::Sets(sets));
+        rig.app.view_mut().select(kick);
+        rig.app.view_mut().insert = None;
+        rig.open(Screen::Strip);
+        true
+    }),
     // Eight inserts with an FX: the column of blocks is compact.
     ("strip-full", |rig| {
         let kinds = [
@@ -1424,7 +1440,14 @@ mod tests {
     fn no_effect_editor_scrolls() {
         let mut found = Vec::new();
         let editors = (SHOTS.iter()).filter(|(name, _)| {
-            name.starts_with("strip-") && !["strip-input", "strip-bus"].contains(name)
+            name.starts_with("strip-")
+                && ![
+                    "strip-input",
+                    "strip-preamp",
+                    "strip-preamp-model",
+                    "strip-bus",
+                ]
+                .contains(name)
         });
         for (name, shot) in editors {
             for variant in &VARIANTS[1..3] {

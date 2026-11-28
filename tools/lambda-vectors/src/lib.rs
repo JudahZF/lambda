@@ -5,6 +5,7 @@ mod base;
 mod data;
 mod fx;
 mod generator;
+mod preamp_model;
 mod stimulus;
 mod surround;
 
@@ -57,7 +58,7 @@ pub enum Error {
 }
 
 /// Renders every kind, the base operations, the signal generator, the bus
-/// formats and the automixer without writing to disk.
+/// formats, the automixer and the preamp model without writing to disk.
 ///
 /// # Errors
 /// Returns an error if a built-in case or its encoding is invalid.
@@ -69,6 +70,7 @@ pub fn render() -> Result<Vec<RenderedFile>, Error> {
     bundles.push(generator::render()?);
     bundles.push(surround::render()?);
     bundles.push(automix::render()?);
+    bundles.push(preamp_model::render()?);
     let mut files = Vec::with_capacity(bundles.len() + 1);
     for (name, mut bundle) in bundles {
         files.push(encode(&name, &mut bundle)?);
@@ -388,7 +390,7 @@ mod tests {
         let first = render().expect("first render");
         let second = render().expect("second render");
         assert_eq!(first, second);
-        assert_eq!(first.len(), lambda_dsp::FxKind::KERNELS.len() + 6);
+        assert_eq!(first.len(), lambda_dsp::FxKind::KERNELS.len() + 7);
         let size: usize = first.iter().map(|file| file.bytes.len()).sum();
         // About 300 kB per kind keeps the set reviewable.
         assert!(size <= 10_000_000, "reference set is {size} bytes");

@@ -123,9 +123,14 @@ pub enum Blend<T> {
 }
 
 impl<T: Copy + PartialEq> Crossfade<T> {
-    /// A switch settled at `value`.
+    /// A switch settled at `value`, with the 5 ms tap crossfade.
     pub fn new(value: T, rate: SampleRate) -> Self {
-        let frames = crate::base::ramp_frames(rate, crate::base::DELAY_CROSSFADE_MS);
+        Self::with_ms(value, rate, crate::base::DELAY_CROSSFADE_MS)
+    }
+
+    /// A switch settled at `value`, with a crossfade of `fade_ms`.
+    pub fn with_ms(value: T, rate: SampleRate, fade_ms: f32) -> Self {
+        let frames = crate::base::ramp_frames(rate, fade_ms).max(1);
         Self {
             current: value,
             destination: value,
@@ -146,6 +151,13 @@ impl<T: Copy + PartialEq> Crossfade<T> {
     #[inline]
     pub fn settled(&self) -> Option<T> {
         (self.elapsed == self.frames && self.requested == self.current).then_some(self.current)
+    }
+
+    /// Ends any fade and settles on the last requested state.
+    pub fn settle(&mut self) {
+        self.current = self.requested;
+        self.destination = self.requested;
+        self.elapsed = self.frames;
     }
 
     /// Advances one frame.

@@ -131,6 +131,12 @@ impl CostModel {
         for (width, ns) in [(Width::Mono, 60), (Width::Stereo, 65)] {
             ops.insert(Op::Automix(width), FIXED_NS + frames * ns);
         }
+        // Not measured on the reference machine: a guess from tone +
+        // saturation, whose half-band filters are twice as long, and two
+        // valve stages.
+        for (width, ns) in [(Width::Mono, 200), (Width::Stereo, 420)] {
+            ops.insert(Op::PreampModel(width), FIXED_NS + frames * ns);
+        }
         Self {
             basis: BudgetBasis::Estimate,
             rate,
@@ -362,6 +368,7 @@ impl StoredOp {
             Op::Generator => (6, Width::Mono, 0),
             Op::Talkback => (7, Width::Mono, 0),
             Op::Automix(width) => (8, width, 0),
+            Op::PreampModel(width) => (9, width, 0),
         };
         Some(Self {
             tag,
@@ -394,6 +401,7 @@ impl StoredOp {
             (6, 0) if width == Width::Mono => Ok(Op::Generator),
             (7, 0) if width == Width::Mono => Ok(Op::Talkback),
             (8, 0) => Ok(Op::Automix(width)),
+            (9, 0) => Ok(Op::PreampModel(width)),
             _ => Err(CalibrationError::Format("invalid op code".into())),
         }
     }

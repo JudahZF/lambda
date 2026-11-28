@@ -188,7 +188,13 @@ fn the_editor_buttons_need_the_capability_and_an_editor() {
     assert!(shows(&ui.frames(2), "The plug-in did not open its window."));
 
     // More than egui's triple-click time after the last click.
-    let block = find(&ui.frames(40), "Insert 2").center();
+    // The blocks stand in a column beside the open card: the leftmost
+    // `Insert 2` is the block, not the card's.
+    let block = (ui.frames(40).iter())
+        .filter(|line| line.text == "Insert 2")
+        .map(|line| line.rect.center())
+        .min_by(|a, b| a.x.total_cmp(&b.x))
+        .expect("the block");
     let before = fake.plugin_requests().len();
     ui.double_click(block);
     assert_eq!(

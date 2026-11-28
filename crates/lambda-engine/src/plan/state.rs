@@ -13,6 +13,7 @@ use lambda_dsp::base::{
     AlignmentDelay, COMPENSATION_STAGE_MS, GainStage, MAX_ALIGNMENT_MS, MAX_BUS_DELAY_MS, Mute,
     Pan, Polarity, Send, StereoImage, delay_samples, sum_into,
 };
+use lambda_dsp::preamp_model::PreampModel;
 use lambda_dsp::surround::{SurroundPan, fold};
 use lambda_dsp::{
     BusFormat, Crossfade, Fx, KernelConfig, MAX_BUS_CHANNELS, ParamId, SampleRate, Width,
@@ -145,6 +146,9 @@ impl MuteGains {
 pub(super) struct InputStage {
     pub(super) trim: GainStage,
     pub(super) polarity: [Crossfade<Polarity>; 2],
+    /// The preamp model of a channel, after polarity and before the stereo
+    /// image. `None` while its model is off, and for a bus.
+    pub(super) preamp: Option<PreampModel>,
     /// The stereo mode and width of a stereo channel, after polarity and
     /// before the delay. `None` for a mono channel and a bus.
     pub(super) image: Option<StereoImage>,
@@ -167,6 +171,7 @@ impl InputStage {
         Self {
             trim: GainStage::new(rate, trim_db),
             polarity: invert.map(|invert| Crossfade::new(polarity(invert), rate)),
+            preamp: None,
             image: None,
             delay: (0..channels)
                 .map(|_| {
@@ -206,6 +211,19 @@ impl InputStage {
                     }
                 }
             }
+        }
+    }
+
+    /// Applies the preamp model of a channel, in place.
+    pub(super) fn preamp(&mut self, signal: &mut Planar) {
+        let Some(preamp) = &mut self.preamp else {
+            return;
+        };
+        let mut sides = signal.iter_mut();
+        match (sides.next(), sides.next()) {
+            (Some(left), Some(right)) => preamp.process_stereo(left, right),
+            (Some(mono), None) => preamp.process_mono(mono),
+            _ => {}
         }
     }
 
@@ -384,6 +402,14 @@ impl StripState {
             channel.align_ms,
             MAX_ALIGNMENT_MS,
         );
+        if channel.preamp_model_on() {
+            let mut preamp = PreampModel::new(rate, channel.width.channels());
+            for desc in &lambda_model::PREAMP_PARAMS {
+                preamp.set_param(desc.id.0, channel.preamp.value(desc));
+            }
+            preamp.reset();
+            input.preamp = Some(preamp);
+        }
         if channel.width == Width::Stereo {
             let mut image = StereoImage::new(rate);
             image.set_mode(channel.stereo_mode);

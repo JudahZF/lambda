@@ -71,6 +71,8 @@ The engine's channel order is:
 1. Source selection (engine-owned, not part of this kernel).
 2. Trim gain.
 3. Polarity, independently per side.
+3a. The preamp model, while its model is not Off
+   ([preamp_model.md](preamp_model.md); PC only, 15 frames of latency).
 4. Stereo mode and width, a stereo channel only
    ([Stereo mode and width](#stereo-mode-and-width)).
 5. Alignment delay, independently per side, with a common delay setting.

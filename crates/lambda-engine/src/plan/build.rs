@@ -503,6 +503,15 @@ fn fades(
     let pairs: HashMap<usize, usize> = carry.fx.iter().copied().collect();
     let mut dry = Vec::new();
     for (o, n) in carried.iter().enumerate() {
+        // A channel's preamp model that turns on or off moves its
+        // pre-insert tap in time.
+        if let Some(n) = *n
+            && before.strips[o].heard_input != new.strips[n].heard_input
+            && matches!(before.strips[o].strip, StripRef::Channel(_))
+        {
+            mark(o, true);
+            continue;
+        }
         match n.map(|n| insert_change(before, o, new, n, &pairs, rate)) {
             None => mark(o, true),
             Some(Some(leaving)) => dry.extend(leaving),
@@ -689,6 +698,7 @@ fn install_slots(layout: &Layout, carry: &Carry) -> Box<[u32]> {
                 | Target::Delay(s)
                 | Target::StereoMode(s)
                 | Target::StereoWidth(s)
+                | Target::Preamp(s, _)
                 | Target::Mute(s)
                 | Target::Fader(s)
                 | Target::Pan(s)
@@ -1104,6 +1114,15 @@ impl Plan {
         if carried {
             for &(o, n) in &self.carry.strips {
                 swap(&self.strips[n].state, &old.strips[o].state);
+                // A preamp model that turns on or off keeps the stage that
+                // this plan built; the strip fades over the change.
+                let (mut state, mut built) = (
+                    self.strips[n].state.borrow_mut(),
+                    old.strips[o].state.borrow_mut(),
+                );
+                if state.input.preamp.is_some() != built.input.preamp.is_some() {
+                    mem::swap(&mut state.input.preamp, &mut built.input.preamp);
+                }
             }
             for &(n, wait) in &self.handover.rise {
                 self.strips[n].state.borrow_mut().fade.up(wait);
@@ -1240,6 +1259,11 @@ impl Plan {
                 let mut state = self.strips[strip].state.borrow_mut();
                 if let (Some(image), Some(mode)) = (&mut state.input.image, mode) {
                     image.set_mode(mode);
+                }
+            }
+            (Target::Preamp(strip, param), ParamValue::Number(value)) => {
+                if let Some(preamp) = &mut self.strips[strip].state.borrow_mut().input.preamp {
+                    preamp.set_param(param.0, value);
                 }
             }
             (Target::StereoWidth(strip), ParamValue::Number(percent)) => {
@@ -1494,7 +1518,7 @@ impl Plan {
 
     /// The input of a channel up to its inserts: patch input (a change of
     /// source side crossfades the old input into the new one), trim,
-    /// polarity, stereo image and alignment.
+    /// polarity, the preamp model, stereo image and alignment.
     fn channel_input(&self, index: usize, taps: &mut Taps, state: &mut StripState, analysing: u32) {
         let inputs = &self.layout.strips[index].inputs;
         let first = |side: SourceSide| inputs[side_index(side)];
@@ -1519,6 +1543,7 @@ impl Plan {
         drop(io);
         self.tap(index, MeterTap::Input, &taps.pre, analysing);
         state.input.trim(&mut taps.pre);
+        state.input.preamp(&mut taps.pre);
         state.input.image(&mut taps.pre);
         state.input.delay(&mut taps.pre);
         taps.keep_pre_insert();
