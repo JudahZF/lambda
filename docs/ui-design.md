@@ -1221,42 +1221,48 @@ when the device does not answer, `Offline`, the show's values in the
 faint token, and a note that the show keeps them. Each change is one
 `SetPreamp` edit, one for each linked preamp.
 
-Under the header the page has three parts: the column of blocks at the
-left (150 px), the mix column at the right (150 px), and the open card
-between them, which takes all the room there, from under the header to
-the foot of the page. On a phone (a card under 420 px wide) the blocks
-are rows across the top, as two rows when they do not fit in one, the
-card is under them and the mix column under the card; the page scrolls.
+Under the header, as on the processing screens of the A&H Avantis and
+SQ: one row of blocks across the page that follows the signal, the open
+card under it, and the mix column at the right (150 px; 112 px under a
+1200 px page), which keeps the whole height. The card takes all the room
+under the blocks, to the foot of the page. Under a 744 px page (a phone)
+the card is under the blocks and the mix column under the card; the page
+scrolls.
 
-**Blocks.** The column follows the signal, with no labels: the input
-block (trim, polarity and alignment of a channel; preset, inputs and the
-count of sources of a bus), then the eight insert blocks. An empty
-position is a thin dashed row (30 px; a touch target high in touch
-mode) with `Insert 6`, and "+ Add FX" at its right on the first one. The
-blocks with an FX share the height that is left, 80 px at most and 52 px
-at least (60 px in touch mode), so with a mouse a strip with eight FX
-fits the column at 1280 × 800; the input block keeps its three rows. A
-block 72 px high or more shows, under `Insert 2` and the state dot, the
+**Blocks.** The row follows the signal, with no labels: the input block,
+then the eight insert blocks, each 80 px high and 72 to 180 px wide.
+Where a block would be narrower than 72 px they take two rows (the input
+and inserts 1–4, then 5–8). The input block of a channel shows the
+preamp gain (`Gain 38.0 dB`) where its input has a remote preamp, else
+its source (`Source In 3`), then trim and polarity, over a thin meter of
+its input level; of a bus, its preset, inputs and the count of sources.
+An empty position is a dashed block with `Insert 6`, and "+ Add FX" in
+the first one. A block shows, under `Insert 2` and the state dot, the
 small curve of an EQ, graphic EQ or dynamics FX that is Ready (else its
 name), and a last row of the name and the reading (`GR 3.2`) or the
-state word. A lower block is compact: the top row has `Insert 2`, then
-the small curve (an FX that is Ready and has one) or the reading or the
-state word, then the dot; the last row has the name, the reading beside
-it when the curve took the top row and both fit, and IN. An insert
-block with an FX has the IN button, the insert menu and the drag (§5.3).
+state word. An insert block with an FX has the IN button, the insert
+menu and the drag (§5.3).
 
 **Card.** The selected block opens its card, with a caret on the card's
-left edge that points at the block. `View::insert` selects the block:
+top edge that points up at the block. `View::insert` selects the block:
 `None` is the input card. A second click on the open insert's block, or
 a click on the input block, shows the input card (the second click of a
 double-click does not). The title row of an insert card: the FX's name,
 `Insert 5 · Ch 1` in the dim token, then the FX's own actions (§5.1),
 and the state (dot and word) at the right; the row wraps where the card
 is narrow. A hairline is under it. The
-input popout of a channel has the source, trim, polarity, the delay unit
-and alignment; a stereo channel also has its stereo mode (L/R, R/L, Mono,
-L/L, R/R, M/S, one lit) and its width (0 to 100 %), between polarity and
-the delay unit, as in the signal. A mono channel shows neither. The
+input popout of a channel has framed zones in signal order, side by side
+when the card has room for two 260 px zones and the meters (each zone at
+most 440 px wide), else stacked: **Preamp** (the preamp part above, or
+"No remote preamp: this input has digital trim only.", then the source
+A or B); **Input** (trim and alignment delay as knobs with a mouse, each
+with an accent arc from 0 and its reading, which a click types; sliders
+in touch mode; then polarity, `Ø Invert` or `Ø L` and `Ø R`, lit in info,
+and the delay unit); and **Meters** (the input level and the level
+before the fader, with a mouse only). A stereo channel also has its stereo mode (L/R, R/L, Mono,
+L/L, R/R, M/S, one lit) and its width (0 to 100 %) in the Input zone,
+after the delay unit. A mono channel shows neither. The direct outputs
+and the object follow under the zones. The
 alignment scale ends at the engine's largest channel delay
 (`Capabilities::max_channel_delay_ms`: 340 ms on the PC engine, 10 ms on
 an engine that does not state one); before the capabilities arrive, at

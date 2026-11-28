@@ -365,15 +365,25 @@ pub fn find(painted: &[Painted], text: &str) -> Rect {
         .unwrap_or_else(|| panic!("nothing painted {text:?}"))
 }
 
-/// The centre of the first `text` on the line of the first `row` text.
+/// The centre of the `text` nearest a `row` text on its line: of the
+/// topmost such line that has one (a label such as `Gain` can show in more
+/// than one place).
 pub fn in_row(painted: &[Painted], row: &str, text: &str) -> Pos2 {
-    let at = find(painted, row).center();
-    // The nearest on the row: columns side by side share a row's height.
-    painted
-        .iter()
-        .filter(|line| line.text == text && (line.rect.center().y - at.y).abs() < 4.0)
+    let mut rows: Vec<Pos2> = (painted.iter())
+        .filter(|line| line.text == row)
         .map(|line| line.rect.center())
-        .min_by(|a, b| (a.x - at.x).abs().total_cmp(&(b.x - at.x).abs()))
+        .collect();
+    rows.sort_by(|a, b| (a.y, a.x).partial_cmp(&(b.y, b.x)).expect("finite"));
+    rows.into_iter()
+        .find_map(|at| {
+            // The nearest on the row: columns side by side share a row's
+            // height.
+            painted
+                .iter()
+                .filter(|line| line.text == text && (line.rect.center().y - at.y).abs() < 4.0)
+                .map(|line| line.rect.center())
+                .min_by(|a, b| (a.x - at.x).abs().total_cmp(&(b.x - at.x).abs()))
+        })
         .unwrap_or_else(|| panic!("no {text:?} in the row of {row:?}"))
 }
 

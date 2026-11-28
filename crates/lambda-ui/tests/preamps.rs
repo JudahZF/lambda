@@ -197,7 +197,12 @@ fn a_channel_with_no_preamp_has_no_row_and_a_split_input_is_shared() {
     assert!(shows(&painted, "39.6"), "the mixer reads the gain");
 
     let painted = open(&mut ui, VOX);
-    assert!(!shows(&painted, "Preamp") && !shows(&painted, "Gain"));
+    assert!(
+        shows(
+            &painted,
+            "No remote preamp: this input has digital trim only."
+        ) && !shows(&painted, "Gain")
+    );
 }
 
 /// A click on 48V does nothing; a press held for a second switches

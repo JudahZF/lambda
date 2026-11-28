@@ -122,14 +122,16 @@ impl Menu {
     }
 }
 
-/// Opens the insert menu of the block that paints `label`: the leftmost
-/// one, as the blocks stand in a column at the left of the card.
+/// Opens the insert menu of the block that paints `label`: the topmost
+/// one, as the blocks stand in a row over the card.
 fn menu_of(ui: &mut Harness, label: &str) -> Menu {
     let painted = ui.frames(1);
     let at = (painted.iter())
         .filter(|line| line.text == label)
         .map(|line| line.rect.center())
-        .min_by(|a, b| a.x.total_cmp(&b.x))
+        // The blocks are a row over the card, which can paint the same
+        // words (an empty position's title).
+        .min_by(|a, b| (a.y, a.x).partial_cmp(&(b.y, b.x)).expect("finite"))
         .unwrap_or_else(|| panic!("nothing painted {label:?}"));
     let lines = secondary_click(ui, at)
         .into_iter()

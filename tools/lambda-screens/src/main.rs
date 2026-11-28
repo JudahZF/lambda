@@ -611,7 +611,7 @@ const SHOTS: &[Shot] = &[
     ("strip-preamp", |rig| {
         let kick = StripRef::Channel(rig.ids.kick);
         rig.app.view_mut().select(kick);
-        rig.app.view_mut().insert = Some(0);
+        rig.app.view_mut().insert = None;
         rig.open(Screen::Strip);
         true
     }),
