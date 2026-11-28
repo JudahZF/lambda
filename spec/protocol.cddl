@@ -1998,6 +1998,8 @@ soft-key-action = [0, midi-action]            ; Control: one trigger of the acti
                 / [5]                         ; Lock: the surface lock of the UI (surface)
                 / [6]                         ; Soundcheck: opens the virtual soundcheck panel
                                               ; while off (a UI), returns to live while on
+                / [7]                         ; TapTempo: the surface times the presses and
+                                              ; sets tempo_bpm of every Delay in one request
 
 template = {
   0 => template-id,

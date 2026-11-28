@@ -6,9 +6,10 @@
 mod support;
 
 use lambda_model::{
-    Channel, ChannelId, ChannelParam, Dca, DcaId, Edit, LayerItem, LayerSize, MidiAction,
-    MuteGroup, MuteGroupId, ParamRef, Ramp, RecallScope, SceneId, SceneStep, Show, SoftKey,
-    SoftKeyAction, SoftKeyId, Solo, StripRef, Width,
+    Channel, ChannelId, ChannelParam, DELAY_TEMPO, Dca, DcaId, Edit, FxId, FxInstance, FxKind,
+    LayerItem, LayerSize, MidiAction, MuteGroup, MuteGroupId, ParamRef, ParamValue, Ramp,
+    RecallScope, SceneId, SceneStep, Show, SoftKey, SoftKeyAction, SoftKeyId, Solo, StripRef,
+    Width,
 };
 use lambda_ui::{FakeLink, Overlay, Screen};
 use support::harness::{Harness, Painted, contains, find, last_edits, shows};
@@ -148,6 +149,43 @@ fn a_go_key_waits_for_the_answer_to_the_first_press() {
     ui.frames(2);
     assert_eq!(fake.show().pointers.last, Some(VERSE));
     assert!(ui.app.session().mirror().notice().is_none(), "no stale Go");
+}
+
+/// Tap tempo: the key shows the Delays' tempo; from the second tap of a
+/// count, one request puts every Delay of the show on the tapped tempo.
+#[test]
+fn a_tap_tempo_key_puts_every_delay_on_the_tapped_tempo() {
+    let delays = [FxId(Uuid::from_u128(0x35)), FxId(Uuid::from_u128(0x36))];
+    let mut fixture = show(vec![key(1, "", SoftKeyAction::TapTempo)]);
+    // Two Delays on the FX return, after its reverb.
+    for (fx, at) in delays.into_iter().zip([1, 2]) {
+        fixture
+            .fx
+            .push(FxInstance::new(fx, FxKind::Delay, Width::Stereo));
+        fixture.buses[2].inserts[at] = Some(fx);
+    }
+    fixture
+        .validate()
+        .expect("the fixture with delays is valid");
+    let fake = FakeLink::new(fixture);
+    let mut ui = Harness::new(&fake);
+    let painted = ui.open(Screen::Mixer);
+    assert!(shows(&painted, "120.0 BPM"));
+    let tap = key_at(&painted, "Tap tempo");
+    for _ in 0..4 {
+        ui.click(tap);
+        ui.time += 0.6 - 3.0 / 60.0;
+    }
+    let painted = ui.frames(2);
+    let tempo = |fx| {
+        fake.show()
+            .param(&ParamRef::Fx(fx, DELAY_TEMPO))
+            .map(|(value, _)| value)
+    };
+    for fx in delays {
+        assert_eq!(tempo(fx), Ok(ParamValue::Number(100.0)));
+    }
+    assert!(shows(&painted, "100.0 BPM"));
 }
 
 /// Clear solo sends the one request; with no solo it is off.

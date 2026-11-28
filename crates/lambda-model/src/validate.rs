@@ -762,7 +762,8 @@ impl Show {
                 SoftKeyAction::ClearSolo
                 | SoftKeyAction::AllSources(_)
                 | SoftKeyAction::Lock
-                | SoftKeyAction::Soundcheck => Ok(()),
+                | SoftKeyAction::Soundcheck
+                | SoftKeyAction::TapTempo => Ok(()),
             };
             result.map_err(|error| match error {
                 ModelError::NotFound(to) => ModelError::Dangling { from, to },

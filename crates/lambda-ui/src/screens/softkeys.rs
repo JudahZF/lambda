@@ -157,6 +157,7 @@ pub(crate) fn action_name(show: &Show, action: &SoftKeyAction) -> String {
         SoftKeyAction::AllSources(SourceSide::B) => "All to B".to_owned(),
         SoftKeyAction::Lock => "Lock".to_owned(),
         SoftKeyAction::Soundcheck => "Soundcheck".to_owned(),
+        SoftKeyAction::TapTempo => "Tap tempo".to_owned(),
     }
 }
 
@@ -318,6 +319,18 @@ fn look(cx: &Cx<'_>, show: &Show, key: &SoftKey) -> Look {
         // While locked, the lock takes every press; the key needs no engine.
         SoftKeyAction::Lock => switch_look(cx.view.surface.is_locked(), Token::Warn, true),
         SoftKeyAction::Soundcheck => switch_look(show.soundcheck.is_on(), Token::Warn, online),
+        // The Delays' tempo, lit while a count goes on.
+        SoftKeyAction::TapTempo => {
+            let tempo = show.delay_tempo();
+            Look {
+                state: Some((
+                    None,
+                    tempo.map_or_else(|| "No delay".to_owned(), |bpm| format!("{bpm:.1} BPM")),
+                )),
+                lit: cx.view.tap.counting(cx.now).then_some(Token::Accent),
+                enabled: online && tempo.is_some(),
+            }
+        }
     }
 }
 
@@ -379,6 +392,15 @@ pub fn press(cx: &mut Cx<'_>, show: &Show, key: &SoftKey) {
         SoftKeyAction::AllSources(side) => {
             cx.commands
                 .push(Command::Request(Request::AllSources(side)));
+        }
+        // From the second tap of a count, every Delay in one request.
+        SoftKeyAction::TapTempo => {
+            if let Some(bpm) = cx.view.tap.tap(cx.now) {
+                let sets = show.tempo_sets(bpm);
+                if !sets.is_empty() {
+                    cx.commands.push(Command::Request(Request::Set(sets)));
+                }
+            }
         }
     }
 }
@@ -564,10 +586,11 @@ enum Kind {
     Spill,
     Sources,
     Lock,
+    Tap,
 }
 
 impl Kind {
-    const ALL: [(Self, &'static str); 9] = [
+    const ALL: [(Self, &'static str); 10] = [
         (Self::Toggle, "Toggle"),
         (Self::SetTo, "Set to"),
         (Self::Step, "Scene step"),
@@ -577,6 +600,7 @@ impl Kind {
         (Self::Spill, "Spill"),
         (Self::Sources, "Soundcheck"),
         (Self::Lock, "Lock"),
+        (Self::Tap, "Tap tempo"),
     ];
 
     const fn of(action: &SoftKeyAction) -> Self {
@@ -590,6 +614,7 @@ impl Kind {
             SoftKeyAction::Spill(_) => Self::Spill,
             SoftKeyAction::AllSources(_) | SoftKeyAction::Soundcheck => Self::Sources,
             SoftKeyAction::Lock => Self::Lock,
+            SoftKeyAction::TapTempo => Self::Tap,
         }
     }
 
@@ -609,6 +634,7 @@ impl Kind {
             Self::Spill => SoftKeyAction::Spill(show.dcas.first()?.id),
             Self::Sources => SoftKeyAction::Soundcheck,
             Self::Lock => SoftKeyAction::Lock,
+            Self::Tap => SoftKeyAction::TapTempo,
         })
     }
 }
@@ -949,6 +975,11 @@ fn target_picker(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, draft: &mut SoftKey,
         Kind::Lock => note(
             ui,
             "Locks this screen, with the PIN set in Setup, if any. Each UI locks on its own; a hardware surface ignores the key.",
+            Token::Dim,
+        ),
+        Kind::Tap => note(
+            ui,
+            "Tap in time: from the second tap, every Delay takes the tempo, averaged over the last five taps. After a gap of 2.5 s, a tap starts a new count.",
             Token::Dim,
         ),
     }

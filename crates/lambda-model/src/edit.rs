@@ -1800,7 +1800,8 @@ impl Show {
             SoftKeyAction::ClearSolo
             | SoftKeyAction::AllSources(_)
             | SoftKeyAction::Lock
-            | SoftKeyAction::Soundcheck => true,
+            | SoftKeyAction::Soundcheck
+            | SoftKeyAction::TapTempo => true,
         });
     }
 

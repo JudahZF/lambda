@@ -67,4 +67,9 @@ pub enum SoftKeyAction {
     /// returns to live. A hardware surface only returns to live.
     #[n(6)]
     Soundcheck,
+    /// Tap tempo: a surface times the presses ([`crate::TapEstimator`])
+    /// and puts every Delay of the show on the tempo, in one request
+    /// ([`crate::Show::tempo_sets`]).
+    #[n(7)]
+    TapTempo,
 }

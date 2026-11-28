@@ -53,6 +53,7 @@ mod soundcheck;
 mod starter;
 mod strip;
 mod template;
+mod tempo;
 mod validate;
 
 pub use aes67::{
@@ -132,6 +133,7 @@ pub use strip::{
     Solo, SourceSide, Strip, Tap, channel_count, format_channels,
 };
 pub use template::{ChannelTemplate, MAX_TEMPLATE_INSERTS, TemplateFx};
+pub use tempo::{DELAY_TEMPO, TAP_DEBOUNCE, TAP_TIMEOUT, TEMPO_BPM, TapEstimator, tempo_set};
 pub use validate::MAX_TEXT_BYTES;
 
 /// The `lambda-dsp` types that the model uses in its public API.

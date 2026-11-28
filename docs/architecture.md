@@ -1199,8 +1199,14 @@ are atomics in the plan; the control thread reads them about every 33 ms
   label, an optional colour and one `SoftKeyAction`: a MIDI map action as
   one trigger (toggle, set to, recall, scene step; not `SetParam`), clear
   solo, all channels to source A or those with a B patch to B, or the
-  surface actions Mix, Spill and Lock (the surface lock of the UI).
-  As for layers, no engine runs them; every engine keeps them with the
+  surface actions Mix, Spill and Lock (the surface lock of the UI), the
+  virtual soundcheck, and Tap tempo. For Tap tempo (action 7) the surface
+  times the presses with a `TapEstimator`: the mean of the last four gaps
+  at most, to 0.1 BPM, clamped to the Delay's 30 to 300 BPM. A gap under
+  0.15 s is a bounce and does not count; a gap over 2.5 s starts a new
+  count. From the second tap of a count, one `Request::Set` puts
+  `tempo_bpm` of every Delay of the show on the tempo
+  (`Show::tempo_sets`). As for layers, no engine runs them; every engine keeps them with the
   show, and a UI turns a press into a request or a change of its own state.
   `PutSoftKey`, `RemoveSoftKey` and `MoveSoftKey` need no new DSP plan. A
   removed object removes the keys that name it, as it removes MIDI
@@ -2533,7 +2539,8 @@ bank change changes only that subscription.
   Undo is Undo. A second Play while a Go waits does nothing, and a Go that
   the engine answers `NotNext` (another Go moved the next scene) is a press
   that does nothing, so a double press never recalls two scenes. F1 to F8 press soft keys 1 to 8 (9 to 16 with Shift) as
-  the soft key bar does; a Mix key selects its strip and turns Flip on.
+  the soft key bar does; a Mix key selects its strip and turns Flip on,
+  and a Tap tempo key times the presses on the host's clock.
 - Link: the host sends the device query to each unit every 2 s (the XT
   device IDs for an extender) and answers a Logic Control unit's
   challenge. The host report's `surface` has the state of each unit, left

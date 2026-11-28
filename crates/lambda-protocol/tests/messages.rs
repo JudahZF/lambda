@@ -2815,6 +2815,8 @@ fn soft_key_messages_round_trip_and_match_the_schema() {
         SoftKeyAction::Spill(DcaId(Uuid::from_u128(0x91))),
         SoftKeyAction::AllSources(SourceSide::A),
         SoftKeyAction::Lock,
+        SoftKeyAction::Soundcheck,
+        SoftKeyAction::TapTempo,
     ];
     let keys: Vec<SoftKey> = (0..)
         .zip(actions)

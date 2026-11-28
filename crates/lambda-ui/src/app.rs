@@ -353,6 +353,8 @@ pub struct View {
     pub spill: Option<Spill>,
     /// The state of the soft key editor.
     pub soft_keys: SoftKeysView,
+    /// The taps of the Tap tempo soft keys, on the UI clock ([`Cx::now`]).
+    pub tap: lambda_model::TapEstimator,
     /// The operator's touch mode (Setup).
     pub touch: theme::TouchMode,
     /// The operator's display scale (Setup).
@@ -719,6 +721,7 @@ impl Default for View {
             clipboard: None,
             spill: None,
             soft_keys: SoftKeysView::default(),
+            tap: lambda_model::TapEstimator::default(),
             touch: theme::TouchMode::Auto,
             scale: theme::DisplayScale::default(),
             personal: screens::personal::PersonalView::default(),

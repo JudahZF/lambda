@@ -50,7 +50,8 @@
 //! - **Soft keys.** F1 to F8 press the show's soft keys 1 to 8, with Shift
 //!   9 to 16, and are lit while their switch is on. A Mix key selects its
 //!   strip and turns Flip on; a Spill key, a Lock key and a group mix do
-//!   nothing here.
+//!   nothing here. A Tap tempo key times its presses on the host clock and
+//!   puts every Delay of the show on the tempo.
 //! - **Meters.** The post-fader peak of each strip, as channel pressure.
 //! - **Link.** The host sends the device query (to a Mackie Control and a
 //!   Logic Control unit, or the XT forms for an extender) every [`PING`]
@@ -67,7 +68,7 @@ use std::time::{Duration, Instant};
 use lambda_model::{
     BusId, BusParam, BusPreset, ChannelId, ChannelParam, CueId, LayerItem, MidiAction, ParamRef,
     ParamSet, ParamValue, SceneStep, SendParam, Show, SoftKeyAction, Solo, SourceSide, Strip,
-    StripRef, ValueSpec, fader_db, fader_position,
+    StripRef, TapEstimator, ValueSpec, fader_db, fader_position,
 };
 use lambda_protocol::{MeterFrame, RecButton, Request, SceneRequest, SurfaceSettings};
 
@@ -258,6 +259,8 @@ enum Action {
     Scene(SceneRequest),
     /// The soft key at this index of the show's keys.
     Key(usize),
+    /// A press of a Tap tempo key, at this time.
+    Tap(Instant),
 }
 
 /// A Mackie Control surface: its units, left to right, and one bank.
@@ -269,6 +272,8 @@ pub struct Surface {
     actions: VecDeque<Action>,
     /// The strip of each column at the last output, for the meters.
     metered: Vec<Option<StripRef>>,
+    /// The taps of the Tap tempo keys, in seconds from the first tap.
+    tap: (Option<Instant>, TapEstimator),
 }
 
 impl Surface {
@@ -288,6 +293,7 @@ impl Surface {
                 .collect(),
             actions: VecDeque::new(),
             metered: Vec::new(),
+            tap: (None, TapEstimator::default()),
         }
     }
 
@@ -413,15 +419,22 @@ impl Surface {
         if main && pressed == note::SHIFT {
             self.view.shift = down;
         }
-        if down && let Some(action) = self.press(main, show, strips, pressed) {
+        if down && let Some(action) = self.press(main, now, show, strips, pressed) {
             self.push(action);
         }
     }
 
-    /// A button press on a unit with `strips`: changes the view, or gives
-    /// the action for the engine. Only the `main` unit has the buttons
-    /// outside the strips.
-    fn press(&mut self, main: bool, show: &Show, strips: &[Column], pressed: u8) -> Option<Action> {
+    /// A button press at `now` on a unit with `strips`: changes the view,
+    /// or gives the action for the engine. Only the `main` unit has the
+    /// buttons outside the strips.
+    fn press(
+        &mut self,
+        main: bool,
+        now: Instant,
+        show: &Show,
+        strips: &[Column],
+        pressed: u8,
+    ) -> Option<Action> {
         let row = |first: u8| {
             (first..first + 8)
                 .contains(&pressed)
@@ -474,6 +487,7 @@ impl Surface {
                     None
                 }
                 SoftKeyAction::Spill(_) | SoftKeyAction::Lock => None,
+                SoftKeyAction::TapTempo => Some(Action::Tap(now)),
                 _ => Some(Action::Key(index)),
             };
         }
@@ -594,6 +608,12 @@ impl Surface {
             }
             Action::Scene(request) => Some(Request::Scene(request)),
             Action::Key(index) => key_request(show, show.soft_keys.get(index)?.action),
+            Action::Tap(at) => {
+                let (origin, estimator) = &mut self.tap;
+                let since = at.saturating_duration_since(*origin.get_or_insert(at));
+                let sets = show.tempo_sets(estimator.tap(since.as_secs_f64())?);
+                (!sets.is_empty()).then_some(Request::Set(sets))
+            }
         }
     }
 
@@ -1212,7 +1232,8 @@ fn digits(show: &Show, layer: usize) -> [u8; 12] {
 
 /// The request of a soft key press (one trigger of its action), as the
 /// UI's soft key bar sends it: a scene Go names the next scene. `None` for
-/// the surface keys (mix, spill and lock) and an invalid target.
+/// the surface keys (mix, spill and lock), for tap tempo (the surface
+/// times it, [`Action::Tap`]) and an invalid target.
 fn key_request(show: &Show, action: SoftKeyAction) -> Option<Request> {
     match action {
         SoftKeyAction::Control(MidiAction::Scene(SceneStep::Go)) => {
@@ -1228,16 +1249,19 @@ fn key_request(show: &Show, action: SoftKeyAction) -> Option<Request> {
             .soundcheck
             .is_on()
             .then_some(Request::Soundcheck(false, Vec::new())),
-        SoftKeyAction::Mix(_) | SoftKeyAction::Spill(_) | SoftKeyAction::Lock => None,
+        SoftKeyAction::Mix(_)
+        | SoftKeyAction::Spill(_)
+        | SoftKeyAction::Lock
+        | SoftKeyAction::TapTempo => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use lambda_dsp::{SampleRate, Width};
+    use lambda_dsp::{FxKind, SampleRate, Width};
     use lambda_model::{
-        Bus, BusProfile, BusSend, Channel, ClockSource, Ramp, RecallScope, Scene, SceneId, ShowId,
-        Tap,
+        Bus, BusProfile, BusSend, Channel, ClockSource, FxId, Ramp, RecallScope, Scene, SceneId,
+        ShowId, Tap,
     };
 
     use super::wire::{LOGIC_CONTROL, LOGIC_CONTROL_XT, MCU, MCU_XT};
@@ -1313,6 +1337,44 @@ mod tests {
     fn press(surface: &mut Surface, now: Instant, show: &Show, pressed: u8) {
         surface.input(0, now, Some(show), &[0x90, pressed, 0x7f]);
         surface.input(0, now, Some(show), &[0x90, pressed, 0x00]);
+    }
+
+    /// A Tap tempo key on F1: the first press sends nothing, and each
+    /// later press of the count puts every Delay on the tempo of the taps,
+    /// in one request.
+    #[test]
+    fn a_tap_tempo_key_puts_every_delay_on_the_tapped_tempo() {
+        let mut show = show();
+        let delays = [FxId::generate(), FxId::generate()];
+        for fx in delays {
+            show.fx.push(lambda_model::FxInstance::new(
+                fx,
+                FxKind::Delay,
+                Width::Mono,
+            ));
+        }
+        show.soft_keys.push(lambda_model::SoftKey {
+            id: lambda_model::SoftKeyId::generate(),
+            label: String::new(),
+            colour: None,
+            action: SoftKeyAction::TapTempo,
+        });
+        let mut surface = surface(&[false], RecButton::Off);
+        let start = Instant::now();
+        press(&mut surface, start, &show, note::F1);
+        assert_eq!(surface.request(&show), None, "one tap has no tempo");
+        let expected = delays.map(|fx| ParamRef::Fx(fx, lambda_model::DELAY_TEMPO));
+        for (ms, bpm) in [(500, 120.0), (1_000, 120.0), (1_600, 112.5)] {
+            press(&mut surface, at(start, ms), &show, note::F1);
+            let Some(Request::Set(sets)) = surface.request(&show) else {
+                panic!("a tap after the first sets the tempo");
+            };
+            assert_eq!(
+                sets.iter().map(|set| set.target).collect::<Vec<_>>(),
+                expected
+            );
+            assert!(sets.iter().all(|set| set.value == ParamValue::Number(bpm)));
+        }
     }
 
     /// A fader move sets the level; the motor does not move while the hand
