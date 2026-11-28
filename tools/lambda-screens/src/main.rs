@@ -20,48 +20,69 @@ use lambda_ui::screens::patch::PatchMode;
 use lambda_ui::screens::personal::SendGroup;
 use lambda_ui::screens::scenes::{SceneTab, ScopeOf};
 use lambda_ui::{
-    Connector, EngineLink, FakeLink, FoundEngine, HostNotice, HostState, LambdaApp, NoticeLevel,
-    Overlay, PairingCode, PairingRequest, SavedEngine, Screen, TouchMode,
+    Connector, DisplayScale, EngineLink, FakeLink, FoundEngine, HostNotice, HostState, LambdaApp,
+    NoticeLevel, Overlay, PairingCode, PairingRequest, SavedEngine, Screen, TouchMode,
 };
 
-/// A window size and a touch mode.
+/// A window size in layout pixels, a touch mode and a display scale. The
+/// picture has `size` × `scale` pixels.
 struct Variant {
     name: &'static str,
     size: Vec2,
     touch: bool,
+    scale: DisplayScale,
 }
 
-const VARIANTS: [Variant; 6] = [
+const VARIANTS: [Variant; 8] = [
     Variant {
         name: "mouse-1600x1000",
         size: Vec2::new(1600.0, 1000.0),
         touch: false,
+        scale: DisplayScale::X100,
     },
     Variant {
         name: "mouse-1280x800",
         size: Vec2::new(1280.0, 800.0),
         touch: false,
+        scale: DisplayScale::X100,
     },
     Variant {
         name: "touch-1024x768",
         size: Vec2::new(1024.0, 768.0),
         touch: true,
+        scale: DisplayScale::X100,
     },
     Variant {
         name: "phone-390x844",
         size: Vec2::new(390.0, 844.0),
         touch: true,
+        scale: DisplayScale::X100,
     },
     // A phone page that is all in view: what is under the first screen.
     Variant {
         name: "phone-tall-390x2000",
         size: Vec2::new(390.0, 2000.0),
         touch: true,
+        scale: DisplayScale::X100,
     },
     Variant {
         name: "mouse-2000x1250",
         size: Vec2::new(2000.0, 1250.0),
         touch: false,
+        scale: DisplayScale::X100,
+    },
+    // A 1080p touch screen at a display scale of 120 % and of 150 %.
+    Variant {
+        name: "touch-1080p-120",
+        size: Vec2::new(1600.0, 900.0),
+        touch: true,
+        scale: DisplayScale::X120,
+    },
+    Variant {
+        name: "touch-1080p-150",
+        size: Vec2::new(1280.0, 720.0),
+        touch: true,
+        scale: DisplayScale::X150,
     },
 ];
 
@@ -103,6 +124,8 @@ struct Rig {
     ids: fixture::Ids,
     host: HostState,
     size: Vec2,
+    /// Picture pixels per layout pixel.
+    scale: f32,
     time: f64,
     textures: raster::Textures,
     primitives: Vec<egui::epaint::ClippedPrimitive>,
@@ -139,6 +162,7 @@ impl Rig {
                 pairing: None,
             },
             size: variant.size,
+            scale: variant.scale.factor(),
             time: 0.0,
             textures: raster::Textures::default(),
             primitives: Vec::new(),
@@ -152,6 +176,7 @@ impl Rig {
         } else {
             TouchMode::Off
         };
+        view.scale = variant.scale;
         view.select(StripRef::Channel(rig.ids.snare));
         rig.frames(4);
         rig
@@ -191,7 +216,7 @@ impl Rig {
         for clipped in &output.shapes {
             collect(&clipped.shape, clipped.clip_rect, &mut self.texts);
         }
-        self.primitives = self.ctx.tessellate(output.shapes, 1.0);
+        self.primitives = self.ctx.tessellate(output.shapes, output.pixels_per_point);
         self.textures.free(&output.textures_delta);
     }
 
@@ -291,9 +316,12 @@ impl Rig {
             clippy::cast_sign_loss,
             reason = "window sizes in whole pixels"
         )]
-        let (width, height) = (self.size.x as usize, self.size.y as usize);
+        let (width, height) = (
+            (self.size.x * self.scale) as usize,
+            (self.size.y * self.scale) as usize,
+        );
         let mut picture = raster::Picture::new(width, height);
-        picture.paint(&self.primitives, &self.textures, 1.0);
+        picture.paint(&self.primitives, &self.textures, self.scale);
         let file = std::io::BufWriter::new(std::fs::File::create(path)?);
         #[allow(clippy::cast_possible_truncation, reason = "window sizes are small")]
         let mut encoder = png::Encoder::new(file, width as u32, height as u32);
@@ -1291,6 +1319,7 @@ mod tests {
                 name: "mouse",
                 size: Vec2::new(width, height),
                 touch: false,
+                scale: DisplayScale::X100,
             };
             let mut rig = Rig::new(&variant);
             rig.ctx.enable_accesskit();

@@ -593,8 +593,10 @@ fn steps(gang: lambda_model::GangId, kick: lambda_model::ChannelId) -> [Step; 16
 }
 
 /// Every enabled control of a show's screens and popovers, top bar and
-/// name bar included, in touch mode at 1024 × 768 and 390 × 844, has none
-/// of the faults of [`faults`]. The places: the mixer with its layer rail,
+/// name bar included, in touch mode at 1024 × 768, 390 × 844, and 1600 × 900
+/// and 1280 × 720 (a 1080p screen at a display scale of 120 % and of
+/// 150 %), has none of the faults of [`faults`]. The places: the mixer with
+/// its layer rail,
 /// and with a typed level open (its Reset); the strip page with an EQ and
 /// with a compressor; Meters; the Patch list, matrix (with the Play and
 /// Rec groups) and routing; Scenes; the Recorder with files; Setup with
@@ -606,7 +608,12 @@ fn show_time_controls_are_touch_size_on_a_tablet_and_a_phone() {
     use lambda_protocol::Access;
     let mut found = Vec::new();
     let (mut remote, mut reset, mut picked) = (false, false, false);
-    for size in [Vec2::new(1024.0, 768.0), Vec2::new(390.0, 844.0)] {
+    for size in [
+        Vec2::new(1024.0, 768.0),
+        Vec2::new(390.0, 844.0),
+        Vec2::new(1600.0, 900.0),
+        Vec2::new(1280.0, 720.0),
+    ] {
         let fake = preamp_fake();
         let mut ui = Harness::new(&fake);
         ui.ctx.enable_accesskit();
@@ -679,6 +686,21 @@ fn show_time_controls_are_touch_size_on_a_tablet_and_a_phone() {
     assert!(reset, "the walk opened a typed level and its Reset");
     assert!(picked, "the walk tapped a cross point of the matrix");
     assert!(found.is_empty(), "{}", found.join("\n"));
+}
+
+/// Setup's display scale is the zoom of the whole UI: a pick of 150 % draws
+/// 1.5 screen pixels for each layout pixel, and the app has the choice for
+/// the program around it to keep.
+#[test]
+fn the_display_scale_of_setup_zooms_the_ui() {
+    let fake = preamp_fake();
+    let mut ui = Harness::new(&fake);
+    // Tall, so the foot of Setup's first column shows without a scroll.
+    ui.size = Vec2::new(1600.0, 2400.0);
+    ui.open(Screen::Setup);
+    ui.click_text("150 %");
+    assert_eq!(ui.app.display_scale(), lambda_ui::DisplayScale::X150);
+    assert!((ui.ctx.pixels_per_point() - 1.5).abs() < f32::EPSILON);
 }
 
 /// A touch popover is as tall as the window lets it be, not egui's first

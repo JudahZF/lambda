@@ -53,4 +53,4 @@ pub use mirror::{Mirror, Notice, Pending, Rejection};
 pub use network::{NetworkLink, NetworkState};
 pub use scope::ScopeGrid;
 pub use session::Session;
-pub use theme::{Density, TouchMode};
+pub use theme::{Density, DisplayScale, TouchMode};

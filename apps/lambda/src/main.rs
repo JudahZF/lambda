@@ -14,8 +14,8 @@ use lambda_host::server::{PairingCode, PairingPrompt, Server, ServerConfig};
 use lambda_host::{ClockStatus, InputStatus};
 use lambda_host::{Host, HostConfig, Paths, Settings};
 use lambda_ui::{
-    Connector, HostAction, HostNotice, HostState, LambdaApp, NoticeAction, NoticeLevel,
-    PairingAction, PairingRequest, Screen, TouchMode,
+    Connector, DisplayScale, HostAction, HostNotice, HostState, LambdaApp, NoticeAction,
+    NoticeLevel, PairingAction, PairingRequest, Screen, TouchMode,
     screens::personal::{groups_from_text, groups_text},
 };
 
@@ -158,6 +158,12 @@ fn run(options: cli::Options) -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .and_then(|word| TouchMode::from_word(word.trim()))
         .unwrap_or_default();
+    // The UI's display scale of this client, kept the same way.
+    let scale_file = host.paths().root().join("ui-display-scale");
+    let scale = std::fs::read_to_string(&scale_file)
+        .ok()
+        .and_then(|word| DisplayScale::from_word(word.trim()))
+        .unwrap_or_default();
     // The personal mix's groups of this client, kept the same way.
     let groups_file = host.paths().root().join("ui-send-groups");
     let groups = std::fs::read_to_string(&groups_file).unwrap_or_default();
@@ -176,6 +182,7 @@ fn run(options: cli::Options) -> Result<(), Box<dyn std::error::Error>> {
                 .with_connector(Box::new(connector))
                 .with_files(Box::new(DesktopFiles::new(creation.egui_ctx.clone())));
             ui.view_mut().touch = touch;
+            ui.view_mut().scale = scale;
             ui.view_mut().personal.groups = groups_from_text(&groups);
             if let Some(address) = options.remote {
                 let view = ui.view_mut();
@@ -192,6 +199,7 @@ fn run(options: cli::Options) -> Result<(), Box<dyn std::error::Error>> {
                 network_attached: false,
                 network: network_rx,
                 touch: (touch_file, touch),
+                scale: (scale_file, scale),
                 groups: (groups_file, groups),
             }))
         }),
@@ -228,6 +236,8 @@ struct DesktopApp {
     network: mpsc::Receiver<lambda_host::tunnel::TunnelControl>,
     /// The file of the UI's touch mode, and the mode that it holds.
     touch: (std::path::PathBuf, TouchMode),
+    /// The file of the UI's display scale, and the scale that it holds.
+    scale: (std::path::PathBuf, DisplayScale),
     /// The file of the personal mix's groups, and the text that it holds.
     groups: (std::path::PathBuf, String),
 }
@@ -263,6 +273,15 @@ impl eframe::App for DesktopApp {
             self.touch.1 = mode;
             if let Err(error) = std::fs::write(&self.touch.0, mode.word()) {
                 self.error = Some(format!("The touch mode was not saved: {error}"));
+            }
+        }
+        if let Some(scale) = (self.ui.as_ref())
+            .map(LambdaApp::display_scale)
+            .filter(|scale| *scale != self.scale.1)
+        {
+            self.scale.1 = scale;
+            if let Err(error) = std::fs::write(&self.scale.0, scale.word()) {
+                self.error = Some(format!("The display scale was not saved: {error}"));
             }
         }
         if let Some(groups) = (self.ui.as_ref())

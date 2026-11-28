@@ -347,6 +347,8 @@ pub struct View {
     pub soft_keys: SoftKeysView,
     /// The operator's touch mode (Setup).
     pub touch: theme::TouchMode,
+    /// The operator's display scale (Setup).
+    pub scale: theme::DisplayScale,
     /// The personal mix's groups, which stay on this client.
     pub personal: screens::personal::PersonalView,
     /// The warnings that the operator put away on the Mixer and the Strip
@@ -710,6 +712,7 @@ impl Default for View {
             spill: None,
             soft_keys: SoftKeysView::default(),
             touch: theme::TouchMode::Auto,
+            scale: theme::DisplayScale::default(),
             personal: screens::personal::PersonalView::default(),
             hidden_notices: Vec::new(),
             touched: false,
@@ -1173,6 +1176,12 @@ impl LambdaApp {
         self.view.touch
     }
 
+    /// The operator's display scale, for the program around the app to
+    /// keep for this client; it sets it back through [`Self::view_mut`].
+    pub fn display_scale(&self) -> theme::DisplayScale {
+        self.view.scale
+    }
+
     /// The personal mix's groups, for the program around the app to keep
     /// for this client (with [`screens::personal::groups_text`]); it sets
     /// them back through [`Self::view_mut`].
@@ -1214,6 +1223,8 @@ impl LambdaApp {
         // The sizes of this frame: a touch turns the automatic mode on.
         self.view.touched |= ui.input(egui::InputState::has_touch_screen);
         self.view.touch.density(self.view.touched).install(ui.ctx());
+        // The display scale is the zoom of the context, from the next frame.
+        ui.ctx().set_zoom_factor(self.view.scale.factor());
         let link = self.session.link_state();
         let failure = self.session.link_failure();
         let midi = self.session.take_midi();

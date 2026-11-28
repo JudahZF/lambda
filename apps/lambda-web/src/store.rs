@@ -1,7 +1,7 @@
 //! The browser's saved tokens, one per engine address, in `localStorage`.
 //! The browser checks the engine's certificate, so there is no pin here
-//! ("Web client" in `docs/remote-control.md`). Also the UI's touch mode of
-//! this browser, and the personal mix's groups.
+//! ("Web client" in `docs/remote-control.md`). Also the UI's touch mode and
+//! display scale of this browser, and the personal mix's groups.
 
 use std::fmt::Write;
 
@@ -12,6 +12,8 @@ const PREFIX: &str = "lambda-token:";
 /// The key of the touch mode. It has no token prefix, so [`saved`] does
 /// not list it.
 const TOUCH: &str = "lambda-ui:touch-mode";
+/// The key of the display scale, with no token prefix either.
+const SCALE: &str = "lambda-ui:display-scale";
 /// The key of the personal mix's groups, as
 /// `lambda_ui::screens::personal::groups_text` writes them.
 const GROUPS: &str = "lambda-ui:send-groups";
@@ -68,6 +70,20 @@ pub fn load_touch() -> Option<lambda_ui::TouchMode> {
 pub fn save_touch(mode: lambda_ui::TouchMode) {
     if let Some(storage) = storage() {
         let _ = storage.set_item(TOUCH, mode.word());
+    }
+}
+
+/// The saved display scale of the UI, if any.
+pub fn load_scale() -> Option<lambda_ui::DisplayScale> {
+    let word = storage()?.get_item(SCALE).ok()??;
+    lambda_ui::DisplayScale::from_word(&word)
+}
+
+/// Saves the display scale of the UI. A browser with no storage keeps it
+/// for this page only.
+pub fn save_scale(scale: lambda_ui::DisplayScale) {
+    if let Some(storage) = storage() {
+        let _ = storage.set_item(SCALE, scale.word());
     }
 }
 

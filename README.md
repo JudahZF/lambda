@@ -311,8 +311,9 @@ recorder that records) and rasterises egui's triangles itself. It writes
 each picture (the mixer, a mix, a spill, the strip page, the meters, Patch,
 Routing, Scenes, the Recorder, Setup, every popover, pairing, Connect, the
 lock, a refused typed value and the recovery banner) for a mouse at
-1600 × 1000 and 1280 × 800, a touch tablet at 1024 × 768 and a phone at
-390 × 844: `nix develop -c cargo run --release -p lambda-screens -- [OUT_DIR]
+1600 × 1000 and 1280 × 800, a touch tablet at 1024 × 768, a phone at
+390 × 844 and a 1080p touch screen at a display scale of 120 % and of
+150 %: `nix develop -c cargo run --release -p lambda-screens -- [OUT_DIR]
 [FILTER]` (default `target/screens`; FILTER keeps the pictures or variants
 whose name holds it). Do not commit the pictures.
 

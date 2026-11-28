@@ -579,6 +579,7 @@ fn section_body(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, section: Section) {
             vm(ui, cx);
             remote::list(ui, cx, show);
             touch_mode(ui, cx);
+            display_scale(ui, cx);
         }
         Section::Show => {
             running_show(ui, cx, show);
@@ -621,6 +622,26 @@ fn touch_mode(ui: &mut Ui, cx: &mut Cx<'_>) {
         "Mouse sizes. Auto turns touch sizes on at the first touch."
     };
     note(ui, now, Token::Dim);
+}
+
+/// The display scale of this client (`docs/ui-design.md` §2.1): the whole
+/// UI, text and controls, larger. The program around the app keeps the
+/// choice.
+fn display_scale(ui: &mut Ui, cx: &mut Cx<'_>) {
+    use crate::theme::DisplayScale;
+    section(ui, "Display scale");
+    let labels = DisplayScale::ALL.map(DisplayScale::word);
+    let at = DisplayScale::ALL
+        .iter()
+        .position(|scale| *scale == cx.view.scale);
+    if let Some(index) = crate::theme::widgets::choice(ui, &labels, at, true) {
+        cx.view.scale = DisplayScale::ALL[index];
+    }
+    note(
+        ui,
+        "Makes the text and every control larger on this screen.",
+        Token::Dim,
+    );
 }
 
 /// Binds the MIDI message that came while learn waits.

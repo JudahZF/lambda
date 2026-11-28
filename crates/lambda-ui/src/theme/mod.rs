@@ -204,6 +204,56 @@ impl TouchMode {
     }
 }
 
+/// The operator's choice of display scale, in Setup: how large the whole UI
+/// draws on this client, text and controls together (`docs/ui-design.md`
+/// §2.1, "Display scale"). The layout has the window's size divided by the
+/// scale. The steps suit a 1920 × 1080 screen: 120 % lays out as
+/// 1600 × 900, the widest that keeps 12 touch columns on one page, and
+/// 150 % as 1280 × 720, which keeps 8. The program around the app keeps the
+/// choice for this client ([`crate::LambdaApp::display_scale`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DisplayScale {
+    /// One layout pixel is one pixel of the system.
+    #[default]
+    X100,
+    /// 120 %.
+    X120,
+    /// 150 %.
+    X150,
+    /// 200 %.
+    X200,
+}
+
+impl DisplayScale {
+    /// Every scale, in the order of the Setup switches.
+    pub const ALL: [Self; 4] = [Self::X100, Self::X120, Self::X150, Self::X200];
+
+    /// The zoom of the egui context: system pixels per layout pixel.
+    pub const fn factor(self) -> f32 {
+        match self {
+            Self::X100 => 1.0,
+            Self::X120 => 1.2,
+            Self::X150 => 1.5,
+            Self::X200 => 2.0,
+        }
+    }
+
+    /// The word that Setup shows, and the word that a client stores.
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::X100 => "100 %",
+            Self::X120 => "120 %",
+            Self::X150 => "150 %",
+            Self::X200 => "200 %",
+        }
+    }
+
+    /// The scale that `word` names ([`Self::word`]).
+    pub fn from_word(word: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|scale| scale.word() == word)
+    }
+}
+
 impl Density {
     /// The egui memory key of the density of the frame.
     fn key() -> egui::Id {
@@ -351,7 +401,8 @@ pub fn shadow() -> egui::Shadow {
     }
 }
 
-/// Installs Inter, IBM Plex Mono and the token-driven egui style.
+/// Installs Inter, IBM Plex Mono and the token-driven egui style, and turns
+/// egui's zoom keys off ([`DisplayScale`]).
 pub fn install(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     for (name, bytes) in [
@@ -384,6 +435,9 @@ pub fn install(ctx: &egui::Context) {
     );
     ctx.set_fonts(fonts);
     ctx.all_styles_mut(style);
+    // The display scale of Setup is the one zoom: egui's own zoom keys
+    // would change it for a frame, and nothing would keep their value.
+    ctx.options_mut(|options| options.zoom_with_keyboard = false);
 }
 
 fn style(style: &mut egui::Style) {

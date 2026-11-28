@@ -221,6 +221,28 @@ them; On and Off fix it. The choice is kept for the client: the desktop
 app in `ui-touch-mode` in its data directory, the web client in the
 browser's `localStorage`. With a mouse and no touch, nothing changes.
 
+The display scale (`DisplayScale`, Setup, first column, "Display scale"):
+100 % (the default), 120 %, 150 % or 200 %. It is the zoom of the egui
+context, so the text and every control grow together, and the layout has
+the window's size divided by the scale. It does not change the touch mode:
+the touch mode sets which controls take a finger, the scale sets how large
+a layout pixel is on the screen. Every size in this document is in layout
+pixels. The steps suit a 1920 × 1080 touch screen, where 44 px buttons at
+100 % are small:
+
+| Scale | Layout | Buttons and tabs | The mixer in touch mode |
+| --- | --- | --- | --- |
+| 100 % | 1920 × 1080 | 44 screen px | 12 columns on one page |
+| 120 % | 1600 × 900 | 53 screen px | 12 columns on one page: the widest scale that keeps them |
+| 150 % | 1280 × 720 | 66 screen px | 8 columns on one page; 12 columns page 6 and 6 |
+
+200 % is for a screen with more pixels (2560 × 1440 lays out as
+1280 × 720). The choice is kept as the touch mode is: the desktop app in
+`ui-display-scale` in its data directory, the web client in the browser's
+`localStorage`. egui's own zoom keys (Ctrl with +, - or 0) are off, so the
+scale of Setup is the one zoom of the UI. A streamed plug-in editor keeps
+whole screen pixels at every scale (§5, the plug-in card).
+
 ## 3. Frame
 
 Top bar, left to right: `λ Lambda`, the show name with its channel and bus
