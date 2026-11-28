@@ -136,8 +136,9 @@ Touch sizes:
   the engine or of the host program); a View client gets them with no
   action.
 - The phone's layer row: the layers in a strip that scrolls sideways (each
-  button at least 44 px), then Main and Cue, which jump to the page that
-  holds them, and "+ Add…".
+  button at least 44 px), then Main (the first strip of the main section,
+  by its number when it is not a main bus) and Cue (when the section holds
+  it), which jump to the page that holds them, and "+ Add…".
 - In touch mode the strip page shows the used insert blocks, the first
   free one and the selected one, as the mixer folds its slots, with gaps
   that keep the touch areas of IN and the menu button apart; the mix
@@ -725,8 +726,23 @@ same transaction, so the other layers stay as they showed.
 
 The layer's columns share the width between the rail and the main section,
 so a layer never scrolls. Columns past a layer's strips are empty and
-dashed. The main buses and the cue column stay at the right, after a
-divider; a layer may also hold a main bus.
+dashed. The main section stays at the right, after a divider; a layer may
+also hold a main bus.
+
+**Main section.** By default it holds every main bus, then the cue
+column. The operator can set it: in edit mode a click on a main section
+name tile opens its picker (`Main column 2`). It lists Mixed bus, Cue,
+and every channel and bus. A pick that another column holds moves here
+(the two columns swap). "Add column after" opens the same picker for a
+new column after this one, up to four columns. "Remove column" removes
+this one; the section keeps at least one. "Automatic" goes back to the
+default. The section is show state (`Layers::main`, one `SetMainColumns`
+edit), so every surface shows it. A removed strip leaves it.
+
+A Mixed bus column shows the bus of the active mix (§4.1): its master
+pan, fader and Mute. With no mix, or a channel mix, it shows the first
+main bus. A strip shows once in the section: when two columns name it,
+the second one does not show.
 
 **Narrow windows** (`mixer::layout`; the name bar and the soft key bar
 use the same layout, so the tiles line up). A layer column is at least
@@ -735,9 +751,9 @@ breakpoints follow from the width:
 
 1. The layer's columns fit beside the whole main section: the layout
    above (a 1600 px desktop, every layer size).
-2. Else the main section folds to the first main bus and the cue column;
-   the other main buses page after the layer's columns (a 1024 px
-   tablet).
+2. Else the main section folds to its first and last columns (by
+   default the first main bus and the cue column); its other columns page
+   after the layer's columns (a 1024 px tablet).
 3. Else, when even that leaves room for fewer than two columns, nothing
    is pinned: the layer's columns, the main buses and the cue column all
    page (a phone in portrait, 390 px: two columns of about 135 px).

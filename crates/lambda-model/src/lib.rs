@@ -84,7 +84,10 @@ pub use id::{
     LayerId, ListCueId, MuteGroupId, ObjectRef, PreampId, RendererId, SceneId, ShowId, SoftKeyId,
     StreamId, StripRef, TemplateId,
 };
-pub use layer::{Layer, LayerItem, LayerSize, Layers, MAX_LAYER_COLUMNS, MAX_LAYERS};
+pub use layer::{
+    Layer, LayerItem, LayerSize, Layers, MAX_LAYER_COLUMNS, MAX_LAYERS, MAX_MAIN_COLUMNS,
+    MainColumn,
+};
 pub use loudness::{
     LOUDNESS_TARGET_LUFS, Loudness, LoudnessMarks, LoudnessTap, MAX_LOUDNESS_TAPS, MeterTap,
     TRUE_PEAK_LIMIT_DB,

@@ -1,7 +1,8 @@
 //! The mixer: one layer of strips, chosen on the layer rail at the left,
-//! and the main section (Add bus, the main buses and the cue bus) at the
-//! right. When the show has no bus, or no bus feeds an output, a state over
-//! the strips says so and offers the one action that fixes it.
+//! and the main section at the right: every main bus and the cue column,
+//! or the operator's own columns ([`main_columns`]). When the show has no
+//! bus, or no bus feeds an output, a state over the strips says so and
+//! offers the one action that fixes it.
 //!
 //! As on a console, the operator makes layers and puts any strip on any of
 //! their columns. The show keeps them ([`lambda_model::Layers`]). A
@@ -27,8 +28,8 @@
 use egui::{Align2, Color32, Id, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use lambda_model::{
     Bus, BusPreset, CueBus, CueId, CueParam, CueSource, DcaId, Edit, GroupRef, LayerId, LayerItem,
-    LayerSize, MAX_DCAS, MAX_LAYERS, MAX_MUTE_GROUPS, OutputSource, ParamRef, ParamValue, Show,
-    Solo, SoloMode, Strip, StripRef,
+    LayerSize, MAX_DCAS, MAX_LAYERS, MAX_MUTE_GROUPS, MainColumn, OutputSource, ParamRef,
+    ParamValue, Show, Solo, SoloMode, Strip, StripRef,
 };
 use lambda_protocol::Request;
 
@@ -292,8 +293,10 @@ pub fn shown_order(show: &Show, view: &View) -> Vec<LayerItem> {
     let mut order: Vec<LayerItem> = current(show, view)
         .map(|layer| layer.columns.into_iter().flatten().collect())
         .unwrap_or_default();
-    for (strip, _) in mains(show) {
-        if !order.contains(&strip.into()) {
+    for (_, place) in pinned(show, view.mix) {
+        if let Place::Main(strip) = place
+            && !order.contains(&strip.into())
+        {
             order.push(strip.into());
         }
     }
@@ -357,6 +360,42 @@ pub fn mains(show: &Show) -> Vec<(StripRef, String)> {
         .collect()
 }
 
+/// The columns of the main section: the operator's own, or, while the
+/// show has none, every main bus and then the cue column.
+pub fn main_columns(show: &Show) -> Vec<MainColumn> {
+    show.layers.main.clone().unwrap_or_else(|| {
+        (mains(show).into_iter())
+            .map(|(strip, _)| strip.into())
+            .chain([MainColumn::Cue])
+            .collect()
+    })
+}
+
+/// The columns of the main section that show, left to right: each one's
+/// index in [`main_columns`] and its place. A Mix column shows the bus of
+/// the active mix `mix`, or the first main bus without a bus mix, and
+/// nothing when neither exists. A strip shows once, at its first column.
+pub fn pinned(show: &Show, mix: Option<StripRef>) -> Vec<(usize, Place)> {
+    let mut shown: Vec<(usize, Place)> = Vec::new();
+    for (index, column) in main_columns(show).into_iter().enumerate() {
+        let place = match column {
+            MainColumn::Cue => Some(Place::Cue),
+            MainColumn::Mix => match mix {
+                Some(StripRef::Bus(bus)) => Some(StripRef::Bus(bus)),
+                _ => mains(show).first().map(|(strip, _)| *strip),
+            }
+            .map(Place::Main),
+            MainColumn::Channel(_) | MainColumn::Bus(_) => column.strip().map(Place::Main),
+        };
+        if let Some(place) = place
+            && !shown.iter().any(|(_, seen)| *seen == place)
+        {
+            shown.push((index, place));
+        }
+    }
+    shown
+}
+
 /// The operator number of a strip: `01`, `B1` or `M1`.
 pub fn strip_label(show: &Show, strip: StripRef) -> String {
     [StripGroup::Channels, StripGroup::Buses]
@@ -401,7 +440,7 @@ pub const fn min_column(density: Density) -> f32 {
 pub enum Place {
     /// Column `index` of the shown layer.
     Layer(usize),
-    /// A main bus of the main section.
+    /// A strip of the main section.
     Main(StripRef),
     /// The cue column.
     Cue,
@@ -410,12 +449,13 @@ pub enum Place {
 /// The places of the mixer's parts in a rectangle: the same for the mixer,
 /// the name bar and the soft key bar, so their columns line up.
 ///
-/// The main section (the main buses, then the cue column, each
-/// [`STRIP_WIDTH`]) is pinned at the right while the layer's columns fit
-/// beside it at [`min_column`] or wider. Else it folds to the first main and
-/// the cue, and the other mains page with the layer; when even that leaves
-/// room for fewer than two columns, nothing is pinned and every column
-/// pages. Columns that do not fit show page by page, as many on each page.
+/// The main section ([`pinned`], each column [`STRIP_WIDTH`]) is pinned
+/// at the right while the layer's columns fit beside it at [`min_column`]
+/// or wider. Else it folds to its first and last columns (by default the
+/// first main and the cue), and the others page with the layer; when even
+/// that leaves room for fewer than two columns, nothing is pinned and every
+/// column pages. Columns that do not fit show page by page, as many on
+/// each page.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layout {
     /// The layer rail.
@@ -457,15 +497,16 @@ impl Layout {
     }
 }
 
-/// The [`Layout`] of `show` in `rect` at page `page` (the last one when
-/// there are fewer) and `density`.
+/// The [`Layout`] of `show` in `rect` at the view's page (the last one
+/// when there are fewer) and `density`. The view's mix picks what a Mix
+/// column of the main section shows.
 #[allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     reason = "a few dozen columns"
 )]
-pub fn layout(rect: Rect, show: &Show, page: usize, density: Density) -> Layout {
+pub fn layout(rect: Rect, show: &Show, view: &View, density: Density) -> Layout {
     // A phone has no rail: a row of layer buttons over the columns
     // ([`layer_row`]) gives its width to the strips.
     let (rail, body) = if rect.width() < PHONE {
@@ -478,7 +519,6 @@ pub fn layout(rect: Rect, show: &Show, page: usize, density: Density) -> Layout 
         let body = Rect::from_min_max(Pos2::new(rail.right() + space::S12, rect.top()), rect.max);
         (rail, body)
     };
-    let mains: Vec<StripRef> = mains(show).into_iter().map(|(strip, _)| strip).collect();
     let size = show.layers.size.columns();
     let min = min_column(density);
     let fit = |width: f32| ((width + space::S6) / (min + space::S6)).max(0.0).floor() as usize;
@@ -487,11 +527,16 @@ pub fn layout(rect: Rect, show: &Show, page: usize, density: Density) -> Layout 
         0 => 0.0,
         count => count as f32 * (STRIP_WIDTH + space::S6) - space::S6 + space::S6 * 2.0 + HAIRLINE,
     };
-    let main_places = mains.iter().map(|strip| Place::Main(*strip));
-    let all: Vec<Place> = main_places.clone().chain([Place::Cue]).collect();
-    let folded: Vec<Place> = main_places.clone().take(1).chain([Place::Cue]).collect();
-    let pinned = if fit(body.width() - tail(all.len())) >= size {
-        all
+    let all: Vec<Place> = pinned(show, view.mix)
+        .into_iter()
+        .map(|(_, place)| place)
+        .collect();
+    let folded: Vec<Place> = match all.as_slice() {
+        [first, .., last] => vec![*first, *last],
+        few => few.to_vec(),
+    };
+    let kept = if fit(body.width() - tail(all.len())) >= size {
+        all.clone()
     } else if fit(body.width() - tail(folded.len())) >= 2 {
         folded
     } else {
@@ -499,20 +544,16 @@ pub fn layout(rect: Rect, show: &Show, page: usize, density: Density) -> Layout 
     };
     let paged: Vec<Place> = (0..size)
         .map(Place::Layer)
-        .chain(
-            main_places
-                .chain([Place::Cue])
-                .filter(|place| !pinned.contains(place)),
-        )
+        .chain(all.into_iter().filter(|place| !kept.contains(place)))
         .collect();
     let paged_rect = Rect::from_min_max(
         body.min,
-        Pos2::new(body.right() - tail(pinned.len()), body.bottom()),
+        Pos2::new(body.right() - tail(kept.len()), body.bottom()),
     );
-    let pinned_rect = (!pinned.is_empty()).then(|| {
+    let pinned_rect = (!kept.is_empty()).then(|| {
         Rect::from_min_max(
             Pos2::new(
-                body.right() - tail(pinned.len()) + space::S6 * 2.0 + HAIRLINE,
+                body.right() - tail(kept.len()) + space::S6 * 2.0 + HAIRLINE,
                 body.top(),
             ),
             body.max,
@@ -520,7 +561,7 @@ pub fn layout(rect: Rect, show: &Show, page: usize, density: Density) -> Layout 
     });
     let page_count = paged.len().div_ceil(fit(paged_rect.width()).max(1)).max(1);
     let per = paged.len().div_ceil(page_count).max(1);
-    let page = page.min(page_count - 1);
+    let page = view.page.min(page_count - 1);
     let width = (paged_rect.width() - space::S6 * (per as f32 - 1.0)) / per as f32;
     let first = page * per;
     let shown = paged.len().saturating_sub(first).min(per);
@@ -535,7 +576,7 @@ pub fn layout(rect: Rect, show: &Show, page: usize, density: Density) -> Layout 
         })
         .collect();
     if let Some(pinned_rect) = pinned_rect {
-        columns.extend(pinned.iter().enumerate().map(|(at, place)| {
+        columns.extend(kept.iter().enumerate().map(|(at, place)| {
             let left = pinned_rect.left() + at as f32 * (STRIP_WIDTH + space::S6);
             let rect = Rect::from_min_size(
                 Pos2::new(left, pinned_rect.top()),
@@ -582,7 +623,7 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
     let full = ui.available_rect_before_wrap();
     ui.allocate_rect(full, Sense::hover());
     crate::screens::strip::decide_fold(ui.ctx());
-    let layout = layout(area(full), show, cx.view.page, Density::of(ui.ctx()));
+    let layout = layout(area(full), show, cx.view, Density::of(ui.ctx()));
     cx.view.page = layout.page;
     if let (Some(x), Some(main)) = (layout.divider(), layout.main) {
         ui.painter()
@@ -1094,21 +1135,29 @@ fn rail(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, layout: &Layout) {
 
 /// On a phone, one row at the top of `strips` in place of the rail: the
 /// layers as buttons in a strip that scrolls sideways (each at least a
-/// finger wide), then Main and Cue, which jump to the page that holds them
-/// (lit while it shows), and "+ Add…". A spill lights no layer, and a tap
+/// finger wide), then Main (the first strip of the main section, by its
+/// number when it is not a main bus) and Cue, which jump to the page that
+/// holds them (lit while it shows), and "+ Add…". A spill lights no layer, and a tap
 /// on one ends it. Returns the rectangle left for the columns. Layer
 /// editing and the layer size are on a wider screen.
 fn layer_row(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strips: Rect, layout: &Layout) -> Rect {
     let height = Density::of(ui.ctx()).row();
     let row = Rect::from_min_size(strips.min, Vec2::new(strips.width(), height));
     // The jumps and the menu at the right, then the layers in what is left.
-    let mains = mains(show);
-    let jumps: Vec<(Place, &str)> = (mains
-        .first()
-        .map(|(strip, _)| (Place::Main(*strip), "Main")))
-    .into_iter()
-    .chain([(Place::Cue, "Cue")])
-    .collect();
+    let shown = pinned(show, cx.view.mix);
+    let first = shown.iter().find_map(|(_, place)| match place {
+        Place::Main(strip) => Some(*strip),
+        _ => None,
+    });
+    let main = first.map(|strip| match strip {
+        StripRef::Bus(_) if mains(show).iter().any(|(main, _)| *main == strip) => "Main".to_owned(),
+        strip => strip_label(show, strip),
+    });
+    let cue = shown.iter().any(|(_, place)| *place == Place::Cue);
+    let jumps: Vec<(Place, String)> = (first.map(Place::Main).zip(main))
+        .into_iter()
+        .chain(cue.then(|| (Place::Cue, "Cue".to_owned())))
+        .collect();
     let mut right = row.right();
     let add = Rect::from_min_max(
         Pos2::new(right - 64.0, row.top()),
@@ -1127,8 +1176,8 @@ fn layer_row(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strips: Rect, layout: &L
         let response = toggle_at(
             ui,
             rect,
-            Id::new(("jump", label)),
-            label,
+            Id::new(("jump", label.as_str())),
+            &label,
             at.is_some() || on,
             on,
             Token::Info,
@@ -1820,9 +1869,12 @@ fn idle_source(
 
 #[cfg(test)]
 mod tests {
-    use lambda_model::{ClockSource, SampleRate, Show, ShowId, Starter};
+    use lambda_model::{
+        BusPreset, ClockSource, Edit, MainColumn, SampleRate, Show, ShowId, Starter, StripRef,
+    };
 
-    use super::{NoSound, letter};
+    use super::{NoSound, Place, letter, main_columns, pinned};
+    use crate::edits::{pick_main_column, remove_main_column};
 
     fn starter(starter: Starter, outputs: u16) -> Show {
         let mut show = Show::new(
@@ -1850,6 +1902,90 @@ mod tests {
             NoSound::of(&starter(Starter::MainOnly, 1)),
             Some(NoSound::NoOutput)
         );
+    }
+
+    /// The main bus and an aux of a front-of-house show.
+    fn main_and_aux(show: &Show) -> (StripRef, StripRef) {
+        let of = |preset| {
+            (show.buses.iter())
+                .find(|bus| bus.preset == preset)
+                .map(|bus| StripRef::Bus(bus.id))
+                .expect("the starter has the bus")
+        };
+        (of(BusPreset::Main), of(BusPreset::Aux))
+    }
+
+    /// A Mix column shows the bus of a bus mix, and Main 1 with no mix or
+    /// a channel mix. A strip that two columns name shows once, so the
+    /// mixer never draws one strip's fader twice.
+    #[test]
+    fn mix_column_follows_the_bus_mix() {
+        let mut show = starter(Starter::FrontOfHouse, 2);
+        let (main, aux) = main_and_aux(&show);
+        let channel = StripRef::Channel(show.channels[0].id);
+        show.apply(&[Edit::SetMainColumns(Some(vec![
+            MainColumn::Mix,
+            MainColumn::from(main),
+            MainColumn::Cue,
+        ]))])
+        .unwrap();
+        assert_eq!(
+            pinned(&show, Some(aux)),
+            [
+                (0, Place::Main(aux)),
+                (1, Place::Main(main)),
+                (2, Place::Cue)
+            ]
+        );
+        for mix in [None, Some(channel)] {
+            assert_eq!(
+                pinned(&show, mix),
+                [(0, Place::Main(main)), (2, Place::Cue)],
+                "{mix:?}"
+            );
+        }
+    }
+
+    /// A pick on a column takes a column that another one holds by a swap,
+    /// so no column repeats; Add puts a new column after this one, up to
+    /// four; the last column cannot go.
+    #[test]
+    fn main_column_picks_keep_each_column_once() {
+        fn apply(show: &mut Show, edit: impl FnOnce(&Show) -> Option<Edit>) {
+            let edit = edit(show).expect("a change");
+            show.apply(&[edit]).unwrap();
+        }
+        let mut show = starter(Starter::FrontOfHouse, 2);
+        let (main, aux) = main_and_aux(&show);
+        let (main, aux) = (MainColumn::from(main), MainColumn::from(aux));
+        let channel = MainColumn::Channel(show.channels[0].id);
+        assert_eq!(main_columns(&show), [main, MainColumn::Cue]);
+        apply(&mut show, |show| {
+            pick_main_column(show, 0, MainColumn::Cue, false)
+        });
+        assert_eq!(main_columns(&show), [MainColumn::Cue, main]);
+        apply(&mut show, |show| {
+            pick_main_column(show, 0, MainColumn::Mix, true)
+        });
+        apply(&mut show, |show| pick_main_column(show, 2, aux, true));
+        assert_eq!(
+            main_columns(&show),
+            [MainColumn::Cue, MainColumn::Mix, main, aux]
+        );
+        assert_eq!(pick_main_column(&show, 0, channel, true), None);
+        assert_eq!(pick_main_column(&show, 1, MainColumn::Mix, false), None);
+        apply(&mut show, |show| {
+            pick_main_column(show, 3, MainColumn::Cue, true)
+        });
+        assert_eq!(
+            main_columns(&show),
+            [MainColumn::Mix, main, aux, MainColumn::Cue]
+        );
+        for _ in 0..3 {
+            apply(&mut show, |show| remove_main_column(show, 0));
+        }
+        assert_eq!(main_columns(&show), [MainColumn::Cue]);
+        assert_eq!(remove_main_column(&show, 0), None);
     }
 
     /// Layer letters run `A` to `Z`, then go on as `AA`, `AB`, so a show

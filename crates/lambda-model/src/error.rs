@@ -579,4 +579,9 @@ pub enum ModelError {
     #[error("the OSC targets are too many or their names repeat")]
     #[n(161)]
     OscTargets,
+    /// The main section has no column, more than
+    /// [`crate::MAX_MAIN_COLUMNS`], or one column twice.
+    #[error("the main section has no column, too many, or one twice")]
+    #[n(162)]
+    MainColumns,
 }

@@ -14,15 +14,16 @@ use lambda_dsp::FxFamily;
 use lambda_model::{
     AES67_CHANNELS, Aes67Send, Bus, BusFormat, BusId, BusParam, BusPreset, BusProfile, BusSend,
     Channel, ChannelId, ChannelParam, ChannelTemplate, CueId, Dca, DcaId, Edit, FxId, FxInstance,
-    FxKind, GroupSet, InputPatch, InsertSlot, IoChannel, Layer, LayerId, LayerItem, MidiAction,
-    MidiBinding, MidiChannel, MidiMap, MidiMessage, MidiPattern, ModelError, MulticastGroup,
-    MuteGroup, MuteGroupId, OutputPatch, OutputSource, PacketTime, ParamRef, ParamSet, ParamValue,
-    PluginRef, PresetFx, PresetInput, PresetLabel, RecallScope, STANDARD_TEMPLATE, SceneId,
-    ScopeRule, SendParam, Show, Solo, SoloMode, SourceSide, StreamId, StripPreset, StripRef,
-    StripSet, Tap, TemplateFx, TemplateId, U7, ValueSpec, Width, format_channels, range,
+    FxKind, GroupSet, InputPatch, InsertSlot, IoChannel, Layer, LayerId, LayerItem,
+    MAX_MAIN_COLUMNS, MainColumn, MidiAction, MidiBinding, MidiChannel, MidiMap, MidiMessage,
+    MidiPattern, ModelError, MulticastGroup, MuteGroup, MuteGroupId, OutputPatch, OutputSource,
+    PacketTime, ParamRef, ParamSet, ParamValue, PluginRef, PresetFx, PresetInput, PresetLabel,
+    RecallScope, STANDARD_TEMPLATE, SceneId, ScopeRule, SendParam, Show, Solo, SoloMode,
+    SourceSide, StreamId, StripPreset, StripRef, StripSet, Tap, TemplateFx, TemplateId, U7,
+    ValueSpec, Width, format_channels, range,
 };
 
-use crate::screens::mixer::automatic_layers;
+use crate::screens::mixer::{automatic_layers, main_columns};
 use crate::screens::patch::{Port, covers, io_label, source_format, starts};
 use crate::screens::strip::{Base, base_param};
 
@@ -858,6 +859,48 @@ pub fn assign_column(
     trim(&mut layer.columns);
     edits.push(Edit::PutLayer(layer.clone()));
     Some(edits)
+}
+
+/// The edit that puts `pick` on column `column` of the main section, or,
+/// with `add`, on a new column after it. A pick that another column holds
+/// moves: it swaps with this column, or, with `add`, leaves its old place.
+/// `None` when nothing changes, or when `add` needs a column that a full
+/// section does not have.
+pub fn pick_main_column(show: &Show, column: usize, pick: MainColumn, add: bool) -> Option<Edit> {
+    let before = main_columns(show);
+    let mut columns = before.clone();
+    let held = columns.iter().position(|held| *held == pick);
+    if add {
+        let mut at = (column + 1).min(columns.len());
+        match held {
+            Some(from) => {
+                columns.remove(from);
+                if from < at {
+                    at -= 1;
+                }
+            }
+            None if columns.len() >= MAX_MAIN_COLUMNS => return None,
+            None => {}
+        }
+        columns.insert(at, pick);
+    } else {
+        match held {
+            Some(from) => columns.swap(from, column),
+            None => *columns.get_mut(column)? = pick,
+        }
+    }
+    (columns != before).then_some(Edit::SetMainColumns(Some(columns)))
+}
+
+/// The edit that removes column `column` of the main section. `None` for
+/// its last column: the section keeps at least one.
+pub fn remove_main_column(show: &Show, column: usize) -> Option<Edit> {
+    let mut columns = main_columns(show);
+    if columns.len() < 2 || column >= columns.len() {
+        return None;
+    }
+    columns.remove(column);
+    Some(Edit::SetMainColumns(Some(columns)))
 }
 
 /// The edits that move the strip in column `from` of layer `index` to

@@ -15,12 +15,12 @@ use lambda_model::{
     Aes67, Bus, BusId, BusParam, BusPreset, BusProfile, BusSend, Change, Channel, ChannelId,
     ChannelParam, ClockSource, CueId, CueSource, Edit, FxId, FxInstance, FxKind, GroupSet,
     InsertSlot, IoChannel, Layer, LayerId, LayerItem, LayerSize, Layers, LoadError,
-    MAX_LATENCY_RESERVE, MAX_LAYER_COLUMNS, MAX_LAYERS, MAX_PLUGIN_STATE_BYTES, MAX_TEXT_BYTES,
-    MidiAction, ModelError, ObjectRef, OutputPatch, OutputSource, PacketTime, ParamGroup, ParamId,
-    ParamKind, ParamRef, ParamSet, ParamValue, PluginParamId, PluginRef, Ramp, RecallScope,
-    ReceiveDelay, STANDARD_TEMPLATE, SampleRate, SceneId, ScopeRule, SendParam, Setting, Show,
-    ShowId, Solo, SourceSide, Starter, StreamId, StripRef, StripSet, Tap, TemplateFx, Width,
-    load_show,
+    MAX_LATENCY_RESERVE, MAX_LAYER_COLUMNS, MAX_LAYERS, MAX_MAIN_COLUMNS, MAX_PLUGIN_STATE_BYTES,
+    MAX_TEXT_BYTES, MainColumn, MidiAction, ModelError, ObjectRef, OutputPatch, OutputSource,
+    PacketTime, ParamGroup, ParamId, ParamKind, ParamRef, ParamSet, ParamValue, PluginParamId,
+    PluginRef, Ramp, RecallScope, ReceiveDelay, STANDARD_TEMPLATE, SampleRate, SceneId, ScopeRule,
+    SendParam, Setting, Show, ShowId, Solo, SourceSide, Starter, StreamId, StripRef, StripSet, Tap,
+    TemplateFx, Width, load_show,
 };
 use uuid::Uuid;
 
@@ -138,12 +138,30 @@ fn layer_edits_and_strip_removal() {
     );
 }
 
+/// A removed strip leaves the main section, and a main section left with
+/// no column is automatic again, so a show never holds an empty one.
+#[test]
+fn main_section_loses_removed_strips() {
+    let mut show = example_show();
+    show.apply(&[Edit::SetMainColumns(Some(vec![
+        MainColumn::Channel(KICK),
+        MainColumn::Mix,
+    ]))])
+    .unwrap();
+    show.apply(&[Edit::RemoveChannel(KICK)]).unwrap();
+    assert_eq!(show.layers.main, Some(vec![MainColumn::Mix]));
+    show.apply(&[Edit::SetMainColumns(Some(vec![MainColumn::Channel(VOX)]))])
+        .unwrap();
+    show.apply(&[Edit::RemoveChannel(VOX)]).unwrap();
+    assert_eq!(show.layers.main, None);
+}
+
 /// Each invalid set of layers fails validation with the error that names
 /// its fault.
 #[test]
 fn layer_validation_names_each_fault() {
     let missing = ChannelId(Uuid::from_u128(0x99));
-    let cases: [(&str, Mutation, ModelError); 3] = [
+    let cases: [(&str, Mutation, ModelError); 7] = [
         (
             "a column with a missing strip",
             Box::new(move |s| s.layers.layers[0].columns[1] = Some(LayerItem::Channel(missing))),
@@ -175,6 +193,38 @@ fn layer_validation_names_each_fault() {
                     .collect();
             }),
             ModelError::TooManyLayers(65),
+        ),
+        (
+            "an empty main section",
+            Box::new(|s| s.layers.main = Some(Vec::new())),
+            ModelError::MainColumns,
+        ),
+        (
+            "more main section columns than the most",
+            Box::new(|s| {
+                let main = vec![
+                    MainColumn::Channel(KICK),
+                    MainColumn::Channel(VOX),
+                    MainColumn::Bus(MAIN),
+                    MainColumn::Bus(MON),
+                    MainColumn::Cue,
+                ];
+                assert_eq!(main.len(), MAX_MAIN_COLUMNS + 1);
+                s.layers.main = Some(main);
+            }),
+            ModelError::MainColumns,
+        ),
+        (
+            "a main section column twice",
+            Box::new(|s| s.layers.main = Some(vec![MainColumn::Cue; 2])),
+            ModelError::MainColumns,
+        ),
+        (
+            "a main section column with a missing strip",
+            Box::new(move |s| {
+                s.layers.main = Some(vec![MainColumn::Channel(missing)]);
+            }),
+            ModelError::NotFound(ObjectRef::Channel(missing)),
         ),
     ];
     for (what, mutate, error) in cases {

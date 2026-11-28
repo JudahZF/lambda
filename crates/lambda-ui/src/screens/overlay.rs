@@ -11,8 +11,9 @@ use lambda_dsp::FxFamily;
 use lambda_model::{
     AES67_CHANNELS, Aes67Receive, BusFormat, BusId, BusPreset, BusProfile, BusSend, ChannelId,
     CueSource, DirectTap, Edit, FxKind, GroupRef, InputPatch, InsertSlot, IoChannel, LayerItem,
-    MAX_DCAS, MAX_LAYERS, MAX_MUTE_GROUPS, MAX_STREAM_CHANNELS, OutputPatch, OutputSource,
-    PacketTime, Show, SourceSide, StreamId, Strip, StripRef, Width, channel_count, format_channels,
+    MAX_DCAS, MAX_LAYERS, MAX_MAIN_COLUMNS, MAX_MUTE_GROUPS, MAX_STREAM_CHANNELS, MainColumn,
+    OutputPatch, OutputSource, PacketTime, Show, SourceSide, StreamId, Strip, StripRef, Width,
+    channel_count, format_channels,
 };
 use lambda_protocol::{PluginRequest, PresetFilter};
 
@@ -119,6 +120,9 @@ pub fn show(ctx: &egui::Context, cx: &mut Cx<'_>) {
             }
             (Overlay::AssignColumn { column, fill }, Some(show)) => {
                 assign_column(ui, cx, show, *column, fill)
+            }
+            (Overlay::MainColumn { column, add }, Some(show)) => {
+                main_column(ui, cx, show, *column, *add)
             }
             (Overlay::LayerSettings, Some(show)) => layer_settings(ui, cx, show),
             (Overlay::FxLibrary(slot), Some(show)) => {
@@ -797,6 +801,114 @@ fn assign_column(
         }
         if let Some(added) = new_group(ui, show, index, column, cx.online) {
             outcome = added;
+        }
+    });
+    cancel(ui, outcome)
+}
+
+/// The picker for column `column` of the main section, or, with `add`,
+/// for a new column after it: Mixed bus, Cue, or a channel or bus. A pick
+/// that another column holds moves here. Under the list: Add column after
+/// (up to [`MAX_MAIN_COLUMNS`]), Remove column (not the last one) and
+/// Automatic (every main bus, then Cue).
+fn main_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, column: usize, add: bool) -> Outcome {
+    let columns = mixer::main_columns(show);
+    let current = (!add).then(|| columns.get(column).copied()).flatten();
+    let title = if add {
+        "New main column".to_owned()
+    } else {
+        format!("Main column {}", column + 1)
+    };
+    popover_title(ui, &title, "Pinned at the right of every layer");
+    let mut outcome = Outcome::Open;
+    let pick = |pick: MainColumn| {
+        edits::pick_main_column(show, column, pick, add)
+            .map_or(Outcome::Close, |edit| Outcome::Commit(vec![edit]))
+    };
+    let online = cx.online;
+    egui::ScrollArea::vertical()
+        .max_height(LIST_HEIGHT)
+        .show(ui, |ui| {
+            text(ui, "Follows", Role::Label, Token::Dim);
+            let mixed = list_row(
+                ui,
+                "Mixed bus",
+                "Main 1 without a bus mix",
+                current == Some(MainColumn::Mix),
+                online,
+            )
+            .on_hover_text(
+                "The bus of the active mix. While no bus mix is active, the first main bus",
+            );
+            if mixed.clicked() {
+                outcome = pick(MainColumn::Mix);
+            }
+            if list_row(
+                ui,
+                "Cue",
+                "Cue A or B",
+                current == Some(MainColumn::Cue),
+                online,
+            )
+            .clicked()
+            {
+                outcome = pick(MainColumn::Cue);
+            }
+            ui.add_space(space::S6);
+            let groups: [(&str, Vec<&dyn Strip>); 2] = [
+                (
+                    "Channels",
+                    show.channels.iter().map(|ch| ch as &dyn Strip).collect(),
+                ),
+                (
+                    "Buses",
+                    show.buses.iter().map(|bus| bus as &dyn Strip).collect(),
+                ),
+            ];
+            for (title, strips) in groups {
+                if strips.is_empty() {
+                    continue;
+                }
+                text(ui, title, Role::Label, Token::Dim);
+                for strip in strips {
+                    let at = MainColumn::from(strip.strip_ref());
+                    let label = format!(
+                        "{}  {}",
+                        mixer::strip_label(show, strip.strip_ref()),
+                        strip.name()
+                    );
+                    let row = list_row(
+                        ui,
+                        &label,
+                        width_name(strip.width()),
+                        current == Some(at),
+                        online,
+                    );
+                    if row.clicked() {
+                        outcome = pick(at);
+                    }
+                }
+                ui.add_space(space::S6);
+            }
+        });
+    ui.add_space(space::S4);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(space::S4, space::S4);
+        let room = columns.len() < MAX_MAIN_COLUMNS;
+        if !add && action(ui, "Add column after", online && room, false).clicked() {
+            outcome = Outcome::Next(Overlay::MainColumn { column, add: true });
+        }
+        if !add
+            && action(ui, "Remove column", online && columns.len() > 1, false).clicked()
+            && let Some(edit) = edits::remove_main_column(show, column)
+        {
+            outcome = Outcome::Commit(vec![edit]);
+        }
+        if action(ui, "Automatic", online && show.layers.main.is_some(), false)
+            .on_hover_text("Every main bus, then Cue")
+            .clicked()
+        {
+            outcome = Outcome::Commit(vec![Edit::SetMainColumns(None)]);
         }
     });
     cancel(ui, outcome)

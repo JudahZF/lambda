@@ -18,10 +18,10 @@ use std::num::NonZeroU16;
 
 use lambda_model::{
     BusProfile, Change, ChannelParam, ClockSource, Colour, CueId, CueParam, DirectTap, Edit,
-    FxKind, InsertSlot, IoChannel, LayerSize, MAX_PAYLOAD_BYTES, MAX_STREAM_CHANNELS, MidiChannel,
-    MidiMessage, MidiPattern, ModelError, ObjectRef, PacketTime, ParamId, ParamRef, ParamSet,
-    ParamValue, PluginParamId, PluginState, PtpDomain, Ramp, RecallScope, ReceiveDelay, SampleRate,
-    ShowId, SourceSide, Starter, StateHash, StateRef, StripRef, U7,
+    FxKind, InsertSlot, IoChannel, LayerSize, MAX_PAYLOAD_BYTES, MAX_STREAM_CHANNELS, MainColumn,
+    MidiChannel, MidiMessage, MidiPattern, ModelError, ObjectRef, PacketTime, ParamId, ParamRef,
+    ParamSet, ParamValue, PluginParamId, PluginState, PtpDomain, Ramp, RecallScope, ReceiveDelay,
+    SampleRate, ShowId, SourceSide, Starter, StateHash, StateRef, StripRef, U7,
 };
 use lambda_protocol::{
     Accepted, Aes67Report, Aes67Support, Aes67Telemetry, Backend, BackendKind, Budget, BudgetBasis,
@@ -1099,6 +1099,12 @@ fn all_edits() -> Vec<Edit> {
             to: 1,
         },
         Edit::SetLayerSize(LayerSize::Eight),
+        Edit::SetMainColumns(Some(vec![
+            MainColumn::Channel(KICK),
+            MainColumn::Mix,
+            MainColumn::Cue,
+        ])),
+        Edit::SetMainColumns(None),
     ]
 }
 
@@ -1221,6 +1227,7 @@ fn all_model_errors() -> Vec<ModelError> {
             Uuid::from_u128(0xe1),
         ))),
         ModelError::NotFound(ObjectRef::Layer(FRONT)),
+        ModelError::MainColumns,
         ModelError::OutOfRange {
             target: ParamRef::Plugin(PLUGIN, PluginParamId(u32::MAX)),
             value: 1.5,

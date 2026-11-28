@@ -11,7 +11,7 @@ use crate::edit::overlaps;
 use crate::error::ModelError;
 use crate::fx::{MAX_LATENCY_RESERVE, MAX_PLUGIN_STATE_BYTES, MAX_SHOW_STATE_BYTES, PluginState};
 use crate::id::{BusId, FxId, ObjectRef, StripRef};
-use crate::layer::{MAX_LAYER_COLUMNS, MAX_LAYERS};
+use crate::layer::{MAX_LAYER_COLUMNS, MAX_LAYERS, MAX_MAIN_COLUMNS};
 use crate::loudness::{LOUDNESS_TARGET_LUFS, MAX_LOUDNESS_TAPS, TRUE_PEAK_LIMIT_DB};
 use crate::param::{BusParam, ChannelParam, ParamRef, ParamValue, ValueSpec};
 use crate::patch::{DirectTap, MAX_ALIGNMENT_GROUPS, MAX_FIXED_LATENCY_US};
@@ -533,6 +533,15 @@ impl Show {
                         to,
                     });
                 }
+            }
+        }
+        if let Some(main) = &self.layers.main {
+            let repeats = (1..main.len()).any(|at| main[at..].contains(&main[at - 1]));
+            if main.is_empty() || main.len() > MAX_MAIN_COLUMNS || repeats {
+                return Err(ModelError::MainColumns);
+            }
+            for strip in main.iter().filter_map(|column| column.strip()) {
+                self.strip(strip)?;
             }
         }
         Ok(())

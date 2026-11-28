@@ -1953,6 +1953,9 @@ aes67-send = {                                ; L24 at the show rate
 layers = {
   0 => layer-size,
   1 => [* layer],                             ; operator order; at most 64
+  ? 2 => [+ main-column],                     ; the main section, left to right;
+                                              ; 1 to 4, none twice; absent:
+                                              ; every main bus, then cue
 }
 
 layer = {
@@ -1964,6 +1967,14 @@ layer = {
 ; Codes 0 and 1 are those of strip-ref. A removed group, like a removed
 ; strip, leaves its columns empty.
 layer-item = [0, channel-id] / [1, bus-id] / [2, dca-id] / [3, mute-group-id]
+
+; A column of the main section, which surfaces pin at the right of the
+; layer. Codes 0 and 1 are those of strip-ref. Mix shows the bus of the
+; surface's active mix, and the first main bus without a bus mix. A
+; removed strip leaves the main section; an empty one is absent.
+main-column = [0, channel-id] / [1, bus-id]
+            / [2]                             ; Cue: the surface's cue column
+            / [3]                             ; Mix: the mixed bus
 
 ; Soft keys are the operator's own keys for a show, as on a console. No
 ; engine runs them; every engine keeps them with the show, and a surface
@@ -2428,6 +2439,8 @@ edit = [0, channel, u32]                      ; AddChannel: channel, at
                                               ; ID; the pointers keep only its cues; no plan
      / [161, cue-list-id]                     ; RemoveCueList: an active list ends; no plan
      / [162, [* osc-target]]                  ; SetOscTargets: no plan
+     / [163, ? [+ main-column]]               ; SetMainColumns: without them, the
+                                              ; automatic main section; no plan
 
 ; The virtual soundcheck. While key 1 is there the mode is on: recalls
 ; leave channel sources, and a scene stores the kept source.
@@ -2551,3 +2564,5 @@ model-error = [0, object-ref]                         ; DuplicateId
                                                       ; not fit
             / [161]                                   ; OscTargets: more than 16, or a name
                                                       ; that is empty or repeats
+            / [162]                                   ; MainColumns: none, more than 4, or
+                                                      ; one twice

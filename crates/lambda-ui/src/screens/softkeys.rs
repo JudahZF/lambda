@@ -415,7 +415,7 @@ pub fn bar(ui: &mut Ui, cx: &mut Cx<'_>) {
         Pos2::new(full.left() + space::S12, full.top() + space::S6),
         Pos2::new(full.right() - space::S12, full.bottom() - space::S6),
     );
-    let layout = mixer::layout(row, show, cx.view.page, crate::theme::Density::of(ui.ctx()));
+    let layout = mixer::layout(row, show, cx.view, crate::theme::Density::of(ui.ctx()));
     let rail = layout.rail;
     // A phone has no layer rail, so no room for "Soft keys…" here.
     if rail.width() > 0.0 {

@@ -166,6 +166,14 @@ pub enum Overlay {
         /// with the picked strip and the strips after it.
         fill: bool,
     },
+    /// The picker for a column of the main section: a strip, Cue or Mixed
+    /// bus.
+    MainColumn {
+        /// The column, in [`crate::screens::mixer::main_columns`].
+        column: usize,
+        /// True when a pick goes on a new column after it.
+        add: bool,
+    },
     /// The shown layer's place and removal.
     LayerSettings,
     /// The preset library of the FX in this insert position.

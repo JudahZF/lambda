@@ -300,6 +300,7 @@ fn mix_edit(buses: &[BusId], edit: &Edit) -> bool {
         | Edit::RemoveLayer(..)
         | Edit::MoveLayer { .. }
         | Edit::SetLayerSize(..)
+        | Edit::SetMainColumns(..)
         | Edit::SetWidth { .. }
         | Edit::SetBusFormat { .. }
         | Edit::SetPreFaderPoint { .. }

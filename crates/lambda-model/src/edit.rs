@@ -21,7 +21,7 @@ use crate::id::{
     LayerId, MuteGroupId, ObjectRef, PreampId, RendererId, SceneId, SoftKeyId, StreamId, StripRef,
     TemplateId,
 };
-use crate::layer::{Layer, LayerItem, LayerSize};
+use crate::layer::{Layer, LayerItem, LayerSize, MainColumn};
 use crate::loudness::{LoudnessMarks, LoudnessTap};
 use crate::param::{BusParam, ChannelParam, ParamRef, ParamSet, SendParam};
 use crate::patch::{AlignmentGroup, InputPatch, IoChannel, OutputPatch, OutputSource};
@@ -749,6 +749,10 @@ pub enum Edit {
     /// new plan.
     #[n(162)]
     SetOscTargets(#[n(0)] Vec<OscTarget>),
+    /// Sets the main section of surfaces ([`crate::Layers::main`]).
+    /// `None` makes it automatic again. No new plan.
+    #[n(163)]
+    SetMainColumns(#[n(0)] Option<Vec<MainColumn>>),
 }
 
 /// A committed change, as the engine broadcasts it. CDDL `change`.
@@ -1280,6 +1284,10 @@ impl Show {
                 targets.clone_into(&mut self.osc_targets);
                 Ok(())
             }
+            Edit::SetMainColumns(columns) => {
+                columns.clone_into(&mut self.layers.main);
+                Ok(())
+            }
             Edit::RemoveCueList(id) => {
                 self.cue_list(*id)?;
                 self.cue_lists.retain(|list| list.id != *id);
@@ -1697,7 +1705,8 @@ impl Show {
     /// FX rule goes with its instance; scene bodies stay as they are), the scene pointers, the MIDI map,
     /// the group members, the side-chain keys, the layers and the soft keys. A layer keeps the column of a removed strip
     /// or group, empty; an instance keyed from a removed strip keys from
-    /// itself; a soft key that names a removed object goes.
+    /// itself; a soft key that names a removed object goes. A removed strip
+    /// leaves the main section; a main section left empty is automatic.
     fn purge_all(&mut self, gone: &[Gone]) {
         let strip_gone = |strip: &StripRef| {
             gone.iter()
@@ -1776,6 +1785,12 @@ impl Show {
         {
             if column.as_ref().is_some_and(item_gone) {
                 *column = None;
+            }
+        }
+        if let Some(main) = &mut self.layers.main {
+            main.retain(|column| !column.strip().is_some_and(|strip| strip_gone(&strip)));
+            if main.is_empty() {
+                self.layers.main = None;
             }
         }
         self.soft_keys.retain(|key| match key.action {

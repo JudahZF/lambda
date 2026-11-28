@@ -24,7 +24,8 @@
 //! the level meter.
 //!
 //! In layer edit mode, a click on a column picks its strip, and a strip's
-//! tile drags onto another column of the layer. While a verb of the top bar
+//! tile drags onto another column of the layer. A click on a main section
+//! tile picks that column: a strip, Cue or Mixed bus. While a verb of the top bar
 //! is armed, a tile is the target of its strip's processing and the Mix
 //! chip of its sends.
 
@@ -62,11 +63,11 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
         Pos2::new(full.left() + space::S12, full.top() + space::S6),
         Pos2::new(full.right() - space::S12, full.bottom() - space::S10),
     );
-    let mut layout = mixer::layout(row, show, cx.view.page, Density::of(ui.ctx()));
+    let mut layout = mixer::layout(row, show, cx.view, Density::of(ui.ctx()));
     // The name bar draws first in the frame: the mixer and the soft key bar
     // then show the page too.
     if mixer::follow_selection(show, cx.view, &layout) {
-        layout = mixer::layout(row, show, cx.view.page, Density::of(ui.ctx()));
+        layout = mixer::layout(row, show, cx.view, Density::of(ui.ctx()));
     }
     if let (Some(x), Some(main)) = (layout.divider(), layout.main) {
         ui.painter()
@@ -108,10 +109,12 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
             Place::Main(strip) => {
                 let label = mixer::strip_label(show, strip);
                 tile_at(ui, cx, show, strip, &label, rect, None);
+                main_target(ui, cx, show, place, rect);
                 continue;
             }
             Place::Cue => {
                 cue_tile(ui, show, cx.view.cue, rect);
+                main_target(ui, cx, show, place, rect);
                 continue;
             }
         };
@@ -365,6 +368,30 @@ fn assign_target(
                 column: index,
                 fill: false,
             },
+            Pos2::new(rect.left(), rect.top() - 420.0),
+        ));
+    }
+}
+
+/// In layer edit mode, `rect` picks the column of the main section that
+/// shows at `place`: a click opens the main column picker.
+fn main_target(ui: &Ui, cx: &mut Cx<'_>, show: &Show, place: Place, rect: Rect) {
+    if !cx.view.layer_edit {
+        return;
+    }
+    let Some(column) = (mixer::pinned(show, cx.view.mix).into_iter())
+        .find_map(|(index, shown)| (shown == place).then_some(index))
+    else {
+        return;
+    };
+    dashed_rect(ui, rect.expand(space::S2), Token::Accent, radius::TILE);
+    let response = ui.interact(rect, Id::new(("main-assign", column)), Sense::click());
+    if response
+        .on_hover_text("Pick this main section column: a strip, Cue or Mixed bus")
+        .clicked()
+    {
+        cx.view.overlay = Some((
+            Overlay::MainColumn { column, add: false },
             Pos2::new(rect.left(), rect.top() - 420.0),
         ));
     }

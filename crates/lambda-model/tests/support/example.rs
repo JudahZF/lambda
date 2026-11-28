@@ -8,7 +8,7 @@ use lambda_model::{
     Aes67, Aes67Receive, Aes67Send, Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId,
     ChannelParam, ChannelTemplate, ClockSource, CueId, CueSource, DirectTap, FxId, FxInstance,
     FxKind, GroupSet, InputPatch, IoChannel, KeySource, Layer, LayerId, LayerItem, LayerSize,
-    Layers, MidiAction, MidiBinding, MidiChannel, MidiMap, MidiMessage, MidiPattern,
+    Layers, MainColumn, MidiAction, MidiBinding, MidiChannel, MidiMap, MidiMessage, MidiPattern,
     MulticastGroup, OutputPatch, OutputSource, PacketTime, ParamGroup, ParamRef, ParamValues,
     PluginParamId, PluginPlatform, PluginRef, Ramp, RecallScope, ReceiveDelay, SampleRate, SceneId,
     ScopeRule, Show, ShowId, Solo, SourceSide, StreamId, StripRef, StripSet, Tap, TemplateFx,
@@ -256,6 +256,11 @@ pub fn example_show() -> Show {
                 columns: vec![Some(LayerItem::Bus(MON))],
             },
         ],
+        main: Some(vec![
+            MainColumn::Mix,
+            MainColumn::Bus(MAIN),
+            MainColumn::Cue,
+        ]),
     };
     show
 }

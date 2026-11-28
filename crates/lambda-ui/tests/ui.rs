@@ -1763,3 +1763,49 @@ fn a_dropped_link_ends_the_prompts() {
     ui.frames(4);
     assert!(!ui.app.view_mut().patch.soundcheck, "the prompt ended");
 }
+
+/// In edit mode a click on a main section tile picks that column. A Mixed
+/// bus column shows Main 1 until a bus mix starts, then the mixed bus, so
+/// the operator always has the master of the mix that the faders set.
+#[test]
+fn a_main_section_column_follows_the_mixed_bus() {
+    let fake = FakeLink::new(demo_show());
+    let mut ui = Harness::new(&fake);
+    ui.frames(4);
+    ui.click_text("Edit");
+    let painted = ui.frames(1);
+    let name_bar = |painted: &[Painted], text: &str| {
+        painted
+            .iter()
+            .filter(|line| line.text == text)
+            .max_by(|a, b| a.rect.top().total_cmp(&b.rect.top()))
+            .map(|line| line.rect.center())
+    };
+    let main = name_bar(&painted, "Main").expect("the name bar shows Main");
+    ui.click(main);
+    let picker = ui.frames(2);
+    assert!(contains(&picker, "Main column 1"));
+    ui.click(find(&picker, "Mixed bus").center());
+    ui.frames(2);
+    assert_eq!(
+        fake.show().layers.main,
+        Some(vec![
+            lambda_model::MainColumn::Mix,
+            lambda_model::MainColumn::Cue
+        ])
+    );
+    let main_y = main.y;
+    let mon = fake.show().bus(support::MON).unwrap().name.clone();
+    ui.app.view_mut().mix = Some(StripRef::Bus(support::MON));
+    let painted = ui.frames(2);
+    let tile = name_bar(&painted, &mon).expect("the name bar shows the mixed bus");
+    // Same tile: the names differ in length, so their centres differ a little.
+    let same = (tile.y - main_y).abs() < 1.0 && (tile.x - main.x).abs() < 20.0;
+    assert!(same, "in Main's place: {tile:?} {main:?}");
+    ui.app.view_mut().mix = None;
+    let painted = ui.frames(2);
+    assert!(
+        name_bar(&painted, "Main").is_some(),
+        "Main 1 without a bus mix"
+    );
+}

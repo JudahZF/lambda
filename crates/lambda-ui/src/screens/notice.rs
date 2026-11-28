@@ -467,6 +467,10 @@ pub fn model_error_text(error: &ModelError, show: Option<&Show>) -> String {
             "the OSC targets are more than {} or their names are empty or repeat",
             lambda_model::MAX_OSC_TARGETS
         ),
+        ModelError::MainColumns => format!(
+            "the main section needs 1 to {} columns, each once",
+            lambda_model::MAX_MAIN_COLUMNS
+        ),
         ModelError::TooManyDcas(count) => {
             format!("the show has {count} DCA groups, at most {MAX_DCAS}")
         }

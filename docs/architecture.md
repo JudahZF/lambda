@@ -1187,7 +1187,12 @@ are atomics in the plan; the control thread reads them about every 33 ms
   before), and the layer size (8, 12 or 16) says how many a surface shows.
   No engine runs them; every engine keeps them with the show, so every UI
   on that engine sees the same layers. A removed strip or group leaves its
-  columns empty. Layer edits need no new DSP plan.
+  columns empty. `Layers::main` (key 2, absent for the automatic section
+  of every main bus and the cue column) is the operator's main section:
+  1 to 4 columns, each once, of a strip, Cue or Mix (the surface's mixed
+  bus, or the first main bus without a bus mix; `MainColumn`). A removed
+  strip leaves it, and an empty section is absent. Layer edits need no new
+  DSP plan.
 - Soft keys (`Show::soft_keys`, key 20, at most 24, absent while empty)
   are the operator's own keys for a show: a stable ID (`SoftKeyId`), a
   label, an optional colour and one `SoftKeyAction`: a MIDI map action as

@@ -2906,6 +2906,7 @@ fn needs_plan(edit: &Edit) -> bool {
             | Edit::RemoveLayer(_)
             | Edit::MoveLayer { .. }
             | Edit::SetLayerSize(_)
+            | Edit::SetMainColumns(_)
             | Edit::SetScenePointers(_)
             | Edit::AddDca { .. }
             | Edit::AddMuteGroup { .. }
