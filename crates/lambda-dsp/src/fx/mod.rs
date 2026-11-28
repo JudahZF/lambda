@@ -194,6 +194,7 @@ kernels! {
     Rotary => rotary::Rotary,
     BassEnhancer => enhancer::BassEnhancer,
     Limiter => limiter::Limiter,
+    Eq12 => eq::Eq12,
 }
 
 impl Fx {

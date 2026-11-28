@@ -1,6 +1,7 @@
 # Graphic EQ
 
-Status: **draft, PC only**, 7 November 2026. Kernel:
+Status: **draft, PC only**, 7 November 2026; the curve choice (ID 33) is a
+**draft**, 28 November 2026. Kernel:
 `crates/lambda-dsp/src/fx/graphic_eq.rs`. FX kind: `GraphicEq` (wire code
 13). This follows the conventions and real-time rules in
 [README.md](README.md). Qubit does not run this kind yet.
@@ -9,8 +10,10 @@ Status: **draft, PC only**, 7 November 2026. Kernel:
 
 `GraphicEq` is a 31-band graphic EQ for mixes and outputs. It has one fader
 per ISO third-octave band from 20 Hz to 20 kHz, each ±12 dB, and an output
-trim. The bands are constant-Q bells: the bandwidth of a band does not change
-with its gain. The bands are in series, so the response of the whole EQ in dB
+trim. The bands are bells. The curve choice sets how the bandwidth of a band
+follows its gain: constant Q (the default: the bandwidth does not change
+with the gain), proportional Q, Digi-Q (narrow) or Hybrid. The bands are in
+series, so the response of the whole EQ in dB
 is the exact sum of the band responses in dB. A band at 0 dB is skipped, so a
 flat EQ is a bit-exact pass-through. There is no latency, oversampling or
 look-ahead.
@@ -21,7 +24,7 @@ The caller MUST pass finite values in the descriptor range. Unknown IDs have
 no effect. Band `n` has ID `n`. The "Centre" column is the exact centre
 frequency `f_n` in Hz (see Equations), rounded for display; the key and name
 use the nominal ISO label. The descriptors put band `n` in group `Band n`,
-index `n`. The output trim (ID 32) has no group.
+index `n`. The output trim (ID 32) and the curve (ID 33) have no group.
 
 | ID | Key | Name | Unit | Min | Max | Default | Taper | Kind | Smoothing | Centre (Hz) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -57,6 +60,7 @@ index `n`. The output trim (ID 32) has no group.
 | 30 | `gain_16khz_db` | 16 kHz | dB | −12 | +12 | 0 | linear | continuous | 20 ms, linear dB | 15848.93 |
 | 31 | `gain_20khz_db` | 20 kHz | dB | −12 | +12 | 0 | linear | continuous | 20 ms, linear dB | 19952.62 |
 | 32 | `output_db` | Output | dB | −12 | +12 | 0 | linear | continuous | 20 ms, linear dB | — |
+| 33 | `curve` | Curve | none | 0 | 3 | 0 | linear | choice: 0 `Constant Q`, 1 `Proportional Q`, 2 `Digi-Q`, 3 `Hybrid` | None; settled bands redesign at once, ramping bands on their next frame | — |
 
 All ramps use the shared `Smoother`, as in [eq.md](eq.md) ("Exact ramp
 rule"): `N = round(0.020 Fs)` frames (960 at 48 kHz, 1920 at 96 kHz), linear
@@ -65,6 +69,12 @@ full ramp from the current value. Each band has its own gain smoother. The
 output trim has one smoother. Smoothers advance once per frame, not once per
 channel.
 
+The curve has no smoothing. A valid curve value redesigns the cached
+coefficients of every band from its current gain value at once; band state
+is kept. A curve change with a band away from 0 dB can click. The kernel
+ignores a curve value other than 0 to 3. ID 33 was appended on 28 November
+2026; at its default `Constant Q` the kernel is unchanged, bit for bit.
+
 ## Signal flow
 
 For each block:
@@ -72,7 +82,7 @@ For each block:
 1. Run band 1, then band 2, and so on to band 31. Each band processes the
    whole block before the next band starts. This gives the same samples as
    frame-by-frame processing, because a band depends only on its own
-   smoother and state.
+   smoother, its state and the curve.
 2. Apply the output trim.
 
 For one band and one frame:
@@ -128,6 +138,27 @@ Compute `Q_n` in binary64 at creation. At low frequencies `Q_n` tends to
 | Q at 48 kHz | 4.318 | 4.306 | 4.125 | 3.181 | 2.603 | 1.804 | 0.790 |
 | Q at 96 kHz | 4.318 | 4.315 | 4.270 | 4.015 | 3.844 | 3.581 | 3.186 |
 
+### Curve
+
+The curve gives the Q that the band filter uses, `Q = c(G) · Q_n`, for the
+band gain `G` in dB (the smoothed value, so Q follows a ramp). Compute in
+binary64:
+
+| Curve | `c(G)` |
+| --- | --- |
+| 0 `Constant Q` | 1 (the band uses `Q_n` itself, bit for bit) |
+| 1 `Proportional Q` | `0.5 + abs(G) / 12` |
+| 2 `Digi-Q` | 2 |
+| 3 `Hybrid` | `0.5 + abs(G) / 12` for `G > 0`; 2 for `G ≤ 0` |
+
+Proportional Q gives half the third-octave Q (twice the bandwidth) near
+0 dB, `Q_n` at ±6 dB and `1.5 Q_n` at ±12 dB: wide for small moves, narrow
+for large ones. Digi-Q halves the bandwidth at every gain, so a fader
+changes its neighbours less and the all-bands plateau has more ripple.
+Hybrid boosts as proportional Q and cuts as Digi-Q, for feedback notches. Every curve
+gives exactly G dB at `f_n`. The half-gain rule and the tables below hold
+for `Constant Q` only.
+
 With the correction, the half-gain points of the 10 kHz band are within
 0.25 dB of G/2 at ±1/6 octave at both rates. Without it, the 10 kHz band at
 48 kHz has its half-gain points 1.4 to 1.8 dB low. The 20 kHz band at 48 kHz
@@ -142,13 +173,13 @@ shared TPT SVF section of eq.md. For the smoothed gain G in dB:
 ```text
 A = 10^(G / 40)          (A = 1 exactly when G = 0)
 g = g0
-k = 1 / (Q_n A)
+k = 1 / (Q A)            (Q from the curve; Q = Q_n for Constant Q)
 m = [1, k (A² − 1), 0]
 a1 = 1 / (1 + g (g + k)),  a2 = g a1,  a3 = g a2
 ```
 
 The section state, coefficients and arithmetic are binary64, as in eq.md.
-The settled response of a band is the RBJ peaking EQ with `Q = Q_n`:
+The settled response of a band is the RBJ peaking EQ with that `Q`:
 G dB at `f_n`, and reciprocal for ±G (a cut exactly undoes the same boost).
 
 ### Interaction of bands
@@ -229,7 +260,14 @@ interaction table above; the cascade sum rule against a rendered sine;
 output trim value and ramp; block-size invariance (1, 19, 127, 1 024 frames)
 with ramps on and off; mono equal to stereo left; a silent right channel;
 an exact dry path after a band ramps back to 0 dB; finite output with all
-bands at ±12 dB and loud noise for 3 s; and reset.
+bands at ±12 dB and loud noise for 3 s; and reset. For the curves: every
+curve gives G at the centre for ±3 and ±12 dB, and a rendered sine one
+third-octave away agrees with the response within 0.05 dB; relative to
+constant Q at the same gain, the next-centre leakage of Digi-Q is lower at
+3 and 12 dB, that of proportional Q is higher at 3 dB, lower at 12 dB and
+equal at 6 dB, and Hybrid equals proportional Q for a boost and Digi-Q for
+a cut; choosing `Constant Q` is bit-identical to the default, and a curve
+set after reset gives the same output as one set before.
 
 ## Calibration cost
 

@@ -1,6 +1,7 @@
 # De-esser
 
-Status: **reference implemented**, 3 October 2026. Kernel:
+Status: **reference implemented**, 3 October 2026; the external key is a
+**draft**, 28 November 2026. Kernel:
 `crates/lambda-dsp/src/fx/deesser.rs`, type `DeEsser`, FX wire code 8.
 
 ## Purpose
@@ -9,7 +10,9 @@ This is a wideband de-esser. A second-order band-pass filter selects the
 sibilance band. A linked RMS detector measures its level. Above the threshold,
 a hard-knee, infinite-ratio curve requests full-band attenuation, up to the
 amount limit. Attack and release smooth the attenuation in dB. The audio path
-has no filter, look-ahead, delay, makeup gain, or band splitting.
+has no filter, look-ahead, delay, makeup gain, or band splitting. The
+detector can read an external key in place of the input (see "External
+key").
 
 ## Parameters
 
@@ -63,6 +66,19 @@ For frame n:
 Each frame uses its own new detector result and new attenuation. Block
 boundaries do not change processing state or sample output. They only delimit
 the gain-reduction meter.
+
+### External key
+
+*Added 28 November 2026.* `DeEsser` takes an external key
+(`FxKind::takes_key`); the common rules are in [dynamics.md](dynamics.md),
+"External key". With key channels, step 2 filters each key channel `e_c[n]`
+(1 or 2 channels) with band-pass state `c` in place of the input channel,
+and takes the larger squared value over the key channels. Steps 3 to 6 do
+not change: the gain acts on the full-band audio. Without key channels the
+kernel is bit-identical to `process`. A listen output gets the band-pass
+output of each key channel (of each input channel without a key): the
+sibilance that the detector hears. A de-esser keyed from a vocal can thus
+duck the sibilance region of another source by the vocal's sibilance.
 
 ## Equations
 

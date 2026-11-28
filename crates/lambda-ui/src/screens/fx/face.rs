@@ -15,15 +15,15 @@
 //!
 //! | Model | Archetype |
 //! | --- | --- |
-//! | VCA | the 1U VCA compressor/limiter: three knobs, threshold lamps, an LED gain-reduction row |
-//! | VCA VU | its half-rack forerunner: a VU meter over three large knobs |
-//! | Bus | the console bus compressor: a VU at the left, threshold and make-up, stepped attack, release and ratio, an In button |
-//! | FET | the FET peak limiter: two large knobs, small attack and release, a column of ratio buttons, a VU at the right |
-//! | Opto | the tube opto levelling amplifier: gain and peak reduction either side of a large VU |
-//! | Opto tube | the blue tube opto compressor: a row of pointer knobs and a VU |
-//! | Vari-mu | the large vari-mu limiter: a black plate in a grey frame, a VU, big knobs and pointer knobs for the times |
-//! | Distortion | the modern character VCA compressor: an LED ladder, ratio lamps and four large cream knobs |
-//! | Console EQ | the 1970s inductor console channel EQ: dual-concentric knobs, a stepped high-pass, the 12 kHz shelf |
+//! | VCA 160 | the 1U VCA compressor/limiter: three knobs, threshold lamps, an LED gain-reduction row |
+//! | VU 60 | its half-rack forerunner: a VU meter over three large knobs |
+//! | Console Bus | the console bus compressor: a VU at the left, threshold and make-up, stepped attack, release and ratio, an In button |
+//! | FET 76 | the FET peak limiter: two large knobs, small attack and release, a column of ratio buttons, a VU at the right |
+//! | Opto 2A | the tube opto levelling amplifier: gain and peak reduction either side of a large VU |
+//! | Blue Opto | the blue tube opto compressor: a row of pointer knobs and a VU |
+//! | Vari-Mu 67 | the large vari-mu limiter: a black plate in a grey frame, a VU, big knobs and pointer knobs for the times |
+//! | Stress VCA | the modern character VCA compressor: an LED ladder, ratio lamps and four large cream knobs |
+//! | Inductor 73 | the 1970s inductor console channel EQ: dual-concentric knobs, a stepped high-pass, the 12 kHz shelf |
 //!
 //! The character compressor's models are circuit families
 //! (`spec/dsp/character.md`). Every model uses every control, so every face
@@ -131,7 +131,7 @@ const SILVER_KNOB: KnobLook = KnobLook {
 
 /// The faces of the models, in the order of the `model` choice.
 static MODELS: [Model; 8] = [
-    // VCA: the 1U VCA compressor/limiter.
+    // VCA 160: the 1U VCA compressor/limiter.
     Model {
         aspect: 6.2,
         ears: true,
@@ -154,7 +154,7 @@ static MODELS: [Model; 8] = [
             Rule::Range(10.0, 4_000.0),
         ],
     },
-    // VCA VU: the half-rack forerunner with a VU over three knobs.
+    // VU 60: the half-rack forerunner with a VU over three knobs.
     Model {
         aspect: 1.25,
         ears: false,
@@ -183,7 +183,7 @@ static MODELS: [Model; 8] = [
             Rule::Range(10.0, 4_000.0),
         ],
     },
-    // Bus: the console bus compressor.
+    // Console Bus: the console bus compressor.
     Model {
         aspect: 3.4,
         ears: true,
@@ -216,7 +216,7 @@ static MODELS: [Model; 8] = [
             Rule::Steps(&[100.0, 300.0, 600.0, 1_200.0]),
         ],
     },
-    // FET: the FET peak limiter.
+    // FET 76: the FET peak limiter.
     Model {
         aspect: 5.0,
         ears: true,
@@ -250,7 +250,7 @@ static MODELS: [Model; 8] = [
             Rule::Range(50.0, 1_100.0),
         ],
     },
-    // Opto: the tube opto levelling amplifier.
+    // Opto 2A: the tube opto levelling amplifier.
     Model {
         aspect: 3.5,
         ears: true,
@@ -280,7 +280,7 @@ static MODELS: [Model; 8] = [
         ratio: RatioStyle::Knob,
         rules: [ANY_RATIO, Rule::Range(1.0, 100.0), Rule::Range(20.0, 500.0)],
     },
-    // Opto tube: the blue tube opto compressor.
+    // Blue Opto: the blue tube opto compressor.
     Model {
         aspect: 4.4,
         ears: true,
@@ -309,7 +309,7 @@ static MODELS: [Model; 8] = [
         ratio: RatioStyle::Knob,
         rules: [ANY_RATIO, Rule::Range(5.0, 100.0), Rule::Range(30.0, 500.0)],
     },
-    // Vari-mu: the large vari-mu limiter.
+    // Vari-Mu 67: the large vari-mu limiter.
     Model {
         aspect: 1.9,
         ears: false,
@@ -348,7 +348,7 @@ static MODELS: [Model; 8] = [
             Rule::Range(100.0, 4_000.0),
         ],
     },
-    // Distortion: the modern character VCA compressor.
+    // Stress VCA: the modern character VCA compressor.
     Model {
         aspect: 6.2,
         ears: true,
@@ -1446,7 +1446,7 @@ fn controls_of(
     let makeup = |legend: &'static str| Dial::new(p.makeup, legend);
     let small = |dial: Dial| Item::Dial(dial.small());
     match index {
-        // VCA and VCA VU: threshold, compression, output gain.
+        // VCA 160 and VU 60: threshold, compression, output gain.
         0 | 1 => (
             vec![
                 threshold,
@@ -1466,12 +1466,12 @@ fn controls_of(
                 key_in,
             ],
         ),
-        // Bus: threshold and make-up over stepped attack, release, ratio.
+        // Console Bus: threshold and make-up over stepped attack, release, ratio.
         2 => (
             vec![threshold, makeup("Make-up"), attack, release, ratio],
             vec![Item::Dial(colour), Item::Dial(mix), Item::Dial(key), key_in],
         ),
-        // FET: the two large knobs, then small attack and release, fastest
+        // FET 76: the two large knobs, then small attack and release, fastest
         // fully clockwise as on the original; the ratio is its buttons.
         3 => (
             vec![
@@ -1494,7 +1494,7 @@ fn controls_of(
                 key_in,
             ],
         ),
-        // Opto: gain and peak reduction.
+        // Opto 2A: gain and peak reduction.
         4 => (
             vec![
                 makeup("Gain"),
@@ -1517,7 +1517,7 @@ fn controls_of(
                 key_in,
             ],
         ),
-        // Opto tube: a row of pointer knobs; its threshold runs 0 to -40
+        // Blue Opto: a row of pointer knobs; its threshold runs 0 to -40
         // clockwise, as on the original.
         5 => (
             vec![
@@ -1538,7 +1538,7 @@ fn controls_of(
                 key_in,
             ],
         ),
-        // Vari-mu: big threshold and output, pointer knobs for the times;
+        // Vari-Mu 67: big threshold and output, pointer knobs for the times;
         // the original has no ratio control, so Ratio is in the strip.
         6 => (
             vec![
@@ -1567,7 +1567,7 @@ fn controls_of(
                 key_in,
             ],
         ),
-        // Distortion: four large knobs; the ratio is its lamps.
+        // Stress VCA: four large knobs; the ratio is its lamps.
         _ => (
             vec![threshold, attack, release, makeup("Output")],
             vec![
@@ -1729,7 +1729,7 @@ fn row_places(index: usize, main: Rect, fit: Fit) -> Places {
             places.state = Some(left[2].left_center() + Vec2::new(5.0, 0.0));
             places.cells = columns(parts[1], &[1.2, 1.2, 1.0, 1.0]);
         }
-        // VCA, FET, Opto and Distortion are one row already.
+        // VCA 160, FET 76, Opto 2A and Stress VCA are one row already.
         _ => return places_of(index, main, fit),
     }
     places
@@ -1925,20 +1925,24 @@ fn set_model(
     }
 }
 
-/// True when the model choice's parts fit `width` in one row.
-fn models_fit(ui: &Ui, width: f32) -> bool {
+/// The width of the model choice's parts in one row.
+fn models_width(ui: &Ui) -> f32 {
     let Some(ParamKind::Choice(labels)) =
         (lambda_model::FxKind::CharacterCompressor.params().iter())
             .find(|desc| desc.key == "model")
             .map(|desc| desc.kind)
     else {
-        return true;
+        return 0.0;
     };
-    let total: f32 = labels
+    labels
         .iter()
         .map(|label| text_width(ui, label, Role::Body) + space::S10 * 2.0)
-        .sum();
-    total <= width
+        .sum()
+}
+
+/// True when the model choice's parts fit `width` in one row.
+fn models_fit(ui: &Ui, width: f32) -> bool {
+    models_width(ui) <= width
 }
 
 /// The size of the character compressor's face (with its model choice
@@ -1981,10 +1985,8 @@ pub(super) fn character_size(
         (main * model.aspect + ears).min(width)
     };
     // Never narrower than its model choice in one row needs.
-    Vec2::new(
-        face_width.max(ROOMY_LEAST.min(width)),
-        choice + main + fit.strip(),
-    )
+    let min_width = ROOMY_LEAST.max(models_width(ui)).min(width);
+    Vec2::new(face_width.max(min_width), choice + main + fit.strip())
 }
 
 /// True when the character compressor's face of `size` is roomy: wide
@@ -2122,14 +2124,14 @@ pub(super) fn character(ui: &mut Ui, cx: &mut Cx<'_>, controls: &Controls<'_>, r
         model.panel.legend
     };
     let names = [
-        "VCA",
-        "VCA VU",
-        "Bus",
-        "FET",
-        "Opto",
-        "Opto tube",
-        "Vari-mu",
-        "Distortion",
+        "VCA 160",
+        "VU 60",
+        "Console Bus",
+        "FET 76",
+        "Opto 2A",
+        "Blue Opto",
+        "Vari-Mu 67",
+        "Stress VCA",
     ];
     if let Some((at, size, beside)) = places.plate {
         let kind = if fit.compact { "" } else { "Compressor" };

@@ -1443,7 +1443,7 @@ width         = 1 / 2                         ; mono, stereo
 ; A bus format, by its channel count: mono, stereo, LCR, 5.1, 7.1, 5.1.4,
 ; 7.1.4 (spec/dsp/base.md, "Bus formats", for the channel order).
 bus-format    = 1 / 2 / 3 / 6 / 8 / 10 / 12
-fx-kind       = 1..27                         ; 12: Plugin, a hosted VST3 plug-in;
+fx-kind       = 1..28                         ; 12: Plugin, a hosted VST3 plug-in; 28: Eq12;
                                               ; new kind needs a new major protocol version
 param-id      = u16                           ; catalogue parameter ID
 bus-profile   = 32 / 64 / 128 / 256           ; mono input connections
@@ -1797,7 +1797,7 @@ fx = {
 ; keep it (key 5 of template-fx and preset-fx).
 
 ; A side-chain key: a strip at one of its taps. Only the kinds that take a
-; key (FxKind::takes_key: 5, 6, 7, 17, 18) may hold one. A key from the
+; key (FxKind::takes_key: 5, 6, 7, 8, 15, 16, 17, 18) may hold one. A key from the
 ; instance's own strip is at the pre-insert tap only. Sends and keys make no
 ; cycle. Removing the strip clears the key. Scenes, templates and presets
 ; do not hold it.

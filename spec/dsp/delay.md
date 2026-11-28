@@ -42,7 +42,7 @@ range are a caller precondition.
 | 7 | `division` | Division | none | 0 | 10 | 2 | Linear | choice (labels below) | Store immediately; crossfade to the resulting fixed tap for 20 ms when sync is on |
 | 8 | `low_cut_hz` | Low cut | Hz | 0 | 2000 | 120 | Linear | continuous | Transform to high-pass pole and bypass amount; ramp both for 20 ms |
 | 9 | `ping_pong` | Ping-pong | none | 0 | 1 | 0 | Linear | toggle | Ramp the cross-channel feedback fraction for 20 ms; no audio effect in mono |
-| 10 | `character` | Character | none | 0 | 2 | 0 | Linear | choice: 0 `Digital`, 1 `Bucket brigade`, 2 `Tape` | None; applies on the next frame (see "Analogue characters") |
+| 10 | `character` | Character | none | 0 | 2 | 0 | Linear | choice: 0 `Digital`, 1 `BBD Echo`, 2 `Tape Echo` (this document calls 1 and 2 Bucket brigade and Tape) | None; applies on the next frame (see "Analogue characters") |
 | 11 | `age_percent` | Age | % | 0 | 100 | 25 | Linear | continuous | Ramp in percent for 20 ms; the analogue design follows every 32 frames |
 | 12 | `noise` | Noise | none | 0 | 1 | 0 | Linear | toggle | None; applies on the next frame; only with an analogue character |
 

@@ -199,8 +199,13 @@ pub(super) fn header(
         // On a phone the row would take three lines: Library and Remove are
         // in the insert's menu there.
         let phone = ui.max_rect().width() < STACK;
+        let gap = if Density::of(ui.ctx()) == Density::Touch {
+            space::S8
+        } else {
+            space::S16
+        };
         if !phone {
-            ui.add_space(space::S16);
+            ui.add_space(gap);
             let slot = cx.mirror.show().and_then(|show| {
                 let strip = show.fx_owner(fx.id)?;
                 let index = show
@@ -238,17 +243,17 @@ pub(super) fn header(
             );
         }
         if fx.kind.takes_key() {
-            ui.add_space(space::S16);
+            ui.add_space(gap);
             key = dynamics::key_source(ui, cx, fx, editable);
         }
         // On a touch screen the face's model picker is here, so the face
         // keeps its height for its live part.
         if fx.kind == FxKind::CharacterCompressor && Density::of(ui.ctx()) == Density::Touch {
-            ui.add_space(space::S16);
+            ui.add_space(gap);
             face::model_picker(ui, cx, fx, editable);
         }
         if has_analyser(fx.kind) {
-            ui.add_space(space::S16);
+            ui.add_space(gap);
             let on = analyser_on(ui, fx);
             let switch = toggle(ui, "Analyser", true, on, Token::Text, None).on_hover_text(
                 "The spectrum into this insert (dim) and out of it, behind the curve",
@@ -258,7 +263,7 @@ pub(super) fn header(
             }
         }
         if fx.kind == FxKind::Plugin {
-            ui.add_space(space::S16);
+            ui.add_space(gap);
             plugin_meters(ui, cx, fx);
         }
     });
@@ -884,6 +889,7 @@ fn control_name(desc: &ParamDesc) -> Cow<'static, str> {
         ("Lower threshold", "Lower thr."),
         ("Dynamic range", "Range"),
         ("Acceleration", "Accel."),
+        ("Early reflections", "Early"),
     ]
     .into_iter()
     .find(|(long, _)| name == *long);
@@ -920,18 +926,20 @@ fn function(desc: &ParamDesc) -> (u16, Option<&'static str>) {
     }
     let ends = |suffix: &str| key.ends_with(suffix);
     let starts = |prefix: &str| key.starts_with(prefix);
-    let order = if ends("_ms") || ends("_bpm") || key == "sync" || key == "division" {
-        2
-    } else if ["makeup", "mix", "output", "dry", "colour", "ceiling"]
-        .into_iter()
-        .any(starts)
-    {
-        OUTPUT
-    } else if key.contains("cut") || key == "freq_hz" || key == "q" {
-        4
-    } else {
-        1
-    };
+    let order =
+        if ends("_ms") || ends("_bpm") || key == "sync" || key == "division" || key == "bass_decay"
+        {
+            2
+        } else if ["makeup", "mix", "output", "dry", "colour", "ceiling"]
+            .into_iter()
+            .any(starts)
+        {
+            OUTPUT
+        } else if key.contains("cut") || key == "freq_hz" || key == "q" {
+            4
+        } else {
+            1
+        };
     (order, None)
 }
 

@@ -1,7 +1,8 @@
-# Rotary speaker
+# Rotary 122 (rotary speaker)
 
 Status: **draft, PC only**, 7 November 2026. Kernel:
-`crates/lambda-dsp/src/fx/rotary.rs`. FX kind: `Rotary` (wire code 25).
+`crates/lambda-dsp/src/fx/rotary.rs`. FX kind: `Rotary` (wire code 25),
+shown to operators as `Rotary 122` (renamed 28 November 2026).
 This follows the conventions and real-time rules in [README.md](README.md).
 Qubit does not run this kind yet.
 

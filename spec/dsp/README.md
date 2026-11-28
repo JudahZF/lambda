@@ -7,7 +7,7 @@ A DSP spec is the contract for one kernel. Two implementations follow it:
 - the PC kernels in `crates/lambda-dsp` (the first implementation and the reference), and
 - the Qubit RTL of the Lambda Mixer role (the second implementation).
 
-`tools/lambda-vectors` renders reference vectors from the PC kernels. Qubit tests run the same inputs and compare the outputs against the tolerances in each spec. Vectors are per kernel, not per engine, so engine latency does not change them. Reverb, delay and the kinds from code 13 on have specs and vectors, but Qubit does not run them yet.
+`tools/lambda-vectors` renders reference vectors from the PC kernels. Qubit tests run the same inputs and compare the outputs against the tolerances in each spec. Vectors are per kernel, not per engine, so engine latency does not change them. Reverb, delay and the kinds from code 13 on have specs and vectors, but Qubit does not run them yet. The operator sees each kind by its `FxKind::name`; the documents name kinds by their wire names.
 
 The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as in RFC 2119 and RFC 8174.
 
@@ -16,23 +16,23 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as in RFC 2119
 | File | Kernels | FX kinds (wire code) |
 | --- | --- | --- |
 | [base.md](base.md) | Base strip: trim, polarity, alignment delay, ramped mute, fader, pan or balance | none |
-| [eq.md](eq.md) | EQ band, HP/LP section, 4-band and 8-band EQ | `EqBand` (1), `HpLp` (2), `Eq4` (3), `Eq8` (4) |
+| [eq.md](eq.md) | EQ band, HP/LP section, 4-band, 8-band and 12-band EQ (12-band PC only) | `EqBand` (1), `HpLp` (2), `Eq4` (3), `Eq8` (4), `Eq12` (28) |
 | [dynamics.md](dynamics.md) | Compressor, gate, expander | `Compressor` (5), `Gate` (6), `Expander` (7) |
 | [deesser.md](deesser.md) | Wideband de-esser | `DeEsser` (8) |
-| [saturation.md](saturation.md) | Tone + 2× oversampled saturation, with an optional second stage | `ToneSaturation` (9) |
+| [saturation.md](saturation.md) | Valve Preamp: tone + 2× oversampled saturation, with an optional second stage | `ToneSaturation` (9) |
 | [reverb.md](reverb.md) | Reverb (PC only) | `Reverb` (10) |
 | [delay.md](delay.md) | Delay (PC only) | `Delay` (11) |
 | none | A hosted VST3 plug-in (PC only); no kernel here | `Plugin` (12) |
 | [graphic_eq.md](graphic_eq.md) | 31-band graphic EQ (PC only) | `GraphicEq` (13) |
-| [console_eq.md](console_eq.md) | British console-style EQ with transformer drive (PC only) | `ConsoleEq` (14) |
+| [console_eq.md](console_eq.md) | Inductor 73: a British console-style EQ with transformer drive (PC only) | `ConsoleEq` (14) |
 | [multiband.md](multiband.md) | Dynamic EQ and multiband compressor (PC only) | `DynamicEq` (15), `Multiband` (16) |
 | [character.md](character.md) | Character compressor with circuit models (PC only) | `CharacterCompressor` (17) |
-| [dynamics.md](dynamics.md) | Dual-threshold expander (PC only) | `DualExpander` (18) |
-| [enhancer.md](enhancer.md) | Transient shaper and bass enhancer (PC only) | `TransientShaper` (19), `BassEnhancer` (26) |
+| [dynamics.md](dynamics.md) | Source Expander: a dual-threshold expander (PC only) | `DualExpander` (18) |
+| [enhancer.md](enhancer.md) | Transient shaper and Sub Synth, the bass enhancer (PC only) | `TransientShaper` (19), `BassEnhancer` (26) |
 | [gated_reverb.md](gated_reverb.md) | Gated reverb (PC only) | `GatedReverb` (20) |
 | [modulation.md](modulation.md) | Chorus, flanger, phaser (PC only) | `Chorus` (21), `Flanger` (22), `Phaser` (23) |
 | [pitch.md](pitch.md) | Pitch shifter and doubler (PC only) | `PitchShift` (24) |
-| [rotary.md](rotary.md) | Rotary speaker (PC only) | `Rotary` (25) |
+| [rotary.md](rotary.md) | Rotary 122: a rotary speaker (PC only) | `Rotary` (25) |
 | [limiter.md](limiter.md) | Look-ahead peak limiter (PC only) | `Limiter` (27) |
 | [meters.md](meters.md) | Loudness (BS.1770-4, EBU R 128, Tech 3342), true peak (annex 2) and correlation meters of metered taps; not kernels, control thread (PC only) | none |
 | [generator.md](generator.md) | Signal generator (sine, white and pink noise) and talkback, sources of buses | none |
@@ -72,9 +72,10 @@ These follow `docs/architecture.md` section 3.
 *Added 10 November 2026.* A dynamics kind may take an external key: its
 detector reads key channels that the engine gives (read only, 1 or 2
 channels) in place of its own input, and its gain acts on its own input.
-`FxKind::takes_key` names the kinds: Compressor, Gate, Expander, DualExpander
-and CharacterCompressor. The kernel spec of each says what its key filter
-does with the key; [dynamics.md](dynamics.md), "External key", has the common
+`FxKind::takes_key` names the kinds: Compressor, Gate, Expander, DeEsser,
+DynamicEq, Multiband, DualExpander and CharacterCompressor (DeEsser,
+DynamicEq and Multiband added 28 November 2026). The kernel spec of each
+says what its key filter does with the key; [dynamics.md](dynamics.md), "External key", has the common
 rules. A kernel that takes no key has no keyed call, and the keyed call
 without key channels is bit-identical to `process`.
 

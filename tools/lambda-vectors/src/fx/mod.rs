@@ -38,6 +38,7 @@ pub(crate) fn render(kind: FxKind) -> Result<(String, Bundle), Error> {
         FxKind::HpLp => ("hp_lp", "eq.md"),
         FxKind::Eq4 => ("eq4", "eq.md"),
         FxKind::Eq8 => ("eq8", "eq.md"),
+        FxKind::Eq12 => ("eq12", "eq.md"),
         FxKind::Compressor => ("compressor", "dynamics.md"),
         FxKind::Gate => ("gate", "dynamics.md"),
         FxKind::Expander => ("expander", "dynamics.md"),
@@ -153,6 +154,32 @@ fn points(kind: FxKind) -> Vec<Point> {
                 ]);
             }
             vec![("numbered_series", series), ("flat_defaults", vec![])]
+        }
+        FxKind::Eq12 => {
+            let mut series = Vec::new();
+            for i in 0..12_u16 {
+                let base = 16 * (i + 1);
+                series.extend([
+                    (base + 1, f32::from(i % 3)),
+                    (base + 2, 40.0 * 2.0_f32.powf(0.75 * f32::from(i))),
+                    (base + 3, if i % 2 == 0 { 6.0 } else { -6.0 }),
+                    (base + 4, 1.5),
+                ]);
+            }
+            vec![
+                ("numbered_series", series),
+                (
+                    "cuts",
+                    vec![
+                        (17, 3.0),
+                        (18, 80.0),
+                        (193, 4.0),
+                        (194, 12_000.0),
+                        (196, 2.0),
+                    ],
+                ),
+                ("flat_defaults", vec![]),
+            ]
         }
         FxKind::Compressor => vec![
             (
@@ -345,11 +372,18 @@ fn points(kind: FxKind) -> Vec<Point> {
 
 fn checks(kind: FxKind, changes: &[(u16, f32)]) -> Vec<Check> {
     match kind {
-        FxKind::Eq4 | FxKind::Eq8 if changes.is_empty() => vec![Check::SampleError {
-            absolute: 2e-6,
-            relative: 0.0,
-        }],
-        FxKind::EqBand | FxKind::HpLp | FxKind::Eq4 | FxKind::Eq8 | FxKind::Plugin => Vec::new(),
+        FxKind::Eq4 | FxKind::Eq8 | FxKind::Eq12 if changes.is_empty() => {
+            vec![Check::SampleError {
+                absolute: 2e-6,
+                relative: 0.0,
+            }]
+        }
+        FxKind::EqBand
+        | FxKind::HpLp
+        | FxKind::Eq4
+        | FxKind::Eq8
+        | FxKind::Eq12
+        | FxKind::Plugin => Vec::new(),
         FxKind::Compressor | FxKind::Gate | FxKind::Expander => vec![
             Check::SampleError {
                 absolute: 1e-5,
@@ -454,7 +488,7 @@ fn render_case(
         }
     );
     case.stimulus = stimulus.describe();
-    if matches!(kind, FxKind::Eq4 | FxKind::Eq8)
+    if matches!(kind, FxKind::Eq4 | FxKind::Eq8 | FxKind::Eq12)
         && matches!(stimulus, Stimulus::Impulse { .. })
         && !point.changes.is_empty()
     {
@@ -553,7 +587,7 @@ fn special_cases(
 ) -> Result<(), Error> {
     match kind {
         FxKind::EqBand | FxKind::HpLp => eq_cases(kind, rate, width, cases),
-        FxKind::Eq4 | FxKind::Eq8 => flat_cases(kind, rate, width, cases),
+        FxKind::Eq4 | FxKind::Eq8 | FxKind::Eq12 => flat_cases(kind, rate, width, cases),
         FxKind::Compressor | FxKind::Gate | FxKind::Expander => {
             dynamics_cases(kind, rate, width, cases)
         }
@@ -864,12 +898,22 @@ fn reverb_cases(
         exclusive_limit: 8.0,
     });
     cases.push(case);
-    // The appended modes get an impulse only, to keep the file small.
-    for (name, mode) in [("classic", 3.0), ("ambience", 4.0)] {
-        let point = Point {
-            name,
-            changes: vec![(1, mode), (2, 0.0)],
-        };
+    // The appended modes and controls get an impulse only, to keep the file small.
+    let appended = [
+        ("classic", vec![(1, 3.0), (2, 0.0)]),
+        ("ambience", vec![(1, 4.0), (2, 0.0)]),
+        (
+            "hall_cuts",
+            vec![(1, 1.0), (2, 0.0), (9, 200.0), (10, 4000.0)],
+        ),
+        ("hall_early", vec![(1, 1.0), (2, 0.0), (11, 60.0)]),
+        (
+            "hall_bass_decay",
+            vec![(1, 1.0), (2, 0.0), (8, 0.0), (12, 2.0)],
+        ),
+    ];
+    for (name, changes) in appended {
+        let point = Point { name, changes };
         let mut case = render_case(
             kind,
             rate,
@@ -1191,7 +1235,12 @@ struct AutomationPoint {
 
 fn automation_points(kind: FxKind) -> Option<AutomationPoint> {
     let (initial, first_targets, retargets, stimulus) = match kind {
-        FxKind::EqBand | FxKind::HpLp | FxKind::Eq4 | FxKind::Eq8 | FxKind::Plugin => return None,
+        FxKind::EqBand
+        | FxKind::HpLp
+        | FxKind::Eq4
+        | FxKind::Eq8
+        | FxKind::Eq12
+        | FxKind::Plugin => return None,
         FxKind::GraphicEq | FxKind::ConsoleEq => return eq_extra::automation(kind),
         FxKind::DualExpander => return dynamics_extra::automation(kind),
         FxKind::CharacterCompressor => return character::automation(kind),

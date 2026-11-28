@@ -30,7 +30,7 @@ use crate::theme::{Density, LINE, Role, Token, space};
 /// The gain change axis of the map, in dB: 0 at the top.
 const CHANGE: Axis = Axis::linear(-24.0, 0.0);
 /// The lowest band map.
-const LEAST: f32 = 80.0;
+const LEAST: f32 = 64.0;
 
 /// The multiband view of a running instance: on top the band map and the
 /// selected band's transfer curve, the meters at their right; a block per

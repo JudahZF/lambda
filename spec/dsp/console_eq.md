@@ -1,9 +1,11 @@
-# Console EQ
+# Inductor 73 (console EQ)
 
 Status: **draft, PC only**, 7 November 2026. Kernel:
 `crates/lambda-dsp/src/fx/console_eq.rs`. FX kind: `ConsoleEq` (wire code
-14). This follows the conventions and real-time rules in
-[README.md](README.md). Qubit does not run this kind yet.
+14). Operators see it as `Inductor 73` (renamed 28 November 2026; the wire
+code, IDs and keys did not change). This follows the conventions and
+real-time rules in [README.md](README.md). Qubit does not run this kind
+yet.
 
 ## Purpose
 

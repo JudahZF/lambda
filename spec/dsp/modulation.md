@@ -44,7 +44,7 @@ with no ramp.
 
 | ID | key | name | unit | min | max | default | taper | kind | smoothing |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 | `model` | Model | none | 0 | 3 | 0 | Linear | choice: `Chorus`, `Ensemble`, `Dimension`, `Doubler` | Immediate |
+| 1 | `model` | Model | none | 0 | 3 | 0 | Linear | choice: 0 `Chorus`, 1 `Ensemble`, 2 `Dim Chorus`, 3 `ADT Doubler` (this document calls 2 and 3 Dimension and Doubler) | Immediate |
 | 2 | `rate_hz` | Rate | Hz | 0.05 | 10 | 0.8 | Log | continuous | Immediate; the LFO phase stays continuous |
 | 3 | `depth_percent` | Depth | % | 0 | 100 | 50 | Linear | continuous | Divide by 100, ramp the fraction |
 | 4 | `delay_ms` | Delay | ms | 1 | 50 | 8 | Log | continuous | Multiply by `Fs/1000`, ramp in frames |

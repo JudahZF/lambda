@@ -79,7 +79,10 @@ impl ToneBand {
     fn effective_gain_db(&self) -> f32 {
         match self.shape {
             Shape::Bell => self.gain.value(),
-            Shape::LowShelf | Shape::HighShelf => self.gain.value() * self.switch.value(),
+            // The console EQ has no cut bands; they would switch as shelves do.
+            Shape::LowShelf | Shape::HighShelf | Shape::HighPass | Shape::LowPass => {
+                self.gain.value() * self.switch.value()
+            }
         }
     }
 
@@ -101,7 +104,7 @@ impl ToneBand {
                 let high_q = f64::from(self.switch.value().clamp(0.0, 1.0));
                 MID_Q * (1.0 + high_q) * (1.0 + magnitude / MID_Q_GAIN_DB)
             }
-            Shape::LowShelf | Shape::HighShelf => {
+            Shape::LowShelf | Shape::HighShelf | Shape::HighPass | Shape::LowPass => {
                 SHELF_Q + SHELF_Q_RISE * magnitude / SHELF_Q_GAIN_DB
             }
         };

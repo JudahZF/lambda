@@ -8,17 +8,18 @@ Status: **draft, PC only**, 7 November 2026. Kernel:
 ## Purpose
 
 One compressor kind with a `model` choice. Each model is a circuit family:
-VCA, VCA VU, Bus, FET, Opto, Opto tube, Vari-mu and Distortion. A model
+VCA 160, VU 60, Console Bus, FET 76, Opto 2A, Blue Opto, Vari-Mu 67 and Stress VCA. A model
 selects fixed traits: detector, topology (feed-forward or feedback), knee,
 ratio and time rules, a two-stage release, and a harmonic colour shaper.
-All models share one signal path, so the controls, the meter and the
+The labels are Lambda display names (renamed 28 November 2026; the
+choice indices did not change). All models share one signal path, so the controls, the meter and the
 latency are the same for every model. The models are named after circuit
 families only. They do not emulate any product.
 
 The colour shaper runs at twice the system rate with the half-band FIR pair
 of [saturation.md](saturation.md). It adds a residual (the shaped signal
 minus its input) to a 32-frame delay of the compressed signal. At colour 0
-the residual is zero, so the wet path is an exact delay (Distortion keeps
+the residual is zero, so the wet path is an exact delay (Stress VCA keeps
 its drive at colour 0). The latency is 32 frames for every model, at both
 rates. A dry path with the same delay gives parallel compression.
 
@@ -35,7 +36,7 @@ frame, before either channel is processed.
 
 | ID | key | name | unit | min | max | default | taper | kind | smoothing |
 | --- | --- | --- | --- | ---: | ---: | ---: | --- | --- | --- |
-| 1 | `model` | Model | none | 0 | 7 | 0 | linear | choice: `VCA`, `VCA VU`, `Bus`, `FET`, `Opto`, `Opto tube`, `Vari-mu`, `Distortion` | None; next frame. Retargets the ratio ramp and the hold ramp |
+| 1 | `model` | Model | none | 0 | 7 | 0 | linear | choice: `VCA 160`, `VU 60`, `Console Bus`, `FET 76`, `Opto 2A`, `Blue Opto`, `Vari-Mu 67`, `Stress VCA` | None; next frame. Retargets the ratio ramp and the hold ramp |
 | 2 | `threshold_db` | Threshold | dB | -60 | 0 | -18 | linear | continuous | Ramp in dB |
 | 3 | `ratio` | Ratio | ratio | 1 | 20 | 4 | log | continuous | The model's ratio rule first, then ramp in ratio |
 | 4 | `attack_ms` | Attack | ms | 0.02 | 100 | 10 | log | continuous | None; the model's rule, then an immediate time step |
@@ -59,14 +60,14 @@ histories). It can click; change the model while the signal is quiet.
 
 | # | Model | Topology | Detector | Knee | Ratio rule | Attack rule (ms) | Release rule (ms) | Auto fast release | Slow factor | Charge | Two-stage | Colour |
 | --- | --- | --- | --- | --- | --- | --- | --- | ---: | ---: | ---: | --- | --- |
-| 0 | VCA | feed-forward | peak | centred 6 dB | 1..20 | 0.1..100 | 10..4000 | 40 ms | 20 | 300 ms | auto only | blend, 3 dB, b 0 |
-| 1 | VCA VU | feed-forward | VU | hard (0 dB) | 1..20 | 0.1..100 | 10..4000 | 80 ms | 20 | 500 ms | auto only | blend, 6 dB, b 0 |
-| 2 | Bus | feed-forward | peak | centred 3 dB | steps 2, 4, 10 | steps 0.1, 0.3, 1, 3, 10, 30 | steps 100, 300, 600, 1200 | 100 ms | 12 | 400 ms | auto only | blend, 6 dB, b 0 |
-| 3 | FET | feedback | peak | centred 2 dB | steps 4, 8, 12, 20 | 0.02..0.8 | 50..1100 | 50 ms | 16 | 250 ms | auto only | blend, 9 dB, b 0.15 |
-| 4 | Opto | feedback | RMS | centred 10 dB | 1..20 | 1..100 | 20..500 | 60 ms | 10 | 300 ms | always | blend, 6 dB, b 0.05 |
-| 5 | Opto tube | feedback | RMS | centred 12 dB | 1..20 | 5..100 | 30..500 | 60 ms | 20 | 600 ms | always | blend, 12 dB, b 0.35 |
-| 6 | Vari-mu | feedback | RMS | upper 24 dB | 1..20 | 0.2..100 | 100..4000 | 250 ms | 10 | 800 ms | auto only | reactive, 12 dB, b 0.25 |
-| 7 | Distortion | feed-forward | peak | hard (0 dB) | 1..20 | 0.02..100 | 10..4000 | 40 ms | 15 | 200 ms | auto only | drive 12..30 dB, b 0.3 |
+| 0 | VCA 160 | feed-forward | peak | centred 6 dB | 1..20 | 0.1..100 | 10..4000 | 40 ms | 20 | 300 ms | auto only | blend, 3 dB, b 0 |
+| 1 | VU 60 | feed-forward | VU | hard (0 dB) | 1..20 | 0.1..100 | 10..4000 | 80 ms | 20 | 500 ms | auto only | blend, 6 dB, b 0 |
+| 2 | Console Bus | feed-forward | peak | centred 3 dB | steps 2, 4, 10 | steps 0.1, 0.3, 1, 3, 10, 30 | steps 100, 300, 600, 1200 | 100 ms | 12 | 400 ms | auto only | blend, 6 dB, b 0 |
+| 3 | FET 76 | feedback | peak | centred 2 dB | steps 4, 8, 12, 20 | 0.02..0.8 | 50..1100 | 50 ms | 16 | 250 ms | auto only | blend, 9 dB, b 0.15 |
+| 4 | Opto 2A | feedback | RMS | centred 10 dB | 1..20 | 1..100 | 20..500 | 60 ms | 10 | 300 ms | always | blend, 6 dB, b 0.05 |
+| 5 | Blue Opto | feedback | RMS | centred 12 dB | 1..20 | 5..100 | 30..500 | 60 ms | 20 | 600 ms | always | blend, 12 dB, b 0.35 |
+| 6 | Vari-Mu 67 | feedback | RMS | upper 24 dB | 1..20 | 0.2..100 | 100..4000 | 250 ms | 10 | 800 ms | auto only | reactive, 12 dB, b 0.25 |
+| 7 | Stress VCA | feed-forward | peak | hard (0 dB) | 1..20 | 0.02..100 | 10..4000 | 40 ms | 15 | 200 ms | auto only | drive 12..30 dB, b 0.3 |
 
 `a..b` is a clamp. `steps` snaps to the nearest step on a log scale:
 choose the step s that gives the smallest `abs(ln(v / s))`; a tie takes the
@@ -81,8 +82,8 @@ lower step. The hold weight of the two-stage release is 0.5 for every model.
   +D dB matches a threshold D dB lower. The kernel does not add the drive
   to the audio, so the output level does not rise with it; use make-up gain.
 - **Ratio.** In the hard part of the curve, every model gives an output slope
-  of 1/ratio in the steady state, for both topologies. Bus and FET snap to
-  their steps: Bus has no 1:1 and FET compresses at 4:1 or more. Vari-mu
+  of 1/ratio in the steady state, for both topologies. Console Bus and FET 76 snap to
+  their steps: Console Bus has no 1:1 and FET 76 compresses at 4:1 or more. Vari-Mu 67
   reaches the ratio only 24 dB above the threshold; below that the ratio
   rises with the level.
 - **Attack and release.** These are the side-chain time constants after the
@@ -91,11 +92,11 @@ lower step. The hold weight of the two-stage release is 0.5 for every model.
   follower). A release below the threshold uses the side-chain time.
 - **Auto release.** When on, the release control is ignored. The fast stage
   uses the model's auto fast release, and the hold weight ramps to 0.5, so
-  the release is program-dependent. Opto and Opto tube always use the
+  the release is program-dependent. Opto 2A and Blue Opto always use the
   two-stage release; for them auto only replaces the release control by
   60 ms.
-- **Colour.** Blend models add `colour/100` of the shaper residual. Vari-mu
-  adds more as the gain reduction rises. Distortion uses colour as drive and
+- **Colour.** Blend models add `colour/100` of the shaper residual. Vari-Mu 67
+  adds more as the gain reduction rises. Stress VCA uses colour as drive and
   has harmonics at colour 0.
 - **Make-up, mix, key high-pass.** Every model uses them in the same way.
 
@@ -103,7 +104,7 @@ lower step. The hold weight of the two-stage release is 0.5 for every model.
 
 For each frame n:
 
-1. Advance all ramps. If the colour ramp moved and the model is Distortion,
+1. Advance all ramps. If the colour ramp moved and the model is Stress VCA,
    redesign the shaper.
 2. Key: per channel, update the key high-pass and blend the raw and filtered
    key. Take the largest key magnitude `p` of the channels.
@@ -217,7 +218,7 @@ r = slope * excess                      (binary32, then widened)
 The feedback slope `ρ - 1` makes the steady state match the ratio. Above
 the knee, `R = (ρ - 1) * (L - T - R)` gives `R = (1 - 1/ρ) * (L - T)`. In
 the knee, the steady state is the fixed point of `R = slope * excess(L - T -
-R)`. For Vari-mu at 4:1 and T = -20 dB: `R = (20 - R)^2 / 16` at 0 dBFS
+R)`. For Vari-Mu 67 at 4:1 and T = -20 dB: `R = (20 - R)^2 / 16` at 0 dBFS
 (R = 8.4041 dB) and `R = (10 - R)^2 / 16` at -10 dBFS (R = 3.0336 dB). The
 output slope rises from 1:1 at the threshold to about 1.4:1 over the first
 10 dB, about 2.2:1 over the next 10 dB, and 4:1 above 24 dB.
@@ -255,7 +256,7 @@ Time behaviour:
   constant and falls with the release time constant (one pole each).
 - Feedback, above the knee: the loop pole is `1 - c * ρ`. A step from below
   the threshold rises with time constant `-1 / ln(1 - c_att * ρ)` frames.
-  With FET at 4:1 and 0.8 ms, that is 9.2 frames at 48 kHz instead of 38.4.
+  With FET 76 at 4:1 and 0.8 ms, that is 9.2 frames at 48 kHz instead of 38.4.
   A step to below the threshold opens the loop (`r = 0`); R then falls with
   the side-chain release time.
 - Two-stage: S charges towards F with the charge time. When F falls, S
@@ -295,11 +296,11 @@ bias above 0 adds even harmonics. With `c = colour / 100`:
 | Colour mode | D (dB) | blend |
 | --- | --- | --- |
 | blend | fixed per model | `c` |
-| reactive (Vari-mu) | 12 | `c * (0.25 + 0.75 * min(R[n] / 15, 1))` |
-| drive (Distortion) | `12 + 18c` | 1 |
+| reactive (Vari-Mu 67) | 12 | `c * (0.25 + 0.75 * min(R[n] / 15, 1))` |
+| drive (Stress VCA) | `12 + 18c` | 1 |
 
-Vari-mu adds four times more colour at 15 dB of reduction or more than at
-none. Distortion redesigns `d` every frame while the colour ramp moves.
+Vari-Mu 67 adds four times more colour at 15 dB of reduction or more than at
+none. Stress VCA redesigns `d` every frame while the colour ramp moves.
 A model change and `reset` redesign the shaper from the current colour
 value.
 
@@ -339,7 +340,7 @@ y[n]   = F((1 - M) * x[n-32] + M * G * wet[n])
 
 M is the ramped mix / 100 and G is `10^(makeup/20)` from the ramped make-up
 (recomputed only while that ramp moves). At M = 0 the output is exactly
-`x[n-32]`. With ratio 1:1 (not Bus or FET), colour 0, make-up 0 and mix
+`x[n-32]`. With ratio 1:1 (not Console Bus or FET 76), colour 0, make-up 0 and mix
 100%, the output is exactly `x[n-32]`, apart from the flush and the sign of
 zero.
 
@@ -412,18 +413,18 @@ Startup samples are included.
 | `vca_defaults-*` | both, both | defaults; impulse, sine, levels, noise, sweep | none |
 | `<model>-impulse`, `<model>-sine` | both, both | each model 1..7; T -30, 4:1, attack 1, release 50, colour 50 | none |
 | `latency32-mix0`, `latency32-mix100` | both, both | colour 100; impulse 1e-4 on the left | largest sample at frame 32; right channel exactly zero |
-| `<model>-static-<L>dbfs` | 48 kHz, mono | each model, T -20, attack 1, release 50, colour 0; constant level L | reduction in the last 64 frames within 0.05 dB of: VCA, VCA VU, Distortion 4:1 at -5: 11.25; Bus 3:1 (snaps to 4:1) at -5: 11.25; FET 6:1 (snaps to 8:1) at -5: 13.125; Opto, Opto tube 3:1 at 0: 13.3333; Vari-mu 4:1 at -10: 3.0336 |
+| `<model>-static-<L>dbfs` | 48 kHz, mono | each model, T -20, attack 1, release 50, colour 0; constant level L | reduction in the last 64 frames within 0.05 dB of: VCA 160, VU 60, Stress VCA 4:1 at -5: 11.25; Console Bus 3:1 (snaps to 4:1) at -5: 11.25; FET 76 6:1 (snaps to 8:1) at -5: 13.125; Opto 2A, Blue Opto 3:1 at 0: 13.3333; Vari-Mu 67 4:1 at -10: 3.0336 |
 | `vca-attack_release` | both, mono | T -20, 4:1, attack 2, release 20, colour 0; -40 → -10 dBFS at 20 ms → -40 at 70 ms | 63.2% of 7.5 dB after `2 ms * Fs` frames; 36.8% after `20 ms * Fs`; both within 10%, counted from 32 frames after each step |
-| `fet-attack_release` | both, mono | FET, T -20, 4:1, attack 0.8, release 50, colour 0; same steps | 63.2% after `ceil(-1 / ln(1 - 4 * min(step(0.8), 0.25)))` frames (10 at 48 kHz, 19 at 96 kHz), within 1 frame; release 36.8% after `50 ms * Fs` within 10% |
-| `opto_tube-colour100_1khz` | 48 kHz, mono | Opto tube, 1:1, colour 100; 1 kHz sine, peak 0.25 | after 4096 frames, over a 20 ms coherent window, amplitudes at 1, 2, 3 and 5 kHz agree with the reference within 0.5 dB |
-| `automation` | both, both | at frame 0: T -30, 8:1, auto on, make-up 6, colour 60, mix 70, key high-pass on at 300 Hz; at half the ramp: model FET, T -24; levels stimulus | general checks only |
+| `fet-attack_release` | both, mono | FET 76, T -20, 4:1, attack 0.8, release 50, colour 0; same steps | 63.2% after `ceil(-1 / ln(1 - 4 * min(step(0.8), 0.25)))` frames (10 at 48 kHz, 19 at 96 kHz), within 1 frame; release 36.8% after `50 ms * Fs` within 10% |
+| `opto_tube-colour100_1khz` | 48 kHz, mono | Blue Opto, 1:1, colour 100; 1 kHz sine, peak 0.25 | after 4096 frames, over a 20 ms coherent window, amplitudes at 1, 2, 3 and 5 kHz agree with the reference within 0.5 dB |
+| `automation` | both, both | at frame 0: T -30, 8:1, auto on, make-up 6, colour 60, mix 70, key high-pass on at 300 Hz; at half the ramp: model FET 76, T -24; levels stimulus | general checks only |
 
 The kernel tests also check, at both rates: the static points above; the
-VCA and Bus (stepped) time constants; the FET loop time constant; the
-two-stage release after long and short holds for Opto and VCA auto; the
+VCA 160 and Console Bus (stepped) time constants; the FET 76 loop time constant; the
+two-stage release after long and short holds for Opto 2A and VCA auto; the
 detector ballistics; colour 0 as an exact delay for models 0 to 6; odd-only
-harmonics for VCA, VCA VU and Bus and even harmonics for FET, Opto tube and
-Vari-mu at colour 100; the Vari-mu colour rise with gain reduction; no DC
+harmonics for VCA 160, VU 60 and Console Bus and even harmonics for FET 76, Blue Opto and
+Vari-Mu 67 at colour 100; the Vari-Mu 67 colour rise with gain reduction; no DC
 from a biased shaper; fixed latency for all models; block-split and reset
 invariance; stereo link; and finite output with loud noise at every
 extreme and with model changes.

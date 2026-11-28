@@ -1,4 +1,4 @@
-//! The side-chain key of the dynamics kinds (`spec/dsp/dynamics.md`,
+//! The side-chain key of the dynamics and band kinds (`spec/dsp/dynamics.md`,
 //! "External key"): the detector reads the key, the gain acts on the audio,
 //! and without a key every kernel is bit-identical to `process`.
 
@@ -226,10 +226,13 @@ fn listen_is_the_filtered_key_and_blocks_do_not_matter() {
     let key = noise(frames, 21);
     let audio = noise(frames, 22);
     // Key filters on, so listen is not the raw key.
-    let filters: [(FxKind, &[(u16, f32)]); 5] = [
+    let filters: [(FxKind, &[(u16, f32)]); 8] = [
         (FxKind::Compressor, &[(8, 1.0), (9, 500.0)]),
         (FxKind::Gate, &[(7, 3.0), (8, 2_000.0)]),
         (FxKind::Expander, &[]),
+        (FxKind::DeEsser, &[]),
+        (FxKind::DynamicEq, &[]),
+        (FxKind::Multiband, &[]),
         (FxKind::DualExpander, &[(9, 1.0), (11, 1.0)]),
         (FxKind::CharacterCompressor, &[(10, 1.0), (11, 300.0)]),
     ];
@@ -245,8 +248,12 @@ fn listen_is_the_filtered_key_and_blocks_do_not_matter() {
         let (small, _) = keyed(&mut fx(kind, Width::Mono, values), &audio, Some(&key), 1);
         assert_eq!(listen, own, "{kind:?}");
         assert_eq!(big, small, "{kind:?}");
-        if kind == FxKind::Expander {
-            assert_eq!(listen, key);
+        // The band kinds filter the key in each band: listen is the raw key.
+        if matches!(
+            kind,
+            FxKind::Expander | FxKind::DynamicEq | FxKind::Multiband
+        ) {
+            assert_eq!(listen, key, "{kind:?}");
         } else {
             assert_ne!(listen, key, "{kind:?} filters its key");
         }
@@ -255,4 +262,64 @@ fn listen_is_the_filtered_key_and_blocks_do_not_matter() {
         FxKind::ALL.iter().filter(|kind| kind.takes_key()).count(),
         filters.len()
     );
+}
+
+/// The settled reduction of `audio` in dB over its last 100 ms.
+fn reduction_db(audio: &[f32], output: &[f32]) -> f32 {
+    let rms = |samples: &[f32]| {
+        let tail = &samples[samples.len() - 4_800..];
+        (tail.iter().map(|x| x * x).sum::<f32>() / tail.len() as f32).sqrt()
+    };
+    gain_to_db(rms(audio)) - gain_to_db(rms(output))
+}
+
+fn sine(frames: usize, hz: f32, amplitude: f32) -> Vec<f32> {
+    (0..frames)
+        .map(|n| amplitude * (std::f32::consts::TAU * hz * n as f32 / 48_000.0).sin())
+        .collect()
+}
+
+/// A band kind's case: kind, values, audio frequency (also the in-band
+/// key) and an out-of-band key frequency.
+type BandCase = (FxKind, &'static [(u16, f32)], f32, f32);
+
+/// Spec "Band kinds": the de-esser, the dynamic EQ and the multiband
+/// compressor detect the key in their bands. Audio that would trigger a
+/// band on its own passes when the key is silent, a loud key in the band
+/// cuts it, and a loud key outside the band does not.
+#[test]
+fn the_band_kinds_detect_the_key_in_their_bands() {
+    let frames = 48_000;
+    let cases: [BandCase; 3] = [
+        (FxKind::DeEsser, &[(2, -40.0), (3, 12.0)], 6_500.0, 200.0),
+        (
+            FxKind::DynamicEq,
+            &[
+                (34, 1_000.0),
+                (36, 4.0),
+                (38, -30.0),
+                (39, 20.0),
+                (40, -12.0),
+            ],
+            1_000.0,
+            10_000.0,
+        ),
+        (FxKind::Multiband, &[(49, -40.0), (50, 20.0)], 2_000.0, 60.0),
+    ];
+    for (kind, values, audio_hz, outside_hz) in cases {
+        assert!(kind.takes_key(), "{kind:?}");
+        let audio = sine(frames, audio_hz, 0.1);
+        let run = |key: Option<&[f32]>| {
+            let (output, _) = keyed(&mut fx(kind, Width::Mono, values), &audio, key, 256);
+            reduction_db(&audio, &output)
+        };
+        let own = run(None);
+        let silent = run(Some(&vec![0.0; frames]));
+        let inside = run(Some(&sine(frames, audio_hz, 0.5)));
+        let outside = run(Some(&sine(frames, outside_hz, 0.5)));
+        assert!(own > 6.0, "{kind:?} unkeyed: {own} dB");
+        assert!(silent.abs() < 0.1, "{kind:?} silent key: {silent} dB");
+        assert!(inside > 6.0, "{kind:?} key in band: {inside} dB");
+        assert!(outside.abs() < 1.0, "{kind:?} key outside: {outside} dB");
+    }
 }

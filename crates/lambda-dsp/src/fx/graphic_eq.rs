@@ -1,7 +1,8 @@
 //! A 31-band graphic EQ. See `spec/dsp/graphic_eq.md`.
 //!
-//! The bands are constant-Q bells on the ISO third-octave centres, in
-//! series. They reuse the TPT SVF of [`super::eq`].
+//! The bands are bells on the ISO third-octave centres, in series. They
+//! reuse the TPT SVF of [`super::eq`]. The curve choice sets how each
+//! band's Q follows its gain; the default is constant Q.
 
 use crate::{
     Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, Unit,
@@ -16,6 +17,48 @@ const BANDS: usize = 31;
 
 /// The parameter ID of the output trim. Band `n` (1..=31) has ID `n`.
 const OUTPUT_ID: u16 = 32;
+/// The parameter ID of the curve choice.
+const CURVE_ID: u16 = 33;
+const CURVES: &[&str] = &["Constant Q", "Proportional Q", "Digi-Q", "Hybrid"];
+/// The Q factor of the narrow curves: half the bandwidth.
+const NARROW: f64 = 2.0;
+
+/// How a band's Q follows its gain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Curve {
+    /// Q is the third-octave Q at every gain.
+    Constant,
+    /// Q is `0.5 + |gain| / 12` times the third-octave Q: wide at small
+    /// gains, narrow at large ones, equal at 6 dB.
+    Proportional,
+    /// Q is twice the third-octave Q at every gain: less overlap.
+    Narrow,
+    /// Proportional for a boost, narrow for a cut.
+    Hybrid,
+}
+
+impl Curve {
+    fn from_param(value: f32) -> Option<Self> {
+        match value {
+            0.0 => Some(Self::Constant),
+            1.0 => Some(Self::Proportional),
+            2.0 => Some(Self::Narrow),
+            3.0 => Some(Self::Hybrid),
+            _ => None,
+        }
+    }
+
+    /// The band Q for the third-octave Q `q` at `gain_db`.
+    fn q(self, q: f64, gain_db: f32) -> f64 {
+        let proportional = || q * (0.5 + f64::from(gain_db.abs()) / 12.0);
+        match self {
+            Self::Constant => q,
+            Self::Proportional => proportional(),
+            Self::Hybrid if gain_db > 0.0 => proportional(),
+            Self::Narrow | Self::Hybrid => q * NARROW,
+        }
+    }
+}
 
 /// The band Q for a bandwidth of one third of an octave between the
 /// half-gain (dB) points. The `w0 / sin(w0)` term corrects the bilinear
@@ -38,6 +81,7 @@ macro_rules! graphic_params {
                 0.0,
             ).in_group(concat!("Band ", $id), $id),)+
             ParamDesc::linear(OUTPUT_ID, "output_db", "Output", Unit::Db, -12.0, 12.0, 0.0),
+            ParamDesc::choice(CURVE_ID, "curve", "Curve", CURVES, 0),
         ]
     };
 }
@@ -56,6 +100,7 @@ fn centre_hz(number: usize) -> f32 {
 struct Band {
     /// The prewarped tangent of the fixed centre frequency.
     tangent: f64,
+    /// The third-octave Q; the curve scales it.
     q: f64,
     gain: Smoother,
     coefficients: Coefficients,
@@ -63,14 +108,15 @@ struct Band {
 }
 
 impl Band {
-    fn design(&self, gain_db: f32) -> Coefficients {
+    fn design(&self, gain_db: f32, curve: Curve) -> Coefficients {
         // A = 1 gives the output mix [1, 0, 0]: a zero-gain frame is exactly dry.
         let a = if gain_db == 0.0 {
             1.0
         } else {
             10.0_f64.powf(f64::from(gain_db) / 40.0)
         };
-        Design::band(Shape::Bell, self.tangent, a, a.sqrt(), self.q).into()
+        let q = curve.q(self.q, gain_db);
+        Design::band(Shape::Bell, self.tangent, a, a.sqrt(), q).into()
     }
 
     /// Runs the band over one block, in place.
@@ -78,7 +124,7 @@ impl Band {
         clippy::cast_possible_truncation,
         reason = "audio is f32; recursive state stays f64"
     )]
-    fn process(&mut self, channels: &mut [&mut [f32]]) {
+    fn process(&mut self, channels: &mut [&mut [f32]], curve: Curve) {
         if self.gain.is_settled() {
             // A flat, settled band is skipped. Its state is already zero.
             if self.gain.value() == 0.0 {
@@ -112,7 +158,7 @@ impl Band {
                 }
             } else {
                 let gain = self.gain.tick();
-                self.coefficients = self.design(gain);
+                self.coefficients = self.design(gain, curve);
             }
             for (state, channel) in self.state.iter_mut().zip(channels.iter_mut()) {
                 let sample = &mut channel[frame];
@@ -126,17 +172,18 @@ impl Band {
         }
     }
 
-    fn reset(&mut self) {
+    fn reset(&mut self, curve: Curve) {
         self.gain.jump(self.gain.target());
-        self.coefficients = self.design(self.gain.value());
+        self.coefficients = self.design(self.gain.value(), curve);
         self.state = [FilterState::default(); 2];
     }
 }
 
-/// A 31-band graphic EQ: constant-Q, third-octave bells in series, then an
-/// output trim. A band at 0 dB is skipped, so a flat EQ is exact.
+/// A 31-band graphic EQ: third-octave bells in series, then an output trim.
+/// A band at 0 dB is skipped, so a flat EQ is exact.
 #[derive(Debug)]
 pub struct GraphicEq {
+    curve: Curve,
     bands: [Band; BANDS],
     output: Smoother,
     output_gain: f32,
@@ -199,6 +246,7 @@ impl Kernel for GraphicEq {
         let rate = config.rate();
         let rate_hz = f64::from(rate.hz());
         let mut eq = Self {
+            curve: Curve::Constant,
             bands: std::array::from_fn(|index| {
                 let centre = centre_hz(index + 1);
                 let tangent = tangent(centre, rate_hz);
@@ -221,6 +269,16 @@ impl Kernel for GraphicEq {
     fn set_param(&mut self, id: ParamId, value: f32) {
         match id.0 {
             OUTPUT_ID => self.output.set_target(value),
+            CURVE_ID => {
+                let Some(curve) = Curve::from_param(value) else {
+                    return;
+                };
+                self.curve = curve;
+                // A band mid-ramp designs again on its next frame.
+                for band in &mut self.bands {
+                    band.coefficients = band.design(band.gain.value(), curve);
+                }
+            }
             number => {
                 if let Some(band) = usize::from(number)
                     .checked_sub(1)
@@ -234,7 +292,7 @@ impl Kernel for GraphicEq {
 
     fn process(&mut self, channels: &mut [&mut [f32]]) {
         for band in &mut self.bands {
-            band.process(channels);
+            band.process(channels, self.curve);
         }
         if self.output.is_settled() && self.output.value() == 0.0 {
             return;
@@ -251,7 +309,7 @@ impl Kernel for GraphicEq {
 
     fn reset(&mut self) {
         for band in &mut self.bands {
-            band.reset();
+            band.reset(self.curve);
         }
         self.output.jump(self.output.target());
         self.output_gain = db_to_gain(self.output.value());
@@ -525,6 +583,78 @@ mod tests {
             used.reset();
             used.process(&mut [&mut silence]);
             assert!(silence.iter().all(|&x| x == 0.0));
+        }
+    }
+
+    /// The response of one band at `gain` with `curve`, in dB, at `steps`
+    /// third-octaves above its centre.
+    fn one_band_db(rate: SampleRate, curve: f32, gain: f32, steps: f64) -> f64 {
+        let params = [(ParamId(18), gain), (ParamId(CURVE_ID), curve)];
+        let response =
+            Response::new(crate::FxKind::GraphicEq, params, rate).expect("a filter kind");
+        f64::from(response.db((1000.0 * 10.0_f64.powf(0.1 * steps)) as f32))
+    }
+
+    /// Every curve keeps the band gain at the centre. Constant Q is the
+    /// same at every gain; proportional Q is wider at small gains and
+    /// narrower at large ones; Digi-Q is narrower at every gain; Hybrid
+    /// boosts as proportional Q and cuts as Digi-Q. The kernel renders what
+    /// the response shows.
+    #[test]
+    fn curves_set_the_band_width_and_keep_the_centre_gain() {
+        for rate in SampleRate::ALL {
+            for curve in [0.0, 1.0, 2.0, 3.0] {
+                for gain in [-12.0_f32, -3.0, 3.0, 12.0] {
+                    let centre = one_band_db(rate, curve, gain, 0.0);
+                    assert!((centre - f64::from(gain)).abs() < 1e-5, "{rate:?} {curve}");
+                    let rendered = rendered_db(
+                        rate,
+                        &[(CURVE_ID, curve), (18, gain)],
+                        1000.0 * 10.0_f64.powf(0.1),
+                    );
+                    let shown = one_band_db(rate, curve, gain, 1.0);
+                    assert!((rendered - shown).abs() < 0.05, "{rate:?} {curve} {gain}");
+                }
+            }
+            // The neighbour leakage as a share of the band gain.
+            let leak =
+                |curve: f32, gain: f32| one_band_db(rate, curve, gain, 1.0) / f64::from(gain);
+            for gain in [3.0, 12.0] {
+                assert!(leak(2.0, gain) < leak(0.0, gain), "{rate:?} {gain}");
+            }
+            assert!(leak(1.0, 3.0) > leak(0.0, 3.0), "{rate:?}");
+            assert!(leak(1.0, 12.0) < leak(0.0, 12.0), "{rate:?}");
+            assert!((leak(3.0, 3.0) - leak(1.0, 3.0)).abs() < 1e-9);
+            assert!((leak(3.0, -12.0) - leak(2.0, -12.0)).abs() < 1e-9);
+            // Proportional Q equals constant Q at 6 dB.
+            assert!((leak(1.0, 6.0) - leak(0.0, 6.0)).abs() < 1e-9, "{rate:?}");
+        }
+    }
+
+    /// Constant Q, the default, is bit-identical to choosing it, and a
+    /// curve change applies to settled bands at once.
+    #[test]
+    fn constant_q_is_the_default_and_curve_changes_apply_at_once() {
+        for rate in SampleRate::ALL {
+            let input: Vec<f32> = (0..2048).map(|n| (0.05 * n as f32).sin() * 0.3).collect();
+            let run = |params: &[(u16, f32)], later: Option<f32>| {
+                let mut eq = eq(rate, Width::Mono, params);
+                if let Some(curve) = later {
+                    eq.set_param(ParamId(CURVE_ID), curve);
+                }
+                let mut output = input.clone();
+                eq.process(&mut [&mut output]);
+                output.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+            };
+            let bands = [(5, 6.0), (18, -9.0), (27, 12.0)];
+            let plain = run(&bands, None);
+            let chosen = run(&[bands.as_slice(), &[(CURVE_ID, 0.0)]].concat(), None);
+            assert_eq!(plain, chosen, "{rate:?}");
+            for curve in [1.0, 2.0, 3.0] {
+                let set_first = run(&[bands.as_slice(), &[(CURVE_ID, curve)]].concat(), None);
+                assert_ne!(set_first, plain, "{rate:?} {curve}");
+                assert_eq!(run(&bands, Some(curve)), set_first, "{rate:?} {curve}");
+            }
         }
     }
 }

@@ -1,5 +1,6 @@
 //! The wideband de-esser kernel. See `spec/dsp/deesser.md`.
 
+use super::dynamics::{KeyFrame, write_listen};
 use crate::{
     Kernel, KernelConfig, MeterDesc, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, Unit,
     db_to_gain, flush_subnormal,
@@ -123,6 +124,51 @@ impl DeEsser {
 }
 
 impl DeEsser {
+    /// One block, keyed from `key` or from the audio. See
+    /// [`Kernel::process_keyed`]. The listen output is the band-passed key.
+    fn run(
+        &mut self,
+        channels: &mut [&mut [f32]],
+        key: Option<&[&[f32]]>,
+        mut listen: Option<&mut [&mut [f32]]>,
+    ) {
+        self.block_reduction_db = 0.0;
+        self.block_power = 0.0;
+        for frame in 0..channels[0].len() {
+            let update_band = !self.frequency.is_settled() || !self.q.is_settled();
+            let update_attack = !self.attack.is_settled();
+            let update_release = !self.release.is_settled();
+            let frequency = self.frequency.tick();
+            let q = self.q.tick();
+            let threshold = self.threshold.tick();
+            let amount = self.amount.tick();
+            let attack = self.attack.tick();
+            let release = self.release.tick();
+            if update_band {
+                self.coefficients = BandCoefficients::new(self.rate, frequency, q);
+            }
+            if update_attack {
+                self.attack_coefficient = time_coefficient(self.rate, attack);
+            }
+            if update_release {
+                self.release_coefficient = time_coefficient(self.rate, release);
+            }
+
+            let input = KeyFrame::read(channels, key, frame);
+            let mut detected = [0.0_f32; 2];
+            let mut power = 0.0_f32;
+            for (channel, sample) in input.samples().iter().enumerate() {
+                detected[channel] = self.bands[channel].process(*sample, self.coefficients);
+                power = power.max(detected[channel] * detected[channel]);
+            }
+            write_listen(&mut listen, frame, &detected[..input.len]);
+            let gain = self.gain_for_power(power, threshold, amount);
+            for samples in channels.iter_mut() {
+                samples[frame] = flush_subnormal(samples[frame] * gain);
+            }
+        }
+    }
+
     /// The settled static curve.
     pub(crate) fn transfer(&self) -> DeEsserCurve {
         DeEsserCurve {
@@ -197,38 +243,16 @@ impl Kernel for DeEsser {
     }
 
     fn process(&mut self, channels: &mut [&mut [f32]]) {
-        self.block_reduction_db = 0.0;
-        self.block_power = 0.0;
-        for frame in 0..channels[0].len() {
-            let update_band = !self.frequency.is_settled() || !self.q.is_settled();
-            let update_attack = !self.attack.is_settled();
-            let update_release = !self.release.is_settled();
-            let frequency = self.frequency.tick();
-            let q = self.q.tick();
-            let threshold = self.threshold.tick();
-            let amount = self.amount.tick();
-            let attack = self.attack.tick();
-            let release = self.release.tick();
-            if update_band {
-                self.coefficients = BandCoefficients::new(self.rate, frequency, q);
-            }
-            if update_attack {
-                self.attack_coefficient = time_coefficient(self.rate, attack);
-            }
-            if update_release {
-                self.release_coefficient = time_coefficient(self.rate, release);
-            }
+        self.run(channels, None, None);
+    }
 
-            let mut power = 0.0_f32;
-            for (channel, samples) in channels.iter().enumerate() {
-                let detected = self.bands[channel].process(samples[frame], self.coefficients);
-                power = power.max(detected * detected);
-            }
-            let gain = self.gain_for_power(power, threshold, amount);
-            for samples in channels.iter_mut() {
-                samples[frame] = flush_subnormal(samples[frame] * gain);
-            }
-        }
+    fn process_keyed(
+        &mut self,
+        channels: &mut [&mut [f32]],
+        key: Option<&[&[f32]]>,
+        listen: Option<&mut [&mut [f32]]>,
+    ) {
+        self.run(channels, key, listen);
     }
 
     fn reset(&mut self) {

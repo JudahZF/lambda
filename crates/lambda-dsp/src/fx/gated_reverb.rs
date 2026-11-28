@@ -142,6 +142,7 @@ impl GatedReverb {
             1.0,
             rt60,
             high_decay_ratio,
+            1.0,
             self.rate,
         );
     }

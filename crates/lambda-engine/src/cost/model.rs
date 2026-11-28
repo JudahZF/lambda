@@ -20,9 +20,12 @@ use crate::plan::BlockFrames;
 /// November 2026): the automix op has the NOM mode, which costs more than
 /// the gain sharing that a version 6 table measured. Version 8 (26 November
 /// 2026): on macOS the measuring thread is no longer real-time; a version 7
-/// table that was measured there can be many times too high. A table
-/// of an older version does not decode, so the host measures again.
-const FORMAT_VERSION: u16 = 8;
+/// table that was measured there can be many times too high. Version 9
+/// (28 November 2026): the 12-band EQ kind (28) is new, the reverb has wet
+/// cuts, and a keyed multiband compressor splits its key too; a version 8
+/// table has no cost for the first and too low a cost for the others. A
+/// table of an older version does not decode, so the host measures again.
+const FORMAT_VERSION: u16 = 9;
 
 /// A stored calibration could not be read.
 #[derive(Debug, thiserror::Error)]
@@ -85,6 +88,9 @@ impl CostModel {
                     FxKind::HpLp => [55, 80],
                     FxKind::Eq4 => [350, 370],
                     FxKind::Eq8 => [670, 810],
+                    // Not measured on the reference machine: 1.5 times the
+                    // eight-band EQ, as each band costs the same.
+                    FxKind::Eq12 => [1_000, 1_220],
                     FxKind::Compressor => [70, 80],
                     FxKind::Gate => [50, 55],
                     FxKind::Expander => [45, 45],
@@ -95,6 +101,8 @@ impl CostModel {
                     FxKind::GraphicEq => [1_800, 2_200],
                     FxKind::ConsoleEq => [600, 900],
                     FxKind::DynamicEq => [480, 560],
+                    // Unkeyed. A keyed instance also splits its key, about
+                    // 1.5 times this; the factor of two above covers it.
                     FxKind::Multiband => [340, 420],
                     FxKind::CharacterCompressor => [290, 420],
                     FxKind::DualExpander => [60, 65],

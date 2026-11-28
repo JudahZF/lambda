@@ -153,7 +153,7 @@ fn curve_views_draw_every_kind_of_their_families() {
         .into_iter()
         .filter(|kind| families.contains(&kind.family()))
         .collect();
-    assert_eq!(kinds.len(), 16);
+    assert_eq!(kinds.len(), 17);
     for kind in kinds {
         for width in [Width::Mono, Width::Stereo] {
             for end in [None, Some(false), Some(true)] {
@@ -1629,14 +1629,14 @@ fn a_stepped_knobs_typing_reset_sends_the_default() {
 fn every_face_keeps_its_model_choice_and_one_line_legends() {
     let model = param_id(FxKind::CharacterCompressor, "model");
     let names = [
-        "VCA",
-        "VCA VU",
-        "Bus",
-        "FET",
-        "Opto",
-        "Opto tube",
-        "Vari-mu",
-        "Distortion",
+        "VCA 160",
+        "VU 60",
+        "Console Bus",
+        "FET 76",
+        "Opto 2A",
+        "Blue Opto",
+        "Vari-Mu 67",
+        "Stress VCA",
     ];
     for size in [
         Vec2::new(1280.0, 800.0),

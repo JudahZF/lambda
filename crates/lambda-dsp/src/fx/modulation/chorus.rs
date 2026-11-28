@@ -9,7 +9,7 @@ use crate::{
     flush_subnormal,
 };
 
-const MODELS: &[&str] = &["Chorus", "Ensemble", "Dimension", "Doubler"];
+const MODELS: &[&str] = &["Chorus", "Ensemble", "Dim Chorus", "ADT Doubler"];
 const MAX_DELAY_MS: f32 = 50.0;
 /// The largest excursion of any model, in ms.
 const MAX_EXCURSION_MS: f32 = 4.0;

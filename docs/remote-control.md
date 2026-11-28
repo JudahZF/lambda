@@ -1283,8 +1283,8 @@ architecture section 8.5.
 ### Side-chain keys and key listen
 
 `Edit::SetKey { fx, key }` (index 56) sets the side-chain key of a
-compressor, gate, expander, dual-threshold expander or character
-compressor (`FxKind::takes_key`): a strip and one of its taps
+compressor, gate, expander, de-esser, dynamic EQ, multiband compressor,
+source expander or character compressor (`FxKind::takes_key`): a strip and one of its taps
 (`KeySource`), or none. The model refuses a kind that takes no key
 (`ModelError::KeyKind`, 49) and a key that makes a loop through sends and
 keys, also from the instance's own strip after its inserts

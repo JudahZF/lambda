@@ -2,7 +2,8 @@
 
 Status: **draft, PC only**, 7 November 2026. Kernels in
 `crates/lambda-dsp/src/fx/enhancer/`: `TransientShaper` (FX wire code 19,
-`transient.rs`) and `BassEnhancer` (FX wire code 26, `bass.rs`). Qubit does
+`transient.rs`) and `BassEnhancer` (FX wire code 26, `bass.rs`; operators
+see it as `Sub Synth`, renamed 28 November 2026). Qubit does
 not run these kinds yet. The requirements in [README.md](README.md) also
 apply.
 
@@ -145,7 +146,7 @@ The kernel tests also check: the sustain growth on a decaying 1 kHz tone
 (more than 3 dB between 50 ms and 200 ms, both signs), linked stereo, block
 independence with 7-frame blocks, and that state flushes to zero in silence.
 
-## Bass enhancer
+## Bass enhancer (Sub Synth)
 
 ### Purpose
 

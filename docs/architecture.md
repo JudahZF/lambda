@@ -678,7 +678,8 @@ call. They match Tunnel `docs/architecture.md` section 10.
   bit-identical for any worker count.
 - **Side-chain keys** (`FxInstance::key`, `KeySource`, `Edit::SetKey`).
   An instance of a kind that takes a key (`FxKind::takes_key`: Compressor,
-  Gate, Expander, DualExpander, CharacterCompressor) may read its detector
+  Gate, Expander, DeEsser, DynamicEq, Multiband, DualExpander,
+  CharacterCompressor) may read its detector
   key from a strip at one of that strip's taps, pre-insert, pre-fader or
   post-fader (`DirectTap`), in the same block. Without a key it reads its
   own input, as before (`spec/dsp/dynamics.md`, "External key").
@@ -4533,9 +4534,9 @@ a unit file and a README; it needs the glibc version that the README names.
   LCR keeps per-frame gains for its stereo-bus identity (it is cheap). A
   surround bus has one polarity switch.
   Dynamics: the keyed kinds (compressor, gate, expander, dual expander,
-  character compressor) are linked through the fold key; the limiter,
-  de-esser, multiband, dynamic EQ and transient shaper run their groups
-  unlinked. A metered tap on a surround bus measures the fold, with no
+  character compressor, and from 28 November 2026 the de-esser, the
+  multiband compressor and the dynamic EQ) are linked through the fold
+  key; the limiter and the transient shaper run their groups unlinked. A metered tap on a surround bus measures the fold, with no
   per-channel BS.1770 weights. OSC reaches the channel's position values
   (`position/...` keys); a send's position and LFE level are reachable by
   MIDI and clients but not by OSC, as a send's pan is not. Not done: bass

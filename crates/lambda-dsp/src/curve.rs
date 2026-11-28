@@ -14,7 +14,7 @@ use crate::fx::{
     console_eq::ConsoleEq,
     deesser::DeEsser,
     dynamics::{Compressor, DualExpander, Expander, Gate},
-    eq::{Eq4, Eq8, EqBand, HpLp},
+    eq::{Eq4, Eq8, Eq12, EqBand, HpLp},
     graphic_eq::GraphicEq,
     limiter::Limiter,
     multiband::{DynamicEq, Multiband},
@@ -27,8 +27,8 @@ const MAX_BANDS: usize = 31;
 /// The magnitude response of a filter kind at its settled parameters.
 ///
 /// It covers [`FxKind::EqBand`], [`FxKind::HpLp`], [`FxKind::Eq4`],
-/// [`FxKind::Eq8`], [`FxKind::GraphicEq`], [`FxKind::ConsoleEq`] and
-/// [`FxKind::DynamicEq`]. The bands are in series, so the response in dB is
+/// [`FxKind::Eq8`], [`FxKind::Eq12`], [`FxKind::GraphicEq`] (with its
+/// curve), [`FxKind::ConsoleEq`] and [`FxKind::DynamicEq`]. The bands are in series, so the response in dB is
 /// the sum of the band responses in dB, plus the output trim of the graphic
 /// and console EQs. The console EQ's transformer stage is left out: its
 /// small-signal gain is unity.
@@ -112,6 +112,7 @@ impl Response {
             FxKind::HpLp => settle::<HpLp>(params, rate)?.add_response(&mut response),
             FxKind::Eq4 => settle::<Eq4>(params, rate)?.add_response(&mut response),
             FxKind::Eq8 => settle::<Eq8>(params, rate)?.add_response(&mut response),
+            FxKind::Eq12 => settle::<Eq12>(params, rate)?.add_response(&mut response),
             FxKind::GraphicEq => settle::<GraphicEq>(params, rate)?.add_response(&mut response),
             FxKind::ConsoleEq => settle::<ConsoleEq>(params, rate)?.add_response(&mut response),
             FxKind::DynamicEq => {
@@ -437,6 +438,30 @@ mod tests {
                 params: &[(18, 12.0), (19, -6.0), (28, 9.0), (32, -3.0)],
                 probes: &[300.0, 1_000.0, 1_120.0, 10_000.0],
             },
+            // Hybrid: a proportional-Q boost and a narrow cut.
+            Case {
+                kind: FxKind::GraphicEq,
+                full_range: false,
+                params: &[(18, 3.0), (25, -12.0), (33, 3.0)],
+                probes: &[900.0, 1_250.0, 4_500.0, 5_000.0],
+            },
+            // A high-pass, a bell, a high shelf and a low-pass.
+            Case {
+                kind: FxKind::Eq12,
+                full_range: false,
+                params: &[
+                    (17, 3.0),
+                    (18, 80.0),
+                    (20, 1.2),
+                    (131, 6.0),
+                    (132, 2.0),
+                    (177, 2.0),
+                    (179, -6.0),
+                    (193, 4.0),
+                    (194, 15_000.0),
+                ],
+                probes: &[60.0, 200.0, 1_000.0, 8_000.0, 15_000.0],
+            },
             Case {
                 kind: FxKind::ConsoleEq,
                 full_range: false,
@@ -721,6 +746,7 @@ mod tests {
             K::HpLp,
             K::Eq4,
             K::Eq8,
+            K::Eq12,
             K::GraphicEq,
             K::ConsoleEq,
             K::DynamicEq,

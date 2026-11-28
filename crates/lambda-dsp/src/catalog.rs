@@ -70,6 +70,8 @@ pub enum FxKind {
     BassEnhancer = 26,
     /// A look-ahead peak limiter: no output sample above the ceiling.
     Limiter = 27,
+    /// Twelve EQ bands: bells, shelves and 12 dB/oct cuts.
+    Eq12 = 28,
 }
 
 /// A family of FX kinds: kinds that an operator finds together and that a
@@ -127,7 +129,7 @@ impl FxFamily {
 
 impl FxKind {
     /// Every kind, in wire-code order.
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 28] = [
         Self::EqBand,
         Self::HpLp,
         Self::Eq4,
@@ -155,11 +157,12 @@ impl FxKind {
         Self::Rotary,
         Self::BassEnhancer,
         Self::Limiter,
+        Self::Eq12,
     ];
 
     /// Every kind with a kernel in this crate, in wire-code order: all
     /// kinds but [`FxKind::Plugin`].
-    pub const KERNELS: [Self; 26] = [
+    pub const KERNELS: [Self; 27] = [
         Self::EqBand,
         Self::HpLp,
         Self::Eq4,
@@ -186,6 +189,7 @@ impl FxKind {
         Self::Rotary,
         Self::BassEnhancer,
         Self::Limiter,
+        Self::Eq12,
     ];
 
     /// The name shown to operators.
@@ -199,25 +203,26 @@ impl FxKind {
             Self::Gate => "Gate",
             Self::Expander => "Expander",
             Self::DeEsser => "De-esser",
-            Self::ToneSaturation => "Tone + saturation",
+            Self::ToneSaturation => "Valve Preamp",
             Self::Reverb => "Reverb",
             Self::Delay => "Delay",
             Self::Plugin => "Plug-in",
             Self::GraphicEq => "Graphic EQ",
-            Self::ConsoleEq => "Console EQ",
+            Self::ConsoleEq => "Inductor 73",
             Self::DynamicEq => "Dynamic EQ",
             Self::Multiband => "Multiband compressor",
             Self::CharacterCompressor => "Character compressor",
-            Self::DualExpander => "Dual-threshold expander",
+            Self::DualExpander => "Source Expander",
             Self::TransientShaper => "Transient shaper",
             Self::GatedReverb => "Gated reverb",
             Self::Chorus => "Chorus",
             Self::Flanger => "Flanger",
             Self::Phaser => "Phaser",
             Self::PitchShift => "Pitch shifter",
-            Self::Rotary => "Rotary speaker",
-            Self::BassEnhancer => "Bass enhancer",
+            Self::Rotary => "Rotary 122",
+            Self::BassEnhancer => "Sub Synth",
             Self::Limiter => "Limiter",
+            Self::Eq12 => "12-band EQ",
         }
     }
 
@@ -228,6 +233,7 @@ impl FxKind {
             | Self::HpLp
             | Self::Eq4
             | Self::Eq8
+            | Self::Eq12
             | Self::ConsoleEq
             | Self::DynamicEq => FxFamily::Eq,
             Self::GraphicEq => FxFamily::GraphicEq,
@@ -274,15 +280,18 @@ impl FxKind {
     }
 
     /// True if the kind's detector can read a side-chain key
-    /// ([`crate::Kernel::process_keyed`]): the compressors, the gate and
-    /// the expanders. Not the de-esser, the multiband kinds, the limiter or
-    /// the transient shaper.
+    /// ([`crate::Kernel::process_keyed`]): the compressors, the gate, the
+    /// expanders, the de-esser, the dynamic EQ and the multiband
+    /// compressor. Not the limiter or the transient shaper.
     pub const fn takes_key(self) -> bool {
         matches!(
             self,
             Self::Compressor
                 | Self::Gate
                 | Self::Expander
+                | Self::DeEsser
+                | Self::DynamicEq
+                | Self::Multiband
                 | Self::CharacterCompressor
                 | Self::DualExpander
         )

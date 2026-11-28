@@ -1,7 +1,9 @@
-# Tone + saturation
+# Valve Preamp (tone + saturation)
 
 Status: **reference contract**, 3 October 2026. The dual stage (IDs 6 and 7) is a **draft**, 7 November 2026: PC only until Qubit adopts it. Kernel:
 `crates/lambda-dsp/src/fx/saturation.rs`, `ToneSaturation`, FX wire code 9.
+Operators see it as `Valve Preamp` (renamed 28 November 2026; the wire code,
+IDs and keys did not change).
 The requirements in [README.md](README.md) also apply.
 
 ## Purpose
@@ -36,7 +38,7 @@ extension.
 | 3 | `treble_db` | Treble | dB | -12 | 12 | 0 | linear | continuous | 20 ms, linear in dB |
 | 4 | `output_db` | Output | dB | -24 | 12 | 0 | linear | continuous | 20 ms, linear in dB |
 | 5 | `mix_percent` | Mix | % | 0 | 100 | 100 | linear | continuous | 20 ms, linear in percentage points |
-| 6 | `stages` | Stages | none | 0 | 1 | 0 | linear | choice: `Single`, `Dual` | 20 ms crossfade: the stage-two blend ramps linearly from 0 to 1 or back |
+| 6 | `stages` | Stages | none | 0 | 1 | 0 | linear | choice: 0 `Single Triode`, 1 `Dual Stage` (this document calls them `Single` and `Dual`) | 20 ms crossfade: the stage-two blend ramps linearly from 0 to 1 or back |
 | 7 | `stage_two_drive_db` | Stage two drive | dB | 0 | 24 | 6 | linear | continuous | 20 ms, linear in dB |
 
 The descriptors group the stages: `Stage 1` (index 1) holds ID 1, `Tone`

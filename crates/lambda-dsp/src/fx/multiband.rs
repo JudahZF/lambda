@@ -2,7 +2,7 @@
 
 use std::f64::consts::SQRT_2;
 
-use super::dynamics::{CurveMode, GainComputer, LEVEL_FLOOR, PeakDetector};
+use super::dynamics::{CurveMode, GainComputer, KeyFrame, LEVEL_FLOOR, PeakDetector, write_listen};
 use super::eq::{Coefficients, DEFAULT_Q, Design, FilterState, SHAPES, Shape, tangent};
 use crate::curve::{Band as ResponseBand, Biquad, Response};
 use crate::meter::BAND_CHANGES;
@@ -284,7 +284,8 @@ impl DynamicBand {
     }
 
     /// Processes one frame of every channel in place. The key filter reads
-    /// `inputs`, the kernel input. Returns the dynamic cut for the meter.
+    /// `inputs`: the kernel input or the external key, 1 or 2 channels.
+    /// Returns the dynamic cut for the meter.
     #[allow(
         clippy::cast_possible_truncation,
         reason = "audio is f32; recursive state stays f64"
@@ -366,7 +367,8 @@ impl DynamicBand {
 }
 
 /// Four bands of dynamic EQ in series. Each band detects its own region of
-/// the kernel input and moves its gain by up to its signed range.
+/// the kernel input (or of an external key) and moves its gain by up to its
+/// signed range.
 #[derive(Debug)]
 pub struct DynamicEq {
     bands: [DynamicBand; BANDS],
@@ -420,14 +422,23 @@ impl Kernel for DynamicEq {
     }
 
     fn process(&mut self, channels: &mut [&mut [f32]]) {
+        self.process_keyed(channels, None, None);
+    }
+
+    /// Every band's key filter reads the key in place of the input. The
+    /// listen output is the key itself: each band filters it on its own.
+    fn process_keyed(
+        &mut self,
+        channels: &mut [&mut [f32]],
+        key: Option<&[&[f32]]>,
+        mut listen: Option<&mut [&mut [f32]]>,
+    ) {
         self.reduction = 0.0;
-        let mut inputs = [0.0_f32; 2];
         for frame in 0..channels[0].len() {
-            for (input, samples) in inputs.iter_mut().zip(channels.iter()) {
-                *input = samples[frame];
-            }
+            let input = KeyFrame::read(channels, key, frame);
+            write_listen(&mut listen, frame, input.samples());
             for band in &mut self.bands {
-                let cut = band.tick(&inputs[..channels.len()], channels, frame);
+                let cut = band.tick(input.samples(), channels, frame);
                 self.reduction = self.reduction.max(cut);
             }
         }
@@ -632,7 +643,8 @@ impl MultibandCurve {
 }
 
 /// A four-band compressor on three Linkwitz-Riley crossovers. The bands sum
-/// to an all-pass, so unity bands give a flat magnitude.
+/// to an all-pass, so unity bands give a flat magnitude. With an external
+/// key, a second split tree divides the key for the band detectors.
 #[derive(Debug)]
 pub struct Multiband {
     rate_hz: f64,
@@ -641,6 +653,8 @@ pub struct Multiband {
     output: Smoother,
     splits: [SplitCoefficients; 3],
     channels: [ChannelSplit; 2],
+    /// The split trees of the key channels. They run only with a key.
+    key_channels: [ChannelSplit; 2],
     bands: [CompressorBand; BANDS],
     reduction: f32,
 }
@@ -688,6 +702,7 @@ impl Kernel for Multiband {
             knee: Smoother::new(params[3].default, rate, PARAM_RAMP_MS),
             output: Smoother::new(params[4].default, rate, PARAM_RAMP_MS),
             channels: [ChannelSplit::default(); 2],
+            key_channels: [ChannelSplit::default(); 2],
             bands: std::array::from_fn(|index| {
                 let first = MULTIBAND_SHARED_PARAMS + index * MULTIBAND_BAND_PARAMS;
                 CompressorBand::new(rate, &params[first..first + MULTIBAND_BAND_PARAMS])
@@ -709,13 +724,26 @@ impl Kernel for Multiband {
         }
     }
 
+    fn process(&mut self, channels: &mut [&mut [f32]]) {
+        self.process_keyed(channels, None, None);
+    }
+
+    /// The band detectors read the bands of the key, from the key split
+    /// trees, in place of the bands of the input. The listen output is the
+    /// key before the split.
     #[allow(
         clippy::cast_possible_truncation,
         reason = "audio is f32; recursive state stays f64"
     )]
-    fn process(&mut self, channels: &mut [&mut [f32]]) {
+    fn process_keyed(
+        &mut self,
+        channels: &mut [&mut [f32]],
+        key: Option<&[&[f32]]>,
+        mut listen: Option<&mut [&mut [f32]]>,
+    ) {
         self.reduction = 0.0;
         let mut signals = [[0.0_f64; BANDS]; 2];
+        let mut key_signals = [[0.0_f64; BANDS]; 2];
         for frame in 0..channels[0].len() {
             let moving = self
                 .crossovers
@@ -737,9 +765,23 @@ impl Kernel for Multiband {
             {
                 *bands = split.bands(f64::from(samples[frame]), &self.splits);
             }
+            let input = KeyFrame::read(channels, key, frame);
+            write_listen(&mut listen, frame, input.samples());
+            let detected = if key.is_some() {
+                for ((bands, split), sample) in key_signals
+                    .iter_mut()
+                    .zip(&mut self.key_channels)
+                    .zip(input.samples())
+                {
+                    *bands = split.bands(f64::from(*sample), &self.splits);
+                }
+                &key_signals[..input.len]
+            } else {
+                &signals[..width]
+            };
             let mut gains = [0.0_f64; BANDS];
             for (index, (band, gain)) in self.bands.iter_mut().zip(&mut gains).enumerate() {
-                let level = linked_level_db(signals[..width].iter().map(|bands| bands[index]));
+                let level = linked_level_db(detected.iter().map(|bands| bands[index]));
                 let (linear, reduction) = band.tick(level, knee);
                 *gain = f64::from(linear);
                 self.reduction = self.reduction.max(reduction);
@@ -765,6 +807,7 @@ impl Kernel for Multiband {
         }
         self.update_splits();
         self.channels = [ChannelSplit::default(); 2];
+        self.key_channels = [ChannelSplit::default(); 2];
         for band in &mut self.bands {
             band.reset();
         }

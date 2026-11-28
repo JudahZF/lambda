@@ -176,6 +176,74 @@ fn a_keyed_compressor_ducks_music_while_the_announcer_plays() {
     );
 }
 
+/// A band kind's case: kind, values, and the music and key frequency.
+type BandCase = (FxKind, &'static [(u16, f32)], f32);
+
+/// The band kinds through the engine: a de-esser, a dynamic EQ band and a
+/// multiband band on music, keyed from a second channel, cut the music
+/// only while the key has signal in their band.
+#[test]
+fn keyed_band_kinds_cut_music_while_their_key_plays() {
+    let rate = 48_000;
+    let cases: [BandCase; 3] = [
+        (FxKind::DeEsser, &[(2, -40.0), (3, 12.0)], 6_500.0),
+        (
+            FxKind::DynamicEq,
+            &[
+                (34, 1_000.0),
+                (36, 4.0),
+                (38, -30.0),
+                (39, 20.0),
+                (40, -12.0),
+            ],
+            1_000.0,
+        ),
+        (FxKind::Multiband, &[(49, -40.0), (50, 20.0)], 2_000.0),
+    ];
+    for (kind, values, hz) in cases {
+        let mut show = empty();
+        let music = channel(&mut show, "music", 0);
+        let voice = channel(&mut show, "voice", 1);
+        insert(
+            &mut show,
+            StripRef::Channel(music),
+            0,
+            kind,
+            values,
+            Some(key(voice, DirectTap::PreFader)),
+        );
+        direct(&mut show, music, 0);
+        let mut engine = Offline::new(show, config(2, 2, 1)).expect("the show starts");
+        // Quiet music that would trigger the band on its own; the key
+        // plays a louder tone in the band during the second second.
+        let tone = |n: usize| (std::f32::consts::TAU * hz * n as f32 / 48_000.0).sin();
+        let signal = input(
+            3 * rate,
+            |n| 0.03 * tone(n),
+            |n| {
+                if (rate..2 * rate).contains(&n) {
+                    0.5 * tone(n)
+                } else {
+                    0.0
+                }
+            },
+        );
+        let output = engine.render(&signal);
+        let window = |tenths: usize| {
+            let start = tenths * rate / 10;
+            rms_db(&output.channel(0)[start..start + 4_800])
+        };
+        let (before, during) = (window(8), window(18));
+        let music_db = gain_to_db(0.03 / 2.0_f32.sqrt());
+        assert!((before - music_db).abs() < 0.1, "{kind:?} before: {before}");
+        assert!(
+            before - during > 6.0,
+            "{kind:?} cut by {} dB",
+            before - during
+        );
+    }
+}
+
 /// The gate's open and closed level at the output sample of a step.
 struct Edge {
     closed: f32,

@@ -22,7 +22,7 @@ const DIVISIONS: &[&str] = &[
 ];
 const MAX_TIME_MS: f32 = 2_000.0;
 const LOW_PASS_OFF_HZ: f32 = 20_000.0;
-const CHARACTERS: &[&str] = &["Digital", "Bucket brigade", "Tape"];
+const CHARACTERS: &[&str] = &["Digital", "BBD Echo", "Tape Echo"];
 const DEFAULT_AGE_PERCENT: f32 = 25.0;
 const ANALOG_INTERVAL: u8 = 32;
 const NOISE_SEED: u32 = 0x6d2b_79f5;

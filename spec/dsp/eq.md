@@ -1,13 +1,16 @@
 # EQ
 
-Status: **reference contract**, 3 October 2026. Kernel:
+Status: **reference contract**, 3 October 2026; `Eq12` is a **draft, PC
+only**, 28 November 2026. Kernel:
 `crates/lambda-dsp/src/fx/eq.rs`. FX kinds: `EqBand` (1), `HpLp` (2),
-`Eq4` (3), and `Eq8` (4).
+`Eq4` (3), `Eq8` (4), and `Eq12` (28). Qubit does not run `Eq12` yet.
 
 ## Purpose
 
 `EqBand` is one bell, low-shelf, or high-shelf band. `Eq4` and `Eq8` apply
-four or eight independent bands in series. `HpLp` is a second- or fourth-order
+four or eight independent bands in series. `Eq12` applies twelve
+independent bands in series; each band is a bell, a shelf, or a 12 dB/oct
+high-pass or low-pass with the band's Q. `HpLp` is a second- or fourth-order
 Butterworth high-pass or low-pass filter. The filters use the Cytomic/Andrew
 Simper topology-preserving-transform (TPT) state-variable filter (SVF).
 The settled band responses match the Robert Bristow-Johnson (RBJ) Audio EQ
@@ -52,6 +55,20 @@ Default frequencies in band-number order:
 
 - `Eq4`: `[120, 480, 2000, 8500]` Hz.
 - `Eq8`: `[60, 120, 250, 500, 1000, 2000, 4000, 8000]` Hz.
+
+### Eq12
+
+`Eq12` has the band table of Eq4 and Eq8 for `n = 1..12`: the first band's
+IDs are 17–21 and the last band's are 193–197. Only the shape choice
+differs: it has five values.
+
+| ID | Key | Name | Unit | Min | Max | Default | Taper | Kind | Smoothing |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 16n + 1 | `band{n}_shape` | Band {n} shape | none | 0 | 4 | 0 | linear | choice: 0 Bell, 1 Low shelf, 2 High shelf, 3 High-pass, 4 Low-pass | 20 ms shape-weight morph |
+
+Default frequencies in band-number order: `[40, 63, 100, 160, 250, 400,
+630, 1000, 1600, 2500, 4000, 8000]` Hz. At the defaults every band is a
+flat bell, so `Eq12` is transparent.
 
 ### HpLp
 
@@ -111,7 +128,8 @@ The PC reference uses this order for every frame:
 4. Form the filtered output and any dry/wet or order mix.
 5. Round the output to binary32 and flush values below the flush floor.
 
-`EqBand` runs one band. `Eq4` and `Eq8` run bands 1 through 4 or 8 in order.
+`EqBand` runs one band. `Eq4`, `Eq8` and `Eq12` run bands 1 through 4, 8
+or 12 in order.
 Each band rounds and flushes its output before passing it to the next band.
 A disabled band still processes its filter state. This keeps its state warm
 for a later enable ramp. Flat bands also update their filter state.
@@ -227,6 +245,12 @@ shapes. Compute the design for each shape that has a positive normalized weight:
 | Bell | g0 | 1/(Q A) | 1 | k(A² − 1) | 0 |
 | Low shelf | g0/√A | 1/Q | 1 | k(A − 1) | A² − 1 |
 | High shelf | g0√A | 1/Q | A² | k(1 − A)A | 1 − A² |
+| High-pass (`Eq12` only) | g0 | 1/Q | 1 | −k | −1 |
+| Low-pass (`Eq12` only) | g0 | 1/Q | 0 | 0 | 1 |
+
+The two cut rows are the HpLp section design below with `k = 1/Q`: a
+second-order high-pass or low-pass at f whose gain at f is Q (−3.01 dB at
+Q = 1/√2, the Butterworth). They do not use A: a cut ignores the gain.
 
 Use each row's own k in that row's output-mix formula. Then take the
 normalized weighted sum of g, k, m0, m1, and m2 across the shapes. Compute
@@ -235,10 +259,13 @@ normalized weighted sum of g, k, m0, m1, and m2 across the shapes. Compute
 not three filters in parallel. Intermediate shape responses need not be
 RBJ band responses. The endpoints MUST match them.
 
-If the smoothed G is exactly zero, override the final output mix with
-`[1,0,0]`. Still compute g/k and update the state. This makes a flat band
-exactly transparent, including during a shape change, except for the output
-flush below F.
+If the smoothed G is exactly zero and no cut shape has a positive weight,
+override the final output mix with `[1,0,0]`. Still compute g/k and update
+the state. This makes a flat band exactly transparent, including during a
+change between bell and shelf shapes, except for the output flush below F.
+A cut is not transparent at 0 dB. A morph between a band shape and a cut
+blends the rows as above. For `EqBand`, `Eq4` and `Eq8` no cut has a
+weight, so the rule is unchanged.
 
 After the SVF output y, apply the band's clamped enable weight E:
 
@@ -403,6 +430,7 @@ steady-state sine checks so a recurrence error cannot hide in design math.
 | HpLp | 0 frames | 0 frames |
 | Eq4 | 0 frames | 0 frames |
 | Eq8 | 0 frames | 0 frames |
+| Eq12 | 0 frames | 0 frames |
 
 These are added pipeline delays. IIR phase and group delay remain part of
 the specified filter response. They are not separate alignment delay values.
@@ -457,9 +485,10 @@ arithmetic.
 | Rendered band response | 0.1-amplitude sine at f. Bell: f=20 Hz, G=+18 dB, Q=10, discard 8 s; bell and low shelf: f=1 000 Hz, G=+12 dB, Q=0.707, discard 1 s; high shelf: f=1 000 Hz, G=−12 dB, Q=0.707, discard 1 s. Measure 1 s RMS power ratio. | Bell is G dB; shelves are G/2 dB; error ≤0.05 dB. |
 | Butterworth corner | Both modes and slopes; f = 10, 100, 1 000, 20 000 Hz. Evaluate the realised transfer at f. Also render 0.1-amplitude 1 kHz sines with f=1 kHz, discard 1 s, measure 1 s. | −3.01029995664 dB ±0.05 dB. |
 | Butterworth stopband octave | Same points; high-pass probe f/2; low-pass probe min(2f, 0.45 Fs). The latter limits only the probe, not the corner. | Exact warped Butterworth formula above ±0.05 dB. An octave at 20 kHz can be outside the digital passband, so do not evaluate above Nyquist. |
-| Flat transparency | EqBand/Eq4/Eq8 at defaults; also Eq4 with zero gains, f=20 Hz, Q=10, alternating shelf shapes set without reset. Input `sin(0.1n)`, 4 096 frames. | PC output equals input exactly except values below F. Other implementations: absolute error ≤2e-6 per sample. Flatness holds during the parameter ramps. |
-| Series order and numbered IDs | 512-frame impulse of amplitude 0.5. For zero-based index i=0..3 or 0..7: shape=i mod 3, f=60·2^i Hz, G=+6 dB for even i and −6 dB for odd i, Q=1.5. Reset, then render. | PC Eq4/Eq8 equals the same sequence of EqBand instances, sample for sample. Vector error ≤2e-5 + 2e-5·abs(reference). |
-| Band morph/enable and stereo separation | Stereo, left `0.2 sin(0.07n)`, right zero, 4 096 frames. At frame 0, set the first band's shape=2, f=60 Hz, G=12 dB, Q=3, enabled=0. Apply no reset. Test EqBand/Eq4/Eq8. | Right stays zero; enable reaches dry exactly after N frames. Every sample and state stays finite; abs(output)<128. PC output is identical for blocks of 1, 19, 127, 1 024 frames and mono equals stereo left. FPGA: no transient sample-error check; after enable settles, dry output error ≤2e-6 per sample. |
+| Flat transparency | EqBand/Eq4/Eq8/Eq12 at defaults; also Eq4 with zero gains, f=20 Hz, Q=10, alternating shelf shapes set without reset. Input `sin(0.1n)`, 4 096 frames. | PC output equals input exactly except values below F. Other implementations: absolute error ≤2e-6 per sample. Flatness holds during the parameter ramps. |
+| Series order and numbered IDs | 512-frame impulse of amplitude 0.5. For zero-based index i=0..3 or 0..7: shape=i mod 3, f=60·2^i Hz, G=+6 dB for even i and −6 dB for odd i, Q=1.5. For Eq12, i=0..11 and f=40·2^(0.75 i) Hz. Reset, then render. | PC Eq4/Eq8/Eq12 equals the same sequence of EqBand instances, sample for sample. Vector error ≤2e-5 + 2e-5·abs(reference). |
+| Eq12 cuts | Band 1 high-pass or low-pass at f=1 000 Hz, G=0 and +12 dB, Q=1/√2; and at Q=2. Evaluate the realised transfer. | At Q=1/√2: within 0.001 dB of HpLp 12 dB/oct at 1 000 Hz at 250, 1 000 and 4 000 Hz, and −3.01 dB ±0.01 dB at f. At Q=2: +6.02 dB ±0.01 dB at f and below −30 dB three octaves into the stop band. The gain has no effect. Vector case `cuts`: band 1 high-pass at 80 Hz and band 12 low-pass at 12 kHz with Q 2, per-sample error ≤2e-5 + 2e-5·abs(reference). |
+| Band morph/enable and stereo separation | Stereo, left `0.2 sin(0.07n)`, right zero, 4 096 frames. At frame 0, set the first band's shape=2, f=60 Hz, G=12 dB, Q=3, enabled=0. Apply no reset. Test EqBand/Eq4/Eq8/Eq12. | Right stays zero; enable reaches dry exactly after N frames. Every sample and state stays finite; abs(output)<128. PC output is identical for blocks of 1, 19, 127, 1 024 frames and mono equals stereo left. FPGA: no transient sample-error check; after enable settles, dry output error ≤2e-6 per sample. |
 | HP/LP mode/order morph | Same stereo stimulus. At frame 0 set mode=1, slope=1, f=10 Hz without reset. Then hold these targets through an agreed settled checkpoint. | Right stays zero. Every sample and state stays finite; abs(output)<4. PC has the same block-independence and mono/stereo requirements as band morph. FPGA: no transient sample-error check; the settled checkpoint MUST meet the Butterworth response checks and the settled sample-error bound below. |
 | Fast frequency/shape changes | 4 096 successive 32-frame blocks, mono input `0.25 sin(0.11n)`. EqBand: first set G=18 dB, Q=10 and reset; before every block j set shape=j mod 3. HpLp: before every block j set mode=slope=j mod 2. For j<2 048, alternate frequency targets before every block. For j≥2 048, alternate frequency targets only before blocks divisible by 64; each full 20 ms sweep then completes. EqBand frequency targets are 20/20 000 Hz; HpLp targets are 10/20 000 Hz. Begin each of the two schedules with its low target. After the schedule, stop parameter events and hold the last targets through agreed settled checkpoints. | Every sample and state stays finite. For these stimuli, abs(EqBand output)<128 and abs(HpLp output)<4. FPGA: no transient sample-error check; the final held targets MUST meet the applicable RBJ/Butterworth response checks and the settled sample-error bound below. These are test bounds, not output limiters. |
 | Reset and flush | Build nonzero state, set targets, then reset. Process zero input. Separately seed states below F or use an impulse tail. | Targets remain; all smoothers settle at once; no pre-reset tail returns; recursive state is zero when its magnitude is below F. PC zero input after reset returns exact zero. Other implementations: absolute output error ≤2e-6. |
@@ -477,7 +506,7 @@ peak, silence, and enable requirements, not waveform residuals.
 P3 `lambda-engine calibrate` MUST measure each EQ kind at the requested rate,
 width and block size with all its design smoothers moving, as well as settled
 processing. Use overlapping shape weights and continuously retarget frequency,
-gain and Q for every Eq4/Eq8 band. For HpLp, move frequency, mode and order
+gain and Q for every Eq4/Eq8/Eq12 band. For HpLp, move frequency, mode and order
 together. A scene fade can retarget every block and keep every EQ on this
 expensive path for the whole fade. Admission MUST use the higher measured
 p99 cost, not the settled-only cost. Shared A/√A calculations reduce morph

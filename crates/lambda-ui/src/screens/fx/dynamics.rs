@@ -430,7 +430,13 @@ pub(super) fn key_source(
     // Listen.
     let spacing = ui.spacing().item_spacing.x;
     let row = crate::theme::Density::of(ui.ctx()).row();
-    let width = 28.0 + KEY_PICKER + toggle_width(ui, "Listen") + 2.0 * spacing;
+    let words = key_words(show, fx.key);
+    let picker = (galley(ui, &words, Role::Body, Token::Text, f32::INFINITY)
+        .size()
+        .x
+        + space::S16 * 2.0)
+        .clamp(72.0, KEY_PICKER);
+    let width = 28.0 + picker + toggle_width(ui, "Listen") + 2.0 * spacing;
     let layout = egui::Layout::left_to_right(egui::Align::Center);
     let anchor = ui
         .allocate_ui_with_layout(Vec2::new(width, row), layout, |ui| {
@@ -444,16 +450,9 @@ pub(super) fn key_source(
                 Token::Dim,
                 label.width(),
             );
-            let (id, place) = ui.allocate_space(Vec2::new(KEY_PICKER, row));
-            let field = picker_at(
-                ui,
-                place,
-                id,
-                &key_words(show, fx.key),
-                Token::Text,
-                editable,
-            )
-            .on_hover_text("The signal that the detector reads");
+            let (id, place) = ui.allocate_space(Vec2::new(picker, row));
+            let field = picker_at(ui, place, id, &words, Token::Text, editable)
+                .on_hover_text("The signal that the detector reads");
             let anchor = field.rect.left_bottom() + Vec2::new(0.0, space::S6);
             if editable && field.clicked() {
                 let open = ui.data(|data| data.get_temp::<KeyPick>(pick_id)).is_some();

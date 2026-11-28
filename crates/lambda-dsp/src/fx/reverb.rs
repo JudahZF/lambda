@@ -3,6 +3,7 @@
 //! The delay rings, all-pass diffusers and FDN core are shared with the
 //! gated reverb (`gated_reverb.rs`).
 
+use super::delay::one_pole;
 use crate::{
     Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, Unit, Width,
     flush_subnormal,
@@ -29,7 +30,7 @@ const PHASE_SEEDS: [u32; LINES] = [
 const MODULATION_HZ: [f64; LINES] = [0.071, 0.083, 0.097, 0.113, 0.127, 0.139, 0.157, 0.173];
 const LEFT_OUTPUT_SIGNS: [f32; LINES] = [1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0];
 const RIGHT_OUTPUT_SIGNS: [f32; LINES] = [1.0, 1.0, 1.0, 1.0, -1.0, -1.0, -1.0, -1.0];
-const MODES: &[&str] = &["Room", "Hall", "Plate", "Classic", "Ambience"];
+const MODES: &[&str] = &["Room", "Hall", "Plate 140", "Hall 224", "Ambience"];
 /// Early reflection taps of the Ambience mode: base frames at 48 kHz.
 const EARLY_FRAMES: [f64; LINES] = [149.0, 251.0, 379.0, 509.0, 661.0, 829.0, 1013.0, 1231.0];
 const EARLY_LEFT_GAINS: [f32; LINES] = [0.17, -0.145, 0.125, -0.105, 0.09, -0.075, 0.065, -0.055];
@@ -37,12 +38,20 @@ const EARLY_RIGHT_GAINS: [f32; LINES] = [0.17, 0.145, -0.125, -0.105, 0.09, 0.07
 /// The FDN output gain of the Ambience mode. Early reflections carry most
 /// of its energy.
 const AMBIENCE_LATE_GAIN: f32 = 0.35;
+/// The high cut at this value or above is off.
+const HIGH_CUT_OFF_HZ: f32 = 20_000.0;
+/// The low cut at 0 Hz is off; the filter then rests at this corner.
+const LOW_CUT_REST_HZ: f64 = 20.0;
+/// The crossover of the bass decay shelf in each FDN line, in Hz.
+const BASS_CROSSOVER_HZ: f64 = 200.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
     Room,
     Hall,
+    /// Shown as `Plate 140`.
     Plate,
+    /// Shown as `Hall 224`.
     Classic,
     Ambience,
 }
@@ -204,6 +213,10 @@ pub(crate) struct Fdn {
     absorption_state: [f32; LINES],
     absorption_gain: [f32; LINES],
     absorption_pole: [f32; LINES],
+    /// `k - 1` of each line's bass shelf; 0 is off.
+    bass_shelf: [f32; LINES],
+    bass_pole: f32,
+    bass_state: [f32; LINES],
 }
 
 impl Fdn {
@@ -214,11 +227,16 @@ impl Fdn {
             absorption_state: [0.0; LINES],
             absorption_gain: [0.0; LINES],
             absorption_pole: [0.0; LINES],
+            bass_shelf: [0.0; LINES],
+            bass_pole: 0.0,
+            bass_state: [0.0; LINES],
         }
     }
 
     /// Designs the absorption filters at the 48 kHz reference rate.
-    /// `high_decay_ratio` is the Nyquist RT60 over the DC RT60.
+    /// `high_decay_ratio` is the Nyquist RT60 over the DC RT60, and
+    /// `bass_decay_ratio` the DC RT60 of the bass shelf over the DC RT60
+    /// (1 is no shelf).
     #[allow(
         clippy::cast_possible_truncation,
         reason = "stable filter coefficients are in the f32 range"
@@ -229,8 +247,10 @@ impl Fdn {
         size: f64,
         rt60_seconds: f64,
         high_decay_ratio: f64,
+        bass_decay_ratio: f64,
         rate: f64,
     ) {
+        self.bass_pole = one_pole(BASS_CROSSOVER_HZ, rate);
         for (i, base_frames) in base_frames.into_iter().enumerate() {
             let delay_seconds = base_frames * size / 48_000.0;
             let gain = (-3.0 * std::f64::consts::LN_10 * delay_seconds / rt60_seconds).exp();
@@ -238,6 +258,11 @@ impl Fdn {
                 / (rt60_seconds * high_decay_ratio))
                 .exp();
             self.absorption_gain[i] = gain as f32;
+            // A ratio of exactly 1 gives the same exponent, so the shelf is 0.
+            let bass_gain = (-3.0 * std::f64::consts::LN_10 * delay_seconds
+                / (rt60_seconds * bass_decay_ratio))
+                .exp();
+            self.bass_shelf[i] = (bass_gain / gain - 1.0) as f32;
             // Limit the 48 kHz pole, then preserve its time constant at this rate.
             let reference_pole =
                 ((gain - high_gain) / (gain + high_gain)).min(MAX_REFERENCE_ABSORPTION_POLE);
@@ -255,7 +280,17 @@ impl Fdn {
             let pole = self.absorption_pole[i];
             self.absorption_state[i] =
                 flush_subnormal((1.0 - pole) * taps[i] + pole * self.absorption_state[i]);
-            feedback[i] = flush_subnormal(self.absorption_gain[i] * self.absorption_state[i]);
+            let mut absorbed = self.absorption_state[i];
+            let bass_shelf = self.bass_shelf[i];
+            if bass_shelf == 0.0 {
+                self.bass_state[i] = 0.0;
+            } else {
+                let bass_pole = self.bass_pole;
+                self.bass_state[i] =
+                    flush_subnormal((1.0 - bass_pole) * absorbed + bass_pole * self.bass_state[i]);
+                absorbed = flush_subnormal(absorbed + bass_shelf * self.bass_state[i]);
+            }
+            feedback[i] = flush_subnormal(self.absorption_gain[i] * absorbed);
         }
         hadamard(&mut feedback);
         let mut wet = [0.0; 2];
@@ -274,11 +309,13 @@ impl Fdn {
             line.reset();
         }
         self.absorption_state.fill(0.0);
+        self.bass_state.fill(0.0);
     }
 }
 
 /// A room, hall, plate, classic or ambience reverb for mono and stereo
-/// return buses.
+/// return buses, with wet low and high cuts, added early reflections and a
+/// bass decay control.
 #[derive(Debug)]
 pub struct Reverb {
     rate: f64,
@@ -290,6 +327,16 @@ pub struct Reverb {
     size_percent: Smoother,
     width_percent: Smoother,
     mix_percent: Smoother,
+    early_percent: Smoother,
+    bass_decay: Smoother,
+    /// The low cut: the pole of its one-pole low-pass, and the amount of
+    /// that low-pass to subtract (0 is off).
+    low_cut_pole: Smoother,
+    low_cut_amount: Smoother,
+    /// The pole of the high cut one-pole low-pass (0 is off).
+    high_cut_pole: Smoother,
+    low_cut_state: [f32; 2],
+    high_cut_state: [f32; 2],
     predelays: [DelayLine; 2],
     diffusers: [[AllPass; DIFFUSERS]; 2],
     fdn: Fdn,
@@ -309,8 +356,33 @@ impl Reverb {
             size,
             rt60_seconds,
             high_decay_ratio,
+            f64::from(self.bass_decay.value()),
             self.rate,
         );
+    }
+
+    /// Ticks the cut controls, then runs the wet low cut and the wet high
+    /// cut on each wet channel. Each state follows the wet signal even when
+    /// its cut is off, and an off cut leaves the wet value unchanged, bit
+    /// for bit.
+    fn cut(&mut self, wet: &mut [f32; 2]) {
+        let low_pole = self.low_cut_pole.tick().clamp(0.0, 1.0);
+        let low_amount = self.low_cut_amount.tick().clamp(0.0, 1.0);
+        let high_pole = self.high_cut_pole.tick().clamp(0.0, 1.0);
+        let channels = self.width.channels();
+        let states = self.low_cut_state.iter_mut().zip(&mut self.high_cut_state);
+        for (wet, (low, high)) in wet.iter_mut().zip(states).take(channels) {
+            *low = flush_subnormal((1.0 - low_pole) * *wet + low_pole * *low);
+            if low_amount > 0.0 {
+                *wet = flush_subnormal(*wet - low_amount * *low);
+            }
+            if high_pole > 0.0 {
+                *high = flush_subnormal((1.0 - high_pole) * *wet + high_pole * *high);
+                *wet = *high;
+            } else {
+                *high = *wet;
+            }
+        }
     }
 
     fn frame(&mut self, input: [f32; 2]) -> [f32; 2] {
@@ -320,6 +392,8 @@ impl Reverb {
         let size = f64::from(self.size_percent.tick()) * 0.01;
         let width = self.width_percent.tick() * 0.01;
         let mix = self.mix_percent.tick() * 0.01;
+        let early_gain = self.early_percent.tick() * 0.01;
+        self.bass_decay.tick();
         if self.coefficient_clock == 0 {
             self.update_absorption();
         }
@@ -339,7 +413,7 @@ impl Reverb {
             } else {
                 RIGHT_DIFFUSION_SCALE
             };
-            if self.mode == Mode::Ambience {
+            if self.mode == Mode::Ambience || early_gain > 0.0 {
                 let gains = if channel == 0 {
                     EARLY_LEFT_GAINS
                 } else {
@@ -375,8 +449,16 @@ impl Reverb {
         }
         let mut wet = self.fdn.step(&frames, diffused);
         if self.mode == Mode::Ambience {
+            // Ambience has the bank built in at level 1; the control adds to it.
+            let early_level = 1.0 + early_gain;
             for channel in 0..2 {
-                wet[channel] = flush_subnormal(AMBIENCE_LATE_GAIN * wet[channel] + early[channel]);
+                wet[channel] = flush_subnormal(
+                    AMBIENCE_LATE_GAIN * wet[channel] + early_level * early[channel],
+                );
+            }
+        } else if early_gain > 0.0 {
+            for channel in 0..2 {
+                wet[channel] = flush_subnormal(wet[channel] + early_gain * early[channel]);
             }
         }
         if self.width == Width::Stereo {
@@ -384,6 +466,7 @@ impl Reverb {
             let stereo_side = 0.5 * (wet[0] - wet[1]) * width;
             wet = [mid + stereo_side, mid - stereo_side];
         }
+        self.cut(&mut wet);
         [
             flush_subnormal((1.0 - mix) * input[0] + mix * wet[0]),
             flush_subnormal((1.0 - mix) * input[1] + mix * wet[1]),
@@ -434,6 +517,26 @@ impl Kernel for Reverb {
             100.0,
             50.0,
         ),
+        ParamDesc::linear(9, "low_cut_hz", "Low cut", Unit::Hz, 0.0, 1_000.0, 0.0),
+        ParamDesc::log(
+            10,
+            "high_cut_hz",
+            "High cut",
+            Unit::Hz,
+            500.0,
+            HIGH_CUT_OFF_HZ,
+            HIGH_CUT_OFF_HZ,
+        ),
+        ParamDesc::linear(
+            11,
+            "early_percent",
+            "Early reflections",
+            Unit::Percent,
+            0.0,
+            100.0,
+            0.0,
+        ),
+        ParamDesc::linear(12, "bass_decay", "Bass decay", Unit::Ratio, 0.5, 2.0, 1.0),
     ];
 
     fn latency(_rate: SampleRate) -> u32 {
@@ -461,6 +564,13 @@ impl Kernel for Reverb {
             size_percent: smoother(100.0),
             width_percent: smoother(100.0),
             mix_percent: smoother(100.0),
+            early_percent: smoother(0.0),
+            bass_decay: smoother(1.0),
+            low_cut_pole: smoother(one_pole(LOW_CUT_REST_HZ, rate)),
+            low_cut_amount: smoother(0.0),
+            high_cut_pole: smoother(0.0),
+            low_cut_state: [0.0; 2],
+            high_cut_state: [0.0; 2],
             predelays: std::array::from_fn(|_| DelayLine::new(0.2 * rate + max_early)),
             diffusers: std::array::from_fn(|_| {
                 std::array::from_fn(|stage| AllPass {
@@ -500,6 +610,26 @@ impl Kernel for Reverb {
             5 => self.mix_percent.set_target(value),
             6 => self.size_percent.set_target(value),
             7 => self.width_percent.set_target(value),
+            9 => {
+                let cutoff = if value > 0.0 {
+                    f64::from(value)
+                } else {
+                    LOW_CUT_REST_HZ
+                };
+                self.low_cut_pole.set_target(one_pole(cutoff, self.rate));
+                self.low_cut_amount
+                    .set_target(if value > 0.0 { 1.0 } else { 0.0 });
+            }
+            10 => {
+                let pole = if value >= HIGH_CUT_OFF_HZ {
+                    0.0
+                } else {
+                    one_pole(f64::from(value), self.rate)
+                };
+                self.high_cut_pole.set_target(pole);
+            }
+            11 => self.early_percent.set_target(value),
+            12 => self.bass_decay.set_target(value),
             _ => {}
         }
     }
@@ -532,6 +662,8 @@ impl Kernel for Reverb {
             }
         }
         self.fdn.reset();
+        self.low_cut_state = [0.0; 2];
+        self.high_cut_state = [0.0; 2];
         self.phases = PHASE_SEEDS;
         self.coefficient_clock = 0;
         for smoother in [
@@ -541,6 +673,11 @@ impl Kernel for Reverb {
             &mut self.size_percent,
             &mut self.width_percent,
             &mut self.mix_percent,
+            &mut self.early_percent,
+            &mut self.bass_decay,
+            &mut self.low_cut_pole,
+            &mut self.low_cut_amount,
+            &mut self.high_cut_pole,
         ] {
             smoother.jump(smoother.target());
         }
@@ -832,11 +969,26 @@ mod tests {
     #[test]
     fn reverb_maximum_decay_is_finite_and_bounded_for_twenty_seconds() {
         for rate in SampleRate::ALL {
-            for mode in [0.0, 1.0, 2.0, 3.0, 4.0] {
+            // Every mode at the defaults of the new controls, then Hall (the
+            // longest lines) and Plate (the shortest) with the longest bass
+            // decay and every early reflection.
+            for (mode, bass, early) in [0.0, 1.0, 2.0, 3.0, 4.0]
+                .map(|mode| (mode, 1.0, 0.0))
+                .into_iter()
+                .chain([(1.0, 2.0, 100.0), (2.0, 2.0, 100.0)])
+            {
                 let mut reverb = configured(
                     rate,
                     Width::Stereo,
-                    &[(1, mode), (2, 200.0), (3, 10_000.0), (8, 0.0), (6, 50.0)],
+                    &[
+                        (1, mode),
+                        (2, 200.0),
+                        (3, 10_000.0),
+                        (8, 0.0),
+                        (6, 50.0),
+                        (11, early),
+                        (12, bass),
+                    ],
                 );
                 let mut seed = 0x1234_5678;
                 let mut left = [0.0; 1024];
@@ -852,7 +1004,7 @@ mod tests {
                     for &sample in left[..frames].iter().chain(&right[..frames]) {
                         assert!(
                             sample.is_finite() && sample.abs() < 8.0,
-                            "{rate:?}, {mode}, {sample}"
+                            "{rate:?}, {mode}, bass {bass}, {sample}"
                         );
                     }
                     remaining -= frames;
@@ -914,6 +1066,10 @@ mod tests {
                     reverb.set_param(ParamId(3), 2_700.0);
                     reverb.set_param(ParamId(8), 75.0);
                     reverb.set_param(ParamId(6), 120.0);
+                    reverb.set_param(ParamId(9), 300.0);
+                    reverb.set_param(ParamId(10), 6_000.0);
+                    reverb.set_param(ParamId(11), 50.0);
+                    reverb.set_param(ParamId(12), 1.5);
                 }
                 render(&mut first, &mut a, 1024);
                 render(&mut second, &mut b, 7);
@@ -928,7 +1084,16 @@ mod tests {
                 let mut fresh = configured(
                     rate,
                     width,
-                    &[(1, mode), (3, 2_700.0), (8, 75.0), (6, 120.0)],
+                    &[
+                        (1, mode),
+                        (3, 2_700.0),
+                        (8, 75.0),
+                        (6, 120.0),
+                        (9, 300.0),
+                        (10, 6_000.0),
+                        (11, 50.0),
+                        (12, 1.5),
+                    ],
                 );
                 let mut c = source;
                 render(&mut fresh, &mut c, 128);
@@ -985,6 +1150,147 @@ mod tests {
                 assert_eq!(audio, input);
                 assert_eq!(Reverb::latency(rate), 0);
             }
+        }
+    }
+
+    /// The squared magnitude of the DFT of `samples` at `hz`.
+    fn band_energy(samples: &[f32], hz: f64, rate: SampleRate) -> f64 {
+        let omega = std::f64::consts::TAU * hz / f64::from(rate.hz());
+        let (mut re, mut im) = (0.0, 0.0);
+        for (n, &sample) in samples.iter().enumerate() {
+            let phase = omega * n as f64;
+            re += f64::from(sample) * phase.cos();
+            im -= f64::from(sample) * phase.sin();
+        }
+        re * re + im * im
+    }
+
+    /// The wet cuts are first-order filters on the wet output: each one
+    /// cuts its stop band and leaves its pass band.
+    #[test]
+    fn reverb_wet_low_and_high_cuts_shape_the_tail() {
+        for rate in SampleRate::ALL {
+            let response = |params: &[(u16, f32)]| {
+                let mut params = params.to_vec();
+                params.push((3, 800.0));
+                let mut reverb = configured(rate, Width::Mono, &params);
+                let mut audio = impulse(rate, 3, Width::Mono);
+                render(&mut reverb, &mut audio, 1024);
+                audio.remove(0)
+            };
+            let plain = response(&[]);
+            let low_cut = response(&[(9, 500.0)]);
+            let high_cut = response(&[(10, 1_000.0)]);
+            let db = |cut: &[f32], hz: f64| {
+                10.0 * (band_energy(cut, hz, rate) / band_energy(&plain, hz, rate)).log10()
+            };
+            println!(
+                "Wet cuts {rate:?}: low cut {:.1} dB at 50 Hz, {:.1} dB at 8 kHz; \
+                 high cut {:.1} dB at 50 Hz, {:.1} dB at 8 kHz",
+                db(&low_cut, 50.0),
+                db(&low_cut, 8_000.0),
+                db(&high_cut, 50.0),
+                db(&high_cut, 8_000.0)
+            );
+            assert!(db(&low_cut, 50.0) < -12.0, "{rate:?}");
+            assert!(db(&low_cut, 8_000.0).abs() < 0.5, "{rate:?}");
+            assert!(db(&high_cut, 8_000.0) < -12.0, "{rate:?}");
+            assert!(db(&high_cut, 50.0).abs() < 0.5, "{rate:?}");
+        }
+    }
+
+    /// A cut at its off value, set after creation, leaves the output bit
+    /// for bit as it was: 0 Hz and 20 kHz are exact bypasses, and so are
+    /// no early reflections and a bass decay of 1.
+    #[test]
+    fn reverb_new_controls_at_their_off_values_are_exact_bypasses() {
+        for rate in SampleRate::ALL {
+            for width in Width::ALL {
+                for mode in [0.0, 1.0, 2.0, 3.0, 4.0] {
+                    let mut plain = configured(rate, width, &[(1, mode)]);
+                    // Move every new control away and back, then settle.
+                    let mut moved = configured(
+                        rate,
+                        width,
+                        &[(1, mode), (9, 400.0), (10, 2_000.0), (11, 80.0), (12, 0.5)],
+                    );
+                    for (id, value) in [(9, 0.0), (10, 20_000.0), (11, 0.0), (12, 1.0)] {
+                        moved.set_param(ParamId(id), value);
+                    }
+                    moved.reset();
+                    assert!(moved.fdn.bass_shelf.iter().all(|&shelf| shelf == 0.0));
+                    let mut a = impulse(rate, 1, width);
+                    let mut b = a.clone();
+                    render(&mut plain, &mut a, 1024);
+                    render(&mut moved, &mut b, 1024);
+                    let bits = |audio: &[Vec<f32>]| -> Vec<u32> {
+                        audio
+                            .iter()
+                            .flatten()
+                            .map(|sample| sample.to_bits())
+                            .collect()
+                    };
+                    assert_eq!(bits(&a), bits(&b), "{rate:?} {width:?} mode {mode}");
+                }
+            }
+        }
+    }
+
+    /// Early reflections add the tap bank to every mode. Ambience has the
+    /// bank built in, so the control adds to it.
+    #[test]
+    fn reverb_early_reflections_add_early_energy() {
+        for rate in SampleRate::ALL {
+            let early_fraction = |mode: f32, early: f32| {
+                let mut reverb = configured(rate, Width::Mono, &[(1, mode), (2, 0.0), (11, early)]);
+                let mut audio = impulse(rate, 3, Width::Mono);
+                render(&mut reverb, &mut audio, 1024);
+                let energy = |samples: &[f32]| {
+                    samples
+                        .iter()
+                        .map(|&sample| f64::from(sample).powi(2))
+                        .sum::<f64>()
+                };
+                let early_end = 3 * rate.hz() as usize / 100;
+                energy(&audio[0][..early_end]) / energy(&audio[0])
+            };
+            for mode in [0.0, 1.0, 2.0, 3.0] {
+                let none = early_fraction(mode, 0.0);
+                let full = early_fraction(mode, 100.0);
+                println!("Early energy {rate:?}, mode={mode}: 0% {none:.3}, 100% {full:.3}");
+                assert!(full > none + 0.05, "{rate:?} mode {mode}: {none} {full}");
+            }
+            assert!(early_fraction(4.0, 100.0) > early_fraction(4.0, 0.0));
+        }
+    }
+
+    /// Bass decay sets the DC RT60 of each line to `bass_decay` times the
+    /// decay; at the reference Nyquist the shelf has almost no effect.
+    #[test]
+    fn reverb_bass_decay_scales_the_low_frequency_rt60() {
+        for rate in SampleRate::ALL {
+            for bass in [0.5_f32, 1.0, 2.0] {
+                let reverb = configured(rate, Width::Mono, &[(3, 1_500.0), (12, bass)]);
+                for i in 0..LINES {
+                    let delay_seconds = reverb.mode.line_frames()[i] / 48_000.0;
+                    let dc_gain = f64::from(reverb.fdn.absorption_gain[i])
+                        * (1.0 + f64::from(reverb.fdn.bass_shelf[i]));
+                    let low_rt60 = -3.0 * std::f64::consts::LN_10 * delay_seconds / dc_gain.ln();
+                    let target = 1.5 * f64::from(bass);
+                    assert!((low_rt60 / target - 1.0).abs() < 1e-4, "{rate:?} {bass}");
+                }
+            }
+            // The late tail keeps more low end with a longer bass decay.
+            let late_bass = |bass: f32| {
+                let mut reverb = configured(rate, Width::Mono, &[(3, 1_500.0), (12, bass)]);
+                let mut audio = impulse(rate, 4, Width::Mono);
+                render(&mut reverb, &mut audio, 1024);
+                let tail = &audio[0][rate.hz() as usize..];
+                band_energy(tail, 60.0, rate) / band_energy(tail, 4_000.0, rate)
+            };
+            let (short, unity, long) = (late_bass(0.5), late_bass(1.0), late_bass(2.0));
+            println!("Late 60 Hz / 4 kHz {rate:?}: {short:.3e} {unity:.3e} {long:.3e}");
+            assert!(short < unity && unity < long, "{rate:?}");
         }
     }
 }

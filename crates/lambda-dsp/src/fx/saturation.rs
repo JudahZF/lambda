@@ -10,7 +10,7 @@ use crate::{
 
 pub(crate) const PHASE_TAPS: usize = 32;
 pub(crate) const LATENCY_FRAMES: usize = 32;
-const STAGES: &[&str] = &["Single", "Dual"];
+const STAGES: &[&str] = &["Single Triode", "Dual Stage"];
 /// The corner of both stage-two coupling high-passes, in Hz.
 const COUPLING_HZ: f64 = 10.0;
 /// The bias of the stage-two curve. It moves the operating point off the
@@ -235,7 +235,7 @@ impl ChannelState {
 
 /// Two tone shelves and a symmetric, 2x oversampled tanh preamp. A
 /// second, asymmetric stage with coupling high-passes is optional
-/// ("Dual"). It runs in the same oversampled domain.
+/// ("Dual Stage"). It runs in the same oversampled domain.
 ///
 /// Both the wet and dry paths have a fixed delay of 32 base-rate frames.
 #[derive(Debug)]

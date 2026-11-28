@@ -149,7 +149,9 @@ it. The same convention applies to the gate.
 
 ### Dual-threshold expander
 
-*Added 7 November 2026.* Kind `DualExpander`, wire code 18.
+*Added 7 November 2026.* Kind `DualExpander`, wire code 18. Operators see
+it as `Source Expander` (renamed 28 November 2026; the wire code, IDs and
+keys did not change).
 
 | ID | Key | Name | Unit | Min | Max | Default | Taper | Kind | Smoothing |
 | --- | --- | --- | --- | ---: | ---: | ---: | --- | --- | --- |
@@ -254,7 +256,10 @@ per channel. A parameter update takes effect before the following frame.
 ### External key
 
 *Added 10 November 2026.* Compressor, Gate, Expander and DualExpander take an
-external key (`FxKind::takes_key`). A compressor keyed from an announcer is a
+external key (`FxKind::takes_key`); so do CharacterCompressor
+([character.md](character.md)) and, from 28 November 2026, DeEsser
+([deesser.md](deesser.md)), DynamicEq and Multiband
+([multiband.md](multiband.md)), with the rules below. A compressor keyed from an announcer is a
 ducker: there is no separate ducker kind. `Kernel::process_keyed` gives the
 kernel the audio channels (in place, as `process`), the key channels
 (read only) or none, and a listen output or none.
@@ -293,8 +298,7 @@ kernel the audio channels (in place, as `process`), the key channels
 *Added 14 November 2026.* On a surround bus the engine runs one instance as
 several kernels, one per channel group (`base.md`, "Bus formats"): a
 stereo kernel per left and right pair, a mono kernel for C and one for
-LFE, each with the same parameters. For a kind that takes a key (the four
-kinds above and the character compressor, `character.md`), every
+LFE, each with the same parameters. For a kind that takes a key (`FxKind::takes_key`), every
 group's kernel is keyed from the **same** key: the instance's external key
 when it has one (and its delay is full), otherwise the fold to stereo of
 the instance's input (`base.md`, "Fold to stereo": LFE is not in it). By
@@ -304,11 +308,12 @@ loud channel reduces the gain of every channel by the same amount, as one
 processor. Key listen plays the first group's key. The groups' gain
 reduction meter is the first group's.
 
-Dynamics kinds that do not take a key (limiter, de-esser, multiband,
-dynamic EQ, transient shaper) run their groups **unlinked** on
-a surround bus in this version: each group reacts only to its own
-channels. A linked detector for them needs a key input that they do not
-have.
+Dynamics kinds that do not take a key (limiter, transient shaper) run
+their groups **unlinked** on a surround bus in this version: each group
+reacts only to its own channels. A linked detector for them needs a key
+input that they do not have. The de-esser, the dynamic EQ and the
+multiband compressor take a key from 28 November 2026, so their groups
+are linked by the rule above.
 
 ## Equations
 

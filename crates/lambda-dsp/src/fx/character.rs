@@ -22,14 +22,14 @@ const DC_BLOCK_HZ: f32 = 5.0;
 const CENTRE: usize = PHASE_TAPS / 2;
 
 const MODEL_LABELS: &[&str] = &[
-    "VCA",
-    "VCA VU",
-    "Bus",
-    "FET",
-    "Opto",
-    "Opto tube",
-    "Vari-mu",
-    "Distortion",
+    "VCA 160",
+    "VU 60",
+    "Console Bus",
+    "FET 76",
+    "Opto 2A",
+    "Blue Opto",
+    "Vari-Mu 67",
+    "Stress VCA",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

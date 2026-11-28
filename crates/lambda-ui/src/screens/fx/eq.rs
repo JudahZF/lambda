@@ -58,7 +58,7 @@ const GAIN_MARKS: [(f32, &str); 7] = [
     (18.0, "+18"),
 ];
 /// The lowest graph: under it the blocks would not show.
-const LEAST: f32 = 100.0;
+const LEAST: f32 = 64.0;
 /// The share of the fill under a band's part of the curve: a band, the
 /// selected band.
 const FILL: (f32, f32) = (0.22, 0.42);

@@ -9,16 +9,18 @@ use crate::{
 };
 
 pub(crate) const SHAPES: &[&str] = &["Bell", "Low shelf", "High shelf"];
+/// The shapes of an `Eq12` band: the three band shapes, then two cuts.
+const CUT_SHAPES: &[&str] = &["Bell", "Low shelf", "High shelf", "High-pass", "Low-pass"];
 pub(crate) const DEFAULT_Q: f32 = 0.707;
 
 macro_rules! band_params {
-    ($(($band:literal, $freq_hz:literal)),+ $(,)?) => {
+    ($shapes:expr; $(($band:literal, $freq_hz:literal)),+ $(,)?) => {
         &[$(
             ParamDesc::choice(
                 $band * 16 + 1,
                 concat!("band", $band, "_shape"),
                 concat!("Band ", $band, " shape"),
-                SHAPES,
+                $shapes,
                 0,
             ).in_group(concat!("Band ", $band), $band),
             ParamDesc::log(
@@ -54,10 +56,27 @@ pub(crate) enum Shape {
     Bell,
     LowShelf,
     HighShelf,
+    /// A second-order high-pass with the band's Q. It ignores the gain.
+    HighPass,
+    /// A second-order low-pass with the band's Q. It ignores the gain.
+    LowPass,
 }
 
 impl Shape {
+    /// The band shapes, in choice order.
     pub(crate) const ALL: [Self; 3] = [Self::Bell, Self::LowShelf, Self::HighShelf];
+    /// The band shapes and the cuts, in `Eq12` choice order.
+    const WITH_CUTS: [Self; 5] = [
+        Self::Bell,
+        Self::LowShelf,
+        Self::HighShelf,
+        Self::HighPass,
+        Self::LowPass,
+    ];
+
+    const fn is_cut(self) -> bool {
+        matches!(self, Self::HighPass | Self::LowPass)
+    }
 
     pub(crate) fn from_param(value: f32) -> Self {
         match value {
@@ -102,6 +121,8 @@ impl Design {
                     mix: [a * a, k * (1.0 - a) * a, 1.0 - a * a],
                 }
             }
+            Shape::HighPass => Self::hp_lp(tangent, 1.0 / q, 0.0),
+            Shape::LowPass => Self::hp_lp(tangent, 1.0 / q, 1.0),
         }
     }
 
@@ -192,22 +213,44 @@ pub(crate) fn tangent(freq_hz: f32, rate_hz: f64) -> f64 {
     (PI * frequency / rate_hz).tan()
 }
 
+/// One parametric band with `S` shapes: the first `S` of
+/// [`Shape::WITH_CUTS`].
 #[derive(Debug)]
-struct Band {
+struct Band<const S: usize> {
     rate_hz: f64,
     frequency: Smoother,
     gain: Smoother,
     q: Smoother,
-    shape_mix: [Smoother; 3],
+    shape_mix: [Smoother; S],
     enabled: Smoother,
     coefficients: Coefficients,
     state: [FilterState; 2],
 }
 
-impl Band {
+impl<const S: usize> Band<S> {
+    const SHAPES: [Shape; S] = {
+        let mut shapes = [Shape::Bell; S];
+        let mut index = 0;
+        while index < S {
+            shapes[index] = Shape::WITH_CUTS[index];
+            index += 1;
+        }
+        shapes
+    };
+
+    /// The shape of choice `value`; Bell for a value that names none.
+    #[allow(clippy::float_cmp, reason = "a choice value is a whole number")]
+    fn shape(value: f32) -> Shape {
+        Self::SHAPES
+            .into_iter()
+            .zip(0_u8..)
+            .find_map(|(shape, index)| (f32::from(index) == value).then_some(shape))
+            .unwrap_or(Shape::Bell)
+    }
+
     fn new(rate: SampleRate, params: &[ParamDesc]) -> Self {
         let rate_hz = f64::from(rate.hz());
-        let shape = Shape::from_param(params[0].default);
+        let shape = Self::shape(params[0].default);
         let frequency = params[1].default;
         let gain = params[2].default;
         let q = params[3].default;
@@ -217,7 +260,7 @@ impl Band {
             frequency: Smoother::new(frequency, rate, PARAM_RAMP_MS),
             gain: Smoother::new(gain, rate, PARAM_RAMP_MS),
             q: Smoother::new(q, rate, PARAM_RAMP_MS),
-            shape_mix: Shape::ALL.map(|candidate| {
+            shape_mix: Self::SHAPES.map(|candidate| {
                 Smoother::new(
                     if candidate == shape { 1.0 } else { 0.0 },
                     rate,
@@ -240,8 +283,8 @@ impl Band {
     fn set_param(&mut self, id: u16, value: f32) {
         match id {
             1 => {
-                let shape = Shape::from_param(value);
-                for (mix, candidate) in self.shape_mix.iter_mut().zip(Shape::ALL) {
+                let shape = Self::shape(value);
+                for (mix, candidate) in self.shape_mix.iter_mut().zip(Self::SHAPES) {
                     mix.set_target(if shape == candidate { 1.0 } else { 0.0 });
                 }
             }
@@ -267,10 +310,12 @@ impl Band {
             k: 0.0,
             mix: [0.0; 3],
         };
-        for (shape, weight) in Shape::ALL.into_iter().zip(weights) {
+        let mut cuts = false;
+        for (shape, weight) in Self::SHAPES.into_iter().zip(weights) {
             if weight <= 0.0 {
                 continue;
             }
+            cuts |= shape.is_cut();
             let weight = weight / total;
             let component = Design::band(shape, tangent, a, sqrt_a, q);
             design.g += weight * component.g;
@@ -279,8 +324,9 @@ impl Band {
                 *sum += weight * value;
             }
         }
-        // A zero-gain band is exactly dry, including during a shape change.
-        if self.gain.value() == 0.0 {
+        // A zero-gain band is exactly dry, including during a shape change
+        // between band shapes. A cut is not dry at 0 dB.
+        if self.gain.value() == 0.0 && !cuts {
             design.mix = [1.0, 0.0, 0.0];
         }
         self.coefficients = design.into();
@@ -340,11 +386,11 @@ impl Band {
 // Concrete types keep the closed catalogue small. All band counts share the
 // same sample order and the same parameter handling.
 macro_rules! equalizer {
-    ($name:ident, $doc:literal, $count:literal, $params:expr, $numbered:literal) => {
+    ($name:ident, $doc:literal, $count:literal, $shapes:literal, $params:expr, $numbered:literal) => {
         #[doc = $doc]
         #[derive(Debug)]
         pub struct $name {
-            bands: [Band; $count],
+            bands: [Band<$shapes>; $count],
         }
 
         impl $name {
@@ -410,6 +456,7 @@ equalizer!(
     EqBand,
     "One bell, low-shelf or high-shelf EQ band.",
     1,
+    3,
     &[
         ParamDesc::choice(1, "shape", "Shape", SHAPES, 0),
         ParamDesc::log(2, "freq_hz", "Frequency", Unit::Hz, 20.0, 20_000.0, 1_000.0),
@@ -424,7 +471,8 @@ equalizer!(
     Eq4,
     "Four independent EQ bands in series, in band-number order.",
     4,
-    band_params![(1, 120.0), (2, 480.0), (3, 2_000.0), (4, 8_500.0)],
+    3,
+    band_params![SHAPES; (1, 120.0), (2, 480.0), (3, 2_000.0), (4, 8_500.0)],
     true
 );
 
@@ -432,7 +480,9 @@ equalizer!(
     Eq8,
     "Eight independent EQ bands in series, in band-number order.",
     8,
+    3,
     band_params![
+        SHAPES;
         (1, 60.0),
         (2, 120.0),
         (3, 250.0),
@@ -441,6 +491,30 @@ equalizer!(
         (6, 2_000.0),
         (7, 4_000.0),
         (8, 8_000.0),
+    ],
+    true
+);
+
+equalizer!(
+    Eq12,
+    "Twelve independent EQ bands in series, in band-number order. Each band \
+     is a bell, a shelf, or a 12 dB/oct high-pass or low-pass.",
+    12,
+    5,
+    band_params![
+        CUT_SHAPES;
+        (1, 40.0),
+        (2, 63.0),
+        (3, 100.0),
+        (4, 160.0),
+        (5, 250.0),
+        (6, 400.0),
+        (7, 630.0),
+        (8, 1_000.0),
+        (9, 1_600.0),
+        (10, 2_500.0),
+        (11, 4_000.0),
+        (12, 8_000.0),
     ],
     true
 );
@@ -639,6 +713,7 @@ mod tests {
                     (a + 1.0) - (a - 1.0) * cosine - beta,
                 ],
             ),
+            Shape::HighPass | Shape::LowPass => unreachable!("the RBJ cases are the band shapes"),
         };
         polynomial_response_db(b, denominator, rate, frequency)
     }
@@ -814,6 +889,7 @@ mod tests {
         assert_descriptor_defaults::<EqBand>();
         assert_descriptor_defaults::<Eq4>();
         assert_descriptor_defaults::<Eq8>();
+        assert_descriptor_defaults::<Eq12>();
         assert_descriptor_defaults::<HpLp>();
     }
 
@@ -822,6 +898,7 @@ mod tests {
         assert_passes_through::<EqBand>();
         assert_passes_through::<Eq4>();
         assert_passes_through::<Eq8>();
+        assert_passes_through::<Eq12>();
         for rate in SampleRate::ALL {
             let mut eq = Eq4::new(&config(rate, Width::Mono));
             for number in 1..=4 {
@@ -885,6 +962,73 @@ mod tests {
         }
     }
 
+    /// The bell and shelf bands of `Eq12` are the bands of `EqBand`, and
+    /// its numbering follows `Eq4` and `Eq8`: twelve bands in series give
+    /// the samples of twelve single bands in series.
+    #[test]
+    fn eq12_bands_match_a_series_of_single_bands() {
+        for rate in SampleRate::ALL {
+            let cfg = config(rate, Width::Mono);
+            let mut eq12 = Eq12::new(&cfg);
+            let mut singles: [EqBand; 12] = std::array::from_fn(|_| EqBand::new(&cfg));
+            for (number, band) in (1_u16..).zip(&mut singles) {
+                let index = f32::from(number - 1);
+                for (local_id, value) in [
+                    (1, index % 3.0),
+                    (2, 40.0 * 2.0_f32.powf(0.75 * index)),
+                    (3, if number % 2 == 0 { -6.0 } else { 6.0 }),
+                    (4, 1.5),
+                ] {
+                    band.set_param(ParamId(local_id), value);
+                    eq12.set_param(ParamId(number * 16 + local_id), value);
+                }
+                band.reset();
+            }
+            eq12.reset();
+            let input: Vec<f32> = (0..512).map(|n| if n == 0 { 0.5 } else { 0.0 }).collect();
+            let mut expected = input.clone();
+            for band in &mut singles {
+                band.process(&mut [&mut expected]);
+            }
+            let mut actual = input;
+            eq12.process(&mut [&mut actual]);
+            assert_eq!(actual, expected, "{rate:?}");
+        }
+    }
+
+    /// The cut shapes of `Eq12`: a second-order high-pass or low-pass at
+    /// the band frequency with gain `Q` at the corner (-3 dB at Q
+    /// 1/sqrt 2, the `HpLp` Butterworth), 12 dB per octave beyond it. They
+    /// ignore the gain and cut at 0 dB.
+    #[test]
+    fn eq12_cuts_are_second_order_filters_with_the_band_q() {
+        let butterworth = std::f32::consts::FRAC_1_SQRT_2;
+        for rate in SampleRate::ALL {
+            for (shape, mode) in [(3.0, 0.0), (4.0, 1.0)] {
+                for gain in [0.0, 12.0] {
+                    let cut = [(17, shape), (18, 1_000.0), (19, gain), (20, butterworth)];
+                    let reference = [(1, mode), (2, 0.0), (3, 1_000.0)];
+                    for frequency in [250.0, 1_000.0, 4_000.0] {
+                        let ours = response_db(FxKind::Eq12, &cut, rate, frequency);
+                        let theirs = response_db(FxKind::HpLp, &reference, rate, frequency);
+                        assert!((ours - theirs).abs() < 1e-3, "{rate:?} {shape} {frequency}");
+                    }
+                    let corner = response_db(FxKind::Eq12, &cut, rate, 1_000.0);
+                    assert!((corner + 3.0103).abs() < 0.01, "{rate:?} {corner}");
+                }
+                let resonant = [(17, shape), (18, 1_000.0), (20, 2.0)];
+                let peak = response_db(FxKind::Eq12, &resonant, rate, 1_000.0);
+                assert!((peak - 6.0206).abs() < 0.01, "{rate:?} {peak}");
+                let stop = if shape == 3.0 { 125.0 } else { 8_000.0 };
+                let octaves = response_db(FxKind::Eq12, &resonant, rate, stop);
+                assert!(
+                    octaves < -30.0,
+                    "{rate:?} {shape}: {octaves} dB three octaves out"
+                );
+            }
+        }
+    }
+
     fn partitioned_render<K: Kernel>(
         rate: SampleRate,
         numbered: bool,
@@ -941,6 +1085,10 @@ mod tests {
                 assert_eq!(
                     partitioned_render::<Eq8>(rate, true, 1),
                     partitioned_render::<Eq8>(rate, true, size)
+                );
+                assert_eq!(
+                    partitioned_render::<Eq12>(rate, true, 1),
+                    partitioned_render::<Eq12>(rate, true, size)
                 );
             }
         }

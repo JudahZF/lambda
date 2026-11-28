@@ -1,6 +1,7 @@
 # Dynamic EQ and multiband compressor
 
-Status: **draft, PC only**, 7 November 2026. Kernels: `DynamicEq` (wire
+Status: **draft, PC only**, 7 November 2026; the external key is a
+**draft**, 28 November 2026. Kernels: `DynamicEq` (wire
 code 15) and `Multiband` (16), in `crates/lambda-dsp/src/fx/multiband.rs`.
 Qubit does not run these kinds yet.
 
@@ -28,7 +29,8 @@ band at unity the magnitude response is flat and the phase is the same for
 every band.
 
 Both kinds are feed-forward, have zero latency, and link stereo with the
-larger channel level.
+larger channel level. Both can read an external key in place of the input
+on the detector path (see "External key" under Signal flow).
 
 ## Parameters
 
@@ -148,6 +150,29 @@ once per channel. A parameter update takes effect before the next frame.
 5. Sum the four weighted bands of each channel, apply the output gain, and
    write the sample.
 6. The meter is the largest non-bypassed band reduction over the block.
+
+### External key
+
+*Added 28 November 2026.* Both kinds take an external key
+(`FxKind::takes_key`); the common rules are in [dynamics.md](dynamics.md),
+"External key". Without key channels both kinds are bit-identical to
+`process`.
+
+- **DynamicEq.** With key channels, step 1 stores the key samples `e_c`
+  (1 or 2 channels) in place of `x_c`, and step 2.2 filters each `e_c` with
+  the band's key section, key state `c`. The gain path does not change. A
+  band thus moves by the key's level in that band's region.
+- **Multiband.** With key channels, a second crossover tree, one per key
+  channel with its own state and the same split coefficients, divides each
+  key channel `e_c` into four bands. Step 3 takes the largest key band
+  magnitude over the key channels in place of the audio band magnitude.
+  Step 2 still splits the audio for the gain path. The key trees run only
+  in frames with a key: when the key starts, its trees continue from their
+  last state (zero after creation or reset), a transient no longer than the
+  crossover warm-up. Reset zeros them.
+- **Listen.** A listen output gets the raw key channels (the input channels
+  without a key). Each band filters the key on its own, so there is no one
+  filtered key.
 
 ## Equations
 
@@ -356,7 +381,8 @@ is filter group delay, not reported latency.
 
 Both kinds are linked. Each detector takes the larger magnitude of the two
 channels' detector signals (the key outputs for DynamicEq, the band signals
-for Multiband), not the sum or mean. There is one detector per band per
+for Multiband; of the key channels with an external key), not the sum or
+mean. There is one detector per band per
 instance, and both channels get the same band gain. The filters have one
 state per channel, so the channels stay independent signals. Swapping the
 channels swaps the outputs and does not change the meter. Mono uses the same

@@ -292,13 +292,20 @@ impl Workload for FxWorkload {
         }
     }
 
+    /// A kind that takes a key runs keyed from a stereo key, its costlier
+    /// path: the multiband compressor then splits the key too.
     fn run(&mut self) {
         let mut channels = [
             self.audio.left.as_mut_slice(),
             self.audio.right.as_mut_slice(),
         ];
-        self.fx
-            .process(black_box(&mut channels[..self.width.channels()]));
+        let channels = black_box(&mut channels[..self.width.channels()]);
+        if self.fx.kind().takes_key() {
+            let key = [self.signal.as_slice(), self.signal.as_slice()];
+            self.fx.process_keyed(channels, Some(black_box(&key)), None);
+        } else {
+            self.fx.process(channels);
+        }
         black_box((
             &self.audio.left,
             &self.audio.right,

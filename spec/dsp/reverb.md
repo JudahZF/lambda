@@ -1,7 +1,9 @@
 # Reverb
 
 Status: **reference implemented**, 3 October 2026; the Classic and
-Ambience modes are a **draft**, 7 November 2026. Kernel:
+Ambience modes are a **draft**, 7 November 2026; the wet cuts, early
+reflections and bass decay (IDs 9 to 12) are a **draft**, 28 November 2026.
+Kernel:
 `crates/lambda-dsp/src/fx/reverb.rs`. FX kind: `Reverb` (wire code 10).
 This is the first implemented parameter schema. Reverb is not in the current
 Qubit baseline. These rules also apply to a later Qubit implementation.
@@ -10,32 +12,42 @@ Qubit baseline. These rules also apply to a later Qubit implementation.
 
 An eight-line feedback delay network (FDN) makes a diffuse reverb tail for a
 send/return bus. Room, Hall, Plate, Classic and Ambience use different delay
-lengths and input diffusion. Classic is a bright, dense, vintage-digital
-hall: its damping control has half the effect. Ambience is a short space:
+lengths and input diffusion. The operator sees the modes as Room, Hall,
+Plate 140, Hall 224 and Ambience; this spec names modes 2 and 3 Plate and
+Classic. Classic is a bright, dense, vintage-digital hall: its damping control has half the effect. Ambience is a short space:
 eight discrete early reflections carry most of its energy, over a quiet
 short-line FDN. The feedback matrix is orthogonal. Each line has an absorption
 filter with specified low-frequency and high-frequency decay times. Fixed
 phase seeds drive slow delay modulation. There is no random source in the
-kernel. The default output is 100% wet.
+kernel. The default output is 100% wet. A first-order low cut and high
+cut shape the wet output, an early-reflection control adds the
+Ambience tap bank to any mode, and a bass decay control sets the
+low-frequency decay of each FDN line relative to the decay time. At their
+defaults these four controls are exact bypasses.
 
 ## Parameters
 
 | ID | key | name | unit | min | max | default | taper | kind | smoothing |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 | `mode` | Mode | None | 0 | 4 | 1 | Linear | Choice: 0 Room, 1 Hall, 2 Plate, 3 Classic, 4 Ambience | None |
+| 1 | `mode` | Mode | None | 0 | 4 | 1 | Linear | Choice: 0 `Room`, 1 `Hall`, 2 `Plate 140`, 3 `Hall 224`, 4 `Ambience` | None |
 | 2 | `predelay_ms` | Pre-delay | ms | 0 | 200 | 20 | Linear | Continuous | 20 ms, linear in ms |
 | 3 | `decay_ms` | Decay | ms | 200 | 10000 | 1800 | Log | Continuous | 20 ms, linear in ms |
 | 5 | `mix_percent` | Mix | % | 0 | 100 | 100 | Linear | Continuous | 20 ms, linear in percent |
 | 6 | `size_percent` | Size | % | 50 | 200 | 100 | Linear | Continuous | 20 ms, linear in percent |
 | 7 | `width_percent` | Width | % | 0 | 100 | 100 | Linear | Continuous | 20 ms, linear in percent |
 | 8 | `damping_percent` | Damping | % | 0 | 100 | 50 | Linear | Continuous | 20 ms, linear in percent |
+| 9 | `low_cut_hz` | Low cut | Hz | 0 | 1000 | 0 | Linear | Continuous; 0 is off | 20 ms, linear in the pole and in the cut amount |
+| 10 | `high_cut_hz` | High cut | Hz | 500 | 20000 | 20000 | Log | Continuous; 20000 is off | 20 ms, linear in the pole |
+| 11 | `early_percent` | Early reflections | % | 0 | 100 | 0 | Linear | Continuous | 20 ms, linear in percent |
+| 12 | `bass_decay` | Bass decay | ratio | 0.5 | 2 | 1 | Linear | Continuous | 20 ms, linear in ratio |
 
 ID 4 was the unimplemented `damping_hz` draft. It is removed and reserved. An
 implementation MUST NOT reuse it. Unknown IDs, including 4, do nothing.
 Callers supply finite values in the descriptor range; choice values are whole
 numbers. The kernel also ignores a mode value other than 0 to 4. Classic
 and Ambience were appended on 7 November 2026; modes 0 to 2 are unchanged,
-bit for bit.
+bit for bit. IDs 9 to 12 were appended on 28 November 2026. At their
+defaults every mode is unchanged, bit for bit.
 
 For normalized UI position `u` in `[0,1]`, a Linear taper is
 `min + u*(max-min)`. A Log taper is `min*(max/min)^u`. Taper controls the UI,
@@ -58,22 +70,26 @@ they can change pitch during that ramp. Neither change clears the tail.
 
 For each frame, in this order:
 
-1. Tick all six continuous controls. Update absorption coefficients if due.
+1. Tick all continuous controls (predelay, decay, damping, size, width,
+   mix, early, bass decay, then the low cut pole and amount and the high
+   cut pole). Update absorption coefficients if due.
 2. Predelay each input channel. A zero predelay reads the current input.
-   Ambience only: read the eight early-reflection taps from the same
-   predelay ring.
+   Ambience, or any mode with an early level above 0: read the eight
+   early-reflection taps from the same predelay ring.
 3. Pass each predelayed input through three serial all-pass diffusers.
 4. Read all eight modulated FDN delay taps **before** writing any FDN line.
-5. Apply each line's one-pole absorption filter to its tap. Advance each
-   modulation phase once.
+5. Apply each line's one-pole absorption filter to its tap, then its bass
+   shelf when the shelf is on. Advance each modulation phase once.
 6. Apply the normalized eight-point Hadamard matrix to the absorbed taps.
 7. Add the diffused input injection to each mixed feedback value. Write the
    resulting value to its FDN line.
 8. Sum the unfiltered taps with the left and right output vectors.
-   Ambience only: scale them by the late gain and add the early
+   Ambience: scale them by the late gain and add the early reflections.
+   Other modes with an early level above 0: add the scaled early
    reflections.
 9. For stereo only, apply width to the wet mid/side signal.
-10. Blend the wet signal with the original, undelayed input.
+10. Apply the wet low cut, then the wet high cut, to each wet channel.
+11. Blend the wet signal with the original, undelayed input.
 
 Every tick, coefficient clock and modulation phase is per **frame**, not per
 block. Channel count does not change their rate. No result may depend on the
@@ -228,7 +244,34 @@ a[i]   = a48[i]^(48000/Fs)
 ```
 
 The rate-matching power uses `f64`. Do not round `a48` before it. Round
-`g0` and the matched pole `a` once to `f32`. Thus `a=a48` at 48 kHz and
+`g0` and the matched pole `a` once to `f32`.
+
+The bass decay `b` (control ID 12, `f64(bass_decay)`) adds a first-order
+low shelf to each line. Compute in `f64`, then round once to `f32`:
+
+```text
+gB[i] = exp(-3*ln(10)*ti/(T*b))
+k1[i] = f32(gB[i]/g0[i] - 1)
+pB    = f32(exp(-2*pi*200/Fs))     // the 200 Hz crossover
+```
+
+At `b=1` exactly, `T*b=T`, so `gB=g0` and `k1=0`. A line with `k1=0` has
+no shelf: skip the shelf and set its state `yi` to zero. Otherwise, after
+the absorption state `zi`:
+
+```text
+yi = F((1-pB)*zi + pB*yi)
+zi' = F(zi + k1[i]*yi)
+fi = F(g0[i]*zi')
+```
+
+and with no shelf `fi = F(g0[i]*zi)`. The shelf gain is `1+k1 = gB/g0` at
+DC and tends to 1 above the crossover, so the DC RT60 of each line is
+`T*b` and the high-frequency decay stays as above. For `0<a<1` the shelf
+magnitude lies between 1 and `1+k1`, so every line's loop gain stays below
+`max(g0, gB) < 1` at every frequency: the network stays stable for every
+`b` in 0.5 to 2. The shelf coefficients update with the absorption
+coefficients. Thus `a=a48` at 48 kHz and
 `a=sqrt(a48)` at 96 kHz before rounding. DC gain `g0` does not change with
 rate. For raw tap `vi` and previous state `zi`:
 
@@ -350,6 +393,46 @@ FDN output sums, Ambience replaces each wet value with
 `F(0.35*w + e)` (`f32`), before width. Other modes skip this step and
 these taps entirely.
 
+### Added early reflections
+
+Let `e = early_percent*0.01` (`f32`). When `e > 0`, every mode reads the
+eight early-reflection taps of the section above. Ambience replaces each
+wet value with `F(0.35*w + (1+e)*e_tap)`, so at `e = 0` it is
+`F(0.35*w + 1*e_tap)`, the same value bit for bit. The other modes replace
+each wet value with `F(w + e*e_tap)`. At `e = 0` they skip the taps and this
+step entirely. The step runs before width.
+
+### Wet low cut and high cut
+
+After width, each wet channel passes a one-pole low cut, then a one-pole
+high cut. `p(f) = f32(exp(-2*pi*f/Fs))` in `f64`, as in
+[delay.md](delay.md). The controls set smoothed targets:
+
+```text
+low cut L > 0:  pole target p(L),   amount target 1
+low cut L = 0:  pole target p(20),  amount target 0
+high cut H < 20000: pole target p(H)
+high cut H = 20000: pole target 0
+```
+
+Each smoother ramps linearly over 20 ms and lands exactly on its target.
+With `pl`, `al` and `ph` the ticked values (clamped to 0..1), for each wet
+value `w` and per-channel states `sl` and `sh`:
+
+```text
+sl = F((1-pl)*w + pl*sl)
+w  = F(w - al*sl)         // only when al > 0
+sh = F((1-ph)*w + ph*sh)  // only when ph > 0; then w = sh
+sh = w                    // when ph = 0
+```
+
+`sl` follows the wet signal at all times, so a low cut that turns on does
+not click. With `al = 0` and `ph = 0` the wet value does not change, bit
+for bit. The low cut is `1 - (1-pl)/(1-pl*z^-1)`, a first-order high-pass
+at about `L` Hz. The high cut is `(1-ph)/(1-ph*z^-1)`, a first-order
+low-pass at about `H` Hz. Both are -3 dB at about their corner for corners
+well below `Fs/4`.
+
 ### Width and wet/dry mix
 
 For stereo, use the `f32` width scale `w` from the control scaling above:
@@ -407,8 +490,8 @@ Creation uses the descriptor defaults. All rings and absorption states start
 at zero. Phases start at the table seeds and the coefficient clock starts at
 zero. No calibration or discarded warm-up block is needed.
 
-Reset keeps the mode and all parameter targets. It zeros every ring and
-absorption state, resets write indices, restores the phase seeds and resets
+Reset keeps the mode and all parameter targets. It zeros every ring,
+absorption, bass shelf and wet cut state, resets write indices, restores the phase seeds and resets
 the coefficient clock. All smoothers jump to their targets; absorption
 coefficients are recomputed from those values. Reset does not allocate.
 After reset, an impulse response is the same as a new instance configured
@@ -542,6 +625,22 @@ a fresh, settled Room instance at the same controls. Invalid mode 1.5 and
 reserved ID 4 with value 1000 MUST change neither mode nor output relative
 to an instance without those updates.
 
+### Added controls
+
+At both rates, both widths and all five modes, an instance that moves IDs
+9 to 12 away and back to 0 Hz, 20000 Hz, 0% and 1, then resets, MUST give
+the impulse response of a default instance bit for bit. With decay 800 ms,
+a 500 Hz low cut MUST cut the DFT magnitude of a three-second mono impulse
+response by more than 12 dB at 50 Hz and change it by less than 0.5 dB at
+8 kHz; a 1000 Hz high cut MUST cut 8 kHz by more than 12 dB and change
+50 Hz by less than 0.5 dB. Early reflections at 100% MUST raise the share of
+energy in the first 30 ms by more than 0.05 for modes 0 to 3, and raise it
+for Ambience. At bass decays 0.5, 1 and 2 with decay 1500 ms, the DC RT60
+inferred from `g0*(1+k1)` MUST be within 0.01% of `1.5*b` seconds, and the
+ratio of 60 Hz to 4 kHz energy after the first second MUST rise with `b`.
+The maximum-decay stability test also runs Hall and Plate at bass decay 2
+and early reflections 100%.
+
 ### Ambience early energy
 
 At both rates, render a three-second mono impulse with predelay 0 and other
@@ -554,4 +653,8 @@ The block-split and reset regression above also runs in Ambience.
 `spec/vectors/reverb.cbor` holds the Room, Hall and Plate points with every
 stimulus, a maximum-decay noise burst, an automation case, and 2048-frame
 (per 48 kHz) 0.5 impulse cases `classic-impulse` and `ambience-impulse` at
-predelay 0. All use the per-sample and relative RMS bounds above.
+predelay 0. The impulse cases `hall_cuts-impulse` (low cut 200 Hz, high
+cut 4000 Hz), `hall_early-impulse` (early 60%) and
+`hall_bass_decay-impulse` (bass decay 2, damping 0%) are Hall at predelay
+0 with the added controls. All use the
+per-sample and relative RMS bounds above.

@@ -454,41 +454,15 @@ pub(super) fn layout(ui: &Ui, blocks: &[Block], width: f32, most: f32) -> Arc<La
     layout
 }
 
-/// The places of `blocks` in `width`, [`Layout::dense`] or not.
-fn place(ui: &Ui, blocks: &[Block], width: f32, dense: bool) -> Layout {
-    let least: Vec<f32> = (blocks.iter())
-        .map(|block| (least_inner(ui, block, dense) + GAP * 2.0).min(width))
-        .collect();
-    let mut rows: Vec<std::ops::Range<usize>> = Vec::new();
-    let mut start = 0;
-    let mut used = 0.0;
-    for (index, block) in least.iter().enumerate() {
-        if index > start && used + GAP + block > width {
-            rows.push(start..index);
-            start = index;
-            used = 0.0;
-        }
-        used += if index > start { GAP } else { 0.0 } + block;
-    }
-    if start < blocks.len() {
-        rows.push(start..blocks.len());
-    }
-    // Wrapped rows share the blocks out evenly (eight bands: four and
-    // four, not six and two), where the even share fits.
-    if rows.len() > 1 {
-        let per = blocks.len().div_ceil(rows.len());
-        #[allow(clippy::cast_precision_loss, reason = "a few blocks")]
-        let fits = (0..blocks.len()).step_by(per).all(|first| {
-            let row = &least[first..(first + per).min(blocks.len())];
-            row.iter().sum::<f32>() + GAP * (row.len() - 1) as f32 <= width
-        });
-        if fits {
-            rows = (0..blocks.len())
-                .step_by(per)
-                .map(|first| first..(first + per).min(blocks.len()))
-                .collect();
-        }
-    }
+/// Lays out `blocks` into the given row ranges `rows` inside `width`.
+fn layout_rows(
+    ui: &Ui,
+    blocks: &[Block],
+    least: &[f32],
+    width: f32,
+    dense: bool,
+    rows: &[std::ops::Range<usize>],
+) -> Layout {
     let mut places = Vec::with_capacity(blocks.len());
     let mut top = 0.0;
     for row in rows {
@@ -519,6 +493,68 @@ fn place(ui: &Ui, blocks: &[Block], width: f32, dense: bool) -> Layout {
         height: (top - GAP).max(0.0),
         dense,
     }
+}
+
+/// The places of `blocks` in `width`, [`Layout::dense`] or not.
+fn place(ui: &Ui, blocks: &[Block], width: f32, dense: bool) -> Layout {
+    let least: Vec<f32> = (blocks.iter())
+        .map(|block| (least_inner(ui, block, dense) + GAP * 2.0).min(width))
+        .collect();
+    let mut rows: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut start = 0;
+    let mut used = 0.0;
+    for (index, block) in least.iter().enumerate() {
+        if index > start && used + GAP + block > width {
+            rows.push(start..index);
+            start = index;
+            used = 0.0;
+        }
+        used += if index > start { GAP } else { 0.0 } + block;
+    }
+    if start < blocks.len() {
+        rows.push(start..blocks.len());
+    }
+    // Wrapped rows of uniform band blocks share them out evenly (eight
+    // bands: four and four, not six and two), where the even share fits.
+    // Mixed rows (bands followed by short global sections, as in Multiband)
+    // keep the bands together so a tall band does not push down the footer.
+    let all_parts = blocks.iter().all(|block| block.part.is_some());
+    if rows.len() > 1 && all_parts {
+        let per = blocks.len().div_ceil(rows.len());
+        #[allow(clippy::cast_precision_loss, reason = "a few blocks")]
+        let fits = (0..blocks.len()).step_by(per).all(|first| {
+            let row = &least[first..(first + per).min(blocks.len())];
+            row.iter().sum::<f32>() + GAP * (row.len() - 1) as f32 <= width
+        });
+        if fits {
+            rows = (0..blocks.len())
+                .step_by(per)
+                .map(|first| first..(first + per).min(blocks.len()))
+                .collect();
+        }
+    }
+    let mut best = layout_rows(ui, blocks, &least, width, dense, &rows);
+    // When every block squeezes into one narrow row, each block can drop to
+    // one tall column of controls. Try splitting into two wider rows and keep
+    // the split if it is shorter.
+    if rows.len() == 1 && blocks.len() >= 4 {
+        let split = if all_parts {
+            Some(blocks.len().div_ceil(2))
+        } else {
+            blocks
+                .iter()
+                .position(|block| block.part.is_none())
+                .filter(|&split| split >= 2 && split < blocks.len())
+        };
+        if let Some(split) = split {
+            let two = [0..split, split..blocks.len()];
+            let candidate = layout_rows(ui, blocks, &least, width, dense, &two);
+            if candidate.height < best.height {
+                best = candidate;
+            }
+        }
+    }
+    best
 }
 
 /// The egui memory key of the band under the pointer in the view of `fx`:
