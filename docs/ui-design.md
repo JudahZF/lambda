@@ -1463,6 +1463,13 @@ removes that send. A strip that is a bus works the same: its own fader
 when it is the mix or no mix is on, its send to the mix bus when it can
 send to it, `No send` when the mix bus feeds it.
 
+**Pinned column** (`editor::pinned_column`). On a page 1440 px wide or
+wider, the first strip of the mixer's main section (`mixer::pinned`, §4.1)
+that is not this strip shows in a second column at the right of the mix
+column: its number and name (`M1 Main`), then its lower part
+(`strip::mix_part`) as the mixer's main section draws it. A narrower page
+or a phone does not show it: the card keeps the room.
+
 The channel's direct outputs and its object (renderer, number, position,
 distance; `screens/object.rs`) are at the foot of its input card.
 

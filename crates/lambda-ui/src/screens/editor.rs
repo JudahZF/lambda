@@ -7,7 +7,8 @@
 //! eight insert positions, the same eight that a mixer column shows. An
 //! insert block drags onto an empty position of the strip. The selected
 //! block opens its card between that column and the mix column at the
-//! right ([`mix_column`]): the input card, or the card of an insert; a
+//! right ([`mix_column`]; on a wide page the pinned main strip's column,
+//! [`pinned_column`], is beside it): the input card, or the card of an insert; a
 //! second click on an insert's block shows the input card again. A
 //! channel's input card has its preamp part ([`preamp::part`]), source,
 //! trim, polarity, delay, a stereo channel's stereo mode and width, and its
@@ -51,6 +52,9 @@ const MIX: f32 = 150.0;
 const NARROW_SIDE: f32 = 112.0;
 /// From this page width the columns are [`LIST`] and [`MIX`] wide.
 const WIDE_PAGE: f32 = 1200.0;
+/// From this page width the pinned main strip's column shows beside the
+/// mix column ([`pinned_column`]); narrower, the card keeps the room.
+const PINNED_PAGE: f32 = 1440.0;
 /// The height of a block.
 const BLOCK: f32 = 80.0;
 /// Under this height an insert block is compact: two rows.
@@ -166,7 +170,10 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
     // Narrower than the two columns and a card between them (a phone): the
     // page stacks the blocks, the card and the mix column, and scrolls.
     if area.width() >= LIST + MIX + CARET + space::S4 + space::S12 + NARROW_PAGE {
-        page(ui, cx, show, strip, area, false);
+        let pinned = (area.width() >= PINNED_PAGE)
+            .then(|| pinned_strip(show, cx, strip))
+            .flatten();
+        page(ui, cx, show, strip, pinned, area, false);
         return;
     }
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
@@ -183,16 +190,25 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
             };
             let size = Vec2::new(ui.available_width(), height);
             let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-            page(ui, cx, show, strip, rect, true);
+            page(ui, cx, show, strip, None, rect, true);
         });
 }
 
 /// The strip page in `area`: the header, then the column of blocks at the
-/// left, the mix column at the right ([`mix_column`]) and the open card
-/// between them, with a caret that points left at its block. When
-/// `stacked` (a phone), the blocks are rows across the top, the card is
-/// under them and the mix column under the card.
-fn page(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, area: Rect, stacked: bool) {
+/// left, the mix column ([`mix_column`]) and the `pinned` main strip's
+/// column ([`pinned_column`]) at the right, and the open card between
+/// them, with a caret that points left at its block. When `stacked` (a
+/// phone), the blocks are rows across the top, the card is under them and
+/// the mix column under the card.
+fn page(
+    ui: &mut Ui,
+    cx: &mut Cx<'_>,
+    show: &Show,
+    strip: StripRef,
+    pinned: Option<StripRef>,
+    area: Rect,
+    stacked: bool,
+) {
     let height = crate::theme::Density::of(ui.ctx()).control();
     let header = Rect::from_min_size(area.min, Vec2::new(area.width(), height));
     header_row(ui, cx, show, strip, header);
@@ -216,20 +232,86 @@ fn page(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, area: Rect, 
         mix_column(ui, cx, show, strip, mix);
         return;
     }
-    let (list, mix) = if area.width() < WIDE_PAGE {
+    let (list, side) = if area.width() < WIDE_PAGE {
         (NARROW_SIDE, NARROW_SIDE)
     } else {
         (LIST, MIX)
     };
     let list = below.with_max_x(below.left() + list);
-    let mix = below.with_min_x(below.right() - mix);
+    let width = if pinned.is_some() {
+        2.0 * side + space::S6
+    } else {
+        side
+    };
+    let mix = below.with_min_x(below.right() - width);
     let card = Rect::from_min_max(
         Pos2::new(list.right() + CARET + space::S4, below.top()),
         Pos2::new(mix.left() - space::S12, below.bottom()),
     );
     let (selected, _) = blocks(ui, cx, show, strip, list, true);
     popout(ui, cx, show, strip, card, Caret::Left(selected.center().y));
-    mix_column(ui, cx, show, strip, mix);
+    side_columns(ui, cx, show, strip, pinned, mix, side);
+}
+
+/// The first strip of the mixer's pinned main section ([`mixer::pinned`])
+/// that is not `strip`: the strip page shows its fader beside the strip's
+/// own mix column.
+fn pinned_strip(show: &Show, cx: &Cx<'_>, strip: StripRef) -> Option<StripRef> {
+    mixer::pinned(show, cx.view.mix)
+        .into_iter()
+        .find_map(|(_, place)| match place {
+            mixer::Place::Main(found) if found != strip => Some(found),
+            _ => None,
+        })
+}
+
+/// The mix column and, with a `pinned` strip, its column at the right of
+/// it, in `rect`. With a pinned strip each is `side` wide; without one the
+/// mix column takes `rect`.
+fn side_columns(
+    ui: &mut Ui,
+    cx: &mut Cx<'_>,
+    show: &Show,
+    strip: StripRef,
+    pinned: Option<StripRef>,
+    rect: Rect,
+    side: f32,
+) {
+    let Some(pinned) = pinned else {
+        mix_column(ui, cx, show, strip, rect);
+        return;
+    };
+    mix_column(ui, cx, show, strip, rect.with_max_x(rect.left() + side));
+    pinned_column(ui, cx, show, pinned, rect.with_min_x(rect.right() - side));
+}
+
+/// The column of the pinned main strip `pinned` in `rect`, as the mixer's
+/// main section draws its lower part ([`strip::mix_part`]): its number and
+/// name, Mute, PFL and AFL, then its part in the active mix.
+fn pinned_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, pinned: StripRef, rect: Rect) {
+    let Some(view) = mixer::strip_view(show, pinned) else {
+        return;
+    };
+    card(ui, rect, false);
+    crate::screens::strip::paint_rail(ui, rect, view.colour);
+    let inner = rect.shrink(space::S8);
+    let id = Id::new(("strip-page-pinned", pinned));
+    let mut body = ui.new_child(
+        UiBuilder::new()
+            .id_salt(id.with("body"))
+            .max_rect(inner)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    body.spacing_mut().item_spacing = Vec2::new(space::S4, space::S6);
+    let name = format!("{} {}", strip_label(show, pinned), view.name);
+    text(&mut body, &name, Role::Body, Token::Text);
+    let place = crate::screens::strip::MixPlace {
+        card: rect,
+        inner,
+        id,
+        mixer: false,
+    };
+    crate::screens::strip::mix_part(&mut body, cx, show, &view, &place, false);
 }
 
 /// Where the caret of the popout points: up at a block over it, at this x;

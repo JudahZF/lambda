@@ -70,6 +70,26 @@ fn the_mix_column_always_shows_and_follows_the_mix() {
     );
 }
 
+/// Spec: on a wide strip page the pinned main strip's column shows beside
+/// the strip's own mix column, at its right; on a 1280 px page the card
+/// keeps the room and it does not.
+#[test]
+fn a_wide_strip_page_shows_the_pinned_main_fader() {
+    let fake = FakeLink::new(demo_show());
+    let mut ui = Harness::new(&fake);
+    ui.size = Vec2::new(1600.0, 900.0);
+    ui.frames(4);
+    ui.app.view_mut().select(StripRef::Channel(KICK));
+    ui.app.view_mut().insert = None;
+    let painted = ui.open(Screen::Strip);
+    let pinned = find(&painted, "M1 Main");
+    assert!(pinned.left() > find(&painted, "Own fader").right());
+
+    ui.size = Vec2::new(1280.0, 800.0);
+    let painted = ui.frames(3);
+    assert!(!shows(&painted, "M1 Main"));
+}
+
 /// A secondary click at `pos`, then frames.
 fn secondary_click(ui: &mut Harness, pos: Pos2) -> Vec<Painted> {
     let button = |pressed| Event::PointerButton {
