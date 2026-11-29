@@ -799,10 +799,13 @@ path from Cargo.
 
 ## 9. Case study: an Allen & Heath DT
 
-No DT driver exists. A DT is the first real box for which this contract was
-written, and the example driver simulates a box of its shape. A DT driver
-needs a sender for Dante ConMon vendor messages (Audinate's library, or
-another ConMon implementation), which Lambda does not have. What is known
+`tools/ah-dt-driver` is the DT driver. It follows this section, over the
+codecs of `crates/ah-dt-preamp`, and runs against a simulated DT that
+answers in DT bytes. It cannot reach a real DT yet: that needs a sender for
+Dante ConMon vendor messages (Audinate's library, or another ConMon
+implementation), which Lambda does not have. A DT is the first real box for
+which this contract was written, and the example driver simulates a box of
+its shape. What is known
 of the DT comes from notes made by disassembly of its firmware and of
 Allen & Heath's DT Preamp Control app. Nobody has tried them on a box. If
 a DT does not behave as the notes say, the contract may need a change that

@@ -9,12 +9,14 @@ members = [
     "crates/lambda-client",
     "crates/lambda-ui",
     "crates/lambda-preamp-driver",
+    "crates/ah-dt-preamp",
     "apps/lambda",
     "apps/lambda-engine",
     "apps/lambda-web",
     "tools/lambda-vectors",
     "tools/lambda-screens",
     "tools/preamp-driver-example",
+    "tools/ah-dt-driver",
 ]
 default-members = ["apps/lambda"]
 
@@ -35,6 +37,7 @@ lambda-host = { path = "crates/lambda-host" }
 lambda-client = { path = "crates/lambda-client" }
 lambda-ui = { path = "crates/lambda-ui" }
 lambda-preamp-driver = { path = "crates/lambda-preamp-driver" }
+ah-dt-preamp = { path = "crates/ah-dt-preamp" }
 
 quanta-audio-io = { git = "ssh://git@origin.cursor.com/judahzf/quanta-audio-io.git", rev = "67c96dcb599a604509c65094027cd263711830a5" }
 quanta-aes67 = { git = "ssh://git@origin.cursor.com/judahzf/quanta-aes67.git", rev = "a5e1fda7fcb371de9f7066474d0391bba76d3c77" }

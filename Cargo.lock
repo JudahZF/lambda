@@ -159,6 +159,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-dt-driver"
+version = "0.1.0"
+dependencies = [
+ "ah-dt-preamp",
+ "lambda-preamp-driver",
+]
+
+[[package]]
+name = "ah-dt-preamp"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "ahash"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"

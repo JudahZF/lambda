@@ -1,0 +1,11 @@
+{
+  "name": "ah-dt",
+  "title": "Allen & Heath DT",
+  "version": "0.1.0",
+  "protocol": 1,
+  "platform": "linux-x86_64",
+  "run": "bin/ah-dt-driver",
+  "settings": [
+    { "key": "transport", "title": "Transport: sim or conmon (empty: sim)" }
+  ]
+}
