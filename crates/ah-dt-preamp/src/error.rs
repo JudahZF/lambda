@@ -27,6 +27,9 @@ pub enum Error {
     /// which this crate does not request).
     #[error("DT reply form {0} is not the gain-and-flags form")]
     RawForm(u8),
+    /// A UDP packet is not an A&H `ConMon` packet (magic, vendor ID or length).
+    #[error("not an A&H ConMon packet")]
+    NotAllenHeath,
 }
 
 /// Result alias for this crate.

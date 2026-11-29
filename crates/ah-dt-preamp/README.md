@@ -1,7 +1,9 @@
 # ah-dt-preamp
 
-Provenance: **disasm**. Recovered by disassembling stock firmware and A&H's DT Preamp Control
-app. Never tested against a real unit, and no capture was available.
+Provenance: **disasm**, and **capture** for `dt` and `conmon`. Recovered by disassembling stock
+firmware and A&H's DT Preamp Control app. A capture of that app and a DT168 (V1.4) on
+29 November 2026 confirms the `dt` bodies (get all, version, set and its echo) byte for byte
+and gives the ConMon packet (`conmon`). The `card` path is still untested.
 
 Copied from the `allen-heath` research repository (`protocols/crates/ah-dt-preamp`, commit
 `7e8c149`), where the long-form notes below also live. Lambda's driver for it is
@@ -49,7 +51,8 @@ apps, Cortex-M at `0x08010000`; both builds checked), **M** = dLive MixRack V2.1
 | P takes replies from ConMon messages whose vendor ID is `"AllenHth"` and dispatches on body byte 1 | proven | P `FUN_14000d210` → `FUN_14000fcb0` |
 | P queues requests, drops a queued set when a newer one for the same channel follows, and retries up to 32 times | proven | P `FUN_140012410`, `FUN_14000d4d0` ("Too many retries!") |
 | On the DT, the Brooklyn-II passes the body to the controller over SPI as an Audinate host-interface packet of type 2 (`"DNTE"` frame, COBS) | proven | D `FUN_08012430`, `FUN_08012218`, `FUN_08012ae0`; strings "Brooklyn-II SPI slave packet", "COBS decode error" |
-| The ConMon wire format | not covered | Audinate's library |
+| The ConMon packet: 24-byte header (`ff ff`, length BE16, sequence BE16, `00 00`, sender MAC, `00 00`, `"AllenHth"`), then the body. Requests to UDP 8700; replies to the controller's UDP 8702 and to 224.0.0.231:8702. No handshake; the DT's reply sequence is its own counter | capture | `conmon`; vectors in `tests/dt.rs` |
+| The app sends fractional gain words while a control moves, and the DT echoes them unchanged | capture | sets of `0x9ba4`, `0x9b03`, … |
 
 ### Body
 
@@ -131,8 +134,8 @@ What sets the tick flag (M `+0x0c`, A `+0x18`) was not traced (**unknown**).
 
 ## Not covered
 
-- **ConMon on the wire.** `dt` gives the vendor message body; sending it needs Audinate's
-  library or another ConMon implementation.
+- **Dante discovery.** `conmon` needs the DT's IP address; finding it by Dante device name
+  (mDNS `_netaudio-cmc._udp`) is not done.
 - **DT firmware update** (commands 5–8) and the form-0 raw register writes. Both can leave a
   unit in a bad state; they are documented, not encoded.
 - **Qu-5, SQ-5, SQ-5+.** Their Dante card messages use `[form, command, 0, 0, …]` like the DT

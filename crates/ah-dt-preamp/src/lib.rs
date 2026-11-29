@@ -25,6 +25,7 @@
 //! Plain codecs and a state machine: bytes in, typed values out, and back. No I/O.
 
 pub mod card;
+pub mod conmon;
 pub mod driver;
 pub mod dt;
 mod error;

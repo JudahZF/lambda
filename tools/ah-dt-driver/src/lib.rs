@@ -2,21 +2,23 @@
 //! written with `lambda-preamp-driver` over the `ah-dt-preamp` codecs.
 //!
 //! The driver speaks the DT's own message bodies ([`ah_dt_preamp::dt`])
-//! through a [`Transport`]. A real DT takes them as A&H `ConMon` vendor
-//! messages, sent by Dante device name. Lambda has no `ConMon` sender yet, so
-//! the only transport is [`SimDt`]: a simulated DT that decodes the request
-//! bytes and answers with reply bytes, as the DT firmware does. The setting
-//! `transport` = `conmon` stops the driver at start with that reason.
+//! through a [`Transport`]:
 //!
-//! The codecs come from disassembly and were never tried on a real DT
-//! (`crates/ah-dt-preamp/README.md`). This driver follows the mapping of
-//! `docs/preamp-drivers.md` section 9.
+//! - `transport` = `conmon`: [`conmon::ConMon`], A&H `ConMon` packets over
+//!   UDP to the DT at the setting `address`, in the layout of a capture of
+//!   DT Preamp Control and a DT168.
+//! - `transport` = `sim` (or empty): [`SimDt`], a simulated DT that decodes
+//!   the request bytes and answers with reply bytes, as the DT firmware does.
+//!
+//! This driver follows the mapping of `docs/preamp-drivers.md` section 9.
 
 use std::collections::HashMap;
 use std::time::Duration;
 
 use ah_dt_preamp::dt::{self, Channel, Reply, Request};
 use ah_dt_preamp::{Gain, Preamp};
+pub mod conmon;
+
 use lambda_preamp_driver::{
     Device, Driver, Found, GainSpan, HostHello, Input, Offer, Value, Values,
 };
@@ -36,8 +38,7 @@ pub struct Dt {
     /// The device ID: from the hardware (the MAC address of Dante
     /// discovery), as a Dante device name can change.
     pub id: String,
-    /// The Dante device name: the address of a message, and the display
-    /// name.
+    /// The display name, and the address that [`Transport::send`] takes.
     pub name: String,
 }
 
@@ -46,8 +47,8 @@ pub trait Transport {
     /// Every DT that the transport finds now.
     fn find(&mut self) -> Vec<Dt>;
 
-    /// Sends one request body to the DT with the Dante device name `name`
-    /// and gives its reply body.
+    /// Sends one request body to the DT that [`Transport::find`] gave as
+    /// `name` and gives its reply body.
     ///
     /// # Errors
     ///
@@ -55,22 +56,42 @@ pub trait Transport {
     fn send(&mut self, name: &str, body: &[u8]) -> Result<Vec<u8>, String>;
 }
 
+impl Transport for Box<dyn Transport> {
+    fn find(&mut self) -> Vec<Dt> {
+        (**self).find()
+    }
+
+    fn send(&mut self, name: &str, body: &[u8]) -> Result<Vec<u8>, String> {
+        (**self).send(name, body)
+    }
+}
+
 /// The driver of the program, made from the hello's settings.
 ///
 /// # Errors
 ///
-/// The setting `transport` is not `sim` or empty. `conmon` is a known value
-/// that is not built yet.
-pub fn from_hello(hello: &HostHello) -> Result<DtDriver<SimDt>, String> {
-    match hello.setting("transport").unwrap_or("") {
-        "" | "sim" => Ok(DtDriver::new(SimDt::new())),
-        "conmon" => Err(
-            "the conmon transport is not built: Lambda has no Dante ConMon sender yet \
-             (docs/preamp-drivers.md section 9). Use transport sim."
-                .into(),
-        ),
-        other => Err(format!("transport {other:?} is not sim or conmon")),
-    }
+/// A setting is not valid, or the `ConMon` sockets did not open.
+pub fn from_hello(hello: &HostHello) -> Result<DtDriver<Box<dyn Transport>>, String> {
+    let setting = |key| hello.setting(key).unwrap_or("").trim();
+    let transport: Box<dyn Transport> = match setting("transport") {
+        "" | "sim" => Box::new(SimDt::new()),
+        "conmon" => {
+            let address = setting("address");
+            let dt: std::net::Ipv4Addr = (address.parse())
+                .map_err(|_| format!("address {address:?} is not an IPv4 address"))?;
+            let mac = match setting("local-mac") {
+                "" => [0; 6],
+                text => conmon::parse_mac(text)?,
+            };
+            let name = match setting("name") {
+                "" => format!("DT at {dt}"),
+                name => name.to_owned(),
+            };
+            Box::new(conmon::ConMon::open(dt, mac, name)?)
+        }
+        other => return Err(format!("transport {other:?} is not conmon or sim")),
+    };
+    Ok(DtDriver::new(transport))
 }
 
 /// The DT driver over a transport.

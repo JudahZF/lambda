@@ -86,19 +86,31 @@ fn a_dt_off_the_network_does_not_answer() {
     assert!(driver.read(SimDt::ID, 0).is_err());
 }
 
+/// The settings are checked before a socket opens: no test here touches the
+/// network.
 #[test]
-fn the_transport_setting() {
-    let hello = |value: &str| HostHello {
+fn the_settings_are_checked() {
+    let hello = |pairs: &[(&str, &str)]| HostHello {
         protocols: vec![1],
-        settings: vec![SettingValue {
-            key: "transport".into(),
-            value: value.into(),
-        }],
+        settings: (pairs.iter())
+            .map(|(key, value)| SettingValue {
+                key: (*key).into(),
+                value: (*value).into(),
+            })
+            .collect(),
         state_dir: String::new(),
     };
-    assert!(from_hello(&hello("")).is_ok());
-    assert!(from_hello(&hello("sim")).is_ok());
-    let conmon = from_hello(&hello("conmon")).err().unwrap();
-    assert!(conmon.contains("not built"), "{conmon}");
-    assert!(from_hello(&hello("udp")).is_err());
+    assert!(from_hello(&hello(&[])).is_ok());
+    assert!(from_hello(&hello(&[("transport", "sim")])).is_ok());
+    let no_address = from_hello(&hello(&[("transport", "conmon")]))
+        .err()
+        .unwrap();
+    assert!(no_address.contains("not an IPv4 address"), "{no_address}");
+    let bad_mac = [
+        ("transport", "conmon"),
+        ("address", "10.0.0.9"),
+        ("local-mac", "6c:1f"),
+    ];
+    assert!(from_hello(&hello(&bad_mac)).err().unwrap().contains("MAC"));
+    assert!(from_hello(&hello(&[("transport", "udp")])).is_err());
 }

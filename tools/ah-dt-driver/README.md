@@ -2,21 +2,29 @@
 
 A Lambda preamp driver for Allen & Heath DT expanders (DT168, DT164-W):
 gain, the −20 dB pad and +48 V. It uses the codecs of
-[`crates/ah-dt-preamp`](../../crates/ah-dt-preamp/README.md), which come
-from disassembly of the DT firmware and of A&H's DT Preamp Control app.
-They were never tried on a real DT.
+[`crates/ah-dt-preamp`](../../crates/ah-dt-preamp/README.md). Their DT
+bodies and the ConMon packet match a capture of DT Preamp Control and a
+DT168 byte for byte. This driver itself has not yet controlled a real DT.
 
-## What works and what does not
+## Settings
 
-| Part | State |
+| Key | Value |
 | --- | --- |
-| DT message bodies (set, get all, version) | Encoded and decoded by `ah-dt-preamp` |
-| Driver contract (docs/preamp-drivers.md section 9) | Done: one whole-record set built on the read before it, reads with "get all", 2 s longest mute, 100 ms pad settle, +5 to +60 dB in whole dB, no boot number |
-| `transport` = `sim` (the default) | A simulated DT168 that decodes the request bytes and answers with reply bytes |
-| `transport` = `conmon` (a real DT) | **Not built.** The driver stops at start and gives the reason. A real DT takes the bodies as A&H ConMon vendor messages, and Lambda has no ConMon sender |
+| `transport` | `conmon`: a real DT over the network. `sim` or empty: a simulated DT168 |
+| `address` | The DT's IPv4 address (Dante Controller, Device View). Needed for `conmon` |
+| `name` | The display name, for example the Dante device name. Empty: "DT at" the address |
+| `local-mac` | The MAC address of this machine's Dante interface, put in each request as DT Preamp Control does. Empty: zeros |
 
-The simulated DT does not simulate the mutes. `tools/preamp-driver-example`
-does, for host tests.
+With `conmon` the driver sends requests to UDP port 8700 of the DT and takes
+replies on UDP port 8702, which it shares with Dante Virtual Soundcard and
+Dante Controller, and from the group 224.0.0.231. It finds the DT while the
+DT answers a version request each second; the device ID is the DT's MAC
+address from its replies.
+
+The driver follows docs/preamp-drivers.md section 9: one whole-record set
+built on the read before it, reads with "get all", 2 s longest mute, 100 ms
+pad settle, +5 to +60 dB in whole dB, no boot number. The simulated DT does
+not simulate the mutes.
 
 ## Build and install
 
@@ -38,10 +46,12 @@ On a Mac, edit `$DATA/preamp-drivers/ah-dt/driver.json` to
 
 ## Try it in Lambda
 
-1. Setup, "Preamp drivers": "Allen & Heath DT". Leave "Transport" empty.
-   Click "Turn on", then "Confirm turn on".
-2. Setup, "Audio and I/O", "Preamps" lists 16 inputs of `DT168-Sim`, each at
-   +28 dB (a DT's default).
+1. Setup, "Preamp drivers": "Allen & Heath DT". For a real DT, set
+   "Transport" to `conmon`, the address, the name and this machine's MAC.
+   Leave them all empty for the simulated DT. Click "Turn on", then
+   "Confirm turn on".
+2. Setup, "Audio and I/O", "Preamps" lists the 16 inputs of the DT (for
+   the simulated DT, `DT168-Sim`, each at +28 dB).
 3. Turn "Owner" on for an input, add it to the show, and link it in
    "Feeds". The strip's gain, pad and 48 V go to the simulated DT and read
    back.

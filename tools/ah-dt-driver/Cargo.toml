@@ -1,6 +1,6 @@
 [package]
 name = "ah-dt-driver"
-description = "A Lambda preamp driver for Allen & Heath DT expanders (DT168, DT164-W), over the ah-dt-preamp codecs. The ConMon transport is not built yet: it runs against a simulated DT."
+description = "A Lambda preamp driver for Allen & Heath DT expanders (DT168, DT164-W), over the ah-dt-preamp codecs: A&H ConMon messages to a real DT, or a simulated DT."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,6 +10,9 @@ publish.workspace = true
 [dependencies]
 ah-dt-preamp.workspace = true
 lambda-preamp-driver.workspace = true
+# SO_REUSEADDR / SO_REUSEPORT on the reply port, which Dante Virtual
+# Soundcard or Dante Controller can hold on the same machine.
+socket2 = { version = "0.6", features = ["all"] }
 
 [lints]
 workspace = true

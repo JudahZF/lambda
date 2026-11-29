@@ -92,8 +92,8 @@ through the control protocol. The repository was spelled `lamda` until
 | `tools/lambda-vectors` | Generates and checks `spec/vectors/` |
 | `tools/lambda-screens` | Renders the operator UI to PNG files for design review |
 | `tools/preamp-driver-example` | An example preamp driver with a simulated box in the shape of an Allen & Heath DT |
-| `crates/ah-dt-preamp` | Disasm-recovered codecs for Allen & Heath DT preamps (never tried on a real DT) |
-| `tools/ah-dt-driver` | The Allen & Heath DT preamp driver: real DT message bytes, a simulated DT; the ConMon transport for a real DT is not built |
+| `crates/ah-dt-preamp` | Codecs for Allen & Heath DT preamps and their ConMon packet, from disassembly and a capture |
+| `tools/ah-dt-driver` | The Allen & Heath DT preamp driver: ConMon over UDP to a real DT, or a simulated DT |
 | `tools/vm-v0` | The hand-built Windows VM of phase V0 of the plug-in VM plan: the probe and the VM tests use it |
 
 Dependencies outside this repository:
@@ -782,9 +782,8 @@ Verified by tests on Linux (x86_64):
   installed as packages of a test's data directory, also from a remote
   client. UI tests draw the driver list, the link and the move with no
   window. Not checked: no real box was controlled, and nothing was built
-  or run on macOS. `tools/ah-dt-driver` speaks a DT's own message bytes
-  to a simulated DT; it cannot reach a real DT until a ConMon sender
-  exists.
+  or run on macOS. `tools/ah-dt-driver` matches a capture of a real DT
+  byte for byte, but has not yet controlled one.
 - Output alignment groups: the outputs of a group arrive on the same
   sample, and a faster group exactly its latency difference earlier; a
   fixed group latency keeps the group's other outputs bit-identical

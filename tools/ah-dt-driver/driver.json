@@ -6,6 +6,9 @@
   "platform": "linux-x86_64",
   "run": "bin/ah-dt-driver",
   "settings": [
-    { "key": "transport", "title": "Transport: sim or conmon (empty: sim)" }
+    { "key": "transport", "title": "Transport: conmon or sim (empty: sim)" },
+    { "key": "address", "title": "DT IPv4 address (conmon)" },
+    { "key": "name", "title": "Display name (empty: DT at the address)" },
+    { "key": "local-mac", "title": "This machine's Dante MAC address (conmon, empty: zeros)" }
   ]
 }

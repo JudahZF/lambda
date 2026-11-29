@@ -1,5 +1,5 @@
 //! The DT driver as a program, as the host runs it: its manifest, a set
-//! through the host protocol, and the `conmon` transport that is not built.
+//! through the host protocol, and a setting that stops it at start.
 
 use std::fs;
 use std::path::Path;
@@ -19,13 +19,13 @@ fn start(transport: &str) -> Session {
 }
 
 #[test]
-fn the_manifest_names_the_program_and_its_setting() {
+fn the_manifest_names_the_program_and_its_settings() {
     let json = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(MANIFEST_FILE));
     let manifest = Manifest::parse(&json.unwrap()).unwrap();
     assert_eq!(manifest.name, NAME);
     assert_eq!(manifest.run, "bin/ah-dt-driver");
     let keys: Vec<&str> = manifest.settings.iter().map(|s| s.key.as_str()).collect();
-    assert_eq!(keys, ["transport"]);
+    assert_eq!(keys, ["transport", "address", "name", "local-mac"]);
 }
 
 /// A gain set reaches the simulated DT as DT bytes and reads back.
@@ -48,7 +48,7 @@ fn a_set_reaches_the_simulated_dt_and_reads_back() {
 }
 
 #[test]
-fn the_conmon_transport_stops_the_driver_at_start() {
+fn a_conmon_transport_without_an_address_stops_the_driver_at_start() {
     let mut session = start("conmon");
     session.collect(Duration::from_secs(1));
     assert!(session.end().is_some(), "the driver did not stop");

@@ -96,3 +96,84 @@ fn gain_units() {
     // A DT keeps whole dB only: 30.9 dB applies as 30 dB.
     assert_eq!(Gain::from_db_256(30 * 256 + 230).whole_db(), 30);
 }
+
+/// Packets from a capture of DT Preamp Control and a DT168 (V1.4), 29 November 2026.
+mod captured {
+    use ah_dt_preamp::conmon::Packet;
+    use ah_dt_preamp::dt::{Channel, Reply, Request, Version};
+    use ah_dt_preamp::{Gain, Preamp};
+
+    fn hex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    const APP_MAC: [u8; 6] = [0x6c, 0x1f, 0xf7, 0x6e, 0x5c, 0xfa];
+    const DT_MAC: [u8; 6] = [0x00, 0x04, 0xc4, 0x17, 0xc7, 0x16];
+
+    #[test]
+    fn requests_encode_as_the_app_sent_them() {
+        let packet = |sequence, request: Request| {
+            Packet {
+                sequence,
+                mac: APP_MAC,
+                body: request.encode(),
+            }
+            .encode()
+        };
+        assert_eq!(
+            packet(0, Request::GetAll),
+            hex("ffff001c000000006c1ff76e5cfa0000416c6c656e48746801030000")
+        );
+        assert_eq!(
+            packet(1, Request::GetVersion),
+            hex("ffff001c000100006c1ff76e5cfa0000416c6c656e48746800040000")
+        );
+        let pad_on = Preamp {
+            gain: Gain::DT_DEFAULT,
+            pad: true,
+            phantom: false,
+        };
+        assert_eq!(
+            packet(2, Request::SetMicPre(Channel::new(0).unwrap(), pad_on)),
+            hex("ffff0028000200006c1ff76e5cfa0000416c6c656e4874680101000000009c010000000000000000")
+        );
+    }
+
+    #[test]
+    fn replies_decode() {
+        let all = Packet::decode(&hex(concat!(
+            "ffff004c005d00000004c417c7160000416c6c656e48746801030000",
+            "009c00009c00009c00009c00009c00009c00009c00009c00",
+            "009c00009c00009c00009c00009c00009c00009c00009c00"
+        )))
+        .unwrap();
+        assert_eq!((all.sequence, all.mac), (0x5d, DT_MAC));
+        let default = Preamp::from_flags(Gain::DT_DEFAULT, 0);
+        assert_eq!(Reply::decode(&all.body), Ok(Reply::All([default; 16])));
+
+        let version = Packet::decode(&hex(
+            "ffff0020005e00000004c417c7160000416c6c656e4874680004000001040000",
+        ))
+        .unwrap();
+        assert_eq!(
+            Reply::decode(&version.body),
+            Ok(Reply::Version(Version {
+                major: 1,
+                minor: 4,
+                board_id: 0,
+            }))
+        );
+    }
+
+    #[test]
+    fn other_packets_are_refused() {
+        // Dante ARC on port 4440 has no ConMon magic.
+        assert!(Packet::decode(&hex("2729000a03c500000000")).is_err());
+        let mut packet = hex("ffff001c000000006c1ff76e5cfa0000416c6c656e48746801030000");
+        packet[16] = b'X';
+        assert!(Packet::decode(&packet).is_err());
+    }
+}

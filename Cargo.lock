@@ -164,6 +164,7 @@ version = "0.1.0"
 dependencies = [
  "ah-dt-preamp",
  "lambda-preamp-driver",
+ "socket2",
 ]
 
 [[package]]
