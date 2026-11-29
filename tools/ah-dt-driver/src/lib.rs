@@ -21,7 +21,7 @@ pub mod arc;
 pub mod conmon;
 
 use lambda_preamp_driver::{
-    Device, Driver, Found, GainSpan, HostHello, Input, Offer, Value, Values,
+    Device, Driver, Found, GainSpan, HostHello, Input, Offer, Route, Value, Values,
 };
 
 /// The package name, as in `driver.json`.
@@ -55,6 +55,12 @@ pub trait Transport {
     ///
     /// The DT did not answer, with the reason for the log.
     fn send(&mut self, name: &str, body: &[u8]) -> Result<Vec<u8>, String>;
+
+    /// Where the audio of DT input `input` (0-based) enters this machine,
+    /// if the transport knows.
+    fn route(&self, _input: u16) -> Option<Route> {
+        None
+    }
 }
 
 impl Transport for Box<dyn Transport> {
@@ -64,6 +70,10 @@ impl Transport for Box<dyn Transport> {
 
     fn send(&mut self, name: &str, body: &[u8]) -> Result<Vec<u8>, String> {
         (**self).send(name, body)
+    }
+
+    fn route(&self, input: u16) -> Option<Route> {
+        (**self).route(input)
     }
 }
 
@@ -179,6 +189,7 @@ impl<T: Transport> Driver for DtDriver<T> {
                         number,
                         name: format!("In {}", number + 1),
                         offer: offer.clone(),
+                        route: self.transport.route(number),
                     })
                     .collect();
                 Found {

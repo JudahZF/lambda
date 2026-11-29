@@ -795,6 +795,7 @@ mod tests {
                         number: 0,
                         name: "In 1".into(),
                         offer,
+                        route: None,
                     }],
                 },
                 longest_mute: Duration::ZERO,

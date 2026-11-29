@@ -77,6 +77,17 @@ input = {
   0 => u16,                                   ; the 0-based input of the box
   1 => text,                                  ; display name
   2 => offer,
+  ? 3 => route,                               ; absent: the driver does not know
+  * extra
+}
+
+; Where the audio of a box input enters this machine, as the driver knows
+; it (for example from the network's routing). A host links the input to
+; the engine input that carries it while that device is the show's clock
+; device.
+route = {
+  0 => text,                                  ; the local audio device: Core Audio UID, JACK server name
+  1 => u16,                                   ; its 0-based input channel
   * extra
 }
 

@@ -31,5 +31,5 @@ pub use manifest::{
 pub use message::{
     Device, DriverHello, DriverMessage, GainSpan, HighPass, HostHello, HostMessage, Input,
     InputState, MAX_DEVICES, MAX_GAIN_SPANS, MAX_INPUTS, MAX_MESSAGE_BYTES, MAX_TEXT_BYTES,
-    Message, Offer, PROTOCOL, Set, SettingValue, State, Value, Values,
+    Message, Offer, PROTOCOL, Route, Set, SettingValue, State, Value, Values,
 };

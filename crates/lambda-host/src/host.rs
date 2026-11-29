@@ -525,6 +525,7 @@ impl Host {
                     .collect(),
             ),
             drivers: Drivers::new(paths.root(), driver_time_scale),
+            routed: HashMap::new(),
         };
         let control = thread::Builder::new()
             .name("lambda-control".into())
@@ -1670,6 +1671,10 @@ struct ControlLoop {
     preamps: Preamps,
     /// The preamp driver packages and the drivers that run.
     drivers: Drivers,
+    /// The driver routes that this host linked and owned, each with its
+    /// engine input: a route acts again only when it changes, so an
+    /// operator may undo its link or ownership.
+    routed: HashMap<lambda_model::PreampTarget, lambda_model::IoChannel>,
     /// With the development setting `phonon_draft`: the Tunnel I/O that the
     /// draft Phonon backend uses (empty before it has one).
     phonon_draft: Option<Weak<Mutex<TunnelIo>>>,
@@ -1847,8 +1852,56 @@ impl ControlLoop {
                 (self.preamps).compensation(counters.late_gains, counters.late_frames);
             changed |= compensation != session.status.compensation;
             session.status.compensation = compensation;
+            if in_control {
+                self.follow_routes(session, now);
+            }
         }
         changed
+    }
+
+    /// Links and owns the box inputs that a driver routes to the show's
+    /// clock device ([`crate::preamp::plan_routes`]), as the host's own
+    /// edits. A route that is gone is forgotten, so it acts again if it
+    /// comes back.
+    fn follow_routes(&mut self, session: &mut Session, now: Instant) {
+        let routes = self.drivers.routes();
+        (self.routed).retain(|target, _| routes.iter().any(|(routed, _)| routed == target));
+        let actions = crate::preamp::plan_routes(
+            session.control.show(),
+            self.preamps.report(),
+            &routes,
+            &self.routed,
+        );
+        let mut owners_changed = false;
+        for action in actions {
+            self.routed.insert(action.target.clone(), action.input);
+            if !action.edits.is_empty() {
+                let base = session.control.revision();
+                let request = Request::Transaction(lambda_protocol::Transaction {
+                    base,
+                    edits: action.edits,
+                });
+                let response =
+                    (session.control).handle(Origin::Local, request, now, &mut self.clients.out);
+                self.clients.inbox.deliver(self.clients.out.drain(..));
+                if !matches!(response, Response::Committed(_) | Response::Accepted(_)) {
+                    eprintln!(
+                        "the route of {:?} was not linked: {response:?}",
+                        action.target
+                    );
+                    continue;
+                }
+            }
+            let owners = &mut self.context.settings.preamp_owner;
+            if action.own && !owners.contains(&action.target) {
+                owners.push(action.target);
+                owners_changed = true;
+            }
+        }
+        // A failed save keeps the owners for this run.
+        if owners_changed {
+            let _ = self.context.settings.save(&self.context.paths);
+        }
     }
 
     /// Moves this host's owner entries with the moved preamps (plan
@@ -2998,6 +3051,7 @@ mod tests {
             scans: Vec::new(),
             preamps: Preamps::default(),
             drivers: Drivers::new(paths.root(), 1),
+            routed: HashMap::new(),
             phonon_draft: None,
         };
         (control, session, hub, learn_tx)

@@ -959,6 +959,91 @@ pub fn move_owners(
     after
 }
 
+/// What the host does for one driver route: the show edits that add or
+/// relink the target's preamp (none if the show already has it), and the
+/// engine input that the route gives.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RouteAction {
+    /// The box input.
+    pub target: PreampTarget,
+    /// The engine input that carries it.
+    pub input: IoChannel,
+    /// The edits, in one transaction.
+    pub edits: Vec<lambda_model::Edit>,
+    /// True if the host owns the target once the edits commit. False for a
+    /// route that is not linked.
+    pub own: bool,
+}
+
+/// The actions for the driver routes that are new or changed since
+/// `applied`: each target gets a preamp linked to the engine input that its
+/// route gives, and the host then owns it. A route counts only while its
+/// device is the show's clock device; the device channel is then the engine
+/// input. A new preamp takes the box's true values, so nothing moves; a
+/// target whose values are not known yet waits. A target whose engine input
+/// another preamp links is left as it is, with a line in the log.
+pub fn plan_routes<S: std::hash::BuildHasher>(
+    show: &lambda_model::Show,
+    reports: &[PreampReport],
+    routes: &[(PreampTarget, lambda_preamp_driver::Route)],
+    applied: &HashMap<PreampTarget, IoChannel, S>,
+) -> Vec<RouteAction> {
+    let lambda_model::ClockSource::Local(clock) = &show.clock else {
+        return Vec::new();
+    };
+    let mut actions = Vec::new();
+    for (target, route) in routes {
+        if route.device != *clock {
+            continue;
+        }
+        let input = IoChannel(route.channel);
+        if applied.get(target) == Some(&input) {
+            continue;
+        }
+        let taken = (show.preamps.iter())
+            .find(|other| other.target != *target && other.link.contains(&input));
+        if let Some(other) = taken {
+            eprintln!(
+                "the route of {target:?} is not linked: engine input {} is linked to {:?}",
+                input.0, other.target
+            );
+            actions.push(RouteAction {
+                target: target.clone(),
+                input,
+                edits: Vec::new(),
+                own: false,
+            });
+            continue;
+        }
+        let edits = match show.preamp_for(target) {
+            Some(preamp) if preamp.link == [input] => Vec::new(),
+            Some(preamp) => vec![lambda_model::Edit::SetPreampLink {
+                preamp: preamp.id,
+                link: vec![input],
+            }],
+            None => {
+                let report = reports.iter().find(|report| report.target == *target);
+                let Some(values) = report.and_then(|report| report.state) else {
+                    continue;
+                };
+                vec![lambda_model::Edit::AddPreamp(Preamp {
+                    id: PreampId::generate(),
+                    target: target.clone(),
+                    values,
+                    link: vec![input],
+                })]
+            }
+        };
+        actions.push(RouteAction {
+            target: target.clone(),
+            input,
+            edits,
+            own: true,
+        });
+    }
+    actions
+}
+
 /// Pushes the show's values of each target of one backend in `pushed`
 /// (this engine is in control and owns it), with the operators' phantom
 /// actions of this pass. Every other target forgets what was pushed.

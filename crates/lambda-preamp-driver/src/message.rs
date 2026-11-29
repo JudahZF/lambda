@@ -171,6 +171,23 @@ pub struct Input {
     /// Key 2: what it offers.
     #[n(2)]
     pub offer: Offer,
+    /// Key 3: where its audio enters this machine, if the driver knows
+    /// (for example from the network's routing). Absent: not known.
+    #[n(3)]
+    pub route: Option<Route>,
+}
+
+/// Where the audio of a box input enters this machine. CDDL `route`.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[cbor(map)]
+pub struct Route {
+    /// Key 0: the local audio device, by its stable name: the Core Audio
+    /// device UID on macOS, the JACK server name on Linux.
+    #[n(0)]
+    pub device: String,
+    /// Key 1: the 0-based input channel of that device.
+    #[n(1)]
+    pub channel: u16,
 }
 
 /// What an input offers. CDDL `offer`.

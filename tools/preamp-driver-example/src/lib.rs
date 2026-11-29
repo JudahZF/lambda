@@ -531,6 +531,7 @@ impl Driver for ExampleDriver {
                     number,
                     name: format!("In {}", number + 1),
                     offer,
+                    route: None,
                 }
             })
             .collect();
@@ -542,6 +543,7 @@ impl Driver for ExampleDriver {
                     number: 0,
                     name: "In 1".into(),
                     offer: offer.clone(),
+                    route: None,
                 }],
             },
             longest_mute: PHANTOM_MUTE,

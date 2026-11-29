@@ -15,6 +15,13 @@ DT168 byte for byte. This driver itself has not yet controlled a real DT.
 | `name` | The display name, for example the Dante device name. Empty: "DT at" the address |
 | `local-mac` | The MAC address of this machine's Dante interface, put in each request as DT Preamp Control does. Empty: zeros |
 
+On macOS the driver also reads the Dante routing every 10 s over ARC (the
+DT's transmit channels and labels, and the receive subscriptions of this
+machine's Dante Virtual Soundcard, found by mDNS). Each DT input that a DVS
+receive channel carries gets a route to `AUDINATE-DVS-UID`. While DVS is
+the show's clock device, Lambda then adds, links and owns that input by
+itself. `ah-dt-driver dante [DT name]` prints what it reads.
+
 With `conmon` the driver sends requests to UDP port 8700 of the DT and takes
 replies on UDP port 8702, which it shares with Dante Virtual Soundcard and
 Dante Controller, and from the group 224.0.0.231. It finds the DT while the

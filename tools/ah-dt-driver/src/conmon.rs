@@ -30,6 +30,7 @@ pub struct ConMon {
     mac: [u8; 6],
     sequence: u16,
     name: String,
+    routes: crate::arc::Routes,
 }
 
 /// A UDP socket on `at` that shares its port with other programs.
@@ -59,17 +60,19 @@ impl ConMon {
         let send = shared(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, REQUEST_PORT))
             .or_else(|_| shared(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)))
             .map_err(|error| format!("the request socket did not open: {error}"))?;
-        Ok(Self::over(
+        let mut transport = Self::over(
             SocketAddrV4::new(dt, REQUEST_PORT),
             send.into(),
             replies.into(),
             mac,
             name,
-        ))
+        );
+        transport.routes = crate::arc::watch(dt, local);
+        Ok(transport)
     }
 
     /// The transport over sockets that are open: for a test on loopback.
-    pub const fn over(
+    pub fn over(
         dt: SocketAddrV4,
         send: UdpSocket,
         replies: UdpSocket,
@@ -83,6 +86,7 @@ impl ConMon {
             mac,
             sequence: 0,
             name,
+            routes: crate::arc::Routes::default(),
         }
     }
 
@@ -190,5 +194,13 @@ impl Transport for ConMon {
 
     fn send(&mut self, _name: &str, body: &[u8]) -> Result<Vec<u8>, String> {
         self.exchange(body).map(|(_, reply)| reply)
+    }
+
+    fn route(&self, input: u16) -> Option<lambda_preamp_driver::Route> {
+        let routes = self
+            .routes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        routes.get(&input).cloned()
     }
 }

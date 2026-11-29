@@ -357,6 +357,14 @@ operator tells the show:
    carries Mic 1, for example `In 1` (`Edit::SetPreampLink`). An input can
    be in one link only.
 
+A driver that knows the network's routing gives each input a route: the
+local audio device and the channel that carry its audio. While that device
+is the show's clock device, the host does steps 2 to 4 itself: it adds the
+preamp with the box's true values, links it to that channel's engine input
+and makes this engine its owner. It acts when a route is new or changes,
+so an operator may undo the link or the ownership. It leaves an input that
+another preamp links already.
+
 The channel strip of that input now has the preamp part: gain, pad, 48 V.
 The owner pushes the show's gain and pad to the box. Phantom power changes
 only with the held press of the operator. "Move to…" moves a preamp to
@@ -488,7 +496,7 @@ to the host. The CDDL rule of each body is in
 | 1 | InControl | host | 0: true on the engine in control, false on the engine that follows. | `HostMessage::InControl` |
 | 2 | Set | host | 0: the device ID. 1: the input. 2: the value: `[0, gain dB]`, `[1, pad]`, `[2, 48 V]` or `[3, high-pass Hz]` (`[3]`: off). 3: the Set's number, which rises with each Set that the host sends to the driver (absent: a host that does not number). | `Set`, `Value` |
 | 3 | Hello | driver | 0: the protocol number of the driver (1). 1: the name. 2: the version. | `DriverHello` |
-| 4 | Device | driver | 0: the device ID (1 to 128 bytes, from the hardware). 1: the display name. 2: the inputs, at most 128. Each input: 0: its 0-based number; 1: its display name; 2: its offer. | `Device`, `Input` |
+| 4 | Device | driver | 0: the device ID (1 to 128 bytes, from the hardware). 1: the display name. 2: the inputs, at most 128. Each input: 0: its 0-based number; 1: its display name; 2: its offer; 3: its route, where its audio enters this machine (0: the local audio device, the Core Audio UID or JACK server name; 1: its 0-based input channel), absent if the driver does not know. | `Device`, `Input`, `Route` |
 | 5 | State | driver | 0: the device ID. 1: one or more inputs, each 0: the number, 1: its values (absent: it does not answer), 2: `done`, the newest Set number for the input that is over (0: no numbered Set arrived; absent: a driver that does not number). 2: the box's boot number (absent: it has none). The empty state has no key 0, an empty list and no key 2. | `State`, `InputState` |
 
 An offer (`Offer`): 0: the gain spans, ascending, at most 8, each `[min,
@@ -848,6 +856,11 @@ How a DT maps to the contract, from those notes:
   gain and pad back, so make only one controller the owner of an input. A
   DT cannot arbitrate: two whole-record writes in the same instant can
   undo each other.
+- **Routes.** On macOS `tools/ah-dt-driver` reads the Dante routing over
+  ARC every 10 s: which receive channels of this machine's Dante Virtual
+  Soundcard carry the DT's transmit channels. It gives each such input a
+  route to `AUDINATE-DVS-UID`, so the host links and owns it when DVS is
+  the show's clock device.
 - **Retries.** DT Preamp Control retries a set many times. A Lambda driver
   does not retry: the host does, and shows "not confirmed".
 

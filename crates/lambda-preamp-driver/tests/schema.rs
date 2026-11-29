@@ -3,7 +3,7 @@
 
 use lambda_preamp_driver::{
     Device, DriverHello, DriverMessage, Error, GainSpan, HighPass, HostHello, HostMessage, Input,
-    InputState, MAX_MESSAGE_BYTES, Manifest, ManifestError, Message, Offer, Platform, Set,
+    InputState, MAX_MESSAGE_BYTES, Manifest, ManifestError, Message, Offer, Platform, Route, Set,
     SettingValue, State, Value, Values, read_frame, read_message, write_frame, write_message,
 };
 use minicbor::Encoder;
@@ -86,6 +86,10 @@ fn driver_messages() -> Vec<DriverMessage> {
                     number: 0,
                     name: "In 1".into(),
                     offer: dt_offer(),
+                    route: Some(Route {
+                        device: "AUDINATE-DVS-UID".into(),
+                        channel: 0,
+                    }),
                 },
                 Input {
                     number: 1,
@@ -111,6 +115,7 @@ fn driver_messages() -> Vec<DriverMessage> {
                         }),
                         pad_settle_ms: 0,
                     },
+                    route: None,
                 },
             ],
         }),

@@ -534,6 +534,8 @@ struct InputView {
     /// The last state, or the announcement.
     heard: Instant,
     offline: bool,
+    /// Where its audio enters this machine, as the driver last said.
+    route: Option<wire::Route>,
 }
 
 /// A box that the driver announced. It stays known when the driver
@@ -810,6 +812,7 @@ impl Supervisor {
                     offer: offer_of(&input.offer),
                     heard: kept.as_ref().map_or(now, |kept| kept.heard),
                     offline: kept.is_some_and(|kept| kept.offline),
+                    route: input.route,
                 }
             })
             .collect();
@@ -1006,6 +1009,23 @@ impl Supervisor {
             .collect()
     }
 
+    /// The inputs whose route the driver gave: where their audio enters
+    /// this machine.
+    pub fn routes(&self) -> Vec<(PreampTarget, wire::Route)> {
+        (self.boxes.iter())
+            .flat_map(|view| {
+                (view.inputs.iter()).filter_map(|input| {
+                    let target = PreampTarget::Driver {
+                        driver: self.launch.name.clone(),
+                        device: view.id.clone(),
+                        input: input.number,
+                    };
+                    Some((target, input.route.clone()?))
+                })
+            })
+            .collect()
+    }
+
     /// The reports since the last call.
     pub fn take_reports(&mut self) -> Vec<(PreampTarget, PreampState)> {
         std::mem::take(&mut self.reports)
@@ -1130,6 +1150,7 @@ mod tests {
                         high_pass: None,
                         pad_settle_ms: 0,
                     },
+                    route: None,
                 })
                 .collect(),
         })

@@ -1370,3 +1370,140 @@ fn removing_a_show_preamp_voids_queued_writes_and_phantom_action() {
         "no phantom write may be pushed after removal"
     );
 }
+
+/// Driver routes (`plan_routes`): a route to the show's clock device adds
+/// and links the box input with its true values, and the host owns it.
+mod routes {
+    use std::collections::HashMap;
+
+    use lambda_dsp::SampleRate;
+    use lambda_model::{
+        ClockSource, Edit, IoChannel, Preamp, PreampId, PreampTarget, Show, ShowId,
+    };
+    use lambda_preamp_driver::Route;
+    use lambda_protocol::PreampReport;
+
+    use super::super::fake::phonon_offer;
+    use super::super::plan_routes;
+    use super::SHOW;
+
+    const DVS: &str = "AUDINATE-DVS-UID";
+
+    fn target(input: u16) -> PreampTarget {
+        PreampTarget::Driver {
+            driver: "ah-dt".into(),
+            device: "00:04:c4:17:c7:16".into(),
+            input,
+        }
+    }
+
+    fn show() -> Show {
+        Show::new(
+            ShowId::generate(),
+            "Routes",
+            SampleRate::Hz48000,
+            ClockSource::Local(DVS.into()),
+        )
+    }
+
+    fn report(input: u16, known: bool) -> PreampReport {
+        PreampReport {
+            target: target(input),
+            name: format!("WB-DT168 · In {}", input + 1),
+            inputs: Vec::new(),
+            offer: phonon_offer(),
+            state: known.then_some(SHOW),
+            owner: false,
+            unconfirmed: Vec::new(),
+            phantom_differs: None,
+        }
+    }
+
+    fn route(input: u16, device: &str, channel: u16) -> (PreampTarget, Route) {
+        let route = Route {
+            device: device.into(),
+            channel,
+        };
+        (target(input), route)
+    }
+
+    #[test]
+    fn a_new_route_adds_the_true_values_linked_and_owned() {
+        let actions = plan_routes(
+            &show(),
+            &[report(0, true)],
+            &[route(0, DVS, 4)],
+            &HashMap::new(),
+        );
+        assert_eq!(actions.len(), 1);
+        assert!(actions[0].own);
+        assert_eq!(actions[0].input, IoChannel(4));
+        let [Edit::AddPreamp(preamp)] = actions[0].edits.as_slice() else {
+            panic!("{:?}", actions[0].edits);
+        };
+        assert_eq!(
+            (&preamp.target, preamp.values, &preamp.link[..]),
+            (&target(0), SHOW, &[IoChannel(4)][..])
+        );
+    }
+
+    #[test]
+    fn a_route_waits_for_true_values_and_the_clock_device() {
+        let unknown = plan_routes(
+            &show(),
+            &[report(0, false)],
+            &[route(0, DVS, 4)],
+            &HashMap::new(),
+        );
+        assert!(unknown.is_empty());
+        let other = plan_routes(
+            &show(),
+            &[report(0, true)],
+            &[route(0, "BlackHole64ch_UID", 4)],
+            &HashMap::new(),
+        );
+        assert!(other.is_empty());
+    }
+
+    #[test]
+    fn a_route_acts_once_until_it_changes() {
+        let applied = HashMap::from([(target(0), IoChannel(4))]);
+        assert!(plan_routes(&show(), &[report(0, true)], &[route(0, DVS, 4)], &applied).is_empty());
+
+        let mut show = show();
+        let id = PreampId::generate();
+        show.preamps.push(Preamp {
+            id,
+            target: target(0),
+            values: SHOW,
+            link: vec![IoChannel(4)],
+        });
+        let moved = plan_routes(&show, &[report(0, true)], &[route(0, DVS, 6)], &applied);
+        assert_eq!(
+            moved[0].edits,
+            [Edit::SetPreampLink {
+                preamp: id,
+                link: vec![IoChannel(6)],
+            }]
+        );
+    }
+
+    #[test]
+    fn an_input_that_another_preamp_links_is_left_and_not_owned() {
+        let mut show = show();
+        show.preamps.push(Preamp {
+            id: PreampId::generate(),
+            target: target(9),
+            values: SHOW,
+            link: vec![IoChannel(4)],
+        });
+        let actions = plan_routes(
+            &show,
+            &[report(0, true)],
+            &[route(0, DVS, 4)],
+            &HashMap::new(),
+        );
+        assert_eq!(actions.len(), 1);
+        assert!(!actions[0].own && actions[0].edits.is_empty());
+    }
+}

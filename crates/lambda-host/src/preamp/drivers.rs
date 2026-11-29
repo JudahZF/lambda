@@ -459,6 +459,14 @@ impl Drivers {
             .collect()
     }
 
+    /// The routes that the running drivers give: where the audio of their
+    /// inputs enters this machine.
+    pub fn routes(&self) -> Vec<(PreampTarget, lambda_preamp_driver::Route)> {
+        (self.running.iter())
+            .flat_map(|run| lock(&run.supervisor).routes())
+            .collect()
+    }
+
     /// The driver part of the host report, as the last pass built it.
     pub fn report(&self) -> &[DriverReport] {
         &self.report

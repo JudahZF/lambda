@@ -3956,6 +3956,17 @@ where the broken box was, and two preamps that swap targets each keep
 their own ownership. The next pass sends the new target gain, pad and
 high-pass, and never phantom power.
 
+**Driver routes.** A driver may give an input a route: the local audio
+device and channel that carry its audio (`spec/preamp-driver.cddl`
+`route`). While the engine is in control and that device is the show's
+clock device, the host makes its own edits (`Origin::Local`, one
+transaction per input; `preamp::plan_routes`): it adds the preamp with the
+device's true values, or moves its link, to that channel's engine input,
+and adds the target to `preamp_owner` and saves the settings. A route acts
+when it is new or changes (`routed` in the control loop, not saved), so an
+operator may undo it. An input whose values are not known waits; an engine
+input that another preamp links is left, with a log line.
+
 **Report.** Host report key 9 lists each target that the backend knows:
 the target, its name, the engine inputs that it feeds, the offer, the true
 values (absent: the device does not answer), `owner` (this engine pushes
