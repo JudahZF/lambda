@@ -10,6 +10,8 @@ publish.workspace = true
 [dependencies]
 ah-dt-preamp.workspace = true
 lambda-preamp-driver.workspace = true
+# Finds the ARC port of each Dante device (_netaudio-arc._udp).
+mdns-sd = { version = "0.21", default-features = false }
 # SO_REUSEADDR / SO_REUSEPORT on the reply port, which Dante Virtual
 # Soundcard or Dante Controller can hold on the same machine.
 socket2 = { version = "0.6", features = ["all"] }

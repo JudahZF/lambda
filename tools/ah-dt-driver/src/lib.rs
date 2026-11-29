@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use ah_dt_preamp::dt::{self, Channel, Reply, Request};
 use ah_dt_preamp::{Gain, Preamp};
+pub mod arc;
 pub mod conmon;
 
 use lambda_preamp_driver::{
