@@ -6,11 +6,9 @@
 //! scene stores, and Capture), Tools (Copy scope and Update across scenes)
 //! and Cue lists.
 //!
-//! Wide (900 px and more): the transport and the list in a column at the
-//! left, the tabs at the right. Narrow: the transport, the list, then the
-//! tabs, one under the other. Each area scrolls by itself, so every
-//! control can be reached, and every control is at least 48 px
-//! (`theme::TARGET`).
+//! The transport and the list are in a column at the left, the tabs at
+//! the right. Each area scrolls by itself, so every control can be
+//! reached, and every control is at least 48 px (`theme::TARGET`).
 //!
 //! The engine runs every scene request and sends the result back as a
 //! delta, so the screen always shows the engine's state.
@@ -33,10 +31,8 @@ use crate::theme::widgets::{
 };
 use crate::theme::{HAIRLINE, ROW, Role, Token, least, radius, space};
 
-/// The width of the list column in the wide layout.
+/// The width of the list column.
 const COLUMN: f32 = 320.0;
-/// The least width of the wide layout: list and tabs side by side.
-const WIDE: f32 = 900.0;
 /// The width of a group column in the scope editor.
 const GROUP: f32 = 80.0;
 /// The ramp times that the ramp row offers, in milliseconds.
@@ -253,34 +249,24 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
     let selected = (cx.view.scenes.selected)
         .and_then(|id| show.scene(id).ok())
         .or_else(|| show.scenes.first());
-    let width = ui.available_width();
-    let gutter = if width < WIDE { space::S8 } else { space::S16 };
     // A gap at the foot keeps a row that scrolls out of view clear of the
     // bars under the screen.
     let mut area = ui
         .available_rect_before_wrap()
-        .shrink2(Vec2::new(gutter, 0.0));
+        .shrink2(Vec2::new(space::S16, 0.0));
     area.max.y -= space::S24;
     let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(area));
     let ui = &mut inner;
-    if width >= WIDE {
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = space::S24;
-            ui.vertical(|ui| {
-                ui.set_width(COLUMN);
-                transport(ui, cx, show, COLUMN);
-                let height = ui.available_height();
-                scroll_list(ui, cx, show, selected, height);
-            });
-            ui.vertical(|ui| pane(ui, cx, show, selected));
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = space::S24;
+        ui.vertical(|ui| {
+            ui.set_width(COLUMN);
+            transport(ui, cx, show, COLUMN);
+            let height = ui.available_height();
+            scroll_list(ui, cx, show, selected, height);
         });
-    } else {
-        transport(ui, cx, show, ui.available_width());
-        let height = (ui.available_height() * 0.3).max(160.0);
-        scroll_list(ui, cx, show, selected, height);
-        ui.add_space(space::S24);
-        pane(ui, cx, show, selected);
-    }
+        ui.vertical(|ui| pane(ui, cx, show, selected));
+    });
 }
 
 pub(crate) fn request(cx: &mut Cx<'_>, request: SceneRequest) {

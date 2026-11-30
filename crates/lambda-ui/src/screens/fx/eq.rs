@@ -34,7 +34,7 @@ use lambda_protocol::{FxSide, SpectrumTap, spectrum_band_hz};
 
 use super::blocks::{self, Block, Switch};
 use super::{
-    Controls, ROW_GAP, STACK, curve_key, drag_by, drag_set, drag_set_all, face, find, in_group,
+    Controls, ROW_GAP, curve_key, drag_by, drag_set, drag_set_all, face, find, in_group,
     keep_graph, meter_column, meter_width, modifiers, part_group, rate, reset, select_part,
     selected_part, value_of, values,
 };
@@ -263,7 +263,7 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
     // Bands that do not fit over a graph of most of its least (twelve
     // bands on a touch tablet) show a bank at a time.
     let most = room - least * 0.8 - ROW_GAP;
-    let bank = (!console && width >= STACK && count > 8 && layout.height > most)
+    let bank = (!console && count > 8 && layout.height > most)
         .then(|| bank_of(ui, &blocks, selected, (width, most)))
         .flatten();
     let blocks = match &bank {
@@ -278,23 +278,6 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
     } else {
         layout.height
     };
-    // A phone: the graph across, the blocks, then the meters.
-    if width < STACK {
-        let height = super::PHONE_DISPLAY;
-        let selected = graph_part(ui, cx, fx, look, selected, editable, height);
-        ui.add_space(ROW_GAP);
-        under_graph(
-            ui,
-            cx,
-            &controls,
-            (&blocks, &layout, under, None),
-            (selected, width, &bands),
-        );
-        ui.add_space(ROW_GAP);
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(meters, 150.0), Sense::hover());
-        meter_column(ui, cx, &controls, rect);
-        return;
-    }
     let graph_width = width - meters - space::S16;
     // The graph takes all the height that the blocks leave.
     let height = (room - under - ROW_GAP).max(LEAST);

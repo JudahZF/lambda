@@ -24,8 +24,7 @@
 //! polarity and delay, where its pre-fader sends are taken, follow pan
 //! (stereo), and lists its sources: the strips that send to it, each with
 //! its send. [`View::insert`](crate::app::View::insert) selects the block:
-//! `None` is the input. On a phone the card and the mix column stack under
-//! the blocks.
+//! `None` is the input.
 
 use egui::{Align2, Id, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use lambda_model::{
@@ -79,14 +78,6 @@ const TALL_PAGE: f32 = 1200.0;
 const MIN_BLOCK: f32 = 100.0;
 /// The widest an insert block gets when few show.
 const MAX_BLOCK: f32 = 220.0;
-/// The least page width with the mix column beside the chain and the
-/// card; under it the page stacks ([`page`]).
-const STACK_UNDER: f32 = 744.0;
-/// The height of a stacked page, and of its mix column.
-const STACKED_HEIGHT: f32 = 1280.0;
-const STACKED_MIX: f32 = 520.0;
-/// The stacked page's height while an insert card is open.
-const STACKED_FX_HEIGHT: f32 = 1960.0;
 /// The gap between the popout and its block, where the caret is.
 const CARET: f32 = 8.0;
 /// The narrowest inside of an insert block that draws the small curve.
@@ -176,38 +167,16 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
         .and_then(|index| *show.strip(strip).ok()?.inserts().get(usize::from(index))?)
         .filter(|id| show.fx(*id).is_ok_and(|fx| fx.kind == FxKind::Plugin));
     plugin::follow_card(cx, card);
-    // Narrower than the two columns and a card between them (a phone): the
-    // page stacks the blocks, the card and the mix column, and scrolls.
-    if area.width() >= STACK_UNDER {
-        let pinned = (area.width() >= PINNED_PAGE)
-            .then(|| pinned_strip(show, cx, strip))
-            .flatten();
-        page(ui, cx, show, strip, pinned, area, false);
-        return;
-    }
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
-    egui::ScrollArea::vertical()
-        .id_salt("strip-page")
-        .auto_shrink(false)
-        .show(&mut child, |ui| {
-            // An open insert page takes its whole height, so an effect's
-            // controls do not scroll inside the page's scroll.
-            let height = if cx.view.insert.is_some() {
-                STACKED_FX_HEIGHT
-            } else {
-                STACKED_HEIGHT
-            };
-            let size = Vec2::new(ui.available_width(), height);
-            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-            page(ui, cx, show, strip, None, rect, true);
-        });
+    let pinned = (area.width() >= PINNED_PAGE)
+        .then(|| pinned_strip(show, cx, strip))
+        .flatten();
+    page(ui, cx, show, strip, pinned, area);
 }
 
 /// The strip page in `area`: the header, then the row of blocks across the
 /// top, the mix column ([`mix_column`]) and the `pinned` main strip's
 /// column ([`pinned_column`]) at the right, and the open card under the
-/// blocks, with a caret up at its block. When `stacked` (a phone), the
-/// card is under the blocks and the mix column under the card.
+/// blocks, with a caret up at its block.
 fn page(
     ui: &mut Ui,
     cx: &mut Cx<'_>,
@@ -215,7 +184,6 @@ fn page(
     strip: StripRef,
     pinned: Option<StripRef>,
     area: Rect,
-    stacked: bool,
 ) {
     let height = CONTROL;
     let header = Rect::from_min_size(area.min, Vec2::new(area.width(), height));
@@ -229,17 +197,6 @@ fn page(
         area.width(),
     );
     let below = Rect::from_min_max(Pos2::new(area.left(), top), area.max);
-    if stacked {
-        let mix = below.with_min_y(area.bottom() - STACKED_MIX);
-        let (selected, bottom) = blocks(ui, cx, show, strip, (below, Flow::Row));
-        let card = Rect::from_min_max(
-            Pos2::new(below.left(), bottom + CARET + space::S4),
-            Pos2::new(below.right(), mix.top() - space::S12),
-        );
-        popout(ui, cx, show, strip, card, Caret::Up(selected.center().x));
-        mix_column(ui, cx, show, strip, mix);
-        return;
-    }
     // As on the Avantis and SQ processing screens: the signal chain is one
     // row of blocks across the top, and the open block's card is under it.
     // The mix column (and the pinned main strip's) keeps the whole height
@@ -487,13 +444,7 @@ fn header_actions(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, re
             .layout(egui::Layout::right_to_left(egui::Align::Center)),
     );
     actions.spacing_mut().item_spacing.x = space::S6;
-    // A phone's header says "Settings…", so the name keeps its room.
-    let label = if rect.width() >= NARROW_HEADER {
-        "Strip settings…"
-    } else {
-        "Settings…"
-    };
-    let settings = button(&mut actions, label, ButtonKind::Outline, true);
+    let settings = button(&mut actions, "Strip settings…", ButtonKind::Outline, true);
     if settings.clicked() {
         cx.view.overlay = Some((
             Overlay::StripSettings(strip),
@@ -503,18 +454,16 @@ fn header_actions(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, re
             ),
         ));
     }
-    if rect.width() >= NARROW_HEADER {
-        let library = button(&mut actions, "Library…", ButtonKind::Outline, cx.online)
-            .on_hover_text("Strip presets: recall or save this strip's processing");
-        if library.clicked() {
-            let pos = Pos2::new(
-                library.rect.right() - 340.0,
-                library.rect.bottom() + space::S6,
-            );
-            let overlay = Overlay::StripLibrary(strip);
-            let filter = lambda_protocol::PresetFilter::Strip;
-            crate::screens::library::open(cx.view, overlay, pos, filter, None, None);
-        }
+    let library = button(&mut actions, "Library…", ButtonKind::Outline, cx.online)
+        .on_hover_text("Strip presets: recall or save this strip's processing");
+    if library.clicked() {
+        let pos = Pos2::new(
+            library.rect.right() - 340.0,
+            library.rect.bottom() + space::S6,
+        );
+        let overlay = Overlay::StripLibrary(strip);
+        let filter = lambda_protocol::PresetFilter::Strip;
+        crate::screens::library::open(cx.view, overlay, pos, filter, None, None);
     }
     let next = neighbour(show, strip, 1);
     if button(&mut actions, "›", ButtonKind::Outline, next.is_some())
@@ -534,10 +483,6 @@ fn header_actions(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, re
     }
     actions.min_rect().left()
 }
-
-/// Below this width the header leaves out Library… (Strip settings holds
-/// it), so the name keeps its room on a phone.
-const NARROW_HEADER: f32 = 600.0;
 
 /// The strip's name in the header. A click edits it in place: Enter
 /// renames the strip, Esc or a click elsewhere cancels. With a verb armed,
@@ -562,13 +507,7 @@ fn header_name(row: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, name
     // The name takes what the actions leave, at most 360 px; a longer
     // one ends in "…".
     let room = (row.available_width() - space::S4 * 2.0).clamp(0.0, 360.0);
-    // A phone's header has the body size, so the name stays whole.
-    let role = if row.ctx().content_rect().width() < NARROW_HEADER {
-        Role::Strong
-    } else {
-        Role::Wordmark
-    };
-    let words = galley(row, name, role, Token::Text, room);
+    let words = galley(row, name, Role::Wordmark, Token::Text, room);
     let size = words.size() + Vec2::new(space::S4 * 2.0, 0.0);
     let size = least(Vec2::new(size.x, CONTROL));
     let (rect, response) = row.allocate_exact_size(size, Sense::click());
@@ -730,8 +669,7 @@ fn blocks(
     (caret, bottom)
 }
 
-/// The places of `count` blocks in rows across the top of `rect` (a
-/// phone): one row, or two when a block would be narrower than
+/// The places of `count` blocks in rows across the top of `rect`: one row, or two when a block would be narrower than
 /// [`MIN_BLOCK`] (the input and the first half, then the rest), so every
 /// name stays readable. A block is never wider than [`MAX_BLOCK`].
 fn grid_rects(rect: Rect, count: usize) -> Vec<Rect> {

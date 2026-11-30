@@ -56,9 +56,9 @@ pub fn show(
         .show(ui, |ui| {
             ui.horizontal_top(|ui| {
                 ui.add_space(space::S16);
-                // Three columns side by side; on a phone one under the
-                // other, so "Connect to an engine" is in view, not off to
-                // the right.
+                // Three columns side by side; in a window narrower than
+                // them, one under the other, so "Connect to an engine" is in
+                // view, not off to the right.
                 let narrow = ui.available_width() < 3.0 * COLUMN + 2.0 * space::S24;
                 let width = COLUMN.min(ui.available_width() - space::S16);
                 let (layout, gap) = if narrow {

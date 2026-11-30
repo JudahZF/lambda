@@ -52,7 +52,7 @@ fn a_locked_surface_takes_no_input_until_its_pin() {
     assert_eq!(fake.history().len(), before + 1, "the controls work again");
 }
 
-/// A mix client on a phone in portrait gets its personal mix only: every
+/// A mix client gets its personal mix only: every
 /// control that it paints, clicked or dragged, sends nothing that its
 /// access refuses, and the mix still works (a send level or the master).
 #[test]
@@ -60,7 +60,6 @@ fn every_control_of_a_mix_client_sends_only_what_its_access_allows() {
     let fake = FakeLink::new(demo_show());
     let mut ui = Harness::new(&fake);
     ui.ctx.enable_accesskit();
-    ui.size = Vec2::new(390.0, 844.0);
     ui.frames(4);
     fake.set_access(Access::Mix(vec![MON]));
     let painted = ui.frames(4);

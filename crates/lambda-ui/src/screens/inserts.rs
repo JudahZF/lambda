@@ -249,8 +249,7 @@ pub fn menu(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -> Opti
         }]);
         return None;
     }
-    // The presets of the kind: on a phone the card's title row has no
-    // Library, so it is here too.
+    // The presets of the kind, also from the mixer without the card.
     if fx.kind != FxKind::Plugin {
         let row = list_row(ui, "Library…", "Presets", false, online);
         if row.clicked() {

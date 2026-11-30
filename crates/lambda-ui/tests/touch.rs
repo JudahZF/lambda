@@ -1,18 +1,18 @@
-//! Sizes for a finger, touch input and narrow screens: every control that
+//! Sizes for a finger, touch input and narrow windows: every control that
 //! acts during a show is at least 48 px each way; each fader follows its
 //! own touch, so two move at once; the top bar keeps the engine status in
-//! view on a tablet and on a phone; the mixer pages its columns when they
-//! do not fit.
+//! view in a narrow window; the mixer pages its columns when they do not
+//! fit.
 
 mod support;
 
 use egui::{Event, Pos2, TouchDeviceId, TouchId, TouchPhase, Vec2};
-use lambda_model::{Ramp, RecallScope, SceneId, StripRef};
+use lambda_model::{Channel, ChannelId, Ramp, RecallScope, SceneId, StripRef, Width};
 use lambda_protocol::{DspTime, EngineMessage, Telemetry};
 use lambda_ui::screens::setup::Section;
 use lambda_ui::{FakeLink, Screen};
 use support::harness::{Harness, Painted, shows};
-use support::{KEYS, MON, VOX, demo_show};
+use support::{MON, VOX, demo_show};
 
 fn touch(id: u64, phase: TouchPhase, pos: Pos2) -> Event {
     Event::Touch {
@@ -67,58 +67,54 @@ fn two_touches_move_two_faders() {
     assert!(channels[1].fader_db < 0.0, "Vox went down");
 }
 
-/// At 1024 and 390 points wide, with a mix on, the top bar still shows the
-/// engine pill, DSP and the miss counters, in the window, and the mix. Its
-/// fold is measured without a second layout, so each of its controls is
-/// in the accessibility tree once.
+/// At 1024 points wide, with a mix on, the top bar still shows the engine
+/// pill, DSP and the miss counters, in the window, and the mix. Its fold
+/// is measured without a second layout, so each of its controls is in the
+/// accessibility tree once.
 #[test]
-fn the_top_bar_keeps_the_engine_status_on_a_tablet_and_a_phone() {
-    for width in [1024.0, 390.0] {
-        let fake = FakeLink::new(demo_show());
-        let mut ui = Harness::new(&fake);
-        ui.ctx.enable_accesskit();
-        ui.size = Vec2::new(width, 800.0);
-        ui.open(Screen::Mixer);
-        ui.app.view_mut().toggle_mix(StripRef::Bus(MON));
-        fake.push(EngineMessage::Telemetry(Telemetry {
-            block: DspTime {
-                mean_ns: 1,
-                max_ns: 1,
-            },
-            workers: Vec::new(),
-            deadline_misses: 3,
-            underruns: 1,
-            tunnel: None,
-            aes67: None,
-        }));
-        let painted = ui.frames(3);
-        for text in ["DSP", "misses", "underruns", "Mix · Aux"] {
-            let line = painted
-                .iter()
-                .find(|line| line.text == text)
-                .unwrap_or_else(|| panic!("no {text:?} at {width}"));
-            assert!(
-                line.rect.right() <= width,
-                "{text:?} is off screen at {width}"
-            );
-        }
+fn the_top_bar_keeps_the_engine_status_in_a_narrow_window() {
+    let width = 1024.0;
+    let fake = FakeLink::new(demo_show());
+    let mut ui = Harness::new(&fake);
+    ui.ctx.enable_accesskit();
+    ui.size = Vec2::new(width, 800.0);
+    ui.open(Screen::Mixer);
+    ui.app.view_mut().toggle_mix(StripRef::Bus(MON));
+    fake.push(EngineMessage::Telemetry(Telemetry {
+        block: DspTime {
+            mean_ns: 1,
+            max_ns: 1,
+        },
+        workers: Vec::new(),
+        deadline_misses: 3,
+        underruns: 1,
+        tunnel: None,
+        aes67: None,
+    }));
+    let painted = ui.frames(3);
+    for text in ["DSP", "misses", "underruns", "Mix · Aux"] {
+        let line = painted
+            .iter()
+            .find(|line| line.text == text)
+            .unwrap_or_else(|| panic!("no {text:?} at {width}"));
         assert!(
-            painted
-                .iter()
-                .any(|line| line.text.ends_with("Online") && line.rect.right() <= width),
-            "no engine pill at {width}"
+            line.rect.right() <= width,
+            "{text:?} is off screen at {width}"
         );
-        let ends = (ui.widgets.iter()).filter(|(_, label, _)| label == "End mix");
-        assert_eq!(ends.count(), 1, "one End mix at {width}");
     }
+    assert!(
+        painted
+            .iter()
+            .any(|line| line.text.ends_with("Online") && line.rect.right() <= width),
+        "no engine pill at {width}"
+    );
+    let ends = (ui.widgets.iter()).filter(|(_, label, _)| label == "End mix");
+    assert_eq!(ends.count(), 1, "one End mix at {width}");
 }
 
 /// When the layer's columns do not fit at their least width, the mixer
-/// shows them page by page: with a rail, "1–4 of 12" and ‹ › at the rail's
-/// foot (so the columns keep their height); on a phone, which has no rail,
-/// "Columns 1–3 of 14" over the columns, and the main section pages too,
-/// so its last page holds the main bus and the cue. At the desktop's width
-/// nothing pages.
+/// shows them page by page: "1–4 of 12" and ‹ › at the rail's foot (so the
+/// columns keep their height). At the desktop's width nothing pages.
 #[test]
 fn the_mixer_pages_its_columns_at_narrow_widths() {
     let fake = FakeLink::new(demo_show());
@@ -132,43 +128,36 @@ fn the_mixer_pages_its_columns_at_narrow_widths() {
     let painted = ui.click_text("›");
     assert!(shows(&painted, "5–8 of 12"));
     assert!(!shows(&painted, "Kick"), "Kick is on the first page");
-
-    ui.app.view_mut().page = 0;
-    ui.size = Vec2::new(390.0, 844.0);
-    let painted = ui.frames(3);
-    assert!(shows(&painted, "Columns 1–3 of 14"));
-    // "Main" shows once: the jump in the layer row, not the column.
-    let mains = painted.iter().filter(|line| line.text == "Main").count();
-    assert!(shows(&painted, "Kick") && mains == 1);
-    ui.app.view_mut().page = 4;
-    let painted = ui.frames(3);
-    assert!(shows(&painted, "Columns 13–14 of 14"));
-    assert!(shows(&painted, "Main") && shows(&painted, "Cue A"));
 }
 
-/// On a small phone, Right from Vox selects Keys, whose column is on the
-/// next page: the page follows, so Up then moves Keys' fader where it
-/// shows. (300 points wide shows two columns a page; 390 shows three.)
+/// At 1024 points wide the mixer shows four columns a page. Right from the
+/// fourth channel selects the fifth, whose column is on the next page: the
+/// page follows, so Up then moves the fifth fader where it shows.
 #[test]
 fn the_mixer_page_follows_the_selection() {
-    let fake = FakeLink::new(demo_show());
+    let fourth = ChannelId(uuid::Uuid::from_u128(0x14));
+    let fifth = ChannelId(uuid::Uuid::from_u128(0x15));
+    let mut show = demo_show();
+    show.channels.push(Channel::new(fourth, "Gtr", Width::Mono));
+    show.channels.push(Channel::new(fifth, "Bass", Width::Mono));
+    let fake = FakeLink::new(show);
     let mut ui = Harness::new(&fake);
-    ui.size = Vec2::new(300.0, 844.0);
+    ui.size = Vec2::new(1024.0, 768.0);
     ui.open(Screen::Mixer);
-    ui.app.view_mut().select(StripRef::Channel(VOX));
+    ui.app.view_mut().select(StripRef::Channel(fourth));
     let painted = ui.frames(2);
-    assert!(shows(&painted, "Columns 1–2 of 14"));
+    assert!(shows(&painted, "1–4 of 12"));
     let painted = ui.key(egui::Key::ArrowRight);
-    assert_eq!(ui.app.view_mut().selected, Some(StripRef::Channel(KEYS)));
-    assert!(shows(&painted, "Columns 3–4 of 14"), "the page follows");
+    assert_eq!(ui.app.view_mut().selected, Some(StripRef::Channel(fifth)));
+    assert!(shows(&painted, "5–8 of 12"), "the page follows");
     ui.key(egui::Key::ArrowUp);
-    let keys = fake
+    let moved = fake
         .show()
         .channels
         .iter()
-        .find(|ch| ch.id == KEYS)
+        .find(|ch| ch.id == fifth)
         .cloned();
-    assert!(keys.is_some_and(|keys| keys.fader_db > 0.0), "the key acts");
+    assert!(moved.is_some_and(|ch| ch.fader_db > 0.0), "the key acts");
 }
 
 /// The top bar names the last recalled scene and the next scene, and a
@@ -815,52 +804,51 @@ fn scenes_fake() -> (FakeLink, lambda_model::CueListId) {
     (FakeLink::new(show), list)
 }
 
-/// The Scenes screen in touch mode at 1024 × 768 and 390 × 844, with 40
+/// The Scenes screen at 1024 × 768, with 40
 /// strips, 30 scenes and an active cue list: on each tab (the scene, the
 /// scope editor of the scene and of the safes, the tools with picked
 /// scenes, and the cue list editor), Go, the list and every control have
 /// none of the faults of [`faults`]. Go stays in the window.
 #[test]
-fn the_scenes_screen_is_touch_size_on_a_tablet_and_a_phone() {
+fn the_scenes_screen_is_touch_size_in_a_narrow_window() {
     use lambda_ui::screens::scene_tools::Range;
     use lambda_ui::screens::scenes::{SceneTab, ScopeOf};
     let mut found = Vec::new();
-    for size in [Vec2::new(1024.0, 768.0), Vec2::new(390.0, 844.0)] {
-        let (fake, list) = scenes_fake();
-        let mut ui = Harness::new(&fake);
-        ui.ctx.enable_accesskit();
-        ui.size = size;
-        ui.open(Screen::Scenes);
-        let places: [Place<'_>; 5] = [
-            ("scene", &|view| view.scenes.tab = SceneTab::Scene),
-            ("scope", &|view| view.scenes.tab = SceneTab::Scope),
-            ("safes", &|view| view.scenes.scope = ScopeOf::Safes),
-            ("tools", &|view| {
-                view.scenes.tab = SceneTab::Tools;
-                view.scenes.tools.range = Range::Picked(Vec::new());
-            }),
-            ("cue lists", &|view| {
-                view.scenes.tab = SceneTab::Lists;
-                view.scenes.lists.editing = Some(list);
-            }),
-        ];
-        for (place, set) in places {
-            set(ui.app.view_mut());
-            let painted = ui.frames(4);
-            let go = (ui.widgets.iter()).find(|(_, label, _)| label.starts_with("Go: Q 3.5"));
-            let go = go.map(|(_, _, rect)| *rect);
-            assert!(
-                go.is_some_and(|go| go.bottom() <= size.y && go.height() >= 64.0),
-                "Go at {size:?} {place}: {go:?}"
-            );
-            found.extend(faults(
-                &ui,
-                &painted,
-                &format!("scenes {place}"),
-                Scroll::Both,
-                &[],
-            ));
-        }
+    let size = Vec2::new(1024.0, 768.0);
+    let (fake, list) = scenes_fake();
+    let mut ui = Harness::new(&fake);
+    ui.ctx.enable_accesskit();
+    ui.size = size;
+    ui.open(Screen::Scenes);
+    let places: [Place<'_>; 5] = [
+        ("scene", &|view| view.scenes.tab = SceneTab::Scene),
+        ("scope", &|view| view.scenes.tab = SceneTab::Scope),
+        ("safes", &|view| view.scenes.scope = ScopeOf::Safes),
+        ("tools", &|view| {
+            view.scenes.tab = SceneTab::Tools;
+            view.scenes.tools.range = Range::Picked(Vec::new());
+        }),
+        ("cue lists", &|view| {
+            view.scenes.tab = SceneTab::Lists;
+            view.scenes.lists.editing = Some(list);
+        }),
+    ];
+    for (place, set) in places {
+        set(ui.app.view_mut());
+        let painted = ui.frames(4);
+        let go = (ui.widgets.iter()).find(|(_, label, _)| label.starts_with("Go: Q 3.5"));
+        let go = go.map(|(_, _, rect)| *rect);
+        assert!(
+            go.is_some_and(|go| go.bottom() <= size.y && go.height() >= 64.0),
+            "Go at {size:?} {place}: {go:?}"
+        );
+        found.extend(faults(
+            &ui,
+            &painted,
+            &format!("scenes {place}"),
+            Scroll::Both,
+            &[],
+        ));
     }
     assert!(found.is_empty(), "{}", found.join("\n"));
 }
@@ -1044,59 +1032,55 @@ fn the_insert_rows_line_up_across_the_layer() {
     assert!(!(painted.iter()).any(|line| line.text == "8" && line.rect.top() < mutes[0]));
 }
 
-/// The safety states stay in reach at every width: on a phone in a mix,
-/// with solo in place, the generator, the virtual soundcheck and a take
-/// all on, each action (Disarm, Turn off, Return to live) shows whole in
-/// the window, or one "N warnings" switch does and its list holds them.
+/// The safety states stay in reach in a narrow window: at 1024 points in a
+/// mix, with solo in place, the generator, the virtual soundcheck and a
+/// take all on, each action (Disarm, Turn off, Return to live) shows whole
+/// in the window, or one "N warnings" switch does and its list holds them.
 #[test]
-fn safety_actions_stay_in_reach_on_a_phone() {
+fn safety_actions_stay_in_reach_in_a_narrow_window() {
     use lambda_model::{Solo, StripRef};
-    for width in [360.0, 390.0, 1024.0] {
-        let mut show = demo_show();
-        show.cue_b.solo_in_place = true;
-        show.channels[0].solo_b = Solo::Pfl;
-        show.generator.on = true;
-        show.soundcheck.before = Some(Vec::new());
-        let fake = FakeLink::new(show);
-        fake.push(EngineMessage::Recorder(Box::new(
-            lambda_protocol::RecorderState {
+    let width = 1024.0;
+    let mut show = demo_show();
+    show.cue_b.solo_in_place = true;
+    show.channels[0].solo_b = Solo::Pfl;
+    show.generator.on = true;
+    show.soundcheck.before = Some(Vec::new());
+    let fake = FakeLink::new(show);
+    fake.push(EngineMessage::Recorder(Box::new(
+        lambda_protocol::RecorderState {
+            tracks: 2,
+            recording: Some(lambda_protocol::Recording {
+                file: Some("take.wav".into()),
                 tracks: 2,
-                recording: Some(lambda_protocol::Recording {
-                    file: Some("take.wav".into()),
-                    tracks: 2,
-                    format: lambda_protocol::SampleFormat::Int24,
-                    frames: 48_000 * 60,
-                    dropped: 0,
-                    levels: Vec::new(),
-                }),
-                ..lambda_protocol::RecorderState::default()
-            },
-        )));
-        let mut ui = Harness::new(&fake);
-        ui.size = Vec2::new(width, 844.0);
-        ui.open(Screen::Mixer);
-        ui.app.view_mut().toggle_mix(StripRef::Bus(MON));
-        let mut painted = ui.frames(4);
-        let inside = |painted: &[Painted], text: &str| {
-            (painted.iter()).any(|line| {
-                line.text == text
-                    && line.shown
-                    && line.rect.right() <= width
-                    && line.rect.left() >= 0.0
-            })
-        };
-        if let Some(warnings) = (painted.iter()).find(|line| line.text.ends_with(" warnings")) {
-            assert!(
-                warnings.rect.right() <= width,
-                "{width}: the switch is in the window"
-            );
-            let at = warnings.rect.center();
-            ui.click(at);
-            painted = ui.frames(2);
-        }
-        for action in ["Disarm", "Turn off", "Return to live"] {
-            assert!(inside(&painted, action), "{width}: {action} is in reach");
-        }
+                format: lambda_protocol::SampleFormat::Int24,
+                frames: 48_000 * 60,
+                dropped: 0,
+                levels: Vec::new(),
+            }),
+            ..lambda_protocol::RecorderState::default()
+        },
+    )));
+    let mut ui = Harness::new(&fake);
+    ui.size = Vec2::new(width, 844.0);
+    ui.open(Screen::Mixer);
+    ui.app.view_mut().toggle_mix(StripRef::Bus(MON));
+    let mut painted = ui.frames(4);
+    let inside = |painted: &[Painted], text: &str| {
+        (painted.iter()).any(|line| {
+            line.text == text && line.shown && line.rect.right() <= width && line.rect.left() >= 0.0
+        })
+    };
+    if let Some(warnings) = (painted.iter()).find(|line| line.text.ends_with(" warnings")) {
+        assert!(
+            warnings.rect.right() <= width,
+            "{width}: the switch is in the window"
+        );
+        let at = warnings.rect.center();
+        ui.click(at);
+        painted = ui.frames(2);
+    }
+    for action in ["Disarm", "Turn off", "Return to live"] {
+        assert!(inside(&painted, action), "{width}: {action} is in reach");
     }
 }
 
@@ -1258,7 +1242,7 @@ fn top_bar_faults(screen: Screen) -> Vec<String> {
                 "Recorder",
             ];
             let count = if safety >= 5 { 6 } else { safety };
-            for width in (360..=1700).step_by(20) {
+            for width in (1024..=1700).step_by(20) {
                 #[allow(clippy::cast_precision_loss, reason = "a window width")]
                 let width = width as f32;
                 ui.size = Vec2::new(width, 844.0);

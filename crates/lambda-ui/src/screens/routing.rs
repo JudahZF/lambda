@@ -362,37 +362,20 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         Pos2::new(inner.left(), line.bottom() + space::S8),
         Pos2::new(inner.right(), inner.bottom() - OUTPUTS - space::S8),
     );
-    // Below a grid of its names and three bus columns beside the editor (a
-    // phone, a narrow tablet), the editor goes under the grid.
-    let stacked = body.width() - EDITOR - space::S16 < HEAD + CELL_W * 3.0;
-    let grid_rect = if stacked {
-        Rect::from_min_max(
-            body.min,
-            Pos2::new(body.right(), body.center().y - space::S8),
-        )
-    } else {
-        Rect::from_min_max(
-            body.min,
-            Pos2::new(body.right() - EDITOR - space::S16, body.bottom()),
-        )
-    };
+    let grid_rect = Rect::from_min_max(
+        body.min,
+        Pos2::new(body.right() - EDITOR - space::S16, body.bottom()),
+    );
     let mut grid_ui = ui.new_child(UiBuilder::new().id_salt("routing-grid").max_rect(grid_rect));
     if show.buses.is_empty() {
         note(&mut grid_ui, "The show has no bus to send to.", Token::Dim);
     } else {
         grid(&mut grid_ui, cx, show);
     }
-    let editor_rect = if stacked {
-        Rect::from_min_max(
-            Pos2::new(body.left(), grid_rect.bottom() + space::S16),
-            body.max,
-        )
-    } else {
-        Rect::from_min_max(
-            Pos2::new(grid_rect.right() + space::S16, body.top()),
-            body.max,
-        )
-    };
+    let editor_rect = Rect::from_min_max(
+        Pos2::new(grid_rect.right() + space::S16, body.top()),
+        body.max,
+    );
     let mut editor_ui = ui.new_child(
         UiBuilder::new()
             .id_salt("routing-editor")

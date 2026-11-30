@@ -1613,7 +1613,7 @@ pub fn more(actions: &mut Ui, others: &[&HostNotice]) -> Option<NoticeAction> {
 fn list(actions: &mut Ui, label: &str, others: &[&HostNotice], show: bool) -> Option<Compact> {
     let mut done = None;
     let more = action(actions, label, true, false);
-    // No wider than the window, on a phone too.
+    // No wider than the window.
     let room = actions.ctx().content_rect().width() - space::S24 * 2.0;
     egui::Popup::menu(&more).show(|ui| {
         ui.set_max_width(room.min(420.0));

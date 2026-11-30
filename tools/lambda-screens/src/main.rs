@@ -937,17 +937,6 @@ const SHOTS: &[Shot] = &[
         view.scenes.tab = SceneTab::Lists;
         view.scenes.lists.editing = Some(list);
         rig.open(Screen::Scenes);
-        // On a phone the cue rows are under the list's header: scroll the
-        // pane that holds "New cue list".
-        let at = rig
-            .find("New cue list")
-            .unwrap_or(Pos2::new(rig.size.x * 0.7, rig.size.y * 0.6));
-        for _ in 0..8 {
-            if (rig.find("Move to…")).is_some_and(|pos| pos.y < rig.size.y * 0.6) {
-                break;
-            }
-            rig.scroll(at, Vec2::new(0.0, -200.0));
-        }
         rig.click_text("Move to…")
     }),
     ("scenes-sends", |rig| {

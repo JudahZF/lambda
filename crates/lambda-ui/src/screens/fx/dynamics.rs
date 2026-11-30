@@ -39,7 +39,7 @@ use lambda_model::{
 use super::blocks;
 use super::history::{self, Sample};
 use super::{
-    Controls, STACK, curve_key, drag_by, drag_set, face, find, in_group, keep_graph, level_text,
+    Controls, curve_key, drag_by, drag_set, face, find, in_group, keep_graph, level_text,
     meter_column, meter_width, modifiers, rate, reset, value_of, values,
 };
 use crate::app::Cx;
@@ -254,19 +254,6 @@ fn character_view(
     let width = ui.available_width();
     let room = ui.available_height();
     let meters = meter_width(ui, controls.fx);
-    if width < STACK {
-        let size = face::character_size(controls, (width, f32::INFINITY));
-        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-        face::character(ui, cx, controls, rect);
-        ui.add_space(space::S12);
-        let (rect, _) =
-            ui.allocate_exact_size(Vec2::new(width, super::PHONE_DISPLAY), Sense::hover());
-        live_part(ui, cx, rect, live);
-        ui.add_space(space::S12);
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(meters, 150.0), Sense::hover());
-        meter_column(ui, cx, controls, rect);
-        return;
-    }
     let face_width = width - meters - space::S16;
     // The live part is under the face: 40 % of the height (160 px at
     // least), and never less than [`LEAST_LIVE`]; the face never goes

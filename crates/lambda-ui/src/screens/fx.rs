@@ -22,8 +22,7 @@
 //! The display is the editor: what a graph can set, a drag on it sets.
 //! Every continuous control is a value box ([`value_box`]); a face has
 //! knobs ([`crate::theme::knob`]). A view sizes its graph to the room that
-//! its controls leave, so nothing scrolls on a laptop or a tablet; on a
-//! phone the view stacks and the page scrolls.
+//! its controls leave, so nothing scrolls.
 //!
 //! Every view starts with the same title row ([`header`]): the name, then
 //! Bypass, Disable, Library (presets) and Remove, which needs a second
@@ -89,9 +88,6 @@ const METER: f32 = 38.0;
 /// delay's divisions or a harmoniser's scales) is a picker that opens its
 /// list.
 const SHORT_CHOICE: usize = 5;
-/// The width from which a view puts its controls beside its graph; under
-/// it (a phone) the view stacks.
-pub const STACK: f32 = 520.0;
 
 /// The view of one instance under its title row ([`header`]): every
 /// parameter. When the engine does not run the kind (not `running`), the
@@ -203,48 +199,43 @@ pub(super) fn header(
                 disabled: !fx.disabled,
             }]);
         }
-        // On a phone the row would take three lines: Library and Remove are
-        // in the insert's menu there.
-        let phone = ui.max_rect().width() < STACK;
         let gap = space::S8;
-        if !phone {
-            ui.add_space(gap);
-            let slot = cx.mirror.show().and_then(|show| {
-                let strip = show.fx_owner(fx.id)?;
-                let index = show
-                    .strip(strip)
-                    .ok()?
-                    .inserts()
-                    .iter()
-                    .position(|at| *at == Some(fx.id))?;
-                Some(InsertSlot {
-                    strip,
-                    index: u8::try_from(index).ok()?,
-                })
-            });
-            let button = action(ui, "Library", editable && slot.is_some(), false)
-                .on_hover_text("Presets of this kind: a click applies one");
-            if button.clicked()
-                && let Some(slot) = slot
-            {
-                library::open(
-                    cx.view,
-                    Overlay::FxLibrary(slot),
-                    button.rect.left_bottom() + Vec2::new(0.0, space::S6),
-                    PresetFilter::Kind(fx.kind),
-                    Some(PresetFx::of(fx)),
-                    None,
-                );
-            }
-            remove = two_step(
-                ui,
-                &mut cx.view.armed,
-                Armed::RemoveFx(fx.id),
-                "Remove",
-                "Confirm remove",
-                cx.online,
+        ui.add_space(gap);
+        let slot = cx.mirror.show().and_then(|show| {
+            let strip = show.fx_owner(fx.id)?;
+            let index = show
+                .strip(strip)
+                .ok()?
+                .inserts()
+                .iter()
+                .position(|at| *at == Some(fx.id))?;
+            Some(InsertSlot {
+                strip,
+                index: u8::try_from(index).ok()?,
+            })
+        });
+        let button = action(ui, "Library", editable && slot.is_some(), false)
+            .on_hover_text("Presets of this kind: a click applies one");
+        if button.clicked()
+            && let Some(slot) = slot
+        {
+            library::open(
+                cx.view,
+                Overlay::FxLibrary(slot),
+                button.rect.left_bottom() + Vec2::new(0.0, space::S6),
+                PresetFilter::Kind(fx.kind),
+                Some(PresetFx::of(fx)),
+                None,
             );
         }
+        remove = two_step(
+            ui,
+            &mut cx.view.armed,
+            Armed::RemoveFx(fx.id),
+            "Remove",
+            "Confirm remove",
+            cx.online,
+        );
         if fx.kind.takes_key() {
             ui.add_space(gap);
             key = dynamics::key_source(ui, cx, fx, editable);
@@ -629,9 +620,6 @@ fn short_level(db: f32) -> String {
 /// What draws a view's display in its rectangle ([`frame`]).
 type Display<'d> = &'d mut dyn FnMut(&mut Ui, &mut Cx<'_>, Rect);
 
-/// The height of a view's display on a phone: the graph shares the first
-/// screen with the first row of blocks.
-const PHONE_DISPLAY: f32 = 140.0;
 /// The share of its least height that a display keeps when the blocks
 /// under it do not fit.
 const SHRUNK_DISPLAY: f32 = 0.8;
@@ -640,7 +628,6 @@ const SHRUNK_DISPLAY: f32 = 0.8;
 /// the blocks under it leave (at least `least`), the meter column at its
 /// right, then the blocks across. `top` draws the display in its
 /// rectangle.
-/// On a phone: the display, the blocks, then the meters.
 fn frame(
     ui: &mut Ui,
     cx: &mut Cx<'_>,
@@ -650,18 +637,6 @@ fn frame(
 ) {
     let width = ui.available_width();
     let meters = meter_width(ui, controls.fx);
-    if width < STACK {
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, PHONE_DISPLAY), Sense::hover());
-        top(ui, cx, rect);
-        ui.add_space(ROW_GAP);
-        let layout = blocks::layout(ui, blocks, width, f32::INFINITY);
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, layout.height), Sense::hover());
-        blocks::show(ui, cx, controls, blocks, (rect.min, &layout), selected);
-        ui.add_space(ROW_GAP);
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(meters, 150.0), Sense::hover());
-        meter_column(ui, cx, controls, rect);
-        return;
-    }
     let room = ui.available_height();
     let mut least = least;
     let mut layout = blocks::layout(ui, blocks, width, room - least - ROW_GAP);

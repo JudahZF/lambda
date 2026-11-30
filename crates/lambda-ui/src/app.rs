@@ -1312,15 +1312,9 @@ impl LambdaApp {
             keyboard(ui, &mut cx);
         }
         bars(ui, &mut cx, link, &screens);
-        // On a phone a banner has two lines, so its message is not cut.
-        let banner = if ui.available_width() < screens::mixer::PHONE {
-            BANNER + theme::LINE
-        } else {
-            BANNER
-        };
         let fault_panel = |id: egui::Id| {
             egui::Panel::top(id)
-                .exact_size(banner)
+                .exact_size(BANNER)
                 .resizable(false)
                 .show_separator_line(false)
                 .frame(egui::Frame::new().fill(Token::Base.color()))
@@ -1842,17 +1836,6 @@ const RESERVED: [&str; 3] = ["DSP", "misses", "underruns"];
 /// The gap between two parts of the top bar.
 const GAP: f32 = space::S12;
 
-impl Fold {
-    /// The gap between two parts of the first row: narrower at the last
-    /// fold, so a phone of 360 px keeps the take's time whole.
-    const fn gap(self) -> f32 {
-        match self {
-            Self::Verbs => space::S6,
-            _ => GAP,
-        }
-    }
-}
-
 /// One item of the top bar's states, left to right.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
@@ -1956,7 +1939,7 @@ impl Bar {
             Fold::Tabs,
         ]
         .into_iter()
-        .find(|fold| bar.used(*fold) <= width - engine(*fold) - fold.gap() * 2.0)
+        .find(|fold| bar.used(*fold) <= width - engine(*fold) - GAP * 2.0)
         .unwrap_or(Fold::Verbs);
         if bar.fold >= Fold::StatesBelow {
             bar.rows = pack(width, &state_widths, safety, verb);
@@ -1986,7 +1969,7 @@ impl Bar {
         ];
         (parts.iter())
             .filter(|width| **width > 0.0)
-            .map(|width| width + fold.gap())
+            .map(|width| width + GAP)
             .sum()
     }
 }
@@ -2253,7 +2236,7 @@ fn left_group(ui: &mut Ui, cx: &mut Cx<'_>, screens: &[Screen], bar: &Bar) {
             return None;
         }
         let rect = Rect::from_min_max(Pos2::new(x, row.top()), Pos2::new(x + width, row.bottom()));
-        x += width + fold.gap();
+        x += width + GAP;
         let mut part = ui.new_child(
             UiBuilder::new()
                 .max_rect(rect)
@@ -2458,7 +2441,7 @@ fn top_bar(ui: &mut Ui, cx: &mut Cx<'_>, link: LinkState, screens: &[Screen], ba
     let left_rect = Rect::from_min_max(
         first.min,
         Pos2::new(
-            (first.right() - status - bar.fold.gap() * 2.0).max(first.left()),
+            (first.right() - status - GAP * 2.0).max(first.left()),
             first.bottom(),
         ),
     );
@@ -2471,10 +2454,7 @@ fn top_bar(ui: &mut Ui, cx: &mut Cx<'_>, link: LinkState, screens: &[Screen], ba
     left_group(&mut left, cx, screens, bar);
     // The readouts take what the left part leaves.
     let used = (left_rect.left() + bar.used(bar.fold)).min(left_rect.right());
-    let right_rect = Rect::from_min_max(
-        Pos2::new(used + bar.fold.gap() * 2.0, first.top()),
-        first.max,
-    );
+    let right_rect = Rect::from_min_max(Pos2::new(used + GAP * 2.0, first.top()), first.max);
     let mut right = ui.new_child(
         UiBuilder::new()
             .max_rect(right_rect)

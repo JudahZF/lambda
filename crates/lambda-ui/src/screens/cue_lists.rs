@@ -332,7 +332,7 @@ fn cue_row(
         }
     });
     if narrow {
-        // Too narrow for one line (a tablet's right pane, a phone): the
+        // Too narrow for one line (a tablet's right pane): the
         // scene and the actions take a second line under the fields.
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::splat(space::S4);

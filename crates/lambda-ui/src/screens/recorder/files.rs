@@ -26,9 +26,6 @@ use crate::session::Session;
 use crate::theme::widgets::{action, list_row, note, text, text_field, two_step};
 use crate::theme::{CONTROL, Role, Token, space};
 
-/// Under this width a file's name has its own row over its buttons.
-const NARROW: f32 = 600.0;
-
 /// A recording that moves between the engine and the operator's files,
 /// the last result, and the rename that the operator types.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -365,14 +362,6 @@ fn row(ui: &mut Ui, cx: &mut Cx<'_>, rate: SampleRate, now: &RecorderState, file
     let recording = (now.recording.as_ref()).and_then(|take| take.file.as_deref()) == Some(name);
     let (detail, refused) = detail(file, rate, now.players);
     let plays = refused.is_none();
-    // On a phone the name has its own row over the buttons, so it is
-    // whole.
-    let narrow = ui.available_width() < NARROW;
-    let renaming = (cx.view.recorder.rename.as_ref()).is_some_and(|(from, _)| from == name);
-    let mut row_clicked = false;
-    if narrow && !renaming {
-        row_clicked = list_row(ui, name, &detail, current, cx.online && plays).clicked();
-    }
     // A row as tall as its buttons.
     let size = egui::vec2(ui.available_width(), CONTROL);
     let layout = egui::Layout::right_to_left(egui::Align::Center);
@@ -444,8 +433,7 @@ fn row(ui: &mut Ui, cx: &mut Cx<'_>, rate: SampleRate, now: &RecorderState, file
             .on_disabled_hover_text(load)
             .clicked();
         // A click on the row loads it too.
-        let row = row_clicked
-            || (!narrow && list_row(ui, name, &detail, current, cx.online && plays).clicked());
+        let row = list_row(ui, name, &detail, current, cx.online && plays).clicked();
         if (loads || row) && !current {
             send(cx, RecorderRequest::Load(Some(name.to_owned())));
         }

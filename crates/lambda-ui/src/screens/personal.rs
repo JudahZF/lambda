@@ -44,7 +44,7 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, buses: &[BusId]) {
     ui.allocate_rect(full, Sense::hover());
     let mut top = full.top();
     if buses.len() > 1 {
-        // The switches wrap onto more rows, so no bus is cut on a phone.
+        // The switches wrap onto more rows, so no bus is cut.
         let mut picker = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(full)
@@ -135,7 +135,7 @@ fn pager(
     let button = Vec2::new(height.max(space::S24 + space::S16), height);
     let page = cx.view.page;
     let grouped = cx.view.personal.groups.len().div_ceil(per);
-    // As wide as their words, so the row fits a phone.
+    // As wide as their words, so the row keeps room for the columns.
     let find = Rect::from_min_size(
         strips.min,
         Vec2::new(crate::theme::widgets::toggle_width(ui, "Find…"), height),

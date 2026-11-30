@@ -89,11 +89,7 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
     // The curve choice stands beside Flat where the row holds both; else
     // it is in the Output block.
     let flat_label = "Confirm flat: all bands to 0 dB";
-    let top_width = if ui.available_width() < super::STACK {
-        ui.available_width()
-    } else {
-        ui.available_width() - super::meter_width(ui, fx) - space::S16
-    };
+    let top_width = ui.available_width() - super::meter_width(ui, fx) - space::S16;
     let curve = (fx.kind.params().iter())
         .find(|desc| desc.key == "curve")
         .and_then(|desc| match desc.kind {

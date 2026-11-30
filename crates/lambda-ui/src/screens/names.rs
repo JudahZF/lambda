@@ -73,9 +73,7 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
         ui.painter()
             .vline(x, main.y_range(), Token::Hairline.hairline());
     }
-    if layout.rail.width() > 0.0 {
-        layer_cell(ui, cx, show, layout.rail);
-    }
+    layer_cell(ui, cx, show, layout.rail);
     let slots = mixer::current(show, cx.view)
         .map(|layer| mixer::layer_slots(show, &layer))
         .unwrap_or_default();

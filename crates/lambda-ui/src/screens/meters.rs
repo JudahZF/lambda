@@ -271,8 +271,8 @@ fn sections(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
 /// Lays out `count` cells in rows that wrap to the width. Returns the
 /// rectangle of each, in order.
 fn cells(ui: &mut Ui, count: usize) -> impl Iterator<Item = Rect> + use<> {
-    // A wider card above (the loudness on a phone) widens the layout; the
-    // cells wrap at the screen's edge all the same.
+    // A wider card above widens the layout; the cells wrap at the screen's
+    // edge all the same.
     let edge = ui.clip_rect().right() - space::S16;
     let width = ui.available_width().min(edge - ui.cursor().left());
     #[allow(

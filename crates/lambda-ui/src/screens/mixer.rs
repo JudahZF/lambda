@@ -51,10 +51,6 @@ use crate::theme::{CHIP, HAIRLINE, LINE, ROW, Role, Token, radius, space};
 /// steps (each half of the cell under it) to take a finger.
 pub const RAIL: f32 = 96.0;
 
-/// Under this width the mixer has no layer rail: a row of layer buttons
-/// sits over the columns.
-pub const PHONE: f32 = 520.0;
-
 /// The strips of automatic layers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StripGroup {
@@ -497,18 +493,8 @@ impl Layout {
     reason = "a few dozen columns"
 )]
 pub fn layout(rect: Rect, show: &Show, view: &View) -> Layout {
-    // A phone has no rail: a row of layer buttons over the columns
-    // ([`layer_row`]) gives its width to the strips.
-    let (rail, body) = if rect.width() < PHONE {
-        (
-            Rect::from_min_size(rect.min, Vec2::new(0.0, rect.height())),
-            rect,
-        )
-    } else {
-        let rail = Rect::from_min_size(rect.min, Vec2::new(RAIL, rect.height()));
-        let body = Rect::from_min_max(Pos2::new(rail.right() + space::S12, rect.top()), rect.max);
-        (rail, body)
-    };
+    let rail = Rect::from_min_size(rect.min, Vec2::new(RAIL, rect.height()));
+    let body = Rect::from_min_max(Pos2::new(rail.right() + space::S12, rect.top()), rect.max);
     let size = show.layers.size.columns();
     let min = MIN_COLUMN;
     let fit = |width: f32| ((width + space::S6) / (min + space::S6)).max(0.0).floor() as usize;
@@ -618,16 +604,9 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
         ui.painter()
             .vline(x, main.y_range(), Token::Hairline.hairline());
     }
-    // With a rail, the pages step at the rail's foot, so the columns keep
-    // their height; on a phone, a row over the columns.
-    let strips_rect = if layout.rail.width() > 0.0 {
-        rail(ui, cx, show, &layout);
-        no_sound(ui, cx, show, layout.strips)
-    } else {
-        let strips = layer_row(ui, cx, show, layout.strips, &layout);
-        let strips = no_sound(ui, cx, show, strips);
-        pager(ui, cx, &layout, strips)
-    };
+    // The pages step at the rail's foot, so the columns keep their height.
+    rail(ui, cx, show, &layout);
+    let strips_rect = no_sound(ui, cx, show, layout.strips);
     let main_top = layout.main.map_or(layout.body.top(), |main| main.top());
     let slots = current(show, cx.view)
         .map(|layer| layer_slots(show, &layer))
@@ -724,67 +703,6 @@ fn shown_key() -> Id {
 pub fn shows(ctx: &egui::Context, strip: StripRef) -> bool {
     ctx.data(|data| data.get_temp::<Vec<StripRef>>(shown_key()))
         .is_some_and(|shown| shown.contains(&strip))
-}
-
-/// While the columns page, a row over them in `strips`: the previous page,
-/// which columns show (`Columns 1–8 of 16`), and the next page. Returns
-/// the rectangle left for the columns.
-fn pager(ui: &Ui, cx: &mut Cx<'_>, layout: &Layout, strips: Rect) -> Rect {
-    if layout.pages < 2 {
-        return strips;
-    }
-    let height = ROW;
-    let row = Rect::from_min_size(strips.min, Vec2::new(strips.width(), height));
-    let button = Vec2::new(height.max(space::S24 + space::S16), height);
-    let steps = [
-        (Rect::from_min_size(row.min, button), "‹", false),
-        (
-            Rect::from_min_size(Pos2::new(row.right() - button.x, row.top()), button),
-            "›",
-            true,
-        ),
-    ];
-    for (rect, arrow, forward) in steps {
-        let enabled = if forward {
-            layout.page + 1 < layout.pages
-        } else {
-            layout.page > 0
-        };
-        let hint = if forward {
-            "Next columns"
-        } else {
-            "Previous columns"
-        };
-        let id = Id::new(("mixer-page", forward));
-        if toggle_at(ui, rect, id, arrow, enabled, false, Token::Text)
-            .on_hover_text(hint)
-            .clicked()
-        {
-            cx.view.page = if forward {
-                layout.page + 1
-            } else {
-                layout.page.saturating_sub(1)
-            };
-        }
-    }
-    let (first, shown, count) = layout.span;
-    let words = match shown {
-        1 => format!("Column {} of {count}", first + 1),
-        _ => format!("Columns {}–{} of {count}", first + 1, first + shown),
-    };
-    paint_text(
-        ui,
-        row.center(),
-        Align2::CENTER_CENTER,
-        words,
-        Role::Body,
-        Token::Dim,
-        row.width() - button.x * 2.0 - space::S8,
-    );
-    Rect::from_min_max(
-        Pos2::new(strips.left(), row.bottom() + space::S6),
-        strips.max,
-    )
 }
 
 /// Why the show plays nothing at an output.
@@ -901,7 +819,7 @@ fn no_sound(ui: &Ui, cx: &mut Cx<'_>, show: &Show, strips: Rect) -> Rect {
 
 /// "+ Add…" in `rect`: a menu with "+ Add bus" (the form), "+ DCA" and
 /// "+ Mute group" (one edit each, with the next free name). It sits in the
-/// rail or the phone's layer row, so no column gives it height.
+/// rail, so no column gives it height.
 fn add_menu(ui: &Ui, cx: &mut Cx<'_>, show: &Show, rect: Rect) {
     let response = toggle_at(
         ui,
@@ -1116,97 +1034,6 @@ fn rail(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, layout: &Layout) {
                 cx.view.layer = count;
             }
         });
-}
-
-/// On a phone, one row at the top of `strips` in place of the rail: the
-/// layers as buttons in a strip that scrolls sideways (each at least a
-/// finger wide), then Main (the first strip of the main section, by its
-/// number when it is not a main bus) and Cue, which jump to the page that
-/// holds them (lit while it shows), and "+ Add…". A spill lights no layer, and a tap
-/// on one ends it. Returns the rectangle left for the columns. Layer
-/// editing and the layer size are on a wider screen.
-fn layer_row(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strips: Rect, layout: &Layout) -> Rect {
-    let height = ROW;
-    let row = Rect::from_min_size(strips.min, Vec2::new(strips.width(), height));
-    // The jumps and the menu at the right, then the layers in what is left.
-    let shown = pinned(show, cx.view.mix);
-    let first = shown.iter().find_map(|(_, place)| match place {
-        Place::Main(strip) => Some(*strip),
-        _ => None,
-    });
-    let main = first.map(|strip| match strip {
-        StripRef::Bus(_) if mains(show).iter().any(|(main, _)| *main == strip) => "Main".to_owned(),
-        strip => strip_label(show, strip),
-    });
-    let cue = shown.iter().any(|(_, place)| *place == Place::Cue);
-    let jumps: Vec<(Place, String)> = (first.map(Place::Main).zip(main))
-        .into_iter()
-        .chain(cue.then(|| (Place::Cue, "Cue".to_owned())))
-        .collect();
-    let mut right = row.right();
-    let add = Rect::from_min_max(
-        Pos2::new(right - 64.0, row.top()),
-        Pos2::new(right, row.bottom()),
-    );
-    add_menu(ui, cx, show, add);
-    right = add.left() - space::S4;
-    for (place, label) in jumps.into_iter().rev() {
-        let rect = Rect::from_min_max(
-            Pos2::new(right - 48.0, row.top()),
-            Pos2::new(right, row.bottom()),
-        );
-        right = rect.left() - space::S4;
-        let at = layout.paged.iter().position(|paged| *paged == place);
-        let on = layout.columns.iter().any(|(shown, _)| *shown == place);
-        let response = toggle_at(
-            ui,
-            rect,
-            Id::new(("jump", label.as_str())),
-            &label,
-            at.is_some() || on,
-            on,
-            Token::Info,
-        )
-        .on_hover_text(format!("Show the {label} column"));
-        if response.clicked()
-            && let Some(at) = at
-        {
-            cx.view.page = at / layout.per.max(1);
-        }
-    }
-    let layers_rect = Rect::from_min_max(row.min, Pos2::new(right - space::S4, row.bottom()));
-    let count = layers(show).len().max(1);
-    let shown = cx
-        .view
-        .spill
-        .is_none()
-        .then(|| current_index(show, cx.view));
-    let mut child = ui.new_child(UiBuilder::new().id_salt("layer-row").max_rect(layers_rect));
-    egui::ScrollArea::horizontal()
-        .id_salt("layer-row-scroll")
-        .auto_shrink([false, true])
-        .show(&mut child, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = space::S4;
-                for index in 0..count {
-                    let (rect, _) = ui.allocate_exact_size(Vec2::new(44.0, height), Sense::hover());
-                    let on = Some(index) == shown;
-                    let id = Id::new(("layer-row", index));
-                    if toggle_at(ui, rect, id, &letter(index), true, on, Token::Accent)
-                        .on_hover_text("Show this layer")
-                        .clicked()
-                    {
-                        cx.view.spill = None;
-                        cx.view.layer = index;
-                        cx.view.page = 0;
-                    }
-                }
-            });
-        });
-    Rect::from_min_max(
-        Pos2::new(strips.left(), row.bottom() + space::S6),
-        strips.max,
-    )
 }
 
 /// The pages of the layer, at the rail's foot over `bottom` in `inner`:

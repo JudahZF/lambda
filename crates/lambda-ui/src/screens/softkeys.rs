@@ -439,21 +439,18 @@ pub fn bar(ui: &mut Ui, cx: &mut Cx<'_>) {
     );
     let layout = mixer::layout(row, show, cx.view);
     let rail = layout.rail;
-    // A phone has no layer rail, so no room for "Soft keys…" here.
-    if rail.width() > 0.0 {
-        let entry = toggle_at(
-            ui,
-            rail,
-            Id::new("soft-keys-edit"),
-            "Soft keys…",
-            true,
-            false,
-            Token::Text,
-        )
-        .on_hover_text("Add, change, move or remove soft keys");
-        if entry.clicked() {
-            open_editor(cx, rail.left_top() - Vec2::new(0.0, 520.0));
-        }
+    let entry = toggle_at(
+        ui,
+        rail,
+        Id::new("soft-keys-edit"),
+        "Soft keys…",
+        true,
+        false,
+        Token::Text,
+    )
+    .on_hover_text("Add, change, move or remove soft keys");
+    if entry.clicked() {
+        open_editor(cx, rail.left_top() - Vec2::new(0.0, 520.0));
     }
     let keys = layout.body;
     let count = show.soft_keys.len();

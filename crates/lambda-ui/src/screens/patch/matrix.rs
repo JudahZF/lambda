@@ -53,8 +53,7 @@ struct Geometry {
     top: f32,
 }
 
-/// Cross points that take a finger, with narrow row names so a phone
-/// shows some cross points.
+/// Cross points that take a finger, with narrow row names.
 const GEOMETRY: Geometry = Geometry {
     cell: TARGET,
     head: 112.0,

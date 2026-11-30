@@ -244,7 +244,7 @@ fn levels(ui: &mut Ui, cx: &Cx<'_>, id: Id, levels: &[f32]) {
     // One meter per track with a gap, a wider gap after each eight, and the
     // number of the first track of each eight under it: a track reads at a
     // glance. The eights that do not fit the width go on to the next rows,
-    // so every track shows, also on a phone.
+    // so every track shows.
     let (per_row, rows, width) = meter_grid(ui.available_width(), levels.len().div_ceil(8));
     let row_height = METER + LINE + space::S4;
     #[allow(clippy::cast_precision_loss, reason = "a few rows")]
