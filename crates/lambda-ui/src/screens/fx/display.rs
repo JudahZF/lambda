@@ -41,7 +41,7 @@ use crate::app::Cx;
 use crate::scale::Scale;
 use crate::theme::graph::{Axis, Graph, HANDLE, HandleLook, handle_area, paint_handle};
 use crate::theme::widgets::{paint_text, toggle_at};
-use crate::theme::{LINE, Role, Token, radius, space};
+use crate::theme::{LINE, ROW, Role, Token, radius, space};
 
 /// True if `kind` has a display here.
 pub(super) fn has_display(kind: FxKind) -> bool {
@@ -248,7 +248,7 @@ impl View<'_> {
         };
         let response = ui
             .interact(
-                handle_area(ui, center, Vec2::splat(HANDLE * 2.0 + 4.0), others),
+                handle_area(center, Vec2::splat(HANDLE * 2.0 + 4.0), others),
                 Id::new(("fx-display-handle", self.controls.fx.id, desc.id)),
                 sense,
             )
@@ -1158,7 +1158,7 @@ impl View<'_> {
             );
         }
         // The speed: one lit button each.
-        let row = crate::theme::Density::of(ui.ctx()).row();
+        let row = ROW;
         let gap = space::S4;
         paint_text(
             ui,

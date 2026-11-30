@@ -19,7 +19,7 @@ use lambda_model::{
 use crate::app::Cx;
 use crate::edits::{Gang, can_send};
 use crate::scale::Scale;
-use crate::screens::mixer::{min_column, strip_view};
+use crate::screens::mixer::{MIN_COLUMN, strip_view};
 use crate::screens::strip::{
     self, Bound, FaderLook, STRIP_WIDTH, find_send, level_reading, move_fader, paint_rail, peaks,
     press_mute, rail_colour,
@@ -27,7 +27,7 @@ use crate::screens::strip::{
 use crate::theme::widgets::{
     action, card, inline_slider, list_row, paint_text, text, toggle, toggle_at,
 };
-use crate::theme::{Density, LINE, Role, Token, space};
+use crate::theme::{LINE, ROW, Role, Token, space};
 
 /// Draws the personal mix of the buses `buses`, in the mix of `cx.view.mix`.
 pub fn show(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, buses: &[BusId]) {
@@ -75,7 +75,7 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, buses: &[BusId]) {
         .filter(|from| matches!(from, StripRef::Channel(_)) || find_send(show, *from, to).is_some())
         .collect();
     // A column is wide enough for a name and a level.
-    let min = min_column(Density::of(ui.ctx())).max(COLUMN);
+    let min = MIN_COLUMN.max(COLUMN);
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -131,7 +131,7 @@ fn pager(
     pages: usize,
     per: usize,
 ) -> Rect {
-    let height = Density::of(ui.ctx()).row();
+    let height = ROW;
     let button = Vec2::new(height.max(space::S24 + space::S16), height);
     let page = cx.view.page;
     let grouped = cx.view.personal.groups.len().div_ceil(per);
@@ -298,7 +298,7 @@ pub fn group_move(members: &[(StripRef, Option<f32>)], db: f32) -> Vec<(StripRef
 }
 
 /// The personal mix's own state: the groups, which the program around the
-/// app keeps for this client (as it keeps the touch mode), and the group
+/// app keeps for this client (as it keeps the display scale), and the group
 /// whose members the editor shows.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PersonalView {
@@ -629,13 +629,13 @@ fn send_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, rect: Rect, from: Stri
     let id = Id::new(("personal-send", from, to));
     let send = find_send(show, from, to);
     let target = |param| ParamRef::Send { from, to, param };
-    let row = Density::of(ui.ctx()).row();
+    let row = ROW;
     let mut body = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(inner)
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
-    body.spacing_mut().item_spacing = Vec2::new(space::S4, space::S6);
+    body.spacing_mut().item_spacing = Vec2::splat(space::S4);
     let (on_rect, _) = body.allocate_exact_size(Vec2::new(inner.width(), row), Sense::hover());
     let on = send.is_some_and(|send| send.on);
     if send.is_none() {
@@ -723,8 +723,8 @@ fn master_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, rect: Rect, to: BusI
             .max_rect(inner)
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
-    body.spacing_mut().item_spacing = Vec2::new(space::S4, space::S6);
-    let row = Density::of(ui.ctx()).row();
+    body.spacing_mut().item_spacing = Vec2::splat(space::S4);
+    let row = ROW;
     let (mute, _) = body.allocate_exact_size(Vec2::new(inner.width(), row), Sense::hover());
     if toggle_at(
         &body,

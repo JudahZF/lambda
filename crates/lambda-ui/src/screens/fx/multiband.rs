@@ -25,7 +25,7 @@ use crate::app::Cx;
 use crate::theme::graph::{Axis, FREQ_MARKS, Graph, HANDLE, HandleLook, paint_handle};
 use crate::theme::value_box;
 use crate::theme::widgets::paint_text;
-use crate::theme::{Density, LINE, Role, Token, space};
+use crate::theme::{LINE, Role, Token, hit, space};
 
 /// The gain change axis of the map, in dB: 0 at the top.
 const CHANGE: Axis = Axis::linear(-24.0, 0.0);
@@ -341,14 +341,13 @@ fn crossover_handle(
         .into_iter()
         .filter(|apart| *apart > 1.0)
         .fold(f32::INFINITY, f32::min);
-    let width = Density::of(ui.ctx())
-        .hit(Rect::from_center_size(
-            center,
-            Vec2::splat(HANDLE * 2.0 + 4.0),
-        ))
-        .width()
-        .min(room)
-        .max(HANDLE * 2.0);
+    let width = hit(Rect::from_center_size(
+        center,
+        Vec2::splat(HANDLE * 2.0 + 4.0),
+    ))
+    .width()
+    .min(room)
+    .max(HANDLE * 2.0);
     let response = ui.interact(
         Rect::from_center_size(center, Vec2::new(width, graph.rect.height())),
         Id::new(("fx-mb-crossover", fx.id, crossover.id)),

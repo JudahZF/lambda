@@ -9,8 +9,8 @@
 //! Wide (900 px and more): the transport and the list in a column at the
 //! left, the tabs at the right. Narrow: the transport, the list, then the
 //! tabs, one under the other. Each area scrolls by itself, so every
-//! control can be reached, and touch mode makes every control at least
-//! 40 px (`Density`).
+//! control can be reached, and every control is at least 48 px
+//! (`theme::TARGET`).
 //!
 //! The engine runs every scene request and sends the result back as a
 //! delta, so the screen always shows the engine's state.
@@ -31,7 +31,7 @@ use crate::theme::widgets::{
     ButtonKind, action, button, cell, focus_outline, galley, list_row, note, number, paint_state,
     paint_text, parse_value, section, tabs, text, text_field, toggle, two_step,
 };
-use crate::theme::{Density, HAIRLINE, Role, Token, radius, space};
+use crate::theme::{HAIRLINE, ROW, Role, Token, least, radius, space};
 
 /// The width of the list column in the wide layout.
 const COLUMN: f32 = 320.0;
@@ -366,10 +366,7 @@ fn transport(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, width: f32) {
 
 /// The Go button, `width` wide, its label in the title face.
 fn go_button(ui: &mut Ui, label: &str, width: f32, enabled: bool) -> egui::Response {
-    let height = match Density::of(ui.ctx()) {
-        Density::Mouse => 52.0,
-        Density::Touch => 72.0,
-    };
+    let height = 72.0;
     let token = if enabled {
         Token::AccentText
     } else {
@@ -458,7 +455,7 @@ fn list_line(
     detail: &str,
     on: bool,
 ) -> bool {
-    let height = Density::of(ui.ctx()).row();
+    let height = ROW;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         let (rect, _) = ui.allocate_exact_size(Vec2::new(MARK, height), Sense::hover());
@@ -596,7 +593,7 @@ fn confirm_recall(cx: &Cx<'_>) -> bool {
 
 /// A scene number field.
 pub(crate) fn number_field(ui: &mut Ui, value: &mut u16) -> egui::Response {
-    let width = Density::of(ui.ctx()).least(Vec2::new(56.0, 0.0)).x;
+    let width = least(Vec2::new(56.0, 0.0)).x;
     number(ui, value, 0..=u16::MAX, width)
         .on_hover_text("The scene number. With no cue list, the list and Go follow number order.")
 }
@@ -1598,8 +1595,7 @@ fn grid_rows(
     lit: Token,
     enabled: bool,
 ) -> Option<Outcome> {
-    let density = Density::of(ui.ctx());
-    let height = density.row();
+    let height = ROW;
     let size = Vec2::new(GROUP, height);
     let name_width = if ui.available_width() < 600.0 {
         120.0

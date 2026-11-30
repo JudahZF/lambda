@@ -31,7 +31,7 @@ use crate::screens::patch::{active_backend, port_label};
 use crate::theme::widgets::{
     action, cell, note, number, section, state, text, text_field, toggle, two_step,
 };
-use crate::theme::{LINE, Role, Token, space};
+use crate::theme::{ROW, Role, Token, space};
 
 /// The width of a value field.
 const FIELD: f32 = 64.0;
@@ -548,7 +548,7 @@ fn channels(ui: &mut Ui, cx: &Cx<'_>, show: &Show) {
     }
     egui::ScrollArea::vertical()
         .id_salt("port-names")
-        .max_height(LINE * 6.0)
+        .max_height(ROW * 5.0)
         .show(ui, |ui| {
             let names = |prefix, names: &[String]| {
                 (0..u16::try_from(names.len()).unwrap_or(u16::MAX))

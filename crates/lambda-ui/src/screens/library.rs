@@ -42,10 +42,10 @@ use crate::screens::notice::{model_error_text, object_name};
 use crate::theme::widgets::{
     action, list_row, note, popover_title, text, text_field, toggle, two_step,
 };
-use crate::theme::{Role, Token, space};
+use crate::theme::{ROW, Role, Token, space};
 
 /// The height of the preset list before it scrolls.
-const LIST_HEIGHT: f32 = 240.0;
+const LIST_HEIGHT: f32 = ROW * 10.0;
 
 /// What a preset request of the library asked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

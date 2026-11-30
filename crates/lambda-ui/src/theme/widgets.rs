@@ -11,7 +11,7 @@ use egui::{
 };
 
 use super::{
-    CHIP, CONTROL, DOT, Density, HAIRLINE, LINE, ROW, Role, TOUCH, Token, fit, radius, shadow,
+    CHIP, CONTROL, DOT, HAIRLINE, LINE, ROW, Role, TARGET, Token, fit, hit, least, radius, shadow,
     space,
 };
 use crate::meters::{Peak, fraction};
@@ -248,11 +248,7 @@ pub fn button(ui: &mut Ui, label: &str, kind: ButtonKind, enabled: bool) -> Resp
         (true, _) => Token::Text,
     };
     let text = galley(ui, label, Role::Body, text_token, f32::INFINITY);
-    let density = Density::of(ui.ctx());
-    let size = density.least(Vec2::new(
-        text.size().x + space::S10 * 2.0,
-        density.control(),
-    ));
+    let size = least(Vec2::new(text.size().x + space::S10 * 2.0, CONTROL));
     let sense = if enabled {
         Sense::click()
     } else {
@@ -330,7 +326,7 @@ impl ActionKind {
     }
 }
 
-/// A small button on a 20 px row, in the look of its kind
+/// A button of control height, in the look of its kind
 /// ([`ActionKind::of`]): quiet, primary or danger. `selected` fills it
 /// (the accent; the fault colour for a danger action that waits for its
 /// second click), and a disabled action is faint.
@@ -350,13 +346,7 @@ pub fn action_width(ui: &Ui, label: &str) -> f32 {
     let text = galley(ui, label, Role::Body, Token::Text, f32::INFINITY)
         .size()
         .x;
-    let height = match Density::of(ui.ctx()) {
-        Density::Mouse => LINE + space::S4,
-        Density::Touch => TOUCH,
-    };
-    Density::of(ui.ctx())
-        .least(Vec2::new(text + space::S8 * 2.0, height))
-        .x
+    least(Vec2::new(text + space::S8 * 2.0, CONTROL)).x
 }
 
 /// A secondary [`action`] in the dim text colour, such as a count of
@@ -374,11 +364,7 @@ fn action_in(
     enabled: bool,
     selected: bool,
 ) -> Response {
-    let height = match Density::of(ui.ctx()) {
-        Density::Mouse => LINE + space::S4,
-        Density::Touch => TOUCH,
-    };
-    let size = Vec2::new(action_width(ui, label), height);
+    let size = Vec2::new(action_width(ui, label), CONTROL);
     let sense = if enabled {
         Sense::click()
     } else {
@@ -460,7 +446,7 @@ pub fn cell(ui: &mut Ui, text: &str, width: f32, role: Role, token: Token) {
 /// A field that shows `value` and opens a list on a click, `width` wide
 /// ([`picker_at`]).
 pub fn picker(ui: &mut Ui, value: &str, token: Token, width: f32) -> Response {
-    let height = Density::of(ui.ctx()).row();
+    let height = ROW;
     let (id, rect) = ui.allocate_space(Vec2::new(width, height));
     picker_at(ui, rect, id, value, token, true)
 }
@@ -481,7 +467,7 @@ pub fn picker_at(
     } else {
         Sense::hover()
     };
-    let response = ui.interact(Density::of(ui.ctx()).hit(rect), id, sense);
+    let response = ui.interact(hit(rect), id, sense);
     if ui.is_rect_visible(rect) {
         let border = if enabled && response.hovered() {
             Token::Dim
@@ -516,7 +502,7 @@ pub fn number<N: egui::emath::Numeric>(
     width: f32,
 ) -> Response {
     ui.add_sized(
-        Vec2::new(width, Density::of(ui.ctx()).row()),
+        Vec2::new(width, ROW),
         egui::DragValue::new(value).range(range).speed(0.1),
     )
 }
@@ -532,10 +518,9 @@ pub fn toggle(
     lit: Token,
     width: Option<f32>,
 ) -> Response {
-    let density = Density::of(ui.ctx());
     let size = match width {
-        Some(width) => density.least(Vec2::new(width, density.row())),
-        None => Vec2::new(toggle_width(ui, label), density.row()),
+        Some(width) => least(Vec2::new(width, ROW)),
+        None => Vec2::new(toggle_width(ui, label), ROW),
     };
     let sense = if enabled {
         Sense::click()
@@ -551,14 +536,11 @@ pub fn toggle_width(ui: &Ui, label: &str) -> f32 {
     let text = galley(ui, label, Role::Body, Token::Dim, f32::INFINITY)
         .size()
         .x;
-    let density = Density::of(ui.ctx());
-    density
-        .least(Vec2::new(text + space::S8 * 2.0, density.row()))
-        .x
+    least(Vec2::new(text + space::S8 * 2.0, ROW)).x
 }
 
-/// A [`toggle`] that fills `rect`. In touch mode it takes the pointer in
-/// at least a finger's size around `rect` ([`Density::hit`]).
+/// A [`toggle`] that fills `rect`. It takes the pointer in at least a
+/// finger's size around `rect` ([`hit`]).
 pub fn toggle_at(
     ui: &Ui,
     rect: Rect,
@@ -573,7 +555,7 @@ pub fn toggle_at(
     } else {
         Sense::hover()
     };
-    let response = ui.interact(Density::of(ui.ctx()).hit(rect), id, sense);
+    let response = ui.interact(hit(rect), id, sense);
     paint_toggle(ui, rect, response, label, enabled, on, lit)
 }
 
@@ -591,7 +573,7 @@ pub const fn lit_look(lit: Token) -> (Token, Token) {
 /// A choice of two in `rect`, as one control in two parts (`Pre | Post`):
 /// the picked part fills with `lit` (dark text), the other has the off
 /// look. The labels never change with the state. Each part takes a click,
-/// in touch mode at least [`TOUCH`] high. Returns the part that a click
+/// at least [`TARGET`] high. Returns the part that a click
 /// picks, when it is not the picked one.
 pub fn segmented_at(
     ui: &Ui,
@@ -642,7 +624,7 @@ fn segment(
     };
     let area = part.expand2(Vec2::new(
         0.0,
-        ((Density::of(ui.ctx()).least(part.size()).y - part.height()) / 2.0).max(0.0),
+        ((least(part.size()).y - part.height()) / 2.0).max(0.0),
     ));
     let response = ui.interact(area, id, sense);
     let (lit_fill, lit_text) = lit_look(lit);
@@ -704,14 +686,13 @@ fn segments_border(ui: &Ui, rect: Rect, dividers: &[f32], enabled: bool) {
 /// a lit white fill is for a switch only. Returns the part that a click
 /// picks, when it is not the picked one.
 pub fn choice(ui: &mut Ui, labels: &[&str], picked: Option<usize>, enabled: bool) -> Option<usize> {
-    let density = Density::of(ui.ctx());
-    let height = density.row();
+    let height = ROW;
     let widths: Vec<f32> = (labels.iter())
         .map(|label| {
             let text = galley(ui, *label, Role::Body, Token::Text, f32::INFINITY)
                 .size()
                 .x;
-            density.least(Vec2::new(text + space::S10 * 2.0, height)).x
+            least(Vec2::new(text + space::S10 * 2.0, height)).x
         })
         .collect();
     let room = ui
@@ -788,10 +769,7 @@ pub fn segmented(
         })
         .fold(0.0, f32::max);
     let width = width.unwrap_or((widest + space::S16) * 2.0);
-    let (rect, _) = ui.allocate_exact_size(
-        Vec2::new(width, Density::of(ui.ctx()).row()),
-        Sense::hover(),
-    );
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, ROW), Sense::hover());
     let id = ui.auto_id_with(("segmented", labels[0], labels[1]));
     segmented_at(ui, rect, id, labels, picked, enabled, lit)
 }
@@ -813,7 +791,7 @@ pub fn caused_at(
     } else {
         Sense::hover()
     };
-    let response = ui.interact(Density::of(ui.ctx()).hit(rect), id, sense);
+    let response = ui.interact(hit(rect), id, sense);
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         painter.rect_filled(rect, radius::CONTROL, token.tint().color());
@@ -917,7 +895,7 @@ pub fn chip_width(ui: &Ui, text: &str) -> f32 {
 }
 
 /// A small rounded mono chip in `rect`. A clickable chip shows its border
-/// on hover, and in touch mode takes a finger around it ([`Density::hit`]).
+/// on hover, and takes a finger around it ([`hit`]).
 pub fn chip_at(
     ui: &Ui,
     rect: Rect,
@@ -927,7 +905,7 @@ pub fn chip_at(
     clickable: bool,
 ) -> Response {
     let (sense, hit) = if clickable {
-        (Sense::click(), Density::of(ui.ctx()).hit(rect))
+        (Sense::click(), hit(rect))
     } else {
         (Sense::hover(), rect)
     };
@@ -1017,7 +995,7 @@ pub fn pill(ui: &mut Ui, dot_token: Token, text: &str) -> Response {
 pub fn tabs(ui: &mut Ui, labels: &[&str], selected: usize) -> Option<usize> {
     let inset = space::S2;
     let widths = tab_widths(ui, labels);
-    let height = Density::of(ui.ctx()).control();
+    let height = CONTROL;
     let size = Vec2::new(tabs_width(ui, labels), height + inset * 2.0);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let painter = ui.painter();
@@ -1079,7 +1057,7 @@ pub fn list_row(ui: &mut Ui, label: &str, detail: &str, current: bool, enabled: 
     } else {
         Sense::hover()
     };
-    let height = Density::of(ui.ctx()).row();
+    let height = ROW;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), sense);
     // The label comes first: when both do not fit, the detail is left out
     // and its words are in the hover.
@@ -1132,6 +1110,7 @@ pub fn list_row(ui: &mut Ui, label: &str, detail: &str, current: bool, enabled: 
 
 /// A single-line text field.
 pub fn text_field(ui: &mut Ui, value: &mut String, hint: &str, width: f32) -> Response {
+    let margin = field_margin(ui);
     ui.add(
         egui::TextEdit::singleline(value)
             .font(Role::Body.font())
@@ -1140,12 +1119,18 @@ pub fn text_field(ui: &mut Ui, value: &mut String, hint: &str, width: f32) -> Re
                     .font(Role::Body.font())
                     .color(Token::Faint.color()),
             )
-            .margin(match Density::of(ui.ctx()) {
-                Density::Mouse => egui::Margin::symmetric(8, 3),
-                Density::Touch => egui::Margin::symmetric(8, 13),
-            })
+            .margin(margin)
             .desired_width(width),
     )
+}
+
+/// The margin of a one-line text field in the body font that makes it a
+/// [`ROW`] high.
+pub fn field_margin(ui: &Ui) -> egui::Margin {
+    let line = ui.fonts_mut(|fonts| fonts.row_height(&Role::Body.font()));
+    #[allow(clippy::cast_possible_truncation, reason = "a margin of a few pixels")]
+    let pad = ((ROW - line) / 2.0).ceil().clamp(0.0, 64.0) as i8;
+    egui::Margin::symmetric(8, pad)
 }
 
 /// A popover card at `pos`: surface fill, hairline border, rounded
@@ -1176,24 +1161,24 @@ pub fn popover<R>(
         .pivot(pivot)
         .constrain_to(window.shrink(space::S12))
         .fade_in(false)
-        // egui sizes a new area at most 400 px high; a touch popover's
-        // scroll area would stay at that. The window's height is the bound.
+        // egui sizes a new area at most 400 px high; a popover's scroll
+        // area would stay at that. The window's height is the bound.
         .default_height(window.height() - EDGES)
         .show(ctx, |ui| {
             popover_frame()
                 .show(ui, |ui| {
                     ui.set_width(width);
                     // Every popover is bounded by the window and scrolls
-                    // inside, in every mode. A scroll area learns its
-                    // content's height a frame late, so with a mouse a
-                    // popover scrolls from the frame after the one that
-                    // found it taller than the window; in touch mode always.
+                    // inside. A scroll area learns its content's height a
+                    // frame late, and in an area it keeps the area's last
+                    // height: a popover scrolls from the frame after the
+                    // one that found it taller than the window, so a
+                    // reopened popover with more rows grows to them.
                     let max = window.height() - EDGES;
                     let tall_key = id.with("tall");
-                    let tall = Density::of(ui.ctx()) == Density::Touch
-                        || ui
-                            .data(|data| data.get_temp::<bool>(tall_key))
-                            .unwrap_or(false);
+                    let tall = ui
+                        .data(|data| data.get_temp::<bool>(tall_key))
+                        .unwrap_or(false);
                     if tall {
                         egui::ScrollArea::vertical()
                             .id_salt(id.with("scroll"))
@@ -1256,10 +1241,11 @@ pub fn modal<R>(
 fn tab_widths(ui: &Ui, labels: &[&str]) -> Vec<f32> {
     (labels.iter())
         .map(|label| {
-            galley(ui, *label, Role::Body, Token::Text, f32::INFINITY)
+            (galley(ui, *label, Role::Body, Token::Text, f32::INFINITY)
                 .size()
                 .x
-                + space::S10 * 2.0
+                + space::S10 * 2.0)
+                .max(TARGET)
         })
         .collect()
 }
@@ -1296,14 +1282,14 @@ pub fn popover_title(ui: &mut Ui, title: &str, detail: &str) {
     ui.add_space(space::S8);
 }
 
-/// A rounded 4 px track across `rect`'s middle with an 8 × 14 px thumb at
+/// A rounded 4 px track across `rect`'s middle with a 16 × 28 px thumb at
 /// `position`. Returns the track.
 fn paint_track(ui: &Ui, rect: Rect, position: f32, enabled: bool) -> Rect {
     let track = Rect::from_center_size(rect.center(), Vec2::new(rect.width(), 4.0));
     let painter = ui.painter();
     painter.rect_filled(track, radius::SMALL, Token::SegmentOff.color());
     let x = track.left() + track.width() * position;
-    let thumb = Rect::from_center_size(Pos2::new(x, track.center().y), Vec2::new(8.0, 14.0));
+    let thumb = Rect::from_center_size(Pos2::new(x, track.center().y), Vec2::new(16.0, 28.0));
     let token = if enabled { Token::Text } else { Token::Faint };
     painter.rect_filled(thumb, egui::CornerRadius::same(3), token.color());
     track
@@ -1317,7 +1303,7 @@ fn paint_track(ui: &Ui, rect: Rect, position: f32, enabled: bool) -> Rect {
 /// slider is faint and does not react. The reading is the scale's label,
 /// which a click, a tap or Enter on the track lets the operator type (with
 /// Reset beside the field), or `reading` when given (a plug-in's own text),
-/// which is not typed. In touch mode the track is [`TOUCH`] high.
+/// which is not typed. The track is [`ROW`] high.
 #[allow(clippy::too_many_arguments, reason = "one control's facts")]
 pub fn slider(
     ui: &mut Ui,
@@ -1331,10 +1317,7 @@ pub fn slider(
 ) -> Option<f32> {
     let width = ui.available_width();
     // Track height, its centre under the label row, and the whole height.
-    let (track_height, track_centre, height) = match Density::of(ui.ctx()) {
-        Density::Mouse => (14.0, space::S6, LINE * 2.0),
-        Density::Touch => (TOUCH, TOUCH / 2.0, LINE + TOUCH),
-    };
+    let (track_height, track_centre, height) = (ROW, ROW / 2.0, LINE + ROW);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let label_row = Rect::from_min_size(rect.min, Vec2::new(width, LINE));
     let track_rect = Rect::from_center_size(
@@ -1382,10 +1365,8 @@ pub fn slider(
         );
         None
     } else {
-        // In touch mode the open field takes the right of the track's
-        // row, a touch row high, beside Reset.
-        let open = typing_open(ui.ctx(), typing);
-        let field = if Density::of(ui.ctx()) == Density::Touch && open {
+        // The open field takes the right of the track's row, beside Reset.
+        let field = if typing_open(ui.ctx(), typing) {
             Rect::from_min_max(
                 Pos2::new(track_rect.center().x, track_rect.top()),
                 track_rect.max,
@@ -1415,7 +1396,7 @@ pub fn slider(
 /// A one-row slider: a track, then the reading in mono at the right. It
 /// acts as [`slider`]; `name` is for screen readers. While its typed value
 /// is open, Reset covers the track. Under 80 px wide it leaves out the
-/// reading and shows it on hover. In touch mode it is [`TOUCH`] high.
+/// reading and shows it on hover. It is [`ROW`] high.
 pub fn inline_slider(
     ui: &mut Ui,
     id: Id,
@@ -1426,11 +1407,7 @@ pub fn inline_slider(
     enabled: bool,
 ) -> Option<f32> {
     let width = ui.available_width();
-    let height = match Density::of(ui.ctx()) {
-        Density::Mouse => LINE,
-        Density::Touch => TOUCH,
-    };
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, ROW), Sense::hover());
     // The reading is as wide as the widest of the scale's ends and the value,
     // so "-6.0 dB" is whole and the track does not move as the value does.
     let widest = [scale.min, scale.max, value]
@@ -1565,8 +1542,8 @@ pub fn typed_reset(ui: &Ui, id: Id, rect: Rect, enabled: bool) -> bool {
         .size()
         .x
         + space::S8 * 2.0;
-    // A touch target in touch mode: `rect` is a row of that height.
-    let size = Density::of(ui.ctx()).least(Vec2::new(width, rect.height().max(LINE)));
+    // A finger-size target: `rect` is a row of that height.
+    let size = least(Vec2::new(width, rect.height().max(LINE)));
     let place = Rect::from_min_size(
         Pos2::new(rect.left(), rect.center().y - size.y / 2.0),
         Vec2::new(size.x.min(rect.width().max(size.x)), size.y),
@@ -1594,8 +1571,8 @@ pub fn typed_reset(ui: &Ui, id: Id, rect: Rect, enabled: bool) -> bool {
 /// Text that does not read keeps the field open, outlined in the fault
 /// colour, with "Cannot read" and what to type at its side. Esc
 /// ([`cancel_typing`]) or a click elsewhere closes the field with no
-/// change. A disabled reading does not open. In touch mode the reading
-/// takes a finger around it.
+/// change. A disabled reading does not open. The reading takes a finger
+/// around it.
 pub fn typed<T>(
     ui: &mut Ui,
     id: Id,
@@ -1613,7 +1590,7 @@ pub fn typed<T>(
         } else {
             Sense::hover()
         };
-        let area = Density::of(ui.ctx()).hit(rect);
+        let area = hit(rect);
         let response = ui.interact(area, id.with("reading"), sense);
         if response.on_hover_text("Click to type a value").clicked() {
             open_typing(ui.ctx(), id);
@@ -2231,13 +2208,11 @@ pub fn reduction_meter(ui: &Ui, rect: Rect, db: f32) {
 mod tests {
     use super::{ChipTone, chip_at, parse_value, toggle};
     use crate::scale::{Curve, DelayUnit, Format, Scale};
-    use crate::theme::{Density, ROW, TOUCH, Token};
+    use crate::theme::{ROW, TARGET, Token};
 
-    /// The rectangles of a toggle in layout and of a small clickable chip,
-    /// drawn at `density`.
-    fn targets(density: Density) -> (egui::Rect, egui::Rect) {
+    /// The rectangles of a toggle in layout and of a small clickable chip.
+    fn targets() -> (egui::Rect, egui::Rect) {
         let ctx = egui::Context::default();
-        density.install(&ctx);
         let mut rects = None;
         let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
             let toggle = toggle(ui, "Mute", true, false, Token::Warn, None).rect;
@@ -2255,16 +2230,13 @@ mod tests {
         rects.expect("the frame ran")
     }
 
-    /// Touch mode gives a toggle a touch-high row and a small chip a
-    /// finger-size target around it; the mouse sizes stay as they are.
+    /// A toggle is a row high, and a small chip keeps its look but takes
+    /// a finger-size target around it.
     #[test]
-    fn touch_mode_sizes_the_targets() {
-        let (toggle, chip) = targets(Density::Touch);
-        assert!(toggle.height() >= TOUCH);
-        assert!(chip.width() >= TOUCH && chip.height() >= TOUCH);
-        let (toggle, chip) = targets(Density::Mouse);
+    fn small_controls_take_a_finger() {
+        let (toggle, chip) = targets();
         assert!((toggle.height() - ROW).abs() < f32::EPSILON);
-        assert!((chip.height() - 18.0).abs() < f32::EPSILON);
+        assert!(chip.width() >= TARGET && chip.height() >= TARGET);
     }
 
     /// A typed value reads with or without its unit, in the scale's own

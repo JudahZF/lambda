@@ -147,6 +147,9 @@ fn open_setup(fake: &FakeLink, drivers: Vec<DriverSettings>) -> (Harness, Vec<Pa
     settings.drivers = drivers;
     fake.set_host_settings(settings);
     let mut ui = Harness::new(fake);
+    // A window tall enough for the whole driver list, so none of it
+    // scrolls.
+    ui.size = egui::Vec2::new(1920.0, 1800.0);
     ui.frames(4);
     let painted = ui.open_setup(Section::Audio);
     (ui, painted)

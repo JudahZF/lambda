@@ -25,11 +25,12 @@ use crate::theme::widgets::{
     action, choice, list_row, note, paint_state, paint_text, popover_title, text, text_field,
     toggle, toggle_at, two_step,
 };
-use crate::theme::{HAIRLINE, LINE, Role, Token, radius, space};
+use crate::theme::{HAIRLINE, LINE, ROW, Role, TARGET, Token, radius, space};
 
 /// The height of the soft key bar: a key of two lines and its gutters.
 pub const BAR: f32 = KEY + space::S6 * 2.0;
-/// The height of a key: its name and its state, each on a line.
+/// The height of a key: its name and its state, each on a line; a control
+/// high.
 const KEY: f32 = LINE * 2.0 + space::S4 * 2.0;
 
 /// The state of the soft key editor.
@@ -44,16 +45,15 @@ pub struct SoftKeysView {
     pub open: bool,
 }
 
-/// Under this window height a touch screen folds the soft key bar to a
-/// "Soft keys" switch in the top bar, so the faders keep their travel
-/// (`docs/ui-design.md` §3.2).
+/// Under this window height the soft key bar folds to a "Soft keys"
+/// switch in the top bar, so the faders keep their travel
+/// (`docs/ui-design.md` §3.2). A 1920 × 1080 window at 100 % or 85 %
+/// keeps its bar.
 pub const FOLD_HEIGHT: f32 = 900.0;
 
-/// True when the soft key bar folds: touch mode and a window under
-/// [`FOLD_HEIGHT`].
+/// True when the soft key bar folds: a window under [`FOLD_HEIGHT`].
 pub fn folded(ctx: &egui::Context) -> bool {
-    crate::theme::Density::of(ctx) == crate::theme::Density::Touch
-        && ctx.content_rect().height() < FOLD_HEIGHT
+    ctx.content_rect().height() < FOLD_HEIGHT
 }
 
 /// The switch of a folded soft key bar: lit while the bar shows. Nothing
@@ -437,7 +437,7 @@ pub fn bar(ui: &mut Ui, cx: &mut Cx<'_>) {
         Pos2::new(full.left() + space::S12, full.top() + space::S6),
         Pos2::new(full.right() - space::S12, full.bottom() - space::S6),
     );
-    let layout = mixer::layout(row, show, cx.view, crate::theme::Density::of(ui.ctx()));
+    let layout = mixer::layout(row, show, cx.view);
     let rail = layout.rail;
     // A phone has no layer rail, so no room for "Soft keys…" here.
     if rail.width() > 0.0 {
@@ -733,7 +733,7 @@ pub fn editor(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) -> bool {
     popover_title(ui, "Soft keys", &format!("{count} of {MAX_SOFT_KEYS}"));
     egui::ScrollArea::vertical()
         .id_salt("soft-key-list")
-        .max_height(LINE * 8.0)
+        .max_height(ROW * 6.0)
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             if show.soft_keys.is_empty() {
@@ -793,9 +793,9 @@ fn form(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, draft: &mut SoftKey) -> bool 
         for colour in PALETTE {
             // The first swatch, black, is no colour: the key's own.
             let pick = (colour != lambda_model::Colour::default()).then_some(colour);
-            let (rect, response) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+            let (rect, response) = ui.allocate_exact_size(Vec2::splat(TARGET), Sense::click());
             ui.painter()
-                .rect_filled(rect.shrink(2.0), radius::SMALL, rail_colour(colour));
+                .rect_filled(rect.shrink(8.0), radius::SMALL, rail_colour(colour));
             let border = if draft.colour == pick {
                 Some(Token::Text)
             } else if response.hovered() {
@@ -985,10 +985,9 @@ fn target_picker(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, draft: &mut SoftKey,
     }
 }
 
-/// A scroll list of at most six rows for one step of the target picker:
-/// six touch-size rows in touch mode.
+/// A scroll list of at most six rows for one step of the target picker.
 fn target_rows(ui: &mut Ui, salt: &str, add: &mut dyn FnMut(&mut Ui)) {
-    let row = crate::theme::Density::of(ui.ctx()).row().max(LINE);
+    let row = ROW.max(LINE);
     egui::ScrollArea::vertical()
         .id_salt(("soft-key-target", salt))
         .min_scrolled_height(row * 6.0)
@@ -1146,7 +1145,6 @@ mod tests {
         };
         let painted = |allowed: &dyn Fn(&MidiAction) -> bool| {
             let ctx = egui::Context::default();
-            crate::theme::Density::Mouse.install(&ctx);
             let output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 control_rows(ui, &show, (None, true, None), &|_| String::new(), allowed);
             });

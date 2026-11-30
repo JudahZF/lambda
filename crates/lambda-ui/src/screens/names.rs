@@ -46,7 +46,7 @@ use crate::theme::widgets::{
     ChipTone, chip_at, chip_width, dashed_rect, dot, drop_target, galley, horizontal_meter,
     paint_text,
 };
-use crate::theme::{CHIP, DOT, Density, HAIRLINE, Role, Token, radius, space};
+use crate::theme::{CHIP, DOT, HAIRLINE, Role, Token, least, radius, space};
 
 /// Draws the name bar into the bottom panel.
 pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
@@ -63,11 +63,11 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
         Pos2::new(full.left() + space::S12, full.top() + space::S6),
         Pos2::new(full.right() - space::S12, full.bottom() - space::S10),
     );
-    let mut layout = mixer::layout(row, show, cx.view, Density::of(ui.ctx()));
+    let mut layout = mixer::layout(row, show, cx.view);
     // The name bar draws first in the frame: the mixer and the soft key bar
     // then show the page too.
     if mixer::follow_selection(show, cx.view, &layout) {
-        layout = mixer::layout(row, show, cx.view, Density::of(ui.ctx()));
+        layout = mixer::layout(row, show, cx.view);
     }
     if let (Some(x), Some(main)) = (layout.divider(), layout.main) {
         ui.painter()
@@ -509,8 +509,7 @@ fn tile_at(
 }
 
 /// The Mix chip of `strip`'s tile in `rect`, at the right of the second
-/// line: a click makes the strip the active mix. In touch mode the chip
-/// takes a finger around it, high enough that the finger's area stays in
+/// line: a click makes the strip the active mix. The chip takes a finger around it, high enough that the finger's area stays in
 /// the tile. Returns the x where the rest of the line ends.
 fn mix_chip(
     ui: &Ui,
@@ -539,10 +538,10 @@ fn mix_chip(
 }
 
 /// Where a tile's clickable chip with `text` sits: at the right of the
-/// tile's second line, its finger area (touch mode) inside the tile.
+/// tile's second line, its finger area inside the tile.
 fn tile_chip(ui: &Ui, rect: Rect, text: &str) -> Rect {
     let width = chip_width(ui, text);
-    let lift = (Density::of(ui.ctx()).least(Vec2::splat(CHIP)).y - CHIP) / 2.0;
+    let lift = (least(Vec2::splat(CHIP)).y - CHIP) / 2.0;
     let top = (rect.bottom() - space::S6 - CHIP).min(rect.bottom() - lift - CHIP);
     Rect::from_min_size(
         Pos2::new(rect.right() - space::S8 - width, top),

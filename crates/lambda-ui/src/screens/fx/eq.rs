@@ -45,7 +45,7 @@ use crate::theme::hardware::text_width;
 use crate::theme::rotary::wheel_notches;
 use crate::theme::value_box;
 use crate::theme::widgets::paint_text;
-use crate::theme::{Role, Token, space};
+use crate::theme::{ROW, Role, Token, space};
 
 /// The number of points of a cached curve, evenly spaced on the frequency
 /// axis.
@@ -257,10 +257,7 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
     };
     // The graph keeps at least this much; the blocks take more columns
     // (or the face less height) to leave it.
-    let least = match crate::theme::Density::of(ui.ctx()) {
-        crate::theme::Density::Mouse => 200.0,
-        crate::theme::Density::Touch => 160.0,
-    };
+    let least = 160.0;
     let room = ui.available_height();
     let mut layout = blocks::layout(ui, &blocks, width, room - least - ROW_GAP);
     // Bands that do not fit over a graph of most of its least (twelve
@@ -277,7 +274,7 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
         None => blocks,
     };
     let under = if console {
-        face::console_height(ui, width, room - least - ROW_GAP)
+        face::console_height(width, room - least - ROW_GAP)
     } else {
         layout.height
     };
@@ -374,7 +371,7 @@ fn bank_of(ui: &Ui, blocks: &[Block], selected: usize, (width, most): (f32, f32)
 /// band of its bank, so the bank follows the selection (a node's too).
 fn bank_switch(ui: &Ui, fx: FxId, bank: &Bank, (rect, count): (Rect, usize)) {
     let banks = count.div_ceil(bank.per.max(1));
-    let row = crate::theme::Density::of(ui.ctx()).row();
+    let row = ROW;
     #[allow(clippy::cast_precision_loss, reason = "a few banks")]
     let pitch = (rect.height() / banks.max(1) as f32).min(row + space::S4);
     for index in 0..banks {
@@ -908,7 +905,7 @@ impl BandHandle<'_> {
             Sense::click()
         };
         let response = ui.interact(
-            handle_area(ui, center, Vec2::splat(HANDLE * 2.0 + 4.0), centers),
+            handle_area(center, Vec2::splat(HANDLE * 2.0 + 4.0), centers),
             Id::new(("fx-eq-handle", fx.id, self.index)),
             sense,
         );

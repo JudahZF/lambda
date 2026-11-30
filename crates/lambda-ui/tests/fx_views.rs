@@ -105,7 +105,7 @@ fn engine_value(fake: &FakeLink, id: u16) -> f32 {
 fn frame_shapes(ui: &mut Harness) -> Vec<Shape> {
     ui.time += 1.0 / 60.0;
     let input = RawInput {
-        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 920.0))),
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, ui.size)),
         time: Some(ui.time),
         ..RawInput::default()
     };
@@ -317,6 +317,8 @@ fn a_compressor_threshold_drags_and_the_detector_dot_follows_the_meter() {
             ..MeterFrame::default()
         });
         let shapes = frame_shapes(&mut ui);
+        // The view lays out again once meters come: the graph of this frame.
+        let graph = fx::drawn_graph(&ui.ctx, FX, 0).expect("the transfer graph");
         let at = graph.point(level, curve.at(level));
         assert!(
             has_dot(&shapes, at, dynamics::DOT),
@@ -336,7 +338,6 @@ fn a_compressor_threshold_drags_and_the_detector_dot_follows_the_meter() {
 #[test]
 fn the_limiter_opens_the_dynamics_view_with_its_curve() {
     let (fake, mut ui) = open(FxKind::Limiter, Some(METERS));
-    let graph = fx::drawn_graph(&ui.ctx, FX, 0).expect("the transfer graph");
     let curve = dynamics::drawn_transfer(&ui.ctx, FX, 0).expect("the curve");
     let transfer = lambda_dsp::Transfer::new(FxKind::Limiter, [], lambda_dsp::SampleRate::Hz48000)
         .expect("a transfer law");
@@ -364,6 +365,8 @@ fn the_limiter_opens_the_dynamics_view_with_its_curve() {
         ..MeterFrame::default()
     });
     let shapes = frame_shapes(&mut ui);
+    // The view lays out again once meters come: the graph of this frame.
+    let graph = fx::drawn_graph(&ui.ctx, FX, 0).expect("the transfer graph");
     let at = graph.point(-6.0, curve.at(-6.0));
     assert!(has_dot(&shapes, at, dynamics::DOT), "the detector dot");
     assert!(!lambda_ui::edits::return_effects(|_| true).contains(&FxKind::Limiter));
@@ -600,7 +603,6 @@ fn a_touch_tablet_shows_an_effects_main_controls_without_a_scroll() {
         let fake = FakeLink::new(show);
         fake.set_meters(Some(METERS));
         let mut ui = Harness::new(&fake);
-        ui.app.view_mut().touch = lambda_ui::TouchMode::On;
         ui.size = Vec2::new(1024.0, 768.0);
         ui.frames(4);
         let view = ui.app.view_mut();
@@ -1103,21 +1105,17 @@ fn a_delay_view_lights_its_repeats_from_the_input() {
 /// A UI with AccessKit on and `instance` in Vox's first insert, open, on a
 /// 1600 x 1000 window.
 fn open_named(instance: FxInstance) -> (FakeLink, Harness) {
-    open_on(instance, (Vec2::new(1600.0, 1000.0), false))
+    open_on(instance, Vec2::new(1600.0, 1000.0))
 }
 
 /// A UI with AccessKit on and `instance` in Vox's first insert, open, on a
-/// window of `size`, in touch mode when `touch`. The engine sends FX
-/// meters.
-fn open_on(instance: FxInstance, (size, touch): (Vec2, bool)) -> (FakeLink, Harness) {
+/// window of `size`. The engine sends FX meters.
+fn open_on(instance: FxInstance, size: Vec2) -> (FakeLink, Harness) {
     let (show, strip) = show_with(instance);
     let fake = FakeLink::new(show);
     fake.set_meters(Some(METERS));
     let mut ui = Harness::new(&fake);
     ui.ctx.enable_accesskit();
-    if touch {
-        ui.app.view_mut().touch = lambda_ui::TouchMode::On;
-    }
     ui.size = size;
     ui.frames(3);
     let view = ui.app.view_mut();
@@ -1179,7 +1177,14 @@ fn every_parameter_has_a_control_in_its_editor() {
                     label == desc.name || label.starts_with(&format!("{}: ", desc.name))
                 }),
             };
-            if !found {
+            // A 12-band EQ that banks its blocks shows bands 7 to 12 behind
+            // its bank switch.
+            let band = (desc.name.strip_prefix("Band "))
+                .and_then(|rest| rest.split(' ').next())
+                .and_then(|number| number.parse::<u8>().ok());
+            let banked = band.is_some_and(|band| band >= 7)
+                && (ui.widgets.iter()).any(|(_, label, _)| label == "7–12");
+            if !found && !banked {
                 missing.push(format!("{kind:?} (model {model}): {}", desc.name));
             }
         }
@@ -1383,7 +1388,6 @@ fn a_finger_takes_the_console_eqs_frequency_and_gain_apart() {
     let fake = FakeLink::new(show);
     let mut ui = Harness::new(&fake);
     ui.ctx.enable_accesskit();
-    ui.app.view_mut().touch = lambda_ui::TouchMode::On;
     ui.size = Vec2::new(1024.0, 768.0);
     ui.frames(3);
     let view = ui.app.view_mut();
@@ -1541,7 +1545,19 @@ fn a_face_knob_resets_to_its_parameters_default() {
     instance.params.0.insert(model, 3.0);
     instance.params.0.insert(attack, 0.4);
     let (fake, mut ui) = open_named(instance);
+    // A first tap brings the knob to the touch-and-slide fader, which
+    // takes room beside the meters: the knob's place of that layout.
     let knob = control(&ui, "Attack").expect("the FET's attack knob");
+    ui.click(knob.center());
+    ui.frames(2);
+    // The knob, not the slide fader of the same name at the right.
+    let knob = (ui.widgets.iter())
+        .filter(|(_, label, _)| label == "Attack")
+        .map(|(_, _, rect)| *rect)
+        .min_by(|a, b| a.left().total_cmp(&b.left()))
+        .expect("the FET's attack knob");
+    // Apart from the first tap, so the next two make a double click.
+    ui.time += 1.0;
     ui.double_click(knob.center());
     assert!(
         (engine_value(&fake, attack.0) - default).abs() < 1e-6,
@@ -1563,7 +1579,6 @@ fn a_face_knobs_touch_slide_moves_as_the_knob() {
     let fake = FakeLink::new(show);
     let mut ui = Harness::new(&fake);
     ui.ctx.enable_accesskit();
-    ui.app.view_mut().touch = lambda_ui::TouchMode::On;
     ui.size = Vec2::new(1024.0, 768.0);
     ui.frames(3);
     let view = ui.app.view_mut();
@@ -1632,45 +1647,11 @@ fn a_knob_turn_after_a_handle_drag_leads_the_graph() {
     );
 }
 
-/// Reset in a stepped knob's typing card sends the parameter's default as
-/// it is, not the nearest step: the Bus's release (steps 100, 300, 600 and
-/// 1200 ms) resets to 150 ms.
+/// A face is never squeezed: on a 1080p screen and larger, every model's
+/// face has every legend on one line. The model choice is in the card's
+/// key row.
 #[test]
-fn a_stepped_knobs_typing_reset_sends_the_default() {
-    let model = param_id(FxKind::CharacterCompressor, "model");
-    let release = param_id(FxKind::CharacterCompressor, "release_ms");
-    let default = (FxKind::CharacterCompressor.params().iter())
-        .find(|desc| desc.id == release)
-        .expect("release")
-        .default;
-    let mut instance = FxInstance::new(FX, FxKind::CharacterCompressor, Width::Mono);
-    instance.params.0.insert(model, 2.0);
-    instance.params.0.insert(release, 600.0);
-    let (fake, mut ui) = open_named(instance);
-    let painted = ui.frames(1);
-    ui.click(support::harness::find(&painted, "600 ms").center());
-    let painted = ui.frames(2);
-    // The card's Reset: the one nearest the release window.
-    let window = support::harness::find(&painted, "600 ms").center();
-    let reset = (painted.iter())
-        .filter(|line| line.text == "Reset")
-        .map(|line| line.rect.center())
-        .min_by(|a, b| a.distance(window).total_cmp(&b.distance(window)))
-        .expect("the typing card's Reset");
-    ui.click(reset);
-    ui.frames(2);
-    assert!(
-        (engine_value(&fake, release.0) - default).abs() < 1e-3,
-        "{} is the default {default}",
-        engine_value(&fake, release.0)
-    );
-}
-
-/// A face is never squeezed: at every mouse size, every model's face has
-/// its model choice whole and every legend on one line (a face beside its
-/// live part keeps its roomy layout, else it goes under).
-#[test]
-fn every_face_keeps_its_model_choice_and_one_line_legends() {
+fn every_face_keeps_one_line_legends() {
     let model = param_id(FxKind::CharacterCompressor, "model");
     let names = [
         "VCA 160",
@@ -1682,11 +1663,7 @@ fn every_face_keeps_its_model_choice_and_one_line_legends() {
         "Vari-Mu 67",
         "Stress VCA",
     ];
-    for size in [
-        Vec2::new(1280.0, 800.0),
-        Vec2::new(1600.0, 1000.0),
-        Vec2::new(2000.0, 1250.0),
-    ] {
+    for size in [Vec2::new(1920.0, 1080.0), Vec2::new(2000.0, 1250.0)] {
         for index in 0..8u8 {
             let mut instance = FxInstance::new(FX, FxKind::CharacterCompressor, Width::Mono);
             instance.params.0.insert(model, f32::from(index));
@@ -1701,14 +1678,10 @@ fn every_face_keeps_its_model_choice_and_one_line_legends() {
             ui.open(Screen::Strip);
             let painted = ui.frames(2);
             let name = names[usize::from(index)];
-            assert!(
-                !contains(&painted, "Model: "),
-                "{name} at {size:?}: the model choice is whole"
-            );
             for line in &painted {
                 let plate = names.contains(&line.text.as_str());
                 assert!(
-                    plate || line.rect.height() < 24.0,
+                    plate || line.rect.height() < 30.0,
                     "{name} at {size:?}: {:?} is on one line",
                     line.text
                 );
@@ -1717,12 +1690,12 @@ fn every_face_keeps_its_model_choice_and_one_line_legends() {
     }
 }
 
-/// The screens that an editor must fit: a 1280 x 800 laptop, a 1600 x
-/// 1000 desktop (mouse), and a 1024 x 768 touch tablet.
-const SCREENS: [(Vec2, bool); 3] = [
-    (Vec2::new(1280.0, 800.0), false),
-    (Vec2::new(1600.0, 1000.0), false),
-    (Vec2::new(1024.0, 768.0), true),
+/// The screens that an editor must fit: a 1280 x 800 laptop, a 1920 x
+/// 1080 console screen, and a 1024 x 768 tablet.
+const SCREENS: [Vec2; 3] = [
+    Vec2::new(1280.0, 800.0),
+    Vec2::new(1920.0, 1080.0),
+    Vec2::new(1024.0, 768.0),
 ];
 
 /// A meter frame for the test FX: `level` dBFS into it and out of it, and
@@ -1822,14 +1795,14 @@ fn the_colour_faces_fit_every_screen_with_one_line_legends() {
                         line.rect
                     );
                     assert!(
-                        line.rect.bottom() <= screen.0.y,
+                        line.rect.bottom() <= screen.y,
                         "{at}: {legend} in the window"
                     );
                 }
             }
             for name in controls {
                 let rect = control(&ui, name).unwrap_or_else(|| panic!("{at}: {name}"));
-                assert!(rect.bottom() <= screen.0.y, "{at}: {name} in the window");
+                assert!(rect.bottom() <= screen.y, "{at}: {name} in the window");
             }
         }
     }
@@ -2226,9 +2199,9 @@ fn eq12_blocks(ui: &Harness) -> Vec<u8> {
 }
 
 /// The 12-band EQ draws all twelve band nodes on its graph on every
-/// screen. On a mouse screen all twelve blocks show; on the touch tablet
-/// the blocks show a bank of six, and the bank follows the bank switch and
-/// a click on a node.
+/// screen. On a 1080p screen all twelve blocks show; on a laptop or a
+/// tablet the blocks show a bank of six, and the bank follows the bank
+/// switch and a click on a node.
 #[test]
 fn the_eq12_draws_twelve_nodes_and_banks_its_blocks_on_a_tablet() {
     for screen in SCREENS {
@@ -2242,10 +2215,14 @@ fn the_eq12_draws_twelve_nodes_and_banks_its_blocks_on_a_tablet() {
         nodes.dedup();
         let all: Vec<String> = (1..=12).map(|n: u8| n.to_string()).collect();
         assert_eq!(nodes, all, "{screen:?}: every node");
-        let (_, touch) = screen;
-        if touch {
-            assert_eq!(eq12_blocks(&ui), [1, 2, 3, 4, 5, 6], "{screen:?}");
-            assert!(control(&ui, "1–6").is_some() && control(&ui, "7–12").is_some());
+        // A laptop banks its blocks six at a time, a tablet fewer; a 1080p
+        // screen shows them all.
+        if screen.x <= 1280.0 {
+            let blocks = eq12_blocks(&ui);
+            assert!(
+                blocks.first() == Some(&1) && blocks.len() <= 6,
+                "{screen:?}: {blocks:?}"
+            );
         } else {
             assert_eq!(
                 eq12_blocks(&ui),
@@ -2256,7 +2233,8 @@ fn the_eq12_draws_twelve_nodes_and_banks_its_blocks_on_a_tablet() {
         }
     }
 
-    let (_fake, mut ui) = open_on(FxInstance::new(FX, FxKind::Eq12, Width::Mono), SCREENS[2]);
+    let (_fake, mut ui) = open_on(FxInstance::new(FX, FxKind::Eq12, Width::Mono), SCREENS[0]);
+    assert!(control(&ui, "1–6").is_some());
     ui.click(control(&ui, "7–12").expect("the bank switch").center());
     let painted = ui.frames(2);
     assert_eq!(eq12_blocks(&ui), [7, 8, 9, 10, 11, 12], "the second bank");

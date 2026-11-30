@@ -4,7 +4,7 @@
 //! network audio. Control: the MIDI map, MIDI ports, the control surface,
 //! OSC and the object renderers. Engine: the engine settings and costs,
 //! plug-ins, the Windows plug-in VM, the session and the engine's status.
-//! Clients: this client's touch mode, display scale and surface lock, and
+//! Clients: this client's display scale and surface lock, and
 //! the remote clients.
 //!
 //! The show name, the clock source, the rate, the MIDI map and OSC are part
@@ -67,14 +67,14 @@ use crate::screens::patch::{backend_kind, clock_identity, ptp_state};
 use crate::theme::widgets::{
     action, cell, list_row, note, number, section, text, text_field, toggle, two_step,
 };
-use crate::theme::{LINE, Role, Token, space};
+use crate::theme::{DisplayScale, LINE, ROW, Role, Token, space};
 
 /// The width of a status row and of a narrow form.
 const COLUMN: f32 = 320.0;
 /// The narrowest column of a section: a MIDI binding row fits.
 const NARROWEST: f32 = 420.0;
 /// The width of a label in a status row.
-const LABEL: f32 = 128.0;
+const LABEL: f32 = 168.0;
 /// The width of a load bar.
 const BAR: f32 = 96.0;
 /// A load at or above this share of its budget shows as a warning.
@@ -593,7 +593,7 @@ pub enum Section {
     /// The engine settings and costs, plug-ins, the plug-in VM, the
     /// session, then the engine's status.
     Engine,
-    /// This client's touch mode, display scale and surface lock, then the
+    /// This client's display scale and surface lock, then the
     /// remote clients.
     Clients,
 }
@@ -634,10 +634,7 @@ impl Section {
                 &[Part::Plugins, Part::Vm],
                 &[Part::Status],
             ],
-            Self::Clients => &[
-                &[Part::TouchMode, Part::DisplayScale, Part::SurfaceLock],
-                &[Part::Remote],
-            ],
+            Self::Clients => &[&[Part::DisplayScale, Part::SurfaceLock], &[Part::Remote]],
         }
     }
 }
@@ -662,7 +659,6 @@ enum Part {
     Plugins,
     Vm,
     Status,
-    TouchMode,
     DisplayScale,
     SurfaceLock,
     Remote,
@@ -688,51 +684,96 @@ fn draw(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, part: Part) {
         Part::Plugins => host::plugins(ui, cx, show),
         Part::Vm => vm(ui, cx),
         Part::Status => engine_status(ui, cx, show),
-        Part::TouchMode => touch_mode(ui, cx),
         Part::DisplayScale => display_scale(ui, cx),
         Part::SurfaceLock => crate::screens::access::lock_section(ui, &mut cx.view.surface),
         Part::Remote => remote::list(ui, cx, show),
     }
 }
 
-/// Touch mode for this client (`docs/ui-design.md` §2): Auto (on from the
-/// first touch), On or Off. The program around the app keeps the choice.
-fn touch_mode(ui: &mut Ui, cx: &mut Cx<'_>) {
-    use crate::theme::TouchMode;
-    section(ui, "Touch mode");
-    let labels = TouchMode::ALL.map(TouchMode::word);
-    let at = TouchMode::ALL
-        .iter()
-        .position(|mode| *mode == cx.view.touch);
-    if let Some(index) = crate::theme::widgets::choice(ui, &labels, at, true) {
-        cx.view.touch = TouchMode::ALL[index];
-    }
-    let now = if cx.view.touch.density(cx.view.touched) == crate::theme::Density::Touch {
-        "Touch sizes: every control of a show is at least 40 px, and the mixer has fewer, wider columns."
-    } else {
-        "Mouse sizes. Auto turns touch sizes on at the first touch."
-    };
-    note(ui, now, Token::Dim);
-}
-
 /// The display scale of this client (`docs/ui-design.md` §2.1): the whole
-/// UI, text and controls, larger. The program around the app keeps the
+/// UI, text and controls, larger or smaller. Only the steps that leave
+/// [`DisplayScale::LEAST_WIDTH`] of the window show. A change asks "Keep
+/// this size?" ([`scale_prompt`]). The program around the app keeps the
 /// choice.
 fn display_scale(ui: &mut Ui, cx: &mut Cx<'_>) {
-    use crate::theme::DisplayScale;
     section(ui, "Display scale");
-    let labels = DisplayScale::ALL.map(DisplayScale::word);
-    let at = DisplayScale::ALL
-        .iter()
-        .position(|scale| *scale == cx.view.scale);
+    // The window's width at a scale of 100 %.
+    let pixels = ui.ctx().content_rect().width() * ui.ctx().zoom_factor();
+    let steps: Vec<DisplayScale> = (DisplayScale::ALL.into_iter())
+        .filter(|scale| scale.fits(pixels) || *scale == cx.view.scale)
+        .collect();
+    let labels: Vec<&str> = steps.iter().map(|scale| scale.word()).collect();
+    let at = steps.iter().position(|scale| *scale == cx.view.scale);
     if let Some(index) = crate::theme::widgets::choice(ui, &labels, at, true) {
-        cx.view.scale = DisplayScale::ALL[index];
+        let before = cx
+            .view
+            .scale_trial
+            .map_or(cx.view.scale, |(before, _)| before);
+        cx.view.scale = steps[index];
+        cx.view.scale_trial = (steps[index] != before).then_some((before, cx.now));
     }
     note(
         ui,
-        "Makes the text and every control larger on this screen.",
+        "Makes the text and every control larger or smaller on this screen.",
         Token::Dim,
     );
+}
+
+/// The time that the "Keep this size?" prompt waits before it goes back to
+/// the scale before the change, in seconds.
+const SCALE_TRIAL: f64 = 10.0;
+
+/// "Keep this size?" after a change of the display scale, with Keep and Go
+/// back. With no answer in [`SCALE_TRIAL`] seconds, or on Esc, it goes
+/// back to the scale before the change.
+pub fn scale_prompt(ctx: &egui::Context, cx: &mut Cx<'_>) {
+    let Some((before, since)) = cx.view.scale_trial else {
+        return;
+    };
+    let left = SCALE_TRIAL - (cx.now - since);
+    if left <= 0.0 {
+        cx.view.scale = before;
+        cx.view.scale_trial = None;
+        return;
+    }
+    let id = egui::Id::new("scale-prompt");
+    let (answer, escape) = crate::theme::widgets::modal(ctx, id, 360.0, |ui| {
+        crate::theme::widgets::popover_title(ui, "Keep this size?", cx.view.scale.word());
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a few seconds"
+        )]
+        let seconds = left.ceil() as u32;
+        note(
+            ui,
+            &format!("Goes back to {} in {seconds} s.", before.word()),
+            Token::Dim,
+        );
+        ui.horizontal(|ui| {
+            use crate::theme::widgets::{ButtonKind, button};
+            if button(ui, "Keep", ButtonKind::Primary, true).clicked() {
+                Some(true)
+            } else if button(ui, "Go back", ButtonKind::Outline, true).clicked() {
+                Some(false)
+            } else {
+                None
+            }
+        })
+        .inner
+    });
+    match answer {
+        Some(true) => cx.view.scale_trial = None,
+        Some(false) => {
+            cx.view.scale = before;
+            cx.view.scale_trial = None;
+        }
+        None if escape => {
+            cx.view.scale = before;
+            cx.view.scale_trial = None;
+        }
+        None => ctx.request_repaint_after(std::time::Duration::from_millis(250)),
+    }
 }
 
 /// Binds the MIDI message that came while learn waits.
@@ -2181,7 +2222,7 @@ fn new_binding(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     ui.add_space(space::S8);
     egui::ScrollArea::vertical()
         .id_salt("midi-targets")
-        .max_height(LINE * 8.0)
+        .max_height(ROW * 5.0)
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             match form.control {
@@ -2326,7 +2367,7 @@ fn param_picker(
     ui.add_space(space::S8);
     egui::ScrollArea::vertical()
         .id_salt("midi-params")
-        .max_height(LINE * 8.0)
+        .max_height(ROW * 5.0)
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for &target in targets {

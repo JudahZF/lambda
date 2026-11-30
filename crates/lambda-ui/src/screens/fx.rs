@@ -29,9 +29,9 @@
 //! Bypass, Disable, Library (presets) and Remove, which needs a second
 //! click; a kind that takes a side-chain key adds its Key source and
 //! Listen, the Delay its Tap button ([`tap_button`]), a plug-in its meters. A control or a handle sends the
-//! same parameter set; a drag in progress shows over the show's value. In
-//! touch mode the control touched last comes to a tall touch-and-slide
-//! fader beside the meters ([`rotary::slide`]).
+//! same parameter set; a drag in progress shows over the show's value. The
+//! control touched last comes to a tall touch-and-slide fader beside the
+//! meters ([`rotary::slide`]).
 //!
 //! While a view shows, it asks the mirror for the detail meters of its
 //! instance and, for the EQ views, the spectrum of its strip after the
@@ -73,7 +73,7 @@ use crate::theme::widgets::{
     action, galley, horizontal_meter, paint_text, reduction_bar, reduction_meter, toggle, two_step,
     vertical_meter,
 };
-use crate::theme::{Density, LINE, Role, Token, space};
+use crate::theme::{LINE, ROW, Role, Token, space};
 
 /// The bar width of a plug-in's meter in its title row.
 const PLUGIN_METER: f32 = 56.0;
@@ -97,6 +97,8 @@ pub const STACK: f32 = 520.0;
 /// parameter. When the engine does not run the kind (not `running`), the
 /// controls are read-only.
 pub(super) fn body(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, running: bool) {
+    // The views lay out their parts to the pixel, with their own gaps.
+    ui.spacing_mut().item_spacing.y = 0.0;
     let editable = cx.online && running;
     if !running {
         // A placeholder: its blocks, read-only; the engine sends nothing.
@@ -204,11 +206,7 @@ pub(super) fn header(
         // On a phone the row would take three lines: Library and Remove are
         // in the insert's menu there.
         let phone = ui.max_rect().width() < STACK;
-        let gap = if Density::of(ui.ctx()) == Density::Touch {
-            space::S8
-        } else {
-            space::S16
-        };
+        let gap = space::S8;
         if !phone {
             ui.add_space(gap);
             let slot = cx.mirror.show().and_then(|show| {
@@ -255,9 +253,9 @@ pub(super) fn header(
             ui.add_space(gap);
             tap_button(ui, cx, fx, editable);
         }
-        // On a touch screen the face's model picker is here, so the face
-        // keeps its height for its live part.
-        if fx.kind == FxKind::CharacterCompressor && Density::of(ui.ctx()) == Density::Touch {
+        // The face's model picker is here, so the face keeps its height for
+        // its live part.
+        if fx.kind == FxKind::CharacterCompressor {
             ui.add_space(gap);
             face::model_picker(ui, cx, fx, editable);
         }
@@ -357,7 +355,7 @@ fn analyser_on(ui: &Ui, fx: &FxInstance) -> bool {
 /// its right and its whole name on hover.
 fn plugin_meters(ui: &mut Ui, cx: &Cx<'_>, fx: &FxInstance) {
     let levels = levels(cx, fx);
-    let height = Density::of(ui.ctx()).row();
+    let height = ROW;
     let meter = |ui: &mut Ui, name: &str, whole: &str, reading: String| {
         let size = Vec2::new(
             galley(ui, name, Role::Label, Token::Dim, f32::INFINITY)
@@ -449,8 +447,7 @@ fn level_text(db: f32) -> String {
 }
 
 /// The width of the meter column of `fx` ([`meter_column`]): the meters,
-/// and in touch mode, once a control was touched, the touch-and-slide
-/// fader.
+/// and, once a control was touched, the touch-and-slide fader.
 fn meter_width(ui: &Ui, fx: &FxInstance) -> f32 {
     let meters = if fx.kind.reports_gain_reduction() {
         METER * 3.0
@@ -491,12 +488,9 @@ fn touch(ui: &Ui, fx: FxId, touched: Touched) {
     ui.data_mut(|data| data.insert_temp(touched_id(fx), touched));
 }
 
-/// The continuous control of `fx` that a finger touched last, in touch
-/// mode, and how its knob reads it: the touch-and-slide fader moves it.
+/// The continuous control of `fx` that a finger touched last, and how its
+/// knob reads it: the touch-and-slide fader moves it.
 fn touched_control(ui: &Ui, fx: &FxInstance) -> Option<(&'static ParamDesc, Option<FaceTouch>)> {
-    if Density::of(ui.ctx()) != Density::Touch {
-        return None;
-    }
     let touched = ui.data(|data| data.get_temp::<Touched>(touched_id(fx.id)))?;
     let model = (fx.kind.params().iter())
         .find(|desc| desc.key == "model")

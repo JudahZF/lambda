@@ -7,14 +7,13 @@
 //! under the bank. The band faders stay faders: that is what a graphic EQ
 //! is.
 //!
-//! The bank fills the width with bands from [`MIN_BAND`] (a finger's width
-//! in touch mode) to [`MAX_BAND`] wide, and the height that the block
+//! The bank fills the width with bands from a finger's width to
+//! [`MAX_BAND`] wide, and the height that the block
 //! leaves; where the bands do not fit, it scrolls across. A fader reads as
 //! a fader at every value: a track, and a thumb with a line across it,
 //! painted over the curve. It acts as the editors' value boxes do: a drag
 //! up and down (Shift: finely), the wheel, a double click (or Ctrl-click)
-//! resets it, and with the focus the arrow keys step it; in touch mode a
-//! touch brings it to the touch-and-slide fader. Its accessible name is its
+//! resets it, and with the focus the arrow keys step it; a touch brings it to the touch-and-slide fader. Its accessible name is its
 //! parameter's, its value the number and the reading. A band's gain is its
 //! group's dB parameter, ±12 dB (`spec/dsp/graphic_eq.md`).
 
@@ -32,11 +31,8 @@ use crate::theme::hardware::text_width;
 use crate::theme::knob::key_step;
 use crate::theme::rotary::wheel_notches;
 use crate::theme::widgets::{action_width, choice, focus_outline, paint_text, two_step};
-use crate::theme::{Density, LINE, Role, TOUCH, Token, radius, space};
+use crate::theme::{CONTROL, LINE, ROW, Role, TARGET, Token, least, radius, space};
 
-/// The narrowest band before the bank scrolls, with a mouse, and the
-/// widest.
-const MIN_BAND: f32 = 18.0;
 const MAX_BAND: f32 = 64.0;
 /// The lowest bank of faders.
 const LEAST: f32 = 140.0;
@@ -89,10 +85,7 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
     let gains: Vec<&ParamDesc> = (0..count)
         .filter_map(|band| Band::of(fx.kind, band, count).gain)
         .collect();
-    let least_band = match Density::of(ui.ctx()) {
-        Density::Mouse => MIN_BAND,
-        Density::Touch => TOUCH,
-    };
+    let least_band = TARGET;
     // The curve choice stands beside Flat where the row holds both; else
     // it is in the Output block.
     let flat_label = "Confirm flat: all bands to 0 dB";
@@ -116,7 +109,7 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
     let blocks = vec![Block::section("Output", cells)];
     let mut top = |ui: &mut Ui, cx: &mut Cx<'_>, rect: Rect| {
         // Flat over the bank, at its left.
-        let row = Density::of(ui.ctx()).control();
+        let row = CONTROL;
         let flat_rect = Rect::from_min_size(rect.min, Vec2::new(action_width(ui, flat_label), row));
         let mut child = ui.new_child(
             egui::UiBuilder::new()
@@ -258,16 +251,13 @@ pub(super) fn view(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool
 
 /// The width of a [`choice`] of `labels` in one row.
 fn choice_width(ui: &Ui, labels: &[&str]) -> f32 {
-    let density = Density::of(ui.ctx());
     (labels.iter())
         .map(|label| {
             let text =
                 crate::theme::widgets::galley(ui, *label, Role::Body, Token::Text, f32::INFINITY)
                     .size()
                     .x;
-            density
-                .least(Vec2::new(text + space::S10 * 2.0, density.row()))
-                .x
+            least(Vec2::new(text + space::S10 * 2.0, ROW)).x
         })
         .sum()
 }
@@ -428,9 +418,7 @@ impl Bank<'_> {
         if !self.editable {
             return;
         }
-        if (response.drag_started() || response.clicked())
-            && Density::of(ui.ctx()) == Density::Touch
-        {
+        if response.drag_started() || response.clicked() {
             super::touch(
                 ui,
                 fx.id,

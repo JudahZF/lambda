@@ -49,36 +49,36 @@ use crate::theme::widgets::{
     paint_state, paint_text, segmented, slider, text, text_field, toggle, toggle_at, two_step,
     vertical_meter,
 };
-use crate::theme::{DOT, Density, HAIRLINE, LINE, ROW, Role, Token, radius, shadow, space};
+use crate::theme::{CONTROL, DOT, HAIRLINE, LINE, ROW, Role, Token, least, radius, shadow, space};
 
 /// The width of the mix column at the right.
 const MIX: f32 = 150.0;
 /// The width of the mix column on a page narrower than [`WIDE_PAGE`] (a
 /// tablet), so the card keeps its room.
-const NARROW_SIDE: f32 = 112.0;
+const NARROW_SIDE: f32 = 132.0;
 /// From this page width the mix column is [`MIX`] wide.
 const WIDE_PAGE: f32 = 1200.0;
 /// From this page width the pinned main strip's column shows beside the
 /// mix column ([`pinned_column`]); narrower, the card keeps the room.
 const PINNED_PAGE: f32 = 1440.0;
 /// The height of a block.
-const BLOCK: f32 = 80.0;
+const BLOCK: f32 = 112.0;
 /// Under this height an insert block is compact: two rows.
-const FULL_BLOCK: f32 = 72.0;
-/// The least height of an insert block with an FX in the column.
-const LEAST_BLOCK: f32 = 52.0;
-/// The height of an empty insert in the column, with a mouse.
-const THIN_BLOCK: f32 = 30.0;
-/// The least height of the input block in the column.
-const INPUT_BLOCK: f32 = 60.0;
+const FULL_BLOCK: f32 = 100.0;
+/// The least height of an insert block with an FX in the column: its menu
+/// button and its IN button, each a row high, one over the other.
+const LEAST_BLOCK: f32 = 100.0;
+/// The least height of the input block in the column: its three rows and
+/// its meter.
+const INPUT_BLOCK: f32 = 104.0;
 /// Under this page height the blocks stand in a column, so an effect
 /// editor keeps its room and does not scroll.
-const TALL_PAGE: f32 = 900.0;
+const TALL_PAGE: f32 = 1200.0;
 /// The least width of an insert block in one row; narrower, they take two
 /// rows.
-const MIN_BLOCK: f32 = 72.0;
+const MIN_BLOCK: f32 = 100.0;
 /// The widest an insert block gets when few show.
-const MAX_BLOCK: f32 = 180.0;
+const MAX_BLOCK: f32 = 220.0;
 /// The least page width with the mix column beside the chain and the
 /// card; under it the page stacks ([`page`]).
 const STACK_UNDER: f32 = 744.0;
@@ -217,7 +217,7 @@ fn page(
     area: Rect,
     stacked: bool,
 ) {
-    let height = crate::theme::Density::of(ui.ctx()).control();
+    let height = CONTROL;
     let header = Rect::from_min_size(area.min, Vec2::new(area.width(), height));
     header_row(ui, cx, show, strip, header);
     let top = reasons(
@@ -323,16 +323,15 @@ fn pinned_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, pinned: StripRef, re
             .max_rect(inner)
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
-    body.spacing_mut().item_spacing = Vec2::new(space::S4, space::S6);
+    body.spacing_mut().item_spacing = Vec2::splat(space::S4);
     let name = format!("{} {}", strip_label(show, pinned), view.name);
     text(&mut body, &name, Role::Body, Token::Text);
     let place = crate::screens::strip::MixPlace {
         card: rect,
         inner,
         id,
-        mixer: false,
     };
-    crate::screens::strip::mix_part(&mut body, cx, show, &view, &place, false);
+    crate::screens::strip::mix_part(&mut body, cx, show, &view, &place);
 }
 
 /// How the blocks stand: in rows across the top, or in one column at the
@@ -378,7 +377,7 @@ fn mix_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, rect: 
             .max_rect(inner)
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
-    body.spacing_mut().item_spacing = Vec2::new(space::S4, space::S6);
+    body.spacing_mut().item_spacing = Vec2::splat(space::S4);
     let name = cx
         .view
         .mix
@@ -399,9 +398,8 @@ fn mix_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, rect: 
         card: rect,
         inner,
         id,
-        mixer: false,
     };
-    crate::screens::strip::mix_part(&mut body, cx, show, &view, &place, false);
+    crate::screens::strip::mix_part(&mut body, cx, show, &view, &place);
 }
 
 /// The kind of a strip in words: `Channel, mono`.
@@ -489,7 +487,13 @@ fn header_actions(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, re
             .layout(egui::Layout::right_to_left(egui::Align::Center)),
     );
     actions.spacing_mut().item_spacing.x = space::S6;
-    let settings = button(&mut actions, "Strip settings…", ButtonKind::Outline, true);
+    // A phone's header says "Settings…", so the name keeps its room.
+    let label = if rect.width() >= NARROW_HEADER {
+        "Strip settings…"
+    } else {
+        "Settings…"
+    };
+    let settings = button(&mut actions, label, ButtonKind::Outline, true);
     if settings.clicked() {
         cx.view.overlay = Some((
             Overlay::StripSettings(strip),
@@ -555,10 +559,18 @@ fn header_name(row: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, name
         }
         return;
     }
-    let words = galley(row, name, Role::Wordmark, Token::Text, 360.0);
+    // The name takes what the actions leave, at most 360 px; a longer
+    // one ends in "…".
+    let room = (row.available_width() - space::S4 * 2.0).clamp(0.0, 360.0);
+    // A phone's header has the body size, so the name stays whole.
+    let role = if row.ctx().content_rect().width() < NARROW_HEADER {
+        Role::Strong
+    } else {
+        Role::Wordmark
+    };
+    let words = galley(row, name, role, Token::Text, room);
     let size = words.size() + Vec2::new(space::S4 * 2.0, 0.0);
-    let density = crate::theme::Density::of(row.ctx());
-    let size = density.least(Vec2::new(size.x, density.control()));
+    let size = least(Vec2::new(size.x, CONTROL));
     let (rect, response) = row.allocate_exact_size(size, Sense::click());
     if response.hovered() && cx.view.verb.is_none() {
         row.painter().rect_stroke(
@@ -641,16 +653,14 @@ fn blocks(
     let Ok(view) = show.strip(strip) else {
         return (rect, rect.top());
     };
-    // The blocks: every insert position with a mouse; in touch mode the
-    // used ones, the first free one and the selected one, as the mixer
-    // folds its slots, so the FX page beside them keeps its room.
+    // The blocks: the used insert positions, the first free one and the
+    // selected one, as the mixer folds its slots, so the FX page beside
+    // them keeps its room.
     let first_empty = view.inserts().iter().position(Option::is_none);
-    let touch = crate::theme::Density::of(ui.ctx()) == crate::theme::Density::Touch;
     let shown: Vec<u8> = (0u8..)
         .zip(view.inserts())
         .filter(|(index, position)| {
-            !touch
-                || position.is_some()
+            position.is_some()
                 || first_empty == Some(usize::from(*index))
                 || cx.view.insert == Some(*index)
         })
@@ -662,7 +672,7 @@ fn blocks(
             let empty: Vec<bool> = (shown.iter())
                 .map(|index| view.inserts()[usize::from(*index)].is_none())
                 .collect();
-            column_rects(ui, rect, &empty)
+            column_rects(rect, &empty)
         }
     };
     let bottom = tiles.iter().map(Rect::bottom).fold(rect.top(), f32::max);
@@ -759,19 +769,12 @@ fn grid_rects(rect: Rect, count: usize) -> Vec<Rect> {
 /// thin row). The blocks with an FX share the height that is left, from
 /// [`BLOCK`] down to [`LEAST_BLOCK`] (a compact block, [`insert_block`]);
 /// the input block keeps the height of its three rows.
-fn column_rects(ui: &Ui, rect: Rect, empty: &[bool]) -> Vec<Rect> {
-    let density = Density::of(ui.ctx());
-    let thin = density.row().max(THIN_BLOCK);
-    let least = match density {
-        Density::Mouse => LEAST_BLOCK,
-        Density::Touch => LEAST_BLOCK + space::S8,
-    };
-    // In touch mode the gap keeps the touch areas of IN and of the menu
-    // button of the next block apart.
-    let gap = match density {
-        Density::Mouse => space::S2,
-        Density::Touch => space::S10,
-    };
+fn column_rects(rect: Rect, empty: &[bool]) -> Vec<Rect> {
+    let thin = ROW;
+    let least = LEAST_BLOCK + space::S8;
+    // The gap keeps the finger areas of IN and of the menu button of the
+    // next block apart.
+    let gap = space::S10;
     #[allow(clippy::cast_precision_loss, reason = "at most nine blocks")]
     let (used, thin_count, gaps) = (
         empty.iter().filter(|empty| !**empty).count() as f32,
@@ -921,7 +924,7 @@ fn input_block(ui: &Ui, cx: &Cx<'_>, show: &Show, strip: StripRef, rect: Rect) -
 }
 
 /// The width of a block's IN button.
-const IN_WIDTH: f32 = 28.0;
+const IN_WIDTH: f32 = 32.0;
 
 /// How an insert block draws: its state, whether it is the selected
 /// block, whether it is the first empty position (which says "+ Add FX"),
@@ -1438,16 +1441,11 @@ fn popout(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, rect: Rect
             .max_rect(inner)
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
-    // A finger has no wheel: in touch the bar says that more is below.
-    let bar = if Density::of(ui.ctx()) == Density::Touch {
-        egui::scroll_area::ScrollBarVisibility::AlwaysVisible
-    } else {
-        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
-    };
+    // A finger has no wheel: the bar says that more is below.
     egui::ScrollArea::vertical()
         .id_salt(("popout-scroll", strip))
         .auto_shrink(false)
-        .scroll_bar_visibility(bar)
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
         .show(&mut body, |ui| {
             let Ok(view) = show.strip(strip) else { return };
             match cx.view.insert {
@@ -1610,8 +1608,6 @@ const ZONE: f32 = 260.0;
 const WIDE_ZONE: f32 = 440.0;
 /// The width of the meter zone of a channel's input card.
 const METERS: f32 = 120.0;
-/// The size of the dial of a knob on the input card.
-const DIAL: f32 = 46.0;
 
 /// A zone of a channel's input card, `width` wide: a hairline frame with
 /// `title` over its contents.
@@ -1669,8 +1665,8 @@ fn source_row(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, channel: &lambda_model:
     });
 }
 
-/// The digital input of a channel: trim and alignment delay (knobs with a
-/// mouse, sliders in touch mode), polarity, the delay unit and a stereo
+/// The digital input of a channel: trim and alignment delay (sliders),
+/// polarity, the delay unit and a stereo
 /// channel's stereo mode and width.
 fn input_controls(
     ui: &mut Ui,
@@ -1697,30 +1693,11 @@ fn input_controls(
             ChannelParam::Align,
         ),
     ];
-    if Density::of(ui.ctx()) == Density::Mouse {
-        ui.horizontal(|ui| {
-            for (name, full, value, scale, target) in controls {
-                if let Some(value) = dial(
-                    ui,
-                    id.with(name),
-                    (name, full),
-                    (value, 0.0),
-                    scale,
-                    cx.online,
-                ) {
-                    cx.set(param(target), ParamValue::Number(value));
-                }
-            }
-        });
-        ui.add_space(space::S10);
-    } else {
-        for (_, full, value, scale, target) in controls {
-            if let Some(value) = slider(ui, id.with(full), full, value, scale, 0.0, cx.online, None)
-            {
-                cx.set(param(target), ParamValue::Number(value));
-            }
-            ui.add_space(space::S8);
+    for (_, full, value, scale, target) in controls {
+        if let Some(value) = slider(ui, id.with(full), full, value, scale, 0.0, cx.online, None) {
+            cx.set(param(target), ParamValue::Number(value));
         }
+        ui.add_space(space::S8);
     }
     row(ui, "Polarity", |ui| {
         let sides: &[(&str, usize, ChannelParam)] = match channel.width {
@@ -1741,90 +1718,6 @@ fn input_controls(
     if channel.width == Width::Stereo {
         stereo_image(ui, cx, channel, id);
     }
-}
-
-/// A knob of the input card with its reading under it and its name under
-/// that, and an accent arc from the start of its sweep (or from 0 on a
-/// scale across 0) to its value. Returns the new value while the operator
-/// moves it; a reset goes to `reset`.
-fn dial(
-    ui: &mut Ui,
-    id: Id,
-    (name, full): (&str, &str),
-    (value, reset): (f32, f32),
-    scale: Scale,
-    enabled: bool,
-) -> Option<f32> {
-    use crate::theme::hardware::{KnobLook, KnobShape, START, SWEEP};
-    const LOOK: KnobLook = KnobLook {
-        body: Token::SegmentOff.color(),
-        cap: Token::HoverFill.color(),
-        pointer: Token::Text.color(),
-        shape: KnobShape::Round,
-    };
-    let width = DIAL + space::S24;
-    let size = Vec2::new(width, DIAL + space::S6 + ROW + LINE);
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    let dial = Rect::from_center_size(
-        Pos2::new(rect.center().x, rect.top() + DIAL / 2.0),
-        Vec2::splat(DIAL - space::S8),
-    );
-    let reading = Rect::from_min_size(
-        Pos2::new(rect.left(), dial.bottom() + space::S6 + space::S4),
-        Vec2::new(width, ROW - space::S4),
-    );
-    // The track of the sweep, then the value's part of it.
-    let arc = |from: f32, to: f32, token: Token| {
-        let steps = 32u8;
-        let points: Vec<Pos2> = (0..=steps)
-            .map(|step| {
-                let place = from + (to - from) * f32::from(step) / f32::from(steps);
-                dial.center() + Vec2::angled(START + SWEEP * place) * (DIAL / 2.0)
-            })
-            .collect();
-        ui.painter().add(egui::Shape::line(
-            points,
-            egui::Stroke::new(3.0, token.color()),
-        ));
-    };
-    arc(0.0, 1.0, Token::Faint);
-    let place = scale.position(value);
-    // A bipolar scale (trim) lights from its centre.
-    let origin = if scale.min < 0.0 && scale.max > 0.0 {
-        scale.position(0.0)
-    } else {
-        0.0
-    };
-    if (place - origin).abs() > f32::EPSILON {
-        let token = if enabled { Token::Accent } else { Token::Faint };
-        arc(origin.min(place), origin.max(place), token);
-    }
-    let knob = crate::theme::knob::Knob {
-        id,
-        pending: id,
-        name,
-        full,
-        value,
-        scale,
-        reset,
-        enabled,
-        steps: None,
-        words: None,
-        over: None,
-        active: true,
-        reversed: false,
-    };
-    let turned = crate::theme::knob::knob(ui, dial, reading, &knob, &LOOK);
-    paint_text(
-        ui,
-        Pos2::new(rect.center().x, rect.bottom() - LINE / 2.0),
-        Align2::CENTER_CENTER,
-        name,
-        Role::Label,
-        Token::Dim,
-        width,
-    );
-    turned.value
 }
 
 /// The preamp model of a channel (`spec/dsp/preamp_model.md`): the model,
@@ -1866,7 +1759,7 @@ fn preamp_model(ui: &mut Ui, cx: &mut Cx<'_>, channel: &lambda_model::Channel, i
 
 /// In and the controls of the preamp model whose parameter keys are
 /// `reads`: switches as toggles, choices as exclusive choices, values as
-/// knobs that reset to their defaults (sliders in touch mode). Pushes each
+/// sliders that reset to their defaults. Pushes each
 /// change to `changes`.
 fn model_controls(
     ui: &mut Ui,
@@ -1919,18 +1812,6 @@ fn model_controls(
     let knobs = read
         .into_iter()
         .filter(|desc| desc.kind == ParamKind::Continuous);
-    if Density::of(ui.ctx()) == Density::Mouse {
-        ui.horizontal_wrapped(|ui| {
-            for desc in knobs {
-                let place = id.with(("preamp", desc.id.0));
-                let (names, value) = ((desc.name, desc.name), (value(desc), desc.default));
-                if let Some(new) = dial(ui, place, names, value, Scale::fx(desc), enabled) {
-                    changes.push((desc, new));
-                }
-            }
-        });
-        return;
-    }
     for desc in knobs {
         let place = id.with(("preamp", desc.id.0));
         let (scale, reset) = (Scale::fx(desc), desc.default);
@@ -2313,7 +2194,7 @@ pub(super) fn card_title<'a>(
 ) {
     let width = ui.available_width();
     let origin = ui.cursor().min;
-    let row = Rect::from_min_size(origin, Vec2::new(width, Density::of(ui.ctx()).row()));
+    let row = Rect::from_min_size(origin, Vec2::new(width, ROW));
     let mut right = ui.new_child(
         UiBuilder::new()
             .max_rect(row)
@@ -2535,7 +2416,7 @@ fn send_controls(
         } else {
             Sense::hover()
         };
-        let size = Vec2::new(120.0, crate::theme::Density::of(ui.ctx()).row());
+        let size = Vec2::new(120.0, ROW);
         let (rect, response) = ui.allocate_exact_size(size, sense);
         let token = match (send.on, select.is_some() && response.hovered()) {
             (_, true) | (true, false) => Token::Text,

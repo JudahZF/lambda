@@ -134,7 +134,9 @@ fn the_patch_screen_shows_port_names_and_the_matrix_patches() {
     assert!(contains(&painted, "Source A") && contains(&painted, "Source B"));
     let column = find(&painted, "3").center().x;
     let row = find(&painted, "Kick").center().y;
+    // A tap selects the cross point; Apply patches it.
     ui.click(Pos2::new(column, row));
+    ui.click_text("Apply");
     ui.frames(2);
     assert!(
         fake.show().patch.inputs.iter().any(|patch| {
@@ -151,7 +153,6 @@ fn the_patch_screen_shows_port_names_and_the_matrix_patches() {
 fn a_touch_matrix_patches_only_on_apply() {
     let fake = FakeLink::new(local_show());
     let mut ui = Harness::new(&fake);
-    ui.app.view_mut().touch = lambda_ui::TouchMode::On;
     ui.frames(4);
     ui.open(Screen::Patch);
     let painted = ui.click_text("Matrix");
@@ -192,7 +193,6 @@ fn a_touch_matrix_patches_only_on_apply() {
 fn a_touch_selection_follows_its_strip_or_ends() {
     let fake = FakeLink::new(local_show());
     let mut ui = Harness::new(&fake);
-    ui.app.view_mut().touch = lambda_ui::TouchMode::On;
     ui.frames(4);
     ui.open(Screen::Patch);
     let tap = |ui: &mut Harness, painted: &[Painted], column: &str| {
@@ -592,7 +592,9 @@ fn the_patch_screen_offers_the_channels_of_extra_devices() {
     let painted = ui.click_text("Matrix");
     let column = find(&painted, "5").center().x;
     let row = find(&painted, "Kick").center().y;
+    // A tap selects the cross point; Apply patches it.
     ui.click(Pos2::new(column, row));
+    ui.click_text("Apply");
     ui.frames(2);
     assert!(
         fake.show().patch.inputs.iter().any(|patch| {
@@ -683,6 +685,8 @@ fn a_cut_mackie_port_row_has_one_hover() {
     settings.midi_outputs_available = Some(vec!["X-Touch".into(), "X-Touch Ext".into()]);
     fake.set_host_settings(settings);
     let mut ui = Harness::new(&fake);
+    // A window tall enough for the whole page, so none of it scrolls.
+    ui.size = egui::Vec2::new(1920.0, 1800.0);
     ui.frames(4);
     ui.open_setup(Section::Control);
     let painted = ui.click_text("Edit");

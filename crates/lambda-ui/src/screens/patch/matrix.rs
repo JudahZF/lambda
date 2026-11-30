@@ -1,11 +1,7 @@
 //! The patch matrix: one grid of channels against backend inputs (source A
 //! or B), one grid of output sources against backend outputs.
 //!
-//! A click on a free cross point patches it; a click on a patched one
-//! removes it. A press on a cross point and a drag down the grid patches
-//! the rows from there one to one to the next I/O channels, as one
-//! transaction on release. A stereo row takes a pair, and shows and
-//! patches it as the pair. An input may feed many channels: the cross
+//! A stereo row takes a pair, and shows and patches it as the pair. An input may feed many channels: the cross
 //! points of an input that feeds another channel have a dot. An output has
 //! one source: a patch that replaces a source waits until the operator
 //! confirms it. The prompt is bound to what it names: the clock's device,
@@ -20,7 +16,7 @@
 //! group, folded until the operator opens it, so an unused recorder adds
 //! no columns.
 //!
-//! By touch nothing patches on a touch: the cells take a finger, a drag
+//! Nothing patches on a tap or a click: the cells take a finger, a drag
 //! scrolls the grid both ways under its pinned row names and numbers, and a
 //! tap selects a cross point, a second tap on another row the range from
 //! the first. A bar under the grid says what Apply would change, with Apply
@@ -39,9 +35,9 @@ use lambda_protocol::{BackendKind, Request, Revision, Transaction};
 
 use super::{Port, covers, port_label, source_format, source_name};
 use crate::app::{Command, Cx, Overlay};
+use crate::theme::TARGET;
 use crate::theme::widgets::{action, dot, note, paint_text, section, tabs, text, toggle};
-use crate::theme::{Density, TOUCH};
-use crate::theme::{ROW, Role, Token, space};
+use crate::theme::{Role, Token, space};
 
 /// The help under the output grid.
 const OUTPUT_HELP: &str = "An output has one source. A patch that replaces one asks first.";
@@ -57,32 +53,19 @@ struct Geometry {
     top: f32,
 }
 
-impl Geometry {
-    /// Mouse cells of a list row; touch cells that take a finger, with
-    /// narrower row names so a phone shows some cross points.
-    const fn of(density: Density) -> Self {
-        match density {
-            Density::Mouse => Self {
-                cell: ROW,
-                head: 160.0,
-                top: ROW,
-            },
-            Density::Touch => Self {
-                cell: TOUCH,
-                head: 112.0,
-                top: TOUCH,
-            },
-        }
-    }
-}
+/// Cross points that take a finger, with narrow row names so a phone
+/// shows some cross points.
+const GEOMETRY: Geometry = Geometry {
+    cell: TARGET,
+    head: 112.0,
+    top: TARGET,
+};
 
 /// The state of the matrix view.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MatrixView {
     /// The input grid patches source B, not A.
     pub side_b: bool,
-    /// Where a press on a cross point started, while the button is down.
-    pub press: Option<(Grid, Cell)>,
     /// An output patch that replaces other sources, until the operator
     /// confirms it.
     pub confirm: Option<Confirm>,
@@ -710,13 +693,8 @@ fn input_grid(
     ui.add_space(space::S8);
     note(
         ui,
-        if touched(ui) {
-            "A dot marks an input that feeds another channel. Tap a cross point, or two on \
-             other rows for a range, then Apply."
-        } else {
-            "A dot marks an input that feeds another channel. Drag down the grid to patch \
-             channels to inputs one to one."
-        },
+        "A dot marks an input that feeds another channel. Tap a cross point, or two on other \
+         rows for a range, then Apply.",
         Token::Dim,
     );
 }
@@ -918,11 +896,7 @@ pub fn follow_confirm(
 /// The confirmation of an output patch that replaces sources.
 fn confirm(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     let Some(pending) = cx.view.patch.matrix.confirm.clone() else {
-        // By touch the bar says it.
-        if cx.view.patch.matrix.stale == Some(Grid::Outputs) && !touched(ui) {
-            ui.add_space(space::S4);
-            note(ui, "The patch changed. Select again.", Token::Warn);
-        }
+        // The bar says when the patch changed.
         return;
     };
     let mut names: Vec<String> = Vec::new();
@@ -952,12 +926,6 @@ fn confirm(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
             cx.view.patch.matrix.confirm = None;
         }
     });
-}
-
-/// True while the frame has touch sizes: the grid then patches only on
-/// Apply ([`touch_bar`]).
-fn touched(ui: &Ui) -> bool {
-    Density::of(ui.ctx()) == Density::Touch
 }
 
 /// `edits` in words, as the hints say them: `In 3 to Kick`, `Main to Out
@@ -1067,9 +1035,6 @@ fn select(
         .filter(|pick| pick.grid() == at.grid)
         .and_then(|pick| gesture_of((pick.first, pick.last), at.ids, at.columns));
     let gesture = grid(ui, cx, at.grid, rows, at.columns, selected, (mark, hint));
-    if !touched(ui) {
-        return gesture.and_then(edits_of).map(|edits| (edits, revision));
-    }
     if let Some(point) = gesture.and_then(|gesture| match gesture {
         Gesture::Click(cell) => at.point(cell),
         Gesture::Range(..) => None,
@@ -1184,47 +1149,35 @@ fn grid(
         note(ui, "The clock source has no channels here.", Token::Dim);
         return None;
     }
-    let touch = touched(ui);
-    let geo = Geometry::of(Density::of(ui.ctx()));
+    let geo = GEOMETRY;
     let size = Vec2::new(
         geo.head + f32::from(count) * geo.cell,
         geo.top + rows.len() as f32 * geo.cell,
     );
     let online = cx.online;
-    let press = &mut cx.view.patch.matrix.press;
     egui::ScrollArea::both()
         .id_salt(("patch-matrix", which as u8))
         .max_height(geo.top + geo.cell * ROWS)
         .auto_shrink([false, true])
         .show(ui, |ui| {
-            // By touch the grid takes only taps: a drag scrolls it.
-            let sense = match (online, touch) {
-                (false, _) => Sense::hover(),
-                (true, true) => Sense::click(),
-                (true, false) => Sense::click_and_drag(),
+            // The grid takes only taps: a drag scrolls it.
+            let sense = if online {
+                Sense::click()
+            } else {
+                Sense::hover()
             };
             let (rect, response) = ui.allocate_exact_size(size, sense);
             let view = ui.clip_rect().intersect(rect);
             let at = response.interact_pointer_pos().or(response.hover_pos());
             let under = at.and_then(|pos| cell_at(geo, pos, (rect, view), rows.len(), count));
-            if !touch
-                && (response.drag_started()
-                    || (response.is_pointer_button_down_on() && press.is_none()))
-            {
-                *press = under.map(|cell| (which, cell));
-            }
-            let pressed = press
-                .filter(|(grid, _)| *grid == which)
-                .map(|(_, cell)| cell);
-            // What lights: the drag's rows, or the tapped range; the cell
-            // under the pointer, or the tapped cells.
+            // What lights: the tapped range; the cell under the pointer, or
+            // the tapped cells.
             let picked = selected.map(|gesture| match gesture {
                 Gesture::Click(cell) => (cell, None),
                 Gesture::Range(from, to) => (from, Some(to)),
             });
             let (from, to) = match picked {
                 Some((first, last)) => (Some(first), Some(last.unwrap_or(first))),
-                None if response.dragged() => (pressed, under),
                 None => (None, None),
             };
             let lit = |row: usize| match (from, to) {
@@ -1258,46 +1211,14 @@ fn grid(
                 cells.paint(ui, row, |first| mark(index, first));
             }
             paint_headers(ui, geo, (rect, view), rows, columns, which);
-            // By touch a tap is a click that only selects.
-            if touch {
-                return under.filter(|_| response.clicked()).map(Gesture::Click);
-            }
-            let gesture = mouse_gesture(&response, press, pressed, under);
+            // A tap is a click that only selects.
+            let tap = under.filter(|_| response.clicked()).map(Gesture::Click);
             if let Some(words) = under.and_then(&hint) {
                 response.on_hover_text_at_pointer(words);
             }
-            gesture
+            tap
         })
         .inner
-}
-
-/// What a mouse did on a grid this frame: a click, or a drag from the
-/// cross point `pressed` to the one `under` the pointer at its end. Ends
-/// the press when the button is up.
-fn mouse_gesture(
-    response: &egui::Response,
-    press: &mut Option<(Grid, Cell)>,
-    pressed: Option<Cell>,
-    under: Option<Cell>,
-) -> Option<Gesture> {
-    if response.drag_stopped() {
-        *press = None;
-        pressed.zip(under).map(|(from, to)| {
-            if from.row == to.row {
-                Gesture::Click(from)
-            } else {
-                Gesture::Range(from, to)
-            }
-        })
-    } else if response.clicked() {
-        *press = None;
-        under.map(Gesture::Click)
-    } else {
-        if !response.is_pointer_button_down_on() {
-            *press = None;
-        }
-        None
-    }
 }
 
 /// The cross points of one grid row, for [`RowCells::paint`].

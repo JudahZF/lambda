@@ -28,7 +28,7 @@ use crate::screens::patch::{io_label, source_name};
 use crate::theme::widgets::{
     action, cell, galley, note, paint_state, section as heading, text, toggle, two_step,
 };
-use crate::theme::{CONTROL, DOT, Role, Token, space};
+use crate::theme::{CONTROL, DOT, Role, Token, least, space};
 
 /// A shortcut that takes two clicks because it replaces feeds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -610,7 +610,7 @@ pub fn mark(left: &mut Ui, cx: &mut Cx<'_>) {
         .x
         + DOT
         + space::S6;
-    let size = crate::theme::Density::of(left.ctx()).least(Vec2::new(width, CONTROL));
+    let size = least(Vec2::new(width, CONTROL));
     let (rect, response) = left.allocate_exact_size(size, Sense::click());
     paint_state(
         left,

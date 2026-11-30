@@ -6,7 +6,7 @@
 //! writes `<out-dir>/<variant>/<picture>.png` (default out-dir
 //! `target/screens`). A name filter keeps the pictures or the variants whose
 //! name holds it; `sizes` (comma-separated parts of variant names, such as
-//! `mouse,touch`) keeps those variants only.
+//! `1080p-100,1080p-85`) keeps those variants only.
 
 mod fixture;
 mod raster;
@@ -22,75 +22,37 @@ use lambda_ui::screens::scenes::{SceneTab, ScopeOf};
 use lambda_ui::screens::setup::Section;
 use lambda_ui::{
     Connector, DisplayScale, EngineLink, FakeLink, FoundEngine, HostNotice, HostState, LambdaApp,
-    NoticeLevel, Overlay, PairingCode, PairingRequest, SavedEngine, Screen, TouchMode,
+    NoticeLevel, Overlay, PairingCode, PairingRequest, SavedEngine, Screen,
 };
 
-/// A window size in layout pixels, a touch mode and a display scale. The
-/// picture has `size` × `scale` pixels.
+/// A window size in system pixels and a display scale. The picture has
+/// the window's size; the layout has it divided by the scale.
 struct Variant {
     name: &'static str,
-    size: Vec2,
-    touch: bool,
+    window: Vec2,
     scale: DisplayScale,
 }
 
-const VARIANTS: [Variant; 9] = [
-    // A 15.6-inch 1080p console screen at 100 %.
+impl Variant {
+    /// The layout size: the window's size divided by the scale.
+    fn size(&self) -> Vec2 {
+        self.window / self.scale.factor()
+    }
+}
+
+/// The windows of the pictures: a 15.6-inch 1080p console screen at 100 %
+/// and 85 %. 1920 × 1080 layout pixels is the smallest window that the UI
+/// supports; a phone UI is a separate product.
+const VARIANTS: [Variant; 2] = [
     Variant {
         name: "1080p-100",
-        size: Vec2::new(1920.0, 1080.0),
-        touch: true,
+        window: Vec2::new(1920.0, 1080.0),
         scale: DisplayScale::X100,
     },
     Variant {
-        name: "mouse-1600x1000",
-        size: Vec2::new(1600.0, 1000.0),
-        touch: false,
-        scale: DisplayScale::X100,
-    },
-    Variant {
-        name: "mouse-1280x800",
-        size: Vec2::new(1280.0, 800.0),
-        touch: false,
-        scale: DisplayScale::X100,
-    },
-    Variant {
-        name: "touch-1024x768",
-        size: Vec2::new(1024.0, 768.0),
-        touch: true,
-        scale: DisplayScale::X100,
-    },
-    Variant {
-        name: "phone-390x844",
-        size: Vec2::new(390.0, 844.0),
-        touch: true,
-        scale: DisplayScale::X100,
-    },
-    // A phone page that is all in view: what is under the first screen.
-    Variant {
-        name: "phone-tall-390x2000",
-        size: Vec2::new(390.0, 2000.0),
-        touch: true,
-        scale: DisplayScale::X100,
-    },
-    Variant {
-        name: "mouse-2000x1250",
-        size: Vec2::new(2000.0, 1250.0),
-        touch: false,
-        scale: DisplayScale::X100,
-    },
-    // A 1080p touch screen at a display scale of 120 % and of 150 %.
-    Variant {
-        name: "touch-1080p-120",
-        size: Vec2::new(1600.0, 900.0),
-        touch: true,
-        scale: DisplayScale::X120,
-    },
-    Variant {
-        name: "touch-1080p-150",
-        size: Vec2::new(1280.0, 720.0),
-        touch: true,
-        scale: DisplayScale::X150,
+        name: "1080p-85",
+        window: Vec2::new(1920.0, 1080.0),
+        scale: DisplayScale::X85,
     },
 ];
 
@@ -169,7 +131,7 @@ impl Rig {
                 }],
                 pairing: None,
             },
-            size: variant.size,
+            size: variant.size(),
             scale: variant.scale.factor(),
             time: 0.0,
             textures: raster::Textures::default(),
@@ -179,11 +141,6 @@ impl Rig {
             faders: Vec::new(),
         };
         let view = rig.app.view_mut();
-        view.touch = if variant.touch {
-            TouchMode::On
-        } else {
-            TouchMode::Off
-        };
         view.scale = variant.scale;
         view.select(StripRef::Channel(rig.ids.snare));
         rig.frames(4);
@@ -226,11 +183,6 @@ impl Rig {
         }
         self.primitives = self.ctx.tessellate(output.shapes, output.pixels_per_point);
         self.textures.free(&output.textures_delta);
-    }
-
-    /// True when the app draws in touch sizes.
-    fn touch(&self) -> bool {
-        lambda_ui::Density::of(&self.ctx) == lambda_ui::Density::Touch
     }
 
     fn frames(&mut self, count: usize) {
@@ -325,8 +277,8 @@ impl Rig {
             reason = "window sizes in whole pixels"
         )]
         let (width, height) = (
-            (self.size.x * self.scale) as usize,
-            (self.size.y * self.scale) as usize,
+            (self.size.x * self.scale).round() as usize,
+            (self.size.y * self.scale).round() as usize,
         );
         let mut picture = raster::Picture::new(width, height);
         picture.paint(&self.primitives, &self.textures, self.scale);
@@ -700,9 +652,6 @@ const SHOTS: &[Shot] = &[
     }),
     ("strip-compressor-touched", |rig| {
         // A finger on Threshold brings it to the touch-and-slide fader.
-        if !rig.touch() {
-            return false;
-        }
         rig.app.view_mut().insert = Some(2);
         rig.open(Screen::Strip);
         let Some(name) = rig.find("Threshold") else {
@@ -722,20 +671,9 @@ const SHOTS: &[Shot] = &[
         rig.frames(4);
         true
     }),
-    ("strip-character-typing", |rig| {
-        // A click on a face knob's window opens its typing card.
-        if rig.touch() || !character(rig, 0) {
-            return false;
-        }
-        if !rig.click_text("-18.0 dB") {
-            return false;
-        }
-        rig.frames(4);
-        true
-    }),
     ("strip-character-fet-touched", |rig| {
         // A finger on the FET's attack brings it to the touch slide.
-        if !rig.touch() || !character(rig, 3) {
+        if !character(rig, 3) {
             return false;
         }
         let Some(legend) = rig.find("Attack") else {
@@ -852,18 +790,6 @@ const SHOTS: &[Shot] = &[
         rig.open(Screen::Strip);
         true
     }),
-    ("strip-dynamic-eq-typing", |rig| {
-        // A click on a value box in a narrow block opens its typed entry.
-        if rig.touch() || !added(rig, FxKind::DynamicEq) {
-            return false;
-        }
-        let Some(at) = rig.find("Threshold") else {
-            return false;
-        };
-        rig.click(at);
-        rig.frames(15);
-        true
-    }),
     ("strip-multiband-gr", |rig| {
         // Low band thresholds, so every band reduces the gain.
         if !added(rig, FxKind::Multiband) {
@@ -935,11 +861,7 @@ const SHOTS: &[Shot] = &[
         true
     }),
     ("patch-matrix-pick", |rig| {
-        // A tap on a cross point in touch mode: the selection bar waits
-        // for Apply.
-        if !rig.touch() {
-            return false;
-        }
+        // A tap on a cross point: the selection bar waits for Apply.
         rig.app.view_mut().patch.mode = PatchMode::Matrix;
         rig.open(Screen::Patch);
         let column = (rig.texts.iter())
@@ -1301,7 +1223,7 @@ fn main() {
     let out = PathBuf::from(args.next().unwrap_or_else(|| "target/screens".into()));
     let filter = args.next().unwrap_or_default();
     // An optional third argument: the sizes to render, comma-separated
-    // parts of their names (`mouse,touch`).
+    // parts of their names (`1080p-100,1080p-85`).
     let size_filter = args.next();
     let in_sizes = |variant: &Variant| {
         size_filter.as_deref().is_none_or(|wanted| {
@@ -1337,31 +1259,27 @@ fn main() {
 mod tests {
     use super::*;
 
-    /// With a mouse at 1280 × 800, 1280 × 860 and 1440 × 900, the 40-channel
-    /// show with its soft keys, a take, every safety state and both
-    /// protection limits on: every strip fader and every send fader has at
-    /// least 250 points of track, on the Mixer, in a mix and in a mix into
-    /// an LCR bus, and the layout holds from frame to frame. At 1600 × 1000
-    /// nothing folds: the input meter (`in`) shows.
+    /// On a 1080p screen at 100 % and 85 %, the 40-channel show with its soft keys, a
+    /// take, every safety state and both protection limits on: every strip
+    /// fader and every send fader has at least 250 points of track, on the
+    /// Mixer, in a mix and in a mix into an LCR bus, and the layout holds
+    /// from frame to frame. Out of a mix a 1080p screen folds nothing.
     #[test]
-    fn every_fader_has_250_points_at_1280_by_800() {
+    fn every_fader_has_250_points() {
         let mut found = Vec::new();
         let sizes = [
-            (1280.0, 800.0),
-            (1280.0, 860.0),
-            (1440.0, 900.0),
-            (1600.0, 1000.0),
+            ((1920.0, 1080.0), DisplayScale::X100),
+            ((1920.0, 1080.0), DisplayScale::X85),
         ];
         let modes = [(false, false), (true, false), (true, true)];
-        for ((width, height), (mix, lcr)) in sizes
+        for (((width, height), scale), (mix, lcr)) in sizes
             .into_iter()
             .flat_map(|size| modes.into_iter().map(move |mode| (size, mode)))
         {
             let variant = Variant {
-                name: "mouse",
-                size: Vec2::new(width, height),
-                touch: false,
-                scale: DisplayScale::X100,
+                name: "fader",
+                window: Vec2::new(width, height),
+                scale,
             };
             let mut rig = Rig::new(&variant);
             rig.ctx.enable_accesskit();
@@ -1396,12 +1314,16 @@ mod tests {
                 rig.app.view_mut().mix = None;
             }
             rig.frames(4);
-            let place = format!("{width} × {height}, mix {mix}, LCR {lcr}");
+            let place = format!(
+                "{width} × {height} at {}, mix {mix}, LCR {lcr}",
+                scale.word()
+            );
             assert!(!rig.faders.is_empty(), "{place}: the mixer has faders");
             let before = rig.faders.clone();
             rig.frames(3);
             assert_eq!(before, rig.faders, "{place}: the layout holds");
-            if width >= 1600.0 {
+            // Out of a mix nothing folds: the input meter (`in`) shows.
+            if !mix {
                 assert!(rig.find("in").is_some(), "{place}: nothing folds");
             }
             // The rightmost fader is the cue column's level, not a strip's.
@@ -1419,13 +1341,13 @@ mod tests {
         assert!(found.is_empty(), "{}", found.join("\n"));
     }
 
-    /// At 1280 and 1024 points wide, no input chip of the show (ganged
-    /// strips on source B among them) reads only "…"; at 1280 both ganged
-    /// strips (6 and 7, gang "Toms", on source B) keep their gang mark and
-    /// say B.
+    /// On a 1080p screen at 100 % and 85 %, no input chip of the show
+    /// (ganged strips on source B among them) reads only "…"; at 100 % both
+    /// ganged strips (6 and 7, gang
+    /// "Toms", on source B) keep their gang mark and say B.
     #[test]
     fn no_input_chip_reads_only_an_ellipsis() {
-        for variant in &VARIANTS[2..4] {
+        for variant in &VARIANTS {
             let mut rig = Rig::new(variant);
             warnings(&mut rig);
             rig.frames(2);
@@ -1434,7 +1356,7 @@ mod tests {
                 "{}: a chip reads \"…\"",
                 variant.name
             );
-            if variant.name == "mouse-1280x800" {
+            if variant.name == "1080p-100" {
                 // The gang mark is in the chip row, over the first Mute.
                 let mute = rig.find("Mute").map_or(0.0, |at| at.y);
                 let row = |rect: &Rect| rect.center().y < mute;
@@ -1462,8 +1384,8 @@ mod tests {
         }
     }
 
-    /// No effect editor of the screens show scrolls at 1280 x 800 with a
-    /// mouse, nor on a 1024 x 768 tablet: a wheel over the editor's title
+    /// No effect editor of the screens show scrolls on a 1080p screen at
+    /// 100 % or 85 %: a wheel over the editor's title
     /// moves nothing, as its graph takes the room that its controls leave.
     /// The input cards are no effect editors.
     #[test]
@@ -1480,7 +1402,7 @@ mod tests {
                 .contains(name)
         });
         for (name, shot) in editors {
-            for variant in &VARIANTS[2..4] {
+            for variant in &VARIANTS {
                 let mut rig = Rig::new(variant);
                 if !shot(&mut rig) {
                     continue;

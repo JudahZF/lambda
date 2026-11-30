@@ -30,10 +30,10 @@ use crate::screens::strip::reduction;
 use crate::theme::widgets::{
     action, galley, paint_state, paint_text, reduction_bar, section, tabs, text, vertical_meter,
 };
-use crate::theme::{DOT, LINE, Role, Token, radius, space};
+use crate::theme::{DOT, LINE, Role, Token, hit, radius, space};
 
 /// The width of one meter cell.
-const CELL: f32 = 48.0;
+const CELL: f32 = 72.0;
 /// The height of a meter.
 const METER: f32 = 160.0;
 /// The gap between cells.
@@ -121,7 +121,7 @@ pub fn clip_latch(
             .x;
     let left = at.x - align.x().to_factor() * width;
     let rect = paint_state(ui, left, at.y, Token::Fault, CLIP, Token::Fault, width);
-    let area = crate::theme::Density::of(ui.ctx()).hit(rect.expand(space::S2));
+    let area = hit(rect.expand(space::S2));
     let response = ui.interact(area, id, Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, CLIP));
     let response = response.on_hover_text("A peak reached full scale. Click to clear.");

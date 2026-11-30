@@ -69,7 +69,7 @@ use crate::theme::widgets::{
     ButtonKind, button, focus_outline, note, paint_text, popover_title, text, toggle, toggle_at,
     typed_reading,
 };
-use crate::theme::{ROW, Role, Token, radius, space};
+use crate::theme::{CONTROL, ROW, Role, Token, least, radius, space};
 
 /// How long phantom power needs a press, in seconds.
 pub const HOLD: f64 = 1.0;
@@ -882,8 +882,8 @@ fn stepped(ui: &mut Ui, control: &Stepped<'_>) -> Option<Move> {
     let down = next_step(steps, control.wanted, false);
     let up = next_step(steps, control.wanted, true);
     let mut moved = step_button(ui, "−", down, control.why).map(Move::Step);
-    // In touch mode the track, the steps and the reading are touch-high.
-    let height = crate::theme::Density::of(ui.ctx()).control();
+    // The track, the steps and the reading take a finger.
+    let height = CONTROL;
     let room = ui.available_width() - READING - 2.0 * height - 3.0 * space::S4;
     let (rect, _) =
         ui.allocate_exact_size(Vec2::new(room.clamp(48.0, TRACK), height), Sense::hover());
@@ -1073,7 +1073,7 @@ fn value_text(value: PreampValue) -> String {
 /// button says `why` on hover.
 fn phantom(ui: &mut Ui, id: Id, why: Option<&str>, on: bool) -> bool {
     let enabled = why.is_none();
-    let size = crate::theme::Density::of(ui.ctx()).least(Vec2::new(56.0, ROW));
+    let size = least(Vec2::new(56.0, ROW));
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     toggle_at(ui, rect, id, "48V", enabled, on, Token::Warn);
     // Drag sense: egui ends a click-only press after its click time.

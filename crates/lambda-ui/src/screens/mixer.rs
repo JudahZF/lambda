@@ -27,9 +27,9 @@
 
 use egui::{Align2, Color32, Id, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use lambda_model::{
-    Bus, BusPreset, CueBus, CueId, CueParam, CueSource, DcaId, Edit, GroupRef, LayerId, LayerItem,
-    LayerSize, MAX_DCAS, MAX_LAYERS, MAX_MUTE_GROUPS, MainColumn, OutputSource, ParamRef,
-    ParamValue, Show, Solo, SoloMode, Strip, StripRef,
+    Bus, BusPreset, CueId, CueParam, DcaId, Edit, GroupRef, LayerId, LayerItem, LayerSize,
+    MAX_DCAS, MAX_LAYERS, MAX_MUTE_GROUPS, MainColumn, OutputSource, ParamRef, ParamValue, Show,
+    Solo, SoloMode, Strip, StripRef,
 };
 use lambda_protocol::Request;
 
@@ -43,18 +43,13 @@ use crate::screens::strip::{
 };
 use crate::theme::widgets::{
     ChipTone, card, chip_at, chip_width, dashed_rect, galley, list_row, paint_state, paint_text,
-    picker, toggle_at,
+    toggle_at,
 };
-use crate::theme::{CHIP, Density, HAIRLINE, LINE, Role, Token, radius, space};
+use crate::theme::{CHIP, HAIRLINE, LINE, ROW, Role, Token, radius, space};
 
-/// The width of the layer rail: in touch mode wide enough for the name
-/// bar's layer steps (each half of the cell under it) to take a finger.
-pub const fn rail_width(density: Density) -> f32 {
-    match density {
-        Density::Mouse => 72.0,
-        Density::Touch => 80.0,
-    }
-}
+/// The width of the layer rail: wide enough for the name bar's layer
+/// steps (each half of the cell under it) to take a finger.
+pub const RAIL: f32 = 96.0;
 
 /// Under this width the mixer has no layer rail: a row of layer buttons
 /// sits over the columns.
@@ -426,14 +421,9 @@ pub fn group_colour(show: &Show, group: GroupRef) -> Color32 {
 }
 
 /// The least width of a layer column: under it, the columns page
-/// ([`layout`]). A touch column is wide enough for PFL and AFL on one row
-/// of touch targets.
-pub const fn min_column(density: Density) -> f32 {
-    match density {
-        Density::Mouse => 56.0,
-        Density::Touch => NARROW,
-    }
-}
+/// ([`layout`]). A column is wide enough for PFL and AFL on one row of
+/// finger-size targets.
+pub const MIN_COLUMN: f32 = NARROW;
 
 /// Where a column of the mixer, and its tile in the name bar, shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -450,7 +440,7 @@ pub enum Place {
 /// the name bar and the soft key bar, so their columns line up.
 ///
 /// The main section ([`pinned`], each column [`STRIP_WIDTH`]) is pinned
-/// at the right while the layer's columns fit beside it at [`min_column`]
+/// at the right while the layer's columns fit beside it at [`MIN_COLUMN`]
 /// or wider. Else it folds to its first and last columns (by default the
 /// first main and the cue), and the others page with the layer; when even
 /// that leaves room for fewer than two columns, nothing is pinned and every
@@ -498,7 +488,7 @@ impl Layout {
 }
 
 /// The [`Layout`] of `show` in `rect` at the view's page (the last one
-/// when there are fewer) and `density`. The view's mix picks what a Mix
+/// when there are fewer). The view's mix picks what a Mix
 /// column of the main section shows.
 #[allow(
     clippy::cast_precision_loss,
@@ -506,7 +496,7 @@ impl Layout {
     clippy::cast_sign_loss,
     reason = "a few dozen columns"
 )]
-pub fn layout(rect: Rect, show: &Show, view: &View, density: Density) -> Layout {
+pub fn layout(rect: Rect, show: &Show, view: &View) -> Layout {
     // A phone has no rail: a row of layer buttons over the columns
     // ([`layer_row`]) gives its width to the strips.
     let (rail, body) = if rect.width() < PHONE {
@@ -515,12 +505,12 @@ pub fn layout(rect: Rect, show: &Show, view: &View, density: Density) -> Layout 
             rect,
         )
     } else {
-        let rail = Rect::from_min_size(rect.min, Vec2::new(rail_width(density), rect.height()));
+        let rail = Rect::from_min_size(rect.min, Vec2::new(RAIL, rect.height()));
         let body = Rect::from_min_max(Pos2::new(rail.right() + space::S12, rect.top()), rect.max);
         (rail, body)
     };
     let size = show.layers.size.columns();
-    let min = min_column(density);
+    let min = MIN_COLUMN;
     let fit = |width: f32| ((width + space::S6) / (min + space::S6)).max(0.0).floor() as usize;
     // The width of `count` pinned columns, the gap and the divider.
     let tail = |count: usize| match count {
@@ -622,8 +612,7 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
     };
     let full = ui.available_rect_before_wrap();
     ui.allocate_rect(full, Sense::hover());
-    crate::screens::strip::decide_fold(ui.ctx());
-    let layout = layout(area(full), show, cx.view, Density::of(ui.ctx()));
+    let layout = layout(area(full), show, cx.view);
     cx.view.page = layout.page;
     if let (Some(x), Some(main)) = (layout.divider(), layout.main) {
         ui.painter()
@@ -653,11 +642,7 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
             Place::Cue => None,
         })
         .collect();
-    let rows = crate::screens::strip::slot_rows(show, &shown);
-    ui.data_mut(|data| {
-        data.insert_temp(crate::screens::strip::slot_rows_key(), rows);
-        data.insert_temp(shown_key(), shown);
-    });
+    ui.data_mut(|data| data.insert_temp(shown_key(), shown));
     for (place, rect) in layout.columns {
         let pinned = layout.main.is_some_and(|main| main.contains(rect.center()));
         let top = if pinned { main_top } else { strips_rect.top() };
@@ -748,7 +733,7 @@ fn pager(ui: &Ui, cx: &mut Cx<'_>, layout: &Layout, strips: Rect) -> Rect {
     if layout.pages < 2 {
         return strips;
     }
-    let height = Density::of(ui.ctx()).row();
+    let height = ROW;
     let row = Rect::from_min_size(strips.min, Vec2::new(strips.width(), height));
     let button = Vec2::new(height.max(space::S24 + space::S16), height);
     let steps = [
@@ -835,7 +820,7 @@ impl NoSound {
 /// and the one action that fixes it. Returns the rectangle left for the
 /// strips.
 fn no_sound(ui: &Ui, cx: &mut Cx<'_>, show: &Show, strips: Rect) -> Rect {
-    let row_height = Density::of(ui.ctx()).row();
+    let row_height = ROW;
     let Some(reason) = NoSound::of(show) else {
         return strips;
     };
@@ -1029,7 +1014,7 @@ fn empty_column(ui: &Ui, cx: &mut Cx<'_>, rect: Rect, index: usize) {
 /// Layer… (in edit mode), Edit and the layer size.
 fn rail(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, layout: &Layout) {
     let rect = layout.rail;
-    let row_height = Density::of(ui.ctx()).row();
+    let row_height = ROW;
     card(ui, rect, false);
     let inner = rect.shrink(space::S6);
     let edit = cx.view.layer_edit;
@@ -1141,7 +1126,7 @@ fn rail(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, layout: &Layout) {
 /// on one ends it. Returns the rectangle left for the columns. Layer
 /// editing and the layer size are on a wider screen.
 fn layer_row(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strips: Rect, layout: &Layout) -> Rect {
-    let height = Density::of(ui.ctx()).row();
+    let height = ROW;
     let row = Rect::from_min_size(strips.min, Vec2::new(strips.width(), height));
     // The jumps and the menu at the right, then the layers in what is left.
     let shown = pinned(show, cx.view.mix);
@@ -1231,7 +1216,7 @@ fn rail_pager(ui: &Ui, cx: &mut Cx<'_>, layout: &Layout, bottom: f32, inner: Rec
     if layout.pages < 2 {
         return bottom + space::S8;
     }
-    let height = Density::of(ui.ctx()).row();
+    let height = ROW;
     let row = Rect::from_min_max(
         Pos2::new(inner.left(), bottom - height),
         Pos2::new(inner.right(), bottom),
@@ -1305,7 +1290,7 @@ fn rail_pager(ui: &Ui, cx: &mut Cx<'_>, layout: &Layout, bottom: f32, inner: Rec
 /// The foot of the layer rail in `foot`: Layer… in edit mode, "+ Add…",
 /// Edit, and the layer size. `rail` places the layer popover beside the rail.
 fn rail_foot(ui: &Ui, cx: &mut Cx<'_>, show: &Show, rail: Rect, foot: Rect) {
-    let row_height = Density::of(ui.ctx()).row();
+    let row_height = ROW;
     let edit = cx.view.layer_edit;
     let mut y = foot.top();
     if edit {
@@ -1372,44 +1357,16 @@ fn rail_foot(ui: &Ui, cx: &mut Cx<'_>, show: &Show, rail: Rect, foot: Rect) {
         Token::Dim,
         foot.width(),
     );
-    // In touch mode the rail has no room for three touch targets: one
-    // steps to the next size.
-    if Density::of(ui.ctx()) == Density::Touch {
-        let rect = Rect::from_min_size(
-            Pos2::new(foot.left(), foot.bottom() - row_height),
-            Vec2::new(foot.width(), row_height),
-        );
-        size_step(ui, cx, show, rect);
-        return;
-    }
-    let width = (foot.width() - space::S2 * 2.0) / 3.0;
-    for (index, size) in (0u8..).zip(LayerSize::ALL.iter().copied()) {
-        let toggle = Rect::from_min_size(
-            Pos2::new(
-                foot.left() + f32::from(index) * (width + space::S2),
-                foot.bottom() - row_height,
-            ),
-            Vec2::new(width, row_height),
-        );
-        let label = size.get().to_string();
-        let on = show.layers.size == size;
-        let response = toggle_at(
-            ui,
-            toggle,
-            Id::new(("layer-size", index)),
-            &label,
-            cx.online,
-            on,
-            Token::Accent,
-        )
-        .on_hover_text(format!("{label} columns per layer"));
-        if response.clicked() && !on {
-            set_layer_size(cx, show, size);
-        }
-    }
+    // The rail has no room for three finger-size targets: one steps to
+    // the next size.
+    let rect = Rect::from_min_size(
+        Pos2::new(foot.left(), foot.bottom() - row_height),
+        Vec2::new(foot.width(), row_height),
+    );
+    size_step(ui, cx, show, rect);
 }
 
-/// In touch mode, the layer size as one switch in `rect`, `12 cols`: a tap
+/// The layer size as one switch in `rect`, `12 cols`: a tap
 /// steps to the next size.
 fn size_step(ui: &Ui, cx: &mut Cx<'_>, show: &Show, rect: Rect) {
     let now = show.layers.size;
@@ -1433,7 +1390,7 @@ fn size_step(ui: &Ui, cx: &mut Cx<'_>, show: &Show, rect: Rect) {
 
 /// One layer's button: the accent when it shows.
 fn layer_button(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
-    let row_height = Density::of(ui.ctx()).row();
+    let row_height = ROW;
     let (rect, response) = ui.allocate_exact_size(
         Vec2::new(ui.available_width(), row_height + space::S6),
         Sense::click(),
@@ -1528,13 +1485,12 @@ fn add_column(ui: &Ui, cx: &mut Cx<'_>, show: &Show, rect: Rect, kind: StripGrou
 }
 
 /// The cue column of this client's cue bus: Cue A or Cue B (the choice of
-/// this client: its PFL and AFL buttons act on it), the solo state, the
-/// idle source, Clear solo, the solo mode ("One solo"), Dim and Mono,
-/// "Monitor…" (every other setting of the cue bus), Talk, Clear clips
-/// (every clip latch), and the cue level with the cue meter and its latch
-/// when the engine sends it.
+/// this client: its PFL and AFL buttons act on it), the solo state, Clear
+/// solo, Dim, "Monitor…" (every other setting of the cue bus, in
+/// `signals::monitor`), Talk, and the cue level with the cue meter and its
+/// latch when the engine sends it.
 fn cue_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, width: f32) {
-    let row_height = Density::of(ui.ctx()).row();
+    let row_height = ROW;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, ui.available_height()), Sense::hover());
     card(ui, rect, false);
     ui.painter().rect_filled(
@@ -1553,7 +1509,6 @@ fn cue_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, width: f32) {
     let inner = rect.shrink(space::S8);
     let choice = cue_choice(ui, cx, inner);
     let cue = cx.view.cue;
-    let bus = show.cue_bus(cue);
     let soloed = (show.strips()).filter(|strip| show.solo(cue, strip.strip_ref()) != Solo::Off);
     let soloed = soloed.count();
     let (state, tone) = solo_state(show, cue, soloed);
@@ -1562,17 +1517,8 @@ fn cue_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, width: f32) {
         Vec2::new(chip_width(ui, &state).min(inner.width()), CHIP),
     );
     chip_at(ui, chip, Id::new("cue-solo"), &state, tone, false);
-    // In touch mode the column keeps what a show uses (the cue bus, the
-    // solo state, Clear solo, Dim, Talk, the clip latch and the level) and
-    // "Monitor…" holds the settings that are set once (`signals::monitor`).
-    let compact = Density::of(ui.ctx()) == Density::Touch;
-    let source = if compact {
-        chip
-    } else {
-        idle_source(ui, cx, bus, show, inner, chip.bottom() + space::S6)
-    };
     let clear = Rect::from_min_size(
-        Pos2::new(inner.left(), source.bottom() + space::S6),
+        Pos2::new(inner.left(), chip.bottom() + space::S6),
         Vec2::new(inner.width(), row_height),
     );
     let clear = toggle_at(
@@ -1587,27 +1533,14 @@ fn cue_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, width: f32) {
     if clear.clicked() {
         cx.commands.push(Command::Request(Request::ClearSolo));
     }
-    let bottom = monitor_controls(ui, cx, show, inner, clear.rect.bottom(), compact);
-    let row = |top: f32| {
-        Rect::from_min_size(
-            Pos2::new(inner.left(), top),
-            Vec2::new(inner.width(), row_height),
-        )
-    };
-    let talk = row(bottom + space::S6);
-    crate::screens::signals::talk(ui, cx, show, talk);
-    let bottom = if compact {
-        talk.bottom()
-    } else {
-        crate::screens::signals::entries(ui, cx, row(talk.bottom() + space::S4))
-    };
+    let bottom = monitor_controls(ui, cx, show, inner, clear.rect.bottom());
     let silent = [Peak::default(); 2];
     let peaks = match cx.mirror.cue() {
         _ if !meters::cue_and_outputs(cx.mirror) => &[][..],
         cue if cue.peaks.is_empty() => &silent[..],
         cue => &cue.peaks[..],
     };
-    let top = clips_and_latch(ui, cx, show, inner, bottom, !peaks.is_empty(), compact);
+    let top = latch(ui, cx, inner, bottom, !peaks.is_empty());
     cue_level(ui, cx, show, inner, top, peaks);
 }
 
@@ -1673,7 +1606,7 @@ fn solo_state(show: &Show, cue: CueId, soloed: usize) -> (String, ChipTone) {
 /// this client, UI state that the subscription tells the engine. Returns
 /// the row.
 fn cue_choice(ui: &Ui, cx: &mut Cx<'_>, inner: Rect) -> Rect {
-    let row_height = Density::of(ui.ctx()).row();
+    let row_height = ROW;
     let row = Rect::from_min_size(inner.min, Vec2::new(inner.width(), row_height));
     let half = Vec2::new((row.width() - space::S4) / 2.0, row_height);
     for (index, cue) in CueId::ALL.into_iter().enumerate() {
@@ -1701,20 +1634,11 @@ pub fn toggle_solo_mode(cx: &mut Cx<'_>, show: &Show) {
     cx.transact(vec![Edit::SetSoloMode(mode, cue)]);
 }
 
-/// The monitor controls of the cue bus from `top` in `inner`: "One solo"
-/// (exclusive solo mode), Dim and Mono, and "Monitor…", which opens the
-/// dim level and the PFL trim. A `compact` column (touch mode) has Dim
-/// and "Monitor…" on a row each; "One solo" and Mono are in the popover.
-/// Returns the bottom of the last row.
-fn monitor_controls(
-    ui: &Ui,
-    cx: &mut Cx<'_>,
-    show: &Show,
-    inner: Rect,
-    top: f32,
-    compact: bool,
-) -> f32 {
-    let row_height = Density::of(ui.ctx()).row();
+/// The monitor controls of the cue bus from `top` in `inner`: Dim and Talk
+/// side by side, then "Monitor…". "One solo", Mono and the other settings
+/// are in the popover. Returns the bottom of the last row.
+fn monitor_controls(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, inner: Rect, top: f32) -> f32 {
+    let row_height = ROW;
     let cue = cx.view.cue;
     let bus = show.cue_bus(cue);
     let row = |y: f32| {
@@ -1723,47 +1647,28 @@ fn monitor_controls(
             Vec2::new(inner.width(), row_height),
         )
     };
-    let halves = |row: Rect| {
-        let half = Vec2::new((row.width() - space::S4) / 2.0, row_height);
-        [
-            Rect::from_min_size(row.min, half),
-            Rect::from_min_size(row.min + Vec2::new(half.x + space::S4, 0.0), half),
-        ]
-    };
-    let mut y = top + space::S6;
-    if !compact {
-        let mode = row(y);
-        let exclusive = bus.solo_mode == SoloMode::Exclusive;
-        let response = toggle_at(
-            ui,
-            mode,
-            Id::new("cue-solo-mode"),
-            "One solo",
-            cx.online,
-            exclusive,
-            Token::Info,
-        )
-        .on_hover_text("On: a new solo clears the other solos. Off: solos add up");
-        if response.clicked() {
-            toggle_solo_mode(cx, show);
-        }
-        y = mode.bottom() + space::S4;
+    let first = row(top + space::S6);
+    let half = Vec2::new((first.width() - space::S4) / 2.0, row_height);
+    let dim = Rect::from_min_size(first.min, half);
+    let talk = Rect::from_min_size(first.min + Vec2::new(half.x + space::S4, 0.0), half);
+    if toggle_at(
+        ui,
+        dim,
+        Id::new(("cue-switch", "Dim")),
+        "Dim",
+        cx.online,
+        bus.dim,
+        Token::Warn,
+    )
+    .clicked()
+    {
+        cx.set(
+            ParamRef::cue_param(cue, CueParam::Dim),
+            ParamValue::Switch(!bus.dim),
+        );
     }
-    // A compact column has Dim alone on its row: its half would cut
-    // "Monitor…" in a 96 px column.
-    let [half, second] = halves(row(y));
-    let dim = if compact { row(y) } else { half };
-    let mut switches = vec![(dim, "Dim", CueParam::Dim, bus.dim)];
-    if !compact {
-        switches.push((second, "Mono", CueParam::Mono, bus.mono));
-    }
-    for (rect, label, param, on) in switches {
-        let id = Id::new(("cue-switch", label));
-        if toggle_at(ui, rect, id, label, cx.online, on, Token::Warn).clicked() {
-            cx.set(ParamRef::cue_param(cue, param), ParamValue::Switch(!on));
-        }
-    }
-    let levels = row(dim.bottom() + space::S4);
+    crate::screens::signals::talk(ui, cx, show, talk);
+    let levels = row(first.bottom() + space::S4);
     let response = toggle_at(
         ui,
         levels,
@@ -1782,40 +1687,11 @@ fn monitor_controls(
     levels.bottom()
 }
 
-/// "Clear clips" from `top` in `inner` (not in a `compact` column, whose
-/// "Monitor…" has it), then the latch line of the cue meter, with its
-/// latch when `metered`. Returns the top of the fader.
-fn clips_and_latch(
-    ui: &Ui,
-    cx: &mut Cx<'_>,
-    show: &Show,
-    inner: Rect,
-    top: f32,
-    metered: bool,
-    compact: bool,
-) -> f32 {
-    let mut bottom = top;
-    if !compact {
-        let rect = Rect::from_min_size(
-            Pos2::new(inner.left(), top + space::S6),
-            Vec2::new(inner.width(), Density::of(ui.ctx()).row()),
-        );
-        let clips = toggle_at(
-            ui,
-            rect,
-            Id::new("cue-clear-clips"),
-            "Clear clips",
-            meters::any_latched(cx, show),
-            false,
-            Token::Text,
-        )
-        .on_hover_text("Clear the clip latch of every meter");
-        if clips.clicked() {
-            cx.view.meters.clips.clear_all(cx.now);
-        }
-        bottom = rect.bottom();
-    }
-    let latch = bottom + space::S6 + LINE / 2.0;
+/// The latch line of the cue meter from `top` in `inner`, with its latch
+/// when `metered`. "Monitor…" has Clear clips. Returns the top of the
+/// fader.
+fn latch(ui: &Ui, cx: &mut Cx<'_>, inner: Rect, top: f32, metered: bool) -> f32 {
+    let latch = top + space::S6 + LINE / 2.0;
     if metered {
         meters::clip_latch(
             ui,
@@ -1827,44 +1703,6 @@ fn clips_and_latch(
         );
     }
     latch + LINE / 2.0 + space::S4
-}
-
-/// "When no solo" and the picker of the idle source of `bus`, from `top`
-/// in `inner`. Returns the picker's rectangle.
-fn idle_source(
-    ui: &mut Ui,
-    cx: &mut Cx<'_>,
-    bus: &CueBus,
-    show: &Show,
-    inner: Rect,
-    top: f32,
-) -> Rect {
-    let row_height = Density::of(ui.ctx()).row();
-    paint_text(
-        ui,
-        Pos2::new(inner.left(), top + LINE / 2.0),
-        Align2::LEFT_CENTER,
-        "When no solo",
-        Role::Label,
-        Token::Dim,
-        inner.width(),
-    );
-    let idle = match bus.idle {
-        CueSource::Silent => "Silent".to_owned(),
-        CueSource::Bus(id) => show
-            .bus(id)
-            .map_or_else(|_| "Missing".to_owned(), |bus| bus.name.clone()),
-    };
-    let mut source = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(
-        Pos2::new(inner.left(), top + LINE + space::S2),
-        Vec2::new(inner.width(), row_height),
-    )));
-    let response = picker(&mut source, &idle, Token::Text, inner.width())
-        .on_hover_text("What the cue bus plays when no strip is soloed");
-    if response.clicked() && cx.online {
-        cx.view.overlay = Some((Overlay::CueSource, response.rect.left_bottom()));
-    }
-    response.rect
 }
 
 #[cfg(test)]

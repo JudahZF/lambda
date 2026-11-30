@@ -14,7 +14,7 @@ use crate::network::{
     Direction, EndpointKey, NetChannel, NetworkLink, NetworkState, RouteOp, RouteRequest, RouteRun,
 };
 use crate::theme::widgets::{action, cell, list_row, note, number, section, text};
-use crate::theme::{LINE, Role, Token, space};
+use crate::theme::{ROW, Role, Token, space};
 
 /// The width of each column.
 const COLUMN: f32 = 340.0;
@@ -267,7 +267,7 @@ fn endpoints(
 ) {
     egui::ScrollArea::vertical()
         .id_salt(("endpoints", lambda))
-        .max_height(LINE * 6.0)
+        .max_height(ROW * 5.0)
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let endpoints = state

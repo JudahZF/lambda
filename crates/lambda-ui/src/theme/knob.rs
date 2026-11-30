@@ -9,8 +9,6 @@
 //!   pointer far to the side of the knob, moves it finely
 //!   ([`drag_speed`]).
 //! - A double click, or Ctrl-click (Cmd-click on macOS), resets it.
-//! - A click on the reading, or Enter with the keyboard focus, opens the
-//!   typing card under it (the value box's), with Reset.
 //! - The wheel over it moves it, a stepped control one step a notch;
 //!   Shift moves it finely. Wheel travel is kept while the engine's answer
 //!   is on its way, so no notch is lost.
@@ -25,7 +23,7 @@
 //! scale is part of its parameter's range travels over that part only; a
 //! stored value outside it still reads as it is.
 //!
-//! In touch mode the reading is a reading only: a touched control comes
+//! The reading is a reading only: a touched control comes
 //! to the tall touch-and-slide fader beside the view's meters
 //! ([`super::rotary::slide`]), which types a value and moves finely.
 
@@ -33,12 +31,8 @@ use egui::{Align2, Id, Rect, Response, Sense, Ui, WidgetInfo};
 
 use super::hardware::{KnobLook, paint_knob, paint_window};
 use super::rotary::{Turned, held, keep_pending, keys_id, wheel_notches, whole_notches};
-use super::value_box::{Entry, typing_card};
-use super::widgets::{
-    drag_position, drag_speed, focus_outline, keep_drag, open_on_enter, open_typing, paint_text,
-    typing_open,
-};
-use super::{Density, Role, Token};
+use super::widgets::{drag_position, drag_speed, focus_outline, keep_drag, paint_text};
+use super::{Role, Token, hit};
 use crate::scale::Scale;
 
 /// Points of vertical drag that move a control over its whole range.
@@ -51,7 +45,7 @@ const NOTCHES: f32 = 50.0;
 /// One rotary control's facts.
 #[derive(Clone, Copy, Debug)]
 pub struct Knob<'a> {
-    /// Where the control keeps its drag and its typed value.
+    /// Where the control keeps its drag.
     pub id: Id,
     /// Where the value that it sent waits for the engine's answer: one
     /// for each parameter, shared with its other controls
@@ -178,16 +172,12 @@ pub fn nearest_step(steps: &[f32], value: f32) -> usize {
     reason = "one control: its input, knob, window, typing and access"
 )]
 pub fn knob(ui: &mut Ui, dial: Rect, reading: Rect, knob: &Knob<'_>, look: &KnobLook) -> Turned {
-    let density = Density::of(ui.ctx());
-    let scale = knob.scale;
-    let typing = knob.id.with("typed");
-    let open = typing_open(ui.ctx(), typing);
-    let sense = if knob.enabled && !open {
+    let sense = if knob.enabled {
         Sense::click_and_drag()
     } else {
         Sense::hover()
     };
-    let response = ui.interact(density.hit(dial), knob.id, sense);
+    let response = ui.interact(hit(dial), knob.id, sense);
     // The value that this knob sent last, while the engine's answer is on
     // its way.
     let held = held(ui, knob.pending);
@@ -196,9 +186,8 @@ pub fn knob(ui: &mut Ui, dial: Rect, reading: Rect, knob: &Knob<'_>, look: &Knob
     let command = ui.input(|input| input.modifiers.command);
     // A reset sends the parameter's default, also where the knob's travel
     // (the model's part of the range) does not reach it.
-    let resetting =
-        knob.enabled && !open && (response.double_clicked() || (command && response.clicked()));
-    let turned = if knob.enabled && !open && !resetting {
+    let resetting = knob.enabled && (response.double_clicked() || (command && response.clicked()));
+    let turned = if knob.enabled && !resetting {
         turn(
             ui,
             &response,
@@ -224,7 +213,6 @@ pub fn knob(ui: &mut Ui, dial: Rect, reading: Rect, knob: &Knob<'_>, look: &Knob
         held.unwrap_or(shown)
     };
     let moving = resetting || target.is_some() || response.dragged() || held.is_some();
-    // The knob shows while its typing card is open too.
     paint_knob(
         ui.painter(),
         dial.center(),
@@ -254,37 +242,6 @@ pub fn knob(ui: &mut Ui, dial: Rect, reading: Rect, knob: &Knob<'_>, look: &Knob
         token,
         reading.width(),
     );
-    // A choice's steps have words, and words over the reading (`Auto`)
-    // are no value: neither reads back. A click on the reading (or Enter)
-    // opens the typing card under it, as on a value box.
-    let typed = if density == Density::Mouse && knob.words.is_none() && over.is_none() {
-        open_on_enter(ui, &response, typing);
-        if open {
-            // Over the window, on the knob that it types for: the controls
-            // under it stay in view.
-            typing_card(ui, reading, (typing, knob.enabled), &scale, (current, true))
-                // A typed value on a stepped control takes the nearest step;
-                // Reset sends the default as it is.
-                .map(|entry| match entry {
-                    Entry::Typed(value) if knob.steps.is_some() => knob.value_at(knob.place(value)),
-                    Entry::Typed(value) => value,
-                    Entry::Reset => knob.reset,
-                })
-        } else {
-            let sense = if knob.enabled {
-                Sense::click()
-            } else {
-                Sense::hover()
-            };
-            let window = ui.interact(reading, knob.id.with("reading"), sense);
-            if window.on_hover_text("Click to type a value").clicked() {
-                open_typing(ui.ctx(), typing);
-            }
-            None
-        }
-    } else {
-        None
-    };
     let response = if knob.active {
         response.on_hover_text(format!("{}: {}", knob.full, knob.reading(shown)))
     } else {
@@ -304,7 +261,6 @@ pub fn knob(ui: &mut Ui, dial: Rect, reading: Rect, knob: &Knob<'_>, look: &Knob
     let value = target
         .map(|place| knob.value_at(place))
         .or(resetting.then_some(knob.reset))
-        .or(typed)
         .filter(|value| value.total_cmp(&held.unwrap_or(shown)).is_ne());
     // What this knob sends replaces what it kept, whatever way it came.
     if let Some(value) = value {

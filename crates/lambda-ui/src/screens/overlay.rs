@@ -38,10 +38,10 @@ use crate::theme::widgets::{
     action, list_row, modal, note, number, popover, popover_title, text, text_field, toggle,
     two_step,
 };
-use crate::theme::{LINE, Role, Token, radius, space};
+use crate::theme::{LINE, ROW, Role, TARGET, Token, radius, space};
 
 /// The width of a form popover.
-const WIDTH: f32 = 320.0;
+const WIDTH: f32 = 440.0;
 /// The most channels that one form adds.
 const MAX_COUNT: u8 = 64;
 
@@ -75,9 +75,12 @@ pub fn show(ctx: &egui::Context, cx: &mut Cx<'_>) {
     }
     let width = match overlay {
         Overlay::Automix(_) => super::automix::POPOVER,
-        Overlay::FxPicker(_) => WIDTH * 2.0,
+        Overlay::FxPicker(_) => WIDTH * 3.0,
         _ => WIDTH,
     };
+    // A row of the popover can open another overlay in its place (the
+    // Monitor popover's Talkback… and Generator…): that one stays.
+    let before = cx.view.overlay.clone();
     let outcome = popover(
         ctx,
         // One area per kind: a new kind sizes itself before it shows.
@@ -156,7 +159,8 @@ pub fn show(ctx: &egui::Context, cx: &mut Cx<'_>) {
     )
     .inner;
     match outcome {
-        Outcome::Open => cx.view.overlay = Some((overlay, pos)),
+        Outcome::Open if cx.view.overlay == before => cx.view.overlay = Some((overlay, pos)),
+        Outcome::Open => {}
         Outcome::Close => cx.view.overlay = None,
         Outcome::Next(next) => cx.view.overlay = Some((next, pos)),
         Outcome::Commit(edits) => {
@@ -336,10 +340,7 @@ fn templates(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, form: &mut NewChannels) 
             idle => format!("{filled} FX, {idle} not running"),
         };
         let current = form.template == Some(template.id);
-        let size = egui::vec2(
-            ui.available_width(),
-            crate::theme::Density::of(ui.ctx()).row(),
-        );
+        let size = egui::vec2(ui.available_width(), ROW);
         let layout = egui::Layout::right_to_left(egui::Align::Center);
         ui.allocate_ui_with_layout(size, layout, |ui| {
             ui.spacing_mut().item_spacing.x = space::S4;
@@ -449,9 +450,16 @@ fn bus_form(ui: &mut Ui, cx: &Cx<'_>, show: &Show, form: &mut NewBus) -> Outcome
 
 fn fx_picker(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -> Outcome {
     let strip = object_name(Some(show), &[], slot.strip.into());
-    // Two columns of families where the popover has their room (the
-    // window bounds it), one on a phone.
-    let two = ui.available_width() >= WIDTH * 2.0 - 1.0;
+    // Up to three columns of families, as many as the popover has room
+    // for (the window bounds it).
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "one to three columns"
+    )]
+    let count = ((ui.available_width() + 1.0) / WIDTH)
+        .floor()
+        .clamp(1.0, 3.0) as usize;
     popover_title(ui, "Add FX", &format!("{strip}, insert {}", slot.index + 1));
     ui.spacing_mut().item_spacing.y = 0.0;
     // Only kinds that the engine runs: others would be placeholders.
@@ -466,24 +474,33 @@ fn fx_picker(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -> Out
         })
         .filter(|(_, kinds)| !kinds.is_empty())
         .collect();
-    // The first column takes families until it holds half of the rows.
+    // Each column takes whole families, about its share of the rows.
     let rows: usize = families.iter().map(|(_, kinds)| kinds.len() + 1).sum();
-    let mut split = 0;
-    let mut first = 0;
-    while two && split < families.len() && first * 2 < rows {
-        first += families[split].1.len() + 1;
-        split += 1;
-    }
-    if !two {
-        split = families.len();
+    let mut parts: Vec<&[(FxFamily, Vec<FxKind>)]> = Vec::new();
+    let mut start = 0;
+    for column in 1..=count {
+        let mut end = start;
+        let mut held: usize = parts
+            .iter()
+            .flat_map(|part| part.iter())
+            .map(|(_, kinds)| kinds.len() + 1)
+            .sum();
+        // A family goes in this column while its middle is before the
+        // column's share of the rows.
+        while let Some((_, kinds)) = families.get(end) {
+            let size = kinds.len() + 1;
+            if column < count && (2 * held + size) * count > 2 * rows * column {
+                break;
+            }
+            held += size;
+            end += 1;
+        }
+        parts.push(&families[start..end]);
+        start = end;
     }
     let mut outcome = Outcome::Open;
-    let count = if two { 2 } else { 1 };
     ui.columns(count, |columns| {
-        for (ui, part) in columns
-            .iter_mut()
-            .zip([&families[..split], &families[split..]])
-        {
+        for (ui, part) in columns.iter_mut().zip(parts) {
             ui.spacing_mut().item_spacing.y = 0.0;
             for (family, kinds) in part {
                 ui.add_space(space::S8);
@@ -1017,9 +1034,9 @@ fn group_settings(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, group: GroupRef) ->
         choice_row(ui, "Colour", |ui| {
             for colour in PALETTE {
                 let (rect, response) =
-                    ui.allocate_exact_size(egui::vec2(18.0, 18.0), Sense::click());
+                    ui.allocate_exact_size(egui::Vec2::splat(TARGET), Sense::click());
                 ui.painter()
-                    .rect_filled(rect.shrink(2.0), radius::SMALL, rail_colour(colour));
+                    .rect_filled(rect.shrink(8.0), radius::SMALL, rail_colour(colour));
                 let border = if current == colour {
                     Some(Token::Text)
                 } else if response.hovered() {
@@ -1153,9 +1170,10 @@ fn strip_settings(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) ->
     });
     choice_row(ui, "Colour", |ui| {
         for colour in PALETTE {
-            let (rect, response) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), Sense::click());
+            let (rect, response) =
+                ui.allocate_exact_size(egui::Vec2::splat(TARGET), Sense::click());
             ui.painter()
-                .rect_filled(rect.shrink(2.0), radius::SMALL, rail_colour(colour));
+                .rect_filled(rect.shrink(8.0), radius::SMALL, rail_colour(colour));
             let border = if view.colour() == colour {
                 Some(Token::Text)
             } else if response.hovered() {
@@ -1494,7 +1512,7 @@ pub fn pairing(
 }
 
 /// The height of a picker's channel list before it scrolls.
-const LIST_HEIGHT: f32 = 320.0;
+const LIST_HEIGHT: f32 = ROW * 10.0;
 
 /// Cancel at the foot of a picker.
 fn cancel(ui: &mut Ui, outcome: Outcome) -> Outcome {

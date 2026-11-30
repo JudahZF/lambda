@@ -34,7 +34,7 @@ use crate::theme::widgets::{
     ChipTone, action, card, chip, hatched_rect, inline_slider, note, paint_state, paint_text,
     section, segmented, text, toggle, two_step,
 };
-use crate::theme::{HAIRLINE, LINE, ROW, Role, Token, radius, space};
+use crate::theme::{CONTROL, HAIRLINE, LINE, ROW, Role, Token, radius, space};
 
 /// The width of a cell.
 const CELL_W: f32 = 80.0;
@@ -43,18 +43,12 @@ const CELL_H: f32 = ROW;
 /// The width of the row names.
 const HEAD: f32 = 168.0;
 /// The height of the column names: the number, then the name.
-const TOP: f32 = 40.0;
+const TOP: f32 = LINE * 2.0 + space::S4;
 /// The width of the send editor beside the grid.
 const EDITOR: f32 = 248.0;
-/// The height of the outputs under the grid with a mouse: the section
-/// line, the action and three rows of outputs.
-const OUTPUTS: f32 = 112.0;
-
-/// The height of the outputs under the grid: in touch mode the action and
-/// the rows are taller, so they keep three rows of outputs.
-fn outputs_height(ui: &Ui) -> f32 {
-    OUTPUTS + (crate::theme::Density::of(ui.ctx()).row() - ROW) * 3.0
-}
+/// The height of the outputs under the grid: the section line, the action
+/// and three rows of outputs.
+const OUTPUTS: f32 = LINE + CONTROL + 3.0 * ROW + space::S4;
 
 /// The state of the routing view.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -366,10 +360,7 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     silence_line(ui, cx, show, line);
     let body = Rect::from_min_max(
         Pos2::new(inner.left(), line.bottom() + space::S8),
-        Pos2::new(
-            inner.right(),
-            inner.bottom() - outputs_height(ui) - space::S8,
-        ),
+        Pos2::new(inner.right(), inner.bottom() - OUTPUTS - space::S8),
     );
     // Below a grid of its names and three bus columns beside the editor (a
     // phone, a narrow tablet), the editor goes under the grid.

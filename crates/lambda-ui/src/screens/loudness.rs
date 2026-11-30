@@ -18,7 +18,7 @@ use crate::app::{Command, Cx};
 use crate::mirror::Mirror;
 use crate::screens::mixer::strip_label;
 use crate::theme::widgets::{action, card, dot, paint_text, section, text};
-use crate::theme::{Density, LINE, Role, Token, radius, space};
+use crate::theme::{CONTROL, LINE, ROW, Role, Token, radius, space};
 
 /// The bottom of the loudness scales, in LUFS and dBTP.
 const FLOOR: f32 = -60.0;
@@ -204,14 +204,14 @@ fn tap_row(
     // actions stack.
     let narrow = ui.available_width() < ROW_WIDTH;
     let (width, height) = if narrow {
-        (
-            ui.available_width(),
-            NARROW_HEIGHT + Density::of(ui.ctx()).row(),
-        )
+        (ui.available_width(), NARROW_HEIGHT + ROW)
     } else {
         // The name, two lines of numbers, the bars' names, the bars and
         // their scales.
-        (ROW_WIDTH, LINE * 5.0 + BAR + space::S8 * 2.0 + space::S4)
+        (
+            ROW_WIDTH,
+            HEAD + LINE * 4.0 + BAR + space::S8 * 2.0 + space::S4,
+        )
     };
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
     card(ui, rect, selected);
@@ -222,7 +222,7 @@ fn tap_row(
     let words = tap_words(show, tap);
     paint_text(
         ui,
-        inner.left_top() + Vec2::new(0.0, LINE / 2.0),
+        inner.left_top() + Vec2::new(0.0, if narrow { LINE } else { HEAD } / 2.0),
         Align2::LEFT_CENTER,
         &words,
         Role::Strong,
@@ -236,7 +236,7 @@ fn tap_row(
     let running = meter.is_none_or(|meter| meter.running);
     if narrow {
         state(ui, Pos2::new(inner.right() - STATE, inner.top()), running);
-        let row = Density::of(ui.ctx()).row();
+        let row = ROW;
         let mut actions = ui.new_child(
             egui::UiBuilder::new()
                 .id_salt(("loudness-actions", tap))
@@ -256,7 +256,7 @@ fn tap_row(
         None => {
             paint_text(
                 ui,
-                inner.left_top() + Vec2::new(0.0, LINE * 1.5 + space::S4),
+                inner.left_top() + Vec2::new(0.0, HEAD + LINE / 2.0 + space::S4),
                 Align2::LEFT_CENTER,
                 "Waiting for the engine.",
                 Role::Label,
@@ -278,13 +278,17 @@ fn tap_actions(ui: &mut Ui, cx: &mut Cx<'_>, tap: LoudnessTap, inner: Rect, runn
             .id_salt(("loudness-actions", tap))
             .max_rect(Rect::from_min_size(
                 Pos2::new(inner.left() + READINGS, inner.top()),
-                Vec2::new(inner.width() - READINGS, LINE),
+                Vec2::new(inner.width() - READINGS, HEAD),
             ))
             .layout(egui::Layout::right_to_left(egui::Align::Center)),
     );
     tap_buttons(&mut actions, cx, tap, running, true);
     let left = actions.min_rect().left() - space::S8 - STATE;
-    state(ui, Pos2::new(left, inner.top()), running);
+    state(
+        ui,
+        Pos2::new(left, inner.top() + (HEAD - LINE) / 2.0),
+        running,
+    );
 }
 
 /// Start or Stop, Reset and Remove, in reading order; `backwards` for a
@@ -350,7 +354,9 @@ fn state(ui: &Ui, at: Pos2, running: bool) {
 }
 
 /// The width of a tap row's state.
-const STATE: f32 = 64.0;
+const STATE: f32 = 80.0;
+/// The height of a tap row's head: its name, its state and its actions.
+const HEAD: f32 = CONTROL;
 /// The width of a whole tap row.
 const ROW_WIDTH: f32 = READINGS + 3.0 * 120.0;
 /// The height of a narrow tap row over its actions: the name, four lines
@@ -433,7 +439,7 @@ fn narrow_readings(ui: &Ui, show: &Show, meter: &LoudnessMeter, inner: Rect, onl
 
 /// The numbers and bars of a tap row, on its second to fourth lines.
 fn tap_readings(ui: &Ui, show: &Show, meter: &LoudnessMeter, inner: Rect, online: bool) {
-    let line = |row: f32| inner.top() + LINE * (row + 0.5) + space::S4;
+    let line = |row: f32| inner.top() + HEAD - LINE + LINE * (row + 0.5) + space::S4;
     let mut readings = format!(
         "M {}  S {}  I {} LUFS   LRA {} LU",
         number(meter.momentary),

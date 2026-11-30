@@ -17,7 +17,7 @@ use crate::app::{Armed, Cx};
 use crate::theme::widgets::{
     ButtonKind, button, cell, list_row, note, number, section, text, text_field, toggle, two_step,
 };
-use crate::theme::{Density, Role, Token, space};
+use crate::theme::{CONTROL, Role, Token, least, space};
 
 /// A text field of the editor that the operator types in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -205,12 +205,12 @@ fn editor(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, list: &CueList, selected: O
 
 /// The widths of the columns of a cue row: place, number, name, scene,
 /// Up, Down and Remove. Each control keeps its column whatever the texts.
-const COLUMNS: [f32; 8] = [32.0, 72.0, 160.0, 180.0, 56.0, 64.0, 88.0, 136.0];
+const COLUMNS: [f32; 8] = [40.0, 84.0, 180.0, 200.0, 64.0, 80.0, 112.0, 160.0];
 
 /// Draws `add` in a column of `width`, as high as a control, at the
 /// left of it.
 fn column(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
-    let height = Density::of(ui.ctx()).control();
+    let height = CONTROL;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
     let layout = egui::Layout::left_to_right(egui::Align::Center);
     let mut cell = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
@@ -369,7 +369,7 @@ fn move_line(
             Role::Body,
             Token::Text,
         );
-        let width = Density::of(ui.ctx()).least(Vec2::new(56.0, 0.0)).x;
+        let width = least(Vec2::new(56.0, 0.0)).x;
         let field = number(ui, &mut place, 1..=list.cues.len(), width);
         let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         text(

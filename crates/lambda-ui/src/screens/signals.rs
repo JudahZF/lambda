@@ -146,23 +146,6 @@ pub fn talk(ui: &Ui, cx: &mut Cx<'_>, show: &Show, rect: Rect) {
     }
 }
 
-/// "Talkback…" over "Generator…", each as wide and high as `first`, the
-/// first in `first`: each opens its popover under it. Returns the bottom of
-/// the second.
-pub fn entries(ui: &Ui, cx: &mut Cx<'_>, first: Rect) -> f32 {
-    let second = first.translate(Vec2::new(0.0, first.height() + space::S4));
-    for (place, label, signal) in [
-        (first, "Talkback…", Signal::Talkback),
-        (second, "Generator…", Signal::Generator),
-    ] {
-        let id = Id::new(("cue-signal", label));
-        if toggle_at(ui, place, id, label, cx.online, false, Token::Text).clicked() {
-            cx.view.overlay = Some((Overlay::Signal(signal), place.left_bottom()));
-        }
-    }
-    second.bottom()
-}
-
 /// Solo in place of `cue` in words, while it is armed: `Cue A: solo in
 /// place armed`, or while it acts `Cue A: solo in place · 5 channels muted`.
 /// `None` while it is not armed.
@@ -595,7 +578,7 @@ fn buses(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, signal: Signal) {
         });
 }
 
-/// In touch mode, the cue column's settings that are set once, which the
+/// The cue column's settings that are set once, which the
 /// column leaves out so that its level fader keeps a usable height: "One
 /// solo", Mono, Clear clips, the source when no strip is soloed, and the
 /// Talkback and Generator popovers.
@@ -656,9 +639,7 @@ pub fn monitor(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) -> bool {
     let bus = show.cue_bus(cue);
     let param = |param| ParamRef::cue_param(cue, param);
     popover_title(ui, "Monitor", cue.name());
-    if crate::theme::Density::of(ui.ctx()) == crate::theme::Density::Touch {
-        column_settings(ui, cx, show);
-    }
+    column_settings(ui, cx, show);
     let db = |range: std::ops::RangeInclusive<f32>| Scale {
         min: *range.start(),
         max: *range.end(),

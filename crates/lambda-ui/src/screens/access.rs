@@ -237,6 +237,7 @@ pub fn lock_section(ui: &mut Ui, lock: &mut SurfaceLock) {
 
 /// A hidden text field for a PIN.
 fn pin_field(ui: &mut Ui, value: &mut String, hint: &str) -> egui::Response {
+    let margin = crate::theme::widgets::field_margin(ui);
     ui.add(
         egui::TextEdit::singleline(value)
             .password(true)
@@ -246,6 +247,7 @@ fn pin_field(ui: &mut Ui, value: &mut String, hint: &str) -> egui::Response {
                     .font(Role::Body.font())
                     .color(Token::Faint.color()),
             )
+            .margin(margin)
             .desired_width(PIN_FIELD),
     )
 }

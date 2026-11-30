@@ -24,7 +24,7 @@ use crate::app::Cx;
 use crate::screens::patch::{active_backend, io_label, port_label, port_names};
 use crate::screens::preamp::{driver_why, target_name};
 use crate::theme::widgets::{action, list_row, note, picker, section, text, toggle};
-use crate::theme::{LINE, Role, Token, space};
+use crate::theme::{ROW, Role, Token, space};
 
 /// The width of the link picker.
 const PICKER: f32 = 160.0;
@@ -355,7 +355,7 @@ fn link_rows(
     }
     egui::ScrollArea::vertical()
         .id_salt(("preamp-link", preamp.id))
-        .max_height(LINE * 8.0)
+        .max_height(ROW * 6.0)
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for input in (0..inputs).map(IoChannel) {

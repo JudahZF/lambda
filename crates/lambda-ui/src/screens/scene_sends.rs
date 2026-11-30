@@ -27,7 +27,7 @@ use crate::theme::widgets::{
     ButtonKind, Typed, button, galley, note, paint_text, segmented, text, text_field, two_step,
     typed,
 };
-use crate::theme::{Density, Role, Token, radius, space};
+use crate::theme::{CONTROL, ROW, Role, Token, radius, space};
 
 /// The kind of MIDI message of the form.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -201,7 +201,7 @@ fn label(ui: &mut Ui, words: &str, token: Token) {
     let width = galley(ui, words, Role::Body, token, ui.available_width())
         .size()
         .x;
-    let height = Density::of(ui.ctx()).control();
+    let height = CONTROL;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
     paint_text(
         ui,
@@ -238,7 +238,7 @@ fn present_outputs(cx: &mut Cx<'_>) -> Option<Vec<String>> {
 /// into a typed field: text that does not read, or a number outside the
 /// range, shows the "cannot read" state of typed values.
 fn range_field(ui: &mut Ui, salt: &str, value: &mut u8, range: RangeInclusive<u8>, width: f32) {
-    let height = Density::of(ui.ctx()).row();
+    let height = ROW;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
     let id = ui.id().with(("scene-send-number", salt));
     let read = |text: &str| text.trim().parse::<u8>().ok().filter(|n| range.contains(n));

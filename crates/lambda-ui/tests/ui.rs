@@ -61,10 +61,15 @@ fn every_screen_and_overlay_draws() {
     }
     let mixer = ui.frames(2);
     for text in [
-        "Lambda", "Kick", "Vox", "Keys", "Main", "Cue A", "Comp", "Mute", "PFL",
+        "Lambda", "Kick", "Vox", "Keys", "Main", "Cue A", "Mute", "PFL",
     ] {
         assert!(contains(&mixer, text), "the mixer lacks {text:?}");
     }
+    // A column sums up its inserts in one row.
+    assert!(
+        mixer.iter().any(|line| line.text.ends_with(" FX")),
+        "the mixer lacks the insert summary"
+    );
 
     let view = ui.app.view_mut();
     view.screen = Screen::Strip;
@@ -679,15 +684,7 @@ fn a_placeholder_fx_shows_as_not_running() {
         .collect();
     fake.set_fx(&runs);
     let mut ui = Harness::new(&fake);
-    let mixer = ui.frames(4);
-    // A mixer slot is too narrow for the words: they show on hover.
-    ui.frame(vec![Event::PointerMoved(find(&mixer, "Comp").center())]);
-    let hovered = ui.frames(60);
-    assert!(
-        contains(&hovered, "This engine does not run Compressor"),
-        "Kick's Compressor is a placeholder"
-    );
-
+    ui.frames(4);
     let view = ui.app.view_mut();
     view.select(StripRef::Channel(KICK));
     view.insert = Some(1);
@@ -916,14 +913,17 @@ fn changes_that_cannot_be_undone_need_a_second_click() {
     );
 }
 
-/// The cue column sets the source of the cue bus when no strip is soloed.
+/// The cue column's Monitor… sets the source of the cue bus when no strip
+/// is soloed.
 #[test]
 fn the_cue_column_sets_the_idle_source() {
     let fake = FakeLink::new(demo_show());
     let mut ui = Harness::new(&fake);
     ui.frames(4);
+    ui.click_text("Monitor…");
+    ui.frames(1);
     ui.click_text("Silent");
-    let painted = ui.frames(1);
+    let painted = ui.frames(2);
     let title = find(&painted, "Cue source");
     let main = painted
         .iter()
@@ -1162,7 +1162,7 @@ fn the_patch_screen_subscribes_found_streams() {
     }
 
     ui.click_in_row("Stage box", "Subscribe");
-    let picker = ui.frames(1);
+    let picker = ui.frames(2);
     assert!(contains(&picker, "Stage box to inputs") && contains(&picker, "8 channels"));
     ui.click_text("In 9–16");
     let receives = fake.show().aes67.receives;
@@ -1466,6 +1466,8 @@ fn layers_page_the_strips() {
     }
     let fake = FakeLink::new(show);
     let mut ui = Harness::new(&fake);
+    // Wide enough for 16 columns on one page.
+    ui.size = egui::Vec2::new(2600.0, 1080.0);
     let painted = ui.frames(4);
     assert!(
         shows(&painted, "Kick") && shows(&painted, "Ch 10"),
@@ -1473,24 +1475,18 @@ fn layers_page_the_strips() {
     );
     assert_eq!(rail_letters(&painted), ["A", "B"]);
 
-    // The size toggles are the lowest "8", "12" and "16" in the rail.
-    let size = |painted: &[Painted], text: &str| {
-        painted
-            .iter()
-            .filter(|line| line.text == text && line.rect.left() < 90.0)
-            .max_by(|a, b| a.rect.top().total_cmp(&b.rect.top()))
-            .map(|line| line.rect.center())
-            .expect("the rail shows the sizes")
-    };
-    ui.click(size(&painted, "8"));
-    let painted = ui.frames(2);
+    // The size step at the rail's foot goes 12, 16, 8 and round.
+    ui.click(find(&painted, "12 cols").center());
+    let painted = ui.click_text("16 cols");
+    assert!(shows(&painted, "8 cols"));
     assert!(shows(&painted, "Ch 8") && !shows(&painted, "Ch 9"));
 
     let painted = ui.click_text("B");
     assert!(shows(&painted, "Ch 9") && !shows(&painted, "Kick"));
 
-    ui.click(size(&painted, "16"));
-    let painted = ui.frames(2);
+    ui.click(find(&painted, "8 cols").center());
+    let painted = ui.click_text("12 cols");
+    assert!(shows(&painted, "16 cols"));
     assert!(
         shows(&painted, "Kick") && shows(&painted, "Ch 9"),
         "the layer that holds Ch 9 shows"

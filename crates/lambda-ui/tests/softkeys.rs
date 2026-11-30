@@ -249,6 +249,8 @@ fn a_show_with_no_key_shows_the_entry_and_no_bar() {
 fn the_editor_adds_a_picked_key_and_removes_one_in_two_steps() {
     let fake = FakeLink::new(show(Vec::new()));
     let mut ui = Harness::new(&fake);
+    // A window tall enough for the whole editor, so none of it scrolls.
+    ui.size = egui::Vec2::new(1920.0, 1600.0);
     ui.open(Screen::Mixer);
     ui.click_text("Soft keys…");
     ui.click_text("+ Add key");

@@ -74,7 +74,7 @@ impl Harness {
             images: Vec::new(),
             textures: HashMap::new(),
             dropped: Vec::new(),
-            size: Vec2::new(1600.0, 920.0),
+            size: Vec2::new(1920.0, 1080.0),
             widgets: Vec::new(),
             described: Vec::new(),
             shown: Vec::new(),
@@ -319,7 +319,7 @@ fn boxes(shape: &Shape, clip: Rect, whole: &mut Vec<Rect>, cut: &mut Vec<Rect>) 
         Shape::Rect(rect) if rect.fill.a() > 0 || !rect.stroke.is_empty() => {
             let size = rect.rect.size();
             let seen = rect.rect.intersect(clip);
-            if size.y >= 12.0 && size.y <= 48.0 && size.x <= 320.0 && seen.is_positive() {
+            if size.y >= 12.0 && size.y <= 56.0 && size.x <= 320.0 && seen.is_positive() {
                 if seen == rect.rect {
                     whole.push(seen);
                 } else {

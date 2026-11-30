@@ -1225,7 +1225,7 @@ fn found_streams(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, report: Option<&Aes6
     }
     egui::ScrollArea::vertical()
         .id_salt("found-streams")
-        .max_height(LINE * 12.0)
+        .max_height(ROW * 9.0)
         .show(ui, |ui| {
             for found in &report.found {
                 table_row(ui, |ui| {

@@ -77,7 +77,10 @@ fn the_generator_popover_turns_it_on_and_every_screen_says_so() {
     let fake = FakeLink::new(show());
     let mut ui = Harness::new(&fake);
     ui.open(Screen::Mixer);
-    let painted = ui.click_text("Generator…");
+    // The cue column's Monitor… holds the Generator entry.
+    ui.click_text("Monitor…");
+    ui.click_text("Generator…");
+    let painted = ui.frames(2);
     ui.click(under(&painted, "Generator", "Wedge").center());
     ui.frames(2);
     assert_eq!(
@@ -146,6 +149,8 @@ fn the_monitor_popover_names_its_controls_and_who_holds_solo_in_place() {
     show.cue.solo_in_place = true;
     let fake = FakeLink::new(show);
     let mut ui = Harness::new(&fake);
+    // A window tall enough for the whole popover, so none of it scrolls.
+    ui.size = egui::Vec2::new(1920.0, 2000.0);
     ui.open(Screen::Mixer);
     ui.click_text("Cue B");
     ui.frames(2);

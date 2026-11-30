@@ -23,7 +23,7 @@ use crate::theme::widgets::{
     action, galley, note, paint_state, paint_text, section, state, text, toggle, two_step,
     vertical_meter,
 };
-use crate::theme::{CONTROL, DOT, LINE, Role, Token, space};
+use crate::theme::{CONTROL, DOT, LINE, ROW, Role, Token, least, space};
 
 mod files;
 
@@ -100,9 +100,7 @@ pub fn mark_width(ui: &Ui, cx: &Cx<'_>, short: bool) -> f32 {
             .x
             + DOT
             + space::S6;
-        crate::theme::Density::of(ui.ctx())
-            .least(Vec2::new(width, CONTROL))
-            .x
+        least(Vec2::new(width, CONTROL)).x
     })
 }
 
@@ -113,7 +111,7 @@ pub fn mark(left: &mut Ui, cx: &mut Cx<'_>, short: bool) {
         return;
     };
     let width = mark_width(left, cx, short);
-    let size = crate::theme::Density::of(left.ctx()).least(Vec2::new(width, CONTROL));
+    let size = least(Vec2::new(width, CONTROL));
     let (rect, response) = left.allocate_exact_size(size, Sense::click());
     paint_state(
         left,
@@ -546,8 +544,8 @@ fn player(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, now: &RecorderState) {
 /// The player's position as a bar. A click or a touch on it locates there.
 fn position_bar(ui: &mut Ui, cx: &mut Cx<'_>, position: u64, frames: u64) {
     let width = ui.available_width().min(480.0);
-    // In touch mode the bar takes a finger: the area is a touch row high.
-    let height = (BAR + LINE).max(crate::theme::Density::of(ui.ctx()).row());
+    // The bar takes a finger: the area is a row high.
+    let height = (BAR + LINE).max(ROW);
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
     let bar = Rect::from_center_size(rect.center(), Vec2::new(width, BAR));
     let painter = ui.painter();

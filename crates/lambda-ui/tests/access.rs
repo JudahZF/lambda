@@ -6,7 +6,7 @@ mod support;
 use egui::accesskit::Role;
 use egui::{Event, Vec2};
 use lambda_protocol::Access;
-use lambda_ui::{FakeLink, Screen, TouchMode};
+use lambda_ui::{FakeLink, Screen};
 use support::harness::{Harness, shows};
 use support::{MON, demo_show};
 
@@ -60,7 +60,6 @@ fn every_control_of_a_mix_client_sends_only_what_its_access_allows() {
     let fake = FakeLink::new(demo_show());
     let mut ui = Harness::new(&fake);
     ui.ctx.enable_accesskit();
-    ui.app.view_mut().touch = TouchMode::On;
     ui.size = Vec2::new(390.0, 844.0);
     ui.frames(4);
     fake.set_access(Access::Mix(vec![MON]));

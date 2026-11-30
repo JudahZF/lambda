@@ -138,7 +138,7 @@ fn menu_of(ui: &mut Harness, label: &str) -> Menu {
             .into_iter()
             .filter(|line| {
                 line.rect.left() >= at.x
-                    && line.rect.right() <= at.x + 360.0
+                    && line.rect.right() <= at.x + 520.0
                     && line.rect.top() >= at.y
             })
             .collect();
@@ -322,7 +322,8 @@ fn the_menu_lists_what_applies() {
     ui.click(menu.find("Copy"));
     let painted = ui.frames(2);
     assert!(contains(&painted, "Copied Compressor from Kick insert 2"));
-    let menu = menu_of(&mut ui, "Insert 4");
+    // The first free position shows: Kick's insert 1.
+    let menu = menu_of(&mut ui, "Insert 1");
     assert!(menu.shows("Add FX…"));
     assert!(menu.shows("Paste FX"));
     assert!(!menu.shows("Bypass"));
@@ -529,7 +530,7 @@ fn copy_on_one_strip_pastes_on_another() {
         let painted = ui.frames(1);
         let next = painted
             .iter()
-            .find(|line| line.text == "›" && line.rect.top() < 140.0)
+            .find(|line| line.text == "›" && line.rect.top() < 200.0)
             .expect("the next strip button")
             .rect
             .center();
@@ -688,7 +689,8 @@ fn an_alt_drag_copies() {
     let fake = FakeLink::new(demo_show());
     let (mut ui, painted) = strip_page(&fake, StripRef::Channel(KICK));
     let from = find(&painted, "Comp").center();
-    let to = find(&painted, "Insert 4").center();
+    // The first free position: Kick's insert 1.
+    let to = find(&painted, "Insert 1").center();
     ui.modifiers = egui::Modifiers::ALT;
     ui.drag(from, to, 8, false);
     ui.modifiers = egui::Modifiers::NONE;
@@ -699,39 +701,10 @@ fn an_alt_drag_copies() {
         slot,
         InsertSlot {
             strip: StripRef::Channel(KICK),
-            index: 3
+            index: 0
         }
     );
     assert_eq!(fake.show().channel(KICK).unwrap().inserts[1], Some(COMP));
-}
-
-/// Spec: on the mixer, an insert slot drags onto an empty slot of
-/// another strip of the same width: one `MoveFx`.
-#[test]
-fn a_mixer_slot_drags_to_another_strip() {
-    let fake = FakeLink::new(demo_show());
-    let mut ui = Harness::new(&fake);
-    let painted = ui.frames(4);
-    let from = find(&painted, "Comp").center();
-    let mut adds: Vec<Pos2> = painted
-        .iter()
-        .filter(|line| line.text == "+ FX" && line.rect.top() < 840.0)
-        .map(|line| line.rect.center())
-        .collect();
-    adds.sort_by(|a, b| a.x.total_cmp(&b.x));
-    // Kick's first column, then Vox's; a narrow column says "+ FX".
-    ui.drag(from, adds[1], 8, false);
-    ui.frames(2);
-    assert_eq!(
-        last_edits(&fake),
-        [Edit::MoveFx {
-            fx: COMP,
-            slot: InsertSlot {
-                strip: StripRef::Channel(VOX),
-                index: 0
-            }
-        }]
-    );
 }
 
 /// Spec: a step to the previous or next strip, by the header's › or the

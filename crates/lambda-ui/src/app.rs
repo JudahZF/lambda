@@ -42,7 +42,9 @@ use crate::session::Session;
 use crate::theme::widgets::{
     cancel_typing, focus_outline, galley, list_row, paint_text, pill, tabs, text, toggle,
 };
-use crate::theme::{self, BANNER, CONTROL, DOT, HAIRLINE, Role, TOP_BAR, Token, radius, space};
+use crate::theme::{
+    self, BANNER, CONTROL, DOT, HAIRLINE, NAME_BAR, ROW, Role, TOP_BAR, Token, radius, space,
+};
 
 /// A screen of the app. The head shows one tab per screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -355,18 +357,17 @@ pub struct View {
     pub soft_keys: SoftKeysView,
     /// The taps of the Tap tempo soft keys, on the UI clock ([`Cx::now`]).
     pub tap: lambda_model::TapEstimator,
-    /// The operator's touch mode (Setup).
-    pub touch: theme::TouchMode,
     /// The operator's display scale (Setup).
     pub scale: theme::DisplayScale,
+    /// The scale before the operator changed it, and the time of the
+    /// change, while the "Keep this size?" prompt waits
+    /// ([`screens::setup::scale_prompt`]).
+    pub scale_trial: Option<(theme::DisplayScale, f64)>,
     /// The personal mix's groups, which stay on this client.
     pub personal: screens::personal::PersonalView,
     /// The warnings that the operator put away on the Mixer and the Strip
     /// screens ([`screens::notice::key`]), until their words change.
     pub hidden_notices: Vec<String>,
-    /// True once this client had a touch, or is a touch device: the
-    /// automatic touch mode is then on.
-    pub touched: bool,
     /// The page of the mixer's columns when they do not all fit
     /// ([`screens::mixer::layout`]).
     pub page: usize,
@@ -722,11 +723,10 @@ impl Default for View {
             spill: None,
             soft_keys: SoftKeysView::default(),
             tap: lambda_model::TapEstimator::default(),
-            touch: theme::TouchMode::Auto,
             scale: theme::DisplayScale::default(),
+            scale_trial: None,
             personal: screens::personal::PersonalView::default(),
             hidden_notices: Vec::new(),
-            touched: false,
             page: 0,
             followed: None,
             surface: screens::access::SurfaceLock::default(),
@@ -736,7 +736,7 @@ impl Default for View {
 
 impl View {
     /// Ends every pending prompt, selection and armed two-step: each holds
-    /// what it showed of one engine run (the matrix Replace prompt and touch
+    /// what it showed of one engine run (the matrix Replace prompt and tap
     /// selection, the soundcheck panel and its shortcut prompts). For a new
     /// link, a new run of the engine and a new access.
     pub fn forget_prompts(&mut self) {
@@ -745,7 +745,6 @@ impl View {
         matrix.confirm = None;
         matrix.pick = None;
         matrix.stale = None;
-        matrix.press = None;
         self.patch.shortcut = None;
         self.patch.shortcut_stale = None;
         self.patch.soundcheck = false;
@@ -1181,12 +1180,6 @@ impl LambdaApp {
         &mut self.view
     }
 
-    /// The operator's touch mode, for the program around the app to keep
-    /// for this client; it sets it back through [`Self::view_mut`].
-    pub fn touch_mode(&self) -> theme::TouchMode {
-        self.view.touch
-    }
-
     /// The operator's display scale, for the program around the app to
     /// keep for this client; it sets it back through [`Self::view_mut`].
     pub fn display_scale(&self) -> theme::DisplayScale {
@@ -1231,10 +1224,13 @@ impl LambdaApp {
             .into_iter()
             .filter(|screen| self.has_screen(*screen))
             .collect();
-        // The sizes of this frame: a touch turns the automatic mode on.
-        self.view.touched |= ui.input(egui::InputState::has_touch_screen);
-        self.view.touch.density(self.view.touched).install(ui.ctx());
         // The display scale is the zoom of the context, from the next frame.
+        // A scale that leaves less than the least width (a stored scale of
+        // an older version, or a narrower window) falls back to 100 %.
+        let pixels = ui.ctx().content_rect().width() * ui.ctx().zoom_factor();
+        if self.view.scale_trial.is_none() && !self.view.scale.fits(pixels) {
+            self.view.scale = theme::DisplayScale::X100;
+        }
         ui.ctx().set_zoom_factor(self.view.scale.factor());
         let link = self.session.link_state();
         let failure = self.session.link_failure();
@@ -1316,12 +1312,9 @@ impl LambdaApp {
             keyboard(ui, &mut cx);
         }
         bars(ui, &mut cx, link, &screens);
-        // On a phone a banner has two lines, so its message is not cut. A
-        // banner is as high as its actions, touch size too.
+        // On a phone a banner has two lines, so its message is not cut.
         let banner = if ui.available_width() < screens::mixer::PHONE {
             BANNER + theme::LINE
-        } else if theme::Density::of(ui.ctx()) == theme::Density::Touch {
-            BANNER.max(theme::TOUCH + space::S6)
         } else {
             BANNER
         };
@@ -1408,10 +1401,7 @@ impl LambdaApp {
             } else if !all.is_empty() {
                 // Every notice is put away: a small "N hidden" keeps them in
                 // reach.
-                let height = match theme::Density::of(ui.ctx()) {
-                    theme::Density::Mouse => theme::LINE + space::S4,
-                    theme::Density::Touch => theme::TOUCH,
-                } + space::S6;
+                let height = BANNER;
                 egui::Panel::top(egui::Id::new("hidden-notices"))
                     .exact_size(height)
                     .resizable(false)
@@ -1478,6 +1468,7 @@ impl LambdaApp {
         screens::overlay::show(ui.ctx(), &mut cx);
         screens::access::view_hint(ui.ctx(), central.response.rect, cx.mirror.access());
         screens::access::show_lock(ui.ctx(), &mut cx.view.surface);
+        screens::setup::scale_prompt(ui.ctx(), &mut cx);
         let pairing = host
             .pairing
             .as_ref()
@@ -1789,7 +1780,7 @@ fn bars(ui: &mut Ui, cx: &mut Cx<'_>, link: LinkState, screens: &[Screen]) {
             .frame(egui::Frame::new().fill(Token::Base.color()))
     };
     let bar = Bar::of(ui, cx, link, screens);
-    let row = theme::Density::of(ui.ctx()).control() + space::S8;
+    let row = CONTROL + space::S8;
     #[allow(clippy::cast_precision_loss, reason = "a few rows")]
     let height = TOP_BAR + row * bar.rows.len() as f32;
     let head = panel(egui::Panel::top("head"), height)
@@ -1800,8 +1791,7 @@ fn bars(ui: &mut Ui, cx: &mut Cx<'_>, link: LinkState, screens: &[Screen]) {
     if matches!(cx.mirror.access(), lambda_protocol::Access::Mix(_)) {
         return;
     }
-    let density = theme::Density::of(ui.ctx());
-    panel(egui::Panel::bottom("names"), density.name_bar())
+    panel(egui::Panel::bottom("names"), NAME_BAR)
         .show_inside(ui, |ui| screens::names::show(ui, cx));
     let folded = screens::softkeys::folded(ui.ctx()) && !cx.view.soft_keys.open;
     if !folded
@@ -1851,6 +1841,17 @@ const RESERVED: [&str; 3] = ["DSP", "misses", "underruns"];
 
 /// The gap between two parts of the top bar.
 const GAP: f32 = space::S12;
+
+impl Fold {
+    /// The gap between two parts of the first row: narrower at the last
+    /// fold, so a phone of 360 px keeps the take's time whole.
+    const fn gap(self) -> f32 {
+        match self {
+            Self::Verbs => space::S6,
+            _ => GAP,
+        }
+    }
+}
 
 /// One item of the top bar's states, left to right.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1955,7 +1956,7 @@ impl Bar {
             Fold::Tabs,
         ]
         .into_iter()
-        .find(|fold| bar.used(*fold) <= width - engine(*fold) - space::S24)
+        .find(|fold| bar.used(*fold) <= width - engine(*fold) - fold.gap() * 2.0)
         .unwrap_or(Fold::Verbs);
         if bar.fold >= Fold::StatesBelow {
             bar.rows = pack(width, &state_widths, safety, verb);
@@ -1985,7 +1986,7 @@ impl Bar {
         ];
         (parts.iter())
             .filter(|width| **width > 0.0)
-            .map(|width| width + GAP)
+            .map(|width| width + fold.gap())
             .sum()
     }
 }
@@ -2252,7 +2253,7 @@ fn left_group(ui: &mut Ui, cx: &mut Cx<'_>, screens: &[Screen], bar: &Bar) {
             return None;
         }
         let rect = Rect::from_min_max(Pos2::new(x, row.top()), Pos2::new(x + width, row.bottom()));
-        x += width + GAP;
+        x += width + fold.gap();
         let mut part = ui.new_child(
             UiBuilder::new()
                 .max_rect(rect)
@@ -2380,7 +2381,7 @@ fn scene_reading(ui: &mut Ui, cx: &mut Cx<'_>) {
         return;
     };
     let pad = space::S6;
-    let height = theme::Density::of(ui.ctx()).row();
+    let height = ROW;
     let (rect, response) = ui.allocate_exact_size(
         Vec2::new(scene_reading_width(ui, cx), height),
         Sense::click(),
@@ -2457,7 +2458,7 @@ fn top_bar(ui: &mut Ui, cx: &mut Cx<'_>, link: LinkState, screens: &[Screen], ba
     let left_rect = Rect::from_min_max(
         first.min,
         Pos2::new(
-            (first.right() - status - space::S24).max(first.left()),
+            (first.right() - status - bar.fold.gap() * 2.0).max(first.left()),
             first.bottom(),
         ),
     );
@@ -2470,7 +2471,10 @@ fn top_bar(ui: &mut Ui, cx: &mut Cx<'_>, link: LinkState, screens: &[Screen], ba
     left_group(&mut left, cx, screens, bar);
     // The readouts take what the left part leaves.
     let used = (left_rect.left() + bar.used(bar.fold)).min(left_rect.right());
-    let right_rect = Rect::from_min_max(Pos2::new(used + space::S24, first.top()), first.max);
+    let right_rect = Rect::from_min_max(
+        Pos2::new(used + bar.fold.gap() * 2.0, first.top()),
+        first.max,
+    );
     let mut right = ui.new_child(
         UiBuilder::new()
             .max_rect(right_rect)
@@ -2506,7 +2510,7 @@ fn top_bar(ui: &mut Ui, cx: &mut Cx<'_>, link: LinkState, screens: &[Screen], ba
     for (label, value, token) in cells.into_iter().rev() {
         readout(&mut right, label, value, token);
     }
-    let height = theme::Density::of(ui.ctx()).control() + space::S8;
+    let height = CONTROL + space::S8;
     for (index, items) in (0u8..).zip(&bar.rows) {
         let top = first.bottom() + f32::from(index) * height;
         let row_rect = Rect::from_min_size(

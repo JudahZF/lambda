@@ -18,7 +18,7 @@ use crate::theme::widgets::{
     action, galley, inline_slider, list_row, note, paint_state, paint_text, popover_title,
     reduction_bar, state, tabs, text, text_field, toggle, two_step,
 };
-use crate::theme::{DOT, Density, LINE, Role, Token, space};
+use crate::theme::{DOT, LINE, Role, Token, hit, space};
 
 /// A scale in dB over `range`.
 const fn db_scale(range: std::ops::RangeInclusive<f32>) -> Scale {
@@ -42,7 +42,7 @@ const REMOVE_GROUP: &str = "automix-remove";
 const REMOVE_MEMBER: &str = "automix-remove-member";
 
 /// The width of a member column.
-const COLUMN: f32 = 96.0;
+const COLUMN: f32 = 120.0;
 /// The width of the popover: six member columns side by side. More scroll.
 pub const POPOVER: f32 = 6.0 * (COLUMN + space::S8);
 /// The height of a member's gain meter.
@@ -701,7 +701,7 @@ pub fn mark(
         );
         rect = rect.union(painted);
     }
-    let hit = Density::of(ui.ctx()).hit(rect);
+    let hit = hit(rect);
     let response = ui
         .interact(hit, ui.id().with(("automix-mark", channel)), Sense::click())
         .on_hover_text(format!("{long} in automix group {}: open it", group.name));

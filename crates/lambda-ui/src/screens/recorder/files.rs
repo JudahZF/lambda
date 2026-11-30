@@ -24,7 +24,10 @@ use crate::app::{self, Cx};
 use crate::link::{FileLink, TransferAnswer};
 use crate::session::Session;
 use crate::theme::widgets::{action, list_row, note, text, text_field, two_step};
-use crate::theme::{Role, Token, space};
+use crate::theme::{CONTROL, Role, Token, space};
+
+/// Under this width a file's name has its own row over its buttons.
+const NARROW: f32 = 600.0;
 
 /// A recording that moves between the engine and the operator's files,
 /// the last result, and the rename that the operator types.
@@ -362,11 +365,16 @@ fn row(ui: &mut Ui, cx: &mut Cx<'_>, rate: SampleRate, now: &RecorderState, file
     let recording = (now.recording.as_ref()).and_then(|take| take.file.as_deref()) == Some(name);
     let (detail, refused) = detail(file, rate, now.players);
     let plays = refused.is_none();
-    // A row as tall as its buttons: a touch row in touch mode.
-    let size = egui::vec2(
-        ui.available_width(),
-        crate::theme::Density::of(ui.ctx()).row(),
-    );
+    // On a phone the name has its own row over the buttons, so it is
+    // whole.
+    let narrow = ui.available_width() < NARROW;
+    let renaming = (cx.view.recorder.rename.as_ref()).is_some_and(|(from, _)| from == name);
+    let mut row_clicked = false;
+    if narrow && !renaming {
+        row_clicked = list_row(ui, name, &detail, current, cx.online && plays).clicked();
+    }
+    // A row as tall as its buttons.
+    let size = egui::vec2(ui.available_width(), CONTROL);
     let layout = egui::Layout::right_to_left(egui::Align::Center);
     ui.allocate_ui_with_layout(size, layout, |ui| {
         ui.spacing_mut().item_spacing.x = space::S4;
@@ -436,7 +444,8 @@ fn row(ui: &mut Ui, cx: &mut Cx<'_>, rate: SampleRate, now: &RecorderState, file
             .on_disabled_hover_text(load)
             .clicked();
         // A click on the row loads it too.
-        let row = list_row(ui, name, &detail, current, cx.online && plays).clicked();
+        let row = row_clicked
+            || (!narrow && list_row(ui, name, &detail, current, cx.online && plays).clicked());
         if (loads || row) && !current {
             send(cx, RecorderRequest::Load(Some(name.to_owned())));
         }
