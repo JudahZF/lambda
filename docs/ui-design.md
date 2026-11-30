@@ -54,110 +54,139 @@ text is not drawn on the hover fill or the grey chip fill, where it fails.
 Radii: 4 px chips and tracks, 6 px controls and slots, 8 px name tiles and
 tabs, 10 px cards, banners and popovers.
 
-Type (12 px text on a 16 px line):
+Type (16 px text on a 22 px line):
 
 | Role | Face | Size | Use |
 | --- | --- | --- | --- |
-| Body | Inter 400 | 12 | most text |
-| Strong | Inter 600 | 12 | strip, bus and FX names |
-| Title | Inter 600 | 13 | card, section and popover titles |
-| Label | Inter 400 | 11 | captions, slot names |
-| Wordmark | Inter 600 | 14 | the wordmark, the strip page name |
-| Mono | Plex Mono 400 | 11 | levels, routes, counts, readouts |
-| MonoSmall | Plex Mono 400 | 10 | fader and meter scales, slot numbers |
+| Body | Inter 400 | 16 | most text |
+| Strong | Inter 600 | 16 | strip, bus and FX names |
+| Title | Inter 600 | 18 | card, section and popover titles |
+| Label | Inter 400 | 14 | captions, slot names |
+| Wordmark | Inter 600 | 20 | the wordmark, the strip page name |
+| Mono | Plex Mono 400 | 14 | levels, routes, counts, readouts |
+| MonoSmall | Plex Mono 400 | 12 | fader and meter scales only |
+| Display | Plex Mono 400 | 28 | one value in a pad, a pairing code |
 
-Heights: top bar 52 px, banner 42 px (a 36 px card), name bar 64 px, the
-soft key bar 52 px (keys 40 px), the Go button of the Scenes screen 52 px
-(72 px in touch mode), buttons and tabs 26
-px, toggles, pickers and rows 22 px, chips 18 px.
+Heights: top bar 64 px, banner 62 px (a 56 px card that holds 52 px
+actions), name bar 84 px, the soft key bar 64 px (keys 52 px), buttons,
+tabs, actions, Mute and Solo 52 px (`CONTROL`), toggles, pickers, fields,
+list rows and status rows 48 px (`ROW`), chips 24 px. Stacked rows have an
+8 px gap. The fader cap is 38 × 22 px, a slider thumb 16 × 28 px, a mono
+meter 10 px and a stereo meter two 8 px bars. An EQ handle has an 11 px
+radius. The least mixer column is 108 px; a pinned column (Main, the
+mix) is 132 px. A form popover is 440 px wide.
 
-### 2.1 Touch mode
+### 2.1 One set of sizes, and the display scale
 
-The same UI runs with a mouse and on tablets and phones (the web client).
-`theme::Density` holds the sizes of the frame: the app puts it in the egui
-context each frame, and the shared widgets and the mixer read it, so a
-size follows it with no argument. Mouse sizes are the heights above.
-Touch sizes:
+There is one UI, for a finger, a mouse and a keyboard. It has one set of
+sizes, the sizes above. There is no mouse density and no touch mode. On a
+15.6-inch 1920 × 1080 screen one pixel is 0.18 mm, so at 100 % a button
+is 9.4 mm high and a capital of body text is 2.1 mm. The smallest window
+that the UI supports is 1920 × 1080 layout pixels. A phone UI is a
+separate product; the layouts for smaller windows and phones below are
+older code that stays as it is until a later change removes it.
 
-- Buttons and tabs 44 px; toggles, pickers, list rows, actions, one-row
-  sliders and the track of a two-row slider 40 px (`TOUCH`); text fields
-  have taller margins.
-- A control drawn smaller than 40 px (a chip that a click opens, a typed
-  reading, the preamp gain reading, a toggle in a tight place) takes the
-  pointer in at least 40 × 40 px around its centre (`Density::hit`), so
-  it keeps its look and takes a finger.
-- A mixer column folds its insert slots to one row (§4), and the mixer
-  has fewer, wider columns (at least 96 px), page by page (§4).
+- Every control that acts during a show is at least 48 × 48 px
+  (`TARGET`). A control drawn smaller (a chip that a click opens, a typed
+  reading, the preamp gain reading, an IN button) takes the pointer in at
+  least 48 × 48 px around its centre (`theme::hit`); a control that lays
+  out smaller grows to it (`theme::least`). `tests/touch.rs` walks every
+  screen and popover of a show and checks this.
+- A mixer column folds its insert slots to one summary row (§4), and the
+  mixer pages its columns when they do not fit at 108 px (§4).
 - **The fader has the largest share of a column**: every fader that the
   mixer shows (strips, Main, Cue, the sends of a mix, a DCA spill, the
-  personal mix) has at least 40 % of its column's height, at every size
-  and with a mouse too (`strip::FADER_SHARE`; 300 px of travel at 1024 ×
-  768). With a mouse the columns fold when, unfolded, a strip or send
-  fader would have less than 250 px of travel (`strip::decide_fold`, from
-  the room of the column, not the window height; a fold holds until the
-  unfolded columns have that room, so it does not flip from frame to
-  frame). In a mix on a touch screen or in such a folded layout, a
-  column folds its input meter and its insert summary, and a send's
-  Remove, LCR share and surround position are in the strip page's mix
-  column (Remove also in its mix picker); a folded
-  column outside a mix folds its insert slots to the summary row, with a
-  mouse too. So at 1280 × 800, 1280 × 860 and 1440 × 900 every strip and
-  send fader has at least 250 px of travel; 1600 × 1000 does not fold. Its room comes from the controls over it: PFL and AFL
-  share one row; a column has no Mix button (the name tile's Mix chip is
-  the one way into a mix); the pan row folds while the fader would keep
-  less than half the column with it (pan stays on the strip page and in
-  the typed value); the page buttons sit at the rail's foot, not over the
-  columns; and under a window height of 900 px the soft key bar folds to
-  a "Soft keys" switch in the top bar (§3.2).
-- The name bar is 72 px high, so a tile's Mix chip takes a finger under
-  the name and never crosses it.
+  personal mix) has at least 40 % of its column's height
+  (`strip::FADER_SHARE`). Its room comes from the controls over it: PFL
+  and AFL share one row; a column has no Mix button (the name tile's Mix
+  chip is the one way into a mix); in a mix a column folds its input
+  meter and its insert summary, and a send's Remove, LCR share and
+  surround position are in the strip page's mix column; the pan row
+  folds while the fader would keep less than half the column with it
+  (pan stays on the strip page and in the typed value); the page buttons
+  sit at the rail's foot, not over the columns; and under a window
+  height of 900 px the soft key bar folds to a "Soft keys" switch in the
+  top bar (§3.2). A 1920 × 1080 window at 100 % or 85 % keeps the bar.
 - On a phone (a mixer under 520 px wide, `mixer::PHONE`) there is no layer
   rail: one row of layer buttons sits over the columns, and under it the
   page row (`Columns 1–3 of 14`); three columns show at 390 px. Layer
   editing and the layer size are on a wider screen.
-- A popover stays 12 px inside the window, in every mode, and is as tall
-  as the window lets it be; its contents scroll when they are taller than
-  that (`widgets::popover`; with a mouse from the frame after the one that
-  found it too tall). A long list in a popover (the Monitor popover's 40
-  solo-safe switches) is a sub-list that scrolls, with the important
-  switches above it.
+- A popover stays 12 px inside the window and is as tall as the window
+  lets it be; its contents scroll when they are taller than that, from
+  the frame after the one that found them too tall (`widgets::popover`).
+  A long list in a popover (the Monitor popover's 40 solo-safe switches)
+  is a sub-list that scrolls, with the important switches above it.
 - A list row keeps its label whole: when the label and its detail do not
   both fit, the detail goes to the hover. A screen paints inside its
   panel only, never over the top bar or the name bar.
 - The top bar's items have a priority: the engine status, the mix or
   spill state with its exit and the safety states with their actions
   always show whole; then the tabs; then the rest. It fits them by these
-  steps, each keeping the ones before (§2.1): shorter words, the tabs
-  into the screen menu, the states into "N warnings", a second row, a
-  third row. The tabs fold only when the first row has no room for them.
-  A take that runs is the red dot and its time in the first row. A Mix
-  client's top bar has none of the engine's recorder, soundcheck or
-  other operators' states, and it gets no operator notices (no banner of
-  the engine or of the host program); a View client gets them with no
-  action.
+  steps, each keeping the ones before: shorter words, the tabs into the
+  screen menu, the states into "N warnings", a second row, a third row.
+  The tabs fold only when the first row has no room for them. A take
+  that runs is the red dot and its time in the first row. At the last
+  step the gaps of the first row are 6 px. A Mix client's top bar has none of the engine's
+  recorder, soundcheck or other operators' states, and it gets no
+  operator notices (no banner of the engine or of the host program); a
+  View client gets them with no action.
 - The phone's layer row: the layers in a strip that scrolls sideways (each
-  button at least 44 px), then Main (the first strip of the main section,
+  button at least 48 px), then Main (the first strip of the main section,
   by its number when it is not a main bus) and Cue (when the section holds
   it), which jump to the page that holds them, and "+ Add…".
-- In touch mode the strip page shows the used insert blocks, the first
-  free one and the selected one, as the mixer folds its slots, with gaps
-  that keep the touch areas of IN and the menu button apart; the mix
-  column stays at the right (§5). A wide
-  effect view puts its graph (EQ) or
-  curve and meters (dynamics) at the left and the controls at the right,
-  so a band's Shape, Frequency, Gain and Q, or a compressor's threshold,
-  ratio, attack, release and gain reduction, show without a scroll. A
-  touch effect control is one row: the name, the track and the reading.
-  On a phone the page stacks and an open effect takes its whole height.
+- The strip page shows the used insert blocks, the first free one and
+  the selected one, as the mixer folds its slots, with gaps that keep the
+  finger areas of IN and the menu button apart; the mix column stays at
+  the right (§5). Under a page height of 1200 px the blocks stand in a
+  column at the left. A wide effect view puts its graph (EQ) or curve and
+  meters (dynamics) at the left and the controls at the right, so a
+  band's Shape, Frequency, Gain and Q, or a compressor's threshold,
+  ratio, attack, release and gain reduction, show without a scroll. An
+  effect control is one row: the name, the track and the reading. On a
+  phone the page stacks and an open effect takes its whole height.
+- A knob or a value box takes a drag, the wheel and the arrow keys; a
+  tap brings it to the touch-and-slide fader beside the view's meters,
+  which types a value and moves finely. A click does not open a typed
+  field on the knob or the box.
 - On a phone a loudness row stacks: the numbers in four lines, each bar
   under the one before, then Stop, Reset and Remove; the goniometer goes
   under the rows.
 - On a phone a banner is two lines high and its message wraps, so it is
-  not cut.
+  not cut. A recorder file's name has its own row over its buttons, and
+  the strip page's header says "Settings…" and the name in the body
+  size.
 - On a phone the strip page's blocks are rows across the top, two rows
   (the input and inserts 1–4, then 5–8 under them) when a block would be
   narrower than 72 px, so every name is readable; the card and the mix
   column stack under them.
+
+The display scale (`DisplayScale`, Setup, Clients, "Display scale") is
+the only size control: 85 %, 100 % (the default), 120 %, 150 % or
+200 %. It is the zoom of the egui context, so the text and every control
+grow together, and the layout has the window's size divided by the scale.
+Every size in this document is in layout pixels. Setup offers only the
+steps that leave at least 1920 layout pixels of window width
+(`DisplayScale::fits`): on a 1920 px window 85 and 100 %, on a 3840 px
+window every step. A scale that leaves less (a stored value of an older
+version, or a narrower window) falls back to 100 % with no error. After a change a prompt asks "Keep this size?"
+with Keep and Go back; with no answer in 10 s, or on Esc, it goes back to
+the scale before the change (`setup::scale_prompt`). On a 1920 × 1080
+screen:
+
+| Scale | Layout | Buttons | Capital of body text | The mixer |
+| --- | --- | --- | --- | --- |
+| 85 % | 2259 × 1271 | 44 screen px | 1.8 mm | 16 columns, Main and Cue on one page |
+| 100 % | 1920 × 1080 | 52 screen px | 2.1 mm | 12 columns, Main and Cue on one page |
+
+120, 150 and 200 % are for screens with more pixels (3840 × 2160 at
+200 % lays out as 1920 × 1080). The
+desktop app keeps the choice in `ui-display-scale` in its data directory,
+the web client in the browser's `localStorage`; a stored word of an
+older version, such as `120 %`, still loads. A stored touch mode of an
+older version (`ui-touch-mode`, `lambda-ui:touch-mode`) has no meaning and
+stays unread. egui's own zoom keys (Ctrl with +, - or 0) are off, so the
+scale of Setup is the one zoom of the UI. A streamed plug-in editor keeps
+whole screen pixels at every scale (§5, the plug-in card).
 
 ### 2.2 States and actions
 
@@ -214,35 +243,6 @@ States read from across a dark room, in words or shape and colour:
   Stop: the accent fill) and danger (Remove, Delete, Revoke, Forget: fault
   text and border; while it waits for its second click, the fault fill).
   The two-step confirmation keeps the look of the action it confirms.
-
-The mode (`TouchMode`, Setup, Clients, "Touch mode"): Auto (the
-default) turns touch sizes on at the first touch of this client, and the
-web client on a touch device (`navigator.maxTouchPoints`) starts with
-them; On and Off fix it. The choice is kept for the client: the desktop
-app in `ui-touch-mode` in its data directory, the web client in the
-browser's `localStorage`. With a mouse and no touch, nothing changes.
-
-The display scale (`DisplayScale`, Setup, Clients, "Display scale"):
-100 % (the default), 120 %, 150 % or 200 %. It is the zoom of the egui
-context, so the text and every control grow together, and the layout has
-the window's size divided by the scale. It does not change the touch mode:
-the touch mode sets which controls take a finger, the scale sets how large
-a layout pixel is on the screen. Every size in this document is in layout
-pixels. The steps suit a 1920 × 1080 touch screen, where 44 px buttons at
-100 % are small:
-
-| Scale | Layout | Buttons and tabs | The mixer in touch mode |
-| --- | --- | --- | --- |
-| 100 % | 1920 × 1080 | 44 screen px | 12 columns on one page |
-| 120 % | 1600 × 900 | 53 screen px | 12 columns on one page: the widest scale that keeps them |
-| 150 % | 1280 × 720 | 66 screen px | 8 columns on one page; 12 columns page 6 and 6 |
-
-200 % is for a screen with more pixels (2560 × 1440 lays out as
-1280 × 720). The choice is kept as the touch mode is: the desktop app in
-`ui-display-scale` in its data directory, the web client in the browser's
-`localStorage`. egui's own zoom keys (Ctrl with +, - or 0) are off, so the
-scale of Setup is the one zoom of the UI. A streamed plug-in editor keeps
-whole screen pixels at every scale (§5, the plug-in card).
 
 ## 3. Frame
 
