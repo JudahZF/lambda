@@ -21,9 +21,9 @@
 //! of the shown layer, page by page ([`spill_pages`]); the layer stepper
 //! and Page Up and Page Down walk the pages ([`step_layer`]).
 //!
-//! The strip names are in the name bar ([`super::names`]), which shows the
-//! same layer and lines up with these columns through [`split`] and
-//! [`column_rect`].
+//! Each column has its strip's number and name at its head. The name bar
+//! ([`super::names`]) shows the same layer and lines up with these columns
+//! through [`layout`].
 
 use egui::{Align2, Color32, Id, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use lambda_model::{
@@ -38,14 +38,14 @@ use crate::edits::{NewBus, NewChannels, new_dca, new_layer, new_mute_group};
 use crate::meters::{MeterId, Peak};
 use crate::screens::meters;
 use crate::screens::strip::{
-    Bound, FaderLook, NARROW, STRIP_WIDTH, StripView, column, fader, fader_move, group_column,
-    level_reading, move_fader, rail_colour,
+    Bound, FADER_SHARE, FaderLook, NARROW, STRIP_WIDTH, SoloKey, StripView, column, fader,
+    fader_move, group_column, level_reading, move_fader, rail_colour,
 };
 use crate::theme::widgets::{
     ChipTone, card, chip_at, chip_width, dashed_rect, galley, list_row, paint_state, paint_text,
-    toggle_at,
+    segmented_at, toggle_at,
 };
-use crate::theme::{CHIP, HAIRLINE, LINE, ROW, Role, Token, radius, space};
+use crate::theme::{CHIP, CONTROL, HAIRLINE, LINE, ROW, Role, Token, radius, space};
 
 /// The width of the layer rail: wide enough for the name bar's layer
 /// steps (each half of the cell under it) to take a finger.
@@ -417,8 +417,8 @@ pub fn group_colour(show: &Show, group: GroupRef) -> Color32 {
 }
 
 /// The least width of a layer column: under it, the columns page
-/// ([`layout`]). A column is wide enough for PFL and AFL on one row of
-/// finger-size targets.
+/// ([`layout`]). A column is wide enough for two insert tiles side by side
+/// and for the words on its keys.
 pub const MIN_COLUMN: f32 = NARROW;
 
 /// Where a column of the mixer, and its tile in the name bar, shows.
@@ -811,8 +811,10 @@ fn no_sound(ui: &Ui, cx: &mut Cx<'_>, show: &Show, strips: Rect) -> Rect {
             NoSound::NoOutput => cx.view.screen = Screen::Patch,
         }
     }
+    // The gap keeps a gang mark's target, which reaches over its column,
+    // off the button.
     Rect::from_min_max(
-        Pos2::new(strips.left(), row.bottom() + space::S8),
+        Pos2::new(strips.left(), row.bottom() + space::S12),
         strips.max,
     )
 }
@@ -1312,10 +1314,10 @@ fn add_column(ui: &Ui, cx: &mut Cx<'_>, show: &Show, rect: Rect, kind: StripGrou
 }
 
 /// The cue column of this client's cue bus: Cue A or Cue B (the choice of
-/// this client: its PFL and AFL buttons act on it), the solo state, Clear
-/// solo, Dim, "Monitor…" (every other setting of the cue bus, in
-/// `signals::monitor`), Talk, and the cue level with the cue meter and its
-/// latch when the engine sends it.
+/// this client: its Solo keys act on it), the solo state, what a Solo key
+/// sends (PFL or AFL), Clear solo, Dim, Talk, "Monitor…" (every other
+/// setting of the cue bus, in `signals::monitor`), and the cue level with
+/// the cue meter and its latch when the engine sends it.
 fn cue_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, width: f32) {
     let row_height = ROW;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, ui.available_height()), Sense::hover());
@@ -1344,9 +1346,16 @@ fn cue_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, width: f32) {
         Vec2::new(chip_width(ui, &state).min(inner.width()), CHIP),
     );
     chip_at(ui, chip, Id::new("cue-solo"), &state, tone, false);
+    let switch = solo_key_switch(ui, cx, inner, chip.bottom() + space::S8);
+    // Clear solo, Dim, Talk and Monitor… are a control high each while the
+    // fader keeps its share; else rows, with Dim and Talk side by side.
+    let tall_bottom = switch.bottom() + (CONTROL + space::S8) * 4.0;
+    let fader = inner.bottom() - LINE - space::S6 - (tall_bottom + space::S6 + LINE + space::S4);
+    let tall = fader >= FADER_SHARE * inner.height();
+    let high = if tall { CONTROL } else { row_height };
     let clear = Rect::from_min_size(
-        Pos2::new(inner.left(), chip.bottom() + space::S6),
-        Vec2::new(inner.width(), row_height),
+        Pos2::new(inner.left(), switch.bottom() + space::S8),
+        Vec2::new(inner.width(), high),
     );
     let clear = toggle_at(
         ui,
@@ -1360,7 +1369,7 @@ fn cue_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, width: f32) {
     if clear.clicked() {
         cx.commands.push(Command::Request(Request::ClearSolo));
     }
-    let bottom = monitor_controls(ui, cx, show, inner, clear.rect.bottom());
+    let bottom = monitor_controls(ui, cx, show, inner, (clear.rect.bottom(), tall));
     let silent = [Peak::default(); 2];
     let peaks = match cx.mirror.cue() {
         _ if !meters::cue_and_outputs(cx.mirror) => &[][..],
@@ -1441,13 +1450,59 @@ fn cue_choice(ui: &Ui, cx: &mut Cx<'_>, inner: Rect) -> Rect {
         let left = row.left() + index as f32 * (half.x + space::S4);
         let rect = Rect::from_min_size(Pos2::new(left, row.top()), half);
         let picked = cx.view.cue == cue;
-        let response = toggle_at(ui, rect, Id::new(("cue-bus", index)), cue.name(), true, picked, Token::Info)
-            .on_hover_text("The cue bus of this screen: its PFL and AFL buttons, clear solo, meter and talkback dim");
+        let response = toggle_at(
+            ui,
+            rect,
+            Id::new(("cue-bus", index)),
+            cue.name(),
+            true,
+            picked,
+            Token::Info,
+        )
+        .on_hover_text(
+            "The cue bus of this screen: its Solo keys, clear solo, meter and talkback dim",
+        );
         if response.clicked() {
             cx.view.cue = cue;
         }
     }
     row
+}
+
+/// "Solo key sends" over the PFL | AFL switch, from `top` in `inner`: what
+/// a strip's Solo key sends ([`SoloKey`]). UI state of this client.
+/// Returns the switch's rectangle.
+fn solo_key_switch(ui: &Ui, cx: &mut Cx<'_>, inner: Rect, top: f32) -> Rect {
+    paint_text(
+        ui,
+        Pos2::new(inner.left(), top + LINE / 2.0),
+        Align2::LEFT_CENTER,
+        "Solo key sends",
+        Role::Label,
+        Token::Dim,
+        inner.width(),
+    );
+    let rect = Rect::from_min_size(
+        Pos2::new(inner.left(), top + LINE + space::S4),
+        Vec2::new(inner.width(), ROW),
+    );
+    let picked = usize::from(cx.view.solo_key == SoloKey::Afl);
+    if let Some(picked) = segmented_at(
+        ui,
+        rect,
+        Id::new("solo-key"),
+        ["PFL", "AFL"],
+        picked,
+        true,
+        Token::Info,
+    ) {
+        cx.view.solo_key = if picked == 0 {
+            SoloKey::Pfl
+        } else {
+            SoloKey::Afl
+        };
+    }
+    rect
 }
 
 /// Turns the exclusive solo mode ("One solo") of the shown cue bus over:
@@ -1461,11 +1516,20 @@ pub fn toggle_solo_mode(cx: &mut Cx<'_>, show: &Show) {
     cx.transact(vec![Edit::SetSoloMode(mode, cue)]);
 }
 
-/// The monitor controls of the cue bus from `top` in `inner`: Dim and Talk
-/// side by side, then "Monitor…". "One solo", Mono and the other settings
-/// are in the popover. Returns the bottom of the last row.
-fn monitor_controls(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, inner: Rect, top: f32) -> f32 {
-    let row_height = ROW;
+/// The monitor controls of the cue bus from `top` in `inner`: while
+/// `stacked`, Dim, Talk and "Monitor…" a control high each, one under the
+/// other; else Dim and Talk side by side on a row, then "Monitor…". "One
+/// solo", Mono and the other settings are in the popover. Returns the
+/// bottom of the last row.
+fn monitor_controls(
+    ui: &mut Ui,
+    cx: &mut Cx<'_>,
+    show: &Show,
+    inner: Rect,
+    (top, stacked): (f32, bool),
+) -> f32 {
+    let row_height = if stacked { CONTROL } else { ROW };
+    let gap = if stacked { space::S8 } else { space::S4 };
     let cue = cx.view.cue;
     let bus = show.cue_bus(cue);
     let row = |y: f32| {
@@ -1474,10 +1538,16 @@ fn monitor_controls(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, inner: Rect, top:
             Vec2::new(inner.width(), row_height),
         )
     };
-    let first = row(top + space::S6);
-    let half = Vec2::new((first.width() - space::S4) / 2.0, row_height);
-    let dim = Rect::from_min_size(first.min, half);
-    let talk = Rect::from_min_size(first.min + Vec2::new(half.x + space::S4, 0.0), half);
+    let first = row(top + if stacked { space::S8 } else { space::S6 });
+    let (dim, talk, last) = if stacked {
+        let talk = row(first.bottom() + gap);
+        (first, talk, talk)
+    } else {
+        let half = Vec2::new((first.width() - space::S4) / 2.0, row_height);
+        let dim = Rect::from_min_size(first.min, half);
+        let talk = Rect::from_min_size(first.min + Vec2::new(half.x + space::S4, 0.0), half);
+        (dim, talk, first)
+    };
     if toggle_at(
         ui,
         dim,
@@ -1495,7 +1565,7 @@ fn monitor_controls(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, inner: Rect, top:
         );
     }
     crate::screens::signals::talk(ui, cx, show, talk);
-    let levels = row(first.bottom() + space::S4);
+    let levels = row(last.bottom() + gap);
     let response = toggle_at(
         ui,
         levels,

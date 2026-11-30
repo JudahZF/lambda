@@ -5,7 +5,7 @@
 //! The engine links the members; this module only edits the gang. Every
 //! state shows what the show holds, not the click.
 
-use egui::{Id, Rect, Ui, Vec2};
+use egui::{Align2, Id, Pos2, Rect, Sense, Ui, Vec2};
 use lambda_model::{
     ChannelId, Edit, Gang, GangId, LayerItem, Link, LinkSet, MAX_GANGS, Show, Strip, StripRef,
 };
@@ -13,9 +13,10 @@ use lambda_model::{
 use crate::app::{Armed, Cx, Overlay};
 use crate::screens::strip::rail_colour;
 use crate::theme::widgets::{
-    ChipTone, action, chip_at, chip_width, note, popover_title, text, text_field, toggle, two_step,
+    ChipTone, action, chip_at, chip_width, focus_outline, note, popover_title, text, text_field,
+    toggle, two_step,
 };
-use crate::theme::{Role, Token, space};
+use crate::theme::{CHIP, Role, TARGET, Token, space};
 
 /// The label of a link, as the popover and the hover say it.
 pub const fn link_name(link: Link) -> &'static str {
@@ -42,13 +43,26 @@ fn links_text(links: LinkSet) -> String {
     }
 }
 
-/// The gang mark of `channel` in `rect`, if the channel is in a gang: a
-/// chip with the gang's colour at its left and its name; filled while the
-/// gang links, outlined with `off` while it is suspended. A click, a tap or
-/// Enter opens the gang popover.
-pub fn mark(ui: &Ui, cx: &mut Cx<'_>, show: &Show, channel: ChannelId, rect: Rect, id: Id) {
+/// The gang mark of `channel` on the line through `right.y`, its right end
+/// at `right.x`, at most `room` wide, if the channel is in a gang: a chip
+/// with the gang's colour at its left and its name (`G` where the name
+/// does not fit); filled while the gang links, outlined with `off` while
+/// it is suspended. Its target is a finger's size and ends at `floor`, so
+/// it stays off the control under it. A click, a tap or Enter opens the
+/// gang popover. Returns the chip's left edge (`right.x` with no gang).
+#[allow(clippy::too_many_arguments, reason = "one mark's place")]
+pub fn mark(
+    ui: &Ui,
+    cx: &mut Cx<'_>,
+    show: &Show,
+    channel: ChannelId,
+    right: Pos2,
+    room: f32,
+    floor: f32,
+    id: Id,
+) -> f32 {
     let Some(gang) = show.gang_of(channel) else {
-        return;
+        return right.x;
     };
     let (label, tone, hint) = if gang.suspended {
         (
@@ -70,18 +84,29 @@ pub fn mark(ui: &Ui, cx: &mut Cx<'_>, show: &Show, channel: ChannelId, rect: Rec
             ),
         )
     };
-    // A name that does not fit reads `G`: the hover has the words.
-    let label = if chip_width(ui, &label) <= rect.width() {
+    let label = if chip_width(ui, &label) <= room {
         label
     } else {
         "G".to_owned()
     };
-    let response = chip_at(ui, rect, id.with("gang"), &label, tone, true).on_hover_text(hint);
+    let rect = Align2::RIGHT_CENTER.anchor_size(right, Vec2::new(chip_width(ui, &label), CHIP));
+    chip_at(ui, rect, id.with("gang-chip"), &label, tone, false);
     let bar = Rect::from_min_size(rect.min, Vec2::new(3.0, rect.height()));
     ui.painter().rect_filled(bar, 0.0, rail_colour(gang.colour));
-    if response.clicked() {
-        cx.view.overlay = Some((Overlay::Gang(gang.id), response.rect.left_bottom()));
+    let area = Rect::from_min_max(
+        Pos2::new(
+            rect.center().x - rect.width().max(TARGET) / 2.0,
+            floor - TARGET,
+        ),
+        Pos2::new(rect.center().x + rect.width().max(TARGET) / 2.0, floor),
+    );
+    let response = ui.interact(area, id.with("gang"), Sense::click());
+    focus_outline(ui, &response, rect);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label));
+    if response.on_hover_text(hint).clicked() {
+        cx.view.overlay = Some((Overlay::Gang(gang.id), rect.left_bottom()));
     }
+    rect.left()
 }
 
 /// The action that links the selected channels as a gang.

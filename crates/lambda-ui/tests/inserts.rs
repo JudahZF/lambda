@@ -38,7 +38,7 @@ fn strip_page(fake: &FakeLink, strip: StripRef) -> (Harness, Vec<Painted>) {
 fn the_mix_column_always_shows_and_follows_the_mix() {
     let fake = FakeLink::new(demo_show());
     let (mut ui, painted) = strip_page(&fake, StripRef::Channel(KICK));
-    let column = |painted: &[Painted], head: &str| shows(painted, head) && shows(painted, "AFL");
+    let column = |painted: &[Painted], head: &str| shows(painted, head) && shows(painted, "Solo");
     assert!(
         column(&painted, "Own fader"),
         "the input card and the column"

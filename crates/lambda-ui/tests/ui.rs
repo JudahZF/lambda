@@ -61,14 +61,15 @@ fn every_screen_and_overlay_draws() {
     }
     let mixer = ui.frames(2);
     for text in [
-        "Lambda", "Kick", "Vox", "Keys", "Main", "Cue A", "Mute", "PFL",
+        "Lambda", "Kick", "Vox", "Keys", "Main", "Cue A", "Mute", "Solo",
     ] {
         assert!(contains(&mixer, text), "the mixer lacks {text:?}");
     }
-    // A column sums up its inserts in one row.
+    // A column shows its inserts: Kick's Compressor, "+ FX" on a strip
+    // with none.
     assert!(
-        mixer.iter().any(|line| line.text.ends_with(" FX")),
-        "the mixer lacks the insert summary"
+        shows(&mixer, "Compressor") && shows(&mixer, "+ FX"),
+        "the mixer lacks the processing block"
     );
 
     let view = ui.app.view_mut();

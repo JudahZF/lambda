@@ -378,10 +378,13 @@ pub struct View {
     pub surface: screens::access::SurfaceLock,
     /// The recording that moves to or from the operator's files.
     pub recorder: screens::recorder::Transfers,
-    /// The cue bus of this client: its PFL and AFL buttons, clear solo,
+    /// The cue bus of this client: its Solo keys, clear solo,
     /// cue meter, key listen and talkback dim act on it. It starts on Cue
     /// A and lasts for the session; the subscription tells the engine.
     pub cue: CueId,
+    /// What a strip's Solo key sends: PFL or AFL. The Cue column's switch
+    /// sets it; it lasts for the session and stays on this client.
+    pub solo_key: screens::strip::SoloKey,
 }
 
 /// A DCA spill: the mixer shows the DCA's members, page by page, in place
@@ -694,6 +697,7 @@ impl Default for View {
         Self {
             recorder: screens::recorder::Transfers::default(),
             cue: CueId::A,
+            solo_key: screens::strip::SoloKey::Pfl,
             screen: Screen::Mixer,
 
             selected: None,

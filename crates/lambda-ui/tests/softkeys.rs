@@ -253,8 +253,16 @@ fn the_editor_adds_a_picked_key_and_removes_one_in_two_steps() {
     ui.size = egui::Vec2::new(1920.0, 1600.0);
     ui.open(Screen::Mixer);
     ui.click_text("Soft keys…");
-    ui.click_text("+ Add key");
-    let painted = ui.click_text("Kick");
+    let painted = ui.click_text("+ Add key");
+    // The editor draws over the mixer, whose column heads name Kick too:
+    // its own Kick is the last one painted.
+    let kick = (painted.iter().rev())
+        .find(|line| line.text == "Kick")
+        .expect("the editor lists Kick")
+        .rect
+        .center();
+    ui.click(kick);
+    let painted = ui.frames(2);
     assert!(shows(&painted, "Toggle mute, Kick"), "Kick's switches");
     ui.click_text("Toggle mute, Kick");
     ui.click_text("Add key");

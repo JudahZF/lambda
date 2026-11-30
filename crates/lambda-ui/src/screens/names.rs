@@ -14,20 +14,20 @@
 //! accent ring.
 //!
 //! A DCA or mute group has a tile too: its number, name and colour, a Mix
-//! chip, and its fader level and mute (a DCA) or its switch (a mute group).
+//! button, and its fader level and mute (a DCA) or its switch (a mute group).
 //! Ctrl, Cmd or Shift and a click add it to the selection; a double-click
 //! opens its settings.
 //!
-//! A tile's Mix chip makes the strip the active mix. While a mix is
-//! active, its tile has a ring in its colour, and the other tiles show
-//! their send in the mix (the level, with the tap where it fits, or `No send`) in place of
-//! the level meter.
+//! A tile's Mix button (52 × 36, a finger high to touch) makes the strip
+//! the active mix. While a mix is active, its tile has a ring in its
+//! colour, and the other tiles show their send in the mix (the level, with
+//! the tap where it fits, or `No send`) in place of the level meter.
 //!
 //! In layer edit mode, a click on a column picks its strip, and a strip's
 //! tile drags onto another column of the layer. A click on a main section
 //! tile picks that column: a strip, Cue or Mixed bus. While a verb of the top bar
 //! is armed, a tile is the target of its strip's processing and the Mix
-//! chip of its sends.
+//! button of its sends.
 
 use egui::{Align2, Id, Pos2, Rect, Sense, Ui, Vec2};
 use lambda_model::{CueId, GroupRef, Show, Solo, StripRef, Tap};
@@ -44,9 +44,12 @@ use crate::screens::strip::{
 };
 use crate::theme::widgets::{
     ChipTone, chip_at, chip_width, dashed_rect, dot, drop_target, galley, horizontal_meter,
-    paint_text,
+    paint_text, toggle_at,
 };
-use crate::theme::{CHIP, DOT, HAIRLINE, Role, Token, least, radius, space};
+use crate::theme::{CHIP, DOT, HAIRLINE, Role, Token, radius, space};
+
+/// The size of a tile's Mix button.
+const MIX: Vec2 = Vec2::new(52.0, 36.0);
 
 /// Draws the name bar into the bottom panel.
 pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
@@ -430,12 +433,12 @@ fn tile_at(
         );
     }
     // The name has the whole first line: it is what the operator reads
-    // first. The Mix chip sits at the right of the second line.
+    // first. The Mix button sits at the right of the second line.
     title(ui, rect, label, view.name);
-    let y = rect.bottom() - space::S6 - CHIP / 2.0;
+    let y = mix_rect(rect).center().y;
     let mut right = rect.right() - space::S8;
     if rect.width() >= NARROW {
-        right = mix_chip(ui, cx, show, strip, id, rect, mixing);
+        right = mix_button(ui, cx, show, strip, id, rect, mixing);
     }
     let left = rect.left() + space::S8;
     // In a mix the send level comes first: a flag takes only the room that
@@ -506,10 +509,11 @@ fn tile_at(
     }
 }
 
-/// The Mix chip of `strip`'s tile in `rect`, at the right of the second
-/// line: a click makes the strip the active mix. The chip takes a finger around it, high enough that the finger's area stays in
-/// the tile. Returns the x where the rest of the line ends.
-fn mix_chip(
+/// The Mix button of `strip`'s tile in `rect` ([`mix_rect`]): a click
+/// makes the strip the active mix; it lights while it is. While a verb of
+/// the top bar is armed, it is the target of the strip's sends. Returns
+/// the x where the rest of the line ends.
+fn mix_button(
     ui: &Ui,
     cx: &mut Cx<'_>,
     show: &Show,
@@ -518,36 +522,45 @@ fn mix_chip(
     rect: Rect,
     mixing: bool,
 ) -> f32 {
-    let chip = tile_chip(ui, rect, "Mix");
-    let tone = if mixing {
-        ChipTone::Neutral
-    } else {
-        ChipTone::Quiet
-    };
-    let response = chip_at(ui, chip, id.with("mix"), "Mix", tone, true);
-    if !verb_target(ui, cx, show, Target::Sends(strip), &response, radius::SMALL)
-        && response
-            .on_hover_text("Make this strip the active mix")
-            .clicked()
+    let button = mix_rect(rect);
+    let response = toggle_at(
+        ui,
+        button,
+        id.with("mix"),
+        "Mix",
+        true,
+        mixing,
+        Token::Accent,
+    );
+    if !verb_target(
+        ui,
+        cx,
+        show,
+        Target::Sends(strip),
+        &response,
+        radius::CONTROL,
+    ) && response
+        .on_hover_text("Make this strip the active mix")
+        .clicked()
     {
         cx.view.toggle_mix(strip);
     }
-    chip.left() - space::S4
+    button.left() - space::S4
 }
 
-/// Where a tile's clickable chip with `text` sits: at the right of the
-/// tile's second line, its finger area inside the tile.
-fn tile_chip(ui: &Ui, rect: Rect, text: &str) -> Rect {
-    let width = chip_width(ui, text);
-    let lift = (least(Vec2::splat(CHIP)).y - CHIP) / 2.0;
-    let top = (rect.bottom() - space::S6 - CHIP).min(rect.bottom() - lift - CHIP);
+/// Where a tile's Mix button sits: [`MIX`] at the right of the tile's
+/// second line. Its target is a finger high ([`toggle_at`]).
+fn mix_rect(rect: Rect) -> Rect {
     Rect::from_min_size(
-        Pos2::new(rect.right() - space::S8 - width, top),
-        Vec2::new(width, CHIP),
+        Pos2::new(
+            rect.right() - space::S6 - MIX.x,
+            rect.bottom() - space::S4 - MIX.y,
+        ),
+        MIX,
     )
 }
 
-/// The tile of a DCA or mute group in layer column `column`: a Mix chip
+/// The tile of a DCA or mute group in layer column `column`: a Mix button
 /// that makes it the active group mix, and on the lower line its fader
 /// level and `M` while muted (a DCA), or `On` (a mute group).
 #[allow(clippy::too_many_arguments, reason = "one tile's place")]
@@ -583,22 +596,25 @@ fn group_tile(
         );
     }
     title(ui, rect, label, name);
-    let y = rect.bottom() - space::S6 - CHIP / 2.0;
+    let y = mix_rect(rect).center().y;
     let mut right = rect.right() - space::S8;
     if rect.width() >= NARROW {
-        let chip = tile_chip(ui, rect, "Mix");
-        let tone = if mixing {
-            ChipTone::Neutral
-        } else {
-            ChipTone::Quiet
-        };
-        if chip_at(ui, chip, id.with("mix"), "Mix", tone, true)
-            .on_hover_text("Show and set the members on the strip columns")
-            .clicked()
+        let button = mix_rect(rect);
+        if toggle_at(
+            ui,
+            button,
+            id.with("mix"),
+            "Mix",
+            true,
+            mixing,
+            Token::Accent,
+        )
+        .on_hover_text("Show and set the members on the strip columns")
+        .clicked()
         {
             cx.view.toggle_group_mix(group);
         }
-        right = chip.left() - space::S4;
+        right = button.left() - space::S4;
     }
     let (level, flag) = match group {
         GroupRef::Dca(id) => show.dca(id).map_or((String::new(), None), |dca| {
@@ -673,8 +689,8 @@ fn level(
 }
 
 /// The state of the send from `from` to `to` on a tile's lower line, from
-/// `left` to `right`: a `Pre` or `Post` chip and the level (or `Send off`),
-/// or `No send`.
+/// `left` to `right`: a `Pre` or `Post` chip and the level (or `Send off`,
+/// `Off` where that does not fit), or `No send` (`None`).
 #[allow(clippy::too_many_arguments, reason = "one line's place")]
 fn send_state(
     ui: &Ui,
@@ -686,15 +702,23 @@ fn send_state(
     right: f32,
     y: f32,
 ) {
+    // The long words where they fit, else the short ones: never cut.
+    let room = (right - left).max(0.0);
+    let fits =
+        |text: &str, role| galley(ui, text, role, Token::Text, f32::INFINITY).size().x <= room;
     let Some(send) = find_send(show, from, to) else {
         paint_text(
             ui,
             Pos2::new(left, y),
             Align2::LEFT_CENTER,
-            "No send",
+            if fits("No send", Role::Label) {
+                "No send"
+            } else {
+                "None"
+            },
             Role::Label,
             Token::Dim,
-            (right - left).max(0.0),
+            room,
         );
         return;
     };
@@ -702,10 +726,10 @@ fn send_state(
         Tap::PreFader => ("Pre", ChipTone::Info),
         Tap::PostFader => ("Post", ChipTone::Quiet),
     };
-    let level = if send.on {
-        fader_label(send.level_db)
-    } else {
-        "Send off".to_owned()
+    let level = match (send.on, fits("Send off", Role::Mono)) {
+        (true, _) => fader_label(send.level_db),
+        (false, true) => "Send off".to_owned(),
+        (false, false) => "Off".to_owned(),
     };
     // The level comes first; the tap chip only when both fit whole (the
     // column shows the tap too).
@@ -745,10 +769,7 @@ fn cue_tile(ui: &Ui, show: &Show, cue: CueId, rect: Rect) {
     };
     paint_text(
         ui,
-        Pos2::new(
-            rect.left() + space::S8,
-            rect.bottom() - space::S6 - CHIP / 2.0,
-        ),
+        Pos2::new(rect.left() + space::S8, mix_rect(rect).center().y),
         Align2::LEFT_CENTER,
         text,
         Role::Label,

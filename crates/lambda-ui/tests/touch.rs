@@ -608,9 +608,9 @@ fn steps(gang: lambda_model::GangId, kick: lambda_model::ChannelId) -> [Step; 20
 }
 
 /// Every enabled control of a show's screens and popovers, top bar and
-/// name bar included, at 1920 × 1080, 1024 × 768, and 1600 × 900 and
-/// 1280 × 720 (a 1080p screen at a display scale of 120 % and of 150 %),
-/// has none of the faults of [`faults`]: each is at least 48 px
+/// name bar included, on a 1080p screen at 100 % and at 85 % (the
+/// smallest window that the UI supports is 1920 × 1080), has none of the
+/// faults of [`faults`]: each is at least 48 px
 /// each way, in reach, whole and clear of the others. The places: the mixer with
 /// its layer rail,
 /// and with a typed level open (its Reset); the strip page with an EQ and
@@ -624,12 +624,7 @@ fn show_time_controls_take_a_finger() {
     use lambda_protocol::Access;
     let mut found = Vec::new();
     let (mut remote, mut reset, mut picked) = (false, false, false);
-    for size in [
-        Vec2::new(1920.0, 1080.0),
-        Vec2::new(1024.0, 768.0),
-        Vec2::new(1600.0, 900.0),
-        Vec2::new(1280.0, 720.0),
-    ] {
+    for size in [Vec2::new(1920.0, 1080.0), Vec2::new(1920.0, 1080.0) / 0.85] {
         let fake = preamp_fake();
         let mut ui = Harness::new(&fake);
         ui.ctx.enable_accesskit();
@@ -855,9 +850,9 @@ fn the_scenes_screen_is_touch_size_in_a_narrow_window() {
 
 /// Every fader that the mixer shows has the largest share of its column:
 /// strips, Main and Cue, the sends of a mix, a DCA spill and the personal
-/// mix, at 1920 × 1080, 1280 × 800 and 1024 × 768. Each has at least 40 %
-/// of its column's height, and at 1024 × 768 a strip fader at least 260
-/// points of travel.
+/// mix, on a 1080p screen at 100 % and at 85 % (the smallest window that
+/// the UI supports is 1920 × 1080). Each has at least 40 % of its column's
+/// height, and at 100 % a strip fader at least 340 points of travel.
 #[test]
 #[allow(
     clippy::too_many_lines,
@@ -865,11 +860,7 @@ fn the_scenes_screen_is_touch_size_in_a_narrow_window() {
 )]
 fn every_fader_has_its_share_of_the_column() {
     use lambda_model::{Change, Edit, GroupRef, StripRef};
-    let sizes = [
-        Vec2::new(1920.0, 1080.0),
-        Vec2::new(1280.0, 800.0),
-        Vec2::new(1024.0, 768.0),
-    ];
+    let sizes = [Vec2::new(1920.0, 1080.0), Vec2::new(1920.0, 1080.0) / 0.85];
     let mut found = Vec::new();
     for size in sizes {
         for state in ["layer", "mix", "spill", "personal"] {
@@ -916,21 +907,21 @@ fn every_fader_has_its_share_of_the_column() {
                     found.push(format!("{size:?} {state}: {} of {column}", fader.height()));
                 }
             }
-            if size == Vec2::new(1024.0, 768.0) && state == "layer" {
+            if size == Vec2::new(1920.0, 1080.0) && state == "layer" {
                 let most = (ui.widgets.iter())
                     .filter(|(_, label, _)| label == "Fader")
                     .map(|(_, _, rect)| rect.height())
                     .fold(0.0, f32::max);
-                if most < 260.0 {
+                if most < 340.0 {
                     found.push(format!("{size:?}: a strip fader has {most} of travel"));
                 }
             }
         }
     }
-    // Every notice and state at once on a 1280 × 800 laptop at 85 %: a
-    // show recovery, the network's warning, both protection limits, solo
-    // in place and a take. The notices take one row, and a strip fader
-    // keeps 250 points.
+    // Every notice and state at once on a 1080p screen at 100 %: a show
+    // recovery, the network's warning, both protection limits, solo in
+    // place and a take. The notices take one row, and a strip fader keeps
+    // 250 points.
     let mut show = demo_show();
     show.cue_b.solo_in_place = true;
     show.channels[0].solo_b = lambda_model::Solo::Pfl;
@@ -960,7 +951,7 @@ fn every_fader_has_its_share_of_the_column() {
     });
     let mut ui = Harness::new(&fake);
     ui.ctx.enable_accesskit();
-    ui.size = Vec2::new(1280.0, 800.0) / 0.85;
+    ui.size = Vec2::new(1920.0, 1080.0);
     ui.host.notices.push(lambda_ui::HostNotice {
         level: lambda_ui::NoticeLevel::Warn,
         title: "Network",
@@ -975,7 +966,7 @@ fn every_fader_has_its_share_of_the_column() {
         .fold(0.0, f32::max);
     if most < 250.0 {
         found.push(format!(
-            "every notice at 1280 × 800 at 85 %: a strip fader has {most} of travel"
+            "every notice at 1920 × 1080: a strip fader has {most} of travel"
         ));
     }
     assert!(found.is_empty(), "{}", found.join("\n"));
@@ -1371,8 +1362,8 @@ fn unprotected() -> lambda_protocol::HostReport {
     }
 }
 
-/// A ganged channel on source B says "B" beside its input on a tablet:
-/// the gang mark does not take the source chip's room.
+/// A ganged channel on source B says "B" after its input in its source
+/// row: the gang mark, in the head, does not take its room.
 #[test]
 fn a_ganged_channel_on_source_b_shows_b() {
     use lambda_model::{Gang, GangId, LinkSet, SourceSide};
@@ -1388,14 +1379,17 @@ fn a_ganged_channel_on_source_b_shows_b() {
     });
     let fake = FakeLink::new(show);
     let mut ui = Harness::new(&fake);
-    ui.size = Vec2::new(1024.0, 768.0);
     let painted = ui.open(Screen::Mixer);
     assert!(
-        (painted.iter()).any(|line| line.text == "B"
+        (painted.iter()).any(|line| line.text.ends_with(" B")
             && !line.cut
             && line.rect.left() > 120.0
             && line.rect.top() < 300.0),
         "Kick's column says B"
+    );
+    assert!(
+        (painted.iter()).any(|line| line.text == "G1" && line.rect.top() < 300.0),
+        "Kick's column has its gang mark"
     );
 }
 
@@ -1430,6 +1424,29 @@ fn a_touch_banner_holds_its_actions() {
         banner.expand(0.5).contains_rect(button),
         "{button:?} is inside {banner:?}"
     );
+}
+
+/// On a 1080p screen at 100 % a layer of 12 columns, Main and Cue show
+/// on one page, with the processing block on every column: no page row,
+/// the 12th strip and the main section in view.
+#[test]
+fn a_12_column_layer_fits_one_page_at_100_percent() {
+    use lambda_model::{Channel, ChannelId, LayerSize, Width};
+    let mut show = demo_show();
+    for number in 4..=16_u128 {
+        let id = ChannelId(uuid::Uuid::from_u128(0x100 + number));
+        show.channels
+            .push(Channel::new(id, format!("Ch {number}"), Width::Mono));
+    }
+    show.layers.size = LayerSize::ALL[1];
+    assert_eq!(show.layers.size.columns(), 12);
+    let fake = FakeLink::new(show);
+    let mut ui = Harness::new(&fake);
+    let painted = ui.open(Screen::Mixer);
+    assert!(!painted.iter().any(|line| line.text.contains(" of ")));
+    assert!(shows(&painted, "Kick") && shows(&painted, "Ch 12"));
+    assert!(shows(&painted, "Main") && shows(&painted, "Cue A"));
+    assert!(shows(&painted, "+ FX"), "the processing block shows");
 }
 
 /// On a 1080p screen at 85 % (2259 × 1271 layout pixels) a layer of 16

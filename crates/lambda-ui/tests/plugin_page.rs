@@ -85,7 +85,7 @@ fn a_plugin_insert_shows_the_plugin_name() {
         "the block and the page"
     );
     assert!(!shows(&painted, "Plug-in"));
-    // The mixer column sums up its inserts ("1 FX").
+    // The mixer column's tile names the plug-in, not its kind.
     let mixer = ui.open(Screen::Mixer);
     assert!(!shows(&mixer, "Plug-in"));
 }

@@ -111,13 +111,19 @@ fn a_strip_pastes_onto_name_tiles() {
     let fake = FakeLink::new(demo_show());
     let mut ui = Harness::new(&fake);
     ui.frames(4);
+    // The names of the name bar, not the column heads over them.
+    let tile = |ui: &mut Harness, name: &str| {
+        let painted = ui.frames(1);
+        ui.click(in_names(&painted, name)[0]);
+        ui.frames(2);
+    };
     ui.click_text("Copy");
-    ui.click_text("Kick");
+    tile(&mut ui, "Kick");
     assert!(ui.app.view_mut().selected.is_none(), "Copy did not select");
     ui.click_text("Paste");
     let before = transactions(&fake);
-    ui.click_text("Vox");
-    ui.click_text("Keys");
+    tile(&mut ui, "Vox");
+    tile(&mut ui, "Keys");
     assert_eq!(transactions(&fake), before + 2);
     assert!(ui.app.view_mut().selected.is_none());
     let show = fake.show();
@@ -126,6 +132,27 @@ fn a_strip_pastes_onto_name_tiles() {
         let fx = channel.inserts[1].and_then(|id| show.fx(id).ok());
         assert_eq!(fx.map(|fx| fx.kind), kick.map(|fx| fx.kind));
     }
+}
+
+/// An armed Copy takes an insert tile of a mixer column as its target, by
+/// the same path as a block of the strip page: it copies that insert and
+/// opens nothing.
+#[test]
+fn an_armed_copy_takes_a_mixer_tile() {
+    let fake = FakeLink::new(demo_show());
+    let mut ui = Harness::new(&fake);
+    ui.open(Screen::Mixer);
+    ui.click_text("Copy");
+    let painted = ui.frames(1);
+    ui.click(find(&painted, "Compressor").center());
+    let painted = ui.frames(2);
+    assert_eq!(verb(&mut ui), None, "Copy disarms after one target");
+    assert_eq!(
+        ui.app.view_mut().screen,
+        Screen::Mixer,
+        "the tile did not open"
+    );
+    assert!(shows(&painted, "Clipboard: Compressor from Kick insert 2"));
 }
 
 /// Esc first disarms the verb, and only the next Esc ends the mix. While
@@ -236,8 +263,8 @@ fn a_name_tile_drags_onto_another_column() {
     ui.frames(4);
     ui.app.view_mut().layer_edit = true;
     let painted = ui.frames(2);
-    let kick = find(&painted, "Kick").center();
-    let keys = find(&painted, "Keys").center();
+    let kick = in_names(&painted, "Kick")[0];
+    let keys = in_names(&painted, "Keys")[0];
     ui.drag(kick, keys, 8, false);
     ui.frames(2);
     let edits = last_edits(&fake);
