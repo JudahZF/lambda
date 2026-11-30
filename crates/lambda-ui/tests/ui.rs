@@ -3,7 +3,7 @@
 
 mod support;
 
-use lambda_ui::screens::setup::Section;
+use lambda_ui::screens::setup::{Page, Section};
 use std::num::NonZeroU8;
 
 use egui::{Event, Pos2};
@@ -159,24 +159,20 @@ fn every_screen_and_overlay_draws() {
             ],
         ),
     ];
-    // Each section from its top, or from the heading of a part lower down.
-    let sections: [(Section, Option<&str>, &[&str]); 4] = [
+    // Each page of Setup that the walk needs.
+    let pages: [(Page, &[&str]); 4] = [
         (
-            Section::Engine,
-            Some("Status"),
+            Page::Status,
             &["PC engine", "Worker 1", "Deadline misses", "Tunnel lost"],
         ),
-        (Section::Audio, None, &["fake-device"]),
-        (Section::Control, None, &["MIDI map", "Learn"]),
-        (Section::Control, Some("OSC"), &["UDP port"]),
+        (Page::Devices, &["fake-device"]),
+        (Page::Midi, &["MIDI map", "Learn"]),
+        (Page::Osc, &["UDP port"]),
     ];
-    for (section, heading, texts) in sections {
-        let mut painted = ui.open_setup(section);
-        if let Some(heading) = heading {
-            painted = ui.scroll_to(heading);
-        }
+    for (page, texts) in pages {
+        let painted = ui.open_page(page);
         for text in texts {
-            assert!(contains(&painted, text), "Setup {section:?} lacks {text:?}");
+            assert!(contains(&painted, text), "Setup {page:?} lacks {text:?}");
         }
     }
 
@@ -945,10 +941,12 @@ fn the_show_library_saves_and_loads() {
     let fake = FakeLink::new(demo_show());
     let mut ui = Harness::new(&fake);
     ui.frames(4);
-    let painted = ui.open(Screen::Setup);
+    ui.open(Screen::Setup);
+    let painted = ui.open_page(Page::Library);
     assert!(contains(&painted, "No stored shows."));
+    ui.open_page(Page::RunningShow);
     ui.click_in_row("Rename", "Save");
-    let painted = ui.frames(2);
+    let painted = ui.open_page(Page::Library);
     assert!(
         contains(&painted, "running"),
         "the list shows the saved show"
@@ -970,6 +968,7 @@ fn the_show_library_saves_and_loads() {
     assert_eq!(fake.show().name, "Demo");
 
     // New show replaces the running show only after the confirmation.
+    ui.open_page(Page::RunningShow);
     ui.click_text("New show…");
     ui.click_text("Monitors");
     ui.click_text("Create");
@@ -1432,7 +1431,7 @@ fn the_runtime_badge_and_the_vm_section_follow_the_host_report() {
     assert!(contains(&strip, "No runtime"));
     assert!(contains(&strip, "Does not run: its VM port is dead"));
 
-    let setup = ui.open_setup(Section::Engine);
+    let setup = ui.open_page(Page::Plugins);
     for text in ["Windows VM", "Ready", "1 of 2 live", "Update needed"] {
         assert!(contains(&setup, text), "Setup lacks {text:?}");
     }

@@ -1,21 +1,22 @@
 //! Connect: the engine that this UI talks to and this client's access in
-//! it, the surface lock, engines on the network, saved engines, an address
-//! and a pairing code.
+//! it, an address and a pairing code; then engines on the network and
+//! saved engines. Two columns of cards, as on Setup. The surface lock is
+//! in the top bar's Screen panel.
 //!
 //! A new link replaces the session. It opens in the background; the screen
 //! shows its state and, if it fails, the reason in plain words. It shows
 //! only when the app gives a [`Connector`].
 
-use egui::Ui;
+use egui::{Pos2, Sense, Ui, Vec2};
 
 use crate::app::{Armed, Cx};
-use crate::connect::{ConnectError, Connector, PairingCode};
+use crate::connect::{ConnectError, Connector, FoundEngine, PairingCode, SavedEngine};
 use crate::link::{EngineLink, LinkState};
-use crate::theme::widgets::{action, list_row, note, section, text, text_field, two_step};
-use crate::theme::{Role, Token, space};
-
-/// The width of each column.
-const COLUMN: f32 = 340.0;
+use crate::theme::widgets::{
+    action, action_width, card_columns, galley, list_row, note, text, text_field, titled_card,
+    two_step,
+};
+use crate::theme::{LINE, Role, Token, space};
 
 /// The state of the Connect screen.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -54,80 +55,25 @@ pub fn show(
     egui::ScrollArea::vertical()
         .auto_shrink(false)
         .show(ui, |ui| {
+            ui.add_space(space::S12);
             ui.horizontal_top(|ui| {
-                ui.add_space(space::S16);
-                // Three columns side by side; in a window narrower than
-                // them, one under the other, so "Connect to an engine" is in
-                // view, not off to the right.
-                let narrow = ui.available_width() < 3.0 * COLUMN + 2.0 * space::S24;
-                let width = COLUMN.min(ui.available_width() - space::S16);
-                let (layout, gap) = if narrow {
-                    (
-                        egui::Layout::top_down(egui::Align::Min),
-                        egui::vec2(0.0, space::S16),
-                    )
-                } else {
-                    (
-                        egui::Layout::left_to_right(egui::Align::Min),
-                        egui::vec2(space::S24, 0.0),
-                    )
-                };
-                let normal = ui.spacing().item_spacing;
-                ui.with_layout(layout, |ui| {
-                    ui.spacing_mut().item_spacing = gap;
-                    ui.vertical(|ui| {
-                        ui.set_width(width);
-                        ui.spacing_mut().item_spacing = normal;
-                        current(ui, cx, link, failure, has_local, &mut target);
-                        crate::screens::access::lock_section(ui, &mut cx.view.surface);
-                    });
-                    ui.vertical(|ui| {
-                        ui.set_width(width);
-                        ui.spacing_mut().item_spacing = normal;
-                        address(ui, cx, &mut target);
-                    });
-                    ui.vertical(|ui| {
-                        ui.set_width(width);
-                        ui.spacing_mut().item_spacing = normal;
-                        section(ui, "On the network");
-                        if found.is_empty() {
-                            text(ui, "No engines found yet.", Role::Body, Token::Dim);
-                        }
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        for engine in &found {
-                            let picked = cx.view.connect.address == engine.address;
-                            if list_row(ui, &engine.name, &engine.address, picked, true).clicked() {
-                                cx.view.connect.address.clone_from(&engine.address);
-                            }
-                        }
-                        ui.spacing_mut().item_spacing.y = space::S4;
-                        section(ui, "Saved engines");
-                        if saved.is_empty() {
-                            text(ui, "No engines paired yet.", Role::Body, Token::Dim);
-                        }
-                        for engine in &saved {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = space::S4;
-                                ui.vertical(|ui| {
-                                    ui.set_width(width - 136.0);
-                                    text(ui, &engine.name, Role::Title, Token::Text);
-                                    text(ui, &engine.address, Role::Body, Token::Dim);
-                                });
-                                if action(ui, "Connect", true, false).clicked() {
-                                    target = Some(Target::Remote(engine.address.clone(), None));
-                                }
-                                if two_step(
-                                    ui,
-                                    &mut cx.view.armed,
-                                    Armed::ForgetEngine(engine.address.clone()),
-                                    "Forget",
-                                    "Confirm forget",
-                                    true,
-                                ) {
-                                    forget = Some(engine.address.clone());
-                                }
+                ui.add_space(space::S12);
+                ui.vertical(|ui| {
+                    card_columns(ui, 2, |ui, column, width| {
+                        if column == 0 {
+                            titled_card(ui, width, "Engine", |ui| {
+                                current(ui, cx, link, failure, has_local, &mut target);
                             });
-                            ui.add_space(space::S8);
+                            titled_card(ui, width, "Connect to an engine", |ui| {
+                                address(ui, cx, &mut target);
+                            });
+                        } else {
+                            titled_card(ui, width, "On the network", |ui| {
+                                found_list(ui, cx, &found);
+                            });
+                            titled_card(ui, width, "Saved engines", |ui| {
+                                saved_list(ui, cx, &saved, &mut target, &mut forget);
+                            });
                         }
                     });
                 });
@@ -151,6 +97,75 @@ pub fn show(
     Some(link)
 }
 
+/// The engines that the connector found on the network: a tap puts the
+/// address in the field.
+fn found_list(ui: &mut Ui, cx: &mut Cx<'_>, found: &[FoundEngine]) {
+    if found.is_empty() {
+        text(ui, "No engines found yet.", Role::Body, Token::Dim);
+    }
+    ui.spacing_mut().item_spacing.y = 0.0;
+    for engine in found {
+        let picked = cx.view.connect.address == engine.address;
+        if list_row(ui, &engine.name, &engine.address, picked, true).clicked() {
+            cx.view.connect.address.clone_from(&engine.address);
+        }
+    }
+}
+
+/// The saved engines, each with Connect and Forget (two steps).
+fn saved_list(
+    ui: &mut Ui,
+    cx: &mut Cx<'_>,
+    saved: &[SavedEngine],
+    target: &mut Option<Target>,
+    forget: &mut Option<String>,
+) {
+    if saved.is_empty() {
+        text(ui, "No engines paired yet.", Role::Body, Token::Dim);
+    }
+    for engine in saved {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = space::S8;
+            // The words take what Connect and Forget leave, so the
+            // buttons stay in the card.
+            let room = ui.available_width()
+                - action_width(ui, "Connect")
+                - action_width(ui, "Confirm forget")
+                - space::S8 * 2.0;
+            ui.vertical(|ui| {
+                ui.set_width(room);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                cell_line(ui, &engine.name, room, Role::Strong, Token::Text);
+                cell_line(ui, &engine.address, room, Role::Body, Token::Dim);
+            });
+            if action(ui, "Connect", true, false).clicked() {
+                *target = Some(Target::Remote(engine.address.clone(), None));
+            }
+            if two_step(
+                ui,
+                &mut cx.view.armed,
+                Armed::ForgetEngine(engine.address.clone()),
+                "Forget",
+                "Confirm forget",
+                true,
+            ) {
+                *forget = Some(engine.address.clone());
+            }
+        });
+    }
+}
+
+/// One line of `words` in `width`, cut with an ellipsis.
+fn cell_line(ui: &mut Ui, words: &str, width: f32, role: Role, token: Token) {
+    let galley = galley(ui, words, role, token, width);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, LINE), Sense::hover());
+    ui.painter().galley(
+        Pos2::new(rect.left(), rect.center().y - galley.size().y / 2.0),
+        galley,
+        token.color(),
+    );
+}
+
 /// The engine that the session talks to, its state, and why it failed.
 fn current(
     ui: &mut Ui,
@@ -160,7 +175,6 @@ fn current(
     has_local: bool,
     target: &mut Option<Target>,
 ) {
-    section(ui, "Engine");
     let name = cx.view.connect.current.as_deref().unwrap_or("This machine");
     text(ui, name, Role::Title, Token::Text);
     let (state, token) = match link {
@@ -186,17 +200,11 @@ fn current(
 
 /// The address and pairing-code fields, and Connect.
 fn address(ui: &mut Ui, cx: &mut Cx<'_>, target: &mut Option<Target>) {
-    section(ui, "Connect to an engine");
     text(ui, "Address", Role::Label, Token::Dim);
-    text_field(
-        ui,
-        &mut cx.view.connect.address,
-        "host or host:port",
-        COLUMN,
-    );
-    ui.add_space(space::S8);
+    let room = ui.available_width();
+    text_field(ui, &mut cx.view.connect.address, "host or host:port", room);
     text(ui, "Pairing code", Role::Label, Token::Dim);
-    text_field(ui, &mut cx.view.connect.code, "six digits", 120.0);
+    text_field(ui, &mut cx.view.connect.code, "six digits", room);
     let code = cx.view.connect.code.trim();
     let parsed: Option<Result<PairingCode, _>> = (!code.is_empty()).then(|| code.parse());
     let address = cx.view.connect.address.trim().to_owned();

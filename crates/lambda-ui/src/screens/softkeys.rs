@@ -25,8 +25,8 @@ use crate::screens::setup::action_text;
 use crate::screens::strip::{STRIP_WIDTH, paint_rail, rail_colour};
 use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
-    action, choice, list_row, note, paint_state, paint_text, popover_title, text, text_field,
-    toggle, toggle_at, two_step,
+    action, choice, list_row, note, paint_state, paint_text, popover_room, popover_title, text,
+    text_field, toggle, toggle_at, two_step,
 };
 use crate::theme::{HAIRLINE, LINE, ROW, Role, TARGET, Token, radius, space};
 
@@ -900,9 +900,13 @@ fn mix_items(show: &Show) -> Vec<(LayerItem, String)> {
 pub fn editor(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) -> bool {
     let count = show.soft_keys.len();
     popover_title(ui, "Soft keys", &format!("{count} of {MAX_SOFT_KEYS}"));
+    // The list takes the popover's room; while a key's form shows, three
+    // rows, so the form has the rest.
+    let open = cx.view.soft_keys.draft.is_some();
+    let room = popover_room(ui.ctx()) - ROW * 3.0;
     egui::ScrollArea::vertical()
         .id_salt("soft-key-list")
-        .max_height(ROW * 6.0)
+        .max_height(if open { ROW * 3.0 } else { room.max(ROW * 3.0) })
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             if show.soft_keys.is_empty() {
@@ -1154,13 +1158,19 @@ fn target_picker(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, draft: &mut SoftKey,
     }
 }
 
-/// A scroll list of at most six rows for one step of the target picker.
+/// The rows of the soft key editor that are not a target list: the
+/// title, the key list, the label, the colour, the action, the buttons,
+/// and the gaps between them.
+const FORM_ROWS: f32 = 16.0;
+
+/// A scroll list for one step of the target picker. The two lists of a
+/// step share what the popover's room leaves after the form's other rows.
 fn target_rows(ui: &mut Ui, salt: &str, add: &mut dyn FnMut(&mut Ui)) {
-    let row = ROW.max(LINE);
+    let height = ((popover_room(ui.ctx()) - ROW * FORM_ROWS) / 2.0).max(ROW * 3.0);
     egui::ScrollArea::vertical()
         .id_salt(("soft-key-target", salt))
-        .min_scrolled_height(row * 6.0)
-        .max_height(row * 6.0)
+        .min_scrolled_height(height)
+        .max_height(height)
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             add(ui);

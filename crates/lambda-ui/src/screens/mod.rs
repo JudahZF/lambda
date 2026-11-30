@@ -36,6 +36,7 @@ pub mod routing;
 pub mod scene_sends;
 pub mod scene_tools;
 pub mod scenes;
+pub mod screen;
 pub mod setup;
 pub mod signals;
 pub mod softkeys;

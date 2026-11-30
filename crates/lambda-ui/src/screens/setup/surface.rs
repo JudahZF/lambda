@@ -16,12 +16,11 @@ use lambda_protocol::{
     HostChange, HostSettings, MAX_EXTENDERS, RecButton, SurfaceSettings, SurfaceState, SurfaceUnit,
 };
 
-use super::COLUMN;
 use super::host::{Group, outcome, send};
 use crate::app::{Armed, Cx};
 use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
-    action, guard_note, list_row, note, section, state, text, toggle, two_step,
+    action, cell, guard_note, list_row, note, state, text, toggle, two_step,
 };
 use crate::theme::{Role, Token, space};
 
@@ -111,9 +110,23 @@ fn state_words(state: Option<&SurfaceState>) -> (Token, &'static str, Option<Str
     }
 }
 
-/// Draws the section.
+/// The ports of the unit in Edit, in a card of their own beside the units
+/// ([`show`]): its input and output switches. They change the draft.
+pub(super) fn unit_card(ui: &mut Ui, cx: &mut Cx<'_>) {
+    let Some(settings) = cx.mirror.host_settings().cloned() else {
+        text(ui, "Reading the host settings.", Role::Body, Token::Dim);
+        return;
+    };
+    let saved = settings.surface.clone();
+    let view = &mut cx.view.setup.surface;
+    let mut draft = (view.draft.clone()).unwrap_or_else(|| Draft::of(saved.as_ref()));
+    let editing = view.editing.min(draft.units.len().saturating_sub(1));
+    unit_ports(ui, cx.online, &settings, &mut draft, editing);
+    view.draft = (draft != Draft::of(saved.as_ref())).then_some(draft);
+}
+
+/// The units, Rec, Apply, Cancel and Remove surface.
 pub(super) fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
-    section(ui, "Mackie Control surface");
     let Some(settings) = cx.mirror.host_settings().cloned() else {
         text(ui, "Reading the host settings.", Role::Body, Token::Dim);
         return;
@@ -142,12 +155,10 @@ pub(super) fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
         editing,
     );
     let view = &mut cx.view.setup.surface;
-    ui.add_space(space::S8);
-    unit_ports(ui, online, &settings, &mut draft, view.editing);
-    ui.add_space(space::S8);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S8;
-        text(ui, "Rec buttons", Role::Body, Token::Dim);
+        // A cell, so the label is centred on the row as the choice is.
+        cell(ui, "Rec buttons", super::LABEL, Role::Body, Token::Dim);
         let at = Some(usize::from(draft.rec == RecButton::Source));
         if let Some(index) = crate::theme::widgets::choice(ui, &["Off", "Source A/B"], at, online) {
             draft.rec = [RecButton::Off, RecButton::Source][index];
@@ -400,12 +411,7 @@ fn ports(
         };
         let on = current == Some(name.as_str());
         // The row shows the reason, or has it as its hover when it is cut.
-        let response = ui
-            .scope(|ui| {
-                ui.set_max_width(COLUMN - space::S8);
-                list_row(ui, name, why.unwrap_or(""), on, online && why.is_none())
-            })
-            .inner;
+        let response = list_row(ui, name, why.unwrap_or(""), on, online && why.is_none());
         if response.clicked() && !on {
             picked = Some(name.clone());
         }

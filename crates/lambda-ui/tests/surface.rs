@@ -6,7 +6,7 @@ mod support;
 use egui::Vec2;
 use lambda_protocol::{HostChange, HostRequest, RecButton, SurfaceSettings, SurfaceUnit};
 use lambda_ui::FakeLink;
-use lambda_ui::screens::setup::Section;
+use lambda_ui::screens::setup::Page;
 use support::demo_show;
 use support::harness::{Harness, Painted};
 
@@ -36,7 +36,7 @@ fn ports_with_different_names_are_picked_in_any_order_and_applied() {
     let mut ui = Harness::new(&fake);
     ui.size = Vec2::new(1600.0, 3000.0);
     ui.frames(4);
-    ui.open_setup(Section::Control);
+    ui.open_page(Page::Surface);
     let painted = ui.frames(2);
     ui.click(last(&painted, "X-Touch Out"));
     let painted = ui.frames(3);

@@ -573,7 +573,7 @@ pub(super) fn about(cx: &Cx<'_>, fx: FxId, data: &PluginFx) -> String {
         words.push_str(". ");
         words.push_str(&runtime_text(rack.runtime));
         if rack.runtime == RuntimeKind::Vm {
-            words.push_str(" Its window opens on the VM screen in Setup, Engine.");
+            words.push_str(" Its window opens on the VM screen in Setup, Engine, Plug-ins.");
         }
     }
     words

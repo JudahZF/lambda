@@ -1,11 +1,14 @@
-//! Setup: five sections, one at a time under a row of section names
-//! ([`Section`]), each with its groups side by side across the width. Show: the running show, the show library and the
-//! autosaves. Audio: the clock source, the preamps, the preamp drivers and
-//! network audio. Control: the MIDI map, MIDI ports, the control surface,
-//! OSC and the object renderers. Engine: the engine settings and costs,
-//! plug-ins, the Windows plug-in VM, the session and the engine's status.
-//! Clients: this client's display scale and surface lock, and
-//! the remote clients.
+//! Setup: five sections on a rail at the left ([`Section`]), each with a
+//! row of sub-tabs ([`Page`]). A page shows its parts as cards of at most
+//! [`CARD`] wide, in columns from the left, and scrolls on its own when it
+//! is taller than the window. Show: the running show; the show library
+//! and the autosaves. Audio: the clock source and network audio; the
+//! preamps; the preamp drivers. Control: the MIDI map, a new binding and
+//! the MIDI ports; the control surface; OSC and the object renderers.
+//! Engine: the engine settings, costs and the session; plug-ins and the
+//! Windows plug-in VM; the engine's status. Clients: the remote clients.
+//! This client's display scale and surface lock are in the top bar's
+//! Screen panel ([`crate::screens::screen`]).
 //!
 //! The show name, the clock source, the rate, the MIDI map and OSC are part
 //! of the show, so each change is a transaction. A new clock source, a new
@@ -40,7 +43,7 @@ mod surface;
 
 use std::num::NonZeroU16;
 
-use egui::{Rect, Sense, Ui, Vec2};
+use egui::{Align2, Pos2, Rect, Sense, Ui, Vec2};
 use lambda_dsp::{ParamDesc, ParamId, ParamKind};
 use lambda_model::{
     BusParam, ChannelParam, ClockSource, CueParam, Edit, FxId, GeneratorParam, MidiAction,
@@ -50,9 +53,9 @@ use lambda_model::{
 };
 use lambda_model::{FORMAT_VERSION, LoadError, load_show};
 use lambda_protocol::{
-    AutosaveEntry, BackendKind, BudgetBasis, Capabilities, Chunk, DspTime, EngineKind, Failure,
-    HostRequest, InputReport, MAX_CHUNK, MAX_SHOW_BYTES, Request, RequestId, Response,
-    ScreenRequest, ShowEntry, ShowRequest, VmRequest, VmState,
+    AutosaveEntry, BackendKind, BudgetBasis, Chunk, DspTime, EngineKind, Failure, HostRequest,
+    InputReport, MAX_CHUNK, MAX_SHOW_BYTES, Request, RequestId, Response, ScreenRequest, ShowEntry,
+    ShowRequest, VmRequest, VmState,
 };
 
 use crate::app::{Armed, Command, Cx, View};
@@ -66,16 +69,17 @@ use crate::screens::notice::object_name;
 use crate::screens::patch::{backend_kind, clock_identity, ptp_state};
 use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
-    action, cell, guard_note, list_row, note, number, section, text, text_field, toggle, two_step,
+    action, action_width, card_columns, card_heading, cell, focus_outline, free_height, guard_note,
+    list_row, note, number, paint_text, text, text_field, titled_card, toggle, two_step,
 };
-use crate::theme::{DisplayScale, LINE, ROW, Role, Token, space};
+use crate::theme::{CONTROL, LINE, ROW, Role, Token, radius, space};
 
-/// The width of a status row and of a narrow form.
-const COLUMN: f32 = 320.0;
-/// The narrowest column of a section: a MIDI binding row fits.
-const NARROWEST: f32 = 420.0;
-/// The width of a label in a status row.
-const LABEL: f32 = 168.0;
+/// The gap between the rail and the pages, and under the sub-tabs.
+const GAP: f32 = space::S16;
+/// The width of a label in a card's row.
+const LABEL: f32 = 190.0;
+/// The width of the section rail.
+const RAIL: f32 = 176.0;
 /// The width of a load bar.
 const BAR: f32 = 96.0;
 /// A load at or above this share of its budget shows as a warning.
@@ -115,6 +119,18 @@ pub struct SetupView {
     pub remote: remote::RemoteView,
     /// The section that shows.
     pub section: Section,
+    /// The page that shows, while it is a page of `section`; else the
+    /// section's first page shows.
+    pub page: Option<Page>,
+}
+
+impl SetupView {
+    /// The page that shows: the picked one, or the first of the section.
+    pub fn page(&self) -> Page {
+        self.page
+            .filter(|page| page.section() == self.section)
+            .unwrap_or(self.section.pages()[0])
+    }
 }
 
 /// What the new-show form asks for.
@@ -489,93 +505,125 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
         let free = report.state == VmState::Ready && !report.installing;
         install_drop(ui, cx, free);
     }
-    // One section at a time, under a row of section names, in one column.
-    // The view scrolls down only.
-    let width = ui.available_width();
-    ui.add_space(space::S8);
-    ui.horizontal(|ui| {
+    ui.add_space(space::S12);
+    ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        ui.add_space(space::S16);
-        let labels = Section::ALL.map(Section::label);
-        let at = Section::ALL
-            .iter()
-            .position(|section| *section == cx.view.setup.section);
-        if let Some(index) = crate::theme::widgets::choice(ui, &labels, at, true) {
-            open_section(cx.view, Section::ALL[index]);
-        }
-    });
-    ui.add_space(space::S8);
-    let section = cx.view.setup.section;
-    // Learn binds only while its form shows.
-    if section != Section::Control {
-        cx.view.setup.learning = false;
-    }
-    learn(cx, show);
-    let vm_screen =
-        section == Section::Engine && cx.view.setup.vm_screen && cx.mirror.vm().is_some();
-    // The section's groups side by side across the width, as many columns
-    // as fit; the rest stack in order.
-    let groups = section.groups();
-    let room = width - space::S16 * 2.0;
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "a few columns"
-    )]
-    let fit =
-        (((room + space::S24) / (NARROWEST + space::S24)).floor() as usize).clamp(1, groups.len());
-    #[allow(clippy::cast_precision_loss, reason = "a few columns")]
-    let column = (room - space::S24 * (fit - 1) as f32) / fit as f32;
-    egui::ScrollArea::vertical()
-        .id_salt(("setup", section.label()))
-        .auto_shrink(false)
-        .show(ui, |ui| {
-            if vm_screen {
-                vm_screen_panel(ui, cx);
-                ui.add_space(space::S16);
+        ui.add_space(space::S12);
+        rail(ui, cx);
+        ui.add_space(GAP);
+        ui.vertical(|ui| {
+            let pages = cx.view.setup.section.pages();
+            let labels: Vec<&str> = pages.iter().map(|page| page.label()).collect();
+            let shown = cx.view.setup.page();
+            let at = pages.iter().position(|other| *other == shown).unwrap_or(0);
+            if let Some(index) = crate::theme::widgets::tabs(ui, &labels, at) {
+                open_page(cx.view, pages[index]);
             }
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                ui.add_space(space::S16);
-                for (index, stack) in groups.chunks(groups.len().div_ceil(fit)).enumerate() {
-                    if index > 0 {
-                        ui.add_space(space::S24);
+            ui.add_space(GAP);
+            // The page of this frame, after a click on the rail or a tab.
+            let page = cx.view.setup.page();
+            // Learn binds only while its form shows.
+            if page != Page::Midi {
+                cx.view.setup.learning = false;
+            }
+            learn(cx, show);
+            let vm_screen =
+                page == Page::Plugins && cx.view.setup.vm_screen && cx.mirror.vm().is_some();
+            egui::ScrollArea::vertical()
+                .id_salt(("setup", page.label()))
+                .auto_shrink(false)
+                .show(ui, |ui| {
+                    if vm_screen {
+                        vm_screen_panel(ui, cx);
+                        ui.add_space(GAP);
                     }
-                    ui.vertical(|ui| {
-                        ui.set_width(column);
-                        for group in stack {
-                            for part in *group {
-                                draw(ui, cx, show, *part);
-                            }
-                        }
-                    });
-                }
-            });
-            ui.add_space(space::S24);
+                    cards(ui, cx, show, page.columns());
+                    ui.add_space(space::S12);
+                });
         });
+    });
 }
 
-/// Shows `section` of Setup. What waits for a second click in the section
-/// that goes (a confirmation, Revoke, a picked clock source, an import
-/// with a conflict) would wait out of sight for one click, so it ends.
-/// An arm of "Measure again" stays when Engine, its place, opens.
-pub fn open_section(view: &mut View, section: Section) {
-    if view.setup.section == section {
+/// The section rail: one button of [`CONTROL`] height for each section,
+/// the shown one filled with the accent, as the mixer's layer rail.
+fn rail(ui: &mut Ui, cx: &mut Cx<'_>) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = space::S6;
+        for section in Section::ALL {
+            let (rect, response) = ui.allocate_exact_size(Vec2::new(RAIL, CONTROL), Sense::click());
+            let on = section == cx.view.setup.section;
+            let painter = ui.painter();
+            if on {
+                painter.rect_filled(rect, radius::CONTROL, Token::Accent.color());
+            } else if response.hovered() {
+                painter.rect_filled(rect, radius::CONTROL, Token::HoverFill.color());
+            }
+            let (role, token) = match (on, response.hovered()) {
+                (true, _) => (Role::Strong, Token::AccentText),
+                (false, true) => (Role::Body, Token::Text),
+                (false, false) => (Role::Body, Token::Dim),
+            };
+            paint_text(
+                ui,
+                Pos2::new(rect.left() + space::S16, rect.center().y),
+                Align2::LEFT_CENTER,
+                section.label(),
+                role,
+                token,
+                rect.width() - space::S16 * 2.0,
+            );
+            focus_outline(ui, &response, rect);
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, section.label())
+            });
+            if response.clicked() {
+                open_section(cx.view, section);
+            }
+        }
+    });
+}
+
+/// The cards of a page, a column each of `columns` ([`card_columns`]). A
+/// part that does not show today has no card.
+fn cards(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, columns: &[&[Part]]) {
+    card_columns(ui, columns.len(), |ui, column, width| {
+        for part in columns[column] {
+            if part.shows(cx) {
+                titled_card(ui, width, part.title(), |ui| draw(ui, cx, show, *part));
+            }
+        }
+    });
+}
+
+/// Shows `page` of Setup. What waits for a second click on the page that
+/// goes (a confirmation, Revoke, a picked clock source, an import with a
+/// conflict) would wait out of sight for one click, so it ends. An arm of
+/// "Measure again" stays when Engine › Session, its place, opens.
+pub fn open_page(view: &mut View, page: Page) {
+    if view.setup.section == page.section() && view.setup.page() == page {
         return;
     }
-    view.setup.section = section;
-    // "Measure again" is in Engine, where the budget notice's Setup goes:
-    // an arm from the notice stays in sight there.
+    view.setup.section = page.section();
+    view.setup.page = Some(page);
+    // "Measure again" is where the budget notice's Setup goes: an arm from
+    // the notice stays in sight there.
     let measure = view.armed == Some(Armed::Host(host::Armed::MeasureCosts));
-    if !(measure && section == Section::Engine) {
+    if !(measure && page == Page::Session) {
         view.armed = None;
     }
     view.setup.remote.revoke = None;
     view.setup.clock = None;
-    // Show is where an import's confirmation shows.
-    if section != Section::Show && matches!(view.setup.library.transfer, Some(Transfer::Confirm(_)))
-    {
+    // The library is where an import's confirmation shows.
+    if page != Page::Library && matches!(view.setup.library.transfer, Some(Transfer::Confirm(_))) {
         view.setup.library.transfer = None;
+    }
+}
+
+/// Shows `section` of Setup on its first page ([`open_page`]), unless it
+/// shows already.
+pub fn open_section(view: &mut View, section: Section) {
+    if view.setup.section != section {
+        open_page(view, section.pages()[0]);
     }
 }
 
@@ -620,32 +668,107 @@ impl Section {
         }
     }
 
-    /// Its groups of parts, in screen order: a column each where they fit.
-    const fn groups(self) -> &'static [&'static [Part]] {
+    /// Its pages, in the order of its sub-tabs.
+    pub const fn pages(self) -> &'static [Page] {
         match self {
-            Self::Show => &[&[Part::RunningShow], &[Part::Library]],
-            Self::Audio => &[&[Part::AudioIo], &[Part::Drivers, Part::Network]],
-            Self::Control => &[
-                &[Part::MidiMap, Part::NewBinding],
-                &[Part::MidiInputs, Part::MidiOutputs, Part::Surface],
-                &[Part::Osc, Part::Renderers],
-            ],
-            Self::Engine => &[
-                &[Part::Engine, Part::Session],
-                &[Part::Plugins, Part::Vm],
-                &[Part::Status],
-            ],
-            Self::Clients => &[&[Part::DisplayScale, Part::SurfaceLock], &[Part::Remote]],
+            Self::Show => &[Page::RunningShow, Page::Library],
+            Self::Audio => &[Page::Devices, Page::Preamps, Page::Drivers],
+            Self::Control => &[Page::Midi, Page::Surface, Page::Osc],
+            Self::Engine => &[Page::Session, Page::Plugins, Page::Status],
+            Self::Clients => &[Page::Clients],
         }
     }
 }
 
-/// One headed part of a section.
+/// A sub-tab of a Setup section: a page of cards that belong together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Page {
+    /// The running show.
+    RunningShow,
+    /// The show library and the autosaves.
+    Library,
+    /// The clock source, the audio device and network audio.
+    Devices,
+    /// The remote preamps.
+    Preamps,
+    /// The preamp driver packages.
+    Drivers,
+    /// The MIDI map, a new binding and the MIDI ports.
+    Midi,
+    /// The Mackie Control surface.
+    Surface,
+    /// OSC and the object renderers.
+    Osc,
+    /// The engine settings and costs, and a new session.
+    Session,
+    /// Plug-ins and the Windows plug-in VM.
+    Plugins,
+    /// What the engine reports: capabilities, DSP time and backends.
+    Status,
+    /// The remote clients and a code for a new one.
+    Clients,
+}
+
+impl Page {
+    /// Its name in the sub-tabs.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::RunningShow => "Running show",
+            Self::Library => "Library",
+            Self::Devices => "Devices and network",
+            Self::Preamps => "Preamps",
+            Self::Drivers => "Preamp drivers",
+            Self::Midi => "MIDI",
+            Self::Surface => "Surface",
+            Self::Osc => "OSC",
+            Self::Session => "Session",
+            Self::Plugins => "Plug-ins",
+            Self::Status => "Status",
+            Self::Clients => "Remote clients",
+        }
+    }
+
+    /// The section that holds it.
+    pub const fn section(self) -> Section {
+        match self {
+            Self::RunningShow | Self::Library => Section::Show,
+            Self::Devices | Self::Preamps | Self::Drivers => Section::Audio,
+            Self::Midi | Self::Surface | Self::Osc => Section::Control,
+            Self::Session | Self::Plugins | Self::Status => Section::Engine,
+            Self::Clients => Section::Clients,
+        }
+    }
+
+    /// Its cards, a column each where they fit.
+    const fn columns(self) -> &'static [&'static [Part]] {
+        match self {
+            Self::RunningShow => &[&[Part::RunningShow]],
+            Self::Library => &[&[Part::Library], &[Part::Autosaves]],
+            Self::Devices => &[&[Part::AudioIo], &[Part::Network]],
+            Self::Preamps => &[&[Part::Preamps]],
+            Self::Drivers => &[&[Part::Drivers]],
+            Self::Midi => &[
+                &[Part::MidiMap, Part::NewBinding],
+                &[Part::MidiInputs, Part::MidiOutputs],
+            ],
+            Self::Surface => &[&[Part::Surface], &[Part::SurfaceUnit]],
+            Self::Osc => &[&[Part::Osc], &[Part::Renderers]],
+            Self::Session => &[&[Part::Engine], &[Part::Session]],
+            Self::Plugins => &[&[Part::Plugins], &[Part::Vm]],
+            Self::Status => &[&[Part::Status, Part::Backends], &[Part::DspTime]],
+            Self::Clients => &[&[Part::Remote], &[Part::NewClient]],
+        }
+    }
+}
+
+/// One card of a page.
 #[derive(Clone, Copy)]
 enum Part {
     RunningShow,
     Library,
+    Autosaves,
     AudioIo,
+    Preamps,
     Drivers,
     Network,
     MidiMap,
@@ -653,6 +776,7 @@ enum Part {
     MidiInputs,
     MidiOutputs,
     Surface,
+    SurfaceUnit,
     Osc,
     Renderers,
     Engine,
@@ -660,9 +784,52 @@ enum Part {
     Plugins,
     Vm,
     Status,
-    DisplayScale,
-    SurfaceLock,
+    DspTime,
+    Backends,
     Remote,
+    NewClient,
+}
+
+impl Part {
+    /// The title of its card.
+    const fn title(self) -> &'static str {
+        match self {
+            Self::RunningShow => "Running show",
+            Self::Library => "Show library",
+            Self::Autosaves => "Autosaves",
+            Self::AudioIo => "Audio device",
+            Self::Preamps => "Preamps",
+            Self::Drivers => "Preamp drivers",
+            Self::Network => "Network audio",
+            Self::MidiMap => "MIDI map",
+            Self::NewBinding => "New binding",
+            Self::MidiInputs => "MIDI inputs",
+            Self::MidiOutputs => "MIDI outputs",
+            Self::Surface => "Mackie Control surface",
+            Self::SurfaceUnit => "Ports of the unit in Edit",
+            Self::Osc => "OSC",
+            Self::Renderers => "Object renderers",
+            Self::Engine => "Engine",
+            Self::Session => "Session",
+            Self::Plugins => "Plug-ins",
+            Self::Vm => "Windows VM",
+            Self::Status => "Status",
+            Self::DspTime => "DSP time",
+            Self::Backends => "Backends",
+            Self::Remote => "Remote clients",
+            Self::NewClient => "A new client",
+        }
+    }
+
+    /// True when it has a card: the VM on a host that has one, and a new
+    /// client while the remote clients show.
+    fn shows(self, cx: &Cx<'_>) -> bool {
+        match self {
+            Self::Vm => cx.mirror.vm().is_some(),
+            Self::NewClient => remote::shows_clients(cx),
+            _ => true,
+        }
+    }
 }
 
 /// Draws `part`.
@@ -670,7 +837,9 @@ fn draw(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, part: Part) {
     match part {
         Part::RunningShow => running_show(ui, cx, show),
         Part::Library => library(ui, cx, show),
+        Part::Autosaves => autosaves(ui, cx),
         Part::AudioIo => audio_io(ui, cx, show),
+        Part::Preamps => preamps::list(ui, cx, show),
         Part::Drivers => drivers::list(ui, cx),
         Part::Network => host::network(ui, cx, show),
         Part::MidiMap => midi_map(ui, cx, show),
@@ -678,6 +847,7 @@ fn draw(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, part: Part) {
         Part::MidiInputs => host::midi_ports(ui, cx, host::Direction::Inputs),
         Part::MidiOutputs => host::midi_ports(ui, cx, host::Direction::Outputs),
         Part::Surface => surface::show(ui, cx),
+        Part::SurfaceUnit => surface::unit_card(ui, cx),
         Part::Osc => osc(ui, cx, show),
         Part::Renderers => renderers::list(ui, cx, show),
         Part::Engine => engine(ui, cx, show),
@@ -685,95 +855,10 @@ fn draw(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, part: Part) {
         Part::Plugins => host::plugins(ui, cx, show),
         Part::Vm => vm(ui, cx),
         Part::Status => engine_status(ui, cx, show),
-        Part::DisplayScale => display_scale(ui, cx),
-        Part::SurfaceLock => crate::screens::access::lock_section(ui, &mut cx.view.surface),
+        Part::DspTime => telemetry(ui, cx, show),
+        Part::Backends => backends(ui, cx),
         Part::Remote => remote::list(ui, cx, show),
-    }
-}
-
-/// The display scale of this client (`docs/ui-design.md` §2.1): the whole
-/// UI, text and controls, larger or smaller. Only the steps that leave
-/// [`DisplayScale::LEAST_WIDTH`] of the window show. A change asks "Keep
-/// this size?" ([`scale_prompt`]). The program around the app keeps the
-/// choice.
-fn display_scale(ui: &mut Ui, cx: &mut Cx<'_>) {
-    section(ui, "Display scale");
-    // The window's width at a scale of 100 %.
-    let pixels = ui.ctx().content_rect().width() * ui.ctx().zoom_factor();
-    let steps: Vec<DisplayScale> = (DisplayScale::ALL.into_iter())
-        .filter(|scale| scale.fits(pixels) || *scale == cx.view.scale)
-        .collect();
-    let labels: Vec<&str> = steps.iter().map(|scale| scale.word()).collect();
-    let at = steps.iter().position(|scale| *scale == cx.view.scale);
-    if let Some(index) = crate::theme::widgets::choice(ui, &labels, at, true) {
-        let before = cx
-            .view
-            .scale_trial
-            .map_or(cx.view.scale, |(before, _)| before);
-        cx.view.scale = steps[index];
-        cx.view.scale_trial = (steps[index] != before).then_some((before, cx.now));
-    }
-    note(
-        ui,
-        "Makes the text and every control larger or smaller on this screen.",
-        Token::Dim,
-    );
-}
-
-/// The time that the "Keep this size?" prompt waits before it goes back to
-/// the scale before the change, in seconds.
-const SCALE_TRIAL: f64 = 10.0;
-
-/// "Keep this size?" after a change of the display scale, with Keep and Go
-/// back. With no answer in [`SCALE_TRIAL`] seconds, or on Esc, it goes
-/// back to the scale before the change.
-pub fn scale_prompt(ctx: &egui::Context, cx: &mut Cx<'_>) {
-    let Some((before, since)) = cx.view.scale_trial else {
-        return;
-    };
-    let left = SCALE_TRIAL - (cx.now - since);
-    if left <= 0.0 {
-        cx.view.scale = before;
-        cx.view.scale_trial = None;
-        return;
-    }
-    let id = egui::Id::new("scale-prompt");
-    let (answer, escape) = crate::theme::widgets::modal(ctx, id, 360.0, |ui| {
-        crate::theme::widgets::popover_title(ui, "Keep this size?", cx.view.scale.word());
-        #[allow(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "a few seconds"
-        )]
-        let seconds = left.ceil() as u32;
-        note(
-            ui,
-            &format!("Goes back to {} in {seconds} s.", before.word()),
-            Token::Dim,
-        );
-        ui.horizontal(|ui| {
-            use crate::theme::widgets::{ButtonKind, button};
-            if button(ui, "Keep", ButtonKind::Primary, true).clicked() {
-                Some(true)
-            } else if button(ui, "Go back", ButtonKind::Outline, true).clicked() {
-                Some(false)
-            } else {
-                None
-            }
-        })
-        .inner
-    });
-    match answer {
-        Some(true) => cx.view.scale_trial = None,
-        Some(false) => {
-            cx.view.scale = before;
-            cx.view.scale_trial = None;
-        }
-        None if escape => {
-            cx.view.scale = before;
-            cx.view.scale_trial = None;
-        }
-        None => ctx.request_repaint_after(std::time::Duration::from_millis(250)),
+        Part::NewClient => remote::new_client(ui, cx, show),
     }
 }
 
@@ -832,10 +917,9 @@ fn micros(ns: u32) -> String {
     format!("{:.0} µs", f64::from(ns) / 1_000.0)
 }
 
-/// The engine settings: where the costs come from, name, workers and
-/// budget, then the admitted load.
+/// The engine settings: where the costs come from, the admitted load,
+/// then name, workers and budget with Revert and Apply.
 fn engine(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
-    section(ui, "Engine");
     let mirror = cx.mirror;
     let Some(caps) = mirror.capabilities() else {
         text(ui, "No capabilities yet.", Role::Body, Token::Dim);
@@ -846,9 +930,7 @@ fn engine(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         BudgetBasis::Measured => ("Measured on this machine", Token::Text),
     };
     host::costs(ui, cx, basis);
-    host::engine(ui, cx, show, caps);
     if let Some(admitted) = mirror.load().filter(|load| load.budget_ns > 0) {
-        ui.add_space(space::S8);
         let share = f64::from(admitted.used_ns) / f64::from(admitted.budget_ns);
         load(
             ui,
@@ -857,15 +939,16 @@ fn engine(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
             &format!("{:.0}% of budget", share * 100.0),
         );
     }
+    host::engine(ui, cx, show, caps);
 }
 
 /// What the engine reports and does not take a change: capabilities,
 /// telemetry and backends.
-fn engine_status(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
+fn engine_status(ui: &mut Ui, cx: &Cx<'_>, show: &Show) {
     let Some(caps) = cx.mirror.capabilities() else {
+        text(ui, "No capabilities yet.", Role::Body, Token::Dim);
         return;
     };
-    section(ui, "Status");
     let hz = show.rate.hz();
     let ms = |samples: u32| f64::from(samples) * 1_000.0 / f64::from(hz);
     let kind = match caps.kind {
@@ -897,8 +980,14 @@ fn engine_status(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         &format!("{} samples, {:.2} ms", caps.latency, ms(caps.latency)),
         Token::Text,
     );
-    telemetry(ui, cx, caps, ms(block));
-    section(ui, "Backends");
+}
+
+/// The backends that the engine reports.
+fn backends(ui: &mut Ui, cx: &Cx<'_>) {
+    let Some(caps) = cx.mirror.capabilities() else {
+        text(ui, "No capabilities yet.", Role::Body, Token::Dim);
+        return;
+    };
     if caps.backends.is_empty() {
         text(ui, "None reported.", Role::Body, Token::Dim);
     }
@@ -987,38 +1076,34 @@ fn install_drop(ui: &Ui, cx: &mut Cx<'_>, free: bool) {
     };
     (cx.commands).push(Command::Install(Installer { name, source }));
     // The upload's progress shows under the VM.
-    open_section(cx.view, Section::Engine);
+    open_page(cx.view, Page::Plugins);
 }
 
-/// Full-width docked VM screen at the top of Setup so guest desktops,
-/// installers and licence managers show at full resolution.
+/// The VM screen, docked full width at the top of Engine › Plug-ins, so
+/// guest desktops, installers and licence managers show at full
+/// resolution.
 fn vm_screen_panel(ui: &mut Ui, cx: &mut Cx<'_>) {
     let mut take = false;
-    ui.horizontal(|ui| {
-        ui.add_space(space::S16);
-        ui.vertical(|ui| {
-            let width = (ui.available_width() - space::S16).max(COLUMN * 2.0);
-            ui.set_width(width);
-            section(ui, "VM screen");
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = space::S8;
-                if action(ui, "Hide screen", true, true).clicked() {
-                    cx.view.setup.vm_screen = false;
-                }
-                let held = (cx.mirror.picture())
-                    .is_some_and(|picture| picture.shown == Shown::VmScreen && !picture.control);
-                if held && action(ui, "Take control", cx.online, false).clicked() {
-                    take = true;
-                }
-                note(
-                    ui,
-                    "Installers, licence managers and the windows of VM plug-ins. Click it to \
-                     type in it; Esc gives the keys back.",
-                    Token::Dim,
-                );
-            });
-            super::plugin::docked(ui, cx, Shown::VmScreen);
+    let width = ui.available_width() - space::S12;
+    titled_card(ui, width, "VM screen", |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = space::S8;
+            if action(ui, "Hide screen", true, true).clicked() {
+                cx.view.setup.vm_screen = false;
+            }
+            let held = (cx.mirror.picture())
+                .is_some_and(|picture| picture.shown == Shown::VmScreen && !picture.control);
+            if held && action(ui, "Take control", cx.online, false).clicked() {
+                take = true;
+            }
+            note(
+                ui,
+                "Installers, licence managers and the windows of VM plug-ins. Click it to \
+                 type in it; Esc gives the keys back.",
+                Token::Dim,
+            );
         });
+        super::plugin::docked(ui, cx, Shown::VmScreen);
     });
     if take {
         let open = HostRequest::VmScreen(ScreenRequest::Open);
@@ -1033,7 +1118,6 @@ fn vm(ui: &mut Ui, cx: &mut Cx<'_>) {
     let Some(report) = cx.mirror.vm() else {
         return;
     };
-    section(ui, "Windows VM");
     let (state, token) = match report.state {
         VmState::Off => ("Off, starting again", Token::Warn),
         VmState::Starting => ("Starting", Token::Warn),
@@ -1135,8 +1219,12 @@ fn vm(ui: &mut Ui, cx: &mut Cx<'_>) {
 
 /// DSP time per block and per worker, deadline misses, underruns and the
 /// Tunnel counters, from the latest telemetry.
-fn telemetry(ui: &mut Ui, cx: &Cx<'_>, caps: &Capabilities, block_ms: f64) {
-    section(ui, "DSP time");
+fn telemetry(ui: &mut Ui, cx: &Cx<'_>, show: &Show) {
+    let Some(caps) = cx.mirror.capabilities() else {
+        text(ui, "No capabilities yet.", Role::Body, Token::Dim);
+        return;
+    };
+    let block_ms = f64::from(caps.block_frames) * 1_000.0 / f64::from(show.rate.hz());
     let Some(telemetry) = cx.mirror.telemetry() else {
         text(ui, "No telemetry yet.", Role::Body, Token::Dim);
         return;
@@ -1183,7 +1271,6 @@ fn telemetry(ui: &mut Ui, cx: &Cx<'_>, caps: &Capabilities, block_ms: f64) {
 /// The running show: its name, Rename, Save and Save as to the library,
 /// and New show.
 fn running_show(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
-    section(ui, "Running show");
     let online = cx.online;
     let setup = &mut cx.view.setup;
     if let Some(draft) = &mut setup.show_name {
@@ -1208,7 +1295,8 @@ fn running_show(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
             }
         }
     } else {
-        cell(ui, &show.name, COLUMN, Role::Title, Token::Text);
+        let room = ui.available_width();
+        cell(ui, &show.name, room, Role::Strong, Token::Text);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = space::S8;
             if action(ui, "Rename", online, false).clicked() {
@@ -1257,7 +1345,11 @@ enum Draft {
 fn name_draft(ui: &mut Ui, draft: &mut String, hint: &str, confirm: &str, online: bool) -> Draft {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S8;
-        let field = text_field(ui, draft, hint, COLUMN - 120.0);
+        let room = ui.available_width()
+            - action_width(ui, confirm)
+            - action_width(ui, "Cancel")
+            - space::S8 * 2.0;
+        let field = text_field(ui, draft, hint, room);
         let enter = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
         if action(ui, confirm, online, false).clicked() || (enter && online) {
             let name = draft.trim().to_owned();
@@ -1284,7 +1376,8 @@ fn new_show(ui: &mut Ui, cx: &mut Cx<'_>) {
     };
     ui.add_space(space::S8);
     text(ui, "New show", Role::Label, Token::Dim);
-    text_field(ui, &mut form.name, "Show name", COLUMN);
+    let room = ui.available_width();
+    text_field(ui, &mut form.name, "Show name", room);
     ui.add_space(space::S4);
     ui.spacing_mut().item_spacing.y = 0.0;
     for starter in Starter::ALL {
@@ -1336,7 +1429,6 @@ fn new_show(ui: &mut Ui, cx: &mut Cx<'_>) {
 /// confirmation, Rename and Export for the selected show, Import and
 /// Refresh. Asks for the list when it has none. Then the autosaves.
 fn library(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
-    section(ui, "Show library");
     let online = cx.online;
     let library = &mut cx.view.setup.library;
     let Some(entries) = &library.entries else {
@@ -1397,7 +1489,6 @@ fn library(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         );
     }
     transfer(ui, cx);
-    autosaves(ui, cx);
 }
 
 /// Follows an export or import through the operator's files, and asks for
@@ -1406,7 +1497,7 @@ fn library_ask(cx: &mut Cx<'_>) {
     // An answer of the dialog (other than Cancel) shows in the library:
     // the result, the import's progress or its confirmation.
     if let Some(answered) = (cx.view.setup.library).follow_files(cx.files.as_deref_mut()) {
-        open_section(cx.view, Section::Show);
+        open_page(cx.view, Page::Library);
         match answered {
             Answered::Outcome => {}
             Answered::Import(first) => cx.commands.push(Command::Show(first)),
@@ -1598,11 +1689,9 @@ fn autosaves(ui: &mut Ui, cx: &mut Cx<'_>) {
     let entries = match &library.autosaves {
         Some(entries) if !entries.is_empty() => entries,
         // One line, so the column stays short.
-        Some(_) => return text(ui, "Autosaves: none yet.", Role::Label, Token::Dim),
-        None => return text(ui, "Autosaves: reading.", Role::Label, Token::Dim),
+        Some(_) => return text(ui, "None yet.", Role::Body, Token::Dim),
+        None => return text(ui, "Reading the autosaves.", Role::Body, Token::Dim),
     };
-    ui.add_space(space::S8);
-    text(ui, "Autosaves", Role::Label, Token::Dim);
     ui.spacing_mut().item_spacing.y = 0.0;
     for entry in entries {
         let label = format!("{} · {}", entry.generation, entry.name);
@@ -1682,7 +1771,6 @@ fn utc_text(seconds: u64) -> String {
 /// show rate, the block size and the channels. AES67 is a choice only when the engine runs it. With the
 /// AES67 clock, the PTP state follows the devices.
 fn audio_io(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
-    section(ui, "Audio and I/O");
     ui.spacing_mut().item_spacing.y = 0.0;
     let caps = cx.mirror.capabilities();
     let mut choices: Vec<(ClockSource, String, String)> = caps
@@ -1757,8 +1845,18 @@ fn audio_io(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         });
         ui.add_space(space::S4);
     }
+    if action(ui, "Refresh", cx.online, false)
+        .hint("List the audio devices and MIDI inputs again")
+        .clicked()
+    {
+        cx.commands
+            .push(Command::Request(Request::Host(HostRequest::Devices)));
+        cx.commands
+            .push(Command::Request(Request::Host(HostRequest::Read)));
+    }
     confirm_clock(ui, cx);
     host::devices(ui, cx, show);
+    card_heading(ui, "Clock");
     if aes67_clock {
         ptp(ui, cx);
     }
@@ -1768,7 +1866,6 @@ fn audio_io(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         "One clock domain per show: the other backend is not available in this show.",
         Token::Dim,
     );
-    preamps::list(ui, cx, show);
 }
 
 /// The confirmation of the clock source that the operator picked: Switch
@@ -1825,7 +1922,6 @@ fn ptp(ui: &mut Ui, cx: &Cx<'_>) {
 
 /// The OSC settings: listen on or off, and the UDP port.
 fn osc(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
-    section(ui, "OSC");
     let settings = show.osc;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S8;
@@ -2094,7 +2190,6 @@ const fn step_text(step: SceneStep) -> &'static str {
 
 /// The MIDI map: one row per binding, in match order.
 fn midi_map(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
-    section(ui, "MIDI map");
     if show.midi.0.is_empty() {
         text(ui, "No bindings.", Role::Body, Token::Dim);
     }
@@ -2223,7 +2318,6 @@ fn use_text(show: &Show, target: ParamRef, how: ParamUse, spec: &ValueSpec) -> S
 /// by MIDI learn.
 #[allow(clippy::too_many_lines, reason = "one form, top to bottom")]
 fn new_binding(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
-    section(ui, "New binding");
     let form = &mut cx.view.setup.binding;
     let strip = control_strip(show, form.control);
     let kind = form.control.map(ControlKind::of);
@@ -2235,9 +2329,11 @@ fn new_binding(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         form.control = ControlKind::ALL[index].0.control(show, strip);
     }
     ui.add_space(space::S8);
+    // The targets take the free height of the page, less the form's rows
+    // under them.
     egui::ScrollArea::vertical()
         .id_salt("midi-targets")
-        .max_height(ROW * 5.0)
+        .max_height(free_height(ui, ROW * 4.0))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             match form.control {
@@ -2303,7 +2399,8 @@ fn new_binding(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     ui.add_space(space::S8);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S4;
-        text(ui, "Ch", Role::Body, Token::Dim);
+        // A cell, so the label is centred on the row as the field is.
+        cell(ui, "Ch", 24.0, Role::Body, Token::Dim);
         number(ui, &mut form.channel, 1..=16, 40.0);
         ui.add_space(space::S8);
         let kinds = [
@@ -2382,7 +2479,7 @@ fn param_picker(
     ui.add_space(space::S8);
     egui::ScrollArea::vertical()
         .id_salt("midi-params")
-        .max_height(ROW * 5.0)
+        .max_height(free_height(ui, ROW * 5.0))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for &target in targets {

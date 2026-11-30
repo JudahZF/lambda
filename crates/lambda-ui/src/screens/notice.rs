@@ -1178,7 +1178,7 @@ fn subsystem_notices(report: &HostReport, show: Option<&Show>, notices: &mut Vec
                     Some(format!("{name} stopped: {why}."))
                 }
                 lambda_protocol::DriverState::Changed => Some(format!(
-                    "{name} changed on disk: turn it on again in Setup, Audio."
+                    "{name} changed on disk: turn it on again in Setup, Audio, Preamp drivers."
                 )),
                 _ => None,
             }
@@ -1187,7 +1187,7 @@ fn subsystem_notices(report: &HostReport, show: Option<&Show>, notices: &mut Vec
     if let Some(first) = driver_issues.first() {
         let extra = match driver_issues.len() - 1 {
             0 => String::new(),
-            n => format!(" (+{n} more in Setup, Audio)"),
+            n => format!(" (+{n} more in Setup, Audio, Preamp drivers)"),
         };
         notices.push(HostNotice {
             level: NoticeLevel::Warn,
@@ -1206,7 +1206,7 @@ fn subsystem_notices(report: &HostReport, show: Option<&Show>, notices: &mut Vec
         let last = first.last_error.as_deref().unwrap_or("unknown");
         let extra = match renderer_errors.len() - 1 {
             0 => String::new(),
-            n => format!(" (+{n} more in Setup, Control)"),
+            n => format!(" (+{n} more in Setup, Control, OSC)"),
         };
         notices.push(HostNotice {
             level: NoticeLevel::Warn,
@@ -1224,7 +1224,7 @@ fn vm_notice(vm: &lambda_protocol::VmReport) -> Option<HostNotice> {
             level: NoticeLevel::Fault,
             title: "Windows VM",
             message:
-                "The Windows VM failed. VM plug-ins pass dry audio until you restart it in Setup, Engine."
+                "The Windows VM failed. VM plug-ins pass dry audio until you restart it in Setup, Engine, Plug-ins."
                     .to_owned(),
             actions: Vec::new(),
         });

@@ -201,6 +201,9 @@ pub enum Overlay {
     Gang(lambda_model::GangId),
     /// The personal mix's groups of sources, on this client.
     SendGroups,
+    /// The Screen panel of the top bar: the display scale, the lock and
+    /// the engine readouts.
+    Screen,
 }
 
 /// A change that cannot be undone, after the first click on its action and
@@ -400,6 +403,8 @@ pub struct View {
     pub followed: Option<StripRef>,
     /// The surface lock ([`screens::access`]).
     pub surface: screens::access::SurfaceLock,
+    /// True while the Screen panel shows the PIN field of the next lock.
+    pub screen_pin: bool,
     /// The recording that moves to or from the operator's files.
     pub recorder: screens::recorder::Transfers,
     /// The cue bus of this client: its Solo keys, clear solo,
@@ -758,6 +763,7 @@ impl Default for View {
             page: 0,
             followed: None,
             surface: screens::access::SurfaceLock::default(),
+            screen_pin: false,
         }
     }
 }
@@ -1490,7 +1496,7 @@ impl LambdaApp {
         screens::overlay::show(ui.ctx(), &mut cx);
         screens::access::view_hint(ui.ctx(), central.response.rect, cx.mirror.access());
         screens::access::show_lock(ui.ctx(), &mut cx.view.surface);
-        screens::setup::scale_prompt(ui.ctx(), &mut cx);
+        screens::screen::scale_prompt(ui.ctx(), &mut cx);
         theme::widgets::reason_line(ui.ctx());
         let pairing = host
             .pairing
@@ -1812,10 +1818,12 @@ fn bars(ui: &mut Ui, cx: &mut Cx<'_>, link: LinkState, screens: &[Screen]) {
     ui.data_mut(|data| data.insert_temp(theme::widgets::top_bar_key(), bottom));
     // A mix client has its personal mix only: no name bar, no soft keys.
     if matches!(cx.mirror.access(), lambda_protocol::Access::Mix(_)) {
+        ui.data_mut(|data| data.remove::<f32>(theme::widgets::foot_key()));
         return;
     }
-    panel(egui::Panel::bottom("names"), NAME_BAR)
+    let names = panel(egui::Panel::bottom("names"), NAME_BAR)
         .show_inside(ui, |ui| screens::names::show(ui, cx));
+    let mut foot = names.response.rect.top();
     let folded = screens::softkeys::folded(ui.ctx()) && !cx.view.soft_keys.open;
     if !folded
         && cx
@@ -1823,9 +1831,11 @@ fn bars(ui: &mut Ui, cx: &mut Cx<'_>, link: LinkState, screens: &[Screen]) {
             .show()
             .is_some_and(|show| !show.soft_keys.is_empty())
     {
-        panel(egui::Panel::bottom("soft-keys"), screens::softkeys::BAR)
+        let keys = panel(egui::Panel::bottom("soft-keys"), screens::softkeys::BAR)
             .show_inside(ui, |ui| screens::softkeys::bar(ui, cx));
+        foot = keys.response.rect.top();
     }
+    ui.data_mut(|data| data.insert_temp(theme::widgets::foot_key(), foot));
 }
 
 /// How the top bar fits its items into the width, in this order of steps:
@@ -1857,10 +1867,6 @@ enum Fold {
     /// short.
     Verbs,
 }
-
-/// The engine readouts that keep their room first: DSP and the miss
-/// counters.
-const RESERVED: [&str; 3] = ["DSP", "misses", "underruns"];
 
 /// The gap between two parts of the top bar.
 const GAP: f32 = space::S12;
@@ -2234,20 +2240,33 @@ fn words_width(ui: &Ui, cx: &Cx<'_>) -> f32 {
     }
 }
 
-/// The width of the engine pill and the reserved readouts. A `short` pill
-/// leaves out the engine kind.
+/// The width of the engine pill, the Screen button and the readouts that
+/// warn. A `short` pill leaves out the engine kind.
 fn status_width(ui: &Ui, mirror: &Mirror, link: LinkState, short: bool) -> f32 {
     let (_, engine) = engine_state(mirror, link, short);
     let pill = galley(ui, &engine, Role::Body, Token::Text, 240.0).size().x
         + space::S10 * 2.0
         + DOT
         + space::S6;
-    readouts(mirror)
+    warnings(mirror)
         .iter()
-        .filter(|(label, ..)| RESERVED.contains(label))
         .map(|(label, value, _)| readout_width(ui, label, value) + space::S12)
         .sum::<f32>()
         + pill
+        + space::S12
+        + theme::widgets::toggle_width(ui, SCREEN)
+}
+
+/// The label of the button that opens the Screen panel.
+const SCREEN: &str = "Screen";
+
+/// The engine readouts that warn (a DSP load from 85 %, a miss, an
+/// underrun, a waiting transaction): they stay in the top bar. Every
+/// reading is in the Screen panel.
+fn warnings(mirror: &Mirror) -> Vec<(&'static str, String, Token)> {
+    let mut cells = readouts(mirror);
+    cells.retain(|(.., token)| *token == Token::Warn);
+    cells
 }
 
 /// The top bar's first row at the left, from the left: λ, the wordmark,
@@ -2449,10 +2468,9 @@ fn screen_menu(ui: &mut Ui, cx: &mut Cx<'_>, screens: &[Screen], verbs_in: bool)
 }
 
 /// The top bar: the first row's left part ([`left_group`]); at the right
-/// the engine pill, then the engine readouts in order of need, health
-/// first. DSP and the miss counters keep their room; the other readouts
-/// that do not fit are left out whole. Under the first row, the rows of
-/// states that [`Bar`] packed.
+/// the readouts that warn, the engine pill and, at the right end, Screen,
+/// which opens the Screen panel ([`screens::screen`]). Under the first
+/// row, the rows of states that [`Bar`] packed.
 fn top_bar(ui: &mut Ui, cx: &mut Cx<'_>, link: LinkState, screens: &[Screen], bar: &Bar) {
     let rect = ui.max_rect();
     ui.painter().hline(
@@ -2488,33 +2506,20 @@ fn top_bar(ui: &mut Ui, cx: &mut Cx<'_>, link: LinkState, screens: &[Screen], ba
     );
     right.set_clip_rect(right_rect.intersect(ui.clip_rect()));
     right.spacing_mut().item_spacing.x = space::S12;
+    let open = matches!(cx.view.overlay, Some((Overlay::Screen, _)));
+    let screen = toggle(&mut right, SCREEN, true, open, Token::Accent, None)
+        .hint("The display scale, the lock, and the engine's readings");
+    if screen.clicked() {
+        cx.view.overlay = (!open).then(|| {
+            let at = Pos2::new(screen.rect.right(), screen.rect.bottom() + space::S4);
+            (Overlay::Screen, at)
+        });
+    }
     let (dot, engine) = engine_state(cx.mirror, link, short);
     let hint = engine_state(cx.mirror, link, false).1;
     pill(&mut right, dot, &engine).hint(hint);
-    let all = readouts(cx.mirror);
-    let width = |label: &str, value: &str| readout_width(&right, label, value) + space::S12;
-    // The reserved readouts have their room; the others follow in order
-    // while they fit, and the first that does not fit ends them.
-    let mut room = right.available_width()
-        - all
-            .iter()
-            .filter(|(label, ..)| RESERVED.contains(label))
-            .map(|(label, value, _)| width(label, value))
-            .sum::<f32>();
-    let mut extras = true;
-    let mut cells = Vec::new();
-    for (label, value, token) in &all {
-        if RESERVED.contains(label) {
-            cells.push((label, value, *token));
-        } else if extras && width(label, value) <= room {
-            room -= width(label, value);
-            cells.push((label, value, *token));
-        } else {
-            extras = false;
-        }
-    }
-    for (label, value, token) in cells.into_iter().rev() {
-        readout(&mut right, label, value, token);
+    for (label, value, token) in warnings(cx.mirror).into_iter().rev() {
+        readout(&mut right, label, &value, token);
     }
     let height = CONTROL + space::S8;
     for (index, items) in (0u8..).zip(&bar.rows) {
@@ -2685,7 +2690,7 @@ fn readout_width(ui: &Ui, label: &str, value: &str) -> f32 {
 }
 
 /// One readout: a dim mono label, then the value in mono.
-fn readout(ui: &mut Ui, label: &str, value: &str, token: Token) {
+pub(crate) fn readout(ui: &mut Ui, label: &str, value: &str, token: Token) {
     let size = Vec2::new(readout_width(ui, label, value), theme::LINE);
     let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
     let label_rect = paint_text(
@@ -2715,7 +2720,7 @@ fn readout(ui: &mut Ui, label: &str, value: &str, token: Token) {
 
 /// The engine readouts of the top bar, in order of need: label, value and
 /// colour.
-fn readouts(mirror: &Mirror) -> Vec<(&'static str, String, Token)> {
+pub(crate) fn readouts(mirror: &Mirror) -> Vec<(&'static str, String, Token)> {
     let capabilities = mirror.capabilities();
     let mut cells = Vec::new();
     if let Some(load) = mirror.load().filter(|load| load.budget_ns > 0) {

@@ -9,7 +9,7 @@ mod support;
 use egui::{Event, Pos2, TouchDeviceId, TouchId, TouchPhase, Vec2};
 use lambda_model::{Channel, ChannelId, Ramp, RecallScope, SceneId, StripRef, Width};
 use lambda_protocol::{DspTime, EngineMessage, Telemetry};
-use lambda_ui::screens::setup::Section;
+use lambda_ui::screens::setup::Page;
 use lambda_ui::{FakeLink, Screen};
 use support::harness::{Harness, Painted, shows};
 use support::{MON, VOX, demo_show};
@@ -92,7 +92,7 @@ fn the_top_bar_keeps_the_engine_status_in_a_narrow_window() {
         aes67: None,
     }));
     let painted = ui.frames(3);
-    for text in ["DSP", "misses", "underruns", "Mix · Aux"] {
+    for text in ["Screen", "misses", "underruns", "Mix · Aux"] {
         let line = painted
             .iter()
             .find(|line| line.text == text)
@@ -508,7 +508,8 @@ type Step = (
 );
 
 /// The places of the walk, with the gang and the channel of the popovers.
-fn steps(gang: lambda_model::GangId, kick: lambda_model::ChannelId) -> [Step; 20] {
+#[allow(clippy::too_many_lines, reason = "a table: one entry per place")]
+fn steps(gang: lambda_model::GangId, kick: lambda_model::ChannelId) -> [Step; 28] {
     use lambda_ui::Overlay;
     use lambda_ui::screens::patch::PatchMode;
     [
@@ -548,23 +549,97 @@ fn steps(gang: lambda_model::GangId, kick: lambda_model::ChannelId) -> [Step; 20
         }),
         ("scenes", Screen::Scenes, Scroll::Both, None, &|_| {}),
         ("recorder", Screen::Recorder, Scroll::Down, None, &|_| {}),
-        ("setup show", Screen::Setup, Scroll::Down, None, &|view| {
-            view.setup.section = Section::Show;
-        }),
-        ("setup audio", Screen::Setup, Scroll::Down, None, &|view| {
-            view.setup.section = Section::Audio;
-        }),
         (
-            "setup control",
+            "setup running show",
             Screen::Setup,
             Scroll::Down,
             None,
             &|view| {
-                view.setup.section = Section::Control;
+                view.setup.section = Page::RunningShow.section();
+                view.setup.page = Some(Page::RunningShow);
             },
         ),
-        ("setup engine", Screen::Setup, Scroll::Down, None, &|view| {
-            view.setup.section = Section::Engine;
+        (
+            "setup library",
+            Screen::Setup,
+            Scroll::Down,
+            None,
+            &|view| {
+                view.setup.section = Page::Library.section();
+                view.setup.page = Some(Page::Library);
+            },
+        ),
+        (
+            "setup devices",
+            Screen::Setup,
+            Scroll::Down,
+            None,
+            &|view| {
+                view.setup.section = Page::Devices.section();
+                view.setup.page = Some(Page::Devices);
+            },
+        ),
+        (
+            "setup preamps",
+            Screen::Setup,
+            Scroll::Down,
+            None,
+            &|view| {
+                view.setup.section = Page::Preamps.section();
+                view.setup.page = Some(Page::Preamps);
+            },
+        ),
+        (
+            "setup drivers",
+            Screen::Setup,
+            Scroll::Down,
+            None,
+            &|view| {
+                view.setup.section = Page::Drivers.section();
+                view.setup.page = Some(Page::Drivers);
+            },
+        ),
+        ("setup midi", Screen::Setup, Scroll::Down, None, &|view| {
+            view.setup.section = Page::Midi.section();
+            view.setup.page = Some(Page::Midi);
+        }),
+        (
+            "setup surface",
+            Screen::Setup,
+            Scroll::Down,
+            None,
+            &|view| {
+                view.setup.section = Page::Surface.section();
+                view.setup.page = Some(Page::Surface);
+            },
+        ),
+        ("setup osc", Screen::Setup, Scroll::Down, None, &|view| {
+            view.setup.section = Page::Osc.section();
+            view.setup.page = Some(Page::Osc);
+        }),
+        (
+            "setup session",
+            Screen::Setup,
+            Scroll::Down,
+            None,
+            &|view| {
+                view.setup.section = Page::Session.section();
+                view.setup.page = Some(Page::Session);
+            },
+        ),
+        (
+            "setup plug-ins",
+            Screen::Setup,
+            Scroll::Down,
+            None,
+            &|view| {
+                view.setup.section = Page::Plugins.section();
+                view.setup.page = Some(Page::Plugins);
+            },
+        ),
+        ("setup status", Screen::Setup, Scroll::Down, None, &|view| {
+            view.setup.section = Page::Status.section();
+            view.setup.page = Some(Page::Status);
         }),
         (
             "setup clients",
@@ -572,7 +647,8 @@ fn steps(gang: lambda_model::GangId, kick: lambda_model::ChannelId) -> [Step; 20
             Scroll::Down,
             None,
             &|view| {
-                view.setup.section = Section::Clients;
+                view.setup.section = Page::Clients.section();
+                view.setup.page = Some(Page::Clients);
             },
         ),
         (
@@ -604,6 +680,13 @@ fn steps(gang: lambda_model::GangId, kick: lambda_model::ChannelId) -> [Step; 20
             &|_| {},
         ),
         ("typed level", Screen::Mixer, Scroll::No, None, &|_| {}),
+        (
+            "screen panel",
+            Screen::Mixer,
+            Scroll::Down,
+            Some(Overlay::Screen),
+            &|_| {},
+        ),
     ]
 }
 
@@ -615,9 +698,9 @@ fn steps(gang: lambda_model::GangId, kick: lambda_model::ChannelId) -> [Step; 20
 /// its layer rail,
 /// and with a typed level open (its Reset); the strip page with an EQ and
 /// with a compressor; Meters; the Patch list, matrix (with the Play and
-/// Rec groups) and routing; Scenes; the Recorder with files; each Setup
-/// section, with the remote clients open; the Monitor, automixer, gang and preamp
-/// popovers; and a Mix client's personal mix.
+/// Rec groups) and routing; Scenes; the Recorder with files; each page of
+/// Setup, with the remote clients open; the Monitor, automixer, gang and
+/// preamp popovers and the Screen panel; and a Mix client's personal mix.
 #[test]
 fn show_time_controls_take_a_finger() {
     use lambda_model::GangId;
@@ -688,6 +771,7 @@ fn show_time_controls_take_a_finger() {
             let under = if popover { &base[..] } else { &[][..] };
             found.extend(faults(&ui, &painted, place, scroll, under));
         }
+        ui.app.view_mut().overlay = None;
         fake.set_access(Access::Mix(vec![MON]));
         let painted = ui.frames(4);
         found.extend(faults(&ui, &painted, "personal mix", Scroll::Down, &[]));
@@ -698,27 +782,41 @@ fn show_time_controls_take_a_finger() {
     assert!(found.is_empty(), "{}", found.join("\n"));
 }
 
-/// Setup's display scale is the zoom of the whole UI, and the app has the
-/// choice for the program around it to keep. A 1920 px window offers 85
-/// and 100 % only, the steps that leave 1920 layout pixels; a stored 120 %
-/// falls back to 100 % there. A change asks "Keep this size?": with no
-/// answer in 10 s it goes back; Keep keeps it. A 3840 px window offers
+/// The display scale of the Screen panel is the zoom of the whole UI,
+/// and the app has the choice for the program around it to keep. A 1920 px
+/// window offers 85 and 100 % only, the steps that leave 1920 layout
+/// pixels: 120 % and up are faint, say why, and take no click; a stored
+/// 120 % falls back to 100 % there. A change asks "Keep this size?": with
+/// no answer in 10 s it goes back; Keep keeps it. A 3840 px window offers
 /// 150 %, which draws 1.5 screen pixels for each layout pixel.
 #[test]
-fn the_display_scale_of_setup_zooms_the_ui() {
+fn the_screen_panel_scales_the_ui_by_the_steps_that_fit() {
     use lambda_ui::DisplayScale::{X85, X100, X120, X150};
     let fake = preamp_fake();
     let mut ui = Harness::new(&fake);
     ui.app.view_mut().scale = X120;
-    let painted = ui.open_setup(Section::Clients);
+    ui.open(Screen::Mixer);
+    let painted = ui.click_text("Screen");
     assert_eq!(ui.app.display_scale(), X100, "120 % does not fit");
-    assert!(shows(&painted, "85 %") && !shows(&painted, "120 %"));
+    assert!(shows(&painted, "85 %") && shows(&painted, "120 %"));
+    assert!(shows(
+        &painted,
+        "120 %, 150 % and 200 % need a wider window."
+    ));
+    ui.click_text("120 %");
+    assert_eq!(
+        ui.app.display_scale(),
+        X100,
+        "a step that does not fit is off"
+    );
     let painted = ui.click_text("85 %");
     assert_eq!(ui.app.display_scale(), X85);
     assert!(shows(&painted, "Keep this size?"));
     ui.time += 10.0;
     ui.frames(2);
     assert_eq!(ui.app.display_scale(), X100, "no answer goes back");
+    // The panel finds its place at the new scale.
+    ui.frames(4);
     ui.click_text("85 %");
     ui.click_text("Keep");
     ui.time += 10.0;
@@ -727,7 +825,8 @@ fn the_display_scale_of_setup_zooms_the_ui() {
 
     let mut ui = Harness::new(&fake);
     ui.size = Vec2::new(3840.0, 2160.0);
-    ui.open_setup(Section::Clients);
+    ui.open(Screen::Mixer);
+    ui.click_text("Screen");
     ui.click_text("150 %");
     ui.click_text("Keep");
     assert_eq!(ui.app.display_scale(), X150);

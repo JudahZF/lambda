@@ -405,7 +405,7 @@ fn midi_form(ui: &mut Ui, draft: &mut SendDraft, show: &Show, present: Option<&[
         }
         if ports.is_empty() {
             let why = if known {
-                "No MIDI output in the host settings: add one in Setup, Control."
+                "No MIDI output in the host settings: add one in Setup, Control, MIDI."
             } else {
                 "Reading the host settings."
             };

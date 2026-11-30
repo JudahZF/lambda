@@ -23,14 +23,14 @@ use lambda_protocol::{
     HostSettings, PluginLimits, RackPlatform, Request, RequestId,
 };
 
-use super::{COLUMN, LABEL, status};
+use super::{LABEL, status};
 use crate::app::{Armed as AppArmed, Command, Cx};
 use crate::mirror::{HostOutcome, Notice};
 use crate::screens::notice::NoticeText;
 use crate::screens::patch::{active_backend, port_label};
 use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
-    action, cell, guard_note, note, number, section, state, text, text_field, toggle, two_step,
+    action, cell, guard_note, note, number, state, text, text_field, toggle, two_step,
 };
 use crate::theme::{ROW, Role, Token, space};
 
@@ -189,29 +189,45 @@ pub(super) fn send(cx: &mut Cx<'_>, group: Group, changes: Vec<HostChange>) {
     send_request(cx, group, HostRequest::Change(changes));
 }
 
-/// Apply for the `changes` of `group`. A change that starts a new session
-/// needs a second click. Returns true when the changes went.
-fn apply(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, group: Group, changes: &[HostChange]) -> bool {
+/// Revert and Apply for the `changes` of `group`, at the right of the
+/// card's foot. Revert drops the drafts while there are any (`drafted`). A
+/// change that starts a new session needs a second click. Returns true when
+/// the changes went or the drafts go: the caller drops its drafts.
+fn apply(
+    ui: &mut Ui,
+    cx: &mut Cx<'_>,
+    show: &Show,
+    (group, drafted): (Group, bool),
+    changes: &[HostChange],
+) -> bool {
     let online = cx.online && !changes.is_empty();
     let session = changes
         .iter()
         .any(|change| change.effect(&show.clock) == HostEffect::NewSession);
-    let clicked = if session {
-        two_step(
-            ui,
-            &mut cx.view.armed,
-            AppArmed::Host(Armed::Apply(group)),
-            "Apply",
-            "Confirm apply",
-            online,
-        )
-    } else {
-        action(ui, "Apply", online, false).clicked()
-    };
-    if clicked {
-        send(cx, group, changes.to_vec());
-    }
-    clicked
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = space::S8;
+        let applied = if session {
+            two_step(
+                ui,
+                &mut cx.view.armed,
+                AppArmed::Host(Armed::Apply(group)),
+                "Apply",
+                "Confirm apply",
+                online,
+            )
+        } else {
+            action(ui, "Apply", online, false).clicked()
+        };
+        if applied {
+            send(cx, group, changes.to_vec());
+        }
+        let reverted = action(ui, "Revert", drafted, false).clicked();
+        if reverted {
+            cx.view.armed = None;
+        }
+        applied || reverted
+    })
+    .inner
 }
 
 /// The warning under an armed change.
@@ -281,7 +297,7 @@ pub(super) fn engine(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, caps: &Capabilit
     let view = &mut cx.view.setup.host;
     row(ui, "Name", |ui| {
         let mut name = view.name.clone().unwrap_or_else(|| settings.name.clone());
-        text_field(ui, &mut name, "Engine name", COLUMN - LABEL - space::S8);
+        text_field(ui, &mut name, "Engine name", ui.available_width());
         view.name = (name != settings.name).then_some(name);
     });
     row(ui, "Workers", |ui| {
@@ -313,7 +329,9 @@ pub(super) fn engine(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, caps: &Capabilit
         changes.push(HostChange::Budget(percent));
     }
     ui.horizontal(|ui| {
-        if apply(ui, cx, show, Group::Engine, &changes) {
+        let view = &cx.view.setup.host;
+        let drafted = view.name.is_some() || view.workers.is_some() || view.budget.is_some();
+        if apply(ui, cx, show, (Group::Engine, drafted), &changes) {
             let view = &mut cx.view.setup.host;
             (view.name, view.workers, view.budget) = (None, None, None);
         }
@@ -327,20 +345,9 @@ pub(super) fn engine(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, caps: &Capabilit
     outcome(ui, cx, Group::Engine);
 }
 
-/// The audio I/O after the device list: Refresh, the show rate, the
-/// block size and the channels of the clock source, with the names of the
+/// The clock of the audio I/O: the show rate, the block size and the channels of the clock source, with the names of the
 /// open device.
 pub(super) fn audio(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
-    if action(ui, "Refresh", cx.online, false)
-        .hint("List the audio devices and MIDI inputs again")
-        .clicked()
-    {
-        cx.commands
-            .push(Command::Request(Request::Host(HostRequest::Devices)));
-        cx.commands
-            .push(Command::Request(Request::Host(HostRequest::Read)));
-    }
-    ui.add_space(space::S8);
     rate(ui, cx, show);
     block(ui, cx, show);
     channels(ui, cx, show);
@@ -415,7 +422,8 @@ pub(super) fn devices(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         .into_iter()
         .collect();
     ui.horizontal(|ui| {
-        if apply(ui, cx, show, Group::Devices, &changes) {
+        let drafted = cx.view.setup.host.devices.is_some();
+        if apply(ui, cx, show, (Group::Devices, drafted), &changes) {
             cx.view.setup.host.devices = None;
         }
     });
@@ -443,13 +451,8 @@ fn device_switches(ui: &mut Ui, online: bool, rows: &[ExtraDevice], draft: &mut 
                     draft.push(row.uid.clone());
                 }
             }
-            cell(
-                ui,
-                &row.name,
-                COLUMN - 48.0 - FIELD * 2.0,
-                Role::Body,
-                Token::Text,
-            );
+            let room = ui.available_width() - FIELD * 2.0 - space::S8;
+            cell(ui, &row.name, room, Role::Body, Token::Text);
             let counts = format!("{} in, {} out", row.inputs, row.outputs);
             cell(ui, &counts, FIELD * 2.0, Role::Body, Token::Dim);
         });
@@ -521,7 +524,8 @@ fn block(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
             });
             let changes: Vec<HostChange> = view.block.map(HostChange::Block).into_iter().collect();
             ui.horizontal(|ui| {
-                if apply(ui, cx, show, Group::Audio, &changes) {
+                let drafted = !changes.is_empty();
+                if apply(ui, cx, show, (Group::Audio, drafted), &changes) {
                     cx.view.setup.host.block = None;
                 }
             });
@@ -571,7 +575,8 @@ fn channels(ui: &mut Ui, cx: &Cx<'_>, show: &Show) {
                     &backend.output_names,
                 ))
             {
-                cell(ui, &label, COLUMN, Role::Body, Token::Dim);
+                let room = ui.available_width();
+                cell(ui, &label, room, Role::Body, Token::Dim);
             }
         });
 }
@@ -588,11 +593,10 @@ pub(super) enum Direction {
 /// The MIDI ports of `direction` that exist, as switches; a port that is
 /// set and missing shows as missing.
 pub(super) fn midi_ports(ui: &mut Ui, cx: &mut Cx<'_>, direction: Direction) {
-    let (title, group) = match direction {
-        Direction::Inputs => ("MIDI inputs", Group::Midi),
-        Direction::Outputs => ("MIDI outputs", Group::MidiOutputs),
+    let group = match direction {
+        Direction::Inputs => Group::Midi,
+        Direction::Outputs => Group::MidiOutputs,
     };
-    section(ui, title);
     let Some(settings) = cx.mirror.host_settings().cloned() else {
         text(ui, "Reading the host settings.", Role::Body, Token::Dim);
         return;
@@ -628,7 +632,8 @@ pub(super) fn midi_ports(ui: &mut Ui, cx: &mut Cx<'_>, direction: Direction) {
                 };
                 send(cx, group, vec![change]);
             }
-            cell(ui, name, COLUMN - 48.0, Role::Body, Token::Text);
+            let room = ui.available_width();
+            cell(ui, name, room, Role::Body, Token::Text);
         });
         if !available.contains(name) {
             note(ui, "Not found now. The engine tries it again.", Token::Warn);
@@ -657,7 +662,7 @@ pub(super) fn midi_ports(ui: &mut Ui, cx: &mut Cx<'_>, direction: Direction) {
 fn interface_field(ui: &mut Ui, label: &str, draft: &mut Option<String>, saved: &str) {
     row(ui, label, |ui| {
         let mut value = draft.clone().unwrap_or_else(|| saved.to_owned());
-        text_field(ui, &mut value, "IPv4/prefix", COLUMN - LABEL - space::S8);
+        text_field(ui, &mut value, "IPv4/prefix", ui.available_width());
         *draft = (value.trim() != saved).then(|| value.trim().to_owned());
     });
 }
@@ -675,7 +680,7 @@ fn tunnel_switch(ui: &mut Ui, view: &mut HostView, saved: &[String; 2]) -> bool 
             usize::from(!on),
             true,
             Token::Accent,
-            None,
+            Some(ROW * 2.5),
         );
         match picked {
             Some(0) => {
@@ -703,7 +708,6 @@ fn tunnel_switch(ui: &mut Ui, view: &mut HostView, saved: &[String; 2]) -> bool 
 /// The network audio interfaces: Tunnel paths A and B, and (where the
 /// engine runs AES67) the AES67 interface and master mode.
 pub(super) fn network(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
-    section(ui, "Network audio");
     let Some(settings) = cx.mirror.host_settings().cloned() else {
         text(ui, "Reading the host settings.", Role::Body, Token::Dim);
         return;
@@ -784,7 +788,12 @@ pub(super) fn network(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         changes.clear();
     }
     ui.horizontal(|ui| {
-        if apply(ui, cx, show, Group::Network, &changes) {
+        let view = &cx.view.setup.host;
+        let drafted = view.tunnel.iter().any(Option::is_some)
+            || view.tunnel_on.is_some()
+            || view.aes67.is_some()
+            || view.master.is_some();
+        if apply(ui, cx, show, (Group::Network, drafted), &changes) {
             let view = &mut cx.view.setup.host;
             (view.tunnel, view.tunnel_on, view.aes67, view.master) =
                 ([None, None], None, None, None);
@@ -823,7 +832,6 @@ fn aes67_fields(ui: &mut Ui, view: &mut HostView, settings: &HostSettings) {
 /// A new plug-in scan, with its state, and the rack limits of a host that
 /// runs plug-ins.
 pub(super) fn plugins(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
-    section(ui, "Plug-ins");
     // Why plug-ins do not run, with the remedy, from the host report.
     if let Some(why) = (cx.mirror.host()).and_then(|(report, _)| report.plugins.clone()) {
         note(ui, &why, Token::Warn);
@@ -991,11 +999,6 @@ fn rack_limits(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, limits: &PluginLimits)
     changes.extend(view.plugin_workers.map(HostChange::PluginWorkers));
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S8;
-        if apply(ui, cx, show, Group::Plugins, &changes) {
-            let view = &mut cx.view.setup.host;
-            view.floors.clear();
-            view.plugin_workers = None;
-        }
         let edited = limits.rows.iter().any(|row| row.changed);
         if two_step(
             ui,
@@ -1007,6 +1010,13 @@ fn rack_limits(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, limits: &PluginLimits)
         ) {
             cx.view.setup.host.floors.clear();
             send(cx, Group::Plugins, vec![HostChange::ResetRackFloors]);
+        }
+        let view = &cx.view.setup.host;
+        let drafted = !view.floors.is_empty() || view.plugin_workers.is_some();
+        if apply(ui, cx, show, (Group::Plugins, drafted), &changes) {
+            let view = &mut cx.view.setup.host;
+            view.floors.clear();
+            view.plugin_workers = None;
         }
     });
     armed_note(
@@ -1068,7 +1078,6 @@ pub(super) fn costs(ui: &mut Ui, cx: &mut Cx<'_>, basis: (&str, Token)) {
 
 /// A new session of the engine, on a second click.
 pub(super) fn restart(ui: &mut Ui, cx: &mut Cx<'_>) {
-    section(ui, "Session");
     if two_step(
         ui,
         &mut cx.view.armed,

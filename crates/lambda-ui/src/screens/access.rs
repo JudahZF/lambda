@@ -19,12 +19,11 @@ use lambda_protocol::Access;
 
 use crate::app::{HostNotice, NoticeLevel, Screen, View};
 use crate::mirror::Mirror;
-use crate::theme::widgets::Hint as _;
-use crate::theme::widgets::{action, modal, note, section, text, toggle};
+use crate::theme::widgets::{action, modal, note, text, toggle};
 use crate::theme::{Role, Token, space};
 
-/// The width of the PIN field.
-const PIN_FIELD: f32 = 140.0;
+/// The width of the lock dialog.
+const LOCK_WIDTH: f32 = 420.0;
 
 /// The surface lock, and the PIN draft for the next lock.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -216,27 +215,20 @@ pub fn view_hint(ctx: &egui::Context, screen: Rect, access: &Access) {
     }
 }
 
-/// The surface lock: an optional PIN and Lock. Setup and Connect show it.
-pub fn lock_section(ui: &mut Ui, lock: &mut SurfaceLock) {
-    section(ui, "Surface lock");
+/// The PIN of the next lock, in the Screen panel ([`crate::screens::screen`]):
+/// a hidden field as wide as the panel. Empty: no PIN, and two presses of
+/// Unlock unlock.
+pub fn pin_draft(ui: &mut Ui, lock: &mut SurfaceLock) {
+    pin_field(ui, &mut lock.draft, "PIN for the next lock (optional)");
     note(
         ui,
-        "Lock blocks every control on this screen until you unlock it; meters run on. It guards against a stray touch. It is not a security boundary.",
+        "Only this screen keeps the PIN. With no PIN, Unlock takes two presses.",
         Token::Dim,
     );
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = space::S8;
-        pin_field(ui, &mut lock.draft, "PIN (optional)");
-        if action(ui, "Lock", true, false)
-            .hint("Block every control until you unlock")
-            .clicked()
-        {
-            lock.lock();
-        }
-    });
 }
 
-/// A hidden text field for a PIN.
+/// A hidden text field for a PIN, [`crate::theme::ROW`] high and as wide
+/// as its place.
 fn pin_field(ui: &mut Ui, value: &mut String, hint: &str) -> egui::Response {
     let margin = crate::theme::widgets::field_margin(ui);
     ui.add(
@@ -249,7 +241,7 @@ fn pin_field(ui: &mut Ui, value: &mut String, hint: &str) -> egui::Response {
                     .color(Token::Faint.color()),
             )
             .margin(margin)
-            .desired_width(PIN_FIELD),
+            .desired_width(ui.available_width()),
     )
 }
 
@@ -261,8 +253,17 @@ pub fn show_lock(ctx: &egui::Context, lock: &mut SurfaceLock) {
     };
     let mut unlock = false;
     // Esc does not unlock.
-    let _ = modal(ctx, Id::new("surface-lock"), 260.0, |ui| {
-        text(ui, "Locked", Role::Title, Token::Text);
+    let _ = modal(ctx, Id::new("surface-lock"), LOCK_WIDTH, |ui| {
+        text(ui, "This screen is locked", Role::Title, Token::Text);
+        note(
+            ui,
+            if locked.pin.is_some() {
+                "Enter the PIN to unlock. The audio is not affected."
+            } else {
+                "Press Unlock twice to unlock. The audio is not affected."
+            },
+            Token::Dim,
+        );
         ui.add_space(space::S8);
         if let Some(pin) = &locked.pin {
             let field = pin_field(ui, &mut locked.entry, "PIN");

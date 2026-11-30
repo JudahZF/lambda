@@ -16,7 +16,7 @@ use lambda_model::{
 };
 use lambda_protocol::{HostChange, HostRequest, RecButton, SurfaceSettings, SurfaceUnit};
 use lambda_ui::screens::personal::SendGroup;
-use lambda_ui::screens::setup::Section;
+use lambda_ui::screens::setup::Page;
 use lambda_ui::{FakeLink, LambdaApp, Overlay, Screen};
 use support::harness::{Harness, shows};
 use support::{FakeConnector, FakeNetwork, KICK, MAIN, MON, VOX, demo_show};
@@ -53,7 +53,7 @@ fn remove_from_show_takes_two_taps() {
     let fake = FakeLink::new(show);
     let mut ui = Harness::new(&fake);
     ui.frames(4);
-    let painted = ui.open_setup(Section::Audio);
+    let painted = ui.open_page(Page::Preamps);
     assert!(shows(
         &painted,
         "Its scenes forget it, and this engine stops changing it. The device keeps its gain."
@@ -79,8 +79,7 @@ fn remove_surface_takes_two_taps() {
     fake.set_host_settings(settings);
     let mut ui = Harness::new(&fake);
     ui.frames(4);
-    ui.size = egui::Vec2::new(1920.0, 3000.0);
-    let painted = ui.open_setup(Section::Control);
+    let painted = ui.open_page(Page::Surface);
     assert!(shows(
         &painted,
         "The faders, keys and lamps of the surface stop. The show does not change."
@@ -107,7 +106,7 @@ fn remove_extender_takes_two_taps() {
     fake.set_host_settings(settings);
     let mut ui = Harness::new(&fake);
     ui.frames(4);
-    ui.open_setup(Section::Control);
+    ui.open_page(Page::Surface);
     two_taps(&mut ui, "Remove", "Confirm remove", |ui| {
         !shows(&ui.frames(2), "2 · Extender")
     });
@@ -127,7 +126,7 @@ fn remove_binding_takes_two_taps() {
     let fake = FakeLink::new(show);
     let mut ui = Harness::new(&fake);
     ui.frames(4);
-    ui.open_setup(Section::Control);
+    ui.open_page(Page::Midi);
     two_taps(&mut ui, "Remove", "Confirm remove", |_| {
         fake.show().midi.0.is_empty()
     });
@@ -256,7 +255,7 @@ fn tunnel_off_keeps_the_paths_for_on() {
     fake.set_host_settings(settings);
     let mut ui = Harness::new(&fake);
     ui.frames(4);
-    let painted = ui.open_setup(Section::Audio);
+    let painted = ui.open_page(Page::Devices);
     assert!(shows(&painted, "10.0.0.2/24"));
     let apply = |ui: &mut Harness| {
         let painted = ui.click_text("Apply");
@@ -292,7 +291,7 @@ fn a_press_on_a_disabled_control_says_why() {
     let mut ui = Harness::new(&fake);
     ui.frames(4);
     let why = "This app cannot reach files on this device";
-    let painted = ui.open_setup(Section::Show);
+    let painted = ui.open_page(Page::Library);
     assert!(!shows(&painted, why));
     let painted = ui.click_text("Import…");
     assert!(shows(&painted, why), "the press says why");

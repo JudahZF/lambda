@@ -21,8 +21,8 @@ use crate::meters::Peak;
 use crate::screens::patch::{io_label, source_format, source_name};
 use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
-    action, galley, note, paint_state, paint_text, section, state, text, toggle, two_step,
-    vertical_meter,
+    action, card_columns, galley, note, paint_state, paint_text, state, text, titled_card, toggle,
+    two_step, vertical_meter,
 };
 use crate::theme::{CONTROL, DOT, LINE, ROW, Role, Token, least, space};
 
@@ -174,27 +174,36 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
         text(ui, "This engine has no recorder.", Role::Body, Token::Dim);
         return;
     };
+    // Two columns of cards, as on Setup: the recorder with the virtual
+    // soundcheck, and the player with its files.
     egui::ScrollArea::vertical()
         .auto_shrink(false)
         .show(ui, |ui| {
+            ui.add_space(space::S12);
             ui.horizontal_top(|ui| {
-                ui.add_space(space::S16);
+                ui.add_space(space::S12);
                 ui.vertical(|ui| {
-                    ui.set_width((ui.available_width() - space::S16).min(720.0));
-                    if let Some(notice) = &state.notice {
-                        ui.add_space(space::S8);
-                        note(ui, notice, Token::Warn);
-                    }
-                    recorder(ui, cx, show, state);
-                    player(ui, cx, show, state);
-                    super::soundcheck::section(ui, cx, show);
-                    ui.add_space(space::S16);
-                    note(
-                        ui,
-                        "The files are in the recordings folder of the engine's data \
-                         directory.",
-                        Token::Dim,
-                    );
+                    card_columns(ui, 2, |ui, column, width| {
+                        if column == 0 {
+                            titled_card(ui, width, "Recorder", |ui| {
+                                if let Some(notice) = &state.notice {
+                                    note(ui, notice, Token::Warn);
+                                }
+                                recorder(ui, cx, show, state);
+                                super::soundcheck::section(ui, cx, show);
+                            });
+                        } else {
+                            titled_card(ui, width, "Player", |ui| {
+                                player(ui, cx, show, state);
+                                note(
+                                    ui,
+                                    "The files are in the recordings folder of the engine's \
+                                     data directory.",
+                                    Token::Dim,
+                                );
+                            });
+                        }
+                    });
                 });
             });
             ui.add_space(space::S24);
@@ -363,7 +372,6 @@ fn take_choice(ui: &mut Ui, setup: &mut Setup, patched: u16) {
 }
 
 fn recorder(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, now: &RecorderState) {
-    section(ui, "Recorder");
     let rate = show.rate;
     let id = Id::new("recorder-setup");
     let mut setup: Setup = ui.data(|data| data.get_temp(id).unwrap_or_default());
@@ -462,7 +470,6 @@ fn recorder(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, now: &RecorderState) {
 }
 
 fn player(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, now: &RecorderState) {
-    section(ui, "Player");
     let rate = show.rate;
     if let Some(player) = &now.player {
         ui.horizontal(|ui| {

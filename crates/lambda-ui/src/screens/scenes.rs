@@ -27,8 +27,9 @@ use crate::scope::ScopeGrid;
 use crate::screens::strip::width_name;
 use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
-    ButtonKind, action, button, cell, focus_outline, galley, list_row, note, number, paint_state,
-    paint_text, parse_value, section, tabs, text, text_field, toggle, two_step,
+    ButtonKind, action, action_width, button, card_columns, card_heading, cell, focus_outline,
+    galley, list_row, note, number, paint_state, paint_text, parse_value, section, tabs, text,
+    text_field, titled_card, toggle, two_step,
 };
 use crate::theme::{HAIRLINE, ROW, Role, Token, least, radius, space};
 
@@ -553,7 +554,6 @@ fn store_form(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         (show.scenes.iter().map(|scene| scene.number).max()).map_or(1, |n| n.saturating_add(1));
     let mut number = cx.view.scenes.new_number.unwrap_or(highest);
     let holder = holder(show, number, None);
-    section(ui, "Store the current mix");
     ui.spacing_mut().item_spacing.y = space::S4;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::splat(space::S4);
@@ -561,7 +561,8 @@ fn store_form(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
             cx.view.scenes.new_number = Some(number);
         }
         let hint = format!("Scene {number}");
-        let width = (ui.available_width() - 80.0).clamp(120.0, 180.0);
+        // The name takes the row that Store leaves.
+        let width = (ui.available_width() - action_width(ui, "Store") - space::S8).max(120.0);
         text_field(ui, &mut cx.view.scenes.new_name, &hint, width);
         let store = cx.online && holder.is_none();
         if button(ui, "Store", ButtonKind::Primary, store).clicked() {
@@ -630,13 +631,7 @@ fn pane(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, selected: Option<&Scene>) {
                 .auto_shrink(false)
                 .show(ui, |ui| {
                     match (tab, selected) {
-                        (SceneTab::Scene, scene) => {
-                            store_form(ui, cx, show);
-                            match scene {
-                                Some(scene) => detail(ui, cx, show, scene),
-                                None => text(ui, "No scenes yet.", Role::Body, Token::Dim),
-                            }
-                        }
+                        (SceneTab::Scene, scene) => scene_cards(ui, cx, show, scene),
                         (SceneTab::Tools, Some(scene)) => {
                             super::scene_tools::show(ui, cx, show, scene);
                         }
@@ -652,11 +647,36 @@ fn pane(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, selected: Option<&Scene>) {
     }
 }
 
-/// The selected scene: its name, the actions, the notes, the lock, the
-/// ramp time and the scene actions.
+/// The Scene tab in two columns of cards, as on Setup: Store and the
+/// selected scene at the left, its ramp and its actions at the right.
+fn scene_cards(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, scene: Option<&Scene>) {
+    card_columns(ui, 2, |ui, column, width| match (column, scene) {
+        (0, scene) => {
+            titled_card(ui, width, "Store the current mix", |ui| {
+                store_form(ui, cx, show);
+            });
+            let title = scene.map_or_else(
+                || "Scene".to_owned(),
+                |scene| format!("Scene {}", scene.number),
+            );
+            titled_card(ui, width, &title, |ui| match scene {
+                Some(scene) => detail(ui, cx, show, scene),
+                None => text(ui, "No scenes yet.", Role::Body, Token::Dim),
+            });
+        }
+        (_, Some(scene)) => {
+            titled_card(ui, width, "Ramp", |ui| ramp_row(ui, cx, scene));
+            titled_card(ui, width, "Actions and messages", |ui| {
+                scene_actions(ui, cx, show, scene);
+            });
+        }
+        (_, None) => {}
+    });
+}
+
+/// The selected scene: its name, the actions, the notes and the lock.
 fn detail(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, scene: &Scene) {
     let online = cx.online;
-    section(ui, &format!("Scene {}", scene.number));
     let editing = &mut cx.view.scenes.draft;
     if let Some(draft) = editing.as_mut().filter(|draft| draft.scene == scene.id) {
         let mut done = false;
@@ -711,7 +731,7 @@ fn detail(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, scene: &Scene) {
     }
     ui.add_space(space::S8);
     actions(ui, cx, show, scene);
-    section(ui, "Notes");
+    card_heading(ui, "Notes");
     notes(ui, cx, show, scene);
     ui.add_space(space::S8);
     let lock = toggle(ui, "Locked", online, scene.locked, Token::Warn, None)
@@ -722,15 +742,12 @@ fn detail(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, scene: &Scene) {
             ..scene.clone()
         })]);
     }
-    ramp_row(ui, cx, scene);
-    scene_actions(ui, cx, show, scene);
 }
 
 /// The ramp time of `scene`: a chip for each common time, and a field for
 /// any time up to [`MAX_RAMP_MS`].
 fn ramp_row(ui: &mut Ui, cx: &mut Cx<'_>, scene: &Scene) {
     let online = cx.online;
-    section(ui, "Ramp");
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::splat(space::S4);
         let ramps = RAMPS.map(|ms| Ramp::from_ms(ms).unwrap_or(Ramp::ZERO));
@@ -750,7 +767,7 @@ fn ramp_row(ui: &mut Ui, cx: &mut Cx<'_>, scene: &Scene) {
     });
     ui.add_space(space::S4);
     let typed = &mut cx.view.scenes.ramp_text;
-    let width = ui.available_width().min(COLUMN);
+    let width = ui.available_width();
     let field = text_field(ui, typed, "Type a time: 45 s, 1500 ms", width);
     let entered = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
     let ramp = parse_ramp(typed);
@@ -788,7 +805,7 @@ fn notes(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, scene: &Scene) {
     let draft = view
         .notes
         .get_or_insert_with(|| (scene.id, scene.notes.clone()));
-    let width = ui.available_width().min(COLUMN * 1.5);
+    let width = ui.available_width();
     let response = text_field(ui, &mut draft.1, "Notes for the operator", width);
     let typed = draft.1.clone();
     if !response.has_focus() && !response.lost_focus() {
@@ -995,7 +1012,6 @@ fn actions_count(scene: &Scene) -> String {
 /// scene's MIDI and OSC messages.
 fn scene_actions(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, scene: &Scene) {
     let online = cx.online;
-    section(ui, "Actions and messages");
     note(
         ui,
         "Each sets a state, in order, once, on the engine in control, with the recall; a scene holds one action for each target, so a second recall gives the same show. An action changes no recall-safe control. Undo recall does not take them back.",

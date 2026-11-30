@@ -24,9 +24,7 @@ use crate::app::{Armed, Cx};
 use crate::screens::patch::{active_backend, io_label, port_label, port_names};
 use crate::screens::preamp::{driver_why, target_name};
 use crate::theme::widgets::Hint as _;
-use crate::theme::widgets::{
-    action, guard_note, list_row, note, picker, section, text, toggle, two_step,
-};
+use crate::theme::widgets::{action, guard_note, list_row, note, picker, text, toggle, two_step};
 use crate::theme::{ROW, Role, Token, space};
 
 /// The width of the link picker.
@@ -98,9 +96,14 @@ pub(super) fn list(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         .map(|(target, fault)| (target_name(host, &target), fault))
         .collect();
     if reports.is_empty() && unknown.is_empty() && bad.is_empty() {
+        text(
+            ui,
+            "No remote preamp: no backend knows one, and the show has none.",
+            Role::Body,
+            Token::Dim,
+        );
         return;
     }
-    section(ui, "Preamps");
     let owners = cx
         .mirror
         .host_settings()

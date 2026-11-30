@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use egui::{Event, ImageData, Pos2, RawInput, Rect, Shape, Vec2};
 use lambda_model::{Change, Edit};
-use lambda_ui::screens::setup::Section;
+use lambda_ui::screens::setup::{Page, Section};
 use lambda_ui::{FakeLink, HostAction, HostState, LambdaApp, Screen};
 
 use super::{FakeConnector, FakeNetwork};
@@ -115,9 +115,17 @@ impl Harness {
         self.frames(2)
     }
 
-    /// Opens Setup on `section`, then runs frames.
+    /// Opens Setup on `section`, at its first page, then runs frames.
     pub fn open_setup(&mut self, section: Section) -> Vec<Painted> {
         self.app.view_mut().setup.section = section;
+        self.open(Screen::Setup)
+    }
+
+    /// Opens Setup on `page`, then runs frames.
+    pub fn open_page(&mut self, page: Page) -> Vec<Painted> {
+        let setup = &mut self.app.view_mut().setup;
+        setup.section = page.section();
+        setup.page = Some(page);
         self.open(Screen::Setup)
     }
 

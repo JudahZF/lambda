@@ -65,8 +65,9 @@ pub fn show(ctx: &egui::Context, cx: &mut Cx<'_>) {
         return;
     };
     let show = cx.mirror.show();
-    // Only the reasons need no show: a notice can come before one.
-    if show.is_none() && overlay != Overlay::Reasons {
+    // Only the reasons and the Screen panel need no show: a notice can
+    // come before one, and the lock is this screen's.
+    if show.is_none() && !matches!(overlay, Overlay::Reasons | Overlay::Screen) {
         cx.view.overlay = None;
         return;
     }
@@ -91,6 +92,7 @@ pub fn show(ctx: &egui::Context, cx: &mut Cx<'_>) {
         width,
         |ui| match (&mut overlay, show) {
             (Overlay::Reasons, _) => reasons(ui, cx),
+            (Overlay::Screen, _) => kept(super::screen::panel(ui, cx)),
             (_, None) => Outcome::Close,
             (Overlay::AddChannels(form), Some(show)) => channels_form(ui, cx, show, form),
             (Overlay::AddBus(form), Some(show)) => bus_form(ui, cx, show, form),
@@ -1466,7 +1468,7 @@ pub fn pairing(
             Token::Dim,
         );
         ui.add_space(space::S8);
-        text(ui, &request.code, Role::Title, Token::Text);
+        text(ui, &request.code, Role::Display, Token::Text);
         text(
             ui,
             format!("Expires in {}:{:02}", seconds / 60, seconds % 60),

@@ -11,8 +11,8 @@ use egui::{
 };
 
 use super::{
-    CHIP, CONTROL, DOT, HAIRLINE, LINE, ROW, Role, TARGET, Token, fit, hit, least, radius, shadow,
-    space,
+    CARD, CHIP, CONTROL, DOT, HAIRLINE, LINE, ROW, Role, TARGET, Token, fit, hit, least, radius,
+    shadow, space,
 };
 use crate::meters::{Peak, fraction};
 use crate::scale::{DelayUnit, Format, Scale};
@@ -129,6 +129,64 @@ pub fn card(ui: &Ui, rect: Rect, ring: bool) {
             StrokeKind::Inside,
         );
     }
+}
+
+/// Cards in columns from the left, each at most [`CARD`] wide: `count`
+/// columns side by side while they fit, else merged into fewer, in order.
+/// `add` draws column `index` at `width`; its cards stack with a gap.
+pub fn card_columns(ui: &mut Ui, count: usize, mut add: impl FnMut(&mut Ui, usize, f32)) {
+    let count = count.max(1);
+    let room = ui.available_width();
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a few columns"
+    )]
+    let fit = (((room + space::S16) / (CARD + space::S16)).floor() as usize).clamp(1, count);
+    #[allow(clippy::cast_precision_loss, reason = "a few columns")]
+    let width = CARD.min((room - space::S16 * (fit - 1) as f32) / fit as f32);
+    let per = count.div_ceil(fit);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = space::S16;
+        for first in (0..count).step_by(per) {
+            ui.vertical(|ui| {
+                ui.set_width(width);
+                ui.spacing_mut().item_spacing.y = space::S16;
+                for index in first..(first + per).min(count) {
+                    add(ui, index, width);
+                }
+            });
+        }
+    });
+}
+
+/// A card `width` wide with `title` at its top, as the mixer's cards: the
+/// surface fill, a hairline border and rounded corners. Its rows are 8 px
+/// apart.
+pub fn titled_card(ui: &mut Ui, width: f32, title: &str, add_contents: impl FnOnce(&mut Ui)) {
+    egui::Frame::new()
+        .fill(Token::Surface.color())
+        .stroke(Token::Hairline.hairline())
+        .corner_radius(radius::CARD)
+        .inner_margin(egui::Margin::same(16))
+        .show(ui, |ui| {
+            ui.set_width(width - space::S16 * 2.0);
+            ui.spacing_mut().item_spacing.y = space::S8;
+            text(ui, title, Role::Title, Token::Text);
+            ui.add_space(space::S4);
+            add_contents(ui);
+        });
+}
+
+/// A heading inside a card, with a hairline over it.
+pub fn card_heading(ui: &mut Ui, title: &str) {
+    ui.add_space(space::S4);
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, HAIRLINE), Sense::hover());
+    ui.painter()
+        .hline(rect.x_range(), rect.center().y, Token::Hairline.hairline());
+    ui.add_space(space::S8);
+    text(ui, title, Role::Title, Token::Text);
 }
 
 /// A dashed outline with rounded corners: an empty slot or an add target.
@@ -690,8 +748,14 @@ fn segments_border(ui: &Ui, rect: Rect, dividers: &[f32], enabled: bool) {
 /// the accent. Parts that do not fit the width go on to a next row. Every
 /// choice of one among a few (modes, formats, units, ramp times) uses it;
 /// a lit white fill is for a switch only. Returns the part that a click
-/// picks, when it is not the picked one.
-pub fn choice(ui: &mut Ui, labels: &[&str], picked: Option<usize>, enabled: bool) -> Option<usize> {
+/// picks, when it is not the picked one. `enabled` is one flag for every
+/// part, or one flag each ([`Parts`]): a part that is off is faint.
+pub fn choice(
+    ui: &mut Ui,
+    labels: &[&str],
+    picked: Option<usize>,
+    enabled: impl Parts,
+) -> Option<usize> {
     let height = ROW;
     let widths: Vec<f32> = (labels.iter())
         .map(|label| {
@@ -739,7 +803,7 @@ pub fn choice(ui: &mut Ui, labels: &[&str], picked: Option<usize>, enabled: bool
                 part,
                 id.with(index),
                 labels[index],
-                (on, enabled),
+                (on, enabled.part(index)),
                 Token::Accent,
                 ends,
             ) {
@@ -751,9 +815,29 @@ pub fn choice(ui: &mut Ui, labels: &[&str], picked: Option<usize>, enabled: bool
             }
         }
         let line_rect = Rect::from_min_max(Pos2::new(rect.left(), top), Pos2::new(x, top + height));
-        segments_border(ui, line_rect, &dividers, enabled);
+        let any = row.clone().any(|index| enabled.part(index));
+        segments_border(ui, line_rect, &dividers, any);
     }
     clicked
+}
+
+/// Which parts of a [`choice`] take a click: all or none (`bool`), or one
+/// flag each (`&[bool]`; a part with no flag is off).
+pub trait Parts: Copy {
+    /// True when part `index` takes a click.
+    fn part(self, index: usize) -> bool;
+}
+
+impl Parts for bool {
+    fn part(self, _index: usize) -> bool {
+        self
+    }
+}
+
+impl Parts for &[bool] {
+    fn part(self, index: usize) -> bool {
+        self.get(index).copied().unwrap_or(false)
+    }
 }
 
 /// A [`segmented_at`] in layout, `width` wide (or as wide as its labels),
@@ -1161,7 +1245,12 @@ pub fn popover<R>(
         .data(|data| data.get_temp::<f32>(top_bar_key()))
         .unwrap_or(0.0);
     let full = ctx.content_rect();
-    let window = Rect::from_min_max(Pos2::new(full.left(), full.top().max(top)), full.max);
+    // It ends above the soft key bar and the name bar while that leaves
+    // it room ([`foot`]).
+    let window = Rect::from_min_max(
+        Pos2::new(full.left(), full.top().max(top)),
+        Pos2::new(full.right(), foot(ctx, top)),
+    );
     let width = width.min(window.width() - EDGES);
     egui::Area::new(id)
         .order(egui::Order::Foreground)
@@ -1211,6 +1300,50 @@ pub fn popover<R>(
 /// the app keeps for [`popover`].
 pub fn top_bar_key() -> Id {
     Id::new("top-bar-bottom")
+}
+
+/// The egui memory key of the top of the bars at the foot of the window
+/// (the soft keys and the name bar) in this frame, which the app keeps.
+pub fn foot_key() -> Id {
+    Id::new("foot-bars-top")
+}
+
+/// The least height that a popover keeps above the bars at the foot of the
+/// window; with less, it may run over them.
+const ABOVE_FOOT: f32 = 480.0;
+
+/// Where a popover under the top bar at `top` ends: above the soft key bar
+/// and the name bar, while that leaves it [`ABOVE_FOOT`]; else at the foot
+/// of the window.
+fn foot(ctx: &egui::Context, top: f32) -> f32 {
+    let bottom = ctx.content_rect().bottom();
+    ctx.data(|data| data.get_temp::<f32>(foot_key()))
+        .filter(|foot| *foot - top >= ABOVE_FOOT)
+        .map_or(bottom, |foot| foot.min(bottom))
+}
+
+/// The height that a popover has between the top bar and the bars at the
+/// foot of the window ([`popover`]). A list in a popover takes a share of
+/// it: a height from the cursor would move with the popover, which moves
+/// as it grows.
+pub fn popover_room(ctx: &egui::Context) -> f32 {
+    let top = ctx
+        .data(|data| data.get_temp::<f32>(top_bar_key()))
+        .unwrap_or(0.0);
+    foot(ctx, top) - top - space::S24 * 2.0
+}
+
+/// The height from the cursor of `ui` down to what bounds it (the bottom
+/// of its clip, and the bars at the foot of the window), less `below` for
+/// the rows that follow: the room of a list on a page that grows with
+/// the window. At least three rows.
+pub fn free_height(ui: &Ui, below: f32) -> f32 {
+    let top = ui
+        .ctx()
+        .data(|data| data.get_temp::<f32>(top_bar_key()))
+        .unwrap_or(0.0);
+    let bottom = ui.clip_rect().bottom().min(foot(ui.ctx(), top));
+    (bottom - ui.cursor().top() - below).max(ROW * 3.0)
 }
 
 /// The frame of a popover or a modal.

@@ -19,7 +19,7 @@ use lambda_protocol::Access;
 use lambda_ui::screens::patch::PatchMode;
 use lambda_ui::screens::personal::SendGroup;
 use lambda_ui::screens::scenes::{SceneTab, ScopeOf};
-use lambda_ui::screens::setup::Section;
+use lambda_ui::screens::setup::Page;
 use lambda_ui::{
     Connector, DisplayScale, EngineLink, FakeLink, FoundEngine, HostNotice, HostState, LambdaApp,
     NoticeLevel, Overlay, PairingCode, PairingRequest, SavedEngine, Screen,
@@ -1003,16 +1003,41 @@ const SHOTS: &[Shot] = &[
         rig.open(Screen::Recorder);
         true
     }),
-    ("setup-show", |rig| setup_page(rig, Section::Show, 0)),
-    ("setup-audio", |rig| setup_page(rig, Section::Audio, 0)),
-    ("setup-audio-2", |rig| setup_page(rig, Section::Audio, 1)),
-    ("setup-control", |rig| setup_page(rig, Section::Control, 0)),
-    ("setup-control-2", |rig| {
-        setup_page(rig, Section::Control, 1)
+    ("setup-show-running", |rig| {
+        setup_page(rig, Page::RunningShow)
     }),
-    ("setup-engine", |rig| setup_page(rig, Section::Engine, 0)),
-    ("setup-engine-2", |rig| setup_page(rig, Section::Engine, 1)),
-    ("setup-clients", |rig| setup_page(rig, Section::Clients, 0)),
+    ("setup-show-library", |rig| setup_page(rig, Page::Library)),
+    ("setup-audio-devices", |rig| setup_page(rig, Page::Devices)),
+    ("setup-audio-preamps", |rig| setup_page(rig, Page::Preamps)),
+    ("setup-audio-drivers", |rig| setup_page(rig, Page::Drivers)),
+    ("setup-control-midi", |rig| setup_page(rig, Page::Midi)),
+    ("setup-control-surface", |rig| {
+        setup_page(rig, Page::Surface)
+    }),
+    ("setup-control-osc", |rig| setup_page(rig, Page::Osc)),
+    ("setup-engine-session", |rig| setup_page(rig, Page::Session)),
+    ("setup-engine-plugins", |rig| setup_page(rig, Page::Plugins)),
+    ("setup-engine-status", |rig| setup_page(rig, Page::Status)),
+    ("setup-clients", |rig| setup_page(rig, Page::Clients)),
+    // An armed two-step guard: the first tap on Remove from show.
+    ("guard-armed", |rig| {
+        setup_page(rig, Page::Preamps);
+        rig.click_text("Remove from show");
+        true
+    }),
+    // A press on a disabled control says why: Import… with no file link.
+    ("reason-shown", |rig| {
+        setup_page(rig, Page::Library);
+        rig.click_text("Import…");
+        true
+    }),
+    // The Screen panel of the top bar, over the mixer.
+    ("screen-panel", |rig| {
+        rig.open(Screen::Mixer);
+        rig.click_text("Screen");
+        rig.frames(3);
+        true
+    }),
     ("popover-monitor", |rig| {
         rig.overlay(Screen::Mixer, Overlay::Monitor);
         true
@@ -1255,16 +1280,13 @@ fn inserts(rig: &mut Rig) {
 
 /// `section` of Setup, scrolled down by `page` window heights. Clients
 /// opens the remote clients.
-fn setup_page(rig: &mut Rig, section: Section, page: u8) -> bool {
-    rig.app.view_mut().setup.section = section;
+fn setup_page(rig: &mut Rig, page: Page) -> bool {
+    let view = rig.app.view_mut();
+    view.setup.section = page.section();
+    view.setup.page = Some(page);
     rig.open(Screen::Setup);
-    if section == Section::Clients {
+    if page == Page::Clients {
         rig.click_text("Show remote clients");
-    }
-    if page > 0 {
-        let at = Pos2::new(rig.size.x / 2.0, rig.size.y / 2.0);
-        let step = (rig.size.y - 140.0) * f32::from(page);
-        rig.scroll(at, Vec2::new(0.0, -step));
     }
     true
 }
@@ -1448,6 +1470,41 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// No page of Setup scrolls with the fixture on a 1080p screen at 100 %
+    /// or 85 %: a wheel over the first card's title moves nothing. A page
+    /// with more than the fixture scrolls inside its own sub-tab.
+    #[test]
+    fn no_setup_page_scrolls() {
+        let mut found = Vec::new();
+        let pages = (SHOTS.iter()).filter(|(name, _)| name.starts_with("setup-"));
+        for (name, shot) in pages {
+            for variant in &VARIANTS {
+                let mut rig = Rig::new(variant);
+                if !shot(&mut rig) {
+                    continue;
+                }
+                // The topmost text right of the rail and under the sub-tabs:
+                // the first card's title.
+                let tabs = rig.find("Show").map_or(0.0, |at| at.y) + 40.0;
+                let title = |rig: &Rig| {
+                    (rig.texts.iter())
+                        .filter(|(_, rect)| rect.left() > 200.0 && rect.top() > tabs)
+                        .min_by(|a, b| a.1.top().total_cmp(&b.1.top()))
+                        .map(|(text, rect)| (text.clone(), *rect))
+                };
+                let Some(before) = title(&rig) else {
+                    found.push(format!("{} {name}: no card", variant.name));
+                    continue;
+                };
+                rig.scroll(before.1.center(), Vec2::new(0.0, -2_000.0));
+                if title(&rig) != Some(before) {
+                    found.push(format!("{} {name} scrolls", variant.name));
+                }
+            }
+        }
+        assert!(found.is_empty(), "{}", found.join("\n"));
     }
 
     /// No effect editor of the screens show scrolls on a 1080p screen at

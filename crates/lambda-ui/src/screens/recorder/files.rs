@@ -24,7 +24,7 @@ use crate::app::{self, Cx};
 use crate::link::{FileLink, TransferAnswer};
 use crate::session::Session;
 use crate::theme::widgets::Hint as _;
-use crate::theme::widgets::{action, list_row, note, text, text_field, two_step};
+use crate::theme::widgets::{action, cell, list_row, note, text, text_field, two_step};
 use crate::theme::{CONTROL, Role, Token, space};
 
 /// A recording that moves between the engine and the operator's files,
@@ -241,7 +241,8 @@ pub(super) fn list(ui: &mut Ui, cx: &mut Cx<'_>, rate: SampleRate, now: &Recorde
     let busy = cx.view.recorder.job.is_some();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S8;
-        text(ui, "Files", Role::Label, Token::Dim);
+        // A cell, so the label is centred on the row as the buttons are.
+        cell(ui, "Files", 40.0, Role::Label, Token::Dim);
         if action(ui, "Refresh", cx.online, false)
             .hint("Read the recordings folder again")
             .clicked()
@@ -356,7 +357,7 @@ fn progress(ui: &mut Ui, cx: &mut Cx<'_>) {
 }
 
 /// One file: Load by a click on the row, then Download, Rename and Delete,
-/// or the rename field while the operator renames it.
+/// or the rename field while the operator renames it; its detail under it.
 fn row(ui: &mut Ui, cx: &mut Cx<'_>, rate: SampleRate, now: &RecorderState, file: &RecordingFile) {
     let name = file.name.as_str();
     let current = (now.player.as_ref()).is_some_and(|player| player.file == name);
@@ -434,11 +435,25 @@ fn row(ui: &mut Ui, cx: &mut Cx<'_>, rate: SampleRate, now: &RecorderState, file
             .why(load)
             .clicked();
         // A click on the row loads it too.
-        let row = list_row(ui, name, &detail, current, cx.online && plays).clicked();
+        let row = list_row(ui, name, "", current, cx.online && plays).clicked();
         if (loads || row) && !current {
             send(cx, RecorderRequest::Load(Some(name.to_owned())));
         }
     });
+    // The detail on a line of its own, under the name: beside the
+    // buttons it would not fit a card.
+    if cx
+        .view
+        .recorder
+        .rename
+        .as_ref()
+        .is_none_or(|(from, _)| from != name)
+    {
+        ui.horizontal(|ui| {
+            ui.add_space(space::S8);
+            text(ui, &detail, Role::Label, Token::Dim);
+        });
+    }
 }
 
 /// The Download action of `file`, off with the reason when it cannot go.

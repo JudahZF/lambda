@@ -139,6 +139,9 @@ pub const NAME_BAR: f32 = 84.0;
 pub const CONTROL: f32 = 52.0;
 /// Height of rows, toggles, pickers, fields and status rows.
 pub const ROW: f32 = 48.0;
+/// The widest card of a page of settings (Setup, Connect, Recorder, the
+/// right pane of Scenes): a label and its value stay close.
+pub const CARD: f32 = 620.0;
 /// Height of chips.
 pub const CHIP: f32 = 24.0;
 /// Diameter of status dots.

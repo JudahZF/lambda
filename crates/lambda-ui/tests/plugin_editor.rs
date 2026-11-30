@@ -15,7 +15,7 @@ use lambda_protocol::{
 };
 use lambda_ui::fake::fake_plugins;
 use lambda_ui::picture::Shown;
-use lambda_ui::screens::setup::Section;
+use lambda_ui::screens::setup::{Page, Section};
 use lambda_ui::{FakeLink, Screen};
 use support::harness::{Harness, Painted, contains, shows};
 use support::{VOX, demo_show};
@@ -443,7 +443,7 @@ fn setup_shows_the_vm_screen_and_sends_its_input_to_the_guest() {
     let mut ui = Harness::new(&fake);
     ui.frames(4);
     fake.send_host(vm_report());
-    ui.open_setup(Section::Engine);
+    ui.open_page(Page::Plugins);
     assert!(ui.images.is_empty(), "the screen shows on request only");
     let screen_requests = |fake: &FakeLink| -> Vec<ScreenRequest> {
         (fake.host_requests().into_iter())
@@ -552,7 +552,7 @@ fn a_dropped_installer_goes_to_the_vm_in_chunks() {
     assert!(installs(&fake).is_empty(), "no VM: no VM section");
 
     fake.send_host(vm_report());
-    let painted = ui.open_setup(Section::Engine);
+    let painted = ui.open_page(Page::Plugins);
     assert!(contains(&painted, "drop its installer"));
     // A drop on another section of Setup goes to the VM too.
     ui.open_setup(Section::Show);

@@ -11,7 +11,7 @@ use lambda_protocol::{
     RackTime, StoredCost,
 };
 use lambda_ui::fake::fake_plugins;
-use lambda_ui::screens::setup::Section;
+use lambda_ui::screens::setup::Page;
 use lambda_ui::{FakeLink, Screen};
 use support::harness::{Harness, Painted, contains, find, shows};
 use support::{VOX, demo_show};
@@ -477,7 +477,7 @@ fn setup_lists_the_stored_costs_and_clears_them_on_a_second_click() {
     fake.set_host_settings(settings);
     let mut ui = support::harness::Harness::new(&fake);
     ui.frames(4);
-    ui.open_setup(Section::Engine);
+    ui.open_page(Page::Plugins);
     let painted = ui.frames(2);
     assert!(shows(&painted, "Glue Compressor 1.2.0 · Native"));
     assert!(shows(

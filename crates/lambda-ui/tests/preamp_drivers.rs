@@ -14,7 +14,7 @@ use lambda_protocol::{
     BadOffer, ClockReport, DriverReport, DriverSettings, DriverState, DriverValue, GainSpan,
     HostChange, HostReport, HostRequest, InputReport, OfferFault, PreampOffer, PreampReport,
 };
-use lambda_ui::screens::setup::Section;
+use lambda_ui::screens::setup::Page;
 use lambda_ui::{FakeLink, Screen};
 use support::harness::{Harness, Painted, contains, find, in_row, last_edits, shows};
 use support::{KICK, VOX, demo_show};
@@ -141,8 +141,12 @@ fn dt_preamp(id: PreampId, input: u16, link: Vec<IoChannel>) -> Preamp {
     }
 }
 
-/// Opens the Audio section of Setup with the host settings read.
-fn open_setup(fake: &FakeLink, drivers: Vec<DriverSettings>) -> (Harness, Vec<Painted>) {
+/// Opens `page` of Setup, Audio, with the host settings read.
+fn open_setup(
+    fake: &FakeLink,
+    drivers: Vec<DriverSettings>,
+    page: Page,
+) -> (Harness, Vec<Painted>) {
     let mut settings = fake.host_settings();
     settings.drivers = drivers;
     fake.set_host_settings(settings);
@@ -151,7 +155,7 @@ fn open_setup(fake: &FakeLink, drivers: Vec<DriverSettings>) -> (Harness, Vec<Pa
     // scrolls.
     ui.size = egui::Vec2::new(1920.0, 1800.0);
     ui.frames(4);
-    let painted = ui.open_setup(Section::Audio);
+    let painted = ui.open_page(page);
     (ui, painted)
 }
 
@@ -211,7 +215,7 @@ fn the_driver_list_draws_each_state_with_its_words_and_actions() {
         on: Some(lambda_protocol::PackageHash([1; 32])),
         values: Vec::new(),
     };
-    let (mut ui, _) = open_setup(&fake, vec![stopped]);
+    let (mut ui, _) = open_setup(&fake, vec![stopped], Page::Drivers);
     let painted = ui.scroll_to("Preamp drivers");
     assert!(shows(&painted, "Preamp drivers"));
     assert!(shows(
@@ -260,7 +264,7 @@ fn turning_a_driver_on_needs_a_second_click_and_sends_driver_on() {
         Vec::new(),
         vec![driver("ah-dt", "Allen & Heath DT", DriverState::Off)],
     ));
-    let (mut ui, _) = open_setup(&fake, Vec::new());
+    let (mut ui, _) = open_setup(&fake, Vec::new(), Page::Drivers);
     let painted = ui.click_text("Turn on");
     assert_eq!(driver_requests(&fake), [], "the first click only arms");
     assert!(shows(
@@ -290,7 +294,7 @@ fn turn_on_stays_with_its_driver_when_the_list_changes() {
     let fake = FakeLink::new(show(Vec::new()));
     let b = || driver("b-box", "B box", DriverState::Off);
     fake.send_host(report(Vec::new(), vec![b()]));
-    let (mut ui, _) = open_setup(&fake, Vec::new());
+    let (mut ui, _) = open_setup(&fake, Vec::new(), Page::Drivers);
     ui.click_text("Turn on");
     let a = driver("a-new", "A new box", DriverState::Off);
     fake.send_host(report(Vec::new(), vec![a, b()]));
@@ -340,7 +344,7 @@ fn a_manifest_setting_has_its_field_before_a_value_is_stored() {
         title: "Dante interface".into(),
     }];
     fake.send_host(report(Vec::new(), vec![installed]));
-    let (mut ui, painted) = open_setup(&fake, Vec::new());
+    let (mut ui, painted) = open_setup(&fake, Vec::new(), Page::Drivers);
     assert!(contains(&painted, "Dante interface"));
     ui.click(in_row(&painted, "Dante interface", "interface"));
     ui.frames(1);
@@ -375,7 +379,7 @@ fn a_committed_setting_sends_driver_setting_and_start_again_starts_a_stopped_dri
             value: "en0".into(),
         }],
     };
-    let (mut ui, painted) = open_setup(&fake, vec![stored]);
+    let (mut ui, painted) = open_setup(&fake, vec![stored], Page::Drivers);
     ui.click(in_row(&painted, "interface", "en0"));
     ui.frames(1);
     ui.key(egui::Key::End);
@@ -406,7 +410,7 @@ fn a_committed_setting_sends_driver_setting_and_start_again_starts_a_stopped_dri
 fn with_no_driver_the_list_says_where_a_folder_goes() {
     let fake = FakeLink::new(show(Vec::new()));
     fake.send_host(report(Vec::new(), Vec::new()));
-    let (_ui, painted) = open_setup(&fake, Vec::new());
+    let (_ui, painted) = open_setup(&fake, Vec::new(), Page::Drivers);
     assert!(shows(
         &painted,
         "No driver is installed. To install one, copy its folder into <data directory>/preamp-drivers/."
@@ -431,7 +435,7 @@ fn the_link_picker_sends_the_link_and_a_taken_input_is_refused_in_words() {
         ],
         drivers,
     ));
-    let (mut ui, painted) = open_setup(&fake, Vec::new());
+    let (mut ui, painted) = open_setup(&fake, Vec::new(), Page::Preamps);
     assert!(shows(&painted, "Allen & Heath DT · DT168 · Input 3"));
     assert!(shows(
         &painted,
@@ -480,7 +484,7 @@ fn move_to_says_what_it_does_and_sends_the_move() {
         ],
         Vec::new(),
     ));
-    let (mut ui, _) = open_setup(&fake, Vec::new());
+    let (mut ui, _) = open_setup(&fake, Vec::new(), Page::Preamps);
     let before = fake.history().len();
     let painted = ui.click_text("Move to…");
     assert!(shows(
@@ -520,7 +524,7 @@ fn an_input_with_a_bad_offer_shows_its_fault_and_cannot_be_added() {
         fault: OfferFault::Spans,
     }];
     fake.send_host(report(vec![bad], vec![running]));
-    let (_ui, painted) = open_setup(&fake, Vec::new());
+    let (_ui, painted) = open_setup(&fake, Vec::new(), Page::Preamps);
     assert!(shows(
         &painted,
         "Its offer has a gain step that is not valid: it takes no value and cannot be added."

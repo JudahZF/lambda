@@ -42,8 +42,9 @@ const REMOVE_GROUP: &str = "automix-remove";
 /// The key of the member whose Remove waits for its second click.
 const REMOVE_MEMBER: &str = "automix-remove-member";
 
-/// The width of a member column.
-const COLUMN: f32 = 120.0;
+/// The width of a member column: the Weight track keeps about half of it
+/// beside its reading.
+const COLUMN: f32 = 160.0;
 /// The width of the popover: six member columns side by side. More scroll.
 pub const POPOVER: f32 = 6.0 * (COLUMN + space::S8);
 /// The height of a member's gain meter.

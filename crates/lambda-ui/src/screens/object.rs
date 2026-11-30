@@ -85,7 +85,7 @@ pub fn controls(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, channel: &Channel) {
     if show.renderers.is_empty() {
         note(
             ui,
-            "No object renderer: add one in Setup, Control.",
+            "No object renderer: add one in Setup, Control, OSC.",
             Token::Dim,
         );
         return;
