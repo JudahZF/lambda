@@ -6,7 +6,7 @@ mod support;
 use egui::accesskit::Role;
 use egui::{Event, Vec2};
 use lambda_protocol::Access;
-use lambda_ui::{FakeLink, Screen, TouchMode};
+use lambda_ui::{FakeLink, Screen};
 use support::harness::{Harness, shows};
 use support::{MON, demo_show};
 
@@ -41,7 +41,7 @@ fn a_locked_surface_takes_no_input_until_its_pin() {
     surface.draft = "1234".into();
     surface.lock();
     let painted = ui.frames(2);
-    assert!(shows(&painted, "Locked"));
+    assert!(shows(&painted, "This screen is locked"));
     let before = fake.history().len();
     ui.click_text("Mute");
     assert_eq!(fake.history().len(), before, "the lock takes the click");
@@ -52,7 +52,7 @@ fn a_locked_surface_takes_no_input_until_its_pin() {
     assert_eq!(fake.history().len(), before + 1, "the controls work again");
 }
 
-/// A mix client on a phone in portrait gets its personal mix only: every
+/// A mix client gets its personal mix only: every
 /// control that it paints, clicked or dragged, sends nothing that its
 /// access refuses, and the mix still works (a send level or the master).
 #[test]
@@ -60,8 +60,6 @@ fn every_control_of_a_mix_client_sends_only_what_its_access_allows() {
     let fake = FakeLink::new(demo_show());
     let mut ui = Harness::new(&fake);
     ui.ctx.enable_accesskit();
-    ui.app.view_mut().touch = TouchMode::On;
-    ui.size = Vec2::new(390.0, 844.0);
     ui.frames(4);
     fake.set_access(Access::Mix(vec![MON]));
     let painted = ui.frames(4);
@@ -258,4 +256,26 @@ fn a_mix_client_gets_no_operator_notice() {
     fake.set_access(Access::Mix(vec![MON]));
     let painted = ui.frames(4);
     assert!(!shows(&painted, "Network"), "a mix client does not");
+}
+
+/// Lock is two taps from every screen: Screen in the top bar, then "Lock
+/// this screen". The Screen panel holds the PIN of the next lock too.
+#[test]
+fn lock_is_two_taps_from_every_screen() {
+    let fake = FakeLink::new(demo_show());
+    let mut ui = Harness::desktop(&fake);
+    ui.frames(4);
+    for screen in Screen::ALL {
+        ui.open(screen);
+        ui.click_text("Screen");
+        ui.click_text("Lock this screen");
+        assert!(
+            ui.app.view_mut().surface.is_locked(),
+            "{screen:?}: Screen, then Lock locks"
+        );
+        ui.app.view_mut().surface.locked = None;
+    }
+    ui.click_text("Screen");
+    let painted = ui.click_text("Set a PIN…");
+    assert!(shows(&painted, "Set"), "the PIN pad of the next lock");
 }

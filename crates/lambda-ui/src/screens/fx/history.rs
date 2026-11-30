@@ -191,11 +191,10 @@ pub(super) fn strip(
     };
     let mut x = rect.left();
     for (dot, word) in words {
-        let width =
-            crate::theme::widgets::galley(ui, word, Role::Label, Token::Text, f32::INFINITY)
-                .size()
-                .x
-                + space::S24;
+        let width = crate::theme::widgets::galley(ui, word, Role::Body, Token::Text, f32::INFINITY)
+            .size()
+            .x
+            + space::S24;
         if x + width > rect.right() {
             break;
         }

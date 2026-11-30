@@ -31,10 +31,11 @@ use super::{Controls, SHORT_CHOICE, control_name, select_part, value_of};
 use crate::app::Cx;
 use crate::scale::Scale;
 use crate::theme::value_box::{self, ValueBox};
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
     choice, focus_outline, galley, list_row, paint_text, picker_at, toggle_at, toggle_width,
 };
-use crate::theme::{Density, LINE, Role, Token, radius, space};
+use crate::theme::{LINE, ROW, Role, TARGET, Token, hit, least, radius, space};
 
 /// The space between two blocks, and between a block's edge and its cells.
 pub(super) const GAP: f32 = space::S6;
@@ -228,26 +229,18 @@ fn has_icons(desc: &ParamDesc) -> bool {
 }
 
 /// The width of one icon button.
-fn icon_width(ui: &Ui) -> f32 {
-    match Density::of(ui.ctx()) {
-        Density::Mouse => 34.0,
-        Density::Touch => 42.0,
-    }
-}
+const ICON_WIDTH: f32 = TARGET;
 
 /// The parts (label widths) of a choice of `labels` and the rows they take
 /// in `width`, as [`choice`] lays them out.
 fn choice_rows(ui: &Ui, labels: &[&str], width: f32) -> usize {
-    let density = Density::of(ui.ctx());
     let mut rows = 1;
     let mut used = 0.0;
     for label in labels {
         let text = galley(ui, *label, Role::Body, Token::Text, f32::INFINITY)
             .size()
             .x;
-        let part = density
-            .least(Vec2::new(text + space::S10 * 2.0, density.row()))
-            .x;
+        let part = least(Vec2::new(text + space::S10 * 2.0, ROW)).x;
         if used > 0.0 && used + part > width {
             rows += 1;
             used = 0.0;
@@ -303,10 +296,10 @@ fn least_inner(ui: &Ui, block: &Block, dense: bool) -> f32 {
             }
             // A dense block may show its shapes as one button that steps
             // through them.
-            ParamKind::Choice(_) if has_icons(desc) && dense => icon_width(ui),
+            ParamKind::Choice(_) if has_icons(desc) && dense => ICON_WIDTH,
             ParamKind::Choice(labels) if has_icons(desc) => {
                 #[allow(clippy::cast_precision_loss, reason = "a few icons")]
-                let width = icon_width(ui) * labels.len() as f32;
+                let width = ICON_WIDTH * labels.len() as f32;
                 width
             }
             // A choice wraps its parts, so its widest part is its least.
@@ -327,15 +320,13 @@ fn least_inner(ui: &Ui, block: &Block, dense: bool) -> f32 {
 const SWITCH: &str = "In";
 
 /// The height of the title row of a block.
-fn title_height(ui: &Ui) -> f32 {
-    Density::of(ui.ctx()).row()
-}
+const TITLE_HEIGHT: f32 = ROW;
 
 /// The value boxes of `block` in a block `inner` wide: the columns, and
 /// the height of the block's cells.
 fn cells_shape(ui: &Ui, block: &Block, inner: f32, dense: bool) -> (usize, f32) {
     let room = inner - side_meter(ui, block, inner, dense);
-    let row = Density::of(ui.ctx()).row();
+    let row = ROW;
     let values: Vec<&&ParamDesc> = (block.cells.iter())
         .filter(|desc| desc.kind == ParamKind::Continuous)
         .collect();
@@ -380,11 +371,7 @@ fn cells_shape(ui: &Ui, block: &Block, inner: f32, dense: bool) -> (usize, f32) 
     }
     let rows = values.len().div_ceil(columns);
     for _ in 0..rows {
-        add(if dense {
-            value_box::stacked_height(ui.ctx())
-        } else {
-            value_box::height(ui.ctx())
-        });
+        add(value_box::HEIGHT);
     }
     (columns, height)
 }
@@ -411,7 +398,7 @@ fn bar_in_title(ui: &Ui, block: &Block, inner: f32) -> Option<bool> {
 /// The height of `block` in a block `width` wide.
 fn block_height(ui: &Ui, block: &Block, width: f32, dense: bool) -> f32 {
     let (_, cells) = cells_shape(ui, block, width - GAP * 2.0, dense);
-    GAP + title_height(ui) + CELL_GAP + cells + GAP
+    GAP + TITLE_HEIGHT + CELL_GAP + cells + GAP
 }
 
 /// The places of `blocks` in `width`: as many in a row as fit at their
@@ -430,11 +417,10 @@ pub(super) fn layout(ui: &Ui, blocks: &[Block], width: f32, most: f32) -> Arc<La
         }
     }
     let shape = hasher.finish();
-    let density = Density::of(ui.ctx()) == Density::Touch;
-    let key = (shape, width.to_bits(), most.to_bits(), density);
+    let key = (shape, width.to_bits(), most.to_bits());
     let id = Id::new(("fx-blocks-layout", shape));
     if let Some((_, kept)) = ui
-        .data(|data| data.get_temp::<((u64, u32, u32, bool), Arc<Layout>)>(id))
+        .data(|data| data.get_temp::<((u64, u32, u32), Arc<Layout>)>(id))
         .filter(|(at, _)| *at == key)
     {
         return kept;
@@ -632,7 +618,7 @@ pub(super) fn show(
         };
         painter.rect_stroke(rect, radius::CONTROL, border, StrokeKind::Inside);
         let inner = rect.shrink(GAP);
-        let title_row = Rect::from_min_size(inner.min, Vec2::new(inner.width(), title_height(ui)));
+        let title_row = Rect::from_min_size(inner.min, Vec2::new(inner.width(), TITLE_HEIGHT));
         let out = block.switch.is_some_and(|(desc, switch)| {
             let on = value_of(controls.values, desc) >= 0.5;
             match switch {
@@ -733,7 +719,7 @@ fn switch_ui(
     // Named after the parameter for screen readers, not its words.
     let state = if lit { "in" } else { "out" };
     let switch = toggle_at(ui, rect, id, words, controls.editable, lit, Token::Success)
-        .on_hover_text(format!("{}: the band is {state}", desc.name));
+        .hint(format!("{}: the band is {state}", desc.name));
     switch.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Checkbox, controls.editable, on, desc.name)
     });
@@ -819,7 +805,7 @@ fn change_bar(ui: &Ui, cx: &Cx<'_>, fx: &FxInstance, meter: u16, rect: Rect, col
         Id::new(("fx-block-change", fx.id, meter)),
         Sense::hover(),
     )
-    .on_hover_text("Gain change now, in dB: a cut is down or left, a boost up or right");
+    .hint("Gain change now, in dB: a cut is down or left, a boost up or right");
 }
 
 /// The controls of `block` in `rect`: the choices and switches across,
@@ -837,7 +823,7 @@ fn cells_ui(
 ) {
     let fx = controls.fx;
     let colour = block.colour.unwrap_or(Token::Accent.color());
-    let row = Density::of(ui.ctx()).row();
+    let row = ROW;
     let mut y = rect.top();
     for desc in &block.cells {
         let target = ParamRef::Fx(fx.id, desc.id);
@@ -847,7 +833,7 @@ fn cells_ui(
                 let line =
                     Rect::from_min_size(Pos2::new(rect.left(), y), Vec2::new(rect.width(), row));
                 #[allow(clippy::cast_precision_loss, reason = "a few icons")]
-                let fits = icon_width(ui) * labels.len() as f32 <= line.width() + space::S2;
+                let fits = ICON_WIDTH * labels.len() as f32 <= line.width() + space::S2;
                 let picked = if fits {
                     icons(ui, controls, desc, labels, line, colour)
                 } else {
@@ -887,8 +873,8 @@ fn cells_ui(
                 let current = labels.get(index).copied().unwrap_or_default();
                 let token = if acting { Token::Text } else { Token::Dim };
                 let id = Id::new(("fx-block-picker", fx.id, desc.id));
-                let field = picker_at(ui, place, id, current, token, controls.editable)
-                    .on_hover_text(desc.name);
+                let field =
+                    picker_at(ui, place, id, current, token, controls.editable).hint(desc.name);
                 let mut picked = None;
                 if controls.editable {
                     egui::Popup::menu(&field).show(|ui| {
@@ -952,9 +938,9 @@ fn cells_ui(
                     );
                 }
                 let switch = if acting {
-                    switch.on_hover_text(desc.name)
+                    switch.hint(desc.name)
                 } else {
-                    switch.on_hover_text(format!(
+                    switch.hint(format!(
                         "{}: off now; it acts when its mode uses it",
                         desc.name
                     ))
@@ -979,11 +965,7 @@ fn cells_ui(
     let columns = *columns;
     #[allow(clippy::cast_precision_loss, reason = "a few columns")]
     let width = (rect.width() - CELL_GAP * (columns - 1) as f32) / columns as f32;
-    let height = if dense {
-        value_box::stacked_height(ui.ctx())
-    } else {
-        value_box::height(ui.ctx())
-    };
+    let height = value_box::HEIGHT;
     let values = block
         .cells
         .iter()
@@ -1018,23 +1000,21 @@ fn cells_ui(
             if let Some(part) = block.part {
                 select_part(ui, fx.id, part);
             }
-            if Density::of(ui.ctx()) == Density::Touch {
-                super::touch(
-                    ui,
-                    fx.id,
-                    super::Touched {
-                        param: desc.id,
-                        face: None,
-                    },
-                );
-            }
+            super::touch(
+                ui,
+                fx.id,
+                super::Touched {
+                    param: desc.id,
+                    face: None,
+                },
+            );
         }
     }
 }
 
 /// The columns of the value boxes of `block` in cells `width` wide, and
-/// each box's fitted name: measured once and kept while the block, its
-/// width and the density stay.
+/// each box's fitted name: measured once and kept while the block and its
+/// width stay.
 fn cells_names(
     ui: &Ui,
     fx: FxId,
@@ -1042,10 +1022,9 @@ fn cells_names(
     (width, dense): (f32, bool),
 ) -> Arc<(usize, Vec<Cow<'static, str>>)> {
     type Kept = (u64, Arc<(usize, Vec<Cow<'static, str>>)>);
-    let density = Density::of(ui.ctx());
     let mut hasher = std::hash::DefaultHasher::new();
     width.to_bits().hash(&mut hasher);
-    (dense, density == Density::Touch).hash(&mut hasher);
+    dense.hash(&mut hasher);
     let key = hasher.finish();
     // One entry for each block, whatever its width: the width is in the
     // key it keeps, so a resize replaces the entry.
@@ -1092,7 +1071,7 @@ fn icons(
         reason = "a choice index"
     )]
     let index = value_of(controls.values, desc).round().max(0.0) as usize;
-    let width = icon_width(ui);
+    let width = ICON_WIDTH;
     let mut picked = None;
     for (at, label) in labels.iter().enumerate() {
         #[allow(clippy::cast_precision_loss, reason = "a few icons")]
@@ -1135,7 +1114,7 @@ fn icons(
         }
         focus_outline(ui, &response, place);
         let spoken = format!("{}: {label}", desc.name);
-        let response = response.on_hover_text(&spoken);
+        let response = response.hint(&spoken);
         response.widget_info(|| {
             egui::WidgetInfo::selected(
                 egui::WidgetType::RadioButton,
@@ -1175,7 +1154,7 @@ fn shape_step(
         Sense::hover()
     };
     let response = ui.interact(
-        Density::of(ui.ctx()).hit(rect),
+        hit(rect),
         Id::new(("fx-icon-step", controls.fx.id, desc.id)),
         sense,
     );
@@ -1195,7 +1174,7 @@ fn shape_step(
     }
     focus_outline(ui, &response, rect);
     let spoken = format!("{}: {label}", desc.name);
-    let response = response.on_hover_text(format!("{spoken} (a click steps to the next)"));
+    let response = response.hint(format!("{spoken} (a click steps to the next)"));
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, controls.editable, &spoken)
     });

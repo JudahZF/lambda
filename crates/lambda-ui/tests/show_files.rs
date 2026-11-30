@@ -3,7 +3,7 @@
 
 mod support;
 
-use lambda_ui::screens::setup::Section;
+use lambda_ui::screens::setup::{Page, Section};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -55,7 +55,7 @@ fn a_stored_show_exports_to_a_file_and_a_show_file_imports() {
     ui.open_setup(Section::Show);
     ui.click_text("Save");
     let name = fake.show().name;
-    // The library row of the stored show, not the Show card's title.
+    ui.open_page(Page::Library);
     ui.click_in_row("running", &name);
     ui.click_text("Export…");
     ui.frames(3);
@@ -89,7 +89,7 @@ fn a_stored_show_exports_to_a_file_and_a_show_file_imports() {
     files.0.borrow_mut().answer = Some(FileAnswer::Cancelled);
     ui.frames(2);
     assert_eq!(ui.app.view_mut().setup.section, Section::Audio);
-    ui.open_setup(Section::Show);
+    ui.open_page(Page::Library);
     assert_eq!(fake.library().len(), 1);
 
     let mut other = demo_show();

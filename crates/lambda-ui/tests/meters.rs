@@ -7,7 +7,7 @@
 
 mod support;
 
-use egui::{Pos2, RawInput, Rect, Shape, Vec2};
+use egui::{Pos2, RawInput, Rect, Shape};
 use lambda_model::{
     Channel, ChannelId, IoChannel, OutputPatch, OutputSource, Show, Strip, StripRef, Width,
 };
@@ -52,7 +52,7 @@ fn strip(strip: StripRef, input: f32, post: f32) -> StripMeters {
 fn frame_shapes(ui: &mut Harness) -> Vec<Shape> {
     ui.time += 1.0 / 60.0;
     let input = RawInput {
-        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 920.0))),
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, ui.size)),
         time: Some(ui.time),
         ..RawInput::default()
     };
@@ -256,8 +256,8 @@ fn cue_column_shows_the_cue_meter() {
         let painted = ui.open(Screen::Mixer);
         let clear = find(&painted, "Clear solo");
         let column = Rect::from_min_max(
-            Pos2::new(clear.center().x - 56.0, clear.bottom()),
-            Pos2::new(clear.center().x + 56.0, 920.0),
+            Pos2::new(clear.center().x - 66.0, clear.bottom()),
+            Pos2::new(clear.center().x + 66.0, 1000.0),
         );
         fake.send_meters(MeterFrame {
             cue: vec![-6.0, -6.0],

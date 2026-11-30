@@ -26,32 +26,22 @@ fn main() {
     use lambda_ui::{Connector, LambdaApp, Screen};
     use wasm_bindgen::JsCast;
 
-    /// The UI in the browser's frame loop, and the touch mode, the display
-    /// scale and the personal mix's groups (as text) that the browser keeps.
-    struct WebApp(
-        LambdaApp,
-        lambda_ui::TouchMode,
-        lambda_ui::DisplayScale,
-        String,
-    );
+    /// The UI in the browser's frame loop, and the display scale and the
+    /// personal mix's groups (as text) that the browser keeps.
+    struct WebApp(LambdaApp, lambda_ui::DisplayScale, String);
 
     impl eframe::App for WebApp {
         fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
             self.0.frame(ui);
-            let mode = self.0.touch_mode();
-            if mode != self.1 {
-                self.1 = mode;
-                store::save_touch(mode);
-            }
             let scale = self.0.display_scale();
-            if scale != self.2 {
-                self.2 = scale;
+            if scale != self.1 {
+                self.1 = scale;
                 store::save_scale(scale);
             }
             let groups = groups_text(self.0.send_groups());
-            if groups != self.3 {
+            if groups != self.2 {
                 store::save_groups(&groups);
-                self.3 = groups;
+                self.2 = groups;
             }
         }
     }
@@ -60,9 +50,6 @@ fn main() {
         return;
     };
     let host = window.location().host().unwrap_or_default();
-    // A tablet or a phone starts in touch sizes, before its first touch.
-    let touch_device = window.navigator().max_touch_points() > 0;
-    let touch = store::load_touch().unwrap_or_default();
     let scale = store::load_scale().unwrap_or_default();
     let groups = store::load_groups();
     let Some(canvas) = window
@@ -91,16 +78,16 @@ fn main() {
                         .with_connector(Box::new(connector))
                         .with_files(Box::new(files::WebFiles::new(creation.egui_ctx.clone())));
                     let view = app.view_mut();
-                    view.touch = touch;
                     view.scale = scale;
-                    view.touched = touch_device;
+                    // A browser on a touch device brings its own keyboard.
+                    view.keyboard = false;
                     view.personal.groups = groups_from_text(&groups);
                     if !paired {
                         view.screen = Screen::Connect;
                     }
                     view.connect.address.clone_from(&host);
                     view.connect.current = Some(host);
-                    Ok(Box::new(WebApp(app, touch, scale, groups)))
+                    Ok(Box::new(WebApp(app, scale, groups)))
                 }),
             )
             .await;

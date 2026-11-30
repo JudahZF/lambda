@@ -24,8 +24,7 @@
 //! polarity and delay, where its pre-fader sends are taken, follow pan
 //! (stereo), and lists its sources: the strips that send to it, each with
 //! its send. [`View::insert`](crate::app::View::insert) selects the block:
-//! `None` is the input. On a phone the card and the mix column stack under
-//! the blocks.
+//! `None` is the input.
 
 use egui::{Align2, Id, Pos2, Rect, Sense, Ui, UiBuilder, Vec2};
 use lambda_model::{
@@ -44,49 +43,42 @@ use crate::screens::strip::{
     rail_colour, reduction, rejected, safe_mark, verb_target, width_name,
 };
 use crate::screens::{fx, inserts, plugin, preamp};
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
     ButtonKind, ChipTone, button, card, chip, chip_width, choice, dashed_rect, galley, note,
     paint_state, paint_text, segmented, slider, text, text_field, toggle, toggle_at, two_step,
     vertical_meter,
 };
-use crate::theme::{DOT, Density, HAIRLINE, LINE, ROW, Role, Token, radius, shadow, space};
+use crate::theme::{CONTROL, DOT, HAIRLINE, LINE, ROW, Role, Token, least, radius, shadow, space};
 
 /// The width of the mix column at the right.
 const MIX: f32 = 150.0;
 /// The width of the mix column on a page narrower than [`WIDE_PAGE`] (a
 /// tablet), so the card keeps its room.
-const NARROW_SIDE: f32 = 112.0;
+const NARROW_SIDE: f32 = 132.0;
 /// From this page width the mix column is [`MIX`] wide.
 const WIDE_PAGE: f32 = 1200.0;
 /// From this page width the pinned main strip's column shows beside the
 /// mix column ([`pinned_column`]); narrower, the card keeps the room.
 const PINNED_PAGE: f32 = 1440.0;
 /// The height of a block.
-const BLOCK: f32 = 80.0;
+const BLOCK: f32 = 112.0;
 /// Under this height an insert block is compact: two rows.
-const FULL_BLOCK: f32 = 72.0;
-/// The least height of an insert block with an FX in the column.
-const LEAST_BLOCK: f32 = 52.0;
-/// The height of an empty insert in the column, with a mouse.
-const THIN_BLOCK: f32 = 30.0;
-/// The least height of the input block in the column.
-const INPUT_BLOCK: f32 = 60.0;
+const FULL_BLOCK: f32 = 100.0;
+/// The least height of an insert block with an FX in the column: its menu
+/// button and its IN button, each a row high, one over the other.
+const LEAST_BLOCK: f32 = 100.0;
+/// The least height of the input block in the column: its three rows and
+/// its meter.
+const INPUT_BLOCK: f32 = 104.0;
 /// Under this page height the blocks stand in a column, so an effect
 /// editor keeps its room and does not scroll.
-const TALL_PAGE: f32 = 900.0;
+const TALL_PAGE: f32 = 1200.0;
 /// The least width of an insert block in one row; narrower, they take two
 /// rows.
-const MIN_BLOCK: f32 = 72.0;
+const MIN_BLOCK: f32 = 100.0;
 /// The widest an insert block gets when few show.
-const MAX_BLOCK: f32 = 180.0;
-/// The least page width with the mix column beside the chain and the
-/// card; under it the page stacks ([`page`]).
-const STACK_UNDER: f32 = 744.0;
-/// The height of a stacked page, and of its mix column.
-const STACKED_HEIGHT: f32 = 1280.0;
-const STACKED_MIX: f32 = 520.0;
-/// The stacked page's height while an insert card is open.
-const STACKED_FX_HEIGHT: f32 = 1960.0;
+const MAX_BLOCK: f32 = 220.0;
 /// The gap between the popout and its block, where the caret is.
 const CARET: f32 = 8.0;
 /// The narrowest inside of an insert block that draws the small curve.
@@ -176,38 +168,16 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
         .and_then(|index| *show.strip(strip).ok()?.inserts().get(usize::from(index))?)
         .filter(|id| show.fx(*id).is_ok_and(|fx| fx.kind == FxKind::Plugin));
     plugin::follow_card(cx, card);
-    // Narrower than the two columns and a card between them (a phone): the
-    // page stacks the blocks, the card and the mix column, and scrolls.
-    if area.width() >= STACK_UNDER {
-        let pinned = (area.width() >= PINNED_PAGE)
-            .then(|| pinned_strip(show, cx, strip))
-            .flatten();
-        page(ui, cx, show, strip, pinned, area, false);
-        return;
-    }
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
-    egui::ScrollArea::vertical()
-        .id_salt("strip-page")
-        .auto_shrink(false)
-        .show(&mut child, |ui| {
-            // An open insert page takes its whole height, so an effect's
-            // controls do not scroll inside the page's scroll.
-            let height = if cx.view.insert.is_some() {
-                STACKED_FX_HEIGHT
-            } else {
-                STACKED_HEIGHT
-            };
-            let size = Vec2::new(ui.available_width(), height);
-            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-            page(ui, cx, show, strip, None, rect, true);
-        });
+    let pinned = (area.width() >= PINNED_PAGE)
+        .then(|| pinned_strip(show, cx, strip))
+        .flatten();
+    page(ui, cx, show, strip, pinned, area);
 }
 
 /// The strip page in `area`: the header, then the row of blocks across the
 /// top, the mix column ([`mix_column`]) and the `pinned` main strip's
 /// column ([`pinned_column`]) at the right, and the open card under the
-/// blocks, with a caret up at its block. When `stacked` (a phone), the
-/// card is under the blocks and the mix column under the card.
+/// blocks, with a caret up at its block.
 fn page(
     ui: &mut Ui,
     cx: &mut Cx<'_>,
@@ -215,9 +185,8 @@ fn page(
     strip: StripRef,
     pinned: Option<StripRef>,
     area: Rect,
-    stacked: bool,
 ) {
-    let height = crate::theme::Density::of(ui.ctx()).control();
+    let height = CONTROL;
     let header = Rect::from_min_size(area.min, Vec2::new(area.width(), height));
     header_row(ui, cx, show, strip, header);
     let top = reasons(
@@ -229,17 +198,6 @@ fn page(
         area.width(),
     );
     let below = Rect::from_min_max(Pos2::new(area.left(), top), area.max);
-    if stacked {
-        let mix = below.with_min_y(area.bottom() - STACKED_MIX);
-        let (selected, bottom) = blocks(ui, cx, show, strip, (below, Flow::Row));
-        let card = Rect::from_min_max(
-            Pos2::new(below.left(), bottom + CARET + space::S4),
-            Pos2::new(below.right(), mix.top() - space::S12),
-        );
-        popout(ui, cx, show, strip, card, Caret::Up(selected.center().x));
-        mix_column(ui, cx, show, strip, mix);
-        return;
-    }
     // As on the Avantis and SQ processing screens: the signal chain is one
     // row of blocks across the top, and the open block's card is under it.
     // The mix column (and the pinned main strip's) keeps the whole height
@@ -323,16 +281,15 @@ fn pinned_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, pinned: StripRef, re
             .max_rect(inner)
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
-    body.spacing_mut().item_spacing = Vec2::new(space::S4, space::S6);
+    body.spacing_mut().item_spacing = Vec2::splat(space::S4);
     let name = format!("{} {}", strip_label(show, pinned), view.name);
     text(&mut body, &name, Role::Body, Token::Text);
     let place = crate::screens::strip::MixPlace {
         card: rect,
         inner,
         id,
-        mixer: false,
     };
-    crate::screens::strip::mix_part(&mut body, cx, show, &view, &place, false);
+    crate::screens::strip::mix_part(&mut body, cx, show, &view, &place);
 }
 
 /// How the blocks stand: in rows across the top, or in one column at the
@@ -378,7 +335,7 @@ fn mix_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, rect: 
             .max_rect(inner)
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
-    body.spacing_mut().item_spacing = Vec2::new(space::S4, space::S6);
+    body.spacing_mut().item_spacing = Vec2::splat(space::S4);
     let name = cx
         .view
         .mix
@@ -388,7 +345,7 @@ fn mix_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, rect: 
             |mix| format!("Mix · {}", mix.name()),
         );
     let head = crate::theme::widgets::picker(&mut body, &name, Token::Text, inner.width())
-        .on_hover_text("The mix that this column shows: pick another");
+        .hint("The mix that this column shows: pick another");
     if head.clicked() {
         cx.view.overlay = Some((
             Overlay::MixPicker(strip),
@@ -399,9 +356,8 @@ fn mix_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, rect: 
         card: rect,
         inner,
         id,
-        mixer: false,
     };
-    crate::screens::strip::mix_part(&mut body, cx, show, &view, &place, false);
+    crate::screens::strip::mix_part(&mut body, cx, show, &view, &place);
 }
 
 /// The kind of a strip in words: `Channel, mono`.
@@ -499,22 +455,20 @@ fn header_actions(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, re
             ),
         ));
     }
-    if rect.width() >= NARROW_HEADER {
-        let library = button(&mut actions, "Library…", ButtonKind::Outline, cx.online)
-            .on_hover_text("Strip presets: recall or save this strip's processing");
-        if library.clicked() {
-            let pos = Pos2::new(
-                library.rect.right() - 340.0,
-                library.rect.bottom() + space::S6,
-            );
-            let overlay = Overlay::StripLibrary(strip);
-            let filter = lambda_protocol::PresetFilter::Strip;
-            crate::screens::library::open(cx.view, overlay, pos, filter, None, None);
-        }
+    let library = button(&mut actions, "Library…", ButtonKind::Outline, cx.online)
+        .hint("Strip presets: recall or save this strip's processing");
+    if library.clicked() {
+        let pos = Pos2::new(
+            library.rect.right() - 340.0,
+            library.rect.bottom() + space::S6,
+        );
+        let overlay = Overlay::StripLibrary(strip);
+        let filter = lambda_protocol::PresetFilter::Strip;
+        crate::screens::library::open(cx.view, overlay, pos, filter, None, None);
     }
     let next = neighbour(show, strip, 1);
     if button(&mut actions, "›", ButtonKind::Outline, next.is_some())
-        .on_hover_text("Next strip")
+        .hint("Next strip")
         .clicked()
         && let Some(next) = next
     {
@@ -522,7 +476,7 @@ fn header_actions(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, re
     }
     let previous = neighbour(show, strip, -1);
     if button(&mut actions, "‹", ButtonKind::Outline, previous.is_some())
-        .on_hover_text("Previous strip")
+        .hint("Previous strip")
         .clicked()
         && let Some(previous) = previous
     {
@@ -530,10 +484,6 @@ fn header_actions(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, re
     }
     actions.min_rect().left()
 }
-
-/// Below this width the header leaves out Library… (Strip settings holds
-/// it), so the name keeps its room on a phone.
-const NARROW_HEADER: f32 = 600.0;
 
 /// The strip's name in the header. A click edits it in place: Enter
 /// renames the strip, Esc or a click elsewhere cancels. With a verb armed,
@@ -555,10 +505,12 @@ fn header_name(row: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, name
         }
         return;
     }
-    let words = galley(row, name, Role::Wordmark, Token::Text, 360.0);
+    // The name takes what the actions leave, at most 360 px; a longer
+    // one ends in "…".
+    let room = (row.available_width() - space::S4 * 2.0).clamp(0.0, 360.0);
+    let words = galley(row, name, Role::Wordmark, Token::Text, room);
     let size = words.size() + Vec2::new(space::S4 * 2.0, 0.0);
-    let density = crate::theme::Density::of(row.ctx());
-    let size = density.least(Vec2::new(size.x, density.control()));
+    let size = least(Vec2::new(size.x, CONTROL));
     let (rect, response) = row.allocate_exact_size(size, Sense::click());
     if response.hovered() && cx.view.verb.is_none() {
         row.painter().rect_stroke(
@@ -587,7 +539,7 @@ fn header_name(row: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, name
     ) {
         return;
     }
-    if response.on_hover_text("Rename").clicked() && cx.online {
+    if response.hint("Rename").clicked() && cx.online {
         cx.view.title_edit = Some(name.to_owned());
     }
 }
@@ -641,16 +593,14 @@ fn blocks(
     let Ok(view) = show.strip(strip) else {
         return (rect, rect.top());
     };
-    // The blocks: every insert position with a mouse; in touch mode the
-    // used ones, the first free one and the selected one, as the mixer
-    // folds its slots, so the FX page beside them keeps its room.
+    // The blocks: the used insert positions, the first free one and the
+    // selected one, as the mixer folds its slots, so the FX page beside
+    // them keeps its room.
     let first_empty = view.inserts().iter().position(Option::is_none);
-    let touch = crate::theme::Density::of(ui.ctx()) == crate::theme::Density::Touch;
     let shown: Vec<u8> = (0u8..)
         .zip(view.inserts())
         .filter(|(index, position)| {
-            !touch
-                || position.is_some()
+            position.is_some()
                 || first_empty == Some(usize::from(*index))
                 || cx.view.insert == Some(*index)
         })
@@ -662,7 +612,7 @@ fn blocks(
             let empty: Vec<bool> = (shown.iter())
                 .map(|index| view.inserts()[usize::from(*index)].is_none())
                 .collect();
-            column_rects(ui, rect, &empty)
+            column_rects(rect, &empty)
         }
     };
     let bottom = tiles.iter().map(Rect::bottom).fold(rect.top(), f32::max);
@@ -720,8 +670,7 @@ fn blocks(
     (caret, bottom)
 }
 
-/// The places of `count` blocks in rows across the top of `rect` (a
-/// phone): one row, or two when a block would be narrower than
+/// The places of `count` blocks in rows across the top of `rect`: one row, or two when a block would be narrower than
 /// [`MIN_BLOCK`] (the input and the first half, then the rest), so every
 /// name stays readable. A block is never wider than [`MAX_BLOCK`].
 fn grid_rects(rect: Rect, count: usize) -> Vec<Rect> {
@@ -759,19 +708,12 @@ fn grid_rects(rect: Rect, count: usize) -> Vec<Rect> {
 /// thin row). The blocks with an FX share the height that is left, from
 /// [`BLOCK`] down to [`LEAST_BLOCK`] (a compact block, [`insert_block`]);
 /// the input block keeps the height of its three rows.
-fn column_rects(ui: &Ui, rect: Rect, empty: &[bool]) -> Vec<Rect> {
-    let density = Density::of(ui.ctx());
-    let thin = density.row().max(THIN_BLOCK);
-    let least = match density {
-        Density::Mouse => LEAST_BLOCK,
-        Density::Touch => LEAST_BLOCK + space::S8,
-    };
-    // In touch mode the gap keeps the touch areas of IN and of the menu
-    // button of the next block apart.
-    let gap = match density {
-        Density::Mouse => space::S2,
-        Density::Touch => space::S10,
-    };
+fn column_rects(rect: Rect, empty: &[bool]) -> Vec<Rect> {
+    let thin = ROW;
+    let least = LEAST_BLOCK + space::S8;
+    // The gap keeps the finger areas of IN and of the menu button of the
+    // next block apart.
+    let gap = space::S10;
     #[allow(clippy::cast_precision_loss, reason = "at most nine blocks")]
     let (used, thin_count, gaps) = (
         empty.iter().filter(|empty| !**empty).count() as f32,
@@ -921,7 +863,7 @@ fn input_block(ui: &Ui, cx: &Cx<'_>, show: &Show, strip: StripRef, rect: Rect) -
 }
 
 /// The width of a block's IN button.
-const IN_WIDTH: f32 = 28.0;
+const IN_WIDTH: f32 = 32.0;
 
 /// How an insert block draws: its state, whether it is the selected
 /// block, whether it is the first empty position (which says "+ Add FX"),
@@ -1046,14 +988,14 @@ fn insert_block(
     }
     match (state, instance) {
         (SlotState::NotRunning, Some(fx)) => match cx.mirror.show() {
-            Some(show) => response.on_hover_text(placeholder_text(show, fx)),
+            Some(show) => response.hint(placeholder_text(show, fx)),
             None => response,
         },
         (SlotState::NoRuntime | SlotState::Fallback, Some(fx)) => {
             no_runtime_hover(cx, response, fx.id)
         }
         (SlotState::Disabled, Some(_)) => {
-            response.on_hover_text("Disabled: it uses no DSP and adds no latency")
+            response.hint("Disabled: it uses no DSP and adds no latency")
         }
         _ => response,
     }
@@ -1146,7 +1088,7 @@ fn block_buttons(
             !fx.bypass,
             Token::Text,
         );
-        if button.on_hover_text(hint).clicked() {
+        if button.hint(hint).clicked() {
             cx.set(ParamRef::FxBypass(fx.id), ParamValue::Switch(!fx.bypass));
         }
     }
@@ -1154,7 +1096,7 @@ fn block_buttons(
         let open = matches!(cx.view.overlay, Some((Overlay::SlotMenu(at), _)) if at == slot);
         let at = menu_rect(rect);
         let menu = toggle_at(ui, at, id.with("menu"), "…", true, open, Token::Accent);
-        if menu.on_hover_text("Insert menu").clicked() {
+        if menu.hint("Insert menu").clicked() {
             inserts::open_menu(cx, slot, at.left_bottom());
         }
     }
@@ -1438,16 +1380,11 @@ fn popout(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, rect: Rect
             .max_rect(inner)
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
-    // A finger has no wheel: in touch the bar says that more is below.
-    let bar = if Density::of(ui.ctx()) == Density::Touch {
-        egui::scroll_area::ScrollBarVisibility::AlwaysVisible
-    } else {
-        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
-    };
+    // A finger has no wheel: the bar says that more is below.
     egui::ScrollArea::vertical()
         .id_salt(("popout-scroll", strip))
         .auto_shrink(false)
-        .scroll_bar_visibility(bar)
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
         .show(&mut body, |ui| {
             let Ok(view) = show.strip(strip) else { return };
             match cx.view.insert {
@@ -1610,8 +1547,6 @@ const ZONE: f32 = 260.0;
 const WIDE_ZONE: f32 = 440.0;
 /// The width of the meter zone of a channel's input card.
 const METERS: f32 = 120.0;
-/// The size of the dial of a knob on the input card.
-const DIAL: f32 = 46.0;
 
 /// A zone of a channel's input card, `width` wide: a hairline frame with
 /// `title` over its contents.
@@ -1669,8 +1604,8 @@ fn source_row(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, channel: &lambda_model:
     });
 }
 
-/// The digital input of a channel: trim and alignment delay (knobs with a
-/// mouse, sliders in touch mode), polarity, the delay unit and a stereo
+/// The digital input of a channel: trim and alignment delay (sliders),
+/// polarity, the delay unit and a stereo
 /// channel's stereo mode and width.
 fn input_controls(
     ui: &mut Ui,
@@ -1697,30 +1632,11 @@ fn input_controls(
             ChannelParam::Align,
         ),
     ];
-    if Density::of(ui.ctx()) == Density::Mouse {
-        ui.horizontal(|ui| {
-            for (name, full, value, scale, target) in controls {
-                if let Some(value) = dial(
-                    ui,
-                    id.with(name),
-                    (name, full),
-                    (value, 0.0),
-                    scale,
-                    cx.online,
-                ) {
-                    cx.set(param(target), ParamValue::Number(value));
-                }
-            }
-        });
-        ui.add_space(space::S10);
-    } else {
-        for (_, full, value, scale, target) in controls {
-            if let Some(value) = slider(ui, id.with(full), full, value, scale, 0.0, cx.online, None)
-            {
-                cx.set(param(target), ParamValue::Number(value));
-            }
-            ui.add_space(space::S8);
+    for (_, full, value, scale, target) in controls {
+        if let Some(value) = slider(ui, id.with(full), full, value, scale, 0.0, cx.online, None) {
+            cx.set(param(target), ParamValue::Number(value));
         }
+        ui.add_space(space::S8);
     }
     row(ui, "Polarity", |ui| {
         let sides: &[(&str, usize, ChannelParam)] = match channel.width {
@@ -1741,90 +1657,6 @@ fn input_controls(
     if channel.width == Width::Stereo {
         stereo_image(ui, cx, channel, id);
     }
-}
-
-/// A knob of the input card with its reading under it and its name under
-/// that, and an accent arc from the start of its sweep (or from 0 on a
-/// scale across 0) to its value. Returns the new value while the operator
-/// moves it; a reset goes to `reset`.
-fn dial(
-    ui: &mut Ui,
-    id: Id,
-    (name, full): (&str, &str),
-    (value, reset): (f32, f32),
-    scale: Scale,
-    enabled: bool,
-) -> Option<f32> {
-    use crate::theme::hardware::{KnobLook, KnobShape, START, SWEEP};
-    const LOOK: KnobLook = KnobLook {
-        body: Token::SegmentOff.color(),
-        cap: Token::HoverFill.color(),
-        pointer: Token::Text.color(),
-        shape: KnobShape::Round,
-    };
-    let width = DIAL + space::S24;
-    let size = Vec2::new(width, DIAL + space::S6 + ROW + LINE);
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    let dial = Rect::from_center_size(
-        Pos2::new(rect.center().x, rect.top() + DIAL / 2.0),
-        Vec2::splat(DIAL - space::S8),
-    );
-    let reading = Rect::from_min_size(
-        Pos2::new(rect.left(), dial.bottom() + space::S6 + space::S4),
-        Vec2::new(width, ROW - space::S4),
-    );
-    // The track of the sweep, then the value's part of it.
-    let arc = |from: f32, to: f32, token: Token| {
-        let steps = 32u8;
-        let points: Vec<Pos2> = (0..=steps)
-            .map(|step| {
-                let place = from + (to - from) * f32::from(step) / f32::from(steps);
-                dial.center() + Vec2::angled(START + SWEEP * place) * (DIAL / 2.0)
-            })
-            .collect();
-        ui.painter().add(egui::Shape::line(
-            points,
-            egui::Stroke::new(3.0, token.color()),
-        ));
-    };
-    arc(0.0, 1.0, Token::Faint);
-    let place = scale.position(value);
-    // A bipolar scale (trim) lights from its centre.
-    let origin = if scale.min < 0.0 && scale.max > 0.0 {
-        scale.position(0.0)
-    } else {
-        0.0
-    };
-    if (place - origin).abs() > f32::EPSILON {
-        let token = if enabled { Token::Accent } else { Token::Faint };
-        arc(origin.min(place), origin.max(place), token);
-    }
-    let knob = crate::theme::knob::Knob {
-        id,
-        pending: id,
-        name,
-        full,
-        value,
-        scale,
-        reset,
-        enabled,
-        steps: None,
-        words: None,
-        over: None,
-        active: true,
-        reversed: false,
-    };
-    let turned = crate::theme::knob::knob(ui, dial, reading, &knob, &LOOK);
-    paint_text(
-        ui,
-        Pos2::new(rect.center().x, rect.bottom() - LINE / 2.0),
-        Align2::CENTER_CENTER,
-        name,
-        Role::Label,
-        Token::Dim,
-        width,
-    );
-    turned.value
 }
 
 /// The preamp model of a channel (`spec/dsp/preamp_model.md`): the model,
@@ -1866,7 +1698,7 @@ fn preamp_model(ui: &mut Ui, cx: &mut Cx<'_>, channel: &lambda_model::Channel, i
 
 /// In and the controls of the preamp model whose parameter keys are
 /// `reads`: switches as toggles, choices as exclusive choices, values as
-/// knobs that reset to their defaults (sliders in touch mode). Pushes each
+/// sliders that reset to their defaults. Pushes each
 /// change to `changes`.
 fn model_controls(
     ui: &mut Ui,
@@ -1919,18 +1751,6 @@ fn model_controls(
     let knobs = read
         .into_iter()
         .filter(|desc| desc.kind == ParamKind::Continuous);
-    if Density::of(ui.ctx()) == Density::Mouse {
-        ui.horizontal_wrapped(|ui| {
-            for desc in knobs {
-                let place = id.with(("preamp", desc.id.0));
-                let (names, value) = ((desc.name, desc.name), (value(desc), desc.default));
-                if let Some(new) = dial(ui, place, names, value, Scale::fx(desc), enabled) {
-                    changes.push((desc, new));
-                }
-            }
-        });
-        return;
-    }
     for desc in knobs {
         let place = id.with(("preamp", desc.id.0));
         let (scale, reset) = (Scale::fx(desc), desc.default);
@@ -1997,7 +1817,7 @@ fn bus_profile(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus: BusId) {
         let picked = ui.scope(|ui| choice(ui, &labels, picked, cx.online));
         picked
             .response
-            .on_hover_text("The most sends that this bus can take");
+            .hint("The most sends that this bus can take");
         if let Some(index) = picked.inner {
             let profile = profiles[index];
             cx.transact(vec![Edit::SetBusProfile { bus, profile }]);
@@ -2177,7 +1997,7 @@ fn bus_input(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus_id: BusId) {
         let picked = ui.scope(|ui| choice(ui, &labels, picked, cx.online));
         picked
             .response
-            .on_hover_text("Where this bus takes its pre-fader sends on each strip");
+            .hint("Where this bus takes its pre-fader sends on each strip");
         if let Some(index) = picked.inner {
             let point = points[index];
             cx.transact(vec![Edit::SetPreFaderPoint { bus: bus_id, point }]);
@@ -2187,7 +2007,7 @@ fn bus_input(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus_id: BusId) {
         row(ui, "Post-fader sends", |ui| {
             let on = bus.follow_pan;
             if toggle(ui, "Follow pan", cx.online, on, Token::Text, None)
-                .on_hover_text("Post-fader sends arrive through each strip's own pan")
+                .hint("Post-fader sends arrive through each strip's own pan")
                 .clicked()
             {
                 cx.set(param(BusParam::FollowPan), ParamValue::Switch(!on));
@@ -2209,7 +2029,7 @@ fn bus_format(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus_id: BusId, bus: &la
     row(ui, "Format", |ui| {
         if !formats.contains(&bus.format) {
             toggle(ui, bus.format.name(), false, true, Token::Warn, None)
-                .on_hover_text("Not supported by this engine");
+                .hint("Not supported by this engine");
         }
         let labels: Vec<&str> = formats.iter().map(|format| format.name()).collect();
         let picked = formats.iter().position(|format| *format == bus.format);
@@ -2220,7 +2040,7 @@ fn bus_format(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus_id: BusId, bus: &la
             "A new plan: the bus fades out and back in"
         };
         let picked = ui.scope(|ui| choice(ui, &labels, picked, cx.online));
-        picked.response.on_hover_text(hint);
+        picked.response.hint(hint);
         if let Some(index) = picked.inner {
             let format = formats[index];
             cx.transact(vec![Edit::SetBusFormat {
@@ -2263,7 +2083,7 @@ fn bus_sources(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus: BusId) {
         let response = toggle(ui, "Mix", true, on, Token::Accent, None);
         if !verb_target(ui, cx, show, Target::Sends(mix), &response, radius::CONTROL)
             && response
-                .on_hover_text("Put the sends to this bus on the mixer's faders")
+                .hint("Put the sends to this bus on the mixer's faders")
                 .clicked()
         {
             cx.view.toggle_mix(mix);
@@ -2313,7 +2133,7 @@ pub(super) fn card_title<'a>(
 ) {
     let width = ui.available_width();
     let origin = ui.cursor().min;
-    let row = Rect::from_min_size(origin, Vec2::new(width, Density::of(ui.ctx()).row()));
+    let row = Rect::from_min_size(origin, Vec2::new(width, ROW));
     let mut right = ui.new_child(
         UiBuilder::new()
             .max_rect(row)
@@ -2362,7 +2182,7 @@ pub(super) fn card_title<'a>(
         });
         (right.ctx())
             .accesskit_node_builder(response.id, |node| node.set_description(warning.as_str()));
-        response.on_hover_text(warning);
+        response.hint(warning);
     }
     let left = row.with_max_x(right.min_rect().left() - space::S12);
     let mut row_ui = ui.new_child(
@@ -2383,7 +2203,7 @@ pub(super) fn card_title<'a>(
     if let Some(about) = &title.about {
         (row_ui.ctx())
             .accesskit_node_builder(response.id, |node| node.set_description(about.as_str()));
-        response.on_hover_text(about);
+        response.hint(about);
     }
     text(&mut row_ui, title.detail.as_str(), Role::Body, Token::Dim);
     row_ui.add_space(space::S8);
@@ -2432,7 +2252,7 @@ fn fx_page(
                 Token::Text,
             );
             if button(ui, "Enable", ButtonKind::Primary, cx.online)
-                .on_hover_text("The engine admits it again, or says why not")
+                .hint("The engine admits it again, or says why not")
                 .clicked()
             {
                 cx.transact(vec![Edit::SetFxDisabled {
@@ -2535,7 +2355,7 @@ fn send_controls(
         } else {
             Sense::hover()
         };
-        let size = Vec2::new(120.0, crate::theme::Density::of(ui.ctx()).row());
+        let size = Vec2::new(120.0, ROW);
         let (rect, response) = ui.allocate_exact_size(size, sense);
         let token = match (send.on, select.is_some() && response.hovered()) {
             (_, true) | (true, false) => Token::Text,
@@ -2551,7 +2371,7 @@ fn send_controls(
             rect.width(),
         );
         if let Some(select) = select
-            && response.on_hover_text("Select this strip").clicked()
+            && response.hint("Select this strip").clicked()
         {
             cx.view.select(select);
         }

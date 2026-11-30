@@ -19,6 +19,7 @@ use crate::app::{Cx, HostNotice, NoticeAction, NoticeLevel, Overlay};
 use crate::connect::ConnectError;
 use crate::mirror::{Notice, Rejection};
 use crate::screens::mixer;
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{action, dim_action, paint_text};
 use crate::theme::{HAIRLINE, LINE, Role, Token, radius, space};
 
@@ -1177,7 +1178,7 @@ fn subsystem_notices(report: &HostReport, show: Option<&Show>, notices: &mut Vec
                     Some(format!("{name} stopped: {why}."))
                 }
                 lambda_protocol::DriverState::Changed => Some(format!(
-                    "{name} changed on disk: turn it on again in Setup, Audio."
+                    "{name} changed on disk: turn it on again in Setup, Audio, Preamp drivers."
                 )),
                 _ => None,
             }
@@ -1186,7 +1187,7 @@ fn subsystem_notices(report: &HostReport, show: Option<&Show>, notices: &mut Vec
     if let Some(first) = driver_issues.first() {
         let extra = match driver_issues.len() - 1 {
             0 => String::new(),
-            n => format!(" (+{n} more in Setup, Audio)"),
+            n => format!(" (+{n} more in Setup, Audio, Preamp drivers)"),
         };
         notices.push(HostNotice {
             level: NoticeLevel::Warn,
@@ -1205,7 +1206,7 @@ fn subsystem_notices(report: &HostReport, show: Option<&Show>, notices: &mut Vec
         let last = first.last_error.as_deref().unwrap_or("unknown");
         let extra = match renderer_errors.len() - 1 {
             0 => String::new(),
-            n => format!(" (+{n} more in Setup, Control)"),
+            n => format!(" (+{n} more in Setup, Control, OSC)"),
         };
         notices.push(HostNotice {
             level: NoticeLevel::Warn,
@@ -1223,7 +1224,7 @@ fn vm_notice(vm: &lambda_protocol::VmReport) -> Option<HostNotice> {
             level: NoticeLevel::Fault,
             title: "Windows VM",
             message:
-                "The Windows VM failed. VM plug-ins pass dry audio until you restart it in Setup, Engine."
+                "The Windows VM failed. VM plug-ins pass dry audio until you restart it in Setup, Engine, Plug-ins."
                     .to_owned(),
             actions: Vec::new(),
         });
@@ -1430,7 +1431,7 @@ fn line(
         .galley(message_rect.min, galley, Token::Text.color());
     if elided {
         ui.interact(message_rect, ui.id().with("message"), Sense::hover())
-            .on_hover_text(message);
+            .hint(message);
     }
 }
 
@@ -1461,7 +1462,7 @@ pub fn fault_line(
     let mut other = None;
     line(ui, text.title, token, &text.line, |actions| {
         other = more(actions, others);
-        dismissed = action(actions, "Dismiss  Esc", true, false).clicked();
+        dismissed = action(actions, "Dismiss", true, false).clicked();
         if text.has_more() {
             let label = match text.details.len() - 1 {
                 0 => "Details".to_owned(),
@@ -1564,7 +1565,7 @@ pub fn compact_line(
             if hideable
                 && notice.level == NoticeLevel::Warn
                 && action(actions, "Hide", true, false)
-                    .on_hover_text("Put this warning away until its words change")
+                    .hint("Put this warning away until its words change")
                     .clicked()
             {
                 done = Some(Compact::Hide(key(notice)));
@@ -1613,7 +1614,7 @@ pub fn more(actions: &mut Ui, others: &[&HostNotice]) -> Option<NoticeAction> {
 fn list(actions: &mut Ui, label: &str, others: &[&HostNotice], show: bool) -> Option<Compact> {
     let mut done = None;
     let more = action(actions, label, true, false);
-    // No wider than the window, on a phone too.
+    // No wider than the window.
     let room = actions.ctx().content_rect().width() - space::S24 * 2.0;
     egui::Popup::menu(&more).show(|ui| {
         ui.set_max_width(room.min(420.0));

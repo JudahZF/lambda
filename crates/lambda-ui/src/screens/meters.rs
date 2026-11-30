@@ -27,13 +27,14 @@ use crate::meters::{Clips, MeterId, Peak};
 use crate::mirror::Mirror;
 use crate::screens::patch::{io_label, source_format, source_name};
 use crate::screens::strip::reduction;
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
     action, galley, paint_state, paint_text, reduction_bar, section, tabs, text, vertical_meter,
 };
-use crate::theme::{DOT, LINE, Role, Token, radius, space};
+use crate::theme::{DOT, LINE, Role, Token, hit, radius, space};
 
 /// The width of one meter cell.
-const CELL: f32 = 48.0;
+const CELL: f32 = 72.0;
 /// The height of a meter.
 const METER: f32 = 160.0;
 /// The gap between cells.
@@ -121,10 +122,10 @@ pub fn clip_latch(
             .x;
     let left = at.x - align.x().to_factor() * width;
     let rect = paint_state(ui, left, at.y, Token::Fault, CLIP, Token::Fault, width);
-    let area = crate::theme::Density::of(ui.ctx()).hit(rect.expand(space::S2));
+    let area = hit(rect.expand(space::S2));
     let response = ui.interact(area, id, Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, CLIP));
-    let response = response.on_hover_text("A peak reached full scale. Click to clear.");
+    let response = response.hint("A peak reached full scale. Click to clear.");
     if response.clicked() {
         cx.view.meters.clips.clear(meter, cx.now);
     }
@@ -271,8 +272,8 @@ fn sections(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
 /// Lays out `count` cells in rows that wrap to the width. Returns the
 /// rectangle of each, in order.
 fn cells(ui: &mut Ui, count: usize) -> impl Iterator<Item = Rect> + use<> {
-    // A wider card above (the loudness on a phone) widens the layout; the
-    // cells wrap at the screen's edge all the same.
+    // A wider card above widens the layout; the cells wrap at the screen's
+    // edge all the same.
     let edge = ui.clip_rect().right() - space::S16;
     let width = ui.available_width().min(edge - ui.cursor().left());
     #[allow(

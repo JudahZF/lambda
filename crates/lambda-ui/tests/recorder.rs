@@ -2,7 +2,6 @@
 
 mod support;
 
-use egui::Vec2;
 use lambda_protocol::{
     EngineMessage, FileKind, HostRequest, RecorderRequest, RecorderState, Recording, RecordingFile,
     SampleFormat,
@@ -12,9 +11,10 @@ use support::demo_show;
 use support::harness::Harness;
 
 /// Finding U9 (round 7): the track meters of a 64-track take wrap into rows
-/// on a phone, so the last eight (numbered 57) show in the window too.
+/// in the screen's column, so the last eight (numbered 57) show in the
+/// window too.
 #[test]
-fn the_track_meters_wrap_on_a_phone() {
+fn the_track_meters_wrap() {
     let fake = FakeLink::new(demo_show());
     fake.push(EngineMessage::Recorder(Box::new(RecorderState {
         tracks: 64,
@@ -29,13 +29,12 @@ fn the_track_meters_wrap_on_a_phone() {
         ..RecorderState::default()
     })));
     let mut ui = Harness::new(&fake);
-    ui.size = Vec2::new(390.0, 844.0);
     ui.frames(4);
     let painted = ui.open(Screen::Recorder);
     let last = (painted.iter()).find(|line| line.text == "57" && line.shown);
     assert!(
-        last.is_some_and(|line| line.rect.right() <= 390.0),
-        "track 57's meter shows on a phone"
+        last.is_some_and(|line| line.rect.right() <= ui.size.x),
+        "track 57's meter shows"
     );
 }
 

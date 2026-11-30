@@ -21,6 +21,7 @@ use crate::app::{Cx, Overlay};
 use crate::mirror::Mirror;
 use crate::scale::{Curve, DelayUnit, DelayView, Format, Scale};
 use crate::screens::patch::{active_backend, pick_starts, port_label, port_names};
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
     action, galley, inline_slider, list_row, note, popover_title, section, slider, state, toggle,
     toggle_at,
@@ -110,7 +111,7 @@ pub fn talk(ui: &Ui, cx: &mut Cx<'_>, show: &Show, rect: Rect) {
         talkback.on,
         Token::Warn,
     )
-    .on_hover_text(if !ready {
+    .hint(if !ready {
         "Pick an input and buses in Talkback…"
     } else if talkback.on && press.is_none() {
         "Latched. Tap to turn talkback off"
@@ -144,23 +145,6 @@ pub fn talk(ui: &Ui, cx: &mut Cx<'_>, show: &Show, rect: Rect) {
         }
         _ => {}
     }
-}
-
-/// "Talkback…" over "Generator…", each as wide and high as `first`, the
-/// first in `first`: each opens its popover under it. Returns the bottom of
-/// the second.
-pub fn entries(ui: &Ui, cx: &mut Cx<'_>, first: Rect) -> f32 {
-    let second = first.translate(Vec2::new(0.0, first.height() + space::S4));
-    for (place, label, signal) in [
-        (first, "Talkback…", Signal::Talkback),
-        (second, "Generator…", Signal::Generator),
-    ] {
-        let id = Id::new(("cue-signal", label));
-        if toggle_at(ui, place, id, label, cx.online, false, Token::Text).clicked() {
-            cx.view.overlay = Some((Overlay::Signal(signal), place.left_bottom()));
-        }
-    }
-    second.bottom()
 }
 
 /// Solo in place of `cue` in words, while it is armed: `Cue A: solo in
@@ -381,8 +365,7 @@ pub fn safety_row(ui: &mut Ui, cx: &mut Cx<'_>, look: SafetyLook) {
         for item in &items {
             let words = if short { &item.short } else { &item.words };
             state(ui, item.token, words, item.token);
-            let response =
-                action(ui, item.act.label(), cx.online, false).on_hover_text(item.words.as_str());
+            let response = action(ui, item.act.label(), cx.online, false).hint(item.words.as_str());
             if response.clicked() {
                 run = Some(item.act);
             }
@@ -391,7 +374,7 @@ pub fn safety_row(ui: &mut Ui, cx: &mut Cx<'_>, look: SafetyLook) {
     } else {
         let label = warnings_label(items.len());
         let response = toggle(ui, &label, true, true, Token::Fault, None)
-            .on_hover_text("Safety states that are on. Open the list");
+            .hint("Safety states that are on. Open the list");
         // One row per state: its words in short form, its action in one
         // column at a fixed place; the full words on hover.
         egui::Popup::menu(&response).show(|ui| {
@@ -402,7 +385,7 @@ pub fn safety_row(ui: &mut Ui, cx: &mut Cx<'_>, look: SafetyLook) {
                     for item in &items {
                         state(ui, item.token, &item.short, item.token);
                         if action(ui, item.act.label(), cx.online, false)
-                            .on_hover_text(item.words.as_str())
+                            .hint(item.words.as_str())
                             .clicked()
                         {
                             run = Some(item.act);
@@ -424,7 +407,7 @@ pub fn popover(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, signal: Signal) -> boo
         Signal::Generator => generator(ui, cx, show),
     }
     ui.add_space(space::S8);
-    !action(ui, "Close  Esc", true, false).clicked()
+    !action(ui, "Close", true, false).clicked()
 }
 
 /// Talkback: the input, the level, the destination buses and dim.
@@ -595,7 +578,7 @@ fn buses(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, signal: Signal) {
         });
 }
 
-/// In touch mode, the cue column's settings that are set once, which the
+/// The cue column's settings that are set once, which the
 /// column leaves out so that its level fader keeps a usable height: "One
 /// solo", Mono, Clear clips, the source when no strip is soloed, and the
 /// Talkback and Generator popovers.
@@ -606,7 +589,7 @@ fn column_settings(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         ui.spacing_mut().item_spacing = Vec2::splat(space::S4);
         let exclusive = bus.solo_mode == lambda_model::SoloMode::Exclusive;
         if toggle(ui, "One solo", cx.online, exclusive, Token::Info, None)
-            .on_hover_text("On: a new solo clears the other solos. Off: solos add up")
+            .hint("On: a new solo clears the other solos. Off: solos add up")
             .clicked()
         {
             crate::screens::mixer::toggle_solo_mode(cx, show);
@@ -656,9 +639,7 @@ pub fn monitor(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) -> bool {
     let bus = show.cue_bus(cue);
     let param = |param| ParamRef::cue_param(cue, param);
     popover_title(ui, "Monitor", cue.name());
-    if crate::theme::Density::of(ui.ctx()) == crate::theme::Density::Touch {
-        column_settings(ui, cx, show);
-    }
+    column_settings(ui, cx, show);
     let db = |range: std::ops::RangeInclusive<f32>| Scale {
         min: *range.start(),
         max: *range.end(),
@@ -698,7 +679,7 @@ pub fn monitor(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) -> bool {
     external(ui, cx, show);
     solo(ui, cx, show);
     ui.add_space(space::S8);
-    !action(ui, "Close  Esc", true, false).clicked()
+    !action(ui, "Close", true, false).clicked()
 }
 
 /// The output delay of this client's cue bus: the unit (the session's
@@ -801,7 +782,7 @@ fn solo(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         Token::Info,
         None,
     )
-    .on_hover_text("On: while a channel is soloed, bus solos wait, and return after it")
+    .hint("On: while a channel is soloed, bus solos wait, and return after it")
     .clicked()
     {
         cx.set(

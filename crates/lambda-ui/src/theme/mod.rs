@@ -2,7 +2,8 @@
 //!
 //! Near-black surfaces, cards with hairline borders and rounded corners,
 //! one blue accent for selection and primary actions. Inter for text and
-//! IBM Plex Mono for numbers, routes and key hints, on a 16 px line.
+//! IBM Plex Mono for numbers, routes and key hints, on a 22 px line. One
+//! set of sizes serves a finger, a mouse and a keyboard.
 //! Sentence case everywhere. A state shows as a word beside a coloured dot,
 //! never as colour alone. Only meters move. The colours are those of
 //! `sp-ui::design::tokens` in Superposition; `docs/ui-design.md` is the
@@ -12,7 +13,9 @@
 
 pub mod graph;
 pub mod hardware;
+pub mod keyboard;
 pub mod knob;
+pub mod pad;
 pub mod rotary;
 pub mod value_box;
 pub mod widgets;
@@ -124,95 +127,53 @@ impl Token {
 }
 
 /// The text line grid, in logical pixels.
-pub const LINE: f32 = 16.0;
+pub const LINE: f32 = 22.0;
 /// Divider and border width.
 pub const HAIRLINE: f32 = 1.0;
-/// Top bar height.
-pub const TOP_BAR: f32 = 52.0;
-/// The height of one banner row: a 36 px card and its margin.
-pub const BANNER: f32 = 42.0;
+/// Top bar height. The soft key bar has the same height.
+pub const TOP_BAR: f32 = 64.0;
+/// The height of one banner row: a card that holds its [`CONTROL`]-high
+/// actions with 2 px to spare at each side, and its 6 px margin.
+pub const BANNER: f32 = CONTROL + space::S4 + space::S6;
 /// Name bar height.
-pub const NAME_BAR: f32 = 64.0;
-/// Height of buttons and tabs.
-pub const CONTROL: f32 = 26.0;
-/// Height of toggles, pickers and list rows.
-pub const ROW: f32 = 22.0;
+pub const NAME_BAR: f32 = 84.0;
+/// Height of buttons, tabs, Mute and Solo.
+pub const CONTROL: f32 = 52.0;
+/// Height of rows, toggles, pickers, fields and status rows.
+pub const ROW: f32 = 48.0;
+/// The widest card of a page of settings (Setup, Connect, Recorder, the
+/// right pane of Scenes): a label and its value stay close.
+pub const CARD: f32 = 620.0;
 /// Height of chips.
-pub const CHIP: f32 = 18.0;
+pub const CHIP: f32 = 24.0;
 /// Diameter of status dots.
 pub const DOT: f32 = 6.0;
-/// The least width and height of a touch target in touch mode.
-pub const TOUCH: f32 = 40.0;
-/// Height of buttons and tabs in touch mode.
-pub const TOUCH_CONTROL: f32 = 44.0;
+/// The least width and height of a target for a finger.
+pub const TARGET: f32 = 48.0;
 
-/// How large the controls are: for a mouse, or for a finger
-/// (`docs/ui-design.md` §2, "Touch mode"). The app puts the density of the
-/// frame into the context ([`Density::install`]); the shared widgets and
-/// the mixer read it ([`Density::of`]), so a size follows it with no
-/// argument. The constants [`CONTROL`], [`ROW`] and [`CHIP`] are the mouse
-/// sizes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Density {
-    /// Mouse sizes: the layout of a desktop.
-    #[default]
-    Mouse,
-    /// Every control that acts during a show is at least [`TOUCH`] high,
-    /// and the mixer has fewer, wider columns.
-    Touch,
+/// The size of a control laid out at `size`, at least [`TARGET`] in each
+/// direction, so a short label such as `On` or `‹` still takes a finger.
+pub fn least(size: Vec2) -> Vec2 {
+    size.max(Vec2::splat(TARGET))
 }
 
-/// The operator's choice of touch mode, in Setup. The program around the
-/// app keeps it for this client ([`crate::LambdaApp::touch_mode`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum TouchMode {
-    /// Touch sizes from the first touch on: the web client on a touch
-    /// device starts with them.
-    #[default]
-    Auto,
-    /// Always touch sizes.
-    On,
-    /// Always mouse sizes.
-    Off,
+/// The area that takes the pointer for a control drawn in `rect`: at least
+/// [`TARGET`] in each direction, around the same centre. A small chip or an
+/// IN button then keeps its look and takes a finger.
+pub fn hit(rect: egui::Rect) -> egui::Rect {
+    egui::Rect::from_center_size(rect.center(), rect.size().max(Vec2::splat(TARGET)))
 }
 
-impl TouchMode {
-    /// Every mode, in the order of the Setup switches.
-    pub const ALL: [Self; 3] = [Self::Auto, Self::On, Self::Off];
-
-    /// The density of this mode, when the client `touched` (it had a touch
-    /// or is a touch device).
-    pub const fn density(self, touched: bool) -> Density {
-        match (self, touched) {
-            (Self::On, _) | (Self::Auto, true) => Density::Touch,
-            (Self::Off, _) | (Self::Auto, false) => Density::Mouse,
-        }
-    }
-
-    /// The word that Setup shows, and the word that a client stores.
-    pub const fn word(self) -> &'static str {
-        match self {
-            Self::Auto => "Auto",
-            Self::On => "On",
-            Self::Off => "Off",
-        }
-    }
-
-    /// The mode that `word` names ([`Self::word`]).
-    pub fn from_word(word: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|mode| mode.word() == word)
-    }
-}
-
-/// The operator's choice of display scale, in Setup: how large the whole UI
-/// draws on this client, text and controls together (`docs/ui-design.md`
-/// §2.1, "Display scale"). The layout has the window's size divided by the
-/// scale. The steps suit a 1920 × 1080 screen: 120 % lays out as
-/// 1600 × 900, the widest that keeps 12 touch columns on one page, and
-/// 150 % as 1280 × 720, which keeps 8. The program around the app keeps the
-/// choice for this client ([`crate::LambdaApp::display_scale`]).
+/// The operator's choice of display scale: how large the whole UI draws
+/// on this client, text and controls together (`docs/ui-design.md` §2.1,
+/// "Display scale"). The layout has the window's size divided by the
+/// scale. 100 % suits a 15.6-inch 1920 × 1080 console screen. The program
+/// around the app keeps the choice for this client
+/// ([`crate::LambdaApp::display_scale`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DisplayScale {
+    /// 85 %: more strips on a small or a dense screen.
+    X85,
     /// One layout pixel is one pixel of the system.
     #[default]
     X100,
@@ -226,11 +187,17 @@ pub enum DisplayScale {
 
 impl DisplayScale {
     /// Every scale, in the order of the Setup switches.
-    pub const ALL: [Self; 4] = [Self::X100, Self::X120, Self::X150, Self::X200];
+    pub const ALL: [Self; 5] = [Self::X85, Self::X100, Self::X120, Self::X150, Self::X200];
+
+    /// The least width of the layout, in logical pixels, that a scale must
+    /// leave ([`Self::fits`]): the smallest window that the UI supports is
+    /// 1920 × 1080.
+    pub const LEAST_WIDTH: f32 = 1920.0;
 
     /// The zoom of the egui context: system pixels per layout pixel.
     pub const fn factor(self) -> f32 {
         match self {
+            Self::X85 => 0.85,
             Self::X100 => 1.0,
             Self::X120 => 1.2,
             Self::X150 => 1.5,
@@ -241,6 +208,7 @@ impl DisplayScale {
     /// The word that Setup shows, and the word that a client stores.
     pub const fn word(self) -> &'static str {
         match self {
+            Self::X85 => "85 %",
             Self::X100 => "100 %",
             Self::X120 => "120 %",
             Self::X150 => "150 %",
@@ -252,71 +220,11 @@ impl DisplayScale {
     pub fn from_word(word: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|scale| scale.word() == word)
     }
-}
 
-impl Density {
-    /// The egui memory key of the density of the frame.
-    fn key() -> egui::Id {
-        egui::Id::new("lambda-density")
-    }
-
-    /// Makes this the density of the frames of `ctx`, from now on.
-    pub fn install(self, ctx: &egui::Context) {
-        ctx.data_mut(|data| data.insert_temp(Self::key(), self));
-    }
-
-    /// The density of the frame; a context with none installed is a mouse.
-    pub fn of(ctx: &egui::Context) -> Self {
-        ctx.data(|data| data.get_temp(Self::key()))
-            .unwrap_or_default()
-    }
-
-    /// The height of buttons and tabs.
-    pub const fn control(self) -> f32 {
-        match self {
-            Self::Mouse => CONTROL,
-            Self::Touch => TOUCH_CONTROL,
-        }
-    }
-
-    /// The height of the name bar: in touch mode taller, so a tile's Mix
-    /// chip takes a finger under the name and not over it.
-    pub const fn name_bar(self) -> f32 {
-        match self {
-            Self::Mouse => NAME_BAR,
-            Self::Touch => NAME_BAR + space::S8,
-        }
-    }
-
-    /// The height of toggles, pickers, list rows and one-row sliders.
-    pub const fn row(self) -> f32 {
-        match self {
-            Self::Mouse => ROW,
-            Self::Touch => TOUCH,
-        }
-    }
-
-    /// The size of a control laid out at `size`: as it is, or in touch
-    /// mode at least [`TOUCH`] in each direction, so a short label such as
-    /// `On` or `‹` still gives a finger-size target.
-    pub fn least(self, size: Vec2) -> Vec2 {
-        match self {
-            Self::Mouse => size,
-            Self::Touch => size.max(Vec2::splat(TOUCH)),
-        }
-    }
-
-    /// The area that takes the pointer for a control drawn in `rect`: the
-    /// rectangle itself, or in touch mode at least [`TOUCH`] in each
-    /// direction, around the same centre. A small chip or an IN button then
-    /// keeps its look and takes a finger.
-    pub fn hit(self, rect: egui::Rect) -> egui::Rect {
-        match self {
-            Self::Mouse => rect,
-            Self::Touch => {
-                egui::Rect::from_center_size(rect.center(), rect.size().max(Vec2::splat(TOUCH)))
-            }
-        }
+    /// True when this scale leaves at least [`Self::LEAST_WIDTH`] logical
+    /// pixels of a window `pixels` wide in system pixels.
+    pub fn fits(self, pixels: f32) -> bool {
+        pixels / self.factor() >= Self::LEAST_WIDTH
     }
 }
 
@@ -334,7 +242,7 @@ pub mod space {
     pub const S10: f32 = 10.0;
     /// 12 px: card padding and the window gutter.
     pub const S12: f32 = 12.0;
-    /// 16 px: one line.
+    /// 16 px: padding of large cards.
     pub const S16: f32 = 16.0;
     /// 24 px: gaps between groups.
     pub const S24: f32 = 24.0;
@@ -359,20 +267,25 @@ pub mod radius {
 /// A typography role.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
-    /// Inter 12 px: most text.
+    /// Inter 16 px: most text.
     Body,
-    /// Inter semibold 12 px: strip and FX names.
+    /// Inter semibold 16 px: strip and FX names.
     Strong,
-    /// Inter semibold 13 px: card, section and popover titles.
+    /// Inter semibold 18 px: card, section and popover titles.
     Title,
-    /// Inter 11 px: secondary labels and captions.
+    /// Inter 14 px: secondary labels and captions.
     Label,
-    /// Inter semibold 14 px: the wordmark.
+    /// Inter semibold 20 px: the wordmark.
     Wordmark,
-    /// Plex Mono 11 px: levels, routes, counts and key hints.
+    /// Plex Mono 14 px: levels, routes, counts and key hints.
     Mono,
-    /// Plex Mono 10 px: meter and fader scales.
+    /// Plex Mono 12 px: meter and fader scales only.
     MonoSmall,
+    /// Plex Mono 28 px: one value in a pad, or a pairing code.
+    Display,
+    /// Inter 22 px: a digit or a letter on a key of a pad or the
+    /// on-screen keyboard.
+    Key,
 }
 
 impl Role {
@@ -380,13 +293,15 @@ impl Role {
     pub fn font(self) -> FontId {
         let semibold = || FontFamily::Name(SANS_SEMIBOLD.into());
         match self {
-            Self::Body => FontId::new(12.0, FontFamily::Proportional),
-            Self::Strong => FontId::new(12.0, semibold()),
-            Self::Title => FontId::new(13.0, semibold()),
-            Self::Label => FontId::new(11.0, FontFamily::Proportional),
-            Self::Wordmark => FontId::new(14.0, semibold()),
-            Self::Mono => FontId::new(11.0, FontFamily::Monospace),
-            Self::MonoSmall => FontId::new(10.0, FontFamily::Monospace),
+            Self::Body => FontId::new(16.0, FontFamily::Proportional),
+            Self::Strong => FontId::new(16.0, semibold()),
+            Self::Title => FontId::new(18.0, semibold()),
+            Self::Label => FontId::new(14.0, FontFamily::Proportional),
+            Self::Wordmark => FontId::new(20.0, semibold()),
+            Self::Mono => FontId::new(14.0, FontFamily::Monospace),
+            Self::MonoSmall => FontId::new(12.0, FontFamily::Monospace),
+            Self::Display => FontId::new(28.0, FontFamily::Monospace),
+            Self::Key => FontId::new(22.0, FontFamily::Proportional),
         }
     }
 }
@@ -473,7 +388,7 @@ fn style(style: &mut egui::Style) {
     }
     // Only meters move: no hover, scroll or popover transitions.
     style.animation_time = 0.0;
-    style.spacing.item_spacing = Vec2::new(space::S8, 0.0);
+    style.spacing.item_spacing = Vec2::new(space::S8, space::S8);
     style.spacing.button_padding = Vec2::new(space::S6, 0.0);
     style.spacing.interact_size.y = LINE;
     // The widgets fill with the base colour, so the scroll handle takes
@@ -511,7 +426,24 @@ pub fn fit(radius: CornerRadius, rect: egui::Rect) -> CornerRadius {
 
 #[cfg(test)]
 mod tests {
-    use super::Token;
+    use super::{DisplayScale, Token};
+
+    /// Setup offers the scales that leave 1920 layout pixels: 85 and 100 %
+    /// on a 1920 px window, every scale on a 3840 px one. A stored word of
+    /// an older version still reads.
+    #[test]
+    fn the_scales_that_fit_a_window() {
+        use DisplayScale::{X85, X100};
+        let fits = |pixels: f32| -> Vec<DisplayScale> {
+            (DisplayScale::ALL.into_iter())
+                .filter(|scale| scale.fits(pixels))
+                .collect()
+        };
+        assert_eq!(fits(1920.0), [X85, X100]);
+        assert_eq!(fits(3840.0), DisplayScale::ALL);
+        assert_eq!(DisplayScale::from_word("120 %"), Some(DisplayScale::X120));
+        assert_eq!(DisplayScale::from_word("Auto"), None);
+    }
 
     /// WCAG relative luminance of an sRGB colour.
     fn luminance(token: Token) -> f64 {

@@ -6,7 +6,7 @@
 //! writes `<out-dir>/<variant>/<picture>.png` (default out-dir
 //! `target/screens`). A name filter keeps the pictures or the variants whose
 //! name holds it; `sizes` (comma-separated parts of variant names, such as
-//! `mouse,touch`) keeps those variants only.
+//! `1080p-100,1080p-85`) keeps those variants only.
 
 mod fixture;
 mod raster;
@@ -19,71 +19,40 @@ use lambda_protocol::Access;
 use lambda_ui::screens::patch::PatchMode;
 use lambda_ui::screens::personal::SendGroup;
 use lambda_ui::screens::scenes::{SceneTab, ScopeOf};
-use lambda_ui::screens::setup::Section;
+use lambda_ui::screens::setup::Page;
 use lambda_ui::{
     Connector, DisplayScale, EngineLink, FakeLink, FoundEngine, HostNotice, HostState, LambdaApp,
-    NoticeLevel, Overlay, PairingCode, PairingRequest, SavedEngine, Screen, TouchMode,
+    NoticeLevel, Overlay, PairingCode, PairingRequest, SavedEngine, Screen,
 };
 
-/// A window size in layout pixels, a touch mode and a display scale. The
-/// picture has `size` × `scale` pixels.
+/// A window size in system pixels and a display scale. The picture has
+/// the window's size; the layout has it divided by the scale.
 struct Variant {
     name: &'static str,
-    size: Vec2,
-    touch: bool,
+    window: Vec2,
     scale: DisplayScale,
 }
 
-const VARIANTS: [Variant; 8] = [
+impl Variant {
+    /// The layout size: the window's size divided by the scale.
+    fn size(&self) -> Vec2 {
+        self.window / self.scale.factor()
+    }
+}
+
+/// The windows of the pictures: a 15.6-inch 1080p console screen at 100 %
+/// and 85 %. 1920 × 1080 layout pixels is the smallest window that the UI
+/// supports; a phone UI is a separate product.
+const VARIANTS: [Variant; 2] = [
     Variant {
-        name: "mouse-1600x1000",
-        size: Vec2::new(1600.0, 1000.0),
-        touch: false,
+        name: "1080p-100",
+        window: Vec2::new(1920.0, 1080.0),
         scale: DisplayScale::X100,
     },
     Variant {
-        name: "mouse-1280x800",
-        size: Vec2::new(1280.0, 800.0),
-        touch: false,
-        scale: DisplayScale::X100,
-    },
-    Variant {
-        name: "touch-1024x768",
-        size: Vec2::new(1024.0, 768.0),
-        touch: true,
-        scale: DisplayScale::X100,
-    },
-    Variant {
-        name: "phone-390x844",
-        size: Vec2::new(390.0, 844.0),
-        touch: true,
-        scale: DisplayScale::X100,
-    },
-    // A phone page that is all in view: what is under the first screen.
-    Variant {
-        name: "phone-tall-390x2000",
-        size: Vec2::new(390.0, 2000.0),
-        touch: true,
-        scale: DisplayScale::X100,
-    },
-    Variant {
-        name: "mouse-2000x1250",
-        size: Vec2::new(2000.0, 1250.0),
-        touch: false,
-        scale: DisplayScale::X100,
-    },
-    // A 1080p touch screen at a display scale of 120 % and of 150 %.
-    Variant {
-        name: "touch-1080p-120",
-        size: Vec2::new(1600.0, 900.0),
-        touch: true,
-        scale: DisplayScale::X120,
-    },
-    Variant {
-        name: "touch-1080p-150",
-        size: Vec2::new(1280.0, 720.0),
-        touch: true,
-        scale: DisplayScale::X150,
+        name: "1080p-85",
+        window: Vec2::new(1920.0, 1080.0),
+        scale: DisplayScale::X85,
     },
 ];
 
@@ -162,7 +131,7 @@ impl Rig {
                 }],
                 pairing: None,
             },
-            size: variant.size,
+            size: variant.size(),
             scale: variant.scale.factor(),
             time: 0.0,
             textures: raster::Textures::default(),
@@ -172,11 +141,6 @@ impl Rig {
             faders: Vec::new(),
         };
         let view = rig.app.view_mut();
-        view.touch = if variant.touch {
-            TouchMode::On
-        } else {
-            TouchMode::Off
-        };
         view.scale = variant.scale;
         view.select(StripRef::Channel(rig.ids.snare));
         rig.frames(4);
@@ -221,11 +185,6 @@ impl Rig {
         self.textures.free(&output.textures_delta);
     }
 
-    /// True when the app draws in touch sizes.
-    fn touch(&self) -> bool {
-        lambda_ui::Density::of(&self.ctx) == lambda_ui::Density::Touch
-    }
-
     fn frames(&mut self, count: usize) {
         for _ in 0..count {
             self.frame(Vec::new());
@@ -266,6 +225,51 @@ impl Rig {
         // Away, so no hover shows in the picture.
         self.frame(vec![Event::PointerGone]);
         self.frames(2);
+    }
+
+    /// A tap of a finger at `pos`: the touch and the pointer events that
+    /// a touch screen gives, then a frame with no pointer.
+    fn tap(&mut self, pos: Pos2) {
+        let touch = |phase| Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(1),
+            phase,
+            pos,
+            force: None,
+        };
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        self.frame(vec![
+            touch(egui::TouchPhase::Start),
+            Event::PointerMoved(pos),
+            button(true),
+        ]);
+        self.frame(vec![
+            touch(egui::TouchPhase::End),
+            button(false),
+            Event::PointerGone,
+        ]);
+        self.frames(2);
+    }
+
+    /// Taps the first shown `text`, top to bottom. False if none shows.
+    fn tap_text(&mut self, text: &str) -> bool {
+        let Some(at) = self.find(text) else {
+            eprintln!("  no {text:?} to tap");
+            return false;
+        };
+        self.tap(at);
+        true
+    }
+
+    /// Taps each of `texts` in turn: keys of a pad or the keyboard. False
+    /// if one does not show.
+    fn tap_keys(&mut self, texts: &[&str]) -> bool {
+        texts.iter().all(|text| self.tap_text(text))
     }
 
     fn key(&mut self, key: egui::Key) {
@@ -318,8 +322,8 @@ impl Rig {
             reason = "window sizes in whole pixels"
         )]
         let (width, height) = (
-            (self.size.x * self.scale) as usize,
-            (self.size.y * self.scale) as usize,
+            (self.size.x * self.scale).round() as usize,
+            (self.size.y * self.scale).round() as usize,
         );
         let mut picture = raster::Picture::new(width, height);
         picture.paint(&self.primitives, &self.textures, self.scale);
@@ -693,9 +697,6 @@ const SHOTS: &[Shot] = &[
     }),
     ("strip-compressor-touched", |rig| {
         // A finger on Threshold brings it to the touch-and-slide fader.
-        if !rig.touch() {
-            return false;
-        }
         rig.app.view_mut().insert = Some(2);
         rig.open(Screen::Strip);
         let Some(name) = rig.find("Threshold") else {
@@ -715,20 +716,9 @@ const SHOTS: &[Shot] = &[
         rig.frames(4);
         true
     }),
-    ("strip-character-typing", |rig| {
-        // A click on a face knob's window opens its typing card.
-        if rig.touch() || !character(rig, 0) {
-            return false;
-        }
-        if !rig.click_text("-18.0 dB") {
-            return false;
-        }
-        rig.frames(4);
-        true
-    }),
     ("strip-character-fet-touched", |rig| {
         // A finger on the FET's attack brings it to the touch slide.
-        if !rig.touch() || !character(rig, 3) {
+        if !character(rig, 3) {
             return false;
         }
         let Some(legend) = rig.find("Attack") else {
@@ -845,18 +835,6 @@ const SHOTS: &[Shot] = &[
         rig.open(Screen::Strip);
         true
     }),
-    ("strip-dynamic-eq-typing", |rig| {
-        // A click on a value box in a narrow block opens its typed entry.
-        if rig.touch() || !added(rig, FxKind::DynamicEq) {
-            return false;
-        }
-        let Some(at) = rig.find("Threshold") else {
-            return false;
-        };
-        rig.click(at);
-        rig.frames(15);
-        true
-    }),
     ("strip-multiband-gr", |rig| {
         // Low band thresholds, so every band reduces the gain.
         if !added(rig, FxKind::Multiband) {
@@ -928,11 +906,7 @@ const SHOTS: &[Shot] = &[
         true
     }),
     ("patch-matrix-pick", |rig| {
-        // A tap on a cross point in touch mode: the selection bar waits
-        // for Apply.
-        if !rig.touch() {
-            return false;
-        }
+        // A tap on a cross point: the selection bar waits for Apply.
         rig.app.view_mut().patch.mode = PatchMode::Matrix;
         rig.open(Screen::Patch);
         let column = (rig.texts.iter())
@@ -1008,17 +982,6 @@ const SHOTS: &[Shot] = &[
         view.scenes.tab = SceneTab::Lists;
         view.scenes.lists.editing = Some(list);
         rig.open(Screen::Scenes);
-        // On a phone the cue rows are under the list's header: scroll the
-        // pane that holds "New cue list".
-        let at = rig
-            .find("New cue list")
-            .unwrap_or(Pos2::new(rig.size.x * 0.7, rig.size.y * 0.6));
-        for _ in 0..8 {
-            if (rig.find("Move to…")).is_some_and(|pos| pos.y < rig.size.y * 0.6) {
-                break;
-            }
-            rig.scroll(at, Vec2::new(0.0, -200.0));
-        }
         rig.click_text("Move to…")
     }),
     ("scenes-sends", |rig| {
@@ -1060,6 +1023,22 @@ const SHOTS: &[Shot] = &[
         }
         true
     }),
+    // No banner: the most fader travel of a 1080p screen.
+    ("mixer-no-banner", |rig| {
+        rig.host.notices.clear();
+        rig.open(Screen::Mixer);
+        true
+    }),
+    // The processing block in its other states: Rack Tom with no EQ (its
+    // Gate stays), Snare Bot with four inserts (`+2`), Kick In's Gate
+    // bypassed and Snare Top's Compressor disabled. The Solo keys send
+    // AFL, while Hi-hat is soloed PFL.
+    ("mixer-inserts", |rig| {
+        inserts(rig);
+        rig.app.view_mut().solo_key = lambda_ui::screens::strip::SoloKey::Afl;
+        rig.open(Screen::Mixer);
+        true
+    }),
     ("mixer-unprotected", |rig| {
         rig.fake.send_host(fixture::unprotected_report());
         rig.open(Screen::Mixer);
@@ -1069,16 +1048,104 @@ const SHOTS: &[Shot] = &[
         rig.open(Screen::Recorder);
         true
     }),
-    ("setup-show", |rig| setup_page(rig, Section::Show, 0)),
-    ("setup-audio", |rig| setup_page(rig, Section::Audio, 0)),
-    ("setup-audio-2", |rig| setup_page(rig, Section::Audio, 1)),
-    ("setup-control", |rig| setup_page(rig, Section::Control, 0)),
-    ("setup-control-2", |rig| {
-        setup_page(rig, Section::Control, 1)
+    ("setup-show-running", |rig| {
+        setup_page(rig, Page::RunningShow)
     }),
-    ("setup-engine", |rig| setup_page(rig, Section::Engine, 0)),
-    ("setup-engine-2", |rig| setup_page(rig, Section::Engine, 1)),
-    ("setup-clients", |rig| setup_page(rig, Section::Clients, 0)),
+    ("setup-show-library", |rig| setup_page(rig, Page::Library)),
+    ("setup-audio-devices", |rig| setup_page(rig, Page::Devices)),
+    ("setup-audio-preamps", |rig| setup_page(rig, Page::Preamps)),
+    ("setup-audio-drivers", |rig| setup_page(rig, Page::Drivers)),
+    ("setup-control-midi", |rig| setup_page(rig, Page::Midi)),
+    ("setup-control-surface", |rig| {
+        setup_page(rig, Page::Surface)
+    }),
+    ("setup-control-osc", |rig| setup_page(rig, Page::Osc)),
+    ("setup-engine-session", |rig| setup_page(rig, Page::Session)),
+    ("setup-engine-plugins", |rig| setup_page(rig, Page::Plugins)),
+    ("setup-engine-status", |rig| setup_page(rig, Page::Status)),
+    ("setup-clients", |rig| setup_page(rig, Page::Clients)),
+    // An armed two-step guard: the first tap on Remove from show.
+    ("guard-armed", |rig| {
+        setup_page(rig, Page::Preamps);
+        rig.click_text("Remove from show");
+        true
+    }),
+    // The number pad over a Setup page: a tap on PTP priority 1's value.
+    ("pad-setup", |rig| {
+        setup_page(rig, Page::Devices);
+        rig.tap_text("250") && rig.tap_keys(&["1", "2"])
+    }),
+    // A stepper row after a tap on +: the change waits for Apply.
+    ("stepper-row", |rig| {
+        setup_page(rig, Page::Devices);
+        rig.tap_text("+")
+    }),
+    // The number pad over the touch-and-slide fader of a knob: a tap on
+    // its reading, then -, 1 and 2.
+    ("pad-knob", |rig| {
+        rig.app.view_mut().insert = Some(2);
+        rig.open(Screen::Strip);
+        let Some(name) = rig.find("Threshold") else {
+            return false;
+        };
+        rig.tap(name + Vec2::new(0.0, 30.0));
+        rig.tap_text("-18.0") && rig.tap_keys(&["\u{2212}", "1", "2"])
+    }),
+    // The pairing code on Connect, typed on the number pad.
+    ("pad-pairing", |rig| {
+        rig.open(Screen::Connect);
+        rig.tap_text("six digits") && rig.tap_keys(&["4", "8", "2"])
+    }),
+    // The lock with a PIN: two digits in.
+    ("lock-pin", |rig| {
+        let surface = &mut rig.app.view_mut().surface;
+        surface.draft = "1234".into();
+        surface.lock();
+        rig.open(Screen::Mixer);
+        rig.tap_keys(&["1", "2"])
+    }),
+    // Set a PIN in the Screen panel: the PIN pad, two digits in.
+    ("screen-set-pin", |rig| {
+        rig.open(Screen::Mixer);
+        rig.tap_text("Screen") && rig.tap_text("Set a PIN…") && rig.tap_keys(&["5", "8"])
+    }),
+    // The on-screen keyboard under a Setup text field that took a touch.
+    ("keyboard-setup", |rig| {
+        setup_page(rig, Page::Devices);
+        rig.tap_text("192.168.10.2/24")
+    }),
+    // The keyboard with a rename popover: Rename, then a touch on the
+    // field, then Shift.
+    ("keyboard-rename", |rig| {
+        let lead = StripRef::Channel(rig.ids.lead);
+        rig.overlay(Screen::Mixer, Overlay::StripSettings(lead));
+        if !rig.tap_text("Rename") {
+            return false;
+        }
+        let Some(field) = rig.find("Lead Vox") else {
+            return false;
+        };
+        rig.tap(field);
+        rig.tap_text("Shift")
+    }),
+    // The keyboard's digits and signs.
+    ("keyboard-symbols", |rig| {
+        setup_page(rig, Page::Devices);
+        rig.tap_text("192.168.10.2/24") && rig.tap_text("123")
+    }),
+    // A press on a disabled control says why: Import… with no file link.
+    ("reason-shown", |rig| {
+        setup_page(rig, Page::Library);
+        rig.click_text("Import…");
+        true
+    }),
+    // The Screen panel of the top bar, over the mixer.
+    ("screen-panel", |rig| {
+        rig.open(Screen::Mixer);
+        rig.click_text("Screen");
+        rig.frames(3);
+        true
+    }),
     ("popover-monitor", |rig| {
         rig.overlay(Screen::Mixer, Overlay::Monitor);
         true
@@ -1273,18 +1340,61 @@ fn warnings(rig: &mut Rig) {
     rig.open(Screen::Mixer);
 }
 
+/// Changes the inserts of the screens show for `mixer-inserts`: Rack Tom
+/// loses its EQ, Snare Bot gets a Gate, a Compressor and a Delay, Kick
+/// In's Gate is bypassed and Snare Top's Compressor is disabled.
+fn inserts(rig: &mut Rig) {
+    use lambda_model::{Change, Edit, FxInstance, ParamRef, ParamSet, ParamValue};
+    let show = rig.fake.show();
+    let channel = |name: &str| show.channels.iter().find(|channel| channel.name == name);
+    let fx_of = |name: &str, kind: FxKind| {
+        let channel = channel(name)?;
+        (channel.inserts.iter().flatten())
+            .find(|id| show.fx(**id).is_ok_and(|fx| fx.kind == kind))
+            .copied()
+    };
+    let mut edits = Vec::new();
+    if let Some(eq) = fx_of("Rack Tom", FxKind::Eq4) {
+        edits.push(Edit::RemoveFx(eq));
+    }
+    if let Some(snare) = channel("Snare Bot") {
+        let kinds = [FxKind::Gate, FxKind::Compressor, FxKind::Delay];
+        for (n, (kind, index)) in (0u128..).zip(kinds.into_iter().zip(1u8..)) {
+            let id = lambda_model::FxId(uuid::Uuid::from_u128(0xF00 + n));
+            edits.push(Edit::CreateFx {
+                fx: FxInstance::new(id, kind, snare.width),
+                slot: InsertSlot {
+                    strip: StripRef::Channel(snare.id),
+                    index,
+                },
+            });
+        }
+    }
+    if let Some(comp) = fx_of("Snare Top", FxKind::Compressor) {
+        edits.push(Edit::SetFxDisabled {
+            fx: comp,
+            disabled: true,
+        });
+    }
+    rig.fake.commit(Change::Edits(edits));
+    if let Some(gate) = fx_of("Kick In", FxKind::Gate) {
+        rig.fake.commit(Change::Sets(vec![ParamSet {
+            target: ParamRef::FxBypass(gate),
+            value: ParamValue::Switch(true),
+            ramp: None,
+        }]));
+    }
+}
+
 /// `section` of Setup, scrolled down by `page` window heights. Clients
 /// opens the remote clients.
-fn setup_page(rig: &mut Rig, section: Section, page: u8) -> bool {
-    rig.app.view_mut().setup.section = section;
+fn setup_page(rig: &mut Rig, page: Page) -> bool {
+    let view = rig.app.view_mut();
+    view.setup.section = page.section();
+    view.setup.page = Some(page);
     rig.open(Screen::Setup);
-    if section == Section::Clients {
+    if page == Page::Clients {
         rig.click_text("Show remote clients");
-    }
-    if page > 0 {
-        let at = Pos2::new(rig.size.x / 2.0, rig.size.y / 2.0);
-        let step = (rig.size.y - 140.0) * f32::from(page);
-        rig.scroll(at, Vec2::new(0.0, -step));
     }
     true
 }
@@ -1294,7 +1404,7 @@ fn main() {
     let out = PathBuf::from(args.next().unwrap_or_else(|| "target/screens".into()));
     let filter = args.next().unwrap_or_default();
     // An optional third argument: the sizes to render, comma-separated
-    // parts of their names (`mouse,touch`).
+    // parts of their names (`1080p-100,1080p-85`).
     let size_filter = args.next();
     let in_sizes = |variant: &Variant| {
         size_filter.as_deref().is_none_or(|wanted| {
@@ -1322,6 +1432,18 @@ fn main() {
                 Ok(()) => println!("{}", path.display()),
                 Err(error) => eprintln!("cannot write {}: {error}", path.display()),
             }
+            // The fader travel of the first column of a mixer picture.
+            if name.starts_with("mixer") {
+                rig.ctx.enable_accesskit();
+                rig.frames(1);
+                if let Some(fader) = rig
+                    .faders
+                    .iter()
+                    .min_by(|a, b| a.left().total_cmp(&b.left()))
+                {
+                    println!("  fader travel {} px", fader.height());
+                }
+            }
         }
     }
 }
@@ -1330,31 +1452,27 @@ fn main() {
 mod tests {
     use super::*;
 
-    /// With a mouse at 1280 × 800, 1280 × 860 and 1440 × 900, the 40-channel
-    /// show with its soft keys, a take, every safety state and both
-    /// protection limits on: every strip fader and every send fader has at
-    /// least 250 points of track, on the Mixer, in a mix and in a mix into
-    /// an LCR bus, and the layout holds from frame to frame. At 1600 × 1000
-    /// nothing folds: the input meter (`in`) shows.
+    /// On a 1080p screen at 100 % and 85 %, the 40-channel show with its soft keys, a
+    /// take, every safety state and both protection limits on: every strip
+    /// fader and every send fader has at least 250 points of track, on the
+    /// Mixer, in a mix and in a mix into an LCR bus, and the layout holds
+    /// from frame to frame. Out of a mix a 1080p screen folds nothing.
     #[test]
-    fn every_fader_has_250_points_at_1280_by_800() {
+    fn every_fader_has_250_points() {
         let mut found = Vec::new();
         let sizes = [
-            (1280.0, 800.0),
-            (1280.0, 860.0),
-            (1440.0, 900.0),
-            (1600.0, 1000.0),
+            ((1920.0, 1080.0), DisplayScale::X100),
+            ((1920.0, 1080.0), DisplayScale::X85),
         ];
         let modes = [(false, false), (true, false), (true, true)];
-        for ((width, height), (mix, lcr)) in sizes
+        for (((width, height), scale), (mix, lcr)) in sizes
             .into_iter()
             .flat_map(|size| modes.into_iter().map(move |mode| (size, mode)))
         {
             let variant = Variant {
-                name: "mouse",
-                size: Vec2::new(width, height),
-                touch: false,
-                scale: DisplayScale::X100,
+                name: "fader",
+                window: Vec2::new(width, height),
+                scale,
             };
             let mut rig = Rig::new(&variant);
             rig.ctx.enable_accesskit();
@@ -1389,13 +1507,17 @@ mod tests {
                 rig.app.view_mut().mix = None;
             }
             rig.frames(4);
-            let place = format!("{width} × {height}, mix {mix}, LCR {lcr}");
+            let place = format!(
+                "{width} × {height} at {}, mix {mix}, LCR {lcr}",
+                scale.word()
+            );
             assert!(!rig.faders.is_empty(), "{place}: the mixer has faders");
             let before = rig.faders.clone();
             rig.frames(3);
             assert_eq!(before, rig.faders, "{place}: the layout holds");
-            if width >= 1600.0 {
-                assert!(rig.find("in").is_some(), "{place}: nothing folds");
+            // Out of a mix nothing folds: the processing block shows.
+            if !mix {
+                assert!(rig.find("+ FX").is_some(), "{place}: nothing folds");
             }
             // The rightmost fader is the cue column's level, not a strip's.
             let cue = (rig.faders.iter().map(egui::Rect::left)).fold(f32::MIN, f32::max);
@@ -1412,23 +1534,25 @@ mod tests {
         assert!(found.is_empty(), "{}", found.join("\n"));
     }
 
-    /// At 1280 and 1024 points wide, no input chip of the show (ganged
-    /// strips on source B among them) reads only "…"; at 1280 both ganged
-    /// strips (6 and 7, gang "Toms", on source B) keep their gang mark and
-    /// say B.
+    /// On a 1080p screen at 100 % and 85 %, no source row of the show
+    /// (ganged strips on source B among them) reads only "…"; at 100 % both
+    /// ganged strips (6 and 7, gang "Toms", on source B) keep their gang
+    /// mark and say B.
     #[test]
     fn no_input_chip_reads_only_an_ellipsis() {
-        for variant in &VARIANTS[1..3] {
+        for variant in &VARIANTS {
             let mut rig = Rig::new(variant);
             warnings(&mut rig);
+            // Out of the mix: a mix folds the source rows.
+            rig.app.view_mut().mix = None;
             rig.frames(2);
             assert!(
                 rig.find("…").is_none(),
                 "{}: a chip reads \"…\"",
                 variant.name
             );
-            if variant.name == "mouse-1280x800" {
-                // The gang mark is in the chip row, over the first Mute.
+            if variant.name == "1080p-100" {
+                // The gang mark is in the head, over the first Mute.
                 let mute = rig.find("Mute").map_or(0.0, |at| at.y);
                 let row = |rect: &Rect| rect.center().y < mute;
                 let marks: Vec<Rect> = (rig.texts.iter())
@@ -1441,12 +1565,13 @@ mod tests {
                     "{}: every ganged strip has its mark",
                     variant.name
                 );
-                // Both are on source B and say it in their chip row.
+                // Both are on source B and say it in their source row, in
+                // the column of their mark.
                 for mark in &marks {
                     let says_b = (rig.texts.iter()).any(|(text, rect)| {
                         row(rect)
-                            && rect.right() < mark.left()
-                            && rect.left() > mark.left() - 80.0
+                            && rect.right() < mark.right()
+                            && rect.left() > mark.right() - 120.0
                             && text.ends_with('B')
                     });
                     assert!(says_b, "{}: the strip at {mark:?} says B", variant.name);
@@ -1455,8 +1580,43 @@ mod tests {
         }
     }
 
-    /// No effect editor of the screens show scrolls at 1280 x 800 with a
-    /// mouse, nor on a 1024 x 768 tablet: a wheel over the editor's title
+    /// No page of Setup scrolls with the fixture on a 1080p screen at 100 %
+    /// or 85 %: a wheel over the first card's title moves nothing. A page
+    /// with more than the fixture scrolls inside its own sub-tab.
+    #[test]
+    fn no_setup_page_scrolls() {
+        let mut found = Vec::new();
+        let pages = (SHOTS.iter()).filter(|(name, _)| name.starts_with("setup-"));
+        for (name, shot) in pages {
+            for variant in &VARIANTS {
+                let mut rig = Rig::new(variant);
+                if !shot(&mut rig) {
+                    continue;
+                }
+                // The topmost text right of the rail and under the sub-tabs:
+                // the first card's title.
+                let tabs = rig.find("Show").map_or(0.0, |at| at.y) + 40.0;
+                let title = |rig: &Rig| {
+                    (rig.texts.iter())
+                        .filter(|(_, rect)| rect.left() > 200.0 && rect.top() > tabs)
+                        .min_by(|a, b| a.1.top().total_cmp(&b.1.top()))
+                        .map(|(text, rect)| (text.clone(), *rect))
+                };
+                let Some(before) = title(&rig) else {
+                    found.push(format!("{} {name}: no card", variant.name));
+                    continue;
+                };
+                rig.scroll(before.1.center(), Vec2::new(0.0, -2_000.0));
+                if title(&rig) != Some(before) {
+                    found.push(format!("{} {name} scrolls", variant.name));
+                }
+            }
+        }
+        assert!(found.is_empty(), "{}", found.join("\n"));
+    }
+
+    /// No effect editor of the screens show scrolls on a 1080p screen at
+    /// 100 % or 85 %: a wheel over the editor's title
     /// moves nothing, as its graph takes the room that its controls leave.
     /// The input cards are no effect editors.
     #[test]
@@ -1473,7 +1633,7 @@ mod tests {
                 .contains(name)
         });
         for (name, shot) in editors {
-            for variant in &VARIANTS[1..3] {
+            for variant in &VARIANTS {
                 let mut rig = Rig::new(variant);
                 if !shot(&mut rig) {
                     continue;

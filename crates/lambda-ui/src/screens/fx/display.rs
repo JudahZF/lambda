@@ -40,8 +40,9 @@ use super::{Controls, drag_set, highest, keep_graph, modifiers, reset, value_of}
 use crate::app::Cx;
 use crate::scale::Scale;
 use crate::theme::graph::{Axis, Graph, HANDLE, HandleLook, handle_area, paint_handle};
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{paint_text, toggle_at};
-use crate::theme::{LINE, Role, Token, radius, space};
+use crate::theme::{LINE, ROW, Role, Token, radius, space};
 
 /// True if `kind` has a display here.
 pub(super) fn has_display(kind: FxKind) -> bool {
@@ -164,9 +165,7 @@ impl View<'_> {
     /// its handles so they keep the pointer.
     fn describe(&self, ui: &Ui, description: &str) {
         let id = Id::new(("fx-display", self.controls.fx.id));
-        let response = ui
-            .interact(self.rect, id, Sense::hover())
-            .on_hover_text(description);
+        let response = ui.interact(self.rect, id, Sense::hover()).hint(description);
         response.widget_info(|| WidgetInfo::labeled(WidgetType::Image, true, description));
     }
 
@@ -248,11 +247,11 @@ impl View<'_> {
         };
         let response = ui
             .interact(
-                handle_area(ui, center, Vec2::splat(HANDLE * 2.0 + 4.0), others),
+                handle_area(center, Vec2::splat(HANDLE * 2.0 + 4.0), others),
                 Id::new(("fx-display-handle", self.controls.fx.id, desc.id)),
                 sense,
             )
-            .on_hover_text(desc.name);
+            .hint(desc.name);
         let look = if editable {
             HandleLook::On
         } else {
@@ -1158,7 +1157,7 @@ impl View<'_> {
             );
         }
         // The speed: one lit button each.
-        let row = crate::theme::Density::of(ui.ctx()).row();
+        let row = ROW;
         let gap = space::S4;
         paint_text(
             ui,
@@ -1185,7 +1184,7 @@ impl View<'_> {
                 on,
                 Token::Accent,
             )
-            .on_hover_text(format!("Speed: {label}"));
+            .hint(format!("Speed: {label}"));
             if response.clicked() && !on {
                 #[allow(clippy::cast_precision_loss, reason = "a choice index")]
                 let value = index as f32;

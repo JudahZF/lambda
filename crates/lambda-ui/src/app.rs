@@ -39,10 +39,13 @@ use crate::screens::setup::SetupView;
 use crate::screens::softkeys::SoftKeysView;
 use crate::screens::strip::rail_colour;
 use crate::session::Session;
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
-    cancel_typing, focus_outline, galley, list_row, paint_text, pill, tabs, text, toggle,
+    focus_outline, galley, list_row, paint_text, pill, tabs, text, toggle,
 };
-use crate::theme::{self, BANNER, CONTROL, DOT, HAIRLINE, Role, TOP_BAR, Token, radius, space};
+use crate::theme::{
+    self, BANNER, CONTROL, DOT, HAIRLINE, NAME_BAR, ROW, Role, TOP_BAR, Token, radius, space,
+};
 
 /// A screen of the app. The head shows one tab per screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -198,6 +201,9 @@ pub enum Overlay {
     Gang(lambda_model::GangId),
     /// The personal mix's groups of sources, on this client.
     SendGroups,
+    /// The Screen panel of the top bar: the display scale, the lock and
+    /// the engine readouts.
+    Screen,
 }
 
 /// A change that cannot be undone, after the first click on its action and
@@ -279,6 +285,29 @@ pub enum Armed {
     /// Reset the Windows plug-in VM: its plug-ins and licences on C: are
     /// lost.
     ResetVm,
+    /// Restart the Windows plug-in VM: its plug-ins pass dry audio until it
+    /// runs again.
+    RestartVm,
+    /// Remove a preamp from the show and its scenes.
+    RemovePreamp(lambda_model::PreampId),
+    /// Remove the Mackie Control surface from the host settings.
+    RemoveSurface,
+    /// Remove the extender at this place of the surface draft.
+    RemoveExtender(usize),
+    /// Remove the MIDI binding at this index of the MIDI map.
+    RemoveBinding(usize),
+    /// Forget the saved engine at this address.
+    ForgetEngine(String),
+    /// Take a channel out of a gang.
+    RemoveGangMember(lambda_model::GangId, lambda_model::ChannelId),
+    /// Remove a network route, named by its row.
+    RemoveRoute(String),
+    /// Remove the main column at this index.
+    RemoveMainColumn(usize),
+    /// Remove a loudness meter.
+    RemoveLoudness(lambda_model::LoudnessTap),
+    /// Remove the personal mix group at this index.
+    RemoveSendGroup(usize),
     /// Start or stop a recording.
     Recorder(screens::recorder::Armed),
 }
@@ -355,18 +384,23 @@ pub struct View {
     pub soft_keys: SoftKeysView,
     /// The taps of the Tap tempo soft keys, on the UI clock ([`Cx::now`]).
     pub tap: lambda_model::TapEstimator,
-    /// The operator's touch mode (Setup).
-    pub touch: theme::TouchMode,
     /// The operator's display scale (Setup).
     pub scale: theme::DisplayScale,
+    /// True: a text field that takes the focus by a touch brings the
+    /// on-screen keyboard ([`theme::keyboard`]). The program around the
+    /// app sets it, as it sets the scale: on in the native app, off in a
+    /// browser, which has its own keyboard. The number pad and the PIN pad
+    /// do not depend on it.
+    pub keyboard: bool,
+    /// The scale before the operator changed it, and the time of the
+    /// change, while the "Keep this size?" prompt waits
+    /// ([`screens::setup::scale_prompt`]).
+    pub scale_trial: Option<(theme::DisplayScale, f64)>,
     /// The personal mix's groups, which stay on this client.
     pub personal: screens::personal::PersonalView,
     /// The warnings that the operator put away on the Mixer and the Strip
     /// screens ([`screens::notice::key`]), until their words change.
     pub hidden_notices: Vec<String>,
-    /// True once this client had a touch, or is a touch device: the
-    /// automatic touch mode is then on.
-    pub touched: bool,
     /// The page of the mixer's columns when they do not all fit
     /// ([`screens::mixer::layout`]).
     pub page: usize,
@@ -375,12 +409,17 @@ pub struct View {
     pub followed: Option<StripRef>,
     /// The surface lock ([`screens::access`]).
     pub surface: screens::access::SurfaceLock,
+    /// True while the Screen panel shows the PIN pad of the next lock.
+    pub screen_pin: bool,
     /// The recording that moves to or from the operator's files.
     pub recorder: screens::recorder::Transfers,
-    /// The cue bus of this client: its PFL and AFL buttons, clear solo,
+    /// The cue bus of this client: its Solo keys, clear solo,
     /// cue meter, key listen and talkback dim act on it. It starts on Cue
     /// A and lasts for the session; the subscription tells the engine.
     pub cue: CueId,
+    /// What a strip's Solo key sends: PFL or AFL. The Cue column's switch
+    /// sets it; it lasts for the session and stays on this client.
+    pub solo_key: screens::strip::SoloKey,
 }
 
 /// A DCA spill: the mixer shows the DCA's members, page by page, in place
@@ -693,6 +732,7 @@ impl Default for View {
         Self {
             recorder: screens::recorder::Transfers::default(),
             cue: CueId::A,
+            solo_key: screens::strip::SoloKey::Pfl,
             screen: Screen::Mixer,
 
             selected: None,
@@ -722,21 +762,22 @@ impl Default for View {
             spill: None,
             soft_keys: SoftKeysView::default(),
             tap: lambda_model::TapEstimator::default(),
-            touch: theme::TouchMode::Auto,
             scale: theme::DisplayScale::default(),
+            keyboard: true,
+            scale_trial: None,
             personal: screens::personal::PersonalView::default(),
             hidden_notices: Vec::new(),
-            touched: false,
             page: 0,
             followed: None,
             surface: screens::access::SurfaceLock::default(),
+            screen_pin: false,
         }
     }
 }
 
 impl View {
     /// Ends every pending prompt, selection and armed two-step: each holds
-    /// what it showed of one engine run (the matrix Replace prompt and touch
+    /// what it showed of one engine run (the matrix Replace prompt and tap
     /// selection, the soundcheck panel and its shortcut prompts). For a new
     /// link, a new run of the engine and a new access.
     pub fn forget_prompts(&mut self) {
@@ -745,7 +786,6 @@ impl View {
         matrix.confirm = None;
         matrix.pick = None;
         matrix.stale = None;
-        matrix.press = None;
         self.patch.shortcut = None;
         self.patch.shortcut_stale = None;
         self.patch.soundcheck = false;
@@ -1181,12 +1221,6 @@ impl LambdaApp {
         &mut self.view
     }
 
-    /// The operator's touch mode, for the program around the app to keep
-    /// for this client; it sets it back through [`Self::view_mut`].
-    pub fn touch_mode(&self) -> theme::TouchMode {
-        self.view.touch
-    }
-
     /// The operator's display scale, for the program around the app to
     /// keep for this client; it sets it back through [`Self::view_mut`].
     pub fn display_scale(&self) -> theme::DisplayScale {
@@ -1211,6 +1245,8 @@ impl LambdaApp {
     /// host: an answer to the pairing request or the action of a notice.
     #[allow(clippy::too_many_lines, reason = "one frame, in order")]
     pub fn frame_with_host(&mut self, ui: &mut Ui, host: &HostState) -> Option<HostAction> {
+        // The on-screen keyboard's keys reach the field before any widget.
+        theme::keyboard::begin(ui.ctx(), self.view.keyboard);
         let now = ui.input(|input| input.time);
         // A dropped link ends the prompts, also when it opens again to the
         // same engine run.
@@ -1231,10 +1267,13 @@ impl LambdaApp {
             .into_iter()
             .filter(|screen| self.has_screen(*screen))
             .collect();
-        // The sizes of this frame: a touch turns the automatic mode on.
-        self.view.touched |= ui.input(egui::InputState::has_touch_screen);
-        self.view.touch.density(self.view.touched).install(ui.ctx());
         // The display scale is the zoom of the context, from the next frame.
+        // A scale that leaves less than the least width (a stored scale of
+        // an older version, or a narrower window) falls back to 100 %.
+        let pixels = ui.ctx().content_rect().width() * ui.ctx().zoom_factor();
+        if self.view.scale_trial.is_none() && !self.view.scale.fits(pixels) {
+            self.view.scale = theme::DisplayScale::X100;
+        }
         ui.ctx().set_zoom_factor(self.view.scale.factor());
         let link = self.session.link_state();
         let failure = self.session.link_failure();
@@ -1278,7 +1317,7 @@ impl LambdaApp {
             && !locked
             && !screens::plugin::holds_keys(ui.ctx())
             && ui.input(|input| input.key_pressed(egui::Key::Escape))
-            && !cancel_typing(ui.ctx())
+            && !theme::pad::cancel(ui.ctx())
             && self.view.overlay.take().is_none()
             && self.view.title_edit.take().is_none()
             && self.view.armed.take().is_none()
@@ -1316,18 +1355,9 @@ impl LambdaApp {
             keyboard(ui, &mut cx);
         }
         bars(ui, &mut cx, link, &screens);
-        // On a phone a banner has two lines, so its message is not cut. A
-        // banner is as high as its actions, touch size too.
-        let banner = if ui.available_width() < screens::mixer::PHONE {
-            BANNER + theme::LINE
-        } else if theme::Density::of(ui.ctx()) == theme::Density::Touch {
-            BANNER.max(theme::TOUCH + space::S6)
-        } else {
-            BANNER
-        };
         let fault_panel = |id: egui::Id| {
             egui::Panel::top(id)
-                .exact_size(banner)
+                .exact_size(BANNER)
                 .resizable(false)
                 .show_separator_line(false)
                 .frame(egui::Frame::new().fill(Token::Base.color()))
@@ -1408,10 +1438,7 @@ impl LambdaApp {
             } else if !all.is_empty() {
                 // Every notice is put away: a small "N hidden" keeps them in
                 // reach.
-                let height = match theme::Density::of(ui.ctx()) {
-                    theme::Density::Mouse => theme::LINE + space::S4,
-                    theme::Density::Touch => theme::TOUCH,
-                } + space::S6;
+                let height = BANNER;
                 egui::Panel::top(egui::Id::new("hidden-notices"))
                     .exact_size(height)
                     .resizable(false)
@@ -1478,6 +1505,8 @@ impl LambdaApp {
         screens::overlay::show(ui.ctx(), &mut cx);
         screens::access::view_hint(ui.ctx(), central.response.rect, cx.mirror.access());
         screens::access::show_lock(ui.ctx(), &mut cx.view.surface);
+        screens::screen::scale_prompt(ui.ctx(), &mut cx);
+        theme::widgets::reason_line(ui.ctx());
         let pairing = host
             .pairing
             .as_ref()
@@ -1488,6 +1517,7 @@ impl LambdaApp {
                 screens::overlay::pairing(ui.ctx(), request, show)
             })
             .map(HostAction::Pairing);
+        theme::keyboard::end(ui.ctx(), cx.view.keyboard);
         let commands = std::mem::take(&mut cx.commands);
         if dismiss {
             self.session.dismiss_notice();
@@ -1716,6 +1746,7 @@ fn keyboard(ui: &Ui, cx: &mut Cx<'_>) {
     use egui::Key;
     if cx.view.overlay.is_some()
         || ui.ctx().text_edit_focused()
+        || theme::pad::is_open(ui.ctx())
         || screens::plugin::holds_keys(ui.ctx())
         || screens::preamp::holds_keys(ui.ctx())
         || theme::rotary::holds_keys(ui.ctx())
@@ -1789,7 +1820,7 @@ fn bars(ui: &mut Ui, cx: &mut Cx<'_>, link: LinkState, screens: &[Screen]) {
             .frame(egui::Frame::new().fill(Token::Base.color()))
     };
     let bar = Bar::of(ui, cx, link, screens);
-    let row = theme::Density::of(ui.ctx()).control() + space::S8;
+    let row = CONTROL + space::S8;
     #[allow(clippy::cast_precision_loss, reason = "a few rows")]
     let height = TOP_BAR + row * bar.rows.len() as f32;
     let head = panel(egui::Panel::top("head"), height)
@@ -1798,11 +1829,12 @@ fn bars(ui: &mut Ui, cx: &mut Cx<'_>, link: LinkState, screens: &[Screen]) {
     ui.data_mut(|data| data.insert_temp(theme::widgets::top_bar_key(), bottom));
     // A mix client has its personal mix only: no name bar, no soft keys.
     if matches!(cx.mirror.access(), lambda_protocol::Access::Mix(_)) {
+        ui.data_mut(|data| data.remove::<f32>(theme::widgets::foot_key()));
         return;
     }
-    let density = theme::Density::of(ui.ctx());
-    panel(egui::Panel::bottom("names"), density.name_bar())
+    let names = panel(egui::Panel::bottom("names"), NAME_BAR)
         .show_inside(ui, |ui| screens::names::show(ui, cx));
+    let mut foot = names.response.rect.top();
     let folded = screens::softkeys::folded(ui.ctx()) && !cx.view.soft_keys.open;
     if !folded
         && cx
@@ -1810,9 +1842,11 @@ fn bars(ui: &mut Ui, cx: &mut Cx<'_>, link: LinkState, screens: &[Screen]) {
             .show()
             .is_some_and(|show| !show.soft_keys.is_empty())
     {
-        panel(egui::Panel::bottom("soft-keys"), screens::softkeys::BAR)
+        let keys = panel(egui::Panel::bottom("soft-keys"), screens::softkeys::BAR)
             .show_inside(ui, |ui| screens::softkeys::bar(ui, cx));
+        foot = keys.response.rect.top();
     }
+    ui.data_mut(|data| data.insert_temp(theme::widgets::foot_key(), foot));
 }
 
 /// How the top bar fits its items into the width, in this order of steps:
@@ -1844,10 +1878,6 @@ enum Fold {
     /// short.
     Verbs,
 }
-
-/// The engine readouts that keep their room first: DSP and the miss
-/// counters.
-const RESERVED: [&str; 3] = ["DSP", "misses", "underruns"];
 
 /// The gap between two parts of the top bar.
 const GAP: f32 = space::S12;
@@ -1955,7 +1985,7 @@ impl Bar {
             Fold::Tabs,
         ]
         .into_iter()
-        .find(|fold| bar.used(*fold) <= width - engine(*fold) - space::S24)
+        .find(|fold| bar.used(*fold) <= width - engine(*fold) - GAP * 2.0)
         .unwrap_or(Fold::Verbs);
         if bar.fold >= Fold::StatesBelow {
             bar.rows = pack(width, &state_widths, safety, verb);
@@ -2221,20 +2251,33 @@ fn words_width(ui: &Ui, cx: &Cx<'_>) -> f32 {
     }
 }
 
-/// The width of the engine pill and the reserved readouts. A `short` pill
-/// leaves out the engine kind.
+/// The width of the engine pill, the Screen button and the readouts that
+/// warn. A `short` pill leaves out the engine kind.
 fn status_width(ui: &Ui, mirror: &Mirror, link: LinkState, short: bool) -> f32 {
     let (_, engine) = engine_state(mirror, link, short);
     let pill = galley(ui, &engine, Role::Body, Token::Text, 240.0).size().x
         + space::S10 * 2.0
         + DOT
         + space::S6;
-    readouts(mirror)
+    warnings(mirror)
         .iter()
-        .filter(|(label, ..)| RESERVED.contains(label))
         .map(|(label, value, _)| readout_width(ui, label, value) + space::S12)
         .sum::<f32>()
         + pill
+        + space::S12
+        + theme::widgets::toggle_width(ui, SCREEN)
+}
+
+/// The label of the button that opens the Screen panel.
+const SCREEN: &str = "Screen";
+
+/// The engine readouts that warn (a DSP load from 85 %, a miss, an
+/// underrun, a waiting transaction): they stay in the top bar. Every
+/// reading is in the Screen panel.
+fn warnings(mirror: &Mirror) -> Vec<(&'static str, String, Token)> {
+    let mut cells = readouts(mirror);
+    cells.retain(|(.., token)| *token == Token::Warn);
+    cells
 }
 
 /// The top bar's first row at the left, from the left: λ, the wordmark,
@@ -2380,7 +2423,7 @@ fn scene_reading(ui: &mut Ui, cx: &mut Cx<'_>) {
         return;
     };
     let pad = space::S6;
-    let height = theme::Density::of(ui.ctx()).row();
+    let height = ROW;
     let (rect, response) = ui.allocate_exact_size(
         Vec2::new(scene_reading_width(ui, cx), height),
         Sense::click(),
@@ -2405,10 +2448,7 @@ fn scene_reading(ui: &mut Ui, cx: &mut Cx<'_>) {
     focus_outline(ui, &response, rect);
     let words = parts.join(" · ");
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &words));
-    if response
-        .on_hover_text(format!("{words}. Open Scenes"))
-        .clicked()
-    {
+    if response.hint(format!("{words}. Open Scenes")).clicked() {
         cx.view.screen = Screen::Scenes;
         cx.view.overlay = None;
     }
@@ -2418,7 +2458,7 @@ fn scene_reading(ui: &mut Ui, cx: &mut Cx<'_>) {
 /// of screens; with `verbs`, Copy, Paste and Reset under it.
 fn screen_menu(ui: &mut Ui, cx: &mut Cx<'_>, screens: &[Screen], verbs_in: bool) {
     let label = format!("{}…", cx.view.screen.label());
-    let response = toggle(ui, &label, true, false, Token::Text, None).on_hover_text("Screens");
+    let response = toggle(ui, &label, true, false, Token::Text, None).hint("Screens");
     egui::Popup::menu(&response).show(|ui| {
         ui.set_min_width(160.0);
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -2439,10 +2479,9 @@ fn screen_menu(ui: &mut Ui, cx: &mut Cx<'_>, screens: &[Screen], verbs_in: bool)
 }
 
 /// The top bar: the first row's left part ([`left_group`]); at the right
-/// the engine pill, then the engine readouts in order of need, health
-/// first. DSP and the miss counters keep their room; the other readouts
-/// that do not fit are left out whole. Under the first row, the rows of
-/// states that [`Bar`] packed.
+/// the readouts that warn, the engine pill and, at the right end, Screen,
+/// which opens the Screen panel ([`screens::screen`]). Under the first
+/// row, the rows of states that [`Bar`] packed.
 fn top_bar(ui: &mut Ui, cx: &mut Cx<'_>, link: LinkState, screens: &[Screen], bar: &Bar) {
     let rect = ui.max_rect();
     ui.painter().hline(
@@ -2457,7 +2496,7 @@ fn top_bar(ui: &mut Ui, cx: &mut Cx<'_>, link: LinkState, screens: &[Screen], ba
     let left_rect = Rect::from_min_max(
         first.min,
         Pos2::new(
-            (first.right() - status - space::S24).max(first.left()),
+            (first.right() - status - GAP * 2.0).max(first.left()),
             first.bottom(),
         ),
     );
@@ -2470,7 +2509,7 @@ fn top_bar(ui: &mut Ui, cx: &mut Cx<'_>, link: LinkState, screens: &[Screen], ba
     left_group(&mut left, cx, screens, bar);
     // The readouts take what the left part leaves.
     let used = (left_rect.left() + bar.used(bar.fold)).min(left_rect.right());
-    let right_rect = Rect::from_min_max(Pos2::new(used + space::S24, first.top()), first.max);
+    let right_rect = Rect::from_min_max(Pos2::new(used + GAP * 2.0, first.top()), first.max);
     let mut right = ui.new_child(
         UiBuilder::new()
             .max_rect(right_rect)
@@ -2478,35 +2517,22 @@ fn top_bar(ui: &mut Ui, cx: &mut Cx<'_>, link: LinkState, screens: &[Screen], ba
     );
     right.set_clip_rect(right_rect.intersect(ui.clip_rect()));
     right.spacing_mut().item_spacing.x = space::S12;
+    let open = matches!(cx.view.overlay, Some((Overlay::Screen, _)));
+    let screen = toggle(&mut right, SCREEN, true, open, Token::Accent, None)
+        .hint("The display scale, the lock, and the engine's readings");
+    if screen.clicked() {
+        cx.view.overlay = (!open).then(|| {
+            let at = Pos2::new(screen.rect.right(), screen.rect.bottom() + space::S4);
+            (Overlay::Screen, at)
+        });
+    }
     let (dot, engine) = engine_state(cx.mirror, link, short);
     let hint = engine_state(cx.mirror, link, false).1;
-    pill(&mut right, dot, &engine).on_hover_text(hint);
-    let all = readouts(cx.mirror);
-    let width = |label: &str, value: &str| readout_width(&right, label, value) + space::S12;
-    // The reserved readouts have their room; the others follow in order
-    // while they fit, and the first that does not fit ends them.
-    let mut room = right.available_width()
-        - all
-            .iter()
-            .filter(|(label, ..)| RESERVED.contains(label))
-            .map(|(label, value, _)| width(label, value))
-            .sum::<f32>();
-    let mut extras = true;
-    let mut cells = Vec::new();
-    for (label, value, token) in &all {
-        if RESERVED.contains(label) {
-            cells.push((label, value, *token));
-        } else if extras && width(label, value) <= room {
-            room -= width(label, value);
-            cells.push((label, value, *token));
-        } else {
-            extras = false;
-        }
+    pill(&mut right, dot, &engine).hint(hint);
+    for (label, value, token) in warnings(cx.mirror).into_iter().rev() {
+        readout(&mut right, label, &value, token);
     }
-    for (label, value, token) in cells.into_iter().rev() {
-        readout(&mut right, label, value, token);
-    }
-    let height = theme::Density::of(ui.ctx()).control() + space::S8;
+    let height = CONTROL + space::S8;
     for (index, items) in (0u8..).zip(&bar.rows) {
         let top = first.bottom() + f32::from(index) * height;
         let row_rect = Rect::from_min_size(
@@ -2570,10 +2596,10 @@ fn mix_state(ui: &mut Ui, label: &str, hint: &str, colour: Color32, end: &str) -
         text_width,
     );
     response
-        .on_hover_text(hint)
+        .hint(hint)
         .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label));
     toggle(ui, end, true, false, Token::Text, None)
-        .on_hover_text("Esc also ends it")
+        .hint("Esc also ends it")
         .clicked()
 }
 
@@ -2590,7 +2616,7 @@ fn verbs(ui: &mut Ui, cx: &mut Cx<'_>) {
             Verb::Reset => "Set inserts or a strip's processing to the defaults. Esc ends",
         };
         if toggle(ui, verb.label(), enabled, on, Token::Accent, None)
-            .on_hover_text(hint)
+            .hint(hint)
             .clicked()
         {
             cx.view.verb = if on { None } else { Some(verb) };
@@ -2675,7 +2701,7 @@ fn readout_width(ui: &Ui, label: &str, value: &str) -> f32 {
 }
 
 /// One readout: a dim mono label, then the value in mono.
-fn readout(ui: &mut Ui, label: &str, value: &str, token: Token) {
+pub(crate) fn readout(ui: &mut Ui, label: &str, value: &str, token: Token) {
     let size = Vec2::new(readout_width(ui, label, value), theme::LINE);
     let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
     let label_rect = paint_text(
@@ -2705,7 +2731,7 @@ fn readout(ui: &mut Ui, label: &str, value: &str, token: Token) {
 
 /// The engine readouts of the top bar, in order of need: label, value and
 /// colour.
-fn readouts(mirror: &Mirror) -> Vec<(&'static str, String, Token)> {
+pub(crate) fn readouts(mirror: &Mirror) -> Vec<(&'static str, String, Token)> {
     let capabilities = mirror.capabilities();
     let mut cells = Vec::new();
     if let Some(load) = mirror.load().filter(|load| load.budget_ns > 0) {

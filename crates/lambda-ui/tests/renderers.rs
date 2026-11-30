@@ -5,7 +5,7 @@
 
 mod support;
 
-use lambda_ui::screens::setup::Section;
+use lambda_ui::screens::setup::Page;
 use std::net::{IpAddr, Ipv4Addr};
 use std::num::NonZeroU16;
 
@@ -81,8 +81,7 @@ fn setup_lists_the_renderers_and_their_counters() {
         last_error: Some("Connection refused (os error 111)".into()),
     }]));
     let mut ui = Harness::desktop(&fake);
-    ui.open_setup(Section::Control);
-    let painted = ui.scroll_to("Object renderers");
+    let painted = ui.open_page(Page::Osc);
     assert!(shows(&painted, "Object renderers"));
     assert!(shows(&painted, "Room"));
     assert!(shows(&painted, "192.0.2.10:4001 · ADM-OSC"));
@@ -90,10 +89,7 @@ fn setup_lists_the_renderers_and_their_counters() {
         &painted,
         "Sent 1200 · 3 errors · Connection refused (os error 111)"
     ));
-    // The library column is tall: bring the action above the bottom bar.
-    ui.scroll(egui::Pos2::new(500.0, 400.0), egui::Vec2::new(0.0, -200.0));
-    ui.click_text("+ Add renderer");
-    let painted = ui.scroll(egui::Pos2::new(500.0, 400.0), egui::Vec2::new(0.0, -200.0));
+    let painted = ui.click_text("+ Add renderer");
     for label in ["Name", "Address", "UDP port", "Protocol", "Add renderer"] {
         assert!(shows(&painted, label), "the form has {label}");
     }
@@ -144,31 +140,31 @@ fn setup_keeps_one_confirmation_at_a_time() {
     let fake = FakeLink::new(show);
     let mut ui = Harness::new(&fake);
     ui.frames(4);
-    ui.open_setup(Section::Show);
+    ui.open_page(Page::RunningShow);
     ui.frames(2);
     ui.click_text("Save");
     ui.frames(3);
+    ui.open_page(Page::Library);
     let saved = fake.show().name.clone();
     ui.click_in_row("running", &saved);
     ui.frames(1);
 
-    ui.open_setup(Section::Control);
-    ui.scroll_to("Object renderers");
+    ui.open_page(Page::Osc);
     ui.click_text("Remove");
     let painted = ui.frames(1);
     assert!(shows(&painted, "Confirm remove"));
 
-    ui.open_setup(Section::Show);
+    ui.open_page(Page::Library);
     ui.click_text("Delete");
     let painted = ui.frames(1);
     assert!(shows(&painted, "Confirm delete"));
-    let painted = ui.open_setup(Section::Control);
+    let painted = ui.open_page(Page::Osc);
     assert!(
         shows(&painted, "Remove") && !shows(&painted, "Confirm remove"),
         "arming Delete must disarm renderer Remove"
     );
 
     ui.key(egui::Key::Escape);
-    let painted = ui.open_setup(Section::Show);
+    let painted = ui.open_page(Page::Library);
     assert!(!shows(&painted, "Confirm delete"));
 }

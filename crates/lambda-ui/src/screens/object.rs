@@ -85,7 +85,7 @@ pub fn controls(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, channel: &Channel) {
     if show.renderers.is_empty() {
         note(
             ui,
-            "No object renderer: add one in Setup, Control.",
+            "No object renderer: add one in Setup, Control, OSC.",
             Token::Dim,
         );
         return;
@@ -133,7 +133,7 @@ pub fn controls(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, channel: &Channel) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S8;
         text(ui, "Object number", Role::Body, Token::Dim);
-        number(ui, &mut wanted, 1..=u16::MAX, 64.0);
+        number(ui, "Object number", &mut wanted, 1..=u16::MAX, 1.0, 64.0);
     });
     if let Some(number) = NonZeroU16::new(wanted).filter(|n| *n != object.number) {
         match holder(show, channel, object.renderer, number) {

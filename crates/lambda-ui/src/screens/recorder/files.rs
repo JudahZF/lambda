@@ -23,8 +23,9 @@ use super::{Armed, clock, format_name, send};
 use crate::app::{self, Cx};
 use crate::link::{FileLink, TransferAnswer};
 use crate::session::Session;
-use crate::theme::widgets::{action, list_row, note, text, text_field, two_step};
-use crate::theme::{Role, Token, space};
+use crate::theme::widgets::Hint as _;
+use crate::theme::widgets::{action, cell, list_row, note, text, text_field, two_step};
+use crate::theme::{CONTROL, Role, Token, space};
 
 /// A recording that moves between the engine and the operator's files,
 /// the last result, and the rename that the operator types.
@@ -240,19 +241,20 @@ pub(super) fn list(ui: &mut Ui, cx: &mut Cx<'_>, rate: SampleRate, now: &Recorde
     let busy = cx.view.recorder.job.is_some();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S8;
-        text(ui, "Files", Role::Label, Token::Dim);
+        // A cell, so the label is centred on the row as the buttons are.
+        cell(ui, "Files", 40.0, Role::Label, Token::Dim);
         if action(ui, "Refresh", cx.online, false)
-            .on_hover_text("Read the recordings folder again")
+            .hint("Read the recordings folder again")
             .clicked()
         {
             send(cx, RecorderRequest::Refresh);
         }
         let upload = action(ui, "Upload…", cx.online && transfers && !busy, false)
-            .on_hover_text(
+            .hint(
                 "Send a WAV or FLAC file to the recordings folder. A file at another rate \
                  than the engine plays resampled",
             )
-            .on_disabled_hover_text(if busy {
+            .why(if busy {
                 "A transfer runs"
             } else {
                 "This app does not move files: copy them over SSH or a USB drive"
@@ -355,18 +357,15 @@ fn progress(ui: &mut Ui, cx: &mut Cx<'_>) {
 }
 
 /// One file: Load by a click on the row, then Download, Rename and Delete,
-/// or the rename field while the operator renames it.
+/// or the rename field while the operator renames it; its detail under it.
 fn row(ui: &mut Ui, cx: &mut Cx<'_>, rate: SampleRate, now: &RecorderState, file: &RecordingFile) {
     let name = file.name.as_str();
     let current = (now.player.as_ref()).is_some_and(|player| player.file == name);
     let recording = (now.recording.as_ref()).and_then(|take| take.file.as_deref()) == Some(name);
     let (detail, refused) = detail(file, rate, now.players);
     let plays = refused.is_none();
-    // A row as tall as its buttons: a touch row in touch mode.
-    let size = egui::vec2(
-        ui.available_width(),
-        crate::theme::Density::of(ui.ctx()).row(),
-    );
+    // A row as tall as its buttons.
+    let size = egui::vec2(ui.available_width(), CONTROL);
     let layout = egui::Layout::right_to_left(egui::Align::Center);
     ui.allocate_ui_with_layout(size, layout, |ui| {
         ui.spacing_mut().item_spacing.x = space::S4;
@@ -420,7 +419,7 @@ fn row(ui: &mut Ui, cx: &mut Cx<'_>, rate: SampleRate, now: &RecorderState, file
             send(cx, RecorderRequest::Delete(name.to_owned()));
         }
         if action(ui, "Rename", cx.online && !in_use, false)
-            .on_disabled_hover_text(why)
+            .why(why)
             .clicked()
         {
             cx.view.recorder.rename = Some((name.to_owned(), name.to_owned()));
@@ -432,15 +431,29 @@ fn row(ui: &mut Ui, cx: &mut Cx<'_>, rate: SampleRate, now: &RecorderState, file
             None => "Load it into the player, paused at its start",
         };
         let loads = action(ui, "Load", cx.online && plays && !current, false)
-            .on_hover_text(load)
-            .on_disabled_hover_text(load)
+            .hint(load)
+            .why(load)
             .clicked();
         // A click on the row loads it too.
-        let row = list_row(ui, name, &detail, current, cx.online && plays).clicked();
+        let row = list_row(ui, name, "", current, cx.online && plays).clicked();
         if (loads || row) && !current {
             send(cx, RecorderRequest::Load(Some(name.to_owned())));
         }
     });
+    // The detail on a line of its own, under the name: beside the
+    // buttons it would not fit a card.
+    if cx
+        .view
+        .recorder
+        .rename
+        .as_ref()
+        .is_none_or(|(from, _)| from != name)
+    {
+        ui.horizontal(|ui| {
+            ui.add_space(space::S8);
+            text(ui, &detail, Role::Label, Token::Dim);
+        });
+    }
 }
 
 /// The Download action of `file`, off with the reason when it cannot go.
@@ -469,7 +482,7 @@ fn download(ui: &mut Ui, cx: &mut Cx<'_>, file: &RecordingFile, recording: bool)
         _ => None,
     };
     let response = action(ui, "Download", cx.online && why.is_none(), false)
-        .on_disabled_hover_text(why.as_deref().unwrap_or("Offline"));
+        .why(why.as_deref().unwrap_or("Offline"));
     if response.clicked()
         && let Some(files) = cx.files.as_deref_mut()
     {

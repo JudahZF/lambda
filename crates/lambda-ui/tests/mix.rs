@@ -303,14 +303,14 @@ fn mix_on_a_channel_puts_its_sends_on_the_bus_faders() {
     let fake = FakeLink::new(demo_show());
     let mut ui = Harness::new(&fake);
     ui.frames(4);
-    // Kick's column has the leftmost Mix over the name bar.
+    // Kick's name tile has the leftmost Mix chip.
     let painted = ui.frames(1);
     let mix = painted
         .iter()
-        .filter(|line| line.text == "Mix" && line.rect.top() < 800.0)
+        .filter(|line| line.text == "Mix" && line.rect.top() > 990.0)
         .map(|line| line.rect.center())
         .min_by(|a, b| a.x.total_cmp(&b.x))
-        .expect("the columns show Mix");
+        .expect("the name tiles show Mix");
     ui.click(mix);
     let painted = ui.frames(2);
     assert_eq!(ui.app.view_mut().mix, Some(StripRef::Channel(KICK)));
@@ -416,7 +416,7 @@ fn an_fx_return_with_an_effect_is_one_transaction_and_starts_its_mix() {
     ui.click_text("+ Add bus");
     ui.click_text("FX return");
     ui.click_text("Reverb");
-    ui.click_in_row("Cancel  Esc", "Add");
+    ui.click_in_row("Cancel", "Add");
     assert_eq!(fake.history().len(), before + 1, "one transaction");
     let edits = last_edits(&fake);
     let Some(Edit::AddBus { bus, .. }) = edits.first() else {

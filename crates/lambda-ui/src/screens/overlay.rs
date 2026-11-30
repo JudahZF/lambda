@@ -34,14 +34,15 @@ use crate::screens::patch::{
 use crate::screens::plugin::plugin_detail;
 use crate::screens::strip::{rail_colour, width_name};
 use crate::screens::{inserts, signals, softkeys};
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
-    action, list_row, modal, note, number, popover, popover_title, text, text_field, toggle,
-    two_step,
+    action, guard_note, list_row, modal, note, number, popover, popover_title, text, text_field,
+    toggle, two_step,
 };
-use crate::theme::{LINE, Role, Token, radius, space};
+use crate::theme::{LINE, ROW, Role, TARGET, Token, radius, space};
 
 /// The width of a form popover.
-const WIDTH: f32 = 320.0;
+const WIDTH: f32 = 440.0;
 /// The most channels that one form adds.
 const MAX_COUNT: u8 = 64;
 
@@ -64,8 +65,9 @@ pub fn show(ctx: &egui::Context, cx: &mut Cx<'_>) {
         return;
     };
     let show = cx.mirror.show();
-    // Only the reasons need no show: a notice can come before one.
-    if show.is_none() && overlay != Overlay::Reasons {
+    // Only the reasons and the Screen panel need no show: a notice can
+    // come before one, and the lock is this screen's.
+    if show.is_none() && !matches!(overlay, Overlay::Reasons | Overlay::Screen) {
         cx.view.overlay = None;
         return;
     }
@@ -75,9 +77,12 @@ pub fn show(ctx: &egui::Context, cx: &mut Cx<'_>) {
     }
     let width = match overlay {
         Overlay::Automix(_) => super::automix::POPOVER,
-        Overlay::FxPicker(_) => WIDTH * 2.0,
+        Overlay::FxPicker(_) => WIDTH * 3.0,
         _ => WIDTH,
     };
+    // A row of the popover can open another overlay in its place (the
+    // Monitor popover's Talkback… and Generator…): that one stays.
+    let before = cx.view.overlay.clone();
     let outcome = popover(
         ctx,
         // One area per kind: a new kind sizes itself before it shows.
@@ -87,6 +92,7 @@ pub fn show(ctx: &egui::Context, cx: &mut Cx<'_>) {
         width,
         |ui| match (&mut overlay, show) {
             (Overlay::Reasons, _) => reasons(ui, cx),
+            (Overlay::Screen, _) => kept(super::screen::panel(ui, cx)),
             (_, None) => Outcome::Close,
             (Overlay::AddChannels(form), Some(show)) => channels_form(ui, cx, show, form),
             (Overlay::AddBus(form), Some(show)) => bus_form(ui, cx, show, form),
@@ -156,7 +162,8 @@ pub fn show(ctx: &egui::Context, cx: &mut Cx<'_>) {
     )
     .inner;
     match outcome {
-        Outcome::Open => cx.view.overlay = Some((overlay, pos)),
+        Outcome::Open if cx.view.overlay == before => cx.view.overlay = Some((overlay, pos)),
+        Outcome::Open => {}
         Outcome::Close => cx.view.overlay = None,
         Outcome::Next(next) => cx.view.overlay = Some((next, pos)),
         Outcome::Commit(edits) => {
@@ -224,7 +231,7 @@ fn buttons(
         if action(ui, label, enabled, false).clicked() {
             outcome = commit().map_or(Outcome::Close, Outcome::Commit);
         }
-        if action(ui, "Cancel  Esc", true, false).clicked() {
+        if action(ui, "Cancel", true, false).clicked() {
             outcome = Outcome::Close;
         }
     });
@@ -300,7 +307,7 @@ fn channels_form(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, form: &mut NewChanne
         Token::Text,
         None,
     )
-    .on_hover_text("Patch each channel to the next input that no channel uses")
+    .hint("Patch each channel to the next input that no channel uses")
     .clicked()
     {
         form.patch_inputs = !form.patch_inputs;
@@ -336,10 +343,7 @@ fn templates(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, form: &mut NewChannels) 
             idle => format!("{filled} FX, {idle} not running"),
         };
         let current = form.template == Some(template.id);
-        let size = egui::vec2(
-            ui.available_width(),
-            crate::theme::Density::of(ui.ctx()).row(),
-        );
+        let size = egui::vec2(ui.available_width(), ROW);
         let layout = egui::Layout::right_to_left(egui::Align::Center);
         ui.allocate_ui_with_layout(size, layout, |ui| {
             ui.spacing_mut().item_spacing.x = space::S4;
@@ -399,7 +403,7 @@ fn bus_form(ui: &mut Ui, cx: &Cx<'_>, show: &Show, form: &mut NewBus) -> Outcome
     if form.preset == BusPreset::Main {
         let switch = |ui: &mut Ui, label: &str, hint: &str, on: &mut bool| {
             if toggle(ui, label, true, *on, Token::Text, None)
-                .on_hover_text(hint)
+                .hint(hint)
                 .clicked()
             {
                 *on = !*on;
@@ -431,7 +435,7 @@ fn bus_form(ui: &mut Ui, cx: &Cx<'_>, show: &Show, form: &mut NewBus) -> Outcome
             for kind in effects {
                 let on = form.effect == Some(kind);
                 if toggle(ui, kind.name(), true, on, Token::Text, None)
-                    .on_hover_text("In insert 1, fully wet; the bus takes its name")
+                    .hint("In insert 1, fully wet; the bus takes its name")
                     .clicked()
                 {
                     form.effect = Some(kind);
@@ -449,9 +453,16 @@ fn bus_form(ui: &mut Ui, cx: &Cx<'_>, show: &Show, form: &mut NewBus) -> Outcome
 
 fn fx_picker(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -> Outcome {
     let strip = object_name(Some(show), &[], slot.strip.into());
-    // Two columns of families where the popover has their room (the
-    // window bounds it), one on a phone.
-    let two = ui.available_width() >= WIDTH * 2.0 - 1.0;
+    // Up to three columns of families, as many as the popover has room
+    // for (the window bounds it).
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "one to three columns"
+    )]
+    let count = ((ui.available_width() + 1.0) / WIDTH)
+        .floor()
+        .clamp(1.0, 3.0) as usize;
     popover_title(ui, "Add FX", &format!("{strip}, insert {}", slot.index + 1));
     ui.spacing_mut().item_spacing.y = 0.0;
     // Only kinds that the engine runs: others would be placeholders.
@@ -466,24 +477,33 @@ fn fx_picker(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -> Out
         })
         .filter(|(_, kinds)| !kinds.is_empty())
         .collect();
-    // The first column takes families until it holds half of the rows.
+    // Each column takes whole families, about its share of the rows.
     let rows: usize = families.iter().map(|(_, kinds)| kinds.len() + 1).sum();
-    let mut split = 0;
-    let mut first = 0;
-    while two && split < families.len() && first * 2 < rows {
-        first += families[split].1.len() + 1;
-        split += 1;
-    }
-    if !two {
-        split = families.len();
+    let mut parts: Vec<&[(FxFamily, Vec<FxKind>)]> = Vec::new();
+    let mut start = 0;
+    for column in 1..=count {
+        let mut end = start;
+        let mut held: usize = parts
+            .iter()
+            .flat_map(|part| part.iter())
+            .map(|(_, kinds)| kinds.len() + 1)
+            .sum();
+        // A family goes in this column while its middle is before the
+        // column's share of the rows.
+        while let Some((_, kinds)) = families.get(end) {
+            let size = kinds.len() + 1;
+            if column < count && (2 * held + size) * count > 2 * rows * column {
+                break;
+            }
+            held += size;
+            end += 1;
+        }
+        parts.push(&families[start..end]);
+        start = end;
     }
     let mut outcome = Outcome::Open;
-    let count = if two { 2 } else { 1 };
     ui.columns(count, |columns| {
-        for (ui, part) in columns
-            .iter_mut()
-            .zip([&families[..split], &families[split..]])
-        {
+        for (ui, part) in columns.iter_mut().zip(parts) {
             ui.spacing_mut().item_spacing.y = 0.0;
             for (family, kinds) in part {
                 ui.add_space(space::S8);
@@ -499,7 +519,7 @@ fn fx_picker(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -> Out
     ui.add_space(space::S8);
     ui.horizontal(|ui| {
         if action(ui, "From library…", cx.online, false)
-            .on_hover_text("Add an FX with the settings of a preset")
+            .hint("Add an FX with the settings of a preset")
             .clicked()
         {
             library::open(
@@ -512,7 +532,7 @@ fn fx_picker(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -> Out
             );
             outcome = Outcome::Next(Overlay::AddFromLibrary(slot));
         }
-        if action(ui, "Cancel  Esc", true, false).clicked() {
+        if action(ui, "Cancel", true, false).clicked() {
             outcome = Outcome::Close;
         }
     });
@@ -601,7 +621,7 @@ fn plugin_browser(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -
         }
     }
     ui.add_space(space::S8);
-    if action(ui, "Cancel  Esc", true, false).clicked() {
+    if action(ui, "Cancel", true, false).clicked() {
         outcome = Outcome::Close;
     }
     outcome
@@ -658,7 +678,7 @@ fn mix_picker(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) -> Out
         }
     }
     ui.add_space(space::S8);
-    if action(ui, "Cancel  Esc", true, false).clicked() {
+    if action(ui, "Cancel", true, false).clicked() {
         return Outcome::Close;
     }
     Outcome::Open
@@ -686,7 +706,7 @@ fn source_picker(ui: &mut Ui, show: &Show, bus: BusId) -> Outcome {
         let detail = refusal.clone().unwrap_or_else(|| kind_text(show, from));
         let row = list_row(ui, &label, &detail, false, refusal.is_none());
         if let Some(refusal) = &refusal {
-            row.on_hover_text(refusal);
+            row.hint(refusal);
         } else if row.clicked() {
             outcome = Outcome::Commit(vec![Edit::AddSend {
                 from,
@@ -703,7 +723,7 @@ fn source_picker(ui: &mut Ui, show: &Show, bus: BusId) -> Outcome {
         );
     }
     ui.add_space(space::S8);
-    if action(ui, "Cancel  Esc", true, false).clicked() {
+    if action(ui, "Cancel", true, false).clicked() {
         outcome = Outcome::Close;
     }
     outcome
@@ -732,7 +752,7 @@ fn assign_column(
     );
     let mut outcome = Outcome::Open;
     if toggle(ui, "Fill from here", true, *fill, Token::Accent, None)
-        .on_hover_text(
+        .hint(
             "A pick puts that strip here and the strips after it, in show order, \
              on the columns to the end of the layer",
         )
@@ -811,6 +831,7 @@ fn assign_column(
 /// that another column holds moves here. Under the list: Add column after
 /// (up to [`MAX_MAIN_COLUMNS`]), Remove column (not the last one) and
 /// Automatic (every main bus, then Cue).
+#[allow(clippy::too_many_lines, reason = "one list, then its four actions")]
 fn main_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, column: usize, add: bool) -> Outcome {
     let columns = mixer::main_columns(show);
     let current = (!add).then(|| columns.get(column).copied()).flatten();
@@ -837,9 +858,7 @@ fn main_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, column: usize, add: bo
                 current == Some(MainColumn::Mix),
                 online,
             )
-            .on_hover_text(
-                "The bus of the active mix. While no bus mix is active, the first main bus",
-            );
+            .hint("The bus of the active mix. While no bus mix is active, the first main bus");
             if mixed.clicked() {
                 outcome = pick(MainColumn::Mix);
             }
@@ -899,13 +918,20 @@ fn main_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, column: usize, add: bo
             outcome = Outcome::Next(Overlay::MainColumn { column, add: true });
         }
         if !add
-            && action(ui, "Remove column", online && columns.len() > 1, false).clicked()
+            && two_step(
+                ui,
+                &mut cx.view.armed,
+                Armed::RemoveMainColumn(column),
+                "Remove column",
+                "Confirm remove",
+                online && columns.len() > 1,
+            )
             && let Some(edit) = edits::remove_main_column(show, column)
         {
             outcome = Outcome::Commit(vec![edit]);
         }
         if action(ui, "Automatic", online && show.layers.main.is_some(), false)
-            .on_hover_text("Every main bus, then Cue")
+            .hint("Every main bus, then Cue")
             .clicked()
         {
             outcome = Outcome::Commit(vec![Edit::SetMainColumns(None)]);
@@ -1017,9 +1043,9 @@ fn group_settings(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, group: GroupRef) ->
         choice_row(ui, "Colour", |ui| {
             for colour in PALETTE {
                 let (rect, response) =
-                    ui.allocate_exact_size(egui::vec2(18.0, 18.0), Sense::click());
+                    ui.allocate_exact_size(egui::Vec2::splat(TARGET), Sense::click());
                 ui.painter()
-                    .rect_filled(rect.shrink(2.0), radius::SMALL, rail_colour(colour));
+                    .rect_filled(rect.shrink(8.0), radius::SMALL, rail_colour(colour));
                 let border = if current == colour {
                     Some(Token::Text)
                 } else if response.hovered() {
@@ -1054,7 +1080,7 @@ fn group_settings(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, group: GroupRef) ->
         ) {
             outcome = Outcome::Commit(vec![Edit::RemoveGroup(group)]);
         }
-        if action(ui, "Close  Esc", true, false).clicked() {
+        if action(ui, "Close", true, false).clicked() {
             outcome = Outcome::Close;
         }
     });
@@ -1153,9 +1179,10 @@ fn strip_settings(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) ->
     });
     choice_row(ui, "Colour", |ui| {
         for colour in PALETTE {
-            let (rect, response) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), Sense::click());
+            let (rect, response) =
+                ui.allocate_exact_size(egui::Vec2::splat(TARGET), Sense::click());
             ui.painter()
-                .rect_filled(rect.shrink(2.0), radius::SMALL, rail_colour(colour));
+                .rect_filled(rect.shrink(8.0), radius::SMALL, rail_colour(colour));
             let border = if view.colour() == colour {
                 Some(Token::Text)
             } else if response.hovered() {
@@ -1186,7 +1213,7 @@ fn strip_settings(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) ->
     }
     if let StripRef::Channel(channel) = strip
         && action(ui, "Save inserts as template…", online, false)
-            .on_hover_text("A template that new channels can start from")
+            .hint("A template that new channels can start from")
             .clicked()
     {
         outcome = Outcome::Next(Overlay::SaveTemplate(channel, view.name().to_owned()));
@@ -1198,7 +1225,7 @@ fn strip_settings(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) ->
     ui.add_space(space::S8);
     ui.horizontal(|ui| {
         if action(ui, "Name strips…", online, false)
-            .on_hover_text("Name this strip and the next ones with a prefix and a number")
+            .hint("Name this strip and the next ones with a prefix and a number")
             .clicked()
         {
             outcome = Outcome::Next(Overlay::NameStrips(edits::NameStrips::new(show, strip)));
@@ -1206,7 +1233,7 @@ fn strip_settings(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) ->
         if action(ui, "Remove…", online, false).clicked() {
             outcome = Outcome::Next(Overlay::RemoveStrip(strip));
         }
-        if action(ui, "Close  Esc", true, false).clicked() {
+        if action(ui, "Close", true, false).clicked() {
             outcome = Outcome::Close;
         }
     });
@@ -1219,10 +1246,10 @@ fn library_row(ui: &mut Ui, cx: &mut Cx<'_>, strip: StripRef, name: &str) -> boo
     let online = cx.online;
     ui.horizontal(|ui| {
         let open = action(ui, "Library…", online, false)
-            .on_hover_text("Recall a strip preset")
+            .hint("Recall a strip preset")
             .clicked();
         let save = action(ui, "Save strip as preset…", online, false)
-            .on_hover_text("Store this strip's processing in the engine's library")
+            .hint("Store this strip's processing in the engine's library")
             .clicked();
         if open || save {
             let name = save.then(|| name.to_owned());
@@ -1288,10 +1315,10 @@ fn name_strips_form(
     ui.add_space(space::S8);
     let room = u16::try_from(edits::same_kind_from(show, form.strip).len()).unwrap_or(u16::MAX);
     choice_row(ui, "First number", |ui| {
-        number(ui, &mut form.start, 0..=9999, 56.0);
+        number(ui, "First number", &mut form.start, 0..=9999, 1.0, 56.0);
     });
     choice_row(ui, "Strips", |ui| {
-        number(ui, &mut form.count, 1..=room.max(1), 56.0);
+        number(ui, "Strips", &mut form.count, 1..=room.max(1), 1.0, 56.0);
         text(ui, format!("at most {room}"), Role::Body, Token::Dim);
     });
     let edits = edits::name_strips(show, form);
@@ -1394,7 +1421,7 @@ fn remove(ui: &mut Ui, show: &Show, strip: StripRef) -> Outcome {
         if action(ui, "Remove", true, false).clicked() {
             outcome = Outcome::Commit(vec![remove_strip(strip)]);
         }
-        if action(ui, "Cancel  Esc", true, false).clicked() {
+        if action(ui, "Cancel", true, false).clicked() {
             outcome = Outcome::Close;
         }
     });
@@ -1414,7 +1441,7 @@ fn reasons(ui: &mut Ui, cx: &Cx<'_>) -> Outcome {
         ui.add_space(space::S4);
     }
     ui.add_space(space::S4);
-    if action(ui, "Close  Esc", true, false).clicked() {
+    if action(ui, "Close", true, false).clicked() {
         Outcome::Close
     } else {
         Outcome::Open
@@ -1441,7 +1468,7 @@ pub fn pairing(
             Token::Dim,
         );
         ui.add_space(space::S8);
-        text(ui, &request.code, Role::Title, Token::Text);
+        text(ui, &request.code, Role::Display, Token::Text);
         text(
             ui,
             format!("Expires in {}:{:02}", seconds / 60, seconds % 60),
@@ -1465,25 +1492,36 @@ pub fn pairing(
             );
         }
         ui.add_space(space::S8);
+        // Reset pairing takes two taps. The modal has no view state: the
+        // arm is in egui's memory.
+        let key = Id::new("pairing-reset");
+        let mut armed = ui
+            .data(|data| data.get_temp::<bool>(key))
+            .unwrap_or(false)
+            .then_some(());
         let answer = ui
             .horizontal(|ui| {
-                let dismiss = action(ui, "Dismiss  Esc", true, false);
-                let reset = action(ui, "Reset pairing", true, false).on_hover_text(
-                    "Cancel this code and clear the wrong-code lock. \
-                 The next request gets a new code. Paired clients stay paired.",
-                );
+                let dismiss = action(ui, "Dismiss", true, false);
+                let reset = two_step(ui, &mut armed, (), "Reset pairing", "Confirm reset", true);
                 if ui.ctx().memory(egui::Memory::focused).is_none() {
                     dismiss.request_focus();
                 }
                 if dismiss.clicked() {
                     Some(PairingAction::Dismiss)
-                } else if reset.clicked() {
+                } else if reset {
                     Some(PairingAction::Reset)
                 } else {
                     None
                 }
             })
             .inner;
+        guard_note(
+            ui,
+            "Reset pairing cancels this code and clears the wrong-code lock. The next request \
+             gets a new code. Paired clients stay paired.",
+            armed.is_some(),
+        );
+        ui.data_mut(|data| data.insert_temp(key, armed.is_some() && answer.is_none()));
         picked.map(PairingAction::Access).or(answer)
     });
     if escape {
@@ -1494,12 +1532,12 @@ pub fn pairing(
 }
 
 /// The height of a picker's channel list before it scrolls.
-const LIST_HEIGHT: f32 = 320.0;
+const LIST_HEIGHT: f32 = ROW * 10.0;
 
 /// Cancel at the foot of a picker.
 fn cancel(ui: &mut Ui, outcome: Outcome) -> Outcome {
     ui.add_space(space::S8);
-    if action(ui, "Cancel  Esc", true, false).clicked() {
+    if action(ui, "Cancel", true, false).clicked() {
         Outcome::Close
     } else {
         outcome
@@ -1955,7 +1993,7 @@ fn send_form(ui: &mut Ui, cx: &Cx<'_>, show: &Show, form: &mut SendForm) -> Outc
     form.output = form.output.min(last);
     choice_row(ui, "First output", |ui| {
         let mut first = form.output + 1;
-        number(ui, &mut first, 1..=last + 1, 56.0);
+        number(ui, "First output", &mut first, 1..=last + 1, 1.0, 56.0);
         form.output = first - 1;
         let outputs = io_label(
             crate::screens::patch::Port::Out,

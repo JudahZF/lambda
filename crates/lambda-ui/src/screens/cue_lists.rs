@@ -14,10 +14,12 @@ use lambda_protocol::SceneRequest;
 
 use super::scenes::request;
 use crate::app::{Armed, Cx};
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
-    ButtonKind, button, cell, list_row, note, number, section, text, text_field, toggle, two_step,
+    ButtonKind, action_toggle, button, cell, list_row, note, number, section, text, text_field,
+    two_step,
 };
-use crate::theme::{Density, Role, Token, space};
+use crate::theme::{CONTROL, Role, Token, least, space};
 
 /// A text field of the editor that the operator types in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,8 +149,9 @@ fn editor(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, list: &CueList, selected: O
         ui.spacing_mut().item_spacing = Vec2::splat(space::S4);
         let active = show.pointers.list == Some(list.id);
         let hint = "While on, Go, Next and Previous follow this list, from its first cue.";
-        if toggle(ui, "Active", online, active, Token::Accent, None)
-            .on_hover_text(hint)
+        // As high as the actions beside it.
+        if action_toggle(ui, "Active", online, active, Token::Accent)
+            .hint(hint)
             .clicked()
         {
             let list = (!active).then_some(list.id);
@@ -205,12 +208,12 @@ fn editor(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, list: &CueList, selected: O
 
 /// The widths of the columns of a cue row: place, number, name, scene,
 /// Up, Down and Remove. Each control keeps its column whatever the texts.
-const COLUMNS: [f32; 8] = [32.0, 72.0, 160.0, 180.0, 56.0, 64.0, 88.0, 136.0];
+const COLUMNS: [f32; 8] = [40.0, 84.0, 180.0, 200.0, 64.0, 80.0, 112.0, 160.0];
 
 /// Draws `add` in a column of `width`, as high as a control, at the
 /// left of it.
 fn column(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
-    let height = Density::of(ui.ctx()).control();
+    let height = CONTROL;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
     let layout = egui::Layout::left_to_right(egui::Align::Center);
     let mut cell = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
@@ -279,7 +282,7 @@ fn cue_row(
                 ButtonKind::Outline,
                 online && list.cues.len() > 1,
             )
-            .on_hover_text(hint)
+            .hint(hint)
             .clicked()
             {
                 cx.view.scenes.lists.moving = (!moving).then_some((cue.id, at + 1));
@@ -332,7 +335,7 @@ fn cue_row(
         }
     });
     if narrow {
-        // Too narrow for one line (a tablet's right pane, a phone): the
+        // Too narrow for one line (a tablet's right pane): the
         // scene and the actions take a second line under the fields.
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::splat(space::S4);
@@ -369,9 +372,10 @@ fn move_line(
             Role::Body,
             Token::Text,
         );
-        let width = Density::of(ui.ctx()).least(Vec2::new(56.0, 0.0)).x;
-        let field = number(ui, &mut place, 1..=list.cues.len(), width);
-        let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let width = least(Vec2::new(56.0, 0.0)).x;
+        let field = number(ui, "Place", &mut place, 1..=list.cues.len(), 1.0, width);
+        // Enter on the number pad sets the place and moves the cue.
+        let entered = field.changed() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         text(
             ui,
             format!("of {}", list.cues.len()),

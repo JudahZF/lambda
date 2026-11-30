@@ -65,14 +65,18 @@ use lambda_protocol::{
 
 use crate::app::{Command, Cx};
 use crate::scale::{Curve, Format, Scale};
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
     ButtonKind, button, focus_outline, note, paint_text, popover_title, text, toggle, toggle_at,
     typed_reading,
 };
-use crate::theme::{ROW, Role, Token, radius, space};
+use crate::theme::{CONTROL, ROW, Role, TARGET, Token, least, radius, space};
 
 /// How long phantom power needs a press, in seconds.
 pub const HOLD: f64 = 1.0;
+/// How long "Hold for 1 s" shows after a press that was too short, in
+/// seconds.
+const TAP_HINT: f64 = 3.0;
 
 /// The shortest time between two values that one drag sends, in seconds.
 /// The host sends each to the device and waits for its confirmation; a
@@ -89,8 +93,6 @@ const HIGH_PASS_STEPS: [f32; 13] = [
 const LABEL: f32 = 96.0;
 /// The width of the preamp popover.
 const POPOVER: f32 = 400.0;
-/// The widest track of a stepped control.
-const TRACK: f32 = 200.0;
 /// The width of a stepped control's reading.
 const READING: f32 = 60.0;
 
@@ -499,7 +501,7 @@ fn controls(
         if let Some(linked) = link {
             let words = if *linked { "Linked" } else { "Link" };
             let response = toggle(ui, words, true, *linked, Token::Accent, None)
-                .on_hover_text("Move both preamps of the stereo channel together");
+                .hint("Move both preamps of the stereo channel together");
             if response.clicked() {
                 *linked = !*linked;
             }
@@ -661,7 +663,7 @@ fn value_rows(
 /// Shows `why` on hover of a disabled control.
 fn hover_why(response: egui::Response, why: Option<&str>) {
     if let Some(why) = why {
-        response.on_hover_text(why);
+        response.hint(why);
     }
 }
 
@@ -872,7 +874,7 @@ fn key_step(ui: &Ui, response: &egui::Response, up: Option<f32>, down: Option<f3
 /// the track moves the value by the pointer's travel (Shift: finely), on
 /// the grid; a press alone does not move it. While it drags, a large
 /// reading shows the value over the track. With the keyboard focus, the
-/// arrow keys step it. A double-click on the reading types a value. A
+/// arrow keys step it. A tap on the reading opens the number pad. A
 /// disabled control is faint and says why on hover.
 fn stepped(ui: &mut Ui, control: &Stepped<'_>) -> Option<Move> {
     let enabled = control.why.is_none();
@@ -881,12 +883,14 @@ fn stepped(ui: &mut Ui, control: &Stepped<'_>) -> Option<Move> {
     let id = control.id;
     let down = next_step(steps, control.wanted, false);
     let up = next_step(steps, control.wanted, true);
+    let left = ui.cursor().left();
     let mut moved = step_button(ui, "−", down, control.why).map(Move::Step);
-    // In touch mode the track, the steps and the reading are touch-high.
-    let height = crate::theme::Density::of(ui.ctx()).control();
-    let room = ui.available_width() - READING - 2.0 * height - 3.0 * space::S4;
-    let (rect, _) =
-        ui.allocate_exact_size(Vec2::new(room.clamp(48.0, TRACK), height), Sense::hover());
+    // The track takes the width that −, + and the reading leave: + is as
+    // wide as −. The track, the steps and the reading take a finger.
+    let height = CONTROL;
+    let step = ui.cursor().left() - left;
+    let room = ui.available_width() - READING - step - ui.spacing().item_spacing.x;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(room.max(TARGET), height), Sense::hover());
     let sense = if enabled {
         Sense::click_and_drag()
     } else {
@@ -897,13 +901,18 @@ fn stepped(ui: &mut Ui, control: &Stepped<'_>) -> Option<Move> {
         moved = Some(Move::Step(next));
     }
     let (reading, _) = ui.allocate_exact_size(Vec2::new(READING, height), Sense::hover());
+    let entry = crate::theme::pad::ValueEntry {
+        title: control.name,
+        scale: &scale,
+        shown: control.device,
+        default: None,
+    };
     let typed = typed_reading(
         ui,
         id.with("typed"),
         reading,
         enabled,
-        &scale,
-        control.device,
+        &entry,
         control.token,
     );
     if let Some(value) = typed {
@@ -957,7 +966,7 @@ fn stepped(ui: &mut Ui, control: &Stepped<'_>) -> Option<Move> {
     if let Some(value) = target {
         paint_large_reading(ui, rect, &scale, value, control.device);
     }
-    let response = response.on_hover_text(
+    let response = response.hint(
         control
             .why
             .unwrap_or("Drag, or use the arrow keys, to step the value"),
@@ -1069,11 +1078,12 @@ fn value_text(value: PreampValue) -> String {
 /// button and stays on it for [`HOLD`] seconds returns true once; the
 /// button fills as the press goes on. A press that leaves the button (a
 /// drag, or a touch that slides off) is cancelled until its release, and
-/// its progress goes. A click alone, or a key, returns false. A disabled
-/// button says `why` on hover.
+/// its progress goes. A click alone, or a key, returns false, and "Hold for
+/// 1 s" shows beside the button for a few seconds. A disabled button says
+/// `why` on hover and on a press.
 fn phantom(ui: &mut Ui, id: Id, why: Option<&str>, on: bool) -> bool {
     let enabled = why.is_none();
-    let size = crate::theme::Density::of(ui.ctx()).least(Vec2::new(56.0, ROW));
+    let size = least(Vec2::new(56.0, ROW));
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     toggle_at(ui, rect, id, "48V", enabled, on, Token::Warn);
     // Drag sense: egui ends a click-only press after its click time.
@@ -1084,7 +1094,7 @@ fn phantom(ui: &mut Ui, id: Id, why: Option<&str>, on: bool) -> bool {
     };
     let response = ui
         .interact(rect, id.with("hold"), sense)
-        .on_hover_text(why.unwrap_or("Hold for 1 s to switch phantom power"));
+        .hint(why.unwrap_or("Hold for 1 s to switch phantom power"));
     let now = ui.input(|input| input.time);
     let inside = ui
         .input(|input| input.pointer.interact_pos())
@@ -1112,7 +1122,20 @@ fn phantom(ui: &mut Ui, id: Id, why: Option<&str>, on: bool) -> bool {
             ui.ctx().request_repaint();
         }
     } else {
+        // A press that ended before the hold: say that it is a hold.
+        if matches!(press, Some((_, false, _))) {
+            ui.data_mut(|data| data.insert_temp(id.with("tap"), now));
+        }
         press = None;
+    }
+    let tapped = ui.data(|data| data.get_temp::<f64>(id.with("tap")));
+    if let Some(left) = tapped
+        .map(|at| TAP_HINT - (now - at))
+        .filter(|left| *left > 0.0)
+    {
+        text(ui, "Hold for 1 s", Role::Body, Token::Warn);
+        #[allow(clippy::cast_possible_truncation, reason = "a few seconds")]
+        ui.ctx().request_repaint_after_secs(left as f32);
     }
     ui.data_mut(|data| match press {
         Some(press) => {
@@ -1125,7 +1148,8 @@ fn phantom(ui: &mut Ui, id: Id, why: Option<&str>, on: bool) -> bool {
 
 /// The gain reading of a mixer column.
 pub struct Readout {
-    /// The gain in dB with no unit (`39.6`): of the first preamp.
+    /// The gain in dB with its sign and no unit (`+38`, `+39.6`): of the
+    /// first preamp.
     pub text: String,
     /// False while the device is offline, or for a driver preamp that the
     /// host does not report: the reading is then the show's value.
@@ -1151,8 +1175,13 @@ pub fn readout(cx: &Cx<'_>, show: &Show, channel: &Channel) -> Option<Readout> {
             format!("{prefix}{}", gain_text(gain(side).0))
         })
         .collect();
+    // `+38`, or `+39.6` off the whole dB.
+    let text = format!("{db:+.1}");
+    let text = text
+        .strip_suffix(".0")
+        .map_or_else(|| text.clone(), str::to_owned);
     Some(Readout {
-        text: format!("{db:.1}"),
+        text,
         online,
         hover: format!("Preamp gain {}. Click to change it.", words.join(", ")),
     })

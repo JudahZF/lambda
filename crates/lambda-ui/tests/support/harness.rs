@@ -3,10 +3,11 @@
 //! it painted.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use egui::{Event, ImageData, Pos2, RawInput, Rect, Shape, Vec2};
 use lambda_model::{Change, Edit};
-use lambda_ui::screens::setup::Section;
+use lambda_ui::screens::setup::{Page, Section};
 use lambda_ui::{FakeLink, HostAction, HostState, LambdaApp, Screen};
 
 use super::{FakeConnector, FakeNetwork};
@@ -74,7 +75,7 @@ impl Harness {
             images: Vec::new(),
             textures: HashMap::new(),
             dropped: Vec::new(),
-            size: Vec2::new(1600.0, 920.0),
+            size: Vec2::new(1920.0, 1080.0),
             widgets: Vec::new(),
             described: Vec::new(),
             shown: Vec::new(),
@@ -93,7 +94,7 @@ impl Harness {
         );
         harness.app = app
             .with_network(Box::new(FakeNetwork::new()))
-            .with_connector(Box::new(FakeConnector(fake.clone())));
+            .with_connector(Box::new(FakeConnector(fake.clone(), Rc::default())));
         harness
     }
 
@@ -114,9 +115,17 @@ impl Harness {
         self.frames(2)
     }
 
-    /// Opens Setup on `section`, then runs frames.
+    /// Opens Setup on `section`, at its first page, then runs frames.
     pub fn open_setup(&mut self, section: Section) -> Vec<Painted> {
         self.app.view_mut().setup.section = section;
+        self.open(Screen::Setup)
+    }
+
+    /// Opens Setup on `page`, then runs frames.
+    pub fn open_page(&mut self, page: Page) -> Vec<Painted> {
+        let setup = &mut self.app.view_mut().setup;
+        setup.section = page.section();
+        setup.page = Some(page);
         self.open(Screen::Setup)
     }
 
@@ -298,6 +307,43 @@ impl Harness {
         self.frame(vec![button(false)]);
     }
 
+    /// A tap of a finger at `pos`, as a touch screen gives it: the touch
+    /// with the pointer events that egui makes of it, the release and
+    /// the pointer gone in one frame. Then runs frames.
+    pub fn tap(&mut self, pos: Pos2) -> Vec<Painted> {
+        let modifiers = self.modifiers;
+        let touch = |phase| Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(1),
+            phase,
+            pos,
+            force: None,
+        };
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        self.frame(vec![
+            touch(egui::TouchPhase::Start),
+            Event::PointerMoved(pos),
+            button(true),
+        ]);
+        self.frame(vec![
+            touch(egui::TouchPhase::End),
+            button(false),
+            Event::PointerGone,
+        ]);
+        self.frames(2)
+    }
+
+    /// Taps the first painted `text`, then runs frames.
+    pub fn tap_text(&mut self, text: &str) -> Vec<Painted> {
+        let painted = self.frames(1);
+        self.tap(find(&painted, text).center())
+    }
+
     /// Scrolls at `pos` by `delta` points, then runs frames.
     pub fn scroll(&mut self, pos: Pos2, delta: Vec2) -> Vec<Painted> {
         let modifiers = self.modifiers;
@@ -319,7 +365,7 @@ fn boxes(shape: &Shape, clip: Rect, whole: &mut Vec<Rect>, cut: &mut Vec<Rect>) 
         Shape::Rect(rect) if rect.fill.a() > 0 || !rect.stroke.is_empty() => {
             let size = rect.rect.size();
             let seen = rect.rect.intersect(clip);
-            if size.y >= 12.0 && size.y <= 48.0 && size.x <= 320.0 && seen.is_positive() {
+            if size.y >= 12.0 && size.y <= 56.0 && size.x <= 320.0 && seen.is_positive() {
                 if seen == rect.rect {
                     whole.push(seen);
                 } else {

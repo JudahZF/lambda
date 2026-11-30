@@ -167,8 +167,8 @@ impl NetworkLink for FakeNetwork {
 }
 
 /// A connector that finds one engine, has one saved, and connects every
-/// address to the same fake engine.
-pub struct FakeConnector(pub FakeLink);
+/// address to the same fake engine. It logs the addresses that it forgets.
+pub struct FakeConnector(pub FakeLink, pub Rc<RefCell<Vec<String>>>);
 
 impl Connector for FakeConnector {
     fn found(&mut self) -> Vec<FoundEngine> {
@@ -193,5 +193,7 @@ impl Connector for FakeConnector {
         Box::new(self.0.clone())
     }
 
-    fn forget(&mut self, _address: &str) {}
+    fn forget(&mut self, address: &str) {
+        self.1.borrow_mut().push(address.to_owned());
+    }
 }

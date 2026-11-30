@@ -49,15 +49,26 @@ fn show(keys: Vec<SoftKey>) -> Show {
     show
 }
 
-/// The centre of the soft key whose name is `name`: the lowest such text,
-/// as the bar sits under the screen.
+/// The centre of the soft key whose name is `name`: the leftmost such text
+/// in the bar, over the name bar. The scene block's Go is at the bar's
+/// right end.
 fn key_at(painted: &[Painted], name: &str) -> egui::Pos2 {
     painted
         .iter()
-        .filter(|line| line.text == name)
+        .filter(|line| line.text == name && (900.0..990.0).contains(&line.rect.top()))
         .map(|line| line.rect.center())
-        .max_by(|a, b| a.y.total_cmp(&b.y))
+        .min_by(|a, b| a.x.total_cmp(&b.x))
         .unwrap_or_else(|| panic!("no soft key {name:?}"))
+}
+
+/// The centre of the scene block's Go: the rightmost `Go` of the bar.
+fn bar_go(painted: &[Painted]) -> egui::Pos2 {
+    painted
+        .iter()
+        .filter(|line| line.text == "Go" && (900.0..990.0).contains(&line.rect.top()))
+        .map(|line| line.rect.center())
+        .max_by(|a, b| a.x.total_cmp(&b.x))
+        .unwrap_or_else(|| panic!("no Go on the bar"))
 }
 
 /// Each key shows its label, or a name made from its action, its keyboard
@@ -149,6 +160,32 @@ fn a_go_key_waits_for_the_answer_to_the_first_press() {
     ui.frames(2);
     assert_eq!(fake.show().pointers.last, Some(VERSE));
     assert!(ui.app.session().mirror().notice().is_none(), "no stale Go");
+}
+
+/// Go at the right end of the bar names the next scene on every screen and
+/// recalls it by the Scenes screen's rule: while a scene request waits for
+/// its answer, Go waits too, so a second press sends no stale Go. A client
+/// that may not recall scenes has no scene block.
+#[test]
+fn go_on_the_bar_recalls_the_next_scene_by_the_scenes_rule() {
+    let fake = FakeLink::new(show(vec![key(1, "", SoftKeyAction::ClearSolo)]));
+    let mut ui = Harness::new(&fake);
+    let painted = ui.open(Screen::Patch);
+    assert!(shows(&painted, "Next scene") && shows(&painted, "Verse"));
+    fake.hold(true);
+    let go = bar_go(&painted);
+    ui.click(go);
+    let painted = ui.frames(1);
+    assert!(shows(&painted, "Next scene · waiting"));
+    ui.click(go);
+    fake.hold(false);
+    ui.frames(2);
+    assert_eq!(fake.show().pointers.last, Some(VERSE), "Go recalled Verse");
+    assert!(ui.app.session().mirror().notice().is_none(), "no stale Go");
+
+    fake.set_access(lambda_protocol::Access::View);
+    let painted = ui.frames(3);
+    assert!(!shows(&painted, "Next scene"), "a view client has no Go");
 }
 
 /// Tap tempo: the key shows the Delays' tempo; from the second tap of a
@@ -249,10 +286,20 @@ fn a_show_with_no_key_shows_the_entry_and_no_bar() {
 fn the_editor_adds_a_picked_key_and_removes_one_in_two_steps() {
     let fake = FakeLink::new(show(Vec::new()));
     let mut ui = Harness::new(&fake);
+    // A window tall enough for the whole editor, so none of it scrolls.
+    ui.size = egui::Vec2::new(1920.0, 1600.0);
     ui.open(Screen::Mixer);
     ui.click_text("Soft keys…");
-    ui.click_text("+ Add key");
-    let painted = ui.click_text("Kick");
+    let painted = ui.click_text("+ Add key");
+    // The editor draws over the mixer, whose column heads name Kick too:
+    // its own Kick is the last one painted.
+    let kick = (painted.iter().rev())
+        .find(|line| line.text == "Kick")
+        .expect("the editor lists Kick")
+        .rect
+        .center();
+    ui.click(kick);
+    let painted = ui.frames(2);
     assert!(shows(&painted, "Toggle mute, Kick"), "Kick's switches");
     ui.click_text("Toggle mute, Kick");
     ui.click_text("Add key");

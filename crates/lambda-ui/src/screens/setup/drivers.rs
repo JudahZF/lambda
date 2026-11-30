@@ -15,15 +15,14 @@
 use egui::Ui;
 use lambda_protocol::{DriverReport, DriverSettings, DriverState, HostChange, HostRequest};
 
+use super::LABEL;
 use super::host::{Armed, Group, outcome, send};
-use super::{COLUMN, LABEL};
 use crate::app::Cx;
-use crate::theme::widgets::{action, cell, note, section, state, text, text_field, two_step};
+use crate::theme::widgets::{action, cell, note, state, text, text_field, two_step};
 use crate::theme::{Role, Token, space};
 
 /// Lists the installed drivers, or says where a driver folder goes.
 pub(super) fn list(ui: &mut Ui, cx: &mut Cx<'_>) {
-    section(ui, "Preamp drivers");
     let drivers = cx
         .mirror
         .host()
@@ -207,7 +206,7 @@ fn setting(ui: &mut Ui, cx: &mut Cx<'_>, name: &str, key: &str, title: &str, sav
         .horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = space::S8;
             cell(ui, title, LABEL, Role::Body, Token::Dim);
-            text_field(ui, &mut value, key, COLUMN - LABEL - space::S8)
+            text_field(ui, &mut value, key, ui.available_width())
         })
         .inner;
     if !field.lost_focus() {

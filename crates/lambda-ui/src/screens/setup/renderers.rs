@@ -15,9 +15,7 @@ use lambda_model::{ADM_OSC_PORT, Edit, Renderer, RendererId, RendererProtocol, S
 
 use super::LABEL;
 use crate::app::Cx;
-use crate::theme::widgets::{
-    action, cell, note, number, section, text, text_field, toggle, two_step,
-};
+use crate::theme::widgets::{action, cell, note, number, text, text_field, toggle, two_step};
 use crate::theme::{Role, Token, space};
 
 /// The renderer form while it is open.
@@ -49,7 +47,6 @@ const fn protocol_name(protocol: RendererProtocol) -> &'static str {
 
 /// Lists the renderers, the form and the counters.
 pub(super) fn list(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
-    section(ui, "Object renderers");
     let reports = cx
         .mirror
         .host()
@@ -158,7 +155,7 @@ fn form(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, draft: &mut RendererDraft) ->
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S8;
         cell(ui, "UDP port", LABEL, Role::Body, Token::Dim);
-        number(ui, &mut draft.port, 1..=u16::MAX, 64.0);
+        number(ui, "UDP port", &mut draft.port, 1..=u16::MAX, 1.0, 64.0);
     });
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S8;

@@ -12,7 +12,7 @@ use lambda_model::{
 };
 use lambda_protocol::{Backend, BackendKind, ExtraDevice, HostChange, HostRequest, RackPlatform};
 use lambda_ui::fake::LOCAL_DEVICE;
-use lambda_ui::screens::setup::Section;
+use lambda_ui::screens::setup::{Page, Section};
 use lambda_ui::{FakeLink, Screen};
 use support::harness::{Harness, Painted, contains, find, shows};
 use uuid::Uuid;
@@ -64,15 +64,15 @@ fn setup_sends_a_host_change_for_a_changed_setting() {
     ui.open(Screen::Setup);
     ui.frames(4);
     assert_eq!(fake.host_requests(), [HostRequest::Read], "one read");
-    for (section, words) in [
-        (Section::Audio, &["Audio and I/O", "Network audio"][..]),
-        (Section::Engine, &["Scan again"]),
+    for (page, words) in [
+        (Page::Devices, &["Audio device", "Network audio"][..]),
+        (Page::Plugins, &["Scan again"]),
         (
-            Section::Control,
+            Page::Midi,
             &["MIDI inputs", "X-Touch", "MIDI outputs", "Lamps"],
         ),
     ] {
-        let painted = ui.open_setup(section);
+        let painted = ui.open_page(page);
         for words in words {
             assert!(contains(&painted, words), "Setup lacks {words:?}");
         }
@@ -97,19 +97,24 @@ fn setup_sends_a_host_change_for_a_changed_setting() {
     assert!(contains(&painted, "Saved."));
 }
 
-/// A new show rate starts a new session, so the first click only asks and
-/// says that audio stops; the second commits `SetRate`.
+/// A new show rate starts a new session. The row says that audio stops
+/// before the first click; the first click only asks and says it again; the
+/// second commits `SetRate`.
 #[test]
 fn a_rate_change_asks_first() {
     let fake = FakeLink::new(local_show());
     let mut ui = Harness::new(&fake);
     ui.frames(4);
-    ui.open_setup(Section::Audio);
+    let painted = ui.open_setup(Section::Audio);
+    assert!(contains(
+        &painted,
+        "A rate change stops the audio for a moment."
+    ));
     let painted = ui.click_text("Use 96 kHz");
     assert_eq!(fake.show().rate, SampleRate::Hz48000, "one click asks");
     assert!(contains(
         &painted,
-        "A new rate starts a new session: audio stops for a moment."
+        "Tap again to confirm. A rate change stops the audio for a moment."
     ));
     ui.click_text("Confirm 96 kHz");
     assert_eq!(fake.show().rate, SampleRate::Hz96000);
@@ -134,7 +139,9 @@ fn the_patch_screen_shows_port_names_and_the_matrix_patches() {
     assert!(contains(&painted, "Source A") && contains(&painted, "Source B"));
     let column = find(&painted, "3").center().x;
     let row = find(&painted, "Kick").center().y;
+    // A tap selects the cross point; Apply patches it.
     ui.click(Pos2::new(column, row));
+    ui.click_text("Apply");
     ui.frames(2);
     assert!(
         fake.show().patch.inputs.iter().any(|patch| {
@@ -151,7 +158,6 @@ fn the_patch_screen_shows_port_names_and_the_matrix_patches() {
 fn a_touch_matrix_patches_only_on_apply() {
     let fake = FakeLink::new(local_show());
     let mut ui = Harness::new(&fake);
-    ui.app.view_mut().touch = lambda_ui::TouchMode::On;
     ui.frames(4);
     ui.open(Screen::Patch);
     let painted = ui.click_text("Matrix");
@@ -192,7 +198,6 @@ fn a_touch_matrix_patches_only_on_apply() {
 fn a_touch_selection_follows_its_strip_or_ends() {
     let fake = FakeLink::new(local_show());
     let mut ui = Harness::new(&fake);
-    ui.app.view_mut().touch = lambda_ui::TouchMode::On;
     ui.frames(4);
     ui.open(Screen::Patch);
     let tap = |ui: &mut Harness, painted: &[Painted], column: &str| {
@@ -531,11 +536,11 @@ fn more_devices_append_in_order_and_ask_first() {
     let below = find(&painted, "More devices");
     let apply = painted
         .iter()
-        // In the same column: another group's Apply may stand beside it.
+        // In the same card: another card's Apply may stand beside it.
         .filter(|line| {
             line.text == "Apply"
                 && line.rect.top() > below.top()
-                && (line.rect.left() - below.left()).abs() < 40.0
+                && (0.0..lambda_ui::theme::CARD).contains(&(line.rect.left() - below.left()))
         })
         .min_by(|a, b| a.rect.top().total_cmp(&b.rect.top()))
         .expect("the Apply of the devices")
@@ -592,7 +597,9 @@ fn the_patch_screen_offers_the_channels_of_extra_devices() {
     let painted = ui.click_text("Matrix");
     let column = find(&painted, "5").center().x;
     let row = find(&painted, "Kick").center().y;
+    // A tap selects the cross point; Apply patches it.
     ui.click(Pos2::new(column, row));
+    ui.click_text("Apply");
     ui.frames(2);
     assert!(
         fake.show().patch.inputs.iter().any(|patch| {
@@ -612,7 +619,7 @@ fn the_rack_times_show_and_an_edit_sends_the_change() {
     let fake = FakeLink::new(local_show());
     let mut ui = Harness::new(&fake);
     ui.frames(4);
-    ui.open_setup(Section::Engine);
+    ui.open_page(Page::Plugins);
     let painted = ui.frames(2);
     for words in [
         "Native, 64 frames",
@@ -634,11 +641,11 @@ fn the_rack_times_show_and_an_edit_sends_the_change() {
     let below = find(&painted, "Native, 128 frames");
     let apply = painted
         .iter()
-        // In the same column: another group's Apply may stand beside it.
+        // In the same card: another card's Apply may stand beside it.
         .filter(|line| {
             line.text == "Apply"
                 && line.rect.top() > below.top()
-                && (line.rect.left() - below.left()).abs() < 40.0
+                && (0.0..lambda_ui::theme::CARD).contains(&(line.rect.left() - below.left()))
         })
         .min_by(|a, b| a.rect.top().total_cmp(&b.rect.top()))
         .expect("the Apply of the plug-in limits")
@@ -668,6 +675,8 @@ fn the_rack_times_show_and_an_edit_sends_the_change() {
 /// the reason once on hover, not twice.
 #[test]
 fn a_cut_mackie_port_row_has_one_hover() {
+    // A port name long enough that the row has no room for the reason.
+    const EXT: &str = "X-Touch Extender, USB MIDI port 2 of the stage rack";
     let fake = FakeLink::new(local_show());
     let mut settings = fake.host_settings();
     let unit = |port: &str, extender| lambda_protocol::SurfaceUnit {
@@ -676,15 +685,17 @@ fn a_cut_mackie_port_row_has_one_hover() {
         extender,
     };
     settings.surface = Some(lambda_protocol::SurfaceSettings {
-        units: vec![unit("X-Touch", false), unit("X-Touch Ext", true)],
+        units: vec![unit("X-Touch", false), unit(EXT, true)],
         rec: lambda_protocol::RecButton::default(),
     });
-    settings.midi_available = Some(vec!["X-Touch".into(), "X-Touch Ext".into()]);
-    settings.midi_outputs_available = Some(vec!["X-Touch".into(), "X-Touch Ext".into()]);
+    settings.midi_available = Some(vec!["X-Touch".into(), EXT.into()]);
+    settings.midi_outputs_available = Some(vec!["X-Touch".into(), EXT.into()]);
     fake.set_host_settings(settings);
     let mut ui = Harness::new(&fake);
+    // A window tall enough for the whole page, so none of it scrolls.
+    ui.size = egui::Vec2::new(1920.0, 1800.0);
     ui.frames(4);
-    ui.open_setup(Section::Control);
+    ui.open_page(Page::Surface);
     let painted = ui.click_text("Edit");
     let why = "Another unit of the surface uses this port.";
     assert!(
@@ -693,7 +704,7 @@ fn a_cut_mackie_port_row_has_one_hover() {
     );
     let list = find(&painted, "Unit 1 input");
     let row = (painted.iter())
-        .filter(|line| line.text == "X-Touch Ext" && line.shown)
+        .filter(|line| line.text == EXT && line.shown)
         .filter(|line| line.rect.top() > list.bottom())
         .map(|line| line.rect.center())
         .next()

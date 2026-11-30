@@ -15,7 +15,7 @@ use lambda_host::{ClockStatus, InputStatus};
 use lambda_host::{Host, HostConfig, Paths, Settings};
 use lambda_ui::{
     Connector, DisplayScale, HostAction, HostNotice, HostState, LambdaApp, NoticeAction,
-    NoticeLevel, PairingAction, PairingRequest, Screen, TouchMode,
+    NoticeLevel, PairingAction, PairingRequest, Screen,
     screens::personal::{groups_from_text, groups_text},
 };
 
@@ -152,13 +152,9 @@ fn run(options: cli::Options) -> Result<(), Box<dyn std::error::Error>> {
                 }
             })?;
     }
-    // The UI's touch mode of this client, kept beside the host's settings.
-    let touch_file = host.paths().root().join("ui-touch-mode");
-    let touch = std::fs::read_to_string(&touch_file)
-        .ok()
-        .and_then(|word| TouchMode::from_word(word.trim()))
-        .unwrap_or_default();
-    // The UI's display scale of this client, kept the same way.
+    // The UI's display scale of this client, kept beside the host's
+    // settings. A file of an older version (`ui-touch-mode`) has no
+    // meaning now and stays unread.
     let scale_file = host.paths().root().join("ui-display-scale");
     let scale = std::fs::read_to_string(&scale_file)
         .ok()
@@ -181,8 +177,10 @@ fn run(options: cli::Options) -> Result<(), Box<dyn std::error::Error>> {
             let mut ui = LambdaApp::new(&creation.egui_ctx, link, None)
                 .with_connector(Box::new(connector))
                 .with_files(Box::new(DesktopFiles::new(creation.egui_ctx.clone())));
-            ui.view_mut().touch = touch;
             ui.view_mut().scale = scale;
+            // A console screen has no keyboard: a text field that takes a
+            // touch brings Lambda's own.
+            ui.view_mut().keyboard = true;
             ui.view_mut().personal.groups = groups_from_text(&groups);
             if let Some(address) = options.remote {
                 let view = ui.view_mut();
@@ -198,7 +196,6 @@ fn run(options: cli::Options) -> Result<(), Box<dyn std::error::Error>> {
                 error: None,
                 network_attached: false,
                 network: network_rx,
-                touch: (touch_file, touch),
                 scale: (scale_file, scale),
                 groups: (groups_file, groups),
             }))
@@ -234,8 +231,6 @@ struct DesktopApp {
     error: Option<String>,
     network_attached: bool,
     network: mpsc::Receiver<lambda_host::tunnel::TunnelControl>,
-    /// The file of the UI's touch mode, and the mode that it holds.
-    touch: (std::path::PathBuf, TouchMode),
     /// The file of the UI's display scale, and the scale that it holds.
     scale: (std::path::PathBuf, DisplayScale),
     /// The file of the personal mix's groups, and the text that it holds.
@@ -266,15 +261,6 @@ impl eframe::App for DesktopApp {
             .ui
             .as_mut()
             .and_then(|app| app.frame_with_host(ui, &state));
-        if let Some(mode) = (self.ui.as_ref())
-            .map(LambdaApp::touch_mode)
-            .filter(|mode| *mode != self.touch.1)
-        {
-            self.touch.1 = mode;
-            if let Err(error) = std::fs::write(&self.touch.0, mode.word()) {
-                self.error = Some(format!("The touch mode was not saved: {error}"));
-            }
-        }
         if let Some(scale) = (self.ui.as_ref())
             .map(LambdaApp::display_scale)
             .filter(|scale| *scale != self.scale.1)

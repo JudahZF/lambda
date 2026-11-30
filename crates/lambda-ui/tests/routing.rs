@@ -135,9 +135,8 @@ fn the_editor_sets_a_typed_level_and_removes_in_two_steps() {
     ui.click(cell(&painted, "Kick", "Main"));
     let painted = ui.frames(2);
     assert!(shows(&painted, "Kick to Main"), "the editor names the send");
-    // Half a second, so the next two clicks are a double-click of their own.
-    ui.frames(30);
-    ui.double_click(find(&painted, "0.0 dB").center());
+    ui.click(find(&painted, "0.0 dB").center());
+    ui.frames(1);
     ui.type_text("-6");
     ui.key(Key::Enter);
     let level = fake.show().channels[0].sends[0].level_db;

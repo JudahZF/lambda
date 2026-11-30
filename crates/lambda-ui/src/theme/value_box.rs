@@ -4,8 +4,7 @@
 //! A value box is one row: the name at its left, the reading at its right
 //! in mono, and a thin level bar along its foot in the colour of its band
 //! (from the low end, or from 0 on a scale that crosses 0). Where columns
-//! are narrow it is two lines ([`stacked_height`]): the name over the
-//! reading. It acts as
+//! are narrow it is two lines: the name over the reading. It acts as
 //! Lambda's faders and rotary controls do:
 //!
 //! - A vertical drag moves it relative to where it is ([`TRAVEL`] points
@@ -15,36 +14,27 @@
 //!   kept while the engine's answer is on its way, so no notch is lost.
 //! - A double click resets it, as on every control of an effect editor
 //!   (a knob, a node); so does Ctrl-click (Cmd-click).
-//! - A click with no drag, or Enter while it has the focus, types a value:
-//!   a small field opens under the box with Reset at its right.
 //! - Tab gives it the focus; then the arrow keys step it.
 //! - Its accessible name is the parameter's whole name, and its value the
 //!   number and the reading.
 //!
-//! In touch mode it is [`TOUCH`] high, takes the drag of a finger, and a
-//! tap brings it to the touch-and-slide fader beside the view's meters
+//! It is [`HEIGHT`] high, takes the drag of a finger, and a tap brings it
+//! to the touch-and-slide fader beside the view's meters
 //! ([`super::rotary::slide`]), which types a value and moves finely.
 
 use egui::{Align2, Color32, Id, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2};
 
 use super::knob::key_step;
 use super::rotary::{Turned, held, keep_pending, wheel_notches};
-use super::widgets::{
-    drag_position, drag_speed, focus_outline, galley, keep_drag, open_on_enter, open_typing,
-    paint_text, typed_reading, typed_reset, typing_open,
-};
-use super::{Density, Role, TOUCH, Token, radius, space};
+use super::widgets::{drag_position, drag_speed, focus_outline, galley, keep_drag, paint_text};
+use super::{ROW, Role, Token, hit, radius, space};
 use crate::scale::Scale;
+use crate::theme::widgets::Hint as _;
 
 /// Points of vertical drag that move a value box over its whole range.
 pub const TRAVEL: f32 = 200.0;
 /// The notches of the wheel that move a value box over its whole range.
 const NOTCHES: f32 = 50.0;
-/// The time after a click in which a second click makes a double click,
-/// in seconds: a click types a value only when no second click follows.
-const DOUBLE: f64 = 0.3;
-/// The least width of the typed entry under a box.
-const ENTRY: f32 = 168.0;
 /// The step of an arrow key, as a part of the range; Shift: a tenth.
 const KEY_STEP: f32 = 0.01;
 /// The height of the level bar along the foot of the box.
@@ -77,7 +67,7 @@ pub fn band(band: usize) -> Color32 {
 /// One value box's facts.
 #[derive(Clone, Copy, Debug)]
 pub struct ValueBox<'a> {
-    /// Where the box keeps its drag and its typed value.
+    /// Where the box keeps its drag.
     pub id: Id,
     /// The name at its left.
     pub name: &'a str,
@@ -98,35 +88,18 @@ pub struct ValueBox<'a> {
     pub colour: Color32,
 }
 
-/// The height of a value box at the frame's density.
-pub fn height(ctx: &egui::Context) -> f32 {
-    match Density::of(ctx) {
-        Density::Mouse => 24.0,
-        Density::Touch => TOUCH,
-    }
-}
-
-/// The height of a two-line value box (the name over the reading).
-pub fn stacked_height(ctx: &egui::Context) -> f32 {
-    match Density::of(ctx) {
-        Density::Mouse => 34.0,
-        Density::Touch => TOUCH,
-    }
-}
+/// The height of a value box: two lines, the name over the reading.
+pub const HEIGHT: f32 = ROW;
 
 /// True for a value box `rect` that has two lines.
-fn stacked(ctx: &egui::Context, rect: Rect) -> bool {
-    rect.height() >= stacked_height(ctx) - 0.5
+fn stacked(rect: Rect) -> bool {
+    rect.height() >= HEIGHT - 0.5
 }
 
 /// The space at each side of the words of a value box `rect`: less in a
 /// two-line box, which is narrow ([`stacked_width`]).
-fn side(ctx: &egui::Context, rect: Rect) -> f32 {
-    if stacked(ctx, rect) {
-        space::S4
-    } else {
-        space::S6
-    }
+fn side(rect: Rect) -> f32 {
+    if stacked(rect) { space::S4 } else { space::S6 }
 }
 
 /// The least width of a two-line value box named `name` on `scale`: the
@@ -160,33 +133,26 @@ pub fn width(ui: &Ui, name: &str, scale: &Scale, reset: f32) -> f32 {
 /// A value box in `rect`. Returns the new value while the operator moves
 /// it, and whether a pointer took it.
 pub fn value_box(ui: &mut Ui, rect: Rect, value: &ValueBox<'_>) -> Turned {
-    let density = Density::of(ui.ctx());
     let scale = value.scale;
-    let typing = value.id.with("typed");
-    let open = typing_open(ui.ctx(), typing);
-    let sense = if value.enabled && !open {
+    let sense = if value.enabled {
         Sense::click_and_drag()
     } else {
         Sense::hover()
     };
-    let response = ui.interact(density.hit(rect), value.id, sense);
+    let response = ui.interact(hit(rect), value.id, sense);
     let held = held(ui, value.id);
     let base = scale.position(held.unwrap_or(value.value));
     let position = drag_position(ui, &response, value.id, base);
     let shown = scale.value(position);
     let reset = scale.position(value.reset);
-    let turned = if value.enabled && !open {
+    let turned = if value.enabled {
         turn(ui, &response, rect, position, reset)
     } else {
         None
     };
     let target = turned.map(|(place, _)| place);
-    if density == Density::Mouse && value.enabled {
-        open_on_enter(ui, &response, typing);
-        click_to_type(ui, &response, typing);
-    }
     let now = target.unwrap_or(position);
-    paint(ui, rect, value, now, (&response, open));
+    paint(ui, rect, value, now, &response);
     focus_outline(ui, &response, rect);
     let token = if value.enabled && value.active {
         Token::Text
@@ -194,8 +160,8 @@ pub fn value_box(ui: &mut Ui, rect: Rect, value: &ValueBox<'_>) -> Turned {
         Token::Dim
     };
     let reading = scale.label(scale.value(now));
-    let inner = rect.shrink2(Vec2::new(side(ui.ctx(), rect), 0.0));
-    let y = if stacked(ui.ctx(), rect) {
+    let inner = rect.shrink2(Vec2::new(side(rect), 0.0));
+    let y = if stacked(rect) {
         rect.bottom() - BAR - space::S4 - 7.0
     } else {
         rect.center().y - BAR / 2.0
@@ -209,21 +175,12 @@ pub fn value_box(ui: &mut Ui, rect: Rect, value: &ValueBox<'_>) -> Turned {
         token,
         inner.width(),
     );
-    let typed = if typing_open(ui.ctx(), typing) {
-        typing_card(ui, rect, (typing, value.enabled), &scale, (shown, false))
-    } else {
-        None
-    }
-    .map(|entry| match entry {
-        Entry::Typed(typed) => typed,
-        Entry::Reset => value.reset,
-    });
     let response = if value.full == value.name && value.active {
         response
     } else if value.active {
-        response.on_hover_text(value.full)
+        response.hint(value.full)
     } else {
-        response.on_hover_text(format!(
+        response.hint(format!(
             "{}: off now; it acts when its switch is on",
             value.full
         ))
@@ -237,7 +194,6 @@ pub fn value_box(ui: &mut Ui, rect: Rect, value: &ValueBox<'_>) -> Turned {
     let touched = response.drag_started() || response.clicked();
     let moved = target
         .map(|position| scale.value(position))
-        .or(typed)
         .filter(|new| new.total_cmp(&shown).is_ne());
     // What this box sends replaces what it kept, whatever way it came.
     if let Some(new) = moved {
@@ -249,118 +205,12 @@ pub fn value_box(ui: &mut Ui, rect: Rect, value: &ValueBox<'_>) -> Turned {
     }
 }
 
-/// Opens the typed value `typing` after a click with no drag on
-/// `response`, once the time for a second click has passed with none: a
-/// double click resets instead.
-fn click_to_type(ui: &Ui, response: &Response, typing: Id) {
-    let key = typing.with("click");
-    let now = ui.input(|input| input.time);
-    let command = ui.input(|input| input.modifiers.command);
-    if response.double_clicked() {
-        // The release of the second click must not start a new wait.
-        ui.data_mut(|data| data.insert_temp(key, (f64::INFINITY, now + DOUBLE)));
-        return;
-    }
-    let kept = ui.data(|data| data.get_temp::<(f64, f64)>(key));
-    if response.clicked() && !command && kept.is_none_or(|(_, quiet)| now >= quiet) {
-        ui.data_mut(|data| data.insert_temp(key, (now, 0.0)));
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_secs_f64(DOUBLE));
-        return;
-    }
-    // A press elsewhere before the wait ends (a drag of another control)
-    // cancels it: the card opens only after a lone click.
-    let elsewhere = ui.input(|input| input.pointer.any_pressed()) && !response.contains_pointer();
-    if let Some((at, quiet)) = kept {
-        if at.is_finite() && elsewhere {
-            ui.data_mut(|data| data.remove::<(f64, f64)>(key));
-        } else if at.is_finite() && now - at >= DOUBLE {
-            ui.data_mut(|data| data.remove::<(f64, f64)>(key));
-            open_typing(ui.ctx(), typing);
-        } else if at.is_infinite() && now >= quiet {
-            ui.data_mut(|data| data.remove::<(f64, f64)>(key));
-        } else if at.is_finite() {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_secs_f64(DOUBLE));
-        }
-    }
-}
-
 /// The width of the reading of `value` at `position`, in mono.
 fn scale_reading_width(ui: &Ui, value: &ValueBox<'_>, position: f32) -> f32 {
     let reading = value.scale.label(value.scale.value(position));
     galley(ui, &reading, Role::Mono, Token::Text, f32::INFINITY)
         .size()
         .x
-}
-
-/// What the typing card gave in a frame.
-pub enum Entry {
-    /// A typed value, in the scale's range.
-    Typed(f32),
-    /// Reset.
-    Reset,
-}
-
-/// The typing card of a control in `rect` while its typed value `typing` is
-/// open: a field and Reset in a small card under the control (over it,
-/// with `above`, where the card would cover the controls under it), at
-/// least [`ENTRY`] wide, so a narrow control still has room to type. Every
-/// effect control types in it, a value box and a face's knob alike.
-pub fn typing_card(
-    ui: &Ui,
-    rect: Rect,
-    (typing, enabled): (Id, bool),
-    scale: &Scale,
-    (shown, above): (f32, bool),
-) -> Option<Entry> {
-    let density = Density::of(ui.ctx());
-    let height = density.row();
-    let reset_width = galley(ui, "Reset", Role::Body, Token::Text, f32::INFINITY)
-        .size()
-        .x
-        + space::S8 * 2.0;
-    let width = rect.width().max(ENTRY);
-    let mut result = None;
-    let (pivot, at) = if above {
-        (
-            Align2::LEFT_BOTTOM,
-            rect.left_top() - Vec2::new(0.0, space::S2),
-        )
-    } else {
-        (
-            Align2::LEFT_TOP,
-            rect.left_bottom() + Vec2::new(0.0, space::S2),
-        )
-    };
-    egui::Area::new(typing.with("entry"))
-        .order(egui::Order::Foreground)
-        .pivot(pivot)
-        .fixed_pos(at)
-        .show(ui.ctx(), |ui| {
-            egui::Frame::popup(ui.style())
-                .inner_margin(space::S4)
-                .show(ui, |ui| {
-                    let (row, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-                    let reset_rect = Rect::from_min_max(
-                        egui::pos2(row.right() - reset_width, row.top()),
-                        row.max,
-                    );
-                    if typed_reset(ui, typing, reset_rect, enabled) {
-                        result = Some(Entry::Reset);
-                    }
-                    let field = Rect::from_min_max(
-                        row.min,
-                        egui::pos2(reset_rect.left() - space::S4, row.bottom()),
-                    );
-                    if let Some(typed) =
-                        typed_reading(ui, typing, field, enabled, scale, shown, Token::Text)
-                    {
-                        result = Some(Entry::Typed(typed));
-                    }
-                });
-        });
-    result
 }
 
 /// The position that this frame's input gives a value box in `rect` at
@@ -393,18 +243,12 @@ fn turn(
 }
 
 /// The box, its name and its level bar at `position`.
-fn paint(
-    ui: &Ui,
-    rect: Rect,
-    value: &ValueBox<'_>,
-    position: f32,
-    (response, open): (&Response, bool),
-) {
+fn paint(ui: &Ui, rect: Rect, value: &ValueBox<'_>, position: f32, response: &Response) {
     if !ui.is_rect_visible(rect) {
         return;
     }
     let painter = ui.painter();
-    let active = open || value.enabled && (response.hovered() || response.dragged());
+    let active = value.enabled && (response.hovered() || response.dragged());
     let fill = if active {
         Token::HoverFill
     } else {
@@ -423,13 +267,13 @@ fn paint(
         StrokeKind::Inside,
     );
     if !value.name.is_empty() {
-        let (y, room) = if stacked(ui.ctx(), rect) {
+        let (y, room) = if stacked(rect) {
             (rect.top() + space::S4 + 6.0, rect.width() - space::S4 * 2.0)
         } else {
             // The name takes what the reading leaves, so it is cut only
             // where the two do not fit side by side.
             let reading = scale_reading_width(ui, value, position);
-            let inner = rect.width() - 2.0 * side(ui.ctx(), rect);
+            let inner = rect.width() - 2.0 * side(rect);
             (
                 rect.center().y - BAR / 2.0,
                 (inner - reading - space::S6).max(inner * 0.3),
@@ -437,7 +281,7 @@ fn paint(
         };
         paint_text(
             ui,
-            Pos2::new(rect.left() + side(ui.ctx(), rect), y),
+            Pos2::new(rect.left() + side(rect), y),
             Align2::LEFT_CENTER,
             value.name,
             Role::Label,
@@ -580,39 +424,24 @@ mod tests {
         assert!((rig.value - 5.0).abs() < 0.2, "a quarter up: {}", rig.value);
     }
 
-    /// The one click rule of the effect controls: a click with no drag
-    /// types a value (once no second click follows), and Enter sets it; a
-    /// double click resets it; so does a Ctrl-click (Cmd-click).
+    /// The one click rule of the effect controls: a click alone moves
+    /// nothing; a double click resets the value; so does a Ctrl-click
+    /// (Cmd-click).
     #[test]
-    fn a_click_types_and_a_double_click_resets() {
+    fn a_double_click_resets() {
         let mut rig = Rig::new();
+        rig.value = 4.0;
         rig.frame(Vec::new());
         rig.click();
-        assert_eq!(rig.value, 0.0, "a click alone moves nothing");
-        // The field opens when the time for a second click has passed.
-        rig.time += 0.4;
         rig.frame(Vec::new());
-        rig.frame(Vec::new());
-        rig.frame(vec![Event::Text("-6.5".into())]);
-        rig.frame(vec![Event::Key {
-            key: egui::Key::Enter,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: Modifiers::NONE,
-        }]);
-        rig.frame(Vec::new());
-        assert_eq!(rig.value, -6.5, "the typed value");
+        assert_eq!(rig.value, 4.0, "a click alone moves nothing");
         rig.time += 1.0;
         rig.click();
         rig.click();
         assert_eq!(rig.value, 0.0, "a double click resets it");
+        // The engine's answer came: the box holds no sent value.
         rig.time += 1.0;
         rig.frame(Vec::new());
-        assert!(
-            !crate::theme::widgets::typing_open(&rig.ctx, egui::Id::new("box").with("typed")),
-            "a double click opens no field"
-        );
         rig.value = 4.0;
         rig.modifiers = Modifiers::COMMAND;
         rig.click();

@@ -67,6 +67,7 @@ use crate::theme::widgets::{
 
 mod editor;
 
+use crate::theme::widgets::Hint as _;
 use crate::theme::{LINE, ROW, Role, Token, radius, space};
 pub(super) use editor::docked;
 pub use editor::holds_keys;
@@ -208,7 +209,14 @@ fn reserve(ui: &mut Ui, cx: &mut Cx<'_>, fx: FxId, frames: u32, editable: bool) 
         ui.spacing_mut().item_spacing.x = space::S6;
         text(ui, "Latency reserve", Role::Body, Token::Dim);
         ui.add_enabled_ui(editable, |ui| {
-            number(ui, &mut draft, 0..=MAX_LATENCY_RESERVE, 72.0);
+            number(
+                ui,
+                "Latency reserve",
+                &mut draft,
+                0..=MAX_LATENCY_RESERVE,
+                16.0,
+                72.0,
+            );
         });
         text(ui, "frames", Role::Body, Token::Dim);
         let changed = draft != frames;
@@ -230,7 +238,7 @@ fn reserve(ui: &mut Ui, cx: &mut Cx<'_>, fx: FxId, frames: u32, editable: bool) 
         }
     })
     .response
-    .on_hover_text("A new reserve recompiles the show; the plug-in's rack starts again");
+    .hint("A new reserve recompiles the show; the plug-in's rack starts again");
     ui.add_space(space::S8);
 }
 
@@ -348,7 +356,7 @@ fn editor(ui: &mut Ui, cx: &mut Cx<'_>, fx: FxId) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S8;
         if button(ui, label, ButtonKind::Primary, ready && cx.online)
-            .on_hover_text("The plug-in's own window")
+            .hint("The plug-in's own window")
             .clicked()
         {
             (cx.view.plugins).ask(PluginRequest::OpenEditor(fx), &mut cx.commands);
@@ -572,7 +580,7 @@ pub(super) fn about(cx: &Cx<'_>, fx: FxId, data: &PluginFx) -> String {
         words.push_str(". ");
         words.push_str(&runtime_text(rack.runtime));
         if rack.runtime == RuntimeKind::Vm {
-            words.push_str(" Its window opens on the VM screen in Setup, Engine.");
+            words.push_str(" Its window opens on the VM screen in Setup, Engine, Plug-ins.");
         }
     }
     words
@@ -642,7 +650,7 @@ pub fn page(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, data: &PluginFx, edit
 /// the engine's screen). The card then closes it when it closes.
 fn open_button(ui: &mut Ui, cx: &mut Cx<'_>, fx: FxId, label: &str) {
     if button(ui, label, ButtonKind::Outline, cx.online)
-        .on_hover_text("The plug-in's own window")
+        .hint("The plug-in's own window")
         .clicked()
     {
         (cx.view.plugins).ask(PluginRequest::OpenEditor(fx), &mut cx.commands);
@@ -680,7 +688,7 @@ fn streamed(ui: &mut Ui, cx: &mut Cx<'_>, fx: FxId, data: &PluginFx, state: &Edi
     state_refusal(ui, cx, fx);
     if cx.view.plugins.parameters {
         if button(ui, "Show the editor", ButtonKind::Outline, true)
-            .on_hover_text("The plug-in's own window in this card, in place of the parameters")
+            .hint("The plug-in's own window in this card, in place of the parameters")
             .clicked()
         {
             cx.view.plugins.parameters = false;
@@ -777,7 +785,7 @@ fn parameters(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, data: &PluginFx, ed
         "Store state in show"
     };
     if action(ui, label, editable && cx.online && !storing, false)
-        .on_hover_text(
+        .hint(
             "Ask the plug-in for its current state and keep it in the show, \
              so a show save and a new worker have it",
         )

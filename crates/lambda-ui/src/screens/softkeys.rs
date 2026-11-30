@@ -5,7 +5,9 @@
 //! action names, or into a change of UI state (a mix, a spill): [`press`]
 //! is the one path of a click on the bar and of F1 to F12 (with Shift, 13
 //! to 24). The bar lines up with the mixer: its "Soft keys…" entry sits
-//! over the layer rail, and the keys start over the first column.
+//! over the layer rail, and the keys start over the first column. For a
+//! client that may recall scenes, the right end of the bar holds the next
+//! scene, ‹, › and Go ([`scene_block`]).
 
 use egui::{Align2, Id, Pos2, Rect, Sense, Ui, Vec2};
 use lambda_model::{
@@ -21,15 +23,17 @@ use crate::screens::mixer;
 use crate::screens::notice::{capitalized, model_error_text, object_name, param_name};
 use crate::screens::setup::action_text;
 use crate::screens::strip::{STRIP_WIDTH, paint_rail, rail_colour};
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
-    action, choice, list_row, note, paint_state, paint_text, popover_title, text, text_field,
-    toggle, toggle_at, two_step,
+    action, choice, list_row, note, paint_state, paint_text, popover_room, popover_title, text,
+    text_field, toggle, toggle_at, two_step,
 };
-use crate::theme::{HAIRLINE, LINE, Role, Token, radius, space};
+use crate::theme::{HAIRLINE, LINE, ROW, Role, TARGET, Token, radius, space};
 
 /// The height of the soft key bar: a key of two lines and its gutters.
 pub const BAR: f32 = KEY + space::S6 * 2.0;
-/// The height of a key: its name and its state, each on a line.
+/// The height of a key: its name and its state, each on a line; a control
+/// high.
 const KEY: f32 = LINE * 2.0 + space::S4 * 2.0;
 
 /// The state of the soft key editor.
@@ -44,16 +48,15 @@ pub struct SoftKeysView {
     pub open: bool,
 }
 
-/// Under this window height a touch screen folds the soft key bar to a
-/// "Soft keys" switch in the top bar, so the faders keep their travel
-/// (`docs/ui-design.md` §3.2).
+/// Under this window height the soft key bar folds to a "Soft keys"
+/// switch in the top bar, so the faders keep their travel
+/// (`docs/ui-design.md` §3.2). A 1920 × 1080 window at 100 % or 85 %
+/// keeps its bar.
 pub const FOLD_HEIGHT: f32 = 900.0;
 
-/// True when the soft key bar folds: touch mode and a window under
-/// [`FOLD_HEIGHT`].
+/// True when the soft key bar folds: a window under [`FOLD_HEIGHT`].
 pub fn folded(ctx: &egui::Context) -> bool {
-    crate::theme::Density::of(ctx) == crate::theme::Density::Touch
-        && ctx.content_rect().height() < FOLD_HEIGHT
+    ctx.content_rect().height() < FOLD_HEIGHT
 }
 
 /// The switch of a folded soft key bar: lit while the bar shows. Nothing
@@ -68,7 +71,7 @@ pub fn fold_switch(ui: &mut Ui, cx: &mut Cx<'_>) {
     }
     let open = cx.view.soft_keys.open;
     if toggle(ui, "Soft keys", true, open, Token::Accent, None)
-        .on_hover_text("Show or hide the soft keys")
+        .hint("Show or hide the soft keys")
         .clicked()
     {
         cx.view.soft_keys.open = !open;
@@ -212,7 +215,7 @@ fn step_look(cx: &Cx<'_>, show: &Show, step: SceneStep) -> Look {
         SceneStep::Go => {
             let waiting = cx.mirror.scene_waits();
             Look {
-                enabled: online && next.is_some() && !waiting,
+                enabled: super::scenes::can_go(cx, show),
                 state: words(match next {
                     Some(next) if waiting => format!("{next} · waiting"),
                     Some(next) => next,
@@ -346,11 +349,7 @@ pub fn press(cx: &mut Cx<'_>, show: &Show, key: &SoftKey) {
     match key.action {
         SoftKeyAction::Control(MidiAction::RecallScene(id)) => scene(cx, SceneRequest::Recall(id)),
         // The key shows the next scene or cue, so Go names it.
-        SoftKeyAction::Control(MidiAction::Scene(SceneStep::Go)) => {
-            if let Some(go) = lambda_protocol::guarded_go(show) {
-                scene(cx, go);
-            }
-        }
+        SoftKeyAction::Control(MidiAction::Scene(SceneStep::Go)) => super::scenes::go(cx, show),
         SoftKeyAction::Control(MidiAction::Scene(step)) => scene(
             cx,
             match step {
@@ -415,7 +414,7 @@ fn open_editor(cx: &mut Cx<'_>, at: Pos2) {
 /// is hidden.
 pub fn entry(ui: &mut Ui, cx: &mut Cx<'_>) {
     let response = toggle(ui, "Soft keys…", true, false, Token::Text, None)
-        .on_hover_text("Set up keys for the actions you use most in a show");
+        .hint("Set up keys for the actions you use most in a show");
     if response.clicked() {
         open_editor(cx, response.rect.left_bottom() + Vec2::new(0.0, space::S6));
     }
@@ -437,25 +436,34 @@ pub fn bar(ui: &mut Ui, cx: &mut Cx<'_>) {
         Pos2::new(full.left() + space::S12, full.top() + space::S6),
         Pos2::new(full.right() - space::S12, full.bottom() - space::S6),
     );
-    let layout = mixer::layout(row, show, cx.view, crate::theme::Density::of(ui.ctx()));
+    let layout = mixer::layout(row, show, cx.view);
     let rail = layout.rail;
-    // A phone has no layer rail, so no room for "Soft keys…" here.
-    if rail.width() > 0.0 {
-        let entry = toggle_at(
-            ui,
-            rail,
-            Id::new("soft-keys-edit"),
-            "Soft keys…",
-            true,
-            false,
-            Token::Text,
-        )
-        .on_hover_text("Add, change, move or remove soft keys");
-        if entry.clicked() {
-            open_editor(cx, rail.left_top() - Vec2::new(0.0, 520.0));
-        }
+    let entry = toggle_at(
+        ui,
+        rail,
+        Id::new("soft-keys-edit"),
+        "Soft keys…",
+        true,
+        false,
+        Token::Text,
+    )
+    .hint("Add, change, move or remove soft keys");
+    if entry.clicked() {
+        open_editor(cx, rail.left_top() - Vec2::new(0.0, 520.0));
     }
-    let keys = layout.body;
+    let mut keys = layout.body;
+    // The next scene and Go take the right end, for a client that may
+    // recall scenes, while the show has scenes.
+    let scenes = !show.scenes.is_empty()
+        && cx
+            .mirror
+            .access()
+            .allows(&Request::Scene(SceneRequest::Next));
+    if scenes {
+        let block = Rect::from_min_max(Pos2::new(keys.right() - SCENE_BLOCK, keys.top()), keys.max);
+        scene_block(ui, cx, show, block);
+        keys.max.x = block.left() - space::S12;
+    }
     let count = show.soft_keys.len();
     #[allow(clippy::cast_precision_loss, reason = "at most 24 keys")]
     let width = ((keys.width() - space::S6 * (count as f32 - 1.0)) / count as f32).min(STRIP_WIDTH);
@@ -467,6 +475,167 @@ pub fn bar(ui: &mut Ui, cx: &mut Cx<'_>) {
         if key_at(ui, cx, show, key, index, rect).clicked() {
             press(cx, show, key);
         }
+    }
+}
+
+/// The width of the next scene's box in the scene block.
+const NEXT: f32 = 250.0;
+/// The width of Go in the scene block.
+const GO: f32 = 112.0;
+/// The width of the scene block of the bar: the next scene, ‹, › and Go.
+const SCENE_BLOCK: f32 = NEXT + (KEY + space::S8) * 2.0 + space::S8 + GO;
+
+/// The scene block in `rect`, at the right end of the bar: the next scene
+/// (`Next scene` over its number and name; a tap opens Scenes), ‹ and ›
+/// (the previous and the next scene become the next one), and Go, the
+/// Scenes screen's Go ([`super::scenes::go`]) with its rule.
+fn scene_block(ui: &Ui, cx: &mut Cx<'_>, show: &Show, rect: Rect) {
+    let next = Rect::from_min_size(rect.min, Vec2::new(NEXT, rect.height()));
+    next_scene_box(ui, cx, show, next);
+    let mut left = next.right() + space::S8;
+    for (arrow, request, hint) in [
+        (
+            "‹",
+            SceneRequest::Previous,
+            "The previous scene becomes the next one",
+        ),
+        (
+            "›",
+            SceneRequest::Next,
+            "The scene after it becomes the next one",
+        ),
+    ] {
+        let step = Rect::from_min_size(Pos2::new(left, rect.top()), Vec2::new(KEY, rect.height()));
+        left = step.right() + space::S8;
+        let id = Id::new(("bar-scene-step", arrow));
+        if toggle_at(ui, step, id, arrow, cx.online, false, Token::Text)
+            .hint(hint)
+            .clicked()
+        {
+            cx.commands.push(Command::Request(Request::Scene(request)));
+        }
+    }
+    let go = Rect::from_min_max(Pos2::new(rect.right() - GO, rect.top()), rect.max);
+    go_key(ui, cx, show, go);
+}
+
+/// The next scene's box of the scene block in `rect`: `Next scene` (and
+/// `waiting` while a scene request waits) over the next scene's number
+/// and name, or `No next scene`. A tap opens Scenes.
+fn next_scene_box(ui: &Ui, cx: &mut Cx<'_>, show: &Show, next: Rect) {
+    let response = ui.interact(next, Id::new("bar-next-scene"), Sense::click());
+    let fill = if response.hovered() {
+        Token::HoverFill
+    } else {
+        Token::Surface
+    };
+    let painter = ui.painter();
+    painter.rect_filled(next, radius::CONTROL, fill.color());
+    painter.rect_stroke(
+        next,
+        radius::CONTROL,
+        Token::Hairline.hairline(),
+        egui::StrokeKind::Inside,
+    );
+    let inner = next.shrink2(Vec2::new(space::S10, space::S4));
+    let waiting = cx.mirror.scene_waits();
+    paint_text(
+        ui,
+        Pos2::new(inner.left(), inner.top() + LINE / 2.0),
+        Align2::LEFT_CENTER,
+        if waiting {
+            "Next scene · waiting"
+        } else {
+            "Next scene"
+        },
+        Role::Label,
+        Token::Dim,
+        inner.width(),
+    );
+    let line = Rect::from_min_max(Pos2::new(inner.left(), inner.bottom() - LINE), inner.max);
+    let scene = show.pointers.next.and_then(|id| show.scene(id).ok());
+    let words = match scene {
+        Some(scene) if show.pointers.list.is_none() => {
+            crate::screens::strip::paint_head(
+                ui,
+                line,
+                &scene.number.to_string(),
+                &scene.name,
+                line.right(),
+            );
+            format!("{} {}", scene.number, scene.name)
+        }
+        Some(scene) => {
+            let label = super::scenes::cue_label(show, show.pointers.cue, scene);
+            crate::screens::strip::paint_head(ui, line, "", &label, line.right());
+            label
+        }
+        None => {
+            let words = "No next scene";
+            paint_text(
+                ui,
+                line.left_center(),
+                Align2::LEFT_CENTER,
+                words,
+                Role::Body,
+                Token::Dim,
+                line.width(),
+            );
+            words.to_owned()
+        }
+    };
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            true,
+            format!("Next scene {words}"),
+        )
+    });
+    if response
+        .hint(format!("Next scene: {words}. Open Scenes"))
+        .clicked()
+    {
+        cx.view.screen = crate::app::Screen::Scenes;
+        cx.view.overlay = None;
+    }
+}
+
+/// Go of the scene block in `rect`: filled in the success colour while it
+/// acts ([`super::scenes::can_go`]), else faint.
+fn go_key(ui: &Ui, cx: &mut Cx<'_>, show: &Show, rect: Rect) {
+    let enabled = super::scenes::can_go(cx, show);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let response = ui.interact(rect, Id::new("bar-go"), sense);
+    let (fill, text) = match (enabled, response.hovered()) {
+        (false, _) => (Token::SegmentOff.color(), Token::Faint),
+        (true, false) => (Token::Success.color(), Token::Base),
+        (true, true) => (Token::Success.color().gamma_multiply(0.85), Token::Base),
+    };
+    ui.painter().rect_filled(rect, radius::CONTROL, fill);
+    paint_text(
+        ui,
+        rect.center(),
+        Align2::CENTER_CENTER,
+        "Go",
+        Role::Title,
+        text,
+        rect.width(),
+    );
+    crate::theme::widgets::focus_outline(ui, &response, rect);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, "Go"));
+    let hint = if enabled {
+        "Recalls the next scene, then makes the scene after it the next one."
+    } else if cx.mirror.scene_waits() {
+        "Waits for the engine's answer to the last scene request."
+    } else {
+        "No next scene. Choose one with ‹ and ›."
+    };
+    if response.hint(hint).clicked() {
+        super::scenes::go(cx, show);
     }
 }
 
@@ -560,7 +729,7 @@ fn key_at(
         None => {}
     }
     let state = look.state.map(|(_, words)| words).unwrap_or_default();
-    let response = response.on_hover_text(format!("{}: {label}", key_hint(index)));
+    let response = response.hint(format!("{}: {label}", key_hint(index)));
     response.widget_info(|| {
         let mut info = egui::WidgetInfo::selected(
             egui::WidgetType::Button,
@@ -731,9 +900,13 @@ fn mix_items(show: &Show) -> Vec<(LayerItem, String)> {
 pub fn editor(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) -> bool {
     let count = show.soft_keys.len();
     popover_title(ui, "Soft keys", &format!("{count} of {MAX_SOFT_KEYS}"));
+    // The list takes the popover's room; while a key's form shows, three
+    // rows, so the form has the rest.
+    let open = cx.view.soft_keys.draft.is_some();
+    let room = popover_room(ui.ctx()) - ROW * 3.0;
     egui::ScrollArea::vertical()
         .id_salt("soft-key-list")
-        .max_height(LINE * 8.0)
+        .max_height(if open { ROW * 3.0 } else { room.max(ROW * 3.0) })
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             if show.soft_keys.is_empty() {
@@ -793,9 +966,9 @@ fn form(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, draft: &mut SoftKey) -> bool 
         for colour in PALETTE {
             // The first swatch, black, is no colour: the key's own.
             let pick = (colour != lambda_model::Colour::default()).then_some(colour);
-            let (rect, response) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+            let (rect, response) = ui.allocate_exact_size(Vec2::splat(TARGET), Sense::click());
             ui.painter()
-                .rect_filled(rect.shrink(2.0), radius::SMALL, rail_colour(colour));
+                .rect_filled(rect.shrink(8.0), radius::SMALL, rail_colour(colour));
             let border = if draft.colour == pick {
                 Some(Token::Text)
             } else if response.hovered() {
@@ -816,7 +989,7 @@ fn form(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, draft: &mut SoftKey) -> bool 
             } else {
                 "No colour"
             };
-            if response.on_hover_text(hover).clicked() {
+            if response.hint(hover).clicked() {
                 draft.colour = pick;
             }
         }
@@ -985,14 +1158,19 @@ fn target_picker(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, draft: &mut SoftKey,
     }
 }
 
-/// A scroll list of at most six rows for one step of the target picker:
-/// six touch-size rows in touch mode.
+/// The rows of the soft key editor that are not a target list: the
+/// title, the key list, the label, the colour, the action, the buttons,
+/// and the gaps between them.
+const FORM_ROWS: f32 = 16.0;
+
+/// A scroll list for one step of the target picker. The two lists of a
+/// step share what the popover's room leaves after the form's other rows.
 fn target_rows(ui: &mut Ui, salt: &str, add: &mut dyn FnMut(&mut Ui)) {
-    let row = crate::theme::Density::of(ui.ctx()).row().max(LINE);
+    let height = ((popover_room(ui.ctx()) - ROW * FORM_ROWS) / 2.0).max(ROW * 3.0);
     egui::ScrollArea::vertical()
         .id_salt(("soft-key-target", salt))
-        .min_scrolled_height(row * 6.0)
-        .max_height(row * 6.0)
+        .min_scrolled_height(height)
+        .max_height(height)
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             add(ui);
@@ -1146,7 +1324,6 @@ mod tests {
         };
         let painted = |allowed: &dyn Fn(&MidiAction) -> bool| {
             let ctx = egui::Context::default();
-            crate::theme::Density::Mouse.install(&ctx);
             let output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 control_rows(ui, &show, (None, true, None), &|_| String::new(), allowed);
             });

@@ -30,11 +30,12 @@ use crate::app::{Armed, Cx};
 use crate::edits::{can_send, set_send_levels};
 use crate::scale::{Scale, fader_label};
 use crate::screens::strip::find_send;
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
     ChipTone, action, card, chip, hatched_rect, inline_slider, note, paint_state, paint_text,
     section, segmented, text, toggle, two_step,
 };
-use crate::theme::{HAIRLINE, LINE, ROW, Role, Token, radius, space};
+use crate::theme::{CONTROL, HAIRLINE, LINE, ROW, Role, Token, radius, space};
 
 /// The width of a cell.
 const CELL_W: f32 = 80.0;
@@ -43,18 +44,12 @@ const CELL_H: f32 = ROW;
 /// The width of the row names.
 const HEAD: f32 = 168.0;
 /// The height of the column names: the number, then the name.
-const TOP: f32 = 40.0;
+const TOP: f32 = LINE * 2.0 + space::S4;
 /// The width of the send editor beside the grid.
 const EDITOR: f32 = 248.0;
-/// The height of the outputs under the grid with a mouse: the section
-/// line, the action and three rows of outputs.
-const OUTPUTS: f32 = 112.0;
-
-/// The height of the outputs under the grid: in touch mode the action and
-/// the rows are taller, so they keep three rows of outputs.
-fn outputs_height(ui: &Ui) -> f32 {
-    OUTPUTS + (crate::theme::Density::of(ui.ctx()).row() - ROW) * 3.0
-}
+/// The height of the outputs under the grid: the section line, the action
+/// and three rows of outputs.
+const OUTPUTS: f32 = LINE + CONTROL + 3.0 * ROW + space::S4;
 
 /// The state of the routing view.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -366,42 +361,22 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     silence_line(ui, cx, show, line);
     let body = Rect::from_min_max(
         Pos2::new(inner.left(), line.bottom() + space::S8),
-        Pos2::new(
-            inner.right(),
-            inner.bottom() - outputs_height(ui) - space::S8,
-        ),
+        Pos2::new(inner.right(), inner.bottom() - OUTPUTS - space::S8),
     );
-    // Below a grid of its names and three bus columns beside the editor (a
-    // phone, a narrow tablet), the editor goes under the grid.
-    let stacked = body.width() - EDITOR - space::S16 < HEAD + CELL_W * 3.0;
-    let grid_rect = if stacked {
-        Rect::from_min_max(
-            body.min,
-            Pos2::new(body.right(), body.center().y - space::S8),
-        )
-    } else {
-        Rect::from_min_max(
-            body.min,
-            Pos2::new(body.right() - EDITOR - space::S16, body.bottom()),
-        )
-    };
+    let grid_rect = Rect::from_min_max(
+        body.min,
+        Pos2::new(body.right() - EDITOR - space::S16, body.bottom()),
+    );
     let mut grid_ui = ui.new_child(UiBuilder::new().id_salt("routing-grid").max_rect(grid_rect));
     if show.buses.is_empty() {
         note(&mut grid_ui, "The show has no bus to send to.", Token::Dim);
     } else {
         grid(&mut grid_ui, cx, show);
     }
-    let editor_rect = if stacked {
-        Rect::from_min_max(
-            Pos2::new(body.left(), grid_rect.bottom() + space::S16),
-            body.max,
-        )
-    } else {
-        Rect::from_min_max(
-            Pos2::new(grid_rect.right() + space::S16, body.top()),
-            body.max,
-        )
-    };
+    let editor_rect = Rect::from_min_max(
+        Pos2::new(grid_rect.right() + space::S16, body.top()),
+        body.max,
+    );
     let mut editor_ui = ui.new_child(
         UiBuilder::new()
             .id_salt("routing-editor")
@@ -487,7 +462,7 @@ fn silence_line(ui: &Ui, cx: &Cx<'_>, show: &Show, rect: Rect) {
         Id::new("routing-silence"),
         Sense::hover(),
     )
-    .on_hover_text(
+    .hint(
         "This reads the show only: it cannot hear the signal level, and it does not know \
          whether the engine admitted the show.",
     );
@@ -999,7 +974,7 @@ fn outputs(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     section(ui, "Outputs");
     let sources = super::patch::matrix::output_sources(show);
     if action(ui, "Change in the Patch matrix", true, false)
-        .on_hover_text("The outputs change on the Patch matrix")
+        .hint("The outputs change on the Patch matrix")
         .clicked()
     {
         cx.view.patch.mode = PatchMode::Matrix;

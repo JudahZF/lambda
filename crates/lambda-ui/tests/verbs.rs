@@ -30,7 +30,7 @@ fn escape(ui: &mut Harness) {
 fn in_header(painted: &[Painted], text: &str) -> Pos2 {
     painted
         .iter()
-        .find(|line| line.text == text && line.rect.top() < 140.0)
+        .find(|line| line.text == text && line.rect.top() < 200.0)
         .map_or_else(
             || panic!("no {text:?} in the header"),
             |line| line.rect.center(),
@@ -45,12 +45,11 @@ fn transactions(fake: &FakeLink) -> usize {
         .count()
 }
 
-/// The centres of each painted `text` in the mixer (over the name bar),
-/// left to right.
-fn in_mixer(painted: &[Painted], text: &str) -> Vec<Pos2> {
+/// The centres of each painted `text` in the name bar, left to right.
+fn in_names(painted: &[Painted], text: &str) -> Vec<Pos2> {
     let mut points: Vec<Pos2> = painted
         .iter()
-        .filter(|line| line.text == text && line.rect.top() < 840.0)
+        .filter(|line| line.text == text && line.rect.top() > 990.0)
         .map(|line| line.rect.center())
         .collect();
     points.sort_by(|a, b| a.x.total_cmp(&b.x));
@@ -70,31 +69,26 @@ fn copy_one_insert_then_paste_it_on_two_strips() {
     let fake = FakeLink::new(demo_show());
     let mut ui = Harness::new(&fake);
     ui.frames(4);
+    ui.app.view_mut().select(StripRef::Channel(KICK));
+    ui.open(Screen::Strip);
     ui.click_text("Copy");
     let painted = ui.frames(1);
-    let compressor = in_mixer(&painted, "Comp")[0];
-    ui.click(compressor);
+    ui.click(find(&painted, "Comp").center());
     let painted = ui.frames(2);
     assert_eq!(verb(&mut ui), None, "Copy disarms after one target");
-    assert_eq!(
-        ui.app.view_mut().screen,
-        Screen::Mixer,
-        "the slot did not open"
-    );
+    assert_eq!(ui.app.view_mut().insert, None, "the block did not open");
     assert!(shows(&painted, "Copied Compressor from Kick insert 2"));
     assert!(shows(&painted, "Clipboard: Compressor from Kick insert 2"));
 
     ui.click_text("Paste");
     let before = transactions(&fake);
-    let painted = ui.frames(1);
-    // The first empty slot of Kick, Vox and Keys; a narrow column says
-    // "+ FX".
-    let mut empty = in_mixer(&painted, "+ Add FX");
-    empty.extend(in_mixer(&painted, "+ FX"));
-    empty.sort_by(|a, b| a.x.total_cmp(&b.x));
-    ui.click(empty[1]);
-    ui.frames(2);
-    ui.click(empty[2]);
+    // The first free position of Vox, then of Keys.
+    for strip in [VOX, KEYS] {
+        ui.app.view_mut().select(StripRef::Channel(strip));
+        let painted = ui.frames(2);
+        ui.click(find(&painted, "Insert 1").center());
+        ui.frames(2);
+    }
     let painted = ui.frames(2);
     assert_eq!(transactions(&fake), before + 2, "one transaction per paste");
     assert_eq!(verb(&mut ui), Some("Paste"), "Paste stays armed");
@@ -117,13 +111,19 @@ fn a_strip_pastes_onto_name_tiles() {
     let fake = FakeLink::new(demo_show());
     let mut ui = Harness::new(&fake);
     ui.frames(4);
+    // The names of the name bar, not the column heads over them.
+    let tile = |ui: &mut Harness, name: &str| {
+        let painted = ui.frames(1);
+        ui.click(in_names(&painted, name)[0]);
+        ui.frames(2);
+    };
     ui.click_text("Copy");
-    ui.click_text("Kick");
+    tile(&mut ui, "Kick");
     assert!(ui.app.view_mut().selected.is_none(), "Copy did not select");
     ui.click_text("Paste");
     let before = transactions(&fake);
-    ui.click_text("Vox");
-    ui.click_text("Keys");
+    tile(&mut ui, "Vox");
+    tile(&mut ui, "Keys");
     assert_eq!(transactions(&fake), before + 2);
     assert!(ui.app.view_mut().selected.is_none());
     let show = fake.show();
@@ -132,6 +132,27 @@ fn a_strip_pastes_onto_name_tiles() {
         let fx = channel.inserts[1].and_then(|id| show.fx(id).ok());
         assert_eq!(fx.map(|fx| fx.kind), kick.map(|fx| fx.kind));
     }
+}
+
+/// An armed Copy takes an insert tile of a mixer column as its target, by
+/// the same path as a block of the strip page: it copies that insert and
+/// opens nothing.
+#[test]
+fn an_armed_copy_takes_a_mixer_tile() {
+    let fake = FakeLink::new(demo_show());
+    let mut ui = Harness::new(&fake);
+    ui.open(Screen::Mixer);
+    ui.click_text("Copy");
+    let painted = ui.frames(1);
+    ui.click(find(&painted, "Compressor").center());
+    let painted = ui.frames(2);
+    assert_eq!(verb(&mut ui), None, "Copy disarms after one target");
+    assert_eq!(
+        ui.app.view_mut().screen,
+        Screen::Mixer,
+        "the tile did not open"
+    );
+    assert!(shows(&painted, "Clipboard: Compressor from Kick insert 2"));
 }
 
 /// Esc first disarms the verb, and only the next Esc ends the mix. While
@@ -154,8 +175,8 @@ fn esc_disarms_the_verb_before_it_ends_the_mix() {
 
     ui.click_text("Copy");
     let painted = ui.frames(1);
-    // Kick's Mix button, in its column.
-    ui.click(in_mixer(&painted, "Mix")[0]);
+    // Kick's Mix chip, in its name tile.
+    ui.click(in_names(&painted, "Mix")[0]);
     let painted = ui.frames(2);
     assert_eq!(ui.app.view_mut().mix, None, "no mix started");
     assert!(shows(&painted, "Copied 2 sends from Kick"));
@@ -242,8 +263,8 @@ fn a_name_tile_drags_onto_another_column() {
     ui.frames(4);
     ui.app.view_mut().layer_edit = true;
     let painted = ui.frames(2);
-    let kick = find(&painted, "Kick").center();
-    let keys = find(&painted, "Keys").center();
+    let kick = in_names(&painted, "Kick")[0];
+    let keys = in_names(&painted, "Keys")[0];
     ui.drag(kick, keys, 8, false);
     ui.frames(2);
     let edits = last_edits(&fake);
@@ -270,7 +291,8 @@ fn an_insert_block_drag_sends_move_fx() {
     ui.app.view_mut().select(StripRef::Channel(KICK));
     let painted = ui.open(Screen::Strip);
     let from = find(&painted, "Comp").center();
-    let to = find(&painted, "Insert 4").center();
+    // The first free position: Kick's insert 1.
+    let to = find(&painted, "Insert 1").center();
     ui.drag(from, to, 8, false);
     ui.frames(2);
     assert_eq!(
@@ -279,11 +301,11 @@ fn an_insert_block_drag_sends_move_fx() {
             fx: COMP,
             slot: InsertSlot {
                 strip: StripRef::Channel(KICK),
-                index: 3
+                index: 0
             }
         }]
     );
-    assert_eq!(ui.app.view_mut().insert, Some(3));
+    assert_eq!(ui.app.view_mut().insert, Some(0));
 }
 
 /// The bus page's input profile picker sends `SetBusProfile`.

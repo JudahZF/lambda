@@ -22,16 +22,15 @@
 //! The display is the editor: what a graph can set, a drag on it sets.
 //! Every continuous control is a value box ([`value_box`]); a face has
 //! knobs ([`crate::theme::knob`]). A view sizes its graph to the room that
-//! its controls leave, so nothing scrolls on a laptop or a tablet; on a
-//! phone the view stacks and the page scrolls.
+//! its controls leave, so nothing scrolls.
 //!
 //! Every view starts with the same title row ([`header`]): the name, then
 //! Bypass, Disable, Library (presets) and Remove, which needs a second
 //! click; a kind that takes a side-chain key adds its Key source and
 //! Listen, the Delay its Tap button ([`tap_button`]), a plug-in its meters. A control or a handle sends the
-//! same parameter set; a drag in progress shows over the show's value. In
-//! touch mode the control touched last comes to a tall touch-and-slide
-//! fader beside the meters ([`rotary::slide`]).
+//! same parameter set; a drag in progress shows over the show's value. The
+//! control touched last comes to a tall touch-and-slide fader beside the
+//! meters ([`rotary::slide`]).
 //!
 //! While a view shows, it asks the mirror for the detail meters of its
 //! instance and, for the EQ views, the spectrum of its strip after the
@@ -69,11 +68,12 @@ use crate::scale::Scale;
 use crate::screens::{editor, library, plugin};
 use crate::theme::graph::Graph;
 use crate::theme::rotary::{self, Knob};
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
     action, galley, horizontal_meter, paint_text, reduction_bar, reduction_meter, toggle, two_step,
     vertical_meter,
 };
-use crate::theme::{Density, LINE, Role, Token, space};
+use crate::theme::{LINE, ROW, Role, Token, space};
 
 /// The bar width of a plug-in's meter in its title row.
 const PLUGIN_METER: f32 = 56.0;
@@ -89,14 +89,13 @@ const METER: f32 = 38.0;
 /// delay's divisions or a harmoniser's scales) is a picker that opens its
 /// list.
 const SHORT_CHOICE: usize = 5;
-/// The width from which a view puts its controls beside its graph; under
-/// it (a phone) the view stacks.
-pub const STACK: f32 = 520.0;
 
 /// The view of one instance under its title row ([`header`]): every
 /// parameter. When the engine does not run the kind (not `running`), the
 /// controls are read-only.
 pub(super) fn body(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, running: bool) {
+    // The views lay out their parts to the pixel, with their own gaps.
+    ui.spacing_mut().item_spacing.y = 0.0;
     let editable = cx.online && running;
     if !running {
         // A placeholder: its blocks, read-only; the engine sends nothing.
@@ -185,15 +184,13 @@ pub(super) fn header(
     let mut key = None;
     editor::card_title(ui, cx, &title, |ui, cx| {
         if toggle(ui, "Bypass", editable, fx.bypass, Token::Info, None)
-            .on_hover_text("The FX stays in the chain and keeps its latency")
+            .hint("The FX stays in the chain and keeps its latency")
             .clicked()
         {
             cx.set(ParamRef::FxBypass(fx.id), ParamValue::Switch(!fx.bypass));
         }
         if toggle(ui, "Disable", cx.online, fx.disabled, Token::Text, None)
-            .on_hover_text(
-                "Takes the FX out of the DSP: no load, no latency. It keeps its settings",
-            )
+            .hint("Takes the FX out of the DSP: no load, no latency. It keeps its settings")
             .clicked()
         {
             cx.transact(vec![Edit::SetFxDisabled {
@@ -201,52 +198,43 @@ pub(super) fn header(
                 disabled: !fx.disabled,
             }]);
         }
-        // On a phone the row would take three lines: Library and Remove are
-        // in the insert's menu there.
-        let phone = ui.max_rect().width() < STACK;
-        let gap = if Density::of(ui.ctx()) == Density::Touch {
-            space::S8
-        } else {
-            space::S16
-        };
-        if !phone {
-            ui.add_space(gap);
-            let slot = cx.mirror.show().and_then(|show| {
-                let strip = show.fx_owner(fx.id)?;
-                let index = show
-                    .strip(strip)
-                    .ok()?
-                    .inserts()
-                    .iter()
-                    .position(|at| *at == Some(fx.id))?;
-                Some(InsertSlot {
-                    strip,
-                    index: u8::try_from(index).ok()?,
-                })
-            });
-            let button = action(ui, "Library", editable && slot.is_some(), false)
-                .on_hover_text("Presets of this kind: a click applies one");
-            if button.clicked()
-                && let Some(slot) = slot
-            {
-                library::open(
-                    cx.view,
-                    Overlay::FxLibrary(slot),
-                    button.rect.left_bottom() + Vec2::new(0.0, space::S6),
-                    PresetFilter::Kind(fx.kind),
-                    Some(PresetFx::of(fx)),
-                    None,
-                );
-            }
-            remove = two_step(
-                ui,
-                &mut cx.view.armed,
-                Armed::RemoveFx(fx.id),
-                "Remove",
-                "Confirm remove",
-                cx.online,
+        let gap = space::S8;
+        ui.add_space(gap);
+        let slot = cx.mirror.show().and_then(|show| {
+            let strip = show.fx_owner(fx.id)?;
+            let index = show
+                .strip(strip)
+                .ok()?
+                .inserts()
+                .iter()
+                .position(|at| *at == Some(fx.id))?;
+            Some(InsertSlot {
+                strip,
+                index: u8::try_from(index).ok()?,
+            })
+        });
+        let button = action(ui, "Library", editable && slot.is_some(), false)
+            .hint("Presets of this kind: a click applies one");
+        if button.clicked()
+            && let Some(slot) = slot
+        {
+            library::open(
+                cx.view,
+                Overlay::FxLibrary(slot),
+                button.rect.left_bottom() + Vec2::new(0.0, space::S6),
+                PresetFilter::Kind(fx.kind),
+                Some(PresetFx::of(fx)),
+                None,
             );
         }
+        remove = two_step(
+            ui,
+            &mut cx.view.armed,
+            Armed::RemoveFx(fx.id),
+            "Remove",
+            "Confirm remove",
+            cx.online,
+        );
         if fx.kind.takes_key() {
             ui.add_space(gap);
             key = dynamics::key_source(ui, cx, fx, editable);
@@ -255,18 +243,17 @@ pub(super) fn header(
             ui.add_space(gap);
             tap_button(ui, cx, fx, editable);
         }
-        // On a touch screen the face's model picker is here, so the face
-        // keeps its height for its live part.
-        if fx.kind == FxKind::CharacterCompressor && Density::of(ui.ctx()) == Density::Touch {
+        // The face's model picker is here, so the face keeps its height for
+        // its live part.
+        if fx.kind == FxKind::CharacterCompressor {
             ui.add_space(gap);
             face::model_picker(ui, cx, fx, editable);
         }
         if has_analyser(fx.kind) {
             ui.add_space(gap);
             let on = analyser_on(ui, fx);
-            let switch = toggle(ui, "Analyser", true, on, Token::Text, None).on_hover_text(
-                "The spectrum into this insert (dim) and out of it, behind the curve",
-            );
+            let switch = toggle(ui, "Analyser", true, on, Token::Text, None)
+                .hint("The spectrum into this insert (dim) and out of it, behind the curve");
             if switch.clicked() {
                 ui.data_mut(|data| data.insert_temp(analyser_id(fx.id), !on));
             }
@@ -297,7 +284,7 @@ fn tap_button(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool) {
         || "Tap tempo: tap two or more times; Sync goes on".to_owned(),
         |bpm| format!("Tap tempo: {bpm:.1} BPM tapped"),
     );
-    let response = toggle(ui, "Tap", editable, counting, Token::Accent, None).on_hover_text(hover);
+    let response = toggle(ui, "Tap", editable, counting, Token::Accent, None).hint(hover);
     if counting {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_secs_f64(TAP_TIMEOUT));
@@ -357,7 +344,7 @@ fn analyser_on(ui: &Ui, fx: &FxInstance) -> bool {
 /// its right and its whole name on hover.
 fn plugin_meters(ui: &mut Ui, cx: &Cx<'_>, fx: &FxInstance) {
     let levels = levels(cx, fx);
-    let height = Density::of(ui.ctx()).row();
+    let height = ROW;
     let meter = |ui: &mut Ui, name: &str, whole: &str, reading: String| {
         let size = Vec2::new(
             galley(ui, name, Role::Label, Token::Dim, f32::INFINITY)
@@ -389,7 +376,7 @@ fn plugin_meters(ui: &mut Ui, cx: &Cx<'_>, fx: &FxInstance) {
             PLUGIN_READING,
         );
         response
-            .on_hover_text(format!("{whole}: {reading}"))
+            .hint(format!("{whole}: {reading}"))
             .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, whole));
         Rect::from_min_size(
             Pos2::new(label.right() + space::S4, rect.center().y - 3.0),
@@ -449,8 +436,7 @@ fn level_text(db: f32) -> String {
 }
 
 /// The width of the meter column of `fx` ([`meter_column`]): the meters,
-/// and in touch mode, once a control was touched, the touch-and-slide
-/// fader.
+/// and, once a control was touched, the touch-and-slide fader.
 fn meter_width(ui: &Ui, fx: &FxInstance) -> f32 {
     let meters = if fx.kind.reports_gain_reduction() {
         METER * 3.0
@@ -491,12 +477,9 @@ fn touch(ui: &Ui, fx: FxId, touched: Touched) {
     ui.data_mut(|data| data.insert_temp(touched_id(fx), touched));
 }
 
-/// The continuous control of `fx` that a finger touched last, in touch
-/// mode, and how its knob reads it: the touch-and-slide fader moves it.
+/// The continuous control of `fx` that a finger touched last, and how its
+/// knob reads it: the touch-and-slide fader moves it.
 fn touched_control(ui: &Ui, fx: &FxInstance) -> Option<(&'static ParamDesc, Option<FaceTouch>)> {
-    if Density::of(ui.ctx()) != Density::Touch {
-        return None;
-    }
     let touched = ui.data(|data| data.get_temp::<Touched>(touched_id(fx.id)))?;
     let model = (fx.kind.params().iter())
         .find(|desc| desc.key == "model")
@@ -578,7 +561,7 @@ fn meter_column(ui: &mut Ui, cx: &mut Cx<'_>, controls: &Controls<'_>, rect: Rec
             METER,
         );
         ui.interact(cell, Id::new(("fx-meter", fx.id, name)), Sense::hover())
-            .on_hover_text(hover);
+            .hint(hover);
     };
     let silent = [Peak::default()];
     let input_peaks = if input.is_empty() { &silent[..] } else { input };
@@ -635,9 +618,6 @@ fn short_level(db: f32) -> String {
 /// What draws a view's display in its rectangle ([`frame`]).
 type Display<'d> = &'d mut dyn FnMut(&mut Ui, &mut Cx<'_>, Rect);
 
-/// The height of a view's display on a phone: the graph shares the first
-/// screen with the first row of blocks.
-const PHONE_DISPLAY: f32 = 140.0;
 /// The share of its least height that a display keeps when the blocks
 /// under it do not fit.
 const SHRUNK_DISPLAY: f32 = 0.8;
@@ -646,7 +626,6 @@ const SHRUNK_DISPLAY: f32 = 0.8;
 /// the blocks under it leave (at least `least`), the meter column at its
 /// right, then the blocks across. `top` draws the display in its
 /// rectangle.
-/// On a phone: the display, the blocks, then the meters.
 fn frame(
     ui: &mut Ui,
     cx: &mut Cx<'_>,
@@ -656,18 +635,6 @@ fn frame(
 ) {
     let width = ui.available_width();
     let meters = meter_width(ui, controls.fx);
-    if width < STACK {
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, PHONE_DISPLAY), Sense::hover());
-        top(ui, cx, rect);
-        ui.add_space(ROW_GAP);
-        let layout = blocks::layout(ui, blocks, width, f32::INFINITY);
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, layout.height), Sense::hover());
-        blocks::show(ui, cx, controls, blocks, (rect.min, &layout), selected);
-        ui.add_space(ROW_GAP);
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(meters, 150.0), Sense::hover());
-        meter_column(ui, cx, controls, rect);
-        return;
-    }
     let room = ui.available_height();
     let mut least = least;
     let mut layout = blocks::layout(ui, blocks, width, room - least - ROW_GAP);

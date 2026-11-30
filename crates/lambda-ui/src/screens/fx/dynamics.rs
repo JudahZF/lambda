@@ -39,13 +39,14 @@ use lambda_model::{
 use super::blocks;
 use super::history::{self, Sample};
 use super::{
-    Controls, STACK, curve_key, drag_by, drag_set, face, find, in_group, keep_graph, level_text,
+    Controls, curve_key, drag_by, drag_set, face, find, in_group, keep_graph, level_text,
     meter_column, meter_width, modifiers, rate, reset, value_of, values,
 };
 use crate::app::Cx;
 use crate::screens::notice::object_name;
 use crate::screens::patch::tap_name;
 use crate::theme::graph::{Axis, Graph, HANDLE, HandleLook, handle_area, paint_handle};
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
     galley, list_row, note, paint_text, picker_at, popover, popover_title, toggle, toggle_width,
 };
@@ -254,78 +255,26 @@ fn character_view(
     let width = ui.available_width();
     let room = ui.available_height();
     let meters = meter_width(ui, controls.fx);
-    if width < STACK {
-        let size = face::character_size(ui, controls, (width, f32::INFINITY));
-        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-        face::character(ui, cx, controls, rect);
-        ui.add_space(space::S12);
-        let (rect, _) =
-            ui.allocate_exact_size(Vec2::new(width, super::PHONE_DISPLAY), Sense::hover());
-        live_part(ui, cx, rect, live);
-        ui.add_space(space::S12);
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(meters, 150.0), Sense::hover());
-        meter_column(ui, cx, controls, rect);
-        return;
-    }
     let face_width = width - meters - space::S16;
-    // A face that leaves 240 px of width at the whole height has the live
-    // part beside it. Else the live part is under it: 40 % of the height
-    // (160 px at least); a face that is roomy only with less takes it, as
-    // long as the live part keeps [`LEAST_LIVE`]; the face never goes under
-    // its least. A face that is narrow there (a tall model) has the live
-    // part beside it, 360 px wide, where that gives the face more room.
-    let size_in = |ui: &Ui, room: (f32, f32)| face::character_size(ui, controls, room);
-    let whole = size_in(ui, (face_width, room));
+    // The live part is under the face: 40 % of the height (160 px at
+    // least), and never less than [`LEAST_LIVE`]; the face never goes
+    // under its least.
+    let size_in = |room: (f32, f32)| face::character_size(controls, room);
     let wanted = (room * 0.4).max(160.0);
-    let mut face_room = room - wanted - space::S12;
-    if let Some(roomy) = face::roomy_height(ui, controls, face_width)
-        && face_room < roomy
-        && room - roomy - space::S12 >= LEAST_LIVE
-    {
-        face_room = roomy;
+    let mut size = size_in((face_width, room - wanted - space::S12));
+    if room - size.y - space::S12 < LEAST_LIVE {
+        size = size_in((face_width, room - LEAST_LIVE - space::S12));
     }
-    let mut under = size_in(ui, (face_width, face_room));
-    if room - under.y - space::S12 < LEAST_LIVE {
-        under = size_in(ui, (face_width, room - LEAST_LIVE - space::S12));
-    }
-    let side_width = face_width - 360.0 - space::S16;
-    // A face goes beside its live part only where it stays roomy there:
-    // never compact in a column, when a roomy face fits under.
-    let narrow = (face_width - under.x >= 240.0 && side_width >= 520.0)
-        .then(|| size_in(ui, (side_width, room)))
-        .filter(|narrow| narrow.x * narrow.y > under.x * under.y)
-        .filter(|narrow| face::roomy_at(ui, controls, *narrow));
-    let (size, beside) = if face_width - whole.x >= 240.0 && face::roomy_at(ui, controls, whole) {
-        (whole, true)
-    } else if let Some(narrow) = narrow {
-        (narrow, true)
-    } else {
-        (under, false)
-    };
-    // A face beside its live part takes the whole height: its plate and
-    // knobs grow, and no room is left under it.
-    let size = if beside {
-        Vec2::new(size.x, room.max(size.y))
-    } else {
-        size
-    };
     let height = room.max(size.y);
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         let (area, _) = ui.allocate_exact_size(Vec2::new(face_width, height), Sense::hover());
         let face_rect = Rect::from_min_size(area.min, size);
         face::character(ui, cx, controls, face_rect);
-        let live_rect = if beside {
-            Rect::from_min_max(
-                Pos2::new(face_rect.right() + space::S16, area.top()),
-                area.max,
-            )
-        } else {
-            Rect::from_min_max(
-                Pos2::new(area.left(), face_rect.bottom() + space::S12),
-                area.max,
-            )
-        };
+        let live_rect = Rect::from_min_max(
+            Pos2::new(area.left(), face_rect.bottom() + space::S12),
+            area.max,
+        );
         // Where the face leaves less than a readable history (a tall face
         // on a tablet), the meter column shows the gain reduction alone.
         if live_rect.height() >= 60.0 {
@@ -429,18 +378,21 @@ pub(super) fn key_source(
     // One unit: when the title row wraps, `Key` stays with its picker and
     // Listen.
     let spacing = ui.spacing().item_spacing.x;
-    let row = crate::theme::Density::of(ui.ctx()).row();
+    let row = ROW;
     let words = key_words(show, fx.key);
     let picker = (galley(ui, &words, Role::Body, Token::Text, f32::INFINITY)
         .size()
         .x
         + space::S16 * 2.0)
         .clamp(72.0, KEY_PICKER);
-    let width = 28.0 + picker + toggle_width(ui, "Listen") + 2.0 * spacing;
+    let key = galley(ui, "Key", Role::Body, Token::Dim, f32::INFINITY)
+        .size()
+        .x;
+    let width = key + picker + toggle_width(ui, "Listen") + 2.0 * spacing;
     let layout = egui::Layout::left_to_right(egui::Align::Center);
     let anchor = ui
         .allocate_ui_with_layout(Vec2::new(width, row), layout, |ui| {
-            let (label, _) = ui.allocate_exact_size(Vec2::new(28.0, ROW), Sense::hover());
+            let (label, _) = ui.allocate_exact_size(Vec2::new(key, ROW), Sense::hover());
             paint_text(
                 ui,
                 label.left_center(),
@@ -452,7 +404,7 @@ pub(super) fn key_source(
             );
             let (id, place) = ui.allocate_space(Vec2::new(picker, row));
             let field = picker_at(ui, place, id, &words, Token::Text, editable)
-                .on_hover_text("The signal that the detector reads");
+                .hint("The signal that the detector reads");
             let anchor = field.rect.left_bottom() + Vec2::new(0.0, space::S6);
             if editable && field.clicked() {
                 let open = ui.data(|data| data.get_temp::<KeyPick>(pick_id)).is_some();
@@ -465,9 +417,7 @@ pub(super) fn key_source(
                 });
             }
             let listen = toggle(ui, "Listen", editable, listening, Token::Warn, None)
-                .on_hover_text(
-                    "Hear the key after its key filter on the cue bus while this view is open",
-                );
+                .hint("Hear the key after its key filter on the cue bus while this view is open");
             if listen.clicked() {
                 listening = !listening;
             }
@@ -746,7 +696,7 @@ impl TransferGraph<'_> {
                 Id::new(("fx-threshold-line", self.fx.id, self.part, threshold.id)),
                 sense,
             )
-            .on_hover_text(threshold.name);
+            .hint(threshold.name);
         let token = if response.hovered() || response.dragged() {
             Token::Accent
         } else {
@@ -815,7 +765,7 @@ impl TransferGraph<'_> {
             Sense::hover()
         };
         let response = ui.interact(
-            handle_area(ui, center, Vec2::splat(HANDLE * 2.0 + 4.0), others),
+            handle_area(center, Vec2::splat(HANDLE * 2.0 + 4.0), others),
             Id::new(("fx-transfer-handle", self.fx.id, self.part, desc.id)),
             sense,
         );
@@ -825,7 +775,7 @@ impl TransferGraph<'_> {
             HandleLook::Out
         };
         paint_handle(ui, center, label, look, response.hovered());
-        let response = response.on_hover_text(desc.name);
+        let response = response.hint(desc.name);
         if !self.editable {
             return None;
         }

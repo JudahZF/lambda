@@ -19,17 +19,20 @@ use lambda_protocol::Access;
 
 use crate::app::{HostNotice, NoticeLevel, Screen, View};
 use crate::mirror::Mirror;
-use crate::theme::widgets::{action, modal, note, section, text, toggle};
+use crate::theme::pad;
+use crate::theme::widgets::{action, modal, note, text, toggle};
 use crate::theme::{Role, Token, space};
 
-/// The width of the PIN field.
-const PIN_FIELD: f32 = 140.0;
+/// The width of the lock dialog.
+const LOCK_WIDTH: f32 = 420.0;
 
 /// The surface lock, and the PIN draft for the next lock.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SurfaceLock {
-    /// The PIN for the next lock. Empty: none.
+    /// The PIN for the next lock: digits only. Empty: none.
     pub draft: String,
+    /// The digits typed on the PIN pad of "Set a PIN…", before Set.
+    pub entry: String,
     /// The lock, while the surface is locked.
     pub locked: Option<Locked>,
 }
@@ -215,39 +218,21 @@ pub fn view_hint(ctx: &egui::Context, screen: Rect, access: &Access) {
     }
 }
 
-/// The surface lock: an optional PIN and Lock. Setup and Connect show it.
-pub fn lock_section(ui: &mut Ui, lock: &mut SurfaceLock) {
-    section(ui, "Surface lock");
+/// The PIN of the next lock, in the Screen panel ([`crate::screens::screen`]):
+/// the PIN pad, then Set. Returns true on Set: the typed digits become the
+/// PIN of the next lock, and no digits clear it (then two presses of
+/// Unlock unlock).
+pub fn pin_draft(ui: &mut Ui, lock: &mut SurfaceLock) -> bool {
+    let set = pad::pin_pad(ui, Id::new("pin-draft"), &mut lock.entry, 4, "Set");
+    if set {
+        lock.draft = std::mem::take(&mut lock.entry);
+    }
     note(
         ui,
-        "Lock blocks every control on this screen until you unlock it; meters run on. It guards against a stray touch. It is not a security boundary.",
+        "Only this screen keeps the PIN. Set with no digits: no PIN, and Unlock takes two presses.",
         Token::Dim,
     );
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = space::S8;
-        pin_field(ui, &mut lock.draft, "PIN (optional)");
-        if action(ui, "Lock", true, false)
-            .on_hover_text("Block every control until you unlock")
-            .clicked()
-        {
-            lock.lock();
-        }
-    });
-}
-
-/// A hidden text field for a PIN.
-fn pin_field(ui: &mut Ui, value: &mut String, hint: &str) -> egui::Response {
-    ui.add(
-        egui::TextEdit::singleline(value)
-            .password(true)
-            .font(Role::Body.font())
-            .hint_text(
-                egui::RichText::new(hint)
-                    .font(Role::Body.font())
-                    .color(Token::Faint.color()),
-            )
-            .desired_width(PIN_FIELD),
-    )
+    set
 }
 
 /// While the surface is locked, a modal over the whole UI: "Locked", and
@@ -258,23 +243,36 @@ pub fn show_lock(ctx: &egui::Context, lock: &mut SurfaceLock) {
     };
     let mut unlock = false;
     // Esc does not unlock.
-    let _ = modal(ctx, Id::new("surface-lock"), 260.0, |ui| {
-        text(ui, "Locked", Role::Title, Token::Text);
+    let _ = modal(ctx, Id::new("surface-lock"), LOCK_WIDTH, |ui| {
+        text(ui, "This screen is locked", Role::Title, Token::Text);
+        note(
+            ui,
+            if locked.pin.is_some() {
+                "Enter the PIN to unlock. The audio is not affected."
+            } else {
+                "Press Unlock twice to unlock. The audio is not affected."
+            },
+            Token::Dim,
+        );
         ui.add_space(space::S8);
         if let Some(pin) = &locked.pin {
-            let field = pin_field(ui, &mut locked.entry, "PIN");
-            if !field.has_focus() && !field.lost_focus() {
-                field.request_focus();
-            }
-            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            ui.add_space(space::S8);
-            if action(ui, "Unlock", true, false).clicked() || enter {
+            if pad::pin_pad(
+                ui,
+                Id::new("pin-unlock"),
+                &mut locked.entry,
+                pin.len(),
+                "Unlock",
+            ) {
                 unlock = locked.entry == *pin;
                 locked.wrong = !unlock;
                 locked.entry.clear();
             }
+            // A new digit takes the place of the last answer.
+            if !locked.entry.is_empty() {
+                locked.wrong = false;
+            }
             if locked.wrong {
-                note(ui, "Wrong PIN.", Token::Warn);
+                note(ui, "Wrong PIN. Try again.", Token::Warn);
             }
         } else {
             let label = if locked.armed {

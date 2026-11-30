@@ -9,12 +9,12 @@ use std::num::NonZeroU16;
 
 use egui::Ui;
 
-use crate::app::Cx;
+use crate::app::{Armed, Cx};
 use crate::network::{
     Direction, EndpointKey, NetChannel, NetworkLink, NetworkState, RouteOp, RouteRequest, RouteRun,
 };
-use crate::theme::widgets::{action, cell, list_row, note, number, section, text};
-use crate::theme::{LINE, Role, Token, space};
+use crate::theme::widgets::{action, cell, list_row, note, number, section, text, two_step};
+use crate::theme::{ROW, Role, Token, space};
 
 /// The width of each column.
 const COLUMN: f32 = 340.0;
@@ -238,7 +238,14 @@ fn routes(
                 Way::From => format!("{lambda}  to  {other}"),
             };
             cell(ui, &text, COLUMN - 72.0, Role::Body, Token::Text);
-            if action(ui, "Remove", !state.busy, false).clicked() {
+            if two_step(
+                ui,
+                &mut cx.view.armed,
+                Armed::RemoveRoute(text.clone()),
+                "Remove",
+                "Confirm remove",
+                !state.busy,
+            ) {
                 let request = match way {
                     Way::Into => RouteRequest::Into {
                         source,
@@ -267,7 +274,7 @@ fn endpoints(
 ) {
     egui::ScrollArea::vertical()
         .id_salt(("endpoints", lambda))
-        .max_height(LINE * 6.0)
+        .max_height(ROW * 5.0)
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let endpoints = state
@@ -337,13 +344,27 @@ fn form(
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S4;
         text(ui, "Channel", Role::Body, Token::Dim);
-        number(ui, &mut form.channel, 1..=other_channels, 48.0);
+        number(
+            ui,
+            "Channel",
+            &mut form.channel,
+            1..=other_channels,
+            1.0,
+            48.0,
+        );
         ui.add_space(space::S8);
         text(ui, lambda_name, Role::Body, Token::Dim);
-        number(ui, &mut form.lambda, 1..=lambda_channels, 48.0);
+        number(
+            ui,
+            lambda_name,
+            &mut form.lambda,
+            1..=lambda_channels,
+            1.0,
+            48.0,
+        );
         ui.add_space(space::S8);
         text(ui, "Count", Role::Body, Token::Dim);
-        number(ui, &mut form.count, 1..=lambda_channels, 48.0);
+        number(ui, "Count", &mut form.count, 1..=lambda_channels, 1.0, 48.0);
     });
     ui.add_space(space::S4);
     let fits = u32::from(form.channel) + u32::from(form.count) - 1 <= u32::from(other_channels)

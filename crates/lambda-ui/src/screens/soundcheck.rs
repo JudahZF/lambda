@@ -25,10 +25,11 @@ use lambda_protocol::{RecorderState, Request, Transaction};
 use crate::app::{Command, Cx, Screen};
 use crate::screens::patch::matrix::{Confirm, Device, follow_confirm};
 use crate::screens::patch::{io_label, source_name};
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
     action, cell, galley, note, paint_state, section as heading, text, toggle, two_step,
 };
-use crate::theme::{CONTROL, DOT, Role, Token, space};
+use crate::theme::{CONTROL, DOT, Role, Token, least, space};
 
 /// A shortcut that takes two clicks because it replaces feeds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -235,7 +236,7 @@ pub fn section(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S8;
         if action(ui, "Virtual soundcheck…", cx.online, false)
-            .on_hover_text("Shows what changes before anything does")
+            .hint("Shows what changes before anything does")
             .clicked()
         {
             cx.view.patch.soundcheck = true;
@@ -309,7 +310,7 @@ fn panel(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         ui.spacing_mut().item_spacing.x = space::S8;
         if on {
             if action(ui, "Return to live", cx.online, true)
-                .on_hover_text("Puts every channel back on the source it had before Start")
+                .hint("Puts every channel back on the source it had before Start")
                 .clicked()
             {
                 cx.commands
@@ -334,7 +335,7 @@ fn panel(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
             let to_b = format!("Start: {} to B", channels(switched.len()));
             let start = if count == 0 {
                 action(ui, &to_b, cx.online && !switched.is_empty(), true)
-                    .on_disabled_hover_text("No channel has a B patch to switch to")
+                    .why("No channel has a B patch to switch to")
                     .clicked()
             } else {
                 two_step(
@@ -432,7 +433,7 @@ fn stay_live(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, channel: &Channel, on: b
     } else {
         "No B patch: it stays live"
     };
-    if response.on_disabled_hover_text(why).clicked() {
+    if response.why(why).clicked() {
         cx.transact(vec![Edit::SetStaysLive {
             channel: channel.id,
             live: !live,
@@ -553,13 +554,13 @@ fn shortcut(
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = space::S8;
         if edits.is_empty() {
-            action(ui, label, false, false).on_disabled_hover_text("It is in place");
+            action(ui, label, false, false).why("It is in place");
             text(ui, "In place", Role::Body, Token::Dim);
             return;
         }
         let shown = if armed.is_some() { "Replace" } else { label };
         let clicked = action(ui, shown, cx.online, armed.is_some())
-            .on_hover_text(hint)
+            .hint(hint)
             .clicked();
         // Touch has no Esc.
         if armed.is_some() && action(ui, "Cancel", true, false).clicked() {
@@ -610,7 +611,7 @@ pub fn mark(left: &mut Ui, cx: &mut Cx<'_>) {
         .x
         + DOT
         + space::S6;
-    let size = crate::theme::Density::of(left.ctx()).least(Vec2::new(width, CONTROL));
+    let size = least(Vec2::new(width, CONTROL));
     let (rect, response) = left.allocate_exact_size(size, Sense::click());
     paint_state(
         left,
@@ -622,7 +623,7 @@ pub fn mark(left: &mut Ui, cx: &mut Cx<'_>) {
         width,
     );
     if response
-        .on_hover_text("The channels play source B. Scene recalls leave A and B. Open the panel")
+        .hint("The channels play source B. Scene recalls leave A and B. Open the panel")
         .clicked()
     {
         cx.view.screen = Screen::Patch;
@@ -630,7 +631,7 @@ pub fn mark(left: &mut Ui, cx: &mut Cx<'_>) {
         cx.view.patch.soundcheck = true;
     }
     if toggle(left, "Return to live", cx.online, false, Token::Text, None)
-        .on_hover_text("Puts every channel back on the source it had before Start")
+        .hint("Puts every channel back on the source it had before Start")
         .clicked()
     {
         cx.commands

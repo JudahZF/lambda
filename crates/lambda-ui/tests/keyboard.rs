@@ -13,8 +13,9 @@ use egui::{Key, Pos2};
 use lambda_model::{
     ChannelParam, MidiAction, ParamRef, SoftKey, SoftKeyAction, SoftKeyId, StripRef,
 };
+use lambda_ui::theme::pad;
 use lambda_ui::{FakeLink, Screen};
-use support::harness::{Harness, Painted, contains};
+use support::harness::{Harness, Painted, contains, shows};
 use support::{KEYS, KICK, MON, VOX, demo_show};
 use uuid::Uuid;
 
@@ -68,10 +69,10 @@ fn kick(fake: &FakeLink) -> lambda_model::Channel {
 }
 
 /// F1 presses soft key 1 on any screen, and Shift+F1 would press key 13,
-/// which the show does not have. While a text field has focus, F1 and M
-/// type, so neither acts.
+/// which the show does not have. While the number pad is open, F1 and M
+/// do not act.
 #[test]
-fn f1_presses_soft_key_1_but_not_while_a_text_field_has_focus() {
+fn f1_presses_soft_key_1_but_not_while_the_number_pad_is_open() {
     let fake = fake();
     let mut ui = Harness::new(&fake);
     ui.open(Screen::Meters);
@@ -84,11 +85,12 @@ fn f1_presses_soft_key_1_but_not_while_a_text_field_has_focus() {
 
     let painted = ui.open(Screen::Mixer);
     ui.app.view_mut().select(StripRef::Channel(KICK));
-    ui.double_click(kick_reading(&painted, "0.0"));
-    assert!(ui.ctx.text_edit_focused(), "the typed level has focus");
+    ui.click(kick_reading(&painted, "0.0"));
+    ui.frames(1);
+    assert!(pad::is_open(&ui.ctx), "the number pad is open");
     ui.key(Key::F1);
     ui.key(Key::M);
-    assert!(kick(&fake).mute, "no key acts while a field has focus");
+    assert!(kick(&fake).mute, "no key acts while the pad is open");
 }
 
 /// Up and Down nudge the selected strip's fader by 0.5 dB, 0.1 dB with
@@ -139,22 +141,24 @@ fn m_toggles_the_mute_and_left_and_right_move_the_selection() {
     assert_eq!(ui.app.view_mut().selected, Some(StripRef::Channel(VOX)));
 }
 
-/// A click or a tap on a fader's level opens a field: Enter on "−6" (the
-/// minus sign) sets -6 dB, on "off" the bottom of the fader; on text that
-/// does not read the field stays open and says so.
+/// A click or a tap on a fader's level opens the number pad, and a
+/// hardware keyboard types into it: Enter on "−6" (the minus sign) sets
+/// -6 dB, on "off" the bottom of the fader; on text that does not read
+/// the pad stays open and says so.
 #[test]
 fn a_typed_level_sets_the_fader() {
     let fake = fake();
     let mut ui = Harness::new(&fake);
     let painted = ui.open(Screen::Mixer);
     ui.click(kick_reading(&painted, "0.0"));
-    ui.frames(1);
-    assert!(ui.ctx.text_edit_focused(), "one tap opens the field");
-    // Text that does not read keeps the field, which says so.
+    let painted = ui.frames(1);
+    assert!(pad::is_open(&ui.ctx), "one tap opens the pad");
+    assert!(shows(&painted, "Kick level"), "the pad names what it sets");
+    // Text that does not read keeps the pad, which says so.
     ui.type_text("loud");
     ui.key(Key::Enter);
     let painted = ui.frames(1);
-    assert!(ui.ctx.text_edit_focused(), "the field stays open");
+    assert!(pad::is_open(&ui.ctx), "the pad stays open");
     assert!(contains(&painted, "Cannot read this"));
     assert_eq!(kick(&fake).fader_db, 0.0);
     ui.key(Key::Escape);
@@ -164,6 +168,7 @@ fn a_typed_level_sets_the_fader() {
     ui.type_text("−6");
     let painted = ui.key(Key::Enter);
     assert_eq!(kick(&fake).fader_db, -6.0, "the minus sign reads");
+    assert!(!pad::is_open(&ui.ctx), "OK closes the pad");
     ui.click(kick_reading(&painted, "-6.0"));
     ui.frames(1);
     ui.type_text("off");
@@ -171,7 +176,7 @@ fn a_typed_level_sets_the_fader() {
     assert_eq!(kick(&fake).fader_db, f32::NEG_INFINITY);
 }
 
-/// In a mix, Esc first closes the typed field with no change; only the
+/// In a mix, Esc first closes the number pad with no change; only the
 /// next Esc ends the mix.
 #[test]
 fn esc_cancels_the_typed_level_and_keeps_the_mix() {
@@ -180,12 +185,13 @@ fn esc_cancels_the_typed_level_and_keeps_the_mix() {
     ui.open(Screen::Mixer);
     ui.app.view_mut().toggle_mix(StripRef::Bus(MON));
     let painted = ui.frames(3);
-    ui.double_click(kick_reading(&painted, "0.0"));
-    assert!(ui.ctx.text_edit_focused(), "the typed level has focus");
+    ui.click(kick_reading(&painted, "0.0"));
+    ui.frames(1);
+    assert!(pad::is_open(&ui.ctx), "the number pad is open");
     ui.type_text("-3");
     ui.key(Key::Escape);
     assert_eq!(ui.app.view_mut().mix, Some(StripRef::Bus(MON)));
-    assert!(!ui.ctx.text_edit_focused());
+    assert!(!pad::is_open(&ui.ctx));
     let send = kick(&fake).sends.into_iter().find(|send| send.bus == MON);
     assert_eq!(send.map(|send| send.level_db), Some(0.0), "no change");
     ui.key(Key::Escape);

@@ -3,7 +3,7 @@
 
 mod support;
 
-use lambda_ui::screens::setup::Section;
+use lambda_ui::screens::setup::{Page, Section};
 use std::num::NonZeroU8;
 
 use egui::{Event, Pos2};
@@ -61,10 +61,16 @@ fn every_screen_and_overlay_draws() {
     }
     let mixer = ui.frames(2);
     for text in [
-        "Lambda", "Kick", "Vox", "Keys", "Main", "Cue A", "Comp", "Mute", "PFL",
+        "Lambda", "Kick", "Vox", "Keys", "Main", "Cue A", "Mute", "Solo",
     ] {
         assert!(contains(&mixer, text), "the mixer lacks {text:?}");
     }
+    // A column shows its inserts: Kick's Compressor, "+ FX" on a strip
+    // with none.
+    assert!(
+        shows(&mixer, "Compressor") && shows(&mixer, "+ FX"),
+        "the mixer lacks the processing block"
+    );
 
     let view = ui.app.view_mut();
     view.screen = Screen::Strip;
@@ -153,24 +159,20 @@ fn every_screen_and_overlay_draws() {
             ],
         ),
     ];
-    // Each section from its top, or from the heading of a part lower down.
-    let sections: [(Section, Option<&str>, &[&str]); 4] = [
+    // Each page of Setup that the walk needs.
+    let pages: [(Page, &[&str]); 4] = [
         (
-            Section::Engine,
-            Some("Status"),
+            Page::Status,
             &["PC engine", "Worker 1", "Deadline misses", "Tunnel lost"],
         ),
-        (Section::Audio, None, &["fake-device"]),
-        (Section::Control, None, &["MIDI map", "Learn"]),
-        (Section::Control, Some("OSC"), &["UDP port"]),
+        (Page::Devices, &["fake-device"]),
+        (Page::Midi, &["MIDI map", "Learn"]),
+        (Page::Osc, &["UDP port"]),
     ];
-    for (section, heading, texts) in sections {
-        let mut painted = ui.open_setup(section);
-        if let Some(heading) = heading {
-            painted = ui.scroll_to(heading);
-        }
+    for (page, texts) in pages {
+        let painted = ui.open_page(page);
         for text in texts {
-            assert!(contains(&painted, text), "Setup {section:?} lacks {text:?}");
+            assert!(contains(&painted, text), "Setup {page:?} lacks {text:?}");
         }
     }
 
@@ -679,15 +681,7 @@ fn a_placeholder_fx_shows_as_not_running() {
         .collect();
     fake.set_fx(&runs);
     let mut ui = Harness::new(&fake);
-    let mixer = ui.frames(4);
-    // A mixer slot is too narrow for the words: they show on hover.
-    ui.frame(vec![Event::PointerMoved(find(&mixer, "Comp").center())]);
-    let hovered = ui.frames(60);
-    assert!(
-        contains(&hovered, "This engine does not run Compressor"),
-        "Kick's Compressor is a placeholder"
-    );
-
+    ui.frames(4);
     let view = ui.app.view_mut();
     view.select(StripRef::Channel(KICK));
     view.insert = Some(1);
@@ -916,14 +910,17 @@ fn changes_that_cannot_be_undone_need_a_second_click() {
     );
 }
 
-/// The cue column sets the source of the cue bus when no strip is soloed.
+/// The cue column's Monitor… sets the source of the cue bus when no strip
+/// is soloed.
 #[test]
 fn the_cue_column_sets_the_idle_source() {
     let fake = FakeLink::new(demo_show());
     let mut ui = Harness::new(&fake);
     ui.frames(4);
+    ui.click_text("Monitor…");
+    ui.frames(1);
     ui.click_text("Silent");
-    let painted = ui.frames(1);
+    let painted = ui.frames(2);
     let title = find(&painted, "Cue source");
     let main = painted
         .iter()
@@ -944,10 +941,12 @@ fn the_show_library_saves_and_loads() {
     let fake = FakeLink::new(demo_show());
     let mut ui = Harness::new(&fake);
     ui.frames(4);
-    let painted = ui.open(Screen::Setup);
+    ui.open(Screen::Setup);
+    let painted = ui.open_page(Page::Library);
     assert!(contains(&painted, "No stored shows."));
+    ui.open_page(Page::RunningShow);
     ui.click_in_row("Rename", "Save");
-    let painted = ui.frames(2);
+    let painted = ui.open_page(Page::Library);
     assert!(
         contains(&painted, "running"),
         "the list shows the saved show"
@@ -969,6 +968,7 @@ fn the_show_library_saves_and_loads() {
     assert_eq!(fake.show().name, "Demo");
 
     // New show replaces the running show only after the confirmation.
+    ui.open_page(Page::RunningShow);
     ui.click_text("New show…");
     ui.click_text("Monitors");
     ui.click_text("Create");
@@ -1028,7 +1028,10 @@ fn host_notices_and_pairing_draw_through_the_app() {
         ))),
         "the operator gives the code full access before the client enters it"
     );
+    ui.action = None;
     ui.click_text("Reset pairing");
+    assert_eq!(ui.action, None, "one click only asks");
+    ui.click_text("Confirm reset");
     assert_eq!(ui.action, Some(HostAction::Pairing(PairingAction::Reset)));
     ui.action = None;
     ui.frame(vec![Event::Key {
@@ -1162,7 +1165,7 @@ fn the_patch_screen_subscribes_found_streams() {
     }
 
     ui.click_in_row("Stage box", "Subscribe");
-    let picker = ui.frames(1);
+    let picker = ui.frames(2);
     assert!(contains(&picker, "Stage box to inputs") && contains(&picker, "8 channels"));
     ui.click_text("In 9–16");
     let receives = fake.show().aes67.receives;
@@ -1242,7 +1245,7 @@ fn the_patch_screen_adds_edits_and_removes_sends() {
     assert!(contains(&form, "L24, 48 kHz") && contains(&form, "at most 10"));
     let form = ui.click_text("125 µs");
     assert!(contains(&form, "at most 64"));
-    ui.click_text("+");
+    ui.click_in_row("at most 64", "+");
     ui.click_text("Add");
     let sends = fake.show().aes67.sends;
     let mut send = Aes67Send {
@@ -1428,11 +1431,17 @@ fn the_runtime_badge_and_the_vm_section_follow_the_host_report() {
     assert!(contains(&strip, "No runtime"));
     assert!(contains(&strip, "Does not run: its VM port is dead"));
 
-    let setup = ui.open_setup(Section::Engine);
+    let setup = ui.open_page(Page::Plugins);
     for text in ["Windows VM", "Ready", "1 of 2 live", "Update needed"] {
         assert!(contains(&setup, text), "Setup lacks {text:?}");
     }
+    assert!(contains(
+        &setup,
+        "VM plug-ins pass dry audio while the VM restarts."
+    ));
     ui.click_text("Restart VM");
+    assert!(fake.vm_requests().is_empty(), "one click only asks");
+    ui.click_text("Confirm restart");
     assert_eq!(fake.vm_requests(), [VmRequest::Restart]);
     let painted = ui.click_text("Reset VM");
     assert_eq!(fake.vm_requests(), [VmRequest::Restart], "one click resets");
@@ -1466,6 +1475,8 @@ fn layers_page_the_strips() {
     }
     let fake = FakeLink::new(show);
     let mut ui = Harness::new(&fake);
+    // Wide enough for 16 columns on one page.
+    ui.size = egui::Vec2::new(2600.0, 1080.0);
     let painted = ui.frames(4);
     assert!(
         shows(&painted, "Kick") && shows(&painted, "Ch 10"),
@@ -1473,24 +1484,18 @@ fn layers_page_the_strips() {
     );
     assert_eq!(rail_letters(&painted), ["A", "B"]);
 
-    // The size toggles are the lowest "8", "12" and "16" in the rail.
-    let size = |painted: &[Painted], text: &str| {
-        painted
-            .iter()
-            .filter(|line| line.text == text && line.rect.left() < 90.0)
-            .max_by(|a, b| a.rect.top().total_cmp(&b.rect.top()))
-            .map(|line| line.rect.center())
-            .expect("the rail shows the sizes")
-    };
-    ui.click(size(&painted, "8"));
-    let painted = ui.frames(2);
+    // The size step at the rail's foot goes 12, 16, 8 and round.
+    ui.click(find(&painted, "12 cols").center());
+    let painted = ui.click_text("16 cols");
+    assert!(shows(&painted, "8 cols"));
     assert!(shows(&painted, "Ch 8") && !shows(&painted, "Ch 9"));
 
     let painted = ui.click_text("B");
     assert!(shows(&painted, "Ch 9") && !shows(&painted, "Kick"));
 
-    ui.click(size(&painted, "16"));
-    let painted = ui.frames(2);
+    ui.click(find(&painted, "8 cols").center());
+    let painted = ui.click_text("12 cols");
+    assert!(shows(&painted, "16 cols"));
     assert!(
         shows(&painted, "Kick") && shows(&painted, "Ch 9"),
         "the layer that holds Ch 9 shows"
@@ -1597,7 +1602,7 @@ fn a_new_main_bus_gets_the_sends_and_the_outputs_in_one_transaction() {
         contains(&painted, "Send strips to it"),
         "the form is on Main"
     );
-    ui.click_in_row("Cancel  Esc", "Add");
+    ui.click_in_row("Cancel", "Add");
     assert_eq!(fake.history().len(), before + 1, "one transaction");
     let edits = last_edits(&fake);
     let show = fake.show();
@@ -1659,7 +1664,7 @@ fn new_channels_patch_the_next_free_inputs() {
     assert!(form.patch_inputs, "on by default");
     ui.app.view_mut().overlay = Some((Overlay::AddChannels(form), Pos2::new(400.0, 200.0)));
     ui.frames(2);
-    ui.click_in_row("Cancel  Esc", "Add");
+    ui.click_in_row("Cancel", "Add");
     let edits = last_edits(&fake);
     let show = fake.show();
     let added: Vec<ChannelId> = show.channels[3..].iter().map(|ch| ch.id).collect();

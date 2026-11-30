@@ -6,11 +6,9 @@
 //! scene stores, and Capture), Tools (Copy scope and Update across scenes)
 //! and Cue lists.
 //!
-//! Wide (900 px and more): the transport and the list in a column at the
-//! left, the tabs at the right. Narrow: the transport, the list, then the
-//! tabs, one under the other. Each area scrolls by itself, so every
-//! control can be reached, and touch mode makes every control at least
-//! 40 px (`Density`).
+//! The transport and the list are in a column at the left, the tabs at
+//! the right. Each area scrolls by itself, so every control can be
+//! reached, and every control is at least 48 px (`theme::TARGET`).
 //!
 //! The engine runs every scene request and sends the result back as a
 //! delta, so the screen always shows the engine's state.
@@ -27,16 +25,16 @@ use crate::app::{Armed, Command, Cx};
 use crate::scale::{Curve, Format, Scale};
 use crate::scope::ScopeGrid;
 use crate::screens::strip::width_name;
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
-    ButtonKind, action, button, cell, focus_outline, galley, list_row, note, number, paint_state,
-    paint_text, parse_value, section, tabs, text, text_field, toggle, two_step,
+    ButtonKind, action, action_width, button, card_columns, card_heading, cell, focus_outline,
+    galley, list_row, note, number, paint_state, paint_text, parse_value, section, tabs, text,
+    text_field, titled_card, toggle, two_step,
 };
-use crate::theme::{Density, HAIRLINE, Role, Token, radius, space};
+use crate::theme::{HAIRLINE, ROW, Role, Token, least, radius, space};
 
-/// The width of the list column in the wide layout.
+/// The width of the list column.
 const COLUMN: f32 = 320.0;
-/// The least width of the wide layout: list and tabs side by side.
-const WIDE: f32 = 900.0;
 /// The width of a group column in the scope editor.
 const GROUP: f32 = 80.0;
 /// The ramp times that the ramp row offers, in milliseconds.
@@ -253,38 +251,53 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
     let selected = (cx.view.scenes.selected)
         .and_then(|id| show.scene(id).ok())
         .or_else(|| show.scenes.first());
-    let width = ui.available_width();
-    let gutter = if width < WIDE { space::S8 } else { space::S16 };
     // A gap at the foot keeps a row that scrolls out of view clear of the
     // bars under the screen.
     let mut area = ui
         .available_rect_before_wrap()
-        .shrink2(Vec2::new(gutter, 0.0));
+        .shrink2(Vec2::new(space::S16, 0.0));
     area.max.y -= space::S24;
     let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(area));
     let ui = &mut inner;
-    if width >= WIDE {
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = space::S24;
-            ui.vertical(|ui| {
-                ui.set_width(COLUMN);
-                transport(ui, cx, show, COLUMN);
-                let height = ui.available_height();
-                scroll_list(ui, cx, show, selected, height);
-            });
-            ui.vertical(|ui| pane(ui, cx, show, selected));
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = space::S24;
+        ui.vertical(|ui| {
+            ui.set_width(COLUMN);
+            transport(ui, cx, show, COLUMN);
+            let height = ui.available_height();
+            scroll_list(ui, cx, show, selected, height);
         });
-    } else {
-        transport(ui, cx, show, ui.available_width());
-        let height = (ui.available_height() * 0.3).max(160.0);
-        scroll_list(ui, cx, show, selected, height);
-        ui.add_space(space::S24);
-        pane(ui, cx, show, selected);
-    }
+        ui.vertical(|ui| pane(ui, cx, show, selected));
+    });
 }
 
 pub(crate) fn request(cx: &mut Cx<'_>, request: SceneRequest) {
     cx.commands.push(Command::Request(Request::Scene(request)));
+}
+
+/// True if Go acts now: the client may recall scenes, the link is up, the
+/// show has a next scene, and no scene request of this client waits for
+/// its answer (the next scene may be about to change). The one rule of
+/// every Go: the Scenes screen, the soft key bar and a Go soft key.
+pub fn can_go(cx: &Cx<'_>, show: &Show) -> bool {
+    cx.online
+        && cx
+            .mirror
+            .access()
+            .allows(&Request::Scene(SceneRequest::Next))
+        && show.pointers.next.is_some_and(|id| show.scene(id).is_ok())
+        && !cx.mirror.scene_waits()
+}
+
+/// Recalls the next scene when Go acts ([`can_go`]). The request names the
+/// scene, so the engine recalls that scene or none. Go needs no second
+/// click.
+pub fn go(cx: &mut Cx<'_>, show: &Show) {
+    if can_go(cx, show)
+        && let Some(go) = lambda_protocol::guarded_go(show)
+    {
+        request(cx, go);
+    }
 }
 
 /// Go, as wide as its area and the tallest control of the screen, names
@@ -312,12 +325,11 @@ fn transport(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, width: f32) {
         None => "No next scene. Choose one with Next, or with Set as next on a scene.",
     };
     ui.add_space(space::S8);
-    if go_button(ui, &label, width, online && next.is_some() && !waiting)
-        .on_hover_text(hint)
+    if go_button(ui, &label, width, can_go(cx, show))
+        .hint(hint)
         .clicked()
-        && let Some(go) = lambda_protocol::guarded_go(show)
     {
-        request(cx, go);
+        go(cx, show);
     }
     ui.add_space(space::S4);
     ui.horizontal_wrapped(|ui| {
@@ -335,7 +347,7 @@ fn transport(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, width: f32) {
         };
         let undo = online && pointers.undo;
         if button(ui, "Undo recall", ButtonKind::Outline, undo)
-            .on_hover_text(hint)
+            .hint(hint)
             .clicked()
         {
             request(cx, SceneRequest::Undo);
@@ -366,10 +378,7 @@ fn transport(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, width: f32) {
 
 /// The Go button, `width` wide, its label in the title face.
 fn go_button(ui: &mut Ui, label: &str, width: f32, enabled: bool) -> egui::Response {
-    let height = match Density::of(ui.ctx()) {
-        Density::Mouse => 52.0,
-        Density::Touch => 72.0,
-    };
+    let height = 72.0;
     let token = if enabled {
         Token::AccentText
     } else {
@@ -431,7 +440,7 @@ fn order_row(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
             Token::Text,
             None,
         )
-        .on_hover_text("Go, Next and Previous follow scene numbers.");
+        .hint("Go, Next and Previous follow scene numbers.");
         if numbers.clicked() && active.is_some() {
             request(cx, SceneRequest::ActivateList(None));
         }
@@ -439,7 +448,7 @@ fn order_row(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
             let on = active == Some(list.id);
             let hint = "Go, Next and Previous follow this cue list, from its first cue.";
             if toggle(ui, &list.name, cx.online, on, Token::Accent, None)
-                .on_hover_text(hint)
+                .hint(hint)
                 .clicked()
                 && !on
             {
@@ -458,7 +467,7 @@ fn list_line(
     detail: &str,
     on: bool,
 ) -> bool {
-    let height = Density::of(ui.ctx()).row();
+    let height = ROW;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         let (rect, _) = ui.allocate_exact_size(Vec2::new(MARK, height), Sense::hover());
@@ -545,7 +554,6 @@ fn store_form(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         (show.scenes.iter().map(|scene| scene.number).max()).map_or(1, |n| n.saturating_add(1));
     let mut number = cx.view.scenes.new_number.unwrap_or(highest);
     let holder = holder(show, number, None);
-    section(ui, "Store the current mix");
     ui.spacing_mut().item_spacing.y = space::S4;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::splat(space::S4);
@@ -553,7 +561,8 @@ fn store_form(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
             cx.view.scenes.new_number = Some(number);
         }
         let hint = format!("Scene {number}");
-        let width = (ui.available_width() - 80.0).clamp(120.0, 180.0);
+        // The name takes the row that Store leaves.
+        let width = (ui.available_width() - action_width(ui, "Store") - space::S8).max(120.0);
         text_field(ui, &mut cx.view.scenes.new_name, &hint, width);
         let store = cx.online && holder.is_none();
         if button(ui, "Store", ButtonKind::Primary, store).clicked() {
@@ -596,9 +605,9 @@ fn confirm_recall(cx: &Cx<'_>) -> bool {
 
 /// A scene number field.
 pub(crate) fn number_field(ui: &mut Ui, value: &mut u16) -> egui::Response {
-    let width = Density::of(ui.ctx()).least(Vec2::new(56.0, 0.0)).x;
-    number(ui, value, 0..=u16::MAX, width)
-        .on_hover_text("The scene number. With no cue list, the list and Go follow number order.")
+    let width = least(Vec2::new(56.0, 0.0)).x;
+    number(ui, "Scene number", value, 0..=u16::MAX, 1.0, width)
+        .hint("The scene number. With no cue list, the list and Go follow number order.")
 }
 
 /// The tabs of the selected scene and the tab that shows, in a scroll area
@@ -622,13 +631,7 @@ fn pane(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, selected: Option<&Scene>) {
                 .auto_shrink(false)
                 .show(ui, |ui| {
                     match (tab, selected) {
-                        (SceneTab::Scene, scene) => {
-                            store_form(ui, cx, show);
-                            match scene {
-                                Some(scene) => detail(ui, cx, show, scene),
-                                None => text(ui, "No scenes yet.", Role::Body, Token::Dim),
-                            }
-                        }
+                        (SceneTab::Scene, scene) => scene_cards(ui, cx, show, scene),
                         (SceneTab::Tools, Some(scene)) => {
                             super::scene_tools::show(ui, cx, show, scene);
                         }
@@ -644,11 +647,36 @@ fn pane(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, selected: Option<&Scene>) {
     }
 }
 
-/// The selected scene: its name, the actions, the notes, the lock, the
-/// ramp time and the scene actions.
+/// The Scene tab in two columns of cards, as on Setup: Store and the
+/// selected scene at the left, its ramp and its actions at the right.
+fn scene_cards(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, scene: Option<&Scene>) {
+    card_columns(ui, 2, |ui, column, width| match (column, scene) {
+        (0, scene) => {
+            titled_card(ui, width, "Store the current mix", |ui| {
+                store_form(ui, cx, show);
+            });
+            let title = scene.map_or_else(
+                || "Scene".to_owned(),
+                |scene| format!("Scene {}", scene.number),
+            );
+            titled_card(ui, width, &title, |ui| match scene {
+                Some(scene) => detail(ui, cx, show, scene),
+                None => text(ui, "No scenes yet.", Role::Body, Token::Dim),
+            });
+        }
+        (_, Some(scene)) => {
+            titled_card(ui, width, "Ramp", |ui| ramp_row(ui, cx, scene));
+            titled_card(ui, width, "Actions and messages", |ui| {
+                scene_actions(ui, cx, show, scene);
+            });
+        }
+        (_, None) => {}
+    });
+}
+
+/// The selected scene: its name, the actions, the notes and the lock.
 fn detail(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, scene: &Scene) {
     let online = cx.online;
-    section(ui, &format!("Scene {}", scene.number));
     let editing = &mut cx.view.scenes.draft;
     if let Some(draft) = editing.as_mut().filter(|draft| draft.scene == scene.id) {
         let mut done = false;
@@ -703,27 +731,23 @@ fn detail(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, scene: &Scene) {
     }
     ui.add_space(space::S8);
     actions(ui, cx, show, scene);
-    section(ui, "Notes");
+    card_heading(ui, "Notes");
     notes(ui, cx, show, scene);
     ui.add_space(space::S8);
-    let lock = toggle(ui, "Locked", online, scene.locked, Token::Warn, None).on_hover_text(
-        "A locked scene keeps its stored values and its scope, and cannot be removed.",
-    );
+    let lock = toggle(ui, "Locked", online, scene.locked, Token::Warn, None)
+        .hint("A locked scene keeps its stored values and its scope, and cannot be removed.");
     if lock.clicked() {
         cx.transact(vec![Edit::PutScene(Scene {
             locked: !scene.locked,
             ..scene.clone()
         })]);
     }
-    ramp_row(ui, cx, scene);
-    scene_actions(ui, cx, show, scene);
 }
 
 /// The ramp time of `scene`: a chip for each common time, and a field for
 /// any time up to [`MAX_RAMP_MS`].
 fn ramp_row(ui: &mut Ui, cx: &mut Cx<'_>, scene: &Scene) {
     let online = cx.online;
-    section(ui, "Ramp");
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::splat(space::S4);
         let ramps = RAMPS.map(|ms| Ramp::from_ms(ms).unwrap_or(Ramp::ZERO));
@@ -743,7 +767,7 @@ fn ramp_row(ui: &mut Ui, cx: &mut Cx<'_>, scene: &Scene) {
     });
     ui.add_space(space::S4);
     let typed = &mut cx.view.scenes.ramp_text;
-    let width = ui.available_width().min(COLUMN);
+    let width = ui.available_width();
     let field = text_field(ui, typed, "Type a time: 45 s, 1500 ms", width);
     let entered = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
     let ramp = parse_ramp(typed);
@@ -781,7 +805,7 @@ fn notes(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, scene: &Scene) {
     let draft = view
         .notes
         .get_or_insert_with(|| (scene.id, scene.notes.clone()));
-    let width = ui.available_width().min(COLUMN * 1.5);
+    let width = ui.available_width();
     let response = text_field(ui, &mut draft.1, "Notes for the operator", width);
     let typed = draft.1.clone();
     if !response.has_focus() && !response.lost_focus() {
@@ -846,7 +870,7 @@ fn actions(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, scene: &Scene) {
         let free = (scene.number.saturating_add(1)..=u16::MAX)
             .find(|number| holder(show, *number, None).is_none());
         let duplicate = action(ui, "Duplicate", online && free.is_some(), false)
-            .on_hover_text("A copy of this scene, unlocked, with the next free number.");
+            .hint("A copy of this scene, unlocked, with the next free number.");
         if let Some(number) = free.filter(|_| duplicate.clicked()) {
             let id = SceneId::generate();
             cx.transact(vec![Edit::PutScene(Scene {
@@ -862,7 +886,7 @@ fn actions(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, scene: &Scene) {
     let confirm = confirm_recall(cx);
     let hint = "When on, Recall needs a second click. Go always recalls at once. On by default on a remote client, off on the engine's own screen; this client keeps its choice while it runs.";
     if toggle(ui, "Ask before recall", true, confirm, Token::Text, None)
-        .on_hover_text(hint)
+        .hint(hint)
         .clicked()
     {
         cx.view.scenes.confirm_recall = Some(!confirm);
@@ -880,7 +904,7 @@ fn change_row(ui: &mut Ui, cx: &mut Cx<'_>, scene: &Scene) {
         ui.spacing_mut().item_spacing = Vec2::splat(space::S4);
         let update = Armed::UpdateScene(scene.id);
         if scene.locked {
-            action(ui, "Update", false, false).on_hover_text(LOCKED);
+            action(ui, "Update", false, false).hint(LOCKED);
         } else if two_step(
             ui,
             &mut cx.view.armed,
@@ -900,7 +924,7 @@ fn change_row(ui: &mut Ui, cx: &mut Cx<'_>, scene: &Scene) {
         }
         let remove = Armed::RemoveScene(scene.id);
         if scene.locked {
-            action(ui, "Remove", false, false).on_hover_text(LOCKED);
+            action(ui, "Remove", false, false).hint(LOCKED);
         } else if two_step(
             ui,
             &mut cx.view.armed,
@@ -988,7 +1012,6 @@ fn actions_count(scene: &Scene) -> String {
 /// scene's MIDI and OSC messages.
 fn scene_actions(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, scene: &Scene) {
     let online = cx.online;
-    section(ui, "Actions and messages");
     note(
         ui,
         "Each sets a state, in order, once, on the engine in control, with the recall; a scene holds one action for each target, so a second recall gives the same show. An action changes no recall-safe control. Undo recall does not take them back.",
@@ -1242,7 +1265,7 @@ fn mark(
         Mark::Off if safes => "Not safe.",
         Mark::Off => "Off: not stored, not recalled.",
     };
-    response.on_hover_text(hint)
+    response.hint(hint)
 }
 
 /// The legend of the scope editor: each mark and its words.
@@ -1442,7 +1465,7 @@ fn fx_rules(
                 LOCKED
             };
             if button(ui, "Remove rule", ButtonKind::Outline, enabled)
-                .on_hover_text(hint)
+                .hint(hint)
                 .clicked()
             {
                 let mut next = grid.clone();
@@ -1569,7 +1592,7 @@ fn capture_button(
     }
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
     let hint = "Stores the current values of this part in the scene and keeps every other stored value. A second click confirms.";
-    if response.on_hover_text(hint).clicked() {
+    if response.hint(hint).clicked() {
         if on {
             ui.ctx().data_mut(|data| data.remove::<String>(id));
             *outcome = Some(Outcome::Capture(part));
@@ -1598,8 +1621,7 @@ fn grid_rows(
     lit: Token,
     enabled: bool,
 ) -> Option<Outcome> {
-    let density = Density::of(ui.ctx());
-    let height = density.row();
+    let height = ROW;
     let size = Vec2::new(GROUP, height);
     let name_width = if ui.available_width() < 600.0 {
         120.0
@@ -1687,7 +1709,7 @@ fn grid_rows(
                             let label = format!("Every strip {}", group_name(group));
                             let response = mark(ui, size, state, lit, &label, enabled);
                             let response = if enabled {
-                                response.on_hover_text(group_hint(group))
+                                response.hint(group_hint(group))
                             } else {
                                 response
                             };
@@ -1761,10 +1783,9 @@ fn row_name(ui: &mut Ui, name: &str, size: Vec2, enabled: bool) -> egui::Respons
     focus_outline(ui, &response, rect);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, name));
     if enabled {
-        response
-            .on_hover_text("A click turns every group of this strip on, or off when all are on.")
+        response.hint("A click turns every group of this strip on, or off when all are on.")
     } else {
-        response.on_hover_text(LOCKED)
+        response.hint(LOCKED)
     }
 }
 

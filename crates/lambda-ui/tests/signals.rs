@@ -7,7 +7,7 @@ mod support;
 use egui::Rect;
 use lambda_model::{Edit, IoChannel, Show, Signal};
 use lambda_ui::{FakeLink, Screen};
-use support::harness::{Harness, Painted, contains, find, last_edits};
+use support::harness::{Harness, Painted, contains, find, last_edits, shows};
 use support::{MON, demo_show};
 
 /// The demo show with talkback from input 1 to the monitor bus, renamed
@@ -77,7 +77,10 @@ fn the_generator_popover_turns_it_on_and_every_screen_says_so() {
     let fake = FakeLink::new(show());
     let mut ui = Harness::new(&fake);
     ui.open(Screen::Mixer);
-    let painted = ui.click_text("Generator…");
+    // The cue column's Monitor… holds the Generator entry.
+    ui.click_text("Monitor…");
+    ui.click_text("Generator…");
+    let painted = ui.frames(2);
     ui.click(under(&painted, "Generator", "Wedge").center());
     ui.frames(2);
     assert_eq!(
@@ -104,9 +107,9 @@ fn the_generator_popover_turns_it_on_and_every_screen_says_so() {
 }
 
 /// "Cue B" on the cue column makes Cue B this screen's cue bus: the
-/// subscription says so, and a PFL press sets the strip's Cue B solo, not
+/// subscription says so, and a Solo press sets the strip's Cue B solo, not
 /// its Cue A solo. Armed solo in place on Cue B renames the channel's
-/// buttons and says so in the top bar on every screen.
+/// Solo keys and says so in the top bar on every screen.
 #[test]
 fn the_cue_choice_moves_the_solo_buttons_and_solo_in_place_says_so() {
     use lambda_model::{CueId, Solo};
@@ -116,7 +119,7 @@ fn the_cue_choice_moves_the_solo_buttons_and_solo_in_place_says_so() {
     let mut ui = Harness::new(&fake);
     ui.open(Screen::Mixer);
     assert!(
-        !contains(&ui.frames(2), "PFL SIP"),
+        !contains(&ui.frames(2), "Solo SIP"),
         "Cue A has no solo in place"
     );
     ui.click_text("Cue B");
@@ -126,11 +129,12 @@ fn the_cue_choice_moves_the_solo_buttons_and_solo_in_place_says_so() {
         Some(CueId::B)
     );
     assert!(contains(&painted, "Cue B: solo in place armed"));
-    let pfl = find(&painted, "PFL SIP");
-    ui.click(pfl.center());
-    ui.frames(3);
+    let solo = find(&painted, "Solo SIP");
+    ui.click(solo.center());
+    let painted = ui.frames(3);
     let kick = &fake.show().channels[0];
     assert_eq!((kick.solo, kick.solo_b), (Solo::Off, Solo::Pfl));
+    assert!(shows(&painted, "PFL SIP"), "the lit key names the solo");
     let painted = ui.open(Screen::Patch);
     assert!(
         contains(&painted, "Cue B: solo in place · "),
@@ -146,6 +150,8 @@ fn the_monitor_popover_names_its_controls_and_who_holds_solo_in_place() {
     show.cue.solo_in_place = true;
     let fake = FakeLink::new(show);
     let mut ui = Harness::new(&fake);
+    // A window tall enough for the whole popover, so none of it scrolls.
+    ui.size = egui::Vec2::new(1920.0, 2000.0);
     ui.open(Screen::Mixer);
     ui.click_text("Cue B");
     ui.frames(2);

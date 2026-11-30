@@ -39,13 +39,14 @@ use crate::edits::{Recall, copy_strip, paste_insert, paste_strip};
 use crate::link::{FileAnswer, FileKind, FileLink};
 use crate::mirror::Notice;
 use crate::screens::notice::{model_error_text, object_name};
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
     action, list_row, note, popover_title, text, text_field, toggle, two_step,
 };
-use crate::theme::{Role, Token, space};
+use crate::theme::{ROW, Role, Token, space};
 
 /// The height of the preset list before it scrolls.
-const LIST_HEIGHT: f32 = 240.0;
+const LIST_HEIGHT: f32 = ROW * 10.0;
 
 /// What a preset request of the library asked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -888,7 +889,7 @@ fn fx_actions(
         ui.spacing_mut().item_spacing.x = space::S6;
         let differs = original.is_some_and(|then| !same_settings(then, current));
         if action(ui, "Revert", online && differs, false)
-            .on_hover_text("Put back the settings from when the library opened")
+            .hint("Put back the settings from when the library opened")
             .clicked()
             && let Some(then) = original
         {
@@ -899,7 +900,7 @@ fn fx_actions(
             }
         }
         if action(ui, "Save as new…", online, false)
-            .on_hover_text("Store the current settings as a new preset")
+            .hint("Store the current settings as a new preset")
             .clicked()
         {
             cx.view.library.form = Some(NameForm::New(String::new()));
@@ -911,8 +912,8 @@ fn fx_actions(
     }
     files(ui, cx, selected.as_ref());
     ui.add_space(space::S8);
-    if action(ui, "Close  Esc", true, false)
-        .on_hover_text("The applied preset stays")
+    if action(ui, "Close", true, false)
+        .hint("The applied preset stays")
         .clicked()
     {
         open = false;
@@ -1077,8 +1078,8 @@ fn files(ui: &mut Ui, cx: &mut Cx<'_>, selected: Option<&PresetEntry>) {
             online && files && free && user.is_some(),
             false,
         )
-        .on_hover_text(hover)
-        .on_disabled_hover_text(match &denied {
+        .hint(hover)
+        .why(match &denied {
             Some(denied) => denied.as_str(),
             None if user.is_none() && files => "Select a user preset to export",
             None => hover,
@@ -1090,8 +1091,8 @@ fn files(ui: &mut Ui, cx: &mut Cx<'_>, selected: Option<&PresetEntry>) {
             library.export(Some(entry.id), file, &mut cx.commands);
         }
         if action(ui, "Export all…", online && files && free, false)
-            .on_hover_text("Keep every user preset in one file")
-            .on_disabled_hover_text(
+            .hint("Keep every user preset in one file")
+            .why(
                 denied
                     .as_deref()
                     .unwrap_or("Keep every user preset in one file"),
@@ -1102,7 +1103,7 @@ fn files(ui: &mut Ui, cx: &mut Cx<'_>, selected: Option<&PresetEntry>) {
             library.export(None, file, &mut cx.commands);
         }
         if action(ui, "Import…", online && files && free, false)
-            .on_hover_text("Add the presets of a preset file to the library")
+            .hint("Add the presets of a preset file to the library")
             .clicked()
             && let Some(files) = cx.files.as_deref_mut()
         {
@@ -1235,7 +1236,7 @@ pub fn add_from_library(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertS
     );
     let mut open = !apply(ui, cx, show, slot);
     ui.add_space(space::S8);
-    if action(ui, "Cancel  Esc", true, false).clicked() {
+    if action(ui, "Cancel", true, false).clicked() {
         open = false;
     }
     open
@@ -1310,13 +1311,13 @@ pub fn strip_library(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef)
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S6;
         if action(ui, "Save strip as preset…", online, false)
-            .on_hover_text("Store this strip's processing as a new preset")
+            .hint("Store this strip's processing as a new preset")
             .clicked()
         {
             cx.view.armed = None;
             cx.view.library.form = Some(NameForm::New(name.clone()));
         }
-        if action(ui, "Close  Esc", true, false).clicked() {
+        if action(ui, "Close", true, false).clicked() {
             open = false;
         }
     });
@@ -1355,7 +1356,7 @@ fn store_switches(ui: &mut Ui, cx: &mut Cx<'_>, strip: StripRef) -> Recall {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(space::S4, space::S4);
         toggle(ui, "Inserts", false, true, Token::Text, None)
-            .on_hover_text("A strip preset always holds the inserts");
+            .hint("A strip preset always holds the inserts");
         let library = &mut cx.view.library;
         if matches!(strip, StripRef::Channel(_))
             && toggle(ui, "Input and pan", true, store.input, Token::Text, None).clicked()

@@ -19,11 +19,12 @@ use lambda_protocol::{
 use crate::app::{self, Command, Cx, Screen};
 use crate::meters::Peak;
 use crate::screens::patch::{io_label, source_format, source_name};
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
-    action, galley, note, paint_state, paint_text, section, state, text, toggle, two_step,
-    vertical_meter,
+    action, card_columns, galley, note, paint_state, paint_text, state, text, titled_card, toggle,
+    two_step, vertical_meter,
 };
-use crate::theme::{CONTROL, DOT, LINE, Role, Token, space};
+use crate::theme::{CONTROL, DOT, LINE, ROW, Role, Token, least, space};
 
 mod files;
 
@@ -100,9 +101,7 @@ pub fn mark_width(ui: &Ui, cx: &Cx<'_>, short: bool) -> f32 {
             .x
             + DOT
             + space::S6;
-        crate::theme::Density::of(ui.ctx())
-            .least(Vec2::new(width, CONTROL))
-            .x
+        least(Vec2::new(width, CONTROL)).x
     })
 }
 
@@ -113,7 +112,7 @@ pub fn mark(left: &mut Ui, cx: &mut Cx<'_>, short: bool) {
         return;
     };
     let width = mark_width(left, cx, short);
-    let size = crate::theme::Density::of(left.ctx()).least(Vec2::new(width, CONTROL));
+    let size = least(Vec2::new(width, CONTROL));
     let (rect, response) = left.allocate_exact_size(size, Sense::click());
     paint_state(
         left,
@@ -125,7 +124,7 @@ pub fn mark(left: &mut Ui, cx: &mut Cx<'_>, short: bool) {
         width,
     );
     if response
-        .on_hover_text("A recording runs. Open the Recorder")
+        .hint("A recording runs. Open the Recorder")
         .clicked()
     {
         cx.view.screen = Screen::Recorder;
@@ -175,27 +174,36 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
         text(ui, "This engine has no recorder.", Role::Body, Token::Dim);
         return;
     };
+    // Two columns of cards, as on Setup: the recorder with the virtual
+    // soundcheck, and the player with its files.
     egui::ScrollArea::vertical()
         .auto_shrink(false)
         .show(ui, |ui| {
+            ui.add_space(space::S12);
             ui.horizontal_top(|ui| {
-                ui.add_space(space::S16);
+                ui.add_space(space::S12);
                 ui.vertical(|ui| {
-                    ui.set_width((ui.available_width() - space::S16).min(720.0));
-                    if let Some(notice) = &state.notice {
-                        ui.add_space(space::S8);
-                        note(ui, notice, Token::Warn);
-                    }
-                    recorder(ui, cx, show, state);
-                    player(ui, cx, show, state);
-                    super::soundcheck::section(ui, cx, show);
-                    ui.add_space(space::S16);
-                    note(
-                        ui,
-                        "The files are in the recordings folder of the engine's data \
-                         directory.",
-                        Token::Dim,
-                    );
+                    card_columns(ui, 2, |ui, column, width| {
+                        if column == 0 {
+                            titled_card(ui, width, "Recorder", |ui| {
+                                if let Some(notice) = &state.notice {
+                                    note(ui, notice, Token::Warn);
+                                }
+                                recorder(ui, cx, show, state);
+                                super::soundcheck::section(ui, cx, show);
+                            });
+                        } else {
+                            titled_card(ui, width, "Player", |ui| {
+                                player(ui, cx, show, state);
+                                note(
+                                    ui,
+                                    "The files are in the recordings folder of the engine's \
+                                     data directory.",
+                                    Token::Dim,
+                                );
+                            });
+                        }
+                    });
                 });
             });
             ui.add_space(space::S24);
@@ -246,7 +254,7 @@ fn levels(ui: &mut Ui, cx: &Cx<'_>, id: Id, levels: &[f32]) {
     // One meter per track with a gap, a wider gap after each eight, and the
     // number of the first track of each eight under it: a track reads at a
     // glance. The eights that do not fit the width go on to the next rows,
-    // so every track shows, also on a phone.
+    // so every track shows.
     let (per_row, rows, width) = meter_grid(ui.available_width(), levels.len().div_ceil(8));
     let row_height = METER + LINE + space::S4;
     #[allow(clippy::cast_precision_loss, reason = "a few rows")]
@@ -364,7 +372,6 @@ fn take_choice(ui: &mut Ui, setup: &mut Setup, patched: u16) {
 }
 
 fn recorder(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, now: &RecorderState) {
-    section(ui, "Recorder");
     let rate = show.rate;
     let id = Id::new("recorder-setup");
     let mut setup: Setup = ui.data(|data| data.get_temp(id).unwrap_or_default());
@@ -463,7 +470,6 @@ fn recorder(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, now: &RecorderState) {
 }
 
 fn player(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, now: &RecorderState) {
-    section(ui, "Player");
     let rate = show.rate;
     if let Some(player) = &now.player {
         ui.horizontal(|ui| {
@@ -546,8 +552,8 @@ fn player(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, now: &RecorderState) {
 /// The player's position as a bar. A click or a touch on it locates there.
 fn position_bar(ui: &mut Ui, cx: &mut Cx<'_>, position: u64, frames: u64) {
     let width = ui.available_width().min(480.0);
-    // In touch mode the bar takes a finger: the area is a touch row high.
-    let height = (BAR + LINE).max(crate::theme::Density::of(ui.ctx()).row());
+    // The bar takes a finger: the area is a row high.
+    let height = (BAR + LINE).max(ROW);
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
     let bar = Rect::from_center_size(rect.center(), Vec2::new(width, BAR));
     let painter = ui.painter();

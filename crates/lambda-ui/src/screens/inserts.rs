@@ -27,6 +27,7 @@ use crate::edits::{
 };
 use crate::mirror::Notice;
 use crate::screens::notice::object_name;
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{ButtonKind, button, drop_target, list_row, note, popover_title, text};
 use crate::theme::{Role, Token, space};
 
@@ -70,8 +71,9 @@ fn copied_fx(cx: &Cx<'_>) -> Option<PresetFx> {
 }
 
 /// The menu, the drag and the drop of the insert position `slot` whose
-/// tile, with corners `corner`, answered `response`. Returns true when one
-/// of them acted, so the caller does not treat the response as a click. No
+/// tile, with corners `corner`, answered `response`. A secondary click or
+/// a long press ([`LONG_PRESS`]) opens the menu. Returns true when one of
+/// them acted, so the caller does not treat the response as a click. No
 /// drag starts while a popover is open, so a long press that opens the
 /// menu and then moves drags nothing.
 pub fn gestures(
@@ -81,14 +83,6 @@ pub fn gestures(
     response: &Response,
     (slot, corner): (InsertSlot, CornerRadius),
 ) -> bool {
-    if response.secondary_clicked() {
-        let at = response
-            .interact_pointer_pos()
-            .unwrap_or_else(|| response.rect.left_bottom());
-        open_menu(cx, slot, at);
-        return true;
-    }
-    let ctx = ui.ctx();
     let moved = ui.input(|input| {
         let pointer = &input.pointer;
         pointer
@@ -96,6 +90,61 @@ pub fn gestures(
             .zip(pointer.latest_pos())
             .is_some_and(|(from, to)| from.distance(to) >= DRAG_THRESHOLD)
     });
+    match long_press(ui, response, moved) {
+        Some(true) => {}
+        Some(false) => return true,
+        None if response.secondary_clicked() => {}
+        None => {
+            return drag_and_drop(ui, cx, show, response, (slot, corner), moved);
+        }
+    }
+    let at = response
+        .interact_pointer_pos()
+        .unwrap_or_else(|| response.rect.left_bottom());
+    open_menu(cx, slot, at);
+    true
+}
+
+/// How long a press on an insert lasts, in seconds, before it opens the
+/// insert menu.
+pub const LONG_PRESS: f64 = 0.5;
+
+/// The state of a long press on `response`: `Some(true)` in the frame that
+/// a press reaches [`LONG_PRESS`] without a move, `Some(false)` while that
+/// press lasts and in the frame that it ends (its release is not a tap),
+/// `None` else. While a press waits, it asks for the frame at its end.
+fn long_press(ui: &Ui, response: &Response, moved: bool) -> Option<bool> {
+    let key = egui::Id::new("insert-long-press");
+    if ui.data(|data| data.get_temp::<egui::Id>(key)) == Some(response.id) {
+        if !ui.input(|input| input.pointer.any_down()) {
+            ui.data_mut(|data| data.remove::<egui::Id>(key));
+        }
+        return Some(false);
+    }
+    if moved || !response.is_pointer_button_down_on() {
+        return None;
+    }
+    let (now, start) = ui.input(|input| (input.time, input.pointer.press_start_time()));
+    let left = LONG_PRESS - (now - start?);
+    if left > 0.0 {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs_f64(left));
+        return None;
+    }
+    ui.data_mut(|data| data.insert_temp(key, response.id));
+    Some(true)
+}
+
+/// The drag and the drop of [`gestures`]. Returns true when one acted.
+fn drag_and_drop(
+    ui: &Ui,
+    cx: &mut Cx<'_>,
+    show: &Show,
+    response: &Response,
+    (slot, corner): (InsertSlot, CornerRadius),
+    moved: bool,
+) -> bool {
+    let ctx = ui.ctx();
     if response.dragged()
         && moved
         && cx.online
@@ -193,7 +242,7 @@ fn compensation_row(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, fx: &FxInstance) 
     }
     let mark = if fx.uncompensated { "" } else { "✓" };
     if list_row(ui, "Latency compensation", mark, false, cx.online)
-        .on_hover_text("On: the other paths wait for this FX, so every sum stays aligned")
+        .hint("On: the other paths wait for this FX, so every sum stays aligned")
         .clicked()
     {
         cx.transact(vec![Edit::SetFxUncompensated {
@@ -249,8 +298,7 @@ pub fn menu(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -> Opti
         }]);
         return None;
     }
-    // The presets of the kind: on a phone the card's title row has no
-    // Library, so it is here too.
+    // The presets of the kind, also from the mixer without the card.
     if fx.kind != FxKind::Plugin {
         let row = list_row(ui, "Library…", "Presets", false, online);
         if row.clicked() {
@@ -295,7 +343,7 @@ pub fn menu(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -> Opti
     let safe = fx_safe(&show.safes, id);
     let mark = if safe { "✓" } else { "" };
     if list_row(ui, "Recall safe", mark, false, online)
-        .on_hover_text("No scene recall changes this FX")
+        .hint("No scene recall changes this FX")
         .clicked()
     {
         let safes = with_fx_safe(&show.safes, id, !safe);
@@ -380,9 +428,8 @@ fn editor_rows(
     } else {
         ""
     };
-    let row = list_row(ui, "Parameters", mark, false, true).on_hover_text(
-        "The card shows the parameters, the latency and the costs in place of the editor",
-    );
+    let row = list_row(ui, "Parameters", mark, false, true)
+        .hint("The card shows the parameters, the latency and the costs in place of the editor");
     if row.clicked() {
         cx.view.plugins.parameters = !cx.view.plugins.parameters;
     }

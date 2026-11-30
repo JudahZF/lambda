@@ -14,11 +14,12 @@ use lambda_model::{
 
 use crate::app::{Cx, Overlay};
 use crate::scale::{Curve, Format, Scale};
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
     action, galley, inline_slider, list_row, note, paint_state, paint_text, popover_title,
     reduction_bar, state, tabs, text, text_field, toggle, two_step,
 };
-use crate::theme::{DOT, Density, LINE, Role, Token, space};
+use crate::theme::{DOT, LINE, Role, Token, hit, space};
 
 /// A scale in dB over `range`.
 const fn db_scale(range: std::ops::RangeInclusive<f32>) -> Scale {
@@ -41,8 +42,9 @@ const REMOVE_GROUP: &str = "automix-remove";
 /// The key of the member whose Remove waits for its second click.
 const REMOVE_MEMBER: &str = "automix-remove-member";
 
-/// The width of a member column.
-const COLUMN: f32 = 96.0;
+/// The width of a member column: the Weight track keeps about half of it
+/// beside its reading.
+const COLUMN: f32 = 160.0;
 /// The width of the popover: six member columns side by side. More scroll.
 pub const POPOVER: f32 = 6.0 * (COLUMN + space::S8);
 /// The height of a member's gain meter.
@@ -238,7 +240,7 @@ fn group_tabs(
         }
         let room = show.automix.len() < MAX_AUTOMIX_GROUPS;
         if action(ui, "+ New group", editable && room, false)
-            .on_hover_text(if room {
+            .hint(if room {
                 "Add an automix group"
             } else {
                 "The show has the most automix groups"
@@ -267,7 +269,7 @@ fn group_switch(ui: &mut Ui, cx: &mut Cx<'_>, group: &AutomixGroup) {
     };
     let width = ui.available_width();
     if toggle(ui, label, allowed, true, lit, Some(width))
-        .on_hover_text(if group.on {
+        .hint(if group.on {
             "Turn the group off: every member passes at unity"
         } else {
             "Turn the group on again"
@@ -323,7 +325,7 @@ fn setup(ui: &mut Ui, cx: &mut Cx<'_>, group: &AutomixGroup, editable: bool) {
         Token::Accent,
         Some(width),
     )
-    .on_hover_text(if group.monitors {
+    .hint(if group.monitors {
         "Pre-fader sends and PFL have the automix gain"
     } else {
         "Pre-fader sends and PFL take the signal before the automix, so monitors do not pump"
@@ -480,7 +482,7 @@ fn member_column(
                     Token::Info,
                     Some(COLUMN),
                 )
-                .on_hover_text("While the chair is open, the other members close")
+                .hint("While the chair is open, the other members close")
                 .clicked()
             {
                 cx.set(
@@ -497,7 +499,7 @@ fn member_column(
                 Token::Accent,
                 Some(COLUMN),
             )
-            .on_hover_text("In: the member is automixed. Bypass: it passes at unity")
+            .hint("In: the member is automixed. Bypass: it passes at unity")
             .clicked()
             {
                 cx.set(
@@ -611,7 +613,7 @@ pub fn strip_row(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, channel: ChannelId) 
         for group in &show.automix {
             let member = current == Some(group.id);
             if toggle(ui, &group.name, editable, member, Token::Accent, None)
-                .on_hover_text(if member {
+                .hint(if member {
                     "Take this channel out of the group"
                 } else {
                     "Add this channel to the group"
@@ -701,10 +703,10 @@ pub fn mark(
         );
         rect = rect.union(painted);
     }
-    let hit = Density::of(ui.ctx()).hit(rect);
+    let hit = hit(rect);
     let response = ui
         .interact(hit, ui.id().with(("automix-mark", channel)), Sense::click())
-        .on_hover_text(format!("{long} in automix group {}: open it", group.name));
+        .hint(format!("{long} in automix group {}: open it", group.name));
     if response.clicked() {
         cx.view.overlay = Some((Overlay::Automix(Some(group.id)), rect.left_bottom()));
     }

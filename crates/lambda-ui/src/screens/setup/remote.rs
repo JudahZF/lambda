@@ -18,7 +18,8 @@ use lambda_protocol::{Access, ClientsRequest, HostRequest, PairedClient, PairedI
 use super::host::{Group, outcome, send_request};
 use crate::app::{Command, Cx};
 use crate::screens::access::{pick_access, refused, words};
-use crate::theme::widgets::{action, note, section, text, two_step};
+use crate::theme::widgets::Hint as _;
+use crate::theme::widgets::{action, action_width, cell, note, text, two_step};
 use crate::theme::{Role, Token, space};
 
 /// How often the open list is read again, in ms.
@@ -71,12 +72,19 @@ const fn ms(now: f64) -> u64 {
     (now * 1000.0) as u64
 }
 
-/// The section: closed, Show remote clients; open, each client with its
-/// own access picker and Apply, then a code for a new client. Only full
-/// access sees the paired clients.
+/// The request that lists the paired clients.
+const LIST: Request = Request::Host(HostRequest::Clients(ClientsRequest::List));
+
+/// True while the paired clients show: the operator opened them, and the
+/// access lets this client see them.
+pub(super) fn shows_clients(cx: &Cx<'_>) -> bool {
+    cx.view.setup.remote.open && refused(cx.mirror.access(), &LIST, "").is_none()
+}
+
+/// The paired clients: closed, Show remote clients; open, each client with
+/// its own access picker and Apply. Only full access sees them.
 pub(super) fn list(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
-    section(ui, "Remote clients");
-    let list = Request::Host(HostRequest::Clients(ClientsRequest::List));
+    let list = LIST;
     let denied = refused(cx.mirror.access(), &list, "see the paired clients");
     let view = &mut cx.view.setup.remote;
     let label = if view.open {
@@ -85,8 +93,8 @@ pub(super) fn list(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         "Show remote clients"
     };
     if action(ui, label, denied.is_none(), false)
-        .on_hover_text("The clients paired with this engine and what each may change")
-        .on_disabled_hover_text(denied.as_deref().unwrap_or_default())
+        .hint("The clients paired with this engine and what each may change")
+        .why(denied.as_deref().unwrap_or_default())
         .clicked()
     {
         view.open = !view.open;
@@ -97,7 +105,7 @@ pub(super) fn list(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     }
 }
 
-/// The open list: each client, then a code for a new client.
+/// The open list: each client.
 fn clients(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, list: Request) {
     let view = &mut cx.view.setup.remote;
     let now = ms(cx.now);
@@ -115,14 +123,18 @@ fn clients(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, list: Request) {
         }
     }
     outcome(ui, cx, Group::Remote);
-    ui.add_space(space::S12);
-    text(ui, "A new client", Role::Strong, Token::Text);
+}
+
+/// A code for a new client: the access to give, Change…, and New code.
+pub(super) fn new_client(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     let view = &mut cx.view.setup.remote;
     // One line with the access to give; Change… opens the picker.
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S8;
         let words = format!("Access: {}", words(&view.pick, Some(show)));
-        text(ui, &words, Role::Body, Token::Dim);
+        // A cell, centred on the row as Change… is.
+        let room = ui.available_width() - action_width(ui, "Change…") - space::S8;
+        cell(ui, &words, room, Role::Body, Token::Dim);
         if action(ui, "Change…", cx.online, view.picking).clicked() {
             view.picking = !view.picking;
         }
@@ -175,7 +187,7 @@ fn row(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, client: &PairedClient) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S8;
         if action(ui, "Change…", cx.online, editing)
-            .on_hover_text("Pick another access for this client")
+            .hint("Pick another access for this client")
             .clicked()
         {
             view.editing = (!editing).then_some(client.id);
@@ -183,8 +195,8 @@ fn row(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, client: &PairedClient) {
         let changed = pick != client.access;
         if editing
             && action(ui, "Apply", cx.online && changed, false)
-                .on_hover_text("Its sessions close; it connects again with the new access")
-                .on_disabled_hover_text("Pick another access first")
+                .hint("Its sessions close; it connects again with the new access")
+                .why("Pick another access first")
                 .clicked()
         {
             request = Some(ClientsRequest::SetAccess {
@@ -215,7 +227,7 @@ fn offer(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     let view = &mut cx.view.setup.remote;
     let access = view.pick.clone();
     if action(ui, "New code", cx.online, false)
-        .on_hover_text("A pairing code for a new client with the access picked")
+        .hint("A pairing code for a new client with the access picked")
         .clicked()
     {
         view.offered = Some(ms(cx.now));
@@ -234,7 +246,8 @@ fn offer(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         text(ui, "The code expired.", Role::Body, Token::Dim);
         return;
     }
-    text(ui, format!("Code {}", offer.code), Role::Title, Token::Text);
+    text(ui, "Pairing code", Role::Label, Token::Dim);
+    text(ui, &offer.code, Role::Display, Token::Text);
     let detail = format!(
         "For {}; valid for {} min {} s. Enter it on the new client's Connect screen.",
         words(&offer.access, Some(show)),

@@ -19,15 +19,16 @@ use lambda_model::{
 use crate::app::Cx;
 use crate::edits::{Gang, can_send};
 use crate::scale::Scale;
-use crate::screens::mixer::{min_column, strip_view};
+use crate::screens::mixer::{MIN_COLUMN, strip_view};
 use crate::screens::strip::{
     self, Bound, FaderLook, STRIP_WIDTH, find_send, level_reading, move_fader, paint_rail, peaks,
     press_mute, rail_colour,
 };
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
-    action, card, inline_slider, list_row, paint_text, text, toggle, toggle_at,
+    action, card, inline_slider, list_row, paint_text, text, toggle, toggle_at, two_step,
 };
-use crate::theme::{Density, LINE, Role, Token, space};
+use crate::theme::{LINE, ROW, Role, Token, space};
 
 /// Draws the personal mix of the buses `buses`, in the mix of `cx.view.mix`.
 pub fn show(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, buses: &[BusId]) {
@@ -44,7 +45,7 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, buses: &[BusId]) {
     ui.allocate_rect(full, Sense::hover());
     let mut top = full.top();
     if buses.len() > 1 {
-        // The switches wrap onto more rows, so no bus is cut on a phone.
+        // The switches wrap onto more rows, so no bus is cut.
         let mut picker = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(full)
@@ -54,7 +55,7 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, buses: &[BusId]) {
         for bus in buses.iter().filter_map(|bus| show.bus(*bus).ok()) {
             let on = bus.id == to;
             if toggle(&mut picker, &bus.name, true, on, Token::Accent, None)
-                .on_hover_text("Show this mix")
+                .hint("Show this mix")
                 .clicked()
             {
                 cx.view.mix = Some(StripRef::Bus(bus.id));
@@ -75,7 +76,7 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, buses: &[BusId]) {
         .filter(|from| matches!(from, StripRef::Channel(_)) || find_send(show, *from, to).is_some())
         .collect();
     // A column is wide enough for a name and a level.
-    let min = min_column(Density::of(ui.ctx())).max(COLUMN);
+    let min = MIN_COLUMN.max(COLUMN);
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -131,11 +132,11 @@ fn pager(
     pages: usize,
     per: usize,
 ) -> Rect {
-    let height = Density::of(ui.ctx()).row();
+    let height = ROW;
     let button = Vec2::new(height.max(space::S24 + space::S16), height);
     let page = cx.view.page;
     let grouped = cx.view.personal.groups.len().div_ceil(per);
-    // As wide as their words, so the row fits a phone.
+    // As wide as their words, so the row keeps room for the columns.
     let find = Rect::from_min_size(
         strips.min,
         Vec2::new(crate::theme::widgets::toggle_width(ui, "Find…"), height),
@@ -149,7 +150,7 @@ fn pager(
         false,
         Token::Text,
     )
-    .on_hover_text("Jump to a source by its name");
+    .hint("Jump to a source by its name");
     egui::Popup::menu(&response).show(|ui| {
         ui.set_min_width(200.0);
         egui::ScrollArea::vertical()
@@ -178,7 +179,7 @@ fn pager(
         false,
         Token::Text,
     )
-    .on_hover_text("Make groups of sources that move together")
+    .hint("Make groups of sources that move together")
     .clicked()
     {
         cx.view.overlay = Some((crate::app::Overlay::SendGroups, groups.left_bottom()));
@@ -205,7 +206,7 @@ fn pager(
             let enabled = if forward { page + 1 < pages } else { page > 0 };
             let id = Id::new(("personal-page", forward));
             if toggle_at(ui, rect, id, arrow, enabled, false, Token::Text)
-                .on_hover_text(hint)
+                .hint(hint)
                 .clicked()
             {
                 cx.view.page = if forward {
@@ -298,7 +299,7 @@ pub fn group_move(members: &[(StripRef, Option<f32>)], db: f32) -> Vec<(StripRef
 }
 
 /// The personal mix's own state: the groups, which the program around the
-/// app keeps for this client (as it keeps the touch mode), and the group
+/// app keeps for this client (as it keeps the display scale), and the group
 /// whose members the editor shows.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PersonalView {
@@ -439,7 +440,7 @@ fn group_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, rect: Rect, at: usize
         .map(|gang| gang.name.as_str())
         .collect();
     if let Some(gang) = ganged.first() {
-        name.on_hover_text(format!(
+        name.hint(format!(
             "A member is in console gang {gang}, which links sends: a move here also moves \
              that gang's other members."
         ));
@@ -538,7 +539,14 @@ pub fn groups_popover(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) -> bool {
             if toggle(ui, "Members", true, on, Token::Accent, None).clicked() {
                 view.editing = (!on).then_some(at);
             }
-            if action(ui, "Remove", true, false).clicked() {
+            if two_step(
+                ui,
+                &mut cx.view.armed,
+                crate::app::Armed::RemoveSendGroup(at),
+                "Remove",
+                "Confirm remove",
+                true,
+            ) {
                 remove = Some(at);
             }
         });
@@ -591,7 +599,7 @@ pub fn groups_popover(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) -> bool {
         });
     }
     ui.add_space(space::S8);
-    !action(ui, "Close  Esc", true, false).clicked()
+    !action(ui, "Close", true, false).clicked()
 }
 
 /// The card, the rail and the name of a column; returns the space under
@@ -629,13 +637,13 @@ fn send_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, rect: Rect, from: Stri
     let id = Id::new(("personal-send", from, to));
     let send = find_send(show, from, to);
     let target = |param| ParamRef::Send { from, to, param };
-    let row = Density::of(ui.ctx()).row();
+    let row = ROW;
     let mut body = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(inner)
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
-    body.spacing_mut().item_spacing = Vec2::new(space::S4, space::S6);
+    body.spacing_mut().item_spacing = Vec2::splat(space::S4);
     let (on_rect, _) = body.allocate_exact_size(Vec2::new(inner.width(), row), Sense::hover());
     let on = send.is_some_and(|send| send.on);
     if send.is_none() {
@@ -656,7 +664,7 @@ fn send_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, rect: Rect, from: Stri
             false,
             Token::Text,
         )
-        .on_hover_text("Add this source to your mix at Off")
+        .hint("Add this source to your mix at Off")
         .clicked()
         {
             strip::add_send(cx, show, from, to);
@@ -723,8 +731,8 @@ fn master_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, rect: Rect, to: BusI
             .max_rect(inner)
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
-    body.spacing_mut().item_spacing = Vec2::new(space::S4, space::S6);
-    let row = Density::of(ui.ctx()).row();
+    body.spacing_mut().item_spacing = Vec2::splat(space::S4);
+    let row = ROW;
     let (mute, _) = body.allocate_exact_size(Vec2::new(inner.width(), row), Sense::hover());
     if toggle_at(
         &body,
@@ -735,7 +743,7 @@ fn master_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, rect: Rect, to: BusI
         view.mute,
         Token::Warn,
     )
-    .on_hover_text("Mutes this mix")
+    .hint("Mutes this mix")
     .clicked()
     {
         press_mute(cx, show, LayerItem::from(strip));
@@ -796,7 +804,7 @@ fn fader_and_reading(
     let typed = level_reading(
         body,
         cx,
-        id.with("fader"),
+        (id.with("fader"), "Level"),
         inner.right(),
         at.y,
         inner.width() / 2.0,

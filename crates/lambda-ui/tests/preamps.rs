@@ -17,7 +17,7 @@ use lambda_protocol::{
     ClockReport, CompensationReport, GainSpan, HighPassRange, HostReport, InputOffset, InputReport,
     PreampOffer, PreampReport,
 };
-use lambda_ui::screens::setup::Section;
+use lambda_ui::screens::setup::Page;
 use lambda_ui::{FakeLink, Screen};
 use support::harness::{Harness, Painted, contains, find, in_row, shows};
 use support::{KEYS, KICK, VOX, demo_show};
@@ -194,7 +194,7 @@ fn a_channel_with_no_preamp_has_no_row_and_a_split_input_is_shared() {
         assert!(shows(&painted, "Shared: this input feeds 2 channels"));
     }
     let painted = ui.open(Screen::Mixer);
-    assert!(shows(&painted, "39.6"), "the mixer reads the gain");
+    assert!(shows(&painted, "+39.6"), "the mixer reads the gain");
 
     let painted = open(&mut ui, VOX);
     assert!(
@@ -342,7 +342,7 @@ fn the_setup_owner_switch_sends_the_owner_list() {
     fake.send_host(report(Some(VALUES)));
     let mut ui = Harness::new(&fake);
     ui.frames(4);
-    let painted = ui.open_setup(Section::Audio);
+    let painted = ui.open_page(Page::Preamps);
     assert!(shows(&painted, "Preamps") && shows(&painted, "Stage 2"));
     ui.click(find(&painted, "Owner").center());
     ui.frames(2);
@@ -484,7 +484,7 @@ fn the_mixer_gain_opens_both_linked_preamps_of_a_stereo_channel() {
     let mut ui = Harness::new(&fake);
     ui.frames(4);
     let painted = ui.open(Screen::Mixer);
-    ui.click(find(&painted, "30.6").center());
+    ui.click(find(&painted, "+30.6").center());
     let painted = ui.frames(2);
     for words in ["Preamp L", "Preamp R", "Stage 3", "Stage 4", "Linked"] {
         assert!(shows(&painted, words), "the popover lacks {words:?}");
