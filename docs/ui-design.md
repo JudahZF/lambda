@@ -207,8 +207,15 @@ States read from across a dark room, in words or shape and colour:
 - **One grammar for a switch** (`widgets::toggle`): off has a fill, a
   visible border and full-strength text; on fills with its colour;
   disabled is faint text in a faint outline with no fill, its reason on
-  hover, and a
+  hover and on a press (below), and a
   disabled switch that is on keeps a dimmed border of its colour.
+- **A disabled control gives its reason on a press.** A finger has no
+  hover. A press on a disabled shared control (an action, a button, a
+  switch, a choice, a list row, a picker) shows its hover text as a line
+  of text beside it for 4 s (`widgets::Hint`, `widgets::reason_line`);
+  `hint` is the hover text of every control, and `why` is a reason that
+  only a disabled control gives. A mixer tile that shows a short state
+  word (`Byp`, `N/A`) shows the long one in the same line on a press.
 - **One look for every exclusive choice** (`widgets::choice`,
   `widgets::segmented`, `widgets::tabs`): parts side by side with every
   word, the picked one filled with the accent: a send's tap `Pre | Post`
@@ -230,6 +237,17 @@ States read from across a dark room, in words or shape and colour:
   Stop: the accent fill) and danger (Remove, Delete, Revoke, Forget: fault
   text and border; while it waits for its second click, the fault fill).
   The two-step confirmation keeps the look of the action it confirms.
+- **Every destructive action takes two steps** (`widgets::two_step`): an
+  action whose label starts with a danger word, and Restart VM and Reset
+  pairing. The first tap arms it and shows its confirm label (`Confirm
+  remove`); the second acts. Esc, another section of Setup or another
+  armed action disarms it. Where the action stops the audio or takes
+  something out of the show (Restart the engine, a rate change, Restart
+  VM, Remove from show, Remove surface, Reset pairing), a line next to it
+  says what it does before the first tap (`widgets::guard_note`); while it
+  is armed the line reads "Tap again to confirm." first, in the fault
+  colour. A label names no key: `Cancel`, not `Cancel  Esc`; Esc still
+  works (below).
 
 ## 3. Frame
 
@@ -888,8 +906,8 @@ layer: 12 layer columns, Main and Cue fit a 1920 px window at 100 %, a
   stream as on the strip page. A tap opens the strip page on that insert.
   An FX that does not run says so in words beside a dot (`Bypassed`, or
   the short `Byp`, `Off` for disabled, `N/A` for a placeholder, `Dry`,
-  `Rej`, `Lost`; the hover has the long word and, for a placeholder or a
-  rack with no runtime, why); its name is dim or faint, its curve faint,
+  `Rej`, `Lost`; the hover, and a press (§2.2), has the long word and,
+  for a placeholder or a rack with no runtime, why); its name is dim or faint, its curve faint,
   and a disabled FX has a dashed outline, as a block of the strip page. A
   tile of an FX and "+ FX" are the target of an armed verb (§3.1), as the
   strip page's blocks are, and a long press (0.5 s) or a secondary click
@@ -963,7 +981,7 @@ section) has one of three roles:
 - B's own column keeps its master pan, fader and Mute, and its Mix is lit.
 - A strip that can send to B (every channel, and a bus that B does not
   feed) shows its send to B in place of its own pan and fader, in a frame
-  of B's colour: On and Pre, Remove (two steps: Remove, then Confirm), the
+  of B's colour: On and Pre, the
   send pan when B is stereo or LCR (LCR adds its centre share), the
   surround controls when B is a surround bus (below, §5), and the send
   level on the fader, with its
@@ -998,8 +1016,8 @@ first; the column shows the tap), or `No send` in dim. A strip that cannot send 
 nothing there.
 
 A narrow column (under 96 px) keeps On and Pre, on a row each, and leaves
-out Remove and the `send` word; remove a send there in the strip page's
-mix picker or on the bus page. A tile under 108 px leaves out its `Mix`
+out the `send` word. A column has no Remove: remove a send in the strip
+page's mix column or mix picker, or on the bus page. A tile under 108 px leaves out its `Mix`
 button.
 
 ### 4.2 DCA and mute groups
@@ -1230,7 +1248,9 @@ by default (UI state for the session; the show has no link); a click
 turns it to `Link`, off. While linked, a change to one preamp moves the
 other in the same transaction: the gain by the same change, to the other
 preamp's nearest value (a pair that differs keeps its difference), Pad
-and HPF to the same value. The held press of 48V sends one phantom edit
+and HPF to the same value. 48V acts on a press held for 1 s, and the
+button fills as the press goes on; a shorter press shows "Hold for 1 s"
+beside it for 3 s. The held press of 48V sends one phantom edit
 for each preamp, each as a transaction of its own. A preamp that the
 operator cannot change does not follow. A
 driver target's name is the driver's title, then the host's name of the
@@ -2387,7 +2407,8 @@ after the others on the Patch screen. Apply sends the list; it starts a
 new session, so it needs a second click. The host's reason why connected
 devices are silent shows under the list. Refresh lists
 the devices and the MIDI inputs again. Then the show rate ("Use 96 kHz"
-needs a second click), the block size, and the channel counts with the
+needs a second click; the line "A rate change stops the audio for a
+moment." is under it before the first), the block size, and the channel counts with the
 names of the open device. The block size is a control only for a local
 device that takes one; for JACK, Tunnel and AES67 it is read-only and says
 who sets it.
@@ -2397,9 +2418,12 @@ preamp target or the show holds a preamp: each target with its inputs
 (`In 3`) and `Offline` when its device does not answer; then Owner, a
 switch that sends the whole new owner list (`HostChange::PreampOwner`):
 only the owner changes a preamp; and "Add to show" (a preamp with the
-device's true values, so nothing moves) or "Remove from show". A preamp
+device's true values, so nothing moves). A preamp of the show has
+"Remove from show" on a line of its own, away from Owner and "Move to…",
+with two steps and the line "Its scenes forget it, and this engine stops
+changing it. The device keeps its gain." A preamp
 of the show that no backend knows reads "Offline: no backend knows its
-input", with Remove; a driver preamp reads why instead, in the words of
+input", with the same Remove; a driver preamp reads why instead, in the words of
 the strip page. An input whose offer the host refuses (the offer's own
 check, or the driver's list of bad offers) has no "Add to show" and a warn
 line with the fault: "Its offer has more than 8 gain spans: it takes no
@@ -2449,9 +2473,14 @@ switches of the unit in Edit, picked in any order, and "Rec buttons":
 Off or Source A/B. A port of the MIDI map or of another unit is off and
 says why on hover. The operator edits a draft: it stays until Apply makes
 it the host's settings, a refused Apply keeps it with the reason, and
-Cancel drops it; "Remove surface" turns the surface off. Network audio has text fields for
-Tunnel paths A and B and the AES67 interface (`IPv4[/PREFIX]`, checked
-before Apply) and the PTP master switch with its Priority 1 field. Plug-ins has "Scan
+Cancel drops it; "Remove surface" (two steps, with the line "The faders,
+keys and lamps of the surface stop. The show does not change.") turns the
+surface off. Network audio has a Tunnel `On | Off` switch, text fields for
+Tunnel paths A and B (while Tunnel is on) and the AES67 interface
+(`IPv4[/PREFIX]`, checked before Apply; On needs path A) and the PTP
+master switch with its Priority 1 field. Off sends no Tunnel path, as
+the host reads it, and keeps the typed paths in the UI for the session:
+On brings them back. Plug-ins has "Scan
 again" and a Scanning state. On a host that runs plug-ins it then has one
 row per qualified platform and block size ("Native, 64 frames: rack time
 [300] µs", with "changed" on a row that the operator changed), the worker
@@ -2507,7 +2536,9 @@ measure"), as "Restart the engine"; while it is armed, the warn note
 "Measures how long each block of processing takes on this machine. Audio
 stops for some seconds. Close other heavy apps first." shows; the row says "Measuring on this
 machine…" until the new session, and a refusal gives its reason. The
-session has "Restart the engine". A
+session has "Restart the engine", two steps, with the line "A new session
+stops the audio for a moment. It clears DSP faults and opens the clock
+again." A
 change that starts a new session (workers, budget, a new rate, the block
 size, the extra devices, a rack time, the plug-in worker cap, a reset of the rack times or an interface of the running clock, a restart) needs a second
 click and says that audio stops for a moment; Esc cancels. Under each
@@ -2517,8 +2548,9 @@ On a host with a Windows plug-in VM (`HostReport::vm`), "Windows VM"
 follows Plug-ins in Engine: the state (Off, Starting, Ready, Failed), the
 live ports (with dead port numbers when any), and a line each for a
 needed update and a running installer.
-"Restart VM" goes at once; "Reset VM" needs a second click and says that
-the plug-ins and licences on C: are deleted. "Show screen" docks the VM
+"Restart VM" needs a second click, with the line "VM plug-ins pass dry
+audio while the VM restarts."; "Reset VM" needs a second click and says
+that the plug-ins and licences on C: are deleted. "Show screen" docks the VM
 screen full-width above the Engine section, as the plug-in page docks a
 streamed editor (section 5, "Plug-in editor"): the same picture,
 pointer, wheel and keys, with the positions in screen pixels. The client

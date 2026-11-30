@@ -14,6 +14,7 @@ use lambda_protocol::SceneRequest;
 
 use super::scenes::request;
 use crate::app::{Armed, Cx};
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
     ButtonKind, button, cell, list_row, note, number, section, text, text_field, toggle, two_step,
 };
@@ -148,7 +149,7 @@ fn editor(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, list: &CueList, selected: O
         let active = show.pointers.list == Some(list.id);
         let hint = "While on, Go, Next and Previous follow this list, from its first cue.";
         if toggle(ui, "Active", online, active, Token::Accent, None)
-            .on_hover_text(hint)
+            .hint(hint)
             .clicked()
         {
             let list = (!active).then_some(list.id);
@@ -279,7 +280,7 @@ fn cue_row(
                 ButtonKind::Outline,
                 online && list.cues.len() > 1,
             )
-            .on_hover_text(hint)
+            .hint(hint)
             .clicked()
             {
                 cx.view.scenes.lists.moving = (!moving).then_some((cue.id, at + 1));

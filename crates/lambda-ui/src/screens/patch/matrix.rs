@@ -36,6 +36,7 @@ use lambda_protocol::{BackendKind, Request, Revision, Transaction};
 use super::{Port, covers, port_label, source_format, source_name};
 use crate::app::{Command, Cx, Overlay};
 use crate::theme::TARGET;
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{action, dot, note, paint_text, section, tabs, text, toggle};
 use crate::theme::{Role, Token, space};
 
@@ -555,7 +556,7 @@ fn track_group(ui: &mut Ui, port: Port, count: u16, used: usize, open: &mut bool
         "Show these tracks as columns of the grid"
     };
     if toggle(ui, &label, true, *open, Token::Text, None)
-        .on_hover_text(hover)
+        .hint(hover)
         .clicked()
     {
         *open = !*open;
@@ -856,7 +857,7 @@ fn output_grid(
     ui.add_space(space::S8);
     note(ui, OUTPUT_HELP, Token::Dim);
     let add = action(ui, "Add tie line", cx.online, false)
-        .on_hover_text("Feed one input straight to outputs, with no channel between");
+        .hint("Feed one input straight to outputs, with no channel between");
     if add.clicked() {
         cx.view.overlay = Some((Overlay::AddTie, add.rect.left_bottom()));
     }
@@ -1085,7 +1086,7 @@ fn touch_bar(
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S8;
         apply = action(ui, "Apply", cx.online && !pick.edits.is_empty(), true)
-            .on_disabled_hover_text("Tap a cross point where the rows fit")
+            .why("Tap a cross point where the rows fit")
             .clicked();
         if action(ui, "Cancel", true, false).clicked() {
             cx.view.patch.matrix.pick = None;

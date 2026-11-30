@@ -39,6 +39,7 @@ use crate::screens::setup::SetupView;
 use crate::screens::softkeys::SoftKeysView;
 use crate::screens::strip::rail_colour;
 use crate::session::Session;
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
     cancel_typing, focus_outline, galley, list_row, paint_text, pill, tabs, text, toggle,
 };
@@ -281,6 +282,29 @@ pub enum Armed {
     /// Reset the Windows plug-in VM: its plug-ins and licences on C: are
     /// lost.
     ResetVm,
+    /// Restart the Windows plug-in VM: its plug-ins pass dry audio until it
+    /// runs again.
+    RestartVm,
+    /// Remove a preamp from the show and its scenes.
+    RemovePreamp(lambda_model::PreampId),
+    /// Remove the Mackie Control surface from the host settings.
+    RemoveSurface,
+    /// Remove the extender at this place of the surface draft.
+    RemoveExtender(usize),
+    /// Remove the MIDI binding at this index of the MIDI map.
+    RemoveBinding(usize),
+    /// Forget the saved engine at this address.
+    ForgetEngine(String),
+    /// Take a channel out of a gang.
+    RemoveGangMember(lambda_model::GangId, lambda_model::ChannelId),
+    /// Remove a network route, named by its row.
+    RemoveRoute(String),
+    /// Remove the main column at this index.
+    RemoveMainColumn(usize),
+    /// Remove a loudness meter.
+    RemoveLoudness(lambda_model::LoudnessTap),
+    /// Remove the personal mix group at this index.
+    RemoveSendGroup(usize),
     /// Start or stop a recording.
     Recorder(screens::recorder::Armed),
 }
@@ -1467,6 +1491,7 @@ impl LambdaApp {
         screens::access::view_hint(ui.ctx(), central.response.rect, cx.mirror.access());
         screens::access::show_lock(ui.ctx(), &mut cx.view.surface);
         screens::setup::scale_prompt(ui.ctx(), &mut cx);
+        theme::widgets::reason_line(ui.ctx());
         let pairing = host
             .pairing
             .as_ref()
@@ -2393,10 +2418,7 @@ fn scene_reading(ui: &mut Ui, cx: &mut Cx<'_>) {
     focus_outline(ui, &response, rect);
     let words = parts.join(" · ");
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &words));
-    if response
-        .on_hover_text(format!("{words}. Open Scenes"))
-        .clicked()
-    {
+    if response.hint(format!("{words}. Open Scenes")).clicked() {
         cx.view.screen = Screen::Scenes;
         cx.view.overlay = None;
     }
@@ -2406,7 +2428,7 @@ fn scene_reading(ui: &mut Ui, cx: &mut Cx<'_>) {
 /// of screens; with `verbs`, Copy, Paste and Reset under it.
 fn screen_menu(ui: &mut Ui, cx: &mut Cx<'_>, screens: &[Screen], verbs_in: bool) {
     let label = format!("{}…", cx.view.screen.label());
-    let response = toggle(ui, &label, true, false, Token::Text, None).on_hover_text("Screens");
+    let response = toggle(ui, &label, true, false, Token::Text, None).hint("Screens");
     egui::Popup::menu(&response).show(|ui| {
         ui.set_min_width(160.0);
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -2468,7 +2490,7 @@ fn top_bar(ui: &mut Ui, cx: &mut Cx<'_>, link: LinkState, screens: &[Screen], ba
     right.spacing_mut().item_spacing.x = space::S12;
     let (dot, engine) = engine_state(cx.mirror, link, short);
     let hint = engine_state(cx.mirror, link, false).1;
-    pill(&mut right, dot, &engine).on_hover_text(hint);
+    pill(&mut right, dot, &engine).hint(hint);
     let all = readouts(cx.mirror);
     let width = |label: &str, value: &str| readout_width(&right, label, value) + space::S12;
     // The reserved readouts have their room; the others follow in order
@@ -2558,10 +2580,10 @@ fn mix_state(ui: &mut Ui, label: &str, hint: &str, colour: Color32, end: &str) -
         text_width,
     );
     response
-        .on_hover_text(hint)
+        .hint(hint)
         .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label));
     toggle(ui, end, true, false, Token::Text, None)
-        .on_hover_text("Esc also ends it")
+        .hint("Esc also ends it")
         .clicked()
 }
 
@@ -2578,7 +2600,7 @@ fn verbs(ui: &mut Ui, cx: &mut Cx<'_>) {
             Verb::Reset => "Set inserts or a strip's processing to the defaults. Esc ends",
         };
         if toggle(ui, verb.label(), enabled, on, Token::Accent, None)
-            .on_hover_text(hint)
+            .hint(hint)
             .clicked()
         {
             cx.view.verb = if on { None } else { Some(verb) };

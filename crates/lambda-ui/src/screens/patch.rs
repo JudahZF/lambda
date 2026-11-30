@@ -45,6 +45,7 @@ use crate::edits::SendForm;
 use crate::meters::Peak;
 use crate::screens::meters;
 use crate::screens::strip::width_name;
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
     action, cell, note, number, picker, section, segmented, tabs, text, text_field, two_step,
     vertical_meter,
@@ -553,7 +554,7 @@ fn input_row(
                 };
                 text(ui, word, Role::Label, Token::Dim);
             }
-            let response = picker(ui, &label, token, patch).on_hover_text(&label);
+            let response = picker(ui, &label, token, patch).hint(&label);
             if response.clicked() && cx.online {
                 cx.view.overlay = Some((
                     Overlay::InputPicker(channel.id, side),
@@ -786,7 +787,7 @@ fn output_row(
             .filter(|output| output.source == source);
         for output in feeds {
             let label = port_label(Port::Out, output.output, format_channels(width), names);
-            let response = picker(ui, &label, Token::Text, patch).on_hover_text(format!(
+            let response = picker(ui, &label, Token::Text, patch).hint(format!(
                 "{label}: move this output to another, or remove it"
             ));
             if response.clicked() && cx.online {
@@ -804,8 +805,8 @@ fn output_row(
                     Some(group) => (group.name.as_str(), Token::Text),
                     None => ("Default", Token::Dim),
                 };
-                let response = picker(ui, name, token, GROUP)
-                    .on_hover_text(format!("{label}: its alignment group"));
+                let response =
+                    picker(ui, name, token, GROUP).hint(format!("{label}: its alignment group"));
                 if response.clicked() && cx.online {
                     cx.view.overlay = Some((
                         Overlay::OutputGroup(output.output),
@@ -927,7 +928,7 @@ fn latency_cell(ui: &mut Ui, now: Option<&GroupLatency>, rate: SampleRate) {
         ..
     }) = now
     {
-        response.on_hover_text(format!(
+        response.hint(format!(
             "The longest path, {}, is over the fixed latency, {}",
             latency_text(*latency, rate),
             latency_text(*fixed, rate)
@@ -960,7 +961,7 @@ fn fixed_latency(
                 .min(MAX_FIXED_LATENCY_US)
         });
         if action(ui, "Fix", cx.online && hold.is_some(), false)
-            .on_hover_text("Hold the group at its latency now, so a longer path inside it moves none of its outputs")
+            .hint("Hold the group at its latency now, so a longer path inside it moves none of its outputs")
             .clicked()
         {
             cx.transact(vec![set(hold)]);
@@ -1000,7 +1001,7 @@ fn fixed_latency(
         }
     }
     if action(ui, "Auto", cx.online, false)
-        .on_hover_text("Play the group at its longest path")
+        .hint("Play the group at its longest path")
         .clicked()
     {
         cx.transact(vec![set(None)]);
@@ -1099,7 +1100,7 @@ fn receives(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
                 Token::Text,
                 PATCH,
             )
-            .on_hover_text("Move this stream to other inputs");
+            .hint("Move this stream to other inputs");
             if inputs.clicked() && cx.online {
                 let overlay = Overlay::ReceiveInput {
                     id: receive.id,
@@ -1241,9 +1242,10 @@ fn found_streams(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, report: Option<&Aes6
                     } else if let Some(reason) = unfit(found, show) {
                         text(ui, reason, Role::Body, Token::Warn);
                     } else {
-                        let subscribe = action(ui, "Subscribe", cx.online, false).on_hover_text(
-                            format!("From {} on {}:{}", found.source, found.group, found.port),
-                        );
+                        let subscribe = action(ui, "Subscribe", cx.online, false).hint(format!(
+                            "From {} on {}:{}",
+                            found.source, found.group, found.port
+                        ));
                         if subscribe.clicked() {
                             let overlay = Overlay::ReceiveInput {
                                 id: StreamId::generate(),

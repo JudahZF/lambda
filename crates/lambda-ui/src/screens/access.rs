@@ -19,6 +19,7 @@ use lambda_protocol::Access;
 
 use crate::app::{HostNotice, NoticeLevel, Screen, View};
 use crate::mirror::Mirror;
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{action, modal, note, section, text, toggle};
 use crate::theme::{Role, Token, space};
 
@@ -227,7 +228,7 @@ pub fn lock_section(ui: &mut Ui, lock: &mut SurfaceLock) {
         ui.spacing_mut().item_spacing.x = space::S8;
         pin_field(ui, &mut lock.draft, "PIN (optional)");
         if action(ui, "Lock", true, false)
-            .on_hover_text("Block every control until you unlock")
+            .hint("Block every control until you unlock")
             .clicked()
         {
             lock.lock();

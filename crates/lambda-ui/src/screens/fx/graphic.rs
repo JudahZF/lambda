@@ -30,6 +30,7 @@ use crate::theme::graph::{Axis, Graph};
 use crate::theme::hardware::text_width;
 use crate::theme::knob::key_step;
 use crate::theme::rotary::wheel_notches;
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{action_width, choice, focus_outline, paint_text, two_step};
 use crate::theme::{CONTROL, LINE, ROW, Role, TARGET, Token, least, radius, space};
 
@@ -405,7 +406,7 @@ impl Bank<'_> {
             self.band_width * 2.0,
         );
         let scale = Scale::fx(gain);
-        let response = response.on_hover_text(format!("{}: {}", gain.name, scale.label(value)));
+        let response = response.hint(format!("{}: {}", gain.name, scale.label(value)));
         response.widget_info(|| {
             let mut info = WidgetInfo::slider(self.editable, f64::from(value), gain.name);
             info.current_text_value = Some(scale.label(value));

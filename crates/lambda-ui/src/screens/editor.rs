@@ -43,6 +43,7 @@ use crate::screens::strip::{
     rail_colour, reduction, rejected, safe_mark, verb_target, width_name,
 };
 use crate::screens::{fx, inserts, plugin, preamp};
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
     ButtonKind, ChipTone, button, card, chip, chip_width, choice, dashed_rect, galley, note,
     paint_state, paint_text, segmented, slider, text, text_field, toggle, toggle_at, two_step,
@@ -344,7 +345,7 @@ fn mix_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, rect: 
             |mix| format!("Mix · {}", mix.name()),
         );
     let head = crate::theme::widgets::picker(&mut body, &name, Token::Text, inner.width())
-        .on_hover_text("The mix that this column shows: pick another");
+        .hint("The mix that this column shows: pick another");
     if head.clicked() {
         cx.view.overlay = Some((
             Overlay::MixPicker(strip),
@@ -455,7 +456,7 @@ fn header_actions(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, re
         ));
     }
     let library = button(&mut actions, "Library…", ButtonKind::Outline, cx.online)
-        .on_hover_text("Strip presets: recall or save this strip's processing");
+        .hint("Strip presets: recall or save this strip's processing");
     if library.clicked() {
         let pos = Pos2::new(
             library.rect.right() - 340.0,
@@ -467,7 +468,7 @@ fn header_actions(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, re
     }
     let next = neighbour(show, strip, 1);
     if button(&mut actions, "›", ButtonKind::Outline, next.is_some())
-        .on_hover_text("Next strip")
+        .hint("Next strip")
         .clicked()
         && let Some(next) = next
     {
@@ -475,7 +476,7 @@ fn header_actions(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, re
     }
     let previous = neighbour(show, strip, -1);
     if button(&mut actions, "‹", ButtonKind::Outline, previous.is_some())
-        .on_hover_text("Previous strip")
+        .hint("Previous strip")
         .clicked()
         && let Some(previous) = previous
     {
@@ -538,7 +539,7 @@ fn header_name(row: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef, name
     ) {
         return;
     }
-    if response.on_hover_text("Rename").clicked() && cx.online {
+    if response.hint("Rename").clicked() && cx.online {
         cx.view.title_edit = Some(name.to_owned());
     }
 }
@@ -987,14 +988,14 @@ fn insert_block(
     }
     match (state, instance) {
         (SlotState::NotRunning, Some(fx)) => match cx.mirror.show() {
-            Some(show) => response.on_hover_text(placeholder_text(show, fx)),
+            Some(show) => response.hint(placeholder_text(show, fx)),
             None => response,
         },
         (SlotState::NoRuntime | SlotState::Fallback, Some(fx)) => {
             no_runtime_hover(cx, response, fx.id)
         }
         (SlotState::Disabled, Some(_)) => {
-            response.on_hover_text("Disabled: it uses no DSP and adds no latency")
+            response.hint("Disabled: it uses no DSP and adds no latency")
         }
         _ => response,
     }
@@ -1087,7 +1088,7 @@ fn block_buttons(
             !fx.bypass,
             Token::Text,
         );
-        if button.on_hover_text(hint).clicked() {
+        if button.hint(hint).clicked() {
             cx.set(ParamRef::FxBypass(fx.id), ParamValue::Switch(!fx.bypass));
         }
     }
@@ -1095,7 +1096,7 @@ fn block_buttons(
         let open = matches!(cx.view.overlay, Some((Overlay::SlotMenu(at), _)) if at == slot);
         let at = menu_rect(rect);
         let menu = toggle_at(ui, at, id.with("menu"), "…", true, open, Token::Accent);
-        if menu.on_hover_text("Insert menu").clicked() {
+        if menu.hint("Insert menu").clicked() {
             inserts::open_menu(cx, slot, at.left_bottom());
         }
     }
@@ -1816,7 +1817,7 @@ fn bus_profile(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus: BusId) {
         let picked = ui.scope(|ui| choice(ui, &labels, picked, cx.online));
         picked
             .response
-            .on_hover_text("The most sends that this bus can take");
+            .hint("The most sends that this bus can take");
         if let Some(index) = picked.inner {
             let profile = profiles[index];
             cx.transact(vec![Edit::SetBusProfile { bus, profile }]);
@@ -1996,7 +1997,7 @@ fn bus_input(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus_id: BusId) {
         let picked = ui.scope(|ui| choice(ui, &labels, picked, cx.online));
         picked
             .response
-            .on_hover_text("Where this bus takes its pre-fader sends on each strip");
+            .hint("Where this bus takes its pre-fader sends on each strip");
         if let Some(index) = picked.inner {
             let point = points[index];
             cx.transact(vec![Edit::SetPreFaderPoint { bus: bus_id, point }]);
@@ -2006,7 +2007,7 @@ fn bus_input(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus_id: BusId) {
         row(ui, "Post-fader sends", |ui| {
             let on = bus.follow_pan;
             if toggle(ui, "Follow pan", cx.online, on, Token::Text, None)
-                .on_hover_text("Post-fader sends arrive through each strip's own pan")
+                .hint("Post-fader sends arrive through each strip's own pan")
                 .clicked()
             {
                 cx.set(param(BusParam::FollowPan), ParamValue::Switch(!on));
@@ -2028,7 +2029,7 @@ fn bus_format(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus_id: BusId, bus: &la
     row(ui, "Format", |ui| {
         if !formats.contains(&bus.format) {
             toggle(ui, bus.format.name(), false, true, Token::Warn, None)
-                .on_hover_text("Not supported by this engine");
+                .hint("Not supported by this engine");
         }
         let labels: Vec<&str> = formats.iter().map(|format| format.name()).collect();
         let picked = formats.iter().position(|format| *format == bus.format);
@@ -2039,7 +2040,7 @@ fn bus_format(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus_id: BusId, bus: &la
             "A new plan: the bus fades out and back in"
         };
         let picked = ui.scope(|ui| choice(ui, &labels, picked, cx.online));
-        picked.response.on_hover_text(hint);
+        picked.response.hint(hint);
         if let Some(index) = picked.inner {
             let format = formats[index];
             cx.transact(vec![Edit::SetBusFormat {
@@ -2082,7 +2083,7 @@ fn bus_sources(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, bus: BusId) {
         let response = toggle(ui, "Mix", true, on, Token::Accent, None);
         if !verb_target(ui, cx, show, Target::Sends(mix), &response, radius::CONTROL)
             && response
-                .on_hover_text("Put the sends to this bus on the mixer's faders")
+                .hint("Put the sends to this bus on the mixer's faders")
                 .clicked()
         {
             cx.view.toggle_mix(mix);
@@ -2181,7 +2182,7 @@ pub(super) fn card_title<'a>(
         });
         (right.ctx())
             .accesskit_node_builder(response.id, |node| node.set_description(warning.as_str()));
-        response.on_hover_text(warning);
+        response.hint(warning);
     }
     let left = row.with_max_x(right.min_rect().left() - space::S12);
     let mut row_ui = ui.new_child(
@@ -2202,7 +2203,7 @@ pub(super) fn card_title<'a>(
     if let Some(about) = &title.about {
         (row_ui.ctx())
             .accesskit_node_builder(response.id, |node| node.set_description(about.as_str()));
-        response.on_hover_text(about);
+        response.hint(about);
     }
     text(&mut row_ui, title.detail.as_str(), Role::Body, Token::Dim);
     row_ui.add_space(space::S8);
@@ -2251,7 +2252,7 @@ fn fx_page(
                 Token::Text,
             );
             if button(ui, "Enable", ButtonKind::Primary, cx.online)
-                .on_hover_text("The engine admits it again, or says why not")
+                .hint("The engine admits it again, or says why not")
                 .clicked()
             {
                 cx.transact(vec![Edit::SetFxDisabled {
@@ -2370,7 +2371,7 @@ fn send_controls(
             rect.width(),
         );
         if let Some(select) = select
-            && response.on_hover_text("Select this strip").clicked()
+            && response.hint("Select this strip").clicked()
         {
             cx.view.select(select);
         }

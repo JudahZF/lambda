@@ -27,6 +27,7 @@ use crate::meters::{Clips, MeterId, Peak};
 use crate::mirror::Mirror;
 use crate::screens::patch::{io_label, source_format, source_name};
 use crate::screens::strip::reduction;
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
     action, galley, paint_state, paint_text, reduction_bar, section, tabs, text, vertical_meter,
 };
@@ -124,7 +125,7 @@ pub fn clip_latch(
     let area = hit(rect.expand(space::S2));
     let response = ui.interact(area, id, Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, CLIP));
-    let response = response.on_hover_text("A peak reached full scale. Click to clear.");
+    let response = response.hint("A peak reached full scale. Click to clear.");
     if response.clicked() {
         cx.view.meters.clips.clear(meter, cx.now);
     }

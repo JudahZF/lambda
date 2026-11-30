@@ -44,11 +44,12 @@ use crate::scale::{Scale, fader_label};
 use crate::screens::mixer::click_select;
 use crate::screens::patch::io_label;
 use crate::screens::{meters, plugin};
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
     ChipTone, Typed, card, caused_at, chip_at, chip_width, dashed_rect, drag_position, drag_speed,
-    focus_outline, galley, horizontal_meter, inline_slider, keep_drag, open_typing, paint_state,
-    paint_text, parse_value, segmented_at, toggle_at, touch_drag, typed, typed_reset, typing_open,
-    vertical_meter,
+    flash_line, focus_outline, galley, horizontal_meter, inline_slider, keep_drag, open_typing,
+    paint_state, paint_text, parse_value, segmented_at, toggle_at, touch_drag, typed, typed_reset,
+    typing_open, vertical_meter,
 };
 use crate::theme::{CHIP, CONTROL, DOT, HAIRLINE, LINE, ROW, Role, Token, radius, space};
 
@@ -387,9 +388,9 @@ pub fn no_runtime_hover(cx: &Cx<'_>, response: egui::Response, fx: FxId) -> egui
     match cx.mirror.rack(fx) {
         Some(rack) => {
             if matches!(rack.runtime, RuntimeKind::None(_)) {
-                response.on_hover_text(plugin::runtime_text(rack.runtime))
+                response.hint(plugin::runtime_text(rack.runtime))
             } else if let Some((line, _)) = plugin::rack_state_text(rack) {
-                response.on_hover_text(line)
+                response.hint(line)
             } else {
                 response
             }
@@ -591,7 +592,7 @@ fn member_switch(
         member,
         Token::Accent,
     );
-    if response.on_hover_text(hint).clicked() {
+    if response.hint(hint).clicked() {
         cx.transact(vec![Edit::SetMember {
             group,
             strip,
@@ -713,7 +714,7 @@ fn group_switches(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, group: GroupRef, id
     };
     let rect = row(ui, high);
     let switch = toggle_at(ui, rect, id.with(label), label, cx.online, on, Token::Warn);
-    if switch.on_hover_text(hint).clicked() {
+    if switch.hint(hint).clicked() {
         press_mute(cx, show, group.into());
     }
     let mixing = cx.view.group_mix == Some(group);
@@ -737,7 +738,7 @@ fn group_switches(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, group: GroupRef, id
         Token::Accent,
     );
     if mix
-        .on_hover_text("Show and set the members on the strip columns")
+        .hint("Show and set the members on the strip columns")
         .clicked()
     {
         cx.view.toggle_group_mix(group);
@@ -746,7 +747,7 @@ fn group_switches(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, group: GroupRef, id
         let on = cx.view.spill.is_some_and(|spill| spill.dca == dca);
         let response = toggle_at(ui, rect, id.with("spill"), "Spill", true, on, Token::Accent);
         if response
-            .on_hover_text("Show the members on the mixer in place of the layer")
+            .hint("Show the members on the mixer in place of the layer")
             .clicked()
         {
             cx.view.toggle_spill(dca);
@@ -762,7 +763,7 @@ fn group_switches(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, group: GroupRef, id
         false,
         Token::Text,
     );
-    if settings.on_hover_text("Name, colour and removal").clicked() {
+    if settings.hint("Name, colour and removal").clicked() {
         cx.view.overlay = Some((Overlay::GroupSettings(group), rect.left_bottom()));
     }
 }
@@ -1157,7 +1158,7 @@ fn footer(
             inner.width() / 2.0 + space::S16,
         );
         ui.interact(state, lower.id.with("rejected"), Sense::hover())
-            .on_hover_text("The engine did not admit the latest change to this strip.");
+            .hint("The engine did not admit the latest change to this strip.");
     } else if !lower.narrow {
         let clip = lower.id.with("clip");
         let latched = MeterId::Strip(strip);
@@ -1166,7 +1167,7 @@ fn footer(
         } else if let Some(text) = group {
             let state = paint_state(ui, at.x, at.y, Token::Warn, &text, Token::Text, room);
             ui.interact(state, lower.id.with("group-mute"), Sense::hover())
-                .on_hover_text(format!(
+                .hint(format!(
                     "{text}: a group mutes this strip; its own Mute is apart"
                 ));
         } else if own.is_none() || !super::automix::mark(ui, cx, show, strip, at.x, at.y, room) {
@@ -1242,7 +1243,7 @@ pub fn level_reading(
             Token::Text,
             rect.width(),
         );
-        ui.interact(rect, id, Sense::hover()).on_hover_text(why);
+        ui.interact(rect, id, Sense::hover()).hint(why);
         return None;
     }
     // While the field is open, Reset sits on a row right over it, so it
@@ -1299,7 +1300,7 @@ pub fn verb_target(
         egui::Stroke::new(HAIRLINE, Token::Accent.color()),
         egui::StrokeKind::Inside,
     );
-    if response.clone().on_hover_text(Target::hint(verb)).clicked() {
+    if response.clone().hint(Target::hint(verb)).clicked() {
         act(cx, show, target);
     }
     true
@@ -1387,7 +1388,7 @@ fn send_controls(
             false,
             Token::Text,
         )
-        .on_hover_text(format!("Add a send to {} at Off", bus.name))
+        .hint(format!("Add a send to {} at Off", bus.name))
         .clicked()
         {
             add_send(cx, show, from, to);
@@ -1518,7 +1519,7 @@ fn out_of_mix(
         area.width(),
     );
     ui.interact(word, lower.id.with("no-send"), Sense::hover())
-        .on_hover_text(why);
+        .hint(why);
 }
 
 /// Paints a column's head in `rect`: the operator number (`01`, `B1`,
@@ -1671,7 +1672,7 @@ fn source_row(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: &StripView<'_>, i
         || format!("{full}: the input of the active source. Click to pick another."),
         |readout| format!("{full}. {}", readout.hover),
     );
-    if response.on_hover_text(hint).clicked() {
+    if response.hint(hint).clicked() {
         let at = rect.left_bottom();
         if readout.is_some() {
             cx.view.overlay = Some((Overlay::Preamp(channel.id), at));
@@ -1888,13 +1889,22 @@ fn insert_tile(
     focus_outline(ui, &response, rect);
     let full = instance.map_or_else(|| word.to_owned(), |fx| fx.name().to_owned());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &full));
+    // A finger has no hover: a press on an FX that does not run says its
+    // state in the long word, which the tile may show short.
+    if instance.is_some()
+        && state != SlotState::Ready
+        && response.contains_pointer()
+        && ui.input(|input| input.pointer.primary_pressed())
+    {
+        flash_line(ui.ctx(), rect, &format!("{full}: {word}"));
+    }
     let hint = format!("{full}: {word}. Tap to open it; hold for its menu.");
     let response = match (state, instance) {
-        (SlotState::NotRunning, Some(fx)) => response.on_hover_text(placeholder_text(show, fx)),
+        (SlotState::NotRunning, Some(fx)) => response.hint(placeholder_text(show, fx)),
         (SlotState::NoRuntime | SlotState::Fallback, Some(fx)) => {
             no_runtime_hover(cx, response, fx.id)
         }
-        _ => response.on_hover_text(hint),
+        _ => response.hint(hint),
     };
     tile_input(ui, cx, show, InsertSlot { strip, index }, &response);
 }
@@ -2032,7 +2042,7 @@ fn add_tile(
     );
     focus_outline(ui, &response, rect);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "+ FX"));
-    let response = response.on_hover_text("Add an FX");
+    let response = response.hint("Add an FX");
     tile_input(ui, cx, show, InsertSlot { strip, index }, &response);
 }
 
@@ -2055,7 +2065,7 @@ fn more_tile(ui: &Ui, cx: &mut Cx<'_>, strip: StripRef, (first, count): (u8, usi
     focus_outline(ui, &response, rect);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &text));
     if response
-        .on_hover_text(format!("{count} more FX: open them on the strip page"))
+        .hint(format!("{count} more FX: open them on the strip page"))
         .clicked()
     {
         open_insert(cx.view, strip, first);
@@ -2143,7 +2153,7 @@ pub fn safe_mark(ui: &Ui, right_center: Pos2, text: &str) -> Rect {
     let rect = Align2::RIGHT_CENTER.anchor_size(right_center, size);
     let id = Id::new(("safe-mark", rect.min.x.to_bits(), rect.min.y.to_bits()));
     chip_at(ui, rect, id, text, ChipTone::Warn, false)
-        .on_hover_text("Recall safe: no scene recall changes this FX");
+        .hint("Recall safe: no scene recall changes this FX");
     rect
 }
 
@@ -2204,7 +2214,7 @@ fn toggles(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: &StripView<'_>) {
             mute_on,
             Token::Warn,
         )
-        .on_hover_text(format!(
+        .hint(format!(
             "{words} mutes this strip. A click sets its own Mute"
         )),
         None => toggle_at(
@@ -2255,8 +2265,7 @@ fn toggles(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, view: &StripView<'_>) {
     } else {
         hint
     };
-    let response =
-        toggle_at(ui, rect, id.with("solo"), &label, solo_on, on, lit).on_hover_text(hint);
+    let response = toggle_at(ui, rect, id.with("solo"), &label, solo_on, on, lit).hint(hint);
     if response.clicked() {
         let solo = if on { current } else { cx.view.solo_key.solo() };
         press_solo(cx, show, view.strip, solo);
@@ -2362,7 +2371,7 @@ pub fn fader(
     };
     let mut response = ui.interact(travel, id, sense);
     if let FaderLook::Absent(_, hint) = look {
-        response = response.on_hover_text(hint);
+        response = response.hint(hint);
     }
     let touch = touch_drag(ui, id, travel, enabled);
     // The drag keeps a position, not a level, so it can leave "Off".
@@ -2445,7 +2454,7 @@ pub fn fader(
         vertical_meter(ui, meter, peaks, cx.now, cx.online);
         if let FaderLook::Send(_, Some(note)) = look {
             ui.interact(meter, id.with("meter"), Sense::hover())
-                .on_hover_text(note)
+                .hint(note)
                 .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, true, note));
         }
         // The meter's scale sits between the thumb and the meter.

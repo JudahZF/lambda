@@ -20,10 +20,13 @@ use lambda_model::{Edit, IoChannel, Preamp, PreampId, PreampTarget, Show};
 use lambda_protocol::{DriverReport, HostChange, HostReport, OfferFault, PreampReport};
 
 use super::host::{Group, outcome, send};
-use crate::app::Cx;
+use crate::app::{Armed, Cx};
 use crate::screens::patch::{active_backend, io_label, port_label, port_names};
 use crate::screens::preamp::{driver_why, target_name};
-use crate::theme::widgets::{action, list_row, note, picker, section, text, toggle};
+use crate::theme::widgets::Hint as _;
+use crate::theme::widgets::{
+    action, guard_note, list_row, note, picker, section, text, toggle, two_step,
+};
 use crate::theme::{ROW, Role, Token, space};
 
 /// The width of the link picker.
@@ -122,12 +125,7 @@ pub(super) fn list(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
                 .unwrap_or_else(|| "Offline: no backend knows its input".to_owned());
             text(ui, why, Role::Body, Token::Warn);
         });
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = space::S8;
-            if action(ui, "Remove from show", cx.online, false).clicked() {
-                cx.transact(vec![Edit::RemovePreamp(preamp.id)]);
-            }
-        });
+        remove(ui, cx, preamp.id);
         preamp_rows(ui, cx, show, host, preamp);
     }
     if let Some(comp) = host.and_then(|host| host.compensation.as_ref()) {
@@ -199,7 +197,7 @@ fn target_rows(
         if let Some(owners) = owners {
             let owned = owners.contains(&report.target);
             if toggle(ui, "Owner", cx.online, owned, Token::Text, None)
-                .on_hover_text("This engine sets the gain, pad and phantom power")
+                .hint("This engine sets the gain, pad and phantom power")
                 .clicked()
             {
                 let mut next = owners.to_vec();
@@ -216,13 +214,10 @@ fn target_rows(
                 // "Move to…" on the same row, so the row's actions line up.
                 let moving = cx.view.setup.preamps.moving == Some(preamp.id);
                 if action(ui, "Move to…", cx.online, moving)
-                    .on_hover_text("Give this preamp another input, for example of a spare box")
+                    .hint("Give this preamp another input, for example of a spare box")
                     .clicked()
                 {
                     cx.view.setup.preamps.moving = (!moving).then_some(preamp.id);
-                }
-                if action(ui, "Remove from show", cx.online, false).clicked() {
-                    cx.transact(vec![Edit::RemovePreamp(preamp.id)]);
                 }
             }
             (None, Some(_)) => {}
@@ -242,8 +237,31 @@ fn target_rows(
         fault_note(ui, fault);
     }
     if let Some(preamp) = preamp {
+        remove(ui, cx, preamp.id);
         preamp_rows(ui, cx, show, host, preamp);
     }
+}
+
+/// "Remove from show" on a second tap, with what it does: on a line of its
+/// own, away from the row's other actions.
+fn remove(ui: &mut Ui, cx: &mut Cx<'_>, preamp: PreampId) {
+    let this = Armed::RemovePreamp(preamp);
+    let armed = cx.view.armed.as_ref() == Some(&this);
+    if two_step(
+        ui,
+        &mut cx.view.armed,
+        this,
+        "Remove from show",
+        "Confirm remove",
+        cx.online,
+    ) {
+        cx.transact(vec![Edit::RemovePreamp(preamp)]);
+    }
+    guard_note(
+        ui,
+        "Its scenes forget it, and this engine stops changing it. The device keeps its gain.",
+        armed,
+    );
 }
 
 /// The line of an input whose offer the host refuses.

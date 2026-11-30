@@ -416,7 +416,7 @@ fn an_fx_return_with_an_effect_is_one_transaction_and_starts_its_mix() {
     ui.click_text("+ Add bus");
     ui.click_text("FX return");
     ui.click_text("Reverb");
-    ui.click_in_row("Cancel  Esc", "Add");
+    ui.click_in_row("Cancel", "Add");
     assert_eq!(fake.history().len(), before + 1, "one transaction");
     let edits = last_edits(&fake);
     let Some(Edit::AddBus { bus, .. }) = edits.first() else {

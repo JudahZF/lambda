@@ -12,6 +12,7 @@ use lambda_model::{
 
 use crate::app::{Armed, Cx, Overlay};
 use crate::screens::strip::rail_colour;
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
     ChipTone, action, chip_at, chip_width, focus_outline, note, popover_title, text, text_field,
     toggle, two_step,
@@ -103,7 +104,7 @@ pub fn mark(
     let response = ui.interact(area, id.with("gang"), Sense::click());
     focus_outline(ui, &response, rect);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label));
-    if response.on_hover_text(hint).clicked() {
+    if response.hint(hint).clicked() {
         cx.view.overlay = Some((Overlay::Gang(gang.id), rect.left_bottom()));
     }
     rect.left()
@@ -146,7 +147,7 @@ pub fn link_selection(ui: &mut Ui, cx: &mut Cx<'_>) {
             .to_owned(),
     };
     let editable = cx.online && cx.mirror.access().is_full();
-    let response = action(ui, LINK, editable && taken.is_none() && room, false).on_hover_text(hint);
+    let response = action(ui, LINK, editable && taken.is_none() && room, false).hint(hint);
     if response.clicked() {
         let colour = show
             .channel(channels[0])
@@ -185,7 +186,7 @@ fn links(ui: &mut Ui, cx: &mut Cx<'_>, gang: &Gang, editable: bool) {
                 }
             };
             if toggle(ui, link_name(link), editable, on, Token::Accent, None)
-                .on_hover_text(hint)
+                .hint(hint)
                 .clicked()
             {
                 cx.transact(vec![Edit::PutGang(Gang {
@@ -208,10 +209,14 @@ fn members(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, gang: &Gang, editable: boo
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = space::S8;
             text(ui, name, Role::Body, Token::Text);
-            if action(ui, "Remove", editable, false)
-                .on_hover_text("This channel leaves the gang and keeps its settings.")
-                .clicked()
-            {
+            if two_step(
+                ui,
+                &mut cx.view.armed,
+                Armed::RemoveGangMember(gang.id, *member),
+                "Remove",
+                "Confirm remove",
+                editable,
+            ) {
                 cx.transact(vec![Edit::PutGang(Gang {
                     members: (gang.members.iter())
                         .copied()
@@ -231,7 +236,7 @@ fn members(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, gang: &Gang, editable: boo
         "Adds the selected channels that are in no gang."
     };
     if action(ui, "Add selected", editable && !free.is_empty(), false)
-        .on_hover_text(hint)
+        .hint(hint)
         .clicked()
     {
         let mut members = gang.members.clone();
@@ -267,7 +272,7 @@ pub fn popover(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, id: GangId) -> bool {
             "Waiting for the engine to link the channels.",
             Token::Dim,
         );
-        return !action(ui, "Close  Esc", true, false).clicked();
+        return !action(ui, "Close", true, false).clicked();
     };
     let editable = cx.online && cx.mirror.access().is_full();
     let put = |cx: &mut Cx<'_>, gang: Gang| cx.transact(vec![Edit::PutGang(gang)]);
@@ -309,7 +314,7 @@ pub fn popover(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, id: GangId) -> bool {
     ui.add_space(space::S8);
     links(ui, cx, gang, editable);
     ui.add_space(space::S8);
-    let suspend = toggle(ui, "Suspend", editable, gang.suspended, Token::Warn, None).on_hover_text(
+    let suspend = toggle(ui, "Suspend", editable, gang.suspended, Token::Warn, None).hint(
         "While on, the gang links nothing, so each member moves alone. Every client sees it.",
     );
     if suspend.clicked() {
@@ -337,7 +342,7 @@ pub fn popover(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, id: GangId) -> bool {
             cx.transact(vec![Edit::RemoveGang(id)]);
             open = false;
         }
-        if action(ui, "Close  Esc", true, false).clicked() {
+        if action(ui, "Close", true, false).clicked() {
             open = false;
         }
     });

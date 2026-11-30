@@ -19,6 +19,7 @@ use lambda_protocol::{Request, SceneCapture, SceneRequest};
 use super::scenes::{group_name, number_field};
 use crate::app::{Armed, Command, Cx};
 use crate::mirror::Notice;
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{action, list_row, note, section, text, toggle, two_step};
 use crate::theme::{Role, Token, space};
 
@@ -200,7 +201,7 @@ fn copy_scope(
     };
     note(ui, &line, Token::Dim);
     if cx.view.scenes.tools.sent == Some(Tool::Copy) {
-        action(ui, "Copying…", false, true).on_hover_text("Waits for the engine's answer.");
+        action(ui, "Copying…", false, true).hint("Waits for the engine's answer.");
         return;
     }
     let label = format!("Copy to {}", scenes_word(count));
@@ -275,7 +276,7 @@ fn update_across(
     let confirm = format!("Confirm: update {}", scenes_word(count));
     let enabled = cx.online && count > 0 && !part.0.is_empty();
     if waiting {
-        action(ui, "Updating…", false, true).on_hover_text("Waits for the engine's answer.");
+        action(ui, "Updating…", false, true).hint("Waits for the engine's answer.");
     } else if two_step(
         ui,
         &mut cx.view.armed,

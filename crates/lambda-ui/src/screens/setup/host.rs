@@ -28,8 +28,9 @@ use crate::app::{Armed as AppArmed, Command, Cx};
 use crate::mirror::{HostOutcome, Notice};
 use crate::screens::notice::NoticeText;
 use crate::screens::patch::{active_backend, port_label};
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
-    action, cell, note, number, section, state, text, text_field, toggle, two_step,
+    action, cell, guard_note, note, number, section, state, text, text_field, toggle, two_step,
 };
 use crate::theme::{ROW, Role, Token, space};
 
@@ -61,6 +62,12 @@ pub struct HostView {
     pub plugin_workers: Option<u16>,
     /// The drafts of Tunnel paths A and B.
     pub tunnel: [Option<String>; 2],
+    /// The draft of the Tunnel switch: `Some(false)` turns Tunnel off,
+    /// `Some(true)` on; `None`: as the host has it.
+    pub tunnel_on: Option<bool>,
+    /// The Tunnel paths at the last Off, so that On brings them back. The
+    /// host does not keep them while Tunnel is off.
+    pub tunnel_kept: [String; 2],
     /// The AES67 interface draft.
     pub aes67: Option<String>,
     /// The AES67 master draft: `Some(None)` turns master off.
@@ -325,7 +332,7 @@ pub(super) fn engine(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, caps: &Capabilit
 /// open device.
 pub(super) fn audio(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     if action(ui, "Refresh", cx.online, false)
-        .on_hover_text("List the audio devices and MIDI inputs again")
+        .hint("List the audio devices and MIDI inputs again")
         .clicked()
     {
         cx.commands
@@ -478,15 +485,14 @@ fn rate(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
             }
         }
     });
-    if let Some(AppArmed::Host(Armed::Rate(rate))) = cx.view.armed {
-        armed_note(ui, cx, Armed::Rate(rate), "A new rate");
-        if !matches!(show.clock, ClockSource::Local(_)) {
-            note(
-                ui,
-                "The show waits for a clock at its rate: set the network to it too.",
-                Token::Warn,
-            );
-        }
+    let armed = matches!(cx.view.armed, Some(AppArmed::Host(Armed::Rate(_))));
+    guard_note(ui, "A rate change stops the audio for a moment.", armed);
+    if armed && !matches!(show.clock, ClockSource::Local(_)) {
+        note(
+            ui,
+            "The show waits for a clock at its rate: set the network to it too.",
+            Token::Warn,
+        );
     }
 }
 
@@ -656,6 +662,44 @@ fn interface_field(ui: &mut Ui, label: &str, draft: &mut Option<String>, saved: 
     });
 }
 
+/// The Tunnel `On | Off` switch over the host's `saved` paths. The host
+/// runs Tunnel while it has path A. Off keeps the paths in the view, and
+/// On brings them back. Returns true while the switch is on.
+fn tunnel_switch(ui: &mut Ui, view: &mut HostView, saved: &[String; 2]) -> bool {
+    let saved_on = !saved[0].is_empty();
+    let on = view.tunnel_on.unwrap_or(saved_on);
+    row(ui, "Tunnel", |ui| {
+        let picked = crate::theme::widgets::segmented(
+            ui,
+            ["On", "Off"],
+            usize::from(!on),
+            true,
+            Token::Accent,
+            None,
+        );
+        match picked {
+            Some(0) => {
+                view.tunnel_on = (!saved_on).then_some(true);
+                for (index, kept) in view.tunnel_kept.iter().enumerate() {
+                    if view.tunnel[index].is_none() && saved[index].is_empty() && !kept.is_empty() {
+                        view.tunnel[index] = Some(kept.clone());
+                    }
+                }
+            }
+            Some(_) => {
+                view.tunnel_kept = [0, 1].map(|index| {
+                    view.tunnel[index]
+                        .clone()
+                        .unwrap_or_else(|| saved[index].clone())
+                });
+                view.tunnel_on = saved_on.then_some(false);
+            }
+            None => {}
+        }
+    });
+    view.tunnel_on.unwrap_or(saved_on)
+}
+
 /// The network audio interfaces: Tunnel paths A and B, and (where the
 /// engine runs AES67) the AES67 interface and master mode.
 pub(super) fn network(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
@@ -676,31 +720,46 @@ pub(super) fn network(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
             .cloned()
             .unwrap_or_default()
     };
-    interface_field(ui, "Tunnel path A", &mut view.tunnel[0], &saved(0));
-    interface_field(ui, "Tunnel path B", &mut view.tunnel[1], &saved(1));
+    let saved = [0, 1].map(saved);
+    let on = tunnel_switch(ui, view, &saved);
+    let paths = |view: &HostView| {
+        [0, 1].map(|index| {
+            view.tunnel[index]
+                .clone()
+                .unwrap_or_else(|| saved[index].clone())
+        })
+    };
+    if on {
+        interface_field(ui, "Tunnel path A", &mut view.tunnel[0], &saved[0]);
+        interface_field(ui, "Tunnel path B", &mut view.tunnel[1], &saved[1]);
+    }
     if runs_aes67 {
         aes67_fields(ui, view, &settings);
     }
-    let tunnel: [String; 2] =
-        [0, 1].map(|index| view.tunnel[index].clone().unwrap_or_else(|| saved(index)));
+    let tunnel = paths(view);
     let mut bad = Vec::new();
-    for (path, text) in ["Tunnel path A", "Tunnel path B"].iter().zip(&tunnel) {
-        if !text.is_empty() && !interface_ok(text) {
-            bad.push(*path);
-        }
-    }
-    if tunnel[0].is_empty() && !tunnel[1].is_empty() {
-        bad.push("Tunnel path A");
-    }
     let mut changes = Vec::new();
-    if view.tunnel.iter().any(Option::is_some) {
-        changes.push(HostChange::TunnelInterfaces(
-            tunnel
-                .iter()
-                .filter(|text| !text.is_empty())
-                .cloned()
-                .collect(),
-        ));
+    if on {
+        for (path, text) in ["Tunnel path A", "Tunnel path B"].iter().zip(&tunnel) {
+            if !text.is_empty() && !interface_ok(text) {
+                bad.push(*path);
+            }
+        }
+        if tunnel[0].is_empty() {
+            bad.push("Tunnel path A");
+        }
+        if view.tunnel_on.is_some() || view.tunnel.iter().any(Option::is_some) {
+            changes.push(HostChange::TunnelInterfaces(
+                tunnel
+                    .iter()
+                    .filter(|text| !text.is_empty())
+                    .cloned()
+                    .collect(),
+            ));
+        }
+    } else if !saved[0].is_empty() {
+        // Off: no path, as the host reads it.
+        changes.push(HostChange::TunnelInterfaces(Vec::new()));
     }
     if let Some(text) = view.aes67.clone() {
         if !text.is_empty() && !interface_ok(&text) {
@@ -727,7 +786,8 @@ pub(super) fn network(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     ui.horizontal(|ui| {
         if apply(ui, cx, show, Group::Network, &changes) {
             let view = &mut cx.view.setup.host;
-            (view.tunnel, view.aes67, view.master) = ([None, None], None, None);
+            (view.tunnel, view.tunnel_on, view.aes67, view.master) =
+                ([None, None], None, None, None);
         }
     });
     armed_note(
@@ -735,11 +795,6 @@ pub(super) fn network(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         cx,
         Armed::Apply(Group::Network),
         "A new interface of the running clock",
-    );
-    note(
-        ui,
-        "An empty Tunnel path A turns Tunnel off. The control link stays: it listens on every interface.",
-        Token::Dim,
     );
     outcome(ui, cx, Group::Network);
 }
@@ -780,7 +835,7 @@ pub(super) fn plugins(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S8;
         if action(ui, "Scan again", cx.online && !scanning, false)
-            .on_hover_text("Find plug-ins installed since the last scan. Racks keep playing.")
+            .hint("Find plug-ins installed since the last scan. Racks keep playing.")
             .clicked()
         {
             cx.commands
@@ -1025,19 +1080,12 @@ pub(super) fn restart(ui: &mut Ui, cx: &mut Cx<'_>) {
         cx.commands
             .push(Command::Request(Request::Host(HostRequest::Restart)));
     }
-    if cx.view.armed == Some(AppArmed::Host(Armed::Restart)) {
-        note(
-            ui,
-            "The engine starts a new session: audio stops for a moment. Esc cancels.",
-            Token::Warn,
-        );
-    } else {
-        note(
-            ui,
-            "A new session clears DSP faults and opens the clock again.",
-            Token::Dim,
-        );
-    }
+    guard_note(
+        ui,
+        "A new session stops the audio for a moment. It clears DSP faults and opens the clock \
+         again.",
+        cx.view.armed == Some(AppArmed::Host(Armed::Restart)),
+    );
 }
 
 #[cfg(test)]

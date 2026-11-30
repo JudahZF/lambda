@@ -44,6 +44,7 @@ use crate::theme::graph::{Axis, FREQ_MARKS, Graph, HANDLE, handle_area};
 use crate::theme::hardware::text_width;
 use crate::theme::rotary::wheel_notches;
 use crate::theme::value_box;
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::paint_text;
 use crate::theme::{ROW, Role, Token, space};
 
@@ -376,7 +377,7 @@ fn bank_switch(ui: &Ui, fx: FxId, bank: &Bank, (rect, count): (Rect, usize)) {
             on,
             Token::Accent,
         )
-        .on_hover_text(format!("Bands {} to {last}", first + 1));
+        .hint(format!("Bands {} to {last}", first + 1));
         if response.clicked() && !on {
             select_part(ui, fx, first);
         }

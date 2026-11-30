@@ -1029,7 +1029,10 @@ fn host_notices_and_pairing_draw_through_the_app() {
         ))),
         "the operator gives the code full access before the client enters it"
     );
+    ui.action = None;
     ui.click_text("Reset pairing");
+    assert_eq!(ui.action, None, "one click only asks");
+    ui.click_text("Confirm reset");
     assert_eq!(ui.action, Some(HostAction::Pairing(PairingAction::Reset)));
     ui.action = None;
     ui.frame(vec![Event::Key {
@@ -1433,7 +1436,13 @@ fn the_runtime_badge_and_the_vm_section_follow_the_host_report() {
     for text in ["Windows VM", "Ready", "1 of 2 live", "Update needed"] {
         assert!(contains(&setup, text), "Setup lacks {text:?}");
     }
+    assert!(contains(
+        &setup,
+        "VM plug-ins pass dry audio while the VM restarts."
+    ));
     ui.click_text("Restart VM");
+    assert!(fake.vm_requests().is_empty(), "one click only asks");
+    ui.click_text("Confirm restart");
     assert_eq!(fake.vm_requests(), [VmRequest::Restart]);
     let painted = ui.click_text("Reset VM");
     assert_eq!(fake.vm_requests(), [VmRequest::Restart], "one click resets");
@@ -1594,7 +1603,7 @@ fn a_new_main_bus_gets_the_sends_and_the_outputs_in_one_transaction() {
         contains(&painted, "Send strips to it"),
         "the form is on Main"
     );
-    ui.click_in_row("Cancel  Esc", "Add");
+    ui.click_in_row("Cancel", "Add");
     assert_eq!(fake.history().len(), before + 1, "one transaction");
     let edits = last_edits(&fake);
     let show = fake.show();
@@ -1656,7 +1665,7 @@ fn new_channels_patch_the_next_free_inputs() {
     assert!(form.patch_inputs, "on by default");
     ui.app.view_mut().overlay = Some((Overlay::AddChannels(form), Pos2::new(400.0, 200.0)));
     ui.frames(2);
-    ui.click_in_row("Cancel  Esc", "Add");
+    ui.click_in_row("Cancel", "Add");
     let edits = last_edits(&fake);
     let show = fake.show();
     let added: Vec<ChannelId> = show.channels[3..].iter().map(|ch| ch.id).collect();

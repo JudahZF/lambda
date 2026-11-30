@@ -24,6 +24,7 @@ use super::{
 use crate::app::Cx;
 use crate::theme::graph::{Axis, FREQ_MARKS, Graph, HANDLE, HandleLook, paint_handle};
 use crate::theme::value_box;
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::paint_text;
 use crate::theme::{LINE, Role, Token, hit, space};
 
@@ -365,7 +366,7 @@ fn crossover_handle(
         look,
         response.hovered(),
     );
-    let response = response.on_hover_text(crossover.name);
+    let response = response.hint(crossover.name);
     if !editable {
         return;
     }

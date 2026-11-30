@@ -46,6 +46,7 @@ use crate::app::Cx;
 use crate::screens::notice::object_name;
 use crate::screens::patch::tap_name;
 use crate::theme::graph::{Axis, Graph, HANDLE, HandleLook, handle_area, paint_handle};
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
     galley, list_row, note, paint_text, picker_at, popover, popover_title, toggle, toggle_width,
 };
@@ -403,7 +404,7 @@ pub(super) fn key_source(
             );
             let (id, place) = ui.allocate_space(Vec2::new(picker, row));
             let field = picker_at(ui, place, id, &words, Token::Text, editable)
-                .on_hover_text("The signal that the detector reads");
+                .hint("The signal that the detector reads");
             let anchor = field.rect.left_bottom() + Vec2::new(0.0, space::S6);
             if editable && field.clicked() {
                 let open = ui.data(|data| data.get_temp::<KeyPick>(pick_id)).is_some();
@@ -416,9 +417,7 @@ pub(super) fn key_source(
                 });
             }
             let listen = toggle(ui, "Listen", editable, listening, Token::Warn, None)
-                .on_hover_text(
-                    "Hear the key after its key filter on the cue bus while this view is open",
-                );
+                .hint("Hear the key after its key filter on the cue bus while this view is open");
             if listen.clicked() {
                 listening = !listening;
             }
@@ -697,7 +696,7 @@ impl TransferGraph<'_> {
                 Id::new(("fx-threshold-line", self.fx.id, self.part, threshold.id)),
                 sense,
             )
-            .on_hover_text(threshold.name);
+            .hint(threshold.name);
         let token = if response.hovered() || response.dragged() {
             Token::Accent
         } else {
@@ -776,7 +775,7 @@ impl TransferGraph<'_> {
             HandleLook::Out
         };
         paint_handle(ui, center, label, look, response.hovered());
-        let response = response.on_hover_text(desc.name);
+        let response = response.hint(desc.name);
         if !self.editable {
             return None;
         }

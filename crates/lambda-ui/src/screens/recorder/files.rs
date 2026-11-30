@@ -23,6 +23,7 @@ use super::{Armed, clock, format_name, send};
 use crate::app::{self, Cx};
 use crate::link::{FileLink, TransferAnswer};
 use crate::session::Session;
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{action, list_row, note, text, text_field, two_step};
 use crate::theme::{CONTROL, Role, Token, space};
 
@@ -242,17 +243,17 @@ pub(super) fn list(ui: &mut Ui, cx: &mut Cx<'_>, rate: SampleRate, now: &Recorde
         ui.spacing_mut().item_spacing.x = space::S8;
         text(ui, "Files", Role::Label, Token::Dim);
         if action(ui, "Refresh", cx.online, false)
-            .on_hover_text("Read the recordings folder again")
+            .hint("Read the recordings folder again")
             .clicked()
         {
             send(cx, RecorderRequest::Refresh);
         }
         let upload = action(ui, "Upload…", cx.online && transfers && !busy, false)
-            .on_hover_text(
+            .hint(
                 "Send a WAV or FLAC file to the recordings folder. A file at another rate \
                  than the engine plays resampled",
             )
-            .on_disabled_hover_text(if busy {
+            .why(if busy {
                 "A transfer runs"
             } else {
                 "This app does not move files: copy them over SSH or a USB drive"
@@ -417,7 +418,7 @@ fn row(ui: &mut Ui, cx: &mut Cx<'_>, rate: SampleRate, now: &RecorderState, file
             send(cx, RecorderRequest::Delete(name.to_owned()));
         }
         if action(ui, "Rename", cx.online && !in_use, false)
-            .on_disabled_hover_text(why)
+            .why(why)
             .clicked()
         {
             cx.view.recorder.rename = Some((name.to_owned(), name.to_owned()));
@@ -429,8 +430,8 @@ fn row(ui: &mut Ui, cx: &mut Cx<'_>, rate: SampleRate, now: &RecorderState, file
             None => "Load it into the player, paused at its start",
         };
         let loads = action(ui, "Load", cx.online && plays && !current, false)
-            .on_hover_text(load)
-            .on_disabled_hover_text(load)
+            .hint(load)
+            .why(load)
             .clicked();
         // A click on the row loads it too.
         let row = list_row(ui, name, &detail, current, cx.online && plays).clicked();
@@ -466,7 +467,7 @@ fn download(ui: &mut Ui, cx: &mut Cx<'_>, file: &RecordingFile, recording: bool)
         _ => None,
     };
     let response = action(ui, "Download", cx.online && why.is_none(), false)
-        .on_disabled_hover_text(why.as_deref().unwrap_or("Offline"));
+        .why(why.as_deref().unwrap_or("Offline"));
     if response.clicked()
         && let Some(files) = cx.files.as_deref_mut()
     {

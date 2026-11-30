@@ -255,6 +255,7 @@ pub fn button(ui: &mut Ui, label: &str, kind: ButtonKind, enabled: bool) -> Resp
         Sense::hover()
     };
     let (rect, response) = ui.allocate_exact_size(size, sense);
+    pressed_off(ui, &response, enabled);
     if ui.is_rect_visible(rect) {
         let hovered = enabled && response.hovered();
         let painter = ui.painter();
@@ -371,6 +372,7 @@ fn action_in(
         Sense::hover()
     };
     let (rect, response) = ui.allocate_exact_size(size, sense);
+    pressed_off(ui, &response, enabled);
     if ui.is_rect_visible(rect) {
         let hovered = enabled && response.hovered();
         let (fill, border, text) = match (enabled, kind, selected) {
@@ -468,6 +470,7 @@ pub fn picker_at(
         Sense::hover()
     };
     let response = ui.interact(hit(rect), id, sense);
+    pressed_off(ui, &response, enabled);
     if ui.is_rect_visible(rect) {
         let border = if enabled && response.hovered() {
             Token::Dim
@@ -528,6 +531,7 @@ pub fn toggle(
         Sense::hover()
     };
     let (rect, response) = ui.allocate_exact_size(size, sense);
+    pressed_off(ui, &response, enabled);
     paint_toggle(ui, rect, response, label, enabled, on, lit)
 }
 
@@ -556,6 +560,7 @@ pub fn toggle_at(
         Sense::hover()
     };
     let response = ui.interact(hit(rect), id, sense);
+    pressed_off(ui, &response, enabled);
     paint_toggle(ui, rect, response, label, enabled, on, lit)
 }
 
@@ -627,6 +632,7 @@ fn segment(
         ((least(part.size()).y - part.height()) / 2.0).max(0.0),
     ));
     let response = ui.interact(area, id, sense);
+    pressed_off(ui, &response, enabled);
     let (lit_fill, lit_text) = lit_look(lit);
     let (fill, text) = match (enabled, on) {
         (false, true) => (Token::HoverFill, Token::Dim),
@@ -792,6 +798,7 @@ pub fn caused_at(
         Sense::hover()
     };
     let response = ui.interact(hit(rect), id, sense);
+    pressed_off(ui, &response, enabled);
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         painter.rect_filled(rect, radius::CONTROL, token.tint().color());
@@ -1059,6 +1066,7 @@ pub fn list_row(ui: &mut Ui, label: &str, detail: &str, current: bool, enabled: 
     };
     let height = ROW;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), sense);
+    pressed_off(ui, &response, enabled);
     // The label comes first: when both do not fit, the detail is left out
     // and its words are in the hover.
     let measure = |text: &str| {
@@ -1070,7 +1078,7 @@ pub fn list_row(ui: &mut Ui, label: &str, detail: &str, current: bool, enabled: 
     let (detail, response) = if fits || detail.is_empty() {
         (detail, response)
     } else {
-        ("", response.on_hover_text(detail))
+        ("", response.hint(detail))
     };
     if ui.is_rect_visible(rect) {
         let (fill, text, secondary) = match (enabled, current, response.hovered()) {
@@ -1459,7 +1467,7 @@ pub fn inline_slider(
         let typed = typed_reading(ui, typing, reading, enabled, &scale, shown, Token::Dim);
         (response, typed)
     } else {
-        (response.on_hover_text(scale.label(shown)), None)
+        (response.hint(scale.label(shown)), None)
     };
     focus_outline(ui, &response, track_rect);
     response.widget_info(|| WidgetInfo::slider(enabled, f64::from(shown), name));
@@ -1557,7 +1565,7 @@ pub fn typed_reset(ui: &Ui, id: Id, rect: Rect, enabled: bool) -> bool {
         false,
         Token::Text,
     )
-    .on_hover_text("Set the default value")
+    .hint("Set the default value")
     .clicked();
     if clicked {
         cancel_typing(ui.ctx());
@@ -1592,7 +1600,7 @@ pub fn typed<T>(
         };
         let area = hit(rect);
         let response = ui.interact(area, id.with("reading"), sense);
-        if response.on_hover_text("Click to type a value").clicked() {
+        if response.hint("Click to type a value").clicked() {
             open_typing(ui.ctx(), id);
         }
         return Typed::Closed;
@@ -1921,6 +1929,153 @@ pub fn two_step<T: PartialEq>(
     }
     confirming
 }
+
+/// The line next to an action that interrupts audio or removes something
+/// from the show: it says what the action does before the first tap. While
+/// the action is armed for its second tap ([`two_step`]), the line says
+/// so in the fault colour.
+pub fn guard_note(ui: &mut Ui, words: &str, armed: bool) {
+    if armed {
+        note(ui, &format!("Tap again to confirm. {words}"), Token::Fault);
+    } else {
+        note(ui, words, Token::Dim);
+    }
+}
+
+/// How long the reason of a disabled control shows after a press on it,
+/// in seconds.
+const REASON_TIME: f64 = 4.0;
+
+/// The egui memory key of the last press on a disabled control: its ID
+/// and the pass.
+fn pressed_off_key() -> Id {
+    Id::new("pressed-off")
+}
+
+/// The egui memory key of the reason line ([`Reason`]).
+fn reason_key() -> Id {
+    Id::new("reason-line")
+}
+
+/// A line of text that shows for a few seconds next to a control: the
+/// reason why a disabled control does not act, or the long word of a
+/// short one.
+#[derive(Clone, Debug)]
+struct Reason {
+    words: String,
+    /// The control.
+    rect: Rect,
+    /// When it came, on the UI clock.
+    since: f64,
+}
+
+/// Notes a press on a disabled shared control, so that its reason
+/// ([`Hint::hint`]) shows as a line of text: a finger has no hover.
+fn pressed_off(ui: &Ui, response: &Response, enabled: bool) {
+    if !enabled && response.contains_pointer() && ui.input(|input| input.pointer.primary_pressed())
+    {
+        let pass = ui.ctx().cumulative_pass_nr();
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(pressed_off_key(), (response.id, pass)));
+    }
+}
+
+/// Shows `words` as a line of text next to `rect` for a few seconds
+/// ([`reason_line`]).
+pub fn flash_line(ctx: &egui::Context, rect: Rect, words: &str) {
+    let reason = Reason {
+        words: words.to_owned(),
+        rect,
+        since: ctx.input(|input| input.time),
+    };
+    ctx.data_mut(|data| data.insert_temp(reason_key(), reason));
+}
+
+/// Hover text and reasons that a finger can read too.
+#[allow(
+    clippy::return_self_not_must_use,
+    reason = "as `on_hover_text`: a caller may drop the response"
+)]
+pub trait Hint {
+    /// Shows `text` on hover, as `on_hover_text` does, and as [`Hint::why`]
+    /// on a press of a disabled control. Empty `text` shows nothing.
+    fn hint(self, text: impl Into<egui::WidgetText>) -> Self;
+
+    /// When the control is a disabled shared control that takes a press,
+    /// shows `reason` as a line next to it for a few seconds: why it does
+    /// not act. A finger has no hover.
+    fn why(self, reason: &str) -> Self;
+}
+
+impl Hint for Response {
+    fn hint(self, text: impl Into<egui::WidgetText>) -> Self {
+        let text = text.into();
+        if text.is_empty() {
+            return self;
+        }
+        self.why(text.text()).on_hover_text(text)
+    }
+
+    fn why(self, reason: &str) -> Self {
+        let pass = self.ctx.cumulative_pass_nr();
+        let pressed = self
+            .ctx
+            .data(|data| data.get_temp::<(Id, u64)>(pressed_off_key()));
+        if !reason.is_empty() && pressed == Some((self.id, pass)) {
+            flash_line(&self.ctx, self.rect, reason);
+        }
+        self
+    }
+}
+
+/// Draws the line of [`flash_line`] under its control, or over it at the
+/// foot of the window, for [`REASON_TIME`] seconds.
+pub fn reason_line(ctx: &egui::Context) {
+    let Some(reason) = ctx.data(|data| data.get_temp::<Reason>(reason_key())) else {
+        return;
+    };
+    let left = REASON_TIME - (ctx.input(|input| input.time) - reason.since);
+    if left <= 0.0 {
+        ctx.data_mut(|data| data.remove::<Reason>(reason_key()));
+        return;
+    }
+    let window = ctx.content_rect();
+    let below = reason.rect.bottom() + space::S6 + ROW < window.bottom();
+    let (pos, pivot) = if below {
+        (
+            reason.rect.left_bottom() + Vec2::new(0.0, space::S6),
+            Align2::LEFT_TOP,
+        )
+    } else {
+        (
+            reason.rect.left_top() - Vec2::new(0.0, space::S6),
+            Align2::LEFT_BOTTOM,
+        )
+    };
+    egui::Area::new(reason_key())
+        .order(egui::Order::Tooltip)
+        .fixed_pos(pos)
+        .pivot(pivot)
+        .constrain_to(window.shrink(space::S8))
+        .interactable(false)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(Token::Surface.color())
+                .stroke(Token::Dim.hairline())
+                .corner_radius(radius::SMALL)
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.set_max_width(REASON_WIDTH);
+                    note(ui, &reason.words, Token::Text);
+                });
+        });
+    #[allow(clippy::cast_possible_truncation, reason = "a few seconds")]
+    ctx.request_repaint_after_secs(left as f32);
+}
+
+/// The widest line of a reason ([`reason_line`]).
+const REASON_WIDTH: f32 = 420.0;
 
 /// The position to show: while the operator drags, the dragged position
 /// (the engine's echo may lag behind); else the model's.

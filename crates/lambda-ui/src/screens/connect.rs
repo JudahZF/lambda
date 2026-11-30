@@ -8,10 +8,10 @@
 
 use egui::Ui;
 
-use crate::app::Cx;
+use crate::app::{Armed, Cx};
 use crate::connect::{ConnectError, Connector, PairingCode};
 use crate::link::{EngineLink, LinkState};
-use crate::theme::widgets::{action, list_row, note, section, text, text_field};
+use crate::theme::widgets::{action, list_row, note, section, text, text_field, two_step};
 use crate::theme::{Role, Token, space};
 
 /// The width of each column.
@@ -116,7 +116,14 @@ pub fn show(
                                 if action(ui, "Connect", true, false).clicked() {
                                     target = Some(Target::Remote(engine.address.clone(), None));
                                 }
-                                if action(ui, "Forget", true, false).clicked() {
+                                if two_step(
+                                    ui,
+                                    &mut cx.view.armed,
+                                    Armed::ForgetEngine(engine.address.clone()),
+                                    "Forget",
+                                    "Confirm forget",
+                                    true,
+                                ) {
                                     forget = Some(engine.address.clone());
                                 }
                             });

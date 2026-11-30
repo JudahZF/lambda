@@ -97,19 +97,24 @@ fn setup_sends_a_host_change_for_a_changed_setting() {
     assert!(contains(&painted, "Saved."));
 }
 
-/// A new show rate starts a new session, so the first click only asks and
-/// says that audio stops; the second commits `SetRate`.
+/// A new show rate starts a new session. The row says that audio stops
+/// before the first click; the first click only asks and says it again; the
+/// second commits `SetRate`.
 #[test]
 fn a_rate_change_asks_first() {
     let fake = FakeLink::new(local_show());
     let mut ui = Harness::new(&fake);
     ui.frames(4);
-    ui.open_setup(Section::Audio);
+    let painted = ui.open_setup(Section::Audio);
+    assert!(contains(
+        &painted,
+        "A rate change stops the audio for a moment."
+    ));
     let painted = ui.click_text("Use 96 kHz");
     assert_eq!(fake.show().rate, SampleRate::Hz48000, "one click asks");
     assert!(contains(
         &painted,
-        "A new rate starts a new session: audio stops for a moment."
+        "Tap again to confirm. A rate change stops the audio for a moment."
     ));
     ui.click_text("Confirm 96 kHz");
     assert_eq!(fake.show().rate, SampleRate::Hz96000);

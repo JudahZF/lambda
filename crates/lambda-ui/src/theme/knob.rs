@@ -34,6 +34,7 @@ use super::rotary::{Turned, held, keep_pending, keys_id, wheel_notches, whole_no
 use super::widgets::{drag_position, drag_speed, focus_outline, keep_drag, paint_text};
 use super::{Role, Token, hit};
 use crate::scale::Scale;
+use crate::theme::widgets::Hint as _;
 
 /// Points of vertical drag that move a control over its whole range.
 pub const TRAVEL: f32 = 200.0;
@@ -243,9 +244,9 @@ pub fn knob(ui: &mut Ui, dial: Rect, reading: Rect, knob: &Knob<'_>, look: &Knob
         reading.width(),
     );
     let response = if knob.active {
-        response.on_hover_text(format!("{}: {}", knob.full, knob.reading(shown)))
+        response.hint(format!("{}: {}", knob.full, knob.reading(shown)))
     } else {
-        response.on_hover_text(format!(
+        response.hint(format!(
             "{}: {}, off now; it acts when its switch is on",
             knob.full,
             knob.reading(shown)

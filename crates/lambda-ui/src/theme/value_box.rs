@@ -29,6 +29,7 @@ use super::rotary::{Turned, held, keep_pending, wheel_notches};
 use super::widgets::{drag_position, drag_speed, focus_outline, galley, keep_drag, paint_text};
 use super::{ROW, Role, Token, hit, radius, space};
 use crate::scale::Scale;
+use crate::theme::widgets::Hint as _;
 
 /// Points of vertical drag that move a value box over its whole range.
 pub const TRAVEL: f32 = 200.0;
@@ -177,9 +178,9 @@ pub fn value_box(ui: &mut Ui, rect: Rect, value: &ValueBox<'_>) -> Turned {
     let response = if value.full == value.name && value.active {
         response
     } else if value.active {
-        response.on_hover_text(value.full)
+        response.hint(value.full)
     } else {
-        response.on_hover_text(format!(
+        response.hint(format!(
             "{}: off now; it acts when its switch is on",
             value.full
         ))

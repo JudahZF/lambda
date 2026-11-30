@@ -64,8 +64,9 @@ use crate::picture::Shown;
 use crate::screens::editor::mode_name;
 use crate::screens::notice::object_name;
 use crate::screens::patch::{backend_kind, clock_identity, ptp_state};
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
-    action, cell, list_row, note, number, section, text, text_field, toggle, two_step,
+    action, cell, guard_note, list_row, note, number, section, text, text_field, toggle, two_step,
 };
 use crate::theme::{DisplayScale, LINE, ROW, Role, Token, space};
 
@@ -1089,13 +1090,20 @@ fn vm(ui: &mut Ui, cx: &mut Cx<'_>) {
             crate::screens::access::refused(cx.mirror.access(), &picture, "see the VM screen");
         if !shown
             && action(ui, "Show screen", cx.online && denied.is_none(), false)
-                .on_disabled_hover_text(denied.as_deref().unwrap_or("Offline"))
+                .why(denied.as_deref().unwrap_or("Offline"))
                 .clicked()
         {
             cx.view.setup.vm_screen = true;
             take = true;
         }
-        if action(ui, "Restart VM", cx.online, false).clicked() {
+        if two_step(
+            ui,
+            &mut cx.view.armed,
+            Armed::RestartVm,
+            "Restart VM",
+            "Confirm restart",
+            cx.online,
+        ) {
             request = Some(VmRequest::Restart);
         }
         if two_step(
@@ -1112,10 +1120,10 @@ fn vm(ui: &mut Ui, cx: &mut Cx<'_>) {
     if let Some(request) = request {
         host::send_request(cx, host::Group::Vm, HostRequest::Vm(request));
     }
-    note(
+    guard_note(
         ui,
         "VM plug-ins pass dry audio while the VM restarts.",
-        Token::Dim,
+        cx.view.armed == Some(Armed::RestartVm),
     );
     host::outcome(ui, cx, host::Group::Vm);
     install(ui, cx);
@@ -1207,13 +1215,13 @@ fn running_show(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
                 setup.show_name = Some(show.name.clone());
             }
             if action(ui, "Save", online, false)
-                .on_hover_text("Store the running show in the engine's show library")
+                .hint("Store the running show in the engine's show library")
                 .clicked()
             {
                 cx.commands.push(Command::Show(ShowRequest::Save));
             }
             if action(ui, "Save as…", online, false)
-                .on_hover_text("Store the running show as a new show, under a new name")
+                .hint("Store the running show as a new show, under a new name")
                 .clicked()
             {
                 setup.save_as = Some(format!("{} copy", show.name));
@@ -1455,8 +1463,8 @@ fn library_actions(ui: &mut Ui, cx: &mut Cx<'_>, selected: Option<(ShowId, Strin
                 NO_FILES
             };
             if action(ui, "Export…", free && files && denied.is_none(), false)
-                .on_hover_text(hint)
-                .on_disabled_hover_text(denied.as_deref().unwrap_or(hint))
+                .hint(hint)
+                .why(denied.as_deref().unwrap_or(hint))
                 .clicked()
             {
                 let library = &mut cx.view.setup.library;
@@ -1479,7 +1487,7 @@ fn library_actions(ui: &mut Ui, cx: &mut Cx<'_>, selected: Option<(ShowId, Strin
             action(ui, "Export…", false, false);
         }
         if action(ui, "Import…", free && files, false)
-            .on_hover_text(if files {
+            .hint(if files {
                 "Add a show file from this device to the engine's library"
             } else {
                 NO_FILES
@@ -2090,7 +2098,7 @@ fn midi_map(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     if show.midi.0.is_empty() {
         text(ui, "No bindings.", Role::Body, Token::Dim);
     }
-    for binding in &show.midi.0 {
+    for (index, binding) in show.midi.0.iter().enumerate() {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = space::S8;
             cell(
@@ -2107,7 +2115,14 @@ fn midi_map(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
                 Role::Body,
                 Token::Text,
             );
-            if action(ui, "Remove", cx.online, false).clicked() {
+            if two_step(
+                ui,
+                &mut cx.view.armed,
+                Armed::RemoveBinding(index),
+                "Remove",
+                "Confirm remove",
+                cx.online,
+            ) {
                 let mut map = show.midi.clone();
                 map.0.retain(|other| other != binding);
                 cx.transact(vec![Edit::SetMidiMap(map)]);
@@ -2423,7 +2438,7 @@ fn learn_and_add(
             Token::Warn,
             None,
         )
-        .on_hover_text("Bind the next MIDI message that the engine receives")
+        .hint("Bind the next MIDI message that the engine receives")
         .clicked()
         {
             cx.view.setup.learning = !learning && can_learn;

@@ -14,10 +14,11 @@ use lambda_model::{
 };
 use lambda_protocol::{LoudnessAction, LoudnessMeter, LoudnessRequest, Request};
 
-use crate::app::{Command, Cx};
+use crate::app::{Armed, Command, Cx};
 use crate::mirror::Mirror;
 use crate::screens::mixer::strip_label;
-use crate::theme::widgets::{action, card, dot, paint_text, section, text};
+use crate::theme::widgets::Hint as _;
+use crate::theme::widgets::{action, card, dot, paint_text, section, text, two_step};
 use crate::theme::{CONTROL, LINE, Role, Token, radius, space};
 
 /// The bottom of the loudness scales, in LUFS and dBTP.
@@ -136,7 +137,7 @@ fn marks_row(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, tap: MeterTap) {
             format!("Target: {lufs} LUFS")
         });
         if action(ui, &target, cx.online, false)
-            .on_hover_text("A mark on the loudness bars. Click for the next target.")
+            .hint("A mark on the loudness bars. Click for the next target.")
             .clicked()
         {
             let next = next_of(&TARGETS, marks.target_lufs);
@@ -151,7 +152,7 @@ fn marks_row(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, tap: MeterTap) {
                 format!("True-peak limit: {db} dBTP")
             });
         if action(ui, &limit, cx.online, false)
-            .on_hover_text("A mark on the true-peak bars. Click for the next limit.")
+            .hint("A mark on the true-peak bars. Click for the next limit.")
             .clicked()
         {
             let next = next_of(&LIMITS, marks.true_peak_db);
@@ -262,17 +263,24 @@ fn tap_buttons(ui: &mut Ui, cx: &mut Cx<'_>, tap: LoudnessTap, running: bool) {
     } else {
         ("Start", LoudnessAction::Start)
     };
-    if action(ui, "Remove", cx.online, false).clicked() {
+    if two_step(
+        ui,
+        &mut cx.view.armed,
+        Armed::RemoveLoudness(tap),
+        "Remove",
+        "Confirm remove",
+        cx.online,
+    ) {
         cx.transact(vec![Edit::SetLoudnessTap { tap, on: false }]);
     }
     if action(ui, "Reset", cx.online, false)
-        .on_hover_text("Clears the integrated loudness, the range and the held true peak")
+        .hint("Clears the integrated loudness, the range and the held true peak")
         .clicked()
     {
         cx.commands.push(request(LoudnessAction::Reset));
     }
     if action(ui, label, cx.online, false)
-        .on_hover_text("Stop holds the integrated loudness and the range")
+        .hint("Stop holds the integrated loudness and the range")
         .clicked()
     {
         cx.commands.push(request(next));
@@ -562,5 +570,5 @@ pub fn column_readings(ui: &mut Ui, cx: &Cx<'_>, show: &Show, strip: StripRef) {
         );
         correlation_bar(ui, bar, value, cx.online);
     }
-    response.on_hover_text("Short-term loudness (LUFS, 3 s) and correlation (-1 to +1)");
+    response.hint("Short-term loudness (LUFS, 3 s) and correlation (-1 to +1)");
 }

@@ -23,6 +23,7 @@ use crate::screens::mixer;
 use crate::screens::notice::{capitalized, model_error_text, object_name, param_name};
 use crate::screens::setup::action_text;
 use crate::screens::strip::{STRIP_WIDTH, paint_rail, rail_colour};
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
     action, choice, list_row, note, paint_state, paint_text, popover_title, text, text_field,
     toggle, toggle_at, two_step,
@@ -70,7 +71,7 @@ pub fn fold_switch(ui: &mut Ui, cx: &mut Cx<'_>) {
     }
     let open = cx.view.soft_keys.open;
     if toggle(ui, "Soft keys", true, open, Token::Accent, None)
-        .on_hover_text("Show or hide the soft keys")
+        .hint("Show or hide the soft keys")
         .clicked()
     {
         cx.view.soft_keys.open = !open;
@@ -413,7 +414,7 @@ fn open_editor(cx: &mut Cx<'_>, at: Pos2) {
 /// is hidden.
 pub fn entry(ui: &mut Ui, cx: &mut Cx<'_>) {
     let response = toggle(ui, "Soft keys…", true, false, Token::Text, None)
-        .on_hover_text("Set up keys for the actions you use most in a show");
+        .hint("Set up keys for the actions you use most in a show");
     if response.clicked() {
         open_editor(cx, response.rect.left_bottom() + Vec2::new(0.0, space::S6));
     }
@@ -446,7 +447,7 @@ pub fn bar(ui: &mut Ui, cx: &mut Cx<'_>) {
         false,
         Token::Text,
     )
-    .on_hover_text("Add, change, move or remove soft keys");
+    .hint("Add, change, move or remove soft keys");
     if entry.clicked() {
         open_editor(cx, rail.left_top() - Vec2::new(0.0, 520.0));
     }
@@ -508,7 +509,7 @@ fn scene_block(ui: &Ui, cx: &mut Cx<'_>, show: &Show, rect: Rect) {
         left = step.right() + space::S8;
         let id = Id::new(("bar-scene-step", arrow));
         if toggle_at(ui, step, id, arrow, cx.online, false, Token::Text)
-            .on_hover_text(hint)
+            .hint(hint)
             .clicked()
         {
             cx.commands.push(Command::Request(Request::Scene(request)));
@@ -591,7 +592,7 @@ fn next_scene_box(ui: &Ui, cx: &mut Cx<'_>, show: &Show, next: Rect) {
         )
     });
     if response
-        .on_hover_text(format!("Next scene: {words}. Open Scenes"))
+        .hint(format!("Next scene: {words}. Open Scenes"))
         .clicked()
     {
         cx.view.screen = crate::app::Screen::Scenes;
@@ -633,7 +634,7 @@ fn go_key(ui: &Ui, cx: &mut Cx<'_>, show: &Show, rect: Rect) {
     } else {
         "No next scene. Choose one with ‹ and ›."
     };
-    if response.on_hover_text(hint).clicked() {
+    if response.hint(hint).clicked() {
         super::scenes::go(cx, show);
     }
 }
@@ -728,7 +729,7 @@ fn key_at(
         None => {}
     }
     let state = look.state.map(|(_, words)| words).unwrap_or_default();
-    let response = response.on_hover_text(format!("{}: {label}", key_hint(index)));
+    let response = response.hint(format!("{}: {label}", key_hint(index)));
     response.widget_info(|| {
         let mut info = egui::WidgetInfo::selected(
             egui::WidgetType::Button,
@@ -984,7 +985,7 @@ fn form(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, draft: &mut SoftKey) -> bool 
             } else {
                 "No colour"
             };
-            if response.on_hover_text(hover).clicked() {
+            if response.hint(hover).clicked() {
                 draft.colour = pick;
             }
         }

@@ -65,6 +65,7 @@ use lambda_protocol::{
 
 use crate::app::{Command, Cx};
 use crate::scale::{Curve, Format, Scale};
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
     ButtonKind, button, focus_outline, note, paint_text, popover_title, text, toggle, toggle_at,
     typed_reading,
@@ -73,6 +74,9 @@ use crate::theme::{CONTROL, ROW, Role, TARGET, Token, least, radius, space};
 
 /// How long phantom power needs a press, in seconds.
 pub const HOLD: f64 = 1.0;
+/// How long "Hold for 1 s" shows after a press that was too short, in
+/// seconds.
+const TAP_HINT: f64 = 3.0;
 
 /// The shortest time between two values that one drag sends, in seconds.
 /// The host sends each to the device and waits for its confirmation; a
@@ -497,7 +501,7 @@ fn controls(
         if let Some(linked) = link {
             let words = if *linked { "Linked" } else { "Link" };
             let response = toggle(ui, words, true, *linked, Token::Accent, None)
-                .on_hover_text("Move both preamps of the stereo channel together");
+                .hint("Move both preamps of the stereo channel together");
             if response.clicked() {
                 *linked = !*linked;
             }
@@ -659,7 +663,7 @@ fn value_rows(
 /// Shows `why` on hover of a disabled control.
 fn hover_why(response: egui::Response, why: Option<&str>) {
     if let Some(why) = why {
-        response.on_hover_text(why);
+        response.hint(why);
     }
 }
 
@@ -957,7 +961,7 @@ fn stepped(ui: &mut Ui, control: &Stepped<'_>) -> Option<Move> {
     if let Some(value) = target {
         paint_large_reading(ui, rect, &scale, value, control.device);
     }
-    let response = response.on_hover_text(
+    let response = response.hint(
         control
             .why
             .unwrap_or("Drag, or use the arrow keys, to step the value"),
@@ -1069,8 +1073,9 @@ fn value_text(value: PreampValue) -> String {
 /// button and stays on it for [`HOLD`] seconds returns true once; the
 /// button fills as the press goes on. A press that leaves the button (a
 /// drag, or a touch that slides off) is cancelled until its release, and
-/// its progress goes. A click alone, or a key, returns false. A disabled
-/// button says `why` on hover.
+/// its progress goes. A click alone, or a key, returns false, and "Hold for
+/// 1 s" shows beside the button for a few seconds. A disabled button says
+/// `why` on hover and on a press.
 fn phantom(ui: &mut Ui, id: Id, why: Option<&str>, on: bool) -> bool {
     let enabled = why.is_none();
     let size = least(Vec2::new(56.0, ROW));
@@ -1084,7 +1089,7 @@ fn phantom(ui: &mut Ui, id: Id, why: Option<&str>, on: bool) -> bool {
     };
     let response = ui
         .interact(rect, id.with("hold"), sense)
-        .on_hover_text(why.unwrap_or("Hold for 1 s to switch phantom power"));
+        .hint(why.unwrap_or("Hold for 1 s to switch phantom power"));
     let now = ui.input(|input| input.time);
     let inside = ui
         .input(|input| input.pointer.interact_pos())
@@ -1112,7 +1117,20 @@ fn phantom(ui: &mut Ui, id: Id, why: Option<&str>, on: bool) -> bool {
             ui.ctx().request_repaint();
         }
     } else {
+        // A press that ended before the hold: say that it is a hold.
+        if matches!(press, Some((_, false, _))) {
+            ui.data_mut(|data| data.insert_temp(id.with("tap"), now));
+        }
         press = None;
+    }
+    let tapped = ui.data(|data| data.get_temp::<f64>(id.with("tap")));
+    if let Some(left) = tapped
+        .map(|at| TAP_HINT - (now - at))
+        .filter(|left| *left > 0.0)
+    {
+        text(ui, "Hold for 1 s", Role::Body, Token::Warn);
+        #[allow(clippy::cast_possible_truncation, reason = "a few seconds")]
+        ui.ctx().request_repaint_after_secs(left as f32);
     }
     ui.data_mut(|data| match press {
         Some(press) => {

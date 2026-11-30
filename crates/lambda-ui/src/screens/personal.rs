@@ -24,8 +24,9 @@ use crate::screens::strip::{
     self, Bound, FaderLook, STRIP_WIDTH, find_send, level_reading, move_fader, paint_rail, peaks,
     press_mute, rail_colour,
 };
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
-    action, card, inline_slider, list_row, paint_text, text, toggle, toggle_at,
+    action, card, inline_slider, list_row, paint_text, text, toggle, toggle_at, two_step,
 };
 use crate::theme::{LINE, ROW, Role, Token, space};
 
@@ -54,7 +55,7 @@ pub fn show(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, buses: &[BusId]) {
         for bus in buses.iter().filter_map(|bus| show.bus(*bus).ok()) {
             let on = bus.id == to;
             if toggle(&mut picker, &bus.name, true, on, Token::Accent, None)
-                .on_hover_text("Show this mix")
+                .hint("Show this mix")
                 .clicked()
             {
                 cx.view.mix = Some(StripRef::Bus(bus.id));
@@ -149,7 +150,7 @@ fn pager(
         false,
         Token::Text,
     )
-    .on_hover_text("Jump to a source by its name");
+    .hint("Jump to a source by its name");
     egui::Popup::menu(&response).show(|ui| {
         ui.set_min_width(200.0);
         egui::ScrollArea::vertical()
@@ -178,7 +179,7 @@ fn pager(
         false,
         Token::Text,
     )
-    .on_hover_text("Make groups of sources that move together")
+    .hint("Make groups of sources that move together")
     .clicked()
     {
         cx.view.overlay = Some((crate::app::Overlay::SendGroups, groups.left_bottom()));
@@ -205,7 +206,7 @@ fn pager(
             let enabled = if forward { page + 1 < pages } else { page > 0 };
             let id = Id::new(("personal-page", forward));
             if toggle_at(ui, rect, id, arrow, enabled, false, Token::Text)
-                .on_hover_text(hint)
+                .hint(hint)
                 .clicked()
             {
                 cx.view.page = if forward {
@@ -439,7 +440,7 @@ fn group_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, rect: Rect, at: usize
         .map(|gang| gang.name.as_str())
         .collect();
     if let Some(gang) = ganged.first() {
-        name.on_hover_text(format!(
+        name.hint(format!(
             "A member is in console gang {gang}, which links sends: a move here also moves \
              that gang's other members."
         ));
@@ -538,7 +539,14 @@ pub fn groups_popover(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) -> bool {
             if toggle(ui, "Members", true, on, Token::Accent, None).clicked() {
                 view.editing = (!on).then_some(at);
             }
-            if action(ui, "Remove", true, false).clicked() {
+            if two_step(
+                ui,
+                &mut cx.view.armed,
+                crate::app::Armed::RemoveSendGroup(at),
+                "Remove",
+                "Confirm remove",
+                true,
+            ) {
                 remove = Some(at);
             }
         });
@@ -591,7 +599,7 @@ pub fn groups_popover(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) -> bool {
         });
     }
     ui.add_space(space::S8);
-    !action(ui, "Close  Esc", true, false).clicked()
+    !action(ui, "Close", true, false).clicked()
 }
 
 /// The card, the rail and the name of a column; returns the space under
@@ -656,7 +664,7 @@ fn send_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, rect: Rect, from: Stri
             false,
             Token::Text,
         )
-        .on_hover_text("Add this source to your mix at Off")
+        .hint("Add this source to your mix at Off")
         .clicked()
         {
             strip::add_send(cx, show, from, to);
@@ -735,7 +743,7 @@ fn master_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, rect: Rect, to: BusI
         view.mute,
         Token::Warn,
     )
-    .on_hover_text("Mutes this mix")
+    .hint("Mutes this mix")
     .clicked()
     {
         press_mute(cx, show, LayerItem::from(strip));

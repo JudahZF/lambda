@@ -68,6 +68,7 @@ use crate::scale::Scale;
 use crate::screens::{editor, library, plugin};
 use crate::theme::graph::Graph;
 use crate::theme::rotary::{self, Knob};
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
     action, galley, horizontal_meter, paint_text, reduction_bar, reduction_meter, toggle, two_step,
     vertical_meter,
@@ -183,15 +184,13 @@ pub(super) fn header(
     let mut key = None;
     editor::card_title(ui, cx, &title, |ui, cx| {
         if toggle(ui, "Bypass", editable, fx.bypass, Token::Info, None)
-            .on_hover_text("The FX stays in the chain and keeps its latency")
+            .hint("The FX stays in the chain and keeps its latency")
             .clicked()
         {
             cx.set(ParamRef::FxBypass(fx.id), ParamValue::Switch(!fx.bypass));
         }
         if toggle(ui, "Disable", cx.online, fx.disabled, Token::Text, None)
-            .on_hover_text(
-                "Takes the FX out of the DSP: no load, no latency. It keeps its settings",
-            )
+            .hint("Takes the FX out of the DSP: no load, no latency. It keeps its settings")
             .clicked()
         {
             cx.transact(vec![Edit::SetFxDisabled {
@@ -215,7 +214,7 @@ pub(super) fn header(
             })
         });
         let button = action(ui, "Library", editable && slot.is_some(), false)
-            .on_hover_text("Presets of this kind: a click applies one");
+            .hint("Presets of this kind: a click applies one");
         if button.clicked()
             && let Some(slot) = slot
         {
@@ -253,9 +252,8 @@ pub(super) fn header(
         if has_analyser(fx.kind) {
             ui.add_space(gap);
             let on = analyser_on(ui, fx);
-            let switch = toggle(ui, "Analyser", true, on, Token::Text, None).on_hover_text(
-                "The spectrum into this insert (dim) and out of it, behind the curve",
-            );
+            let switch = toggle(ui, "Analyser", true, on, Token::Text, None)
+                .hint("The spectrum into this insert (dim) and out of it, behind the curve");
             if switch.clicked() {
                 ui.data_mut(|data| data.insert_temp(analyser_id(fx.id), !on));
             }
@@ -286,7 +284,7 @@ fn tap_button(ui: &mut Ui, cx: &mut Cx<'_>, fx: &FxInstance, editable: bool) {
         || "Tap tempo: tap two or more times; Sync goes on".to_owned(),
         |bpm| format!("Tap tempo: {bpm:.1} BPM tapped"),
     );
-    let response = toggle(ui, "Tap", editable, counting, Token::Accent, None).on_hover_text(hover);
+    let response = toggle(ui, "Tap", editable, counting, Token::Accent, None).hint(hover);
     if counting {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_secs_f64(TAP_TIMEOUT));
@@ -378,7 +376,7 @@ fn plugin_meters(ui: &mut Ui, cx: &Cx<'_>, fx: &FxInstance) {
             PLUGIN_READING,
         );
         response
-            .on_hover_text(format!("{whole}: {reading}"))
+            .hint(format!("{whole}: {reading}"))
             .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, whole));
         Rect::from_min_size(
             Pos2::new(label.right() + space::S4, rect.center().y - 3.0),
@@ -563,7 +561,7 @@ fn meter_column(ui: &mut Ui, cx: &mut Cx<'_>, controls: &Controls<'_>, rect: Rec
             METER,
         );
         ui.interact(cell, Id::new(("fx-meter", fx.id, name)), Sense::hover())
-            .on_hover_text(hover);
+            .hint(hover);
     };
     let silent = [Peak::default()];
     let input_peaks = if input.is_empty() { &silent[..] } else { input };

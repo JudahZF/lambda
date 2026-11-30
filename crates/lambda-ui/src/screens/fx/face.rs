@@ -50,6 +50,7 @@ use crate::theme::hardware::{
 };
 use crate::theme::knob::{self, Knob};
 use crate::theme::value_box;
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{list_row, picker_at};
 use crate::theme::{LINE, ROW, Role, Token, hit, space};
 
@@ -855,7 +856,7 @@ fn dial_ui(
             Id::new(("fx-face-note", fx.id, desc.id)),
             Sense::hover(),
         )
-        .on_hover_text(format!(
+        .hint(format!(
             "{}: {} stored; this model uses {} (its range is {} to {})",
             desc.name,
             Scale::fx(desc).label(control.value),
@@ -925,7 +926,7 @@ fn button_ui(
     );
     crate::theme::widgets::focus_outline(ui, &response, rect);
     let state = if on { "on" } else { "off" };
-    let response = response.on_hover_text(format!("{}: {state}", desc.name));
+    let response = response.hint(format!("{}: {state}", desc.name));
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Checkbox, controls.editable, on, desc.name)
     });
@@ -956,7 +957,7 @@ fn bypass_ui(ui: &Ui, cx: &mut Cx<'_>, controls: &Controls<'_>, rect: Rect, lit:
         lit,
     );
     crate::theme::widgets::focus_outline(ui, &response, rect);
-    let response = response.on_hover_text("In: the effect acts; out, it is bypassed");
+    let response = response.hint("In: the effect acts; out, it is bypassed");
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Checkbox, controls.editable, on, "In")
     });
@@ -1097,7 +1098,7 @@ fn ratio_buttons(
         );
         crate::theme::widgets::focus_outline(ui, &response, place);
         let spoken = format!("{}: {}", desc.name, Scale::fx(desc).label(*step));
-        let response = response.on_hover_text(&spoken);
+        let response = response.hint(&spoken);
         response.widget_info(|| {
             egui::WidgetInfo::selected(
                 egui::WidgetType::RadioButton,
@@ -1171,7 +1172,7 @@ fn ratio_lamps(
             pitch + 4.0,
         );
         let spoken = format!("{}: {}", desc.name, Scale::fx(desc).label(*ratio));
-        let response = response.on_hover_text(&spoken);
+        let response = response.hint(&spoken);
         response.widget_info(|| {
             egui::WidgetInfo::selected(
                 egui::WidgetType::RadioButton,
@@ -1857,7 +1858,7 @@ pub(super) fn character(ui: &mut Ui, cx: &mut Cx<'_>, controls: &Controls<'_>, r
                 let at = Rect::from_center_size(meter.center(), size);
                 paint_vu(ui, at, db, &vu, "GR");
                 ui.interact(at, Id::new(("fx-face-meter", fx.id)), Sense::hover())
-                    .on_hover_text(format!("Gain reduction: {db:.1} dB"));
+                    .hint(format!("Gain reduction: {db:.1} dB"));
             }
             Meter::Ladder(low, high) => {
                 legend(
@@ -1874,7 +1875,7 @@ pub(super) fn character(ui: &mut Ui, cx: &mut Cx<'_>, controls: &Controls<'_>, r
                 let steps: &[(f32, &str)] = if index == 7 { &LADDER } else { &LADDER[..10] };
                 paint_ladder(ui, ladder, db, steps, (low, high), ink);
                 ui.interact(meter, Id::new(("fx-face-meter", fx.id)), Sense::hover())
-                    .on_hover_text(format!("Gain reduction: {db:.1} dB"));
+                    .hint(format!("Gain reduction: {db:.1} dB"));
             }
         }
     }
@@ -2643,7 +2644,7 @@ fn valve_side(ui: &Ui, cx: &mut Cx<'_>, controls: &Controls<'_>, rect: Rect, fac
         _ => format!("Tube glow {:.0}%: no input", warmth * 100.0),
     };
     ui.interact(tube, id, Sense::hover())
-        .on_hover_text(&words)
+        .hint(&words)
         .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Image, true, &words));
     if let Some(stages) = find("stages") {
         choice_buttons(
@@ -2783,7 +2784,7 @@ fn amp_side(ui: &Ui, cx: &mut Cx<'_>, controls: &Controls<'_>, rect: Rect, face:
         |db| format!("Drive level: {db:.1} dBFS into the amp's stages"),
     );
     ui.interact(leds, Id::new(("fx-face-drive", fx.id)), Sense::hover())
-        .on_hover_text(&words)
+        .hint(&words)
         .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Image, true, &words));
 }
 
@@ -2935,7 +2936,7 @@ fn choice_buttons(
         );
         crate::theme::widgets::focus_outline(ui, &response, place);
         let spoken = format!("{}: {label}", desc.name);
-        let response = response.on_hover_text(&spoken);
+        let response = response.hint(&spoken);
         response.widget_info(|| {
             egui::WidgetInfo::selected(
                 egui::WidgetType::RadioButton,

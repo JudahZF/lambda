@@ -3,6 +3,7 @@
 //! it painted.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use egui::{Event, ImageData, Pos2, RawInput, Rect, Shape, Vec2};
 use lambda_model::{Change, Edit};
@@ -93,7 +94,7 @@ impl Harness {
         );
         harness.app = app
             .with_network(Box::new(FakeNetwork::new()))
-            .with_connector(Box::new(FakeConnector(fake.clone())));
+            .with_connector(Box::new(FakeConnector(fake.clone(), Rc::default())));
         harness
     }
 

@@ -34,9 +34,10 @@ use crate::screens::patch::{
 use crate::screens::plugin::plugin_detail;
 use crate::screens::strip::{rail_colour, width_name};
 use crate::screens::{inserts, signals, softkeys};
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
-    action, list_row, modal, note, number, popover, popover_title, text, text_field, toggle,
-    two_step,
+    action, guard_note, list_row, modal, note, number, popover, popover_title, text, text_field,
+    toggle, two_step,
 };
 use crate::theme::{LINE, ROW, Role, TARGET, Token, radius, space};
 
@@ -228,7 +229,7 @@ fn buttons(
         if action(ui, label, enabled, false).clicked() {
             outcome = commit().map_or(Outcome::Close, Outcome::Commit);
         }
-        if action(ui, "Cancel  Esc", true, false).clicked() {
+        if action(ui, "Cancel", true, false).clicked() {
             outcome = Outcome::Close;
         }
     });
@@ -304,7 +305,7 @@ fn channels_form(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, form: &mut NewChanne
         Token::Text,
         None,
     )
-    .on_hover_text("Patch each channel to the next input that no channel uses")
+    .hint("Patch each channel to the next input that no channel uses")
     .clicked()
     {
         form.patch_inputs = !form.patch_inputs;
@@ -400,7 +401,7 @@ fn bus_form(ui: &mut Ui, cx: &Cx<'_>, show: &Show, form: &mut NewBus) -> Outcome
     if form.preset == BusPreset::Main {
         let switch = |ui: &mut Ui, label: &str, hint: &str, on: &mut bool| {
             if toggle(ui, label, true, *on, Token::Text, None)
-                .on_hover_text(hint)
+                .hint(hint)
                 .clicked()
             {
                 *on = !*on;
@@ -432,7 +433,7 @@ fn bus_form(ui: &mut Ui, cx: &Cx<'_>, show: &Show, form: &mut NewBus) -> Outcome
             for kind in effects {
                 let on = form.effect == Some(kind);
                 if toggle(ui, kind.name(), true, on, Token::Text, None)
-                    .on_hover_text("In insert 1, fully wet; the bus takes its name")
+                    .hint("In insert 1, fully wet; the bus takes its name")
                     .clicked()
                 {
                     form.effect = Some(kind);
@@ -516,7 +517,7 @@ fn fx_picker(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -> Out
     ui.add_space(space::S8);
     ui.horizontal(|ui| {
         if action(ui, "From library…", cx.online, false)
-            .on_hover_text("Add an FX with the settings of a preset")
+            .hint("Add an FX with the settings of a preset")
             .clicked()
         {
             library::open(
@@ -529,7 +530,7 @@ fn fx_picker(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -> Out
             );
             outcome = Outcome::Next(Overlay::AddFromLibrary(slot));
         }
-        if action(ui, "Cancel  Esc", true, false).clicked() {
+        if action(ui, "Cancel", true, false).clicked() {
             outcome = Outcome::Close;
         }
     });
@@ -618,7 +619,7 @@ fn plugin_browser(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -
         }
     }
     ui.add_space(space::S8);
-    if action(ui, "Cancel  Esc", true, false).clicked() {
+    if action(ui, "Cancel", true, false).clicked() {
         outcome = Outcome::Close;
     }
     outcome
@@ -675,7 +676,7 @@ fn mix_picker(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) -> Out
         }
     }
     ui.add_space(space::S8);
-    if action(ui, "Cancel  Esc", true, false).clicked() {
+    if action(ui, "Cancel", true, false).clicked() {
         return Outcome::Close;
     }
     Outcome::Open
@@ -703,7 +704,7 @@ fn source_picker(ui: &mut Ui, show: &Show, bus: BusId) -> Outcome {
         let detail = refusal.clone().unwrap_or_else(|| kind_text(show, from));
         let row = list_row(ui, &label, &detail, false, refusal.is_none());
         if let Some(refusal) = &refusal {
-            row.on_hover_text(refusal);
+            row.hint(refusal);
         } else if row.clicked() {
             outcome = Outcome::Commit(vec![Edit::AddSend {
                 from,
@@ -720,7 +721,7 @@ fn source_picker(ui: &mut Ui, show: &Show, bus: BusId) -> Outcome {
         );
     }
     ui.add_space(space::S8);
-    if action(ui, "Cancel  Esc", true, false).clicked() {
+    if action(ui, "Cancel", true, false).clicked() {
         outcome = Outcome::Close;
     }
     outcome
@@ -749,7 +750,7 @@ fn assign_column(
     );
     let mut outcome = Outcome::Open;
     if toggle(ui, "Fill from here", true, *fill, Token::Accent, None)
-        .on_hover_text(
+        .hint(
             "A pick puts that strip here and the strips after it, in show order, \
              on the columns to the end of the layer",
         )
@@ -828,6 +829,7 @@ fn assign_column(
 /// that another column holds moves here. Under the list: Add column after
 /// (up to [`MAX_MAIN_COLUMNS`]), Remove column (not the last one) and
 /// Automatic (every main bus, then Cue).
+#[allow(clippy::too_many_lines, reason = "one list, then its four actions")]
 fn main_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, column: usize, add: bool) -> Outcome {
     let columns = mixer::main_columns(show);
     let current = (!add).then(|| columns.get(column).copied()).flatten();
@@ -854,9 +856,7 @@ fn main_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, column: usize, add: bo
                 current == Some(MainColumn::Mix),
                 online,
             )
-            .on_hover_text(
-                "The bus of the active mix. While no bus mix is active, the first main bus",
-            );
+            .hint("The bus of the active mix. While no bus mix is active, the first main bus");
             if mixed.clicked() {
                 outcome = pick(MainColumn::Mix);
             }
@@ -916,13 +916,20 @@ fn main_column(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, column: usize, add: bo
             outcome = Outcome::Next(Overlay::MainColumn { column, add: true });
         }
         if !add
-            && action(ui, "Remove column", online && columns.len() > 1, false).clicked()
+            && two_step(
+                ui,
+                &mut cx.view.armed,
+                Armed::RemoveMainColumn(column),
+                "Remove column",
+                "Confirm remove",
+                online && columns.len() > 1,
+            )
             && let Some(edit) = edits::remove_main_column(show, column)
         {
             outcome = Outcome::Commit(vec![edit]);
         }
         if action(ui, "Automatic", online && show.layers.main.is_some(), false)
-            .on_hover_text("Every main bus, then Cue")
+            .hint("Every main bus, then Cue")
             .clicked()
         {
             outcome = Outcome::Commit(vec![Edit::SetMainColumns(None)]);
@@ -1071,7 +1078,7 @@ fn group_settings(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, group: GroupRef) ->
         ) {
             outcome = Outcome::Commit(vec![Edit::RemoveGroup(group)]);
         }
-        if action(ui, "Close  Esc", true, false).clicked() {
+        if action(ui, "Close", true, false).clicked() {
             outcome = Outcome::Close;
         }
     });
@@ -1204,7 +1211,7 @@ fn strip_settings(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) ->
     }
     if let StripRef::Channel(channel) = strip
         && action(ui, "Save inserts as template…", online, false)
-            .on_hover_text("A template that new channels can start from")
+            .hint("A template that new channels can start from")
             .clicked()
     {
         outcome = Outcome::Next(Overlay::SaveTemplate(channel, view.name().to_owned()));
@@ -1216,7 +1223,7 @@ fn strip_settings(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) ->
     ui.add_space(space::S8);
     ui.horizontal(|ui| {
         if action(ui, "Name strips…", online, false)
-            .on_hover_text("Name this strip and the next ones with a prefix and a number")
+            .hint("Name this strip and the next ones with a prefix and a number")
             .clicked()
         {
             outcome = Outcome::Next(Overlay::NameStrips(edits::NameStrips::new(show, strip)));
@@ -1224,7 +1231,7 @@ fn strip_settings(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, strip: StripRef) ->
         if action(ui, "Remove…", online, false).clicked() {
             outcome = Outcome::Next(Overlay::RemoveStrip(strip));
         }
-        if action(ui, "Close  Esc", true, false).clicked() {
+        if action(ui, "Close", true, false).clicked() {
             outcome = Outcome::Close;
         }
     });
@@ -1237,10 +1244,10 @@ fn library_row(ui: &mut Ui, cx: &mut Cx<'_>, strip: StripRef, name: &str) -> boo
     let online = cx.online;
     ui.horizontal(|ui| {
         let open = action(ui, "Library…", online, false)
-            .on_hover_text("Recall a strip preset")
+            .hint("Recall a strip preset")
             .clicked();
         let save = action(ui, "Save strip as preset…", online, false)
-            .on_hover_text("Store this strip's processing in the engine's library")
+            .hint("Store this strip's processing in the engine's library")
             .clicked();
         if open || save {
             let name = save.then(|| name.to_owned());
@@ -1412,7 +1419,7 @@ fn remove(ui: &mut Ui, show: &Show, strip: StripRef) -> Outcome {
         if action(ui, "Remove", true, false).clicked() {
             outcome = Outcome::Commit(vec![remove_strip(strip)]);
         }
-        if action(ui, "Cancel  Esc", true, false).clicked() {
+        if action(ui, "Cancel", true, false).clicked() {
             outcome = Outcome::Close;
         }
     });
@@ -1432,7 +1439,7 @@ fn reasons(ui: &mut Ui, cx: &Cx<'_>) -> Outcome {
         ui.add_space(space::S4);
     }
     ui.add_space(space::S4);
-    if action(ui, "Close  Esc", true, false).clicked() {
+    if action(ui, "Close", true, false).clicked() {
         Outcome::Close
     } else {
         Outcome::Open
@@ -1483,25 +1490,36 @@ pub fn pairing(
             );
         }
         ui.add_space(space::S8);
+        // Reset pairing takes two taps. The modal has no view state: the
+        // arm is in egui's memory.
+        let key = Id::new("pairing-reset");
+        let mut armed = ui
+            .data(|data| data.get_temp::<bool>(key))
+            .unwrap_or(false)
+            .then_some(());
         let answer = ui
             .horizontal(|ui| {
-                let dismiss = action(ui, "Dismiss  Esc", true, false);
-                let reset = action(ui, "Reset pairing", true, false).on_hover_text(
-                    "Cancel this code and clear the wrong-code lock. \
-                 The next request gets a new code. Paired clients stay paired.",
-                );
+                let dismiss = action(ui, "Dismiss", true, false);
+                let reset = two_step(ui, &mut armed, (), "Reset pairing", "Confirm reset", true);
                 if ui.ctx().memory(egui::Memory::focused).is_none() {
                     dismiss.request_focus();
                 }
                 if dismiss.clicked() {
                     Some(PairingAction::Dismiss)
-                } else if reset.clicked() {
+                } else if reset {
                     Some(PairingAction::Reset)
                 } else {
                     None
                 }
             })
             .inner;
+        guard_note(
+            ui,
+            "Reset pairing cancels this code and clears the wrong-code lock. The next request \
+             gets a new code. Paired clients stay paired.",
+            armed.is_some(),
+        );
+        ui.data_mut(|data| data.insert_temp(key, armed.is_some() && answer.is_none()));
         picked.map(PairingAction::Access).or(answer)
     });
     if escape {
@@ -1517,7 +1535,7 @@ const LIST_HEIGHT: f32 = ROW * 10.0;
 /// Cancel at the foot of a picker.
 fn cancel(ui: &mut Ui, outcome: Outcome) -> Outcome {
     ui.add_space(space::S8);
-    if action(ui, "Cancel  Esc", true, false).clicked() {
+    if action(ui, "Cancel", true, false).clicked() {
         Outcome::Close
     } else {
         outcome

@@ -31,6 +31,7 @@ use super::{Controls, SHORT_CHOICE, control_name, select_part, value_of};
 use crate::app::Cx;
 use crate::scale::Scale;
 use crate::theme::value_box::{self, ValueBox};
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
     choice, focus_outline, galley, list_row, paint_text, picker_at, toggle_at, toggle_width,
 };
@@ -718,7 +719,7 @@ fn switch_ui(
     // Named after the parameter for screen readers, not its words.
     let state = if lit { "in" } else { "out" };
     let switch = toggle_at(ui, rect, id, words, controls.editable, lit, Token::Success)
-        .on_hover_text(format!("{}: the band is {state}", desc.name));
+        .hint(format!("{}: the band is {state}", desc.name));
     switch.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Checkbox, controls.editable, on, desc.name)
     });
@@ -804,7 +805,7 @@ fn change_bar(ui: &Ui, cx: &Cx<'_>, fx: &FxInstance, meter: u16, rect: Rect, col
         Id::new(("fx-block-change", fx.id, meter)),
         Sense::hover(),
     )
-    .on_hover_text("Gain change now, in dB: a cut is down or left, a boost up or right");
+    .hint("Gain change now, in dB: a cut is down or left, a boost up or right");
 }
 
 /// The controls of `block` in `rect`: the choices and switches across,
@@ -872,8 +873,8 @@ fn cells_ui(
                 let current = labels.get(index).copied().unwrap_or_default();
                 let token = if acting { Token::Text } else { Token::Dim };
                 let id = Id::new(("fx-block-picker", fx.id, desc.id));
-                let field = picker_at(ui, place, id, current, token, controls.editable)
-                    .on_hover_text(desc.name);
+                let field =
+                    picker_at(ui, place, id, current, token, controls.editable).hint(desc.name);
                 let mut picked = None;
                 if controls.editable {
                     egui::Popup::menu(&field).show(|ui| {
@@ -937,9 +938,9 @@ fn cells_ui(
                     );
                 }
                 let switch = if acting {
-                    switch.on_hover_text(desc.name)
+                    switch.hint(desc.name)
                 } else {
-                    switch.on_hover_text(format!(
+                    switch.hint(format!(
                         "{}: off now; it acts when its mode uses it",
                         desc.name
                     ))
@@ -1113,7 +1114,7 @@ fn icons(
         }
         focus_outline(ui, &response, place);
         let spoken = format!("{}: {label}", desc.name);
-        let response = response.on_hover_text(&spoken);
+        let response = response.hint(&spoken);
         response.widget_info(|| {
             egui::WidgetInfo::selected(
                 egui::WidgetType::RadioButton,
@@ -1173,7 +1174,7 @@ fn shape_step(
     }
     focus_outline(ui, &response, rect);
     let spoken = format!("{}: {label}", desc.name);
-    let response = response.on_hover_text(format!("{spoken} (a click steps to the next)"));
+    let response = response.hint(format!("{spoken} (a click steps to the next)"));
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, controls.editable, &spoken)
     });

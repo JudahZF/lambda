@@ -30,6 +30,7 @@ use crate::app::{Armed, Cx};
 use crate::edits::{can_send, set_send_levels};
 use crate::scale::{Scale, fader_label};
 use crate::screens::strip::find_send;
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
     ChipTone, action, card, chip, hatched_rect, inline_slider, note, paint_state, paint_text,
     section, segmented, text, toggle, two_step,
@@ -461,7 +462,7 @@ fn silence_line(ui: &Ui, cx: &Cx<'_>, show: &Show, rect: Rect) {
         Id::new("routing-silence"),
         Sense::hover(),
     )
-    .on_hover_text(
+    .hint(
         "This reads the show only: it cannot hear the signal level, and it does not know \
          whether the engine admitted the show.",
     );
@@ -973,7 +974,7 @@ fn outputs(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     section(ui, "Outputs");
     let sources = super::patch::matrix::output_sources(show);
     if action(ui, "Change in the Patch matrix", true, false)
-        .on_hover_text("The outputs change on the Patch matrix")
+        .hint("The outputs change on the Patch matrix")
         .clicked()
     {
         cx.view.patch.mode = PatchMode::Matrix;

@@ -42,6 +42,7 @@ use crate::screens::mixer::{self, Place, Slot};
 use crate::screens::strip::{
     MixRole, NARROW, find_send, mute_cause_words, peaks, rail_colour, rejected, verb_target,
 };
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
     ChipTone, chip_at, chip_width, dashed_rect, dot, drop_target, galley, horizontal_meter,
     paint_text, toggle_at,
@@ -215,7 +216,7 @@ fn layer_cell(ui: &Ui, cx: &mut Cx<'_>, show: &Show, rect: Rect) {
         );
         let hint = if left { "Previous layer" } else { "Next layer" };
         response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, hint));
-        if response.on_hover_text(hint).clicked() {
+        if response.hint(hint).clicked() {
             mixer::step_layer(show, cx.view, !left);
         }
     }
@@ -363,7 +364,7 @@ fn assign_target(
     } else {
         "Pick the strip of this column"
     };
-    if response.on_hover_text(hint).clicked() {
+    if response.hint(hint).clicked() {
         cx.view.overlay = Some((
             Overlay::AssignColumn {
                 column: index,
@@ -388,7 +389,7 @@ fn main_target(ui: &Ui, cx: &mut Cx<'_>, show: &Show, place: Place, rect: Rect) 
     dashed_rect(ui, rect.expand(space::S2), Token::Accent, radius::TILE);
     let response = ui.interact(rect, Id::new(("main-assign", column)), Sense::click());
     if response
-        .on_hover_text("Pick this main section column: a strip, Cue or Mixed bus")
+        .hint("Pick this main section column: a strip, Cue or Mixed bus")
         .clicked()
     {
         cx.view.overlay = Some((
@@ -539,9 +540,7 @@ fn mix_button(
         Target::Sends(strip),
         &response,
         radius::CONTROL,
-    ) && response
-        .on_hover_text("Make this strip the active mix")
-        .clicked()
+    ) && response.hint("Make this strip the active mix").clicked()
     {
         cx.view.toggle_mix(strip);
     }
@@ -609,7 +608,7 @@ fn group_tile(
             mixing,
             Token::Accent,
         )
-        .on_hover_text("Show and set the members on the strip columns")
+        .hint("Show and set the members on the strip columns")
         .clicked()
         {
             cx.view.toggle_group_mix(group);

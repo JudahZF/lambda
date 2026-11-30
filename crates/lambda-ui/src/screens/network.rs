@@ -9,11 +9,11 @@ use std::num::NonZeroU16;
 
 use egui::Ui;
 
-use crate::app::Cx;
+use crate::app::{Armed, Cx};
 use crate::network::{
     Direction, EndpointKey, NetChannel, NetworkLink, NetworkState, RouteOp, RouteRequest, RouteRun,
 };
-use crate::theme::widgets::{action, cell, list_row, note, number, section, text};
+use crate::theme::widgets::{action, cell, list_row, note, number, section, text, two_step};
 use crate::theme::{ROW, Role, Token, space};
 
 /// The width of each column.
@@ -238,7 +238,14 @@ fn routes(
                 Way::From => format!("{lambda}  to  {other}"),
             };
             cell(ui, &text, COLUMN - 72.0, Role::Body, Token::Text);
-            if action(ui, "Remove", !state.busy, false).clicked() {
+            if two_step(
+                ui,
+                &mut cx.view.armed,
+                Armed::RemoveRoute(text.clone()),
+                "Remove",
+                "Confirm remove",
+                !state.busy,
+            ) {
                 let request = match way {
                     Way::Into => RouteRequest::Into {
                         source,

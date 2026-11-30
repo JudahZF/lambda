@@ -1091,7 +1091,7 @@ fn a_long_popover_scrolls_inside_the_window() {
     let shown = |text: &str| {
         (painted.iter()).any(|line| line.text == text && line.shown && line.rect.bottom() <= 800.0)
     };
-    assert!(shown("Close  Esc"), "Close is in reach");
+    assert!(shown("Close"), "Close is in reach");
     assert!(shown("Input solo overrides bus solo"));
 }
 

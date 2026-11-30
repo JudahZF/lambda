@@ -41,6 +41,7 @@ use crate::screens::strip::{
     Bound, FADER_SHARE, FaderLook, NARROW, STRIP_WIDTH, SoloKey, StripView, column, fader,
     fader_move, group_column, level_reading, move_fader, rail_colour,
 };
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
     ChipTone, card, chip_at, chip_width, dashed_rect, galley, list_row, paint_state, paint_text,
     segmented_at, toggle_at,
@@ -781,7 +782,7 @@ fn no_sound(ui: &Ui, cx: &mut Cx<'_>, show: &Show, strips: Rect) -> Rect {
         .right()
     } else {
         ui.interact(state, Id::new("no-sound-line"), Sense::hover())
-            .on_hover_text(line);
+            .hint(line);
         state.right()
     };
     let button = Rect::from_min_size(
@@ -832,7 +833,7 @@ fn add_menu(ui: &Ui, cx: &mut Cx<'_>, show: &Show, rect: Rect) {
         false,
         Token::Text,
     )
-    .on_hover_text("Add a bus, a DCA or a mute group");
+    .hint("Add a bus, a DCA or a mute group");
     let mut pick = None;
     egui::Popup::menu(&response).show(|ui| {
         ui.set_min_width(160.0);
@@ -1007,9 +1008,7 @@ fn rail(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, layout: &Layout) {
                 title_rect.width(),
             );
             if show.layers.layers.is_empty() {
-                title.on_hover_text(
-                    "Automatic layers: the first change makes them this show's own.",
-                );
+                title.hint("Automatic layers: the first change makes them this show's own.");
             }
             // A spill is not a layer: no layer is lit, and a click on one
             // ends the spill and shows that layer.
@@ -1079,7 +1078,7 @@ fn rail_pager(ui: &Ui, cx: &mut Cx<'_>, layout: &Layout, bottom: f32, inner: Rec
             false,
             Token::Text,
         )
-        .on_hover_text(hint)
+        .hint(hint)
         .clicked()
         {
             cx.view.page = if forward {
@@ -1108,7 +1107,7 @@ fn rail_pager(ui: &Ui, cx: &mut Cx<'_>, layout: &Layout, bottom: f32, inner: Rec
         label.width(),
     );
     ui.interact(label, Id::new("mixer-page-words"), Sense::hover())
-        .on_hover_text(format!(
+        .hint(format!(
             "Columns {}–{} of {count}",
             first + 1,
             first + shown
@@ -1136,7 +1135,7 @@ fn rail_foot(ui: &Ui, cx: &mut Cx<'_>, show: &Show, rail: Rect, foot: Rect) {
             false,
             Token::Text,
         )
-        .on_hover_text("Move or remove this layer");
+        .hint("Move or remove this layer");
         if response.clicked() {
             cx.view.overlay = Some((
                 Overlay::LayerSettings,
@@ -1168,7 +1167,7 @@ fn rail_foot(ui: &Ui, cx: &mut Cx<'_>, show: &Show, rail: Rect, foot: Rect) {
         edit,
         Token::Accent,
     )
-    .on_hover_text("Edit layers: a click on a column picks its strip")
+    .hint("Edit layers: a click on a column picks its strip")
     .clicked()
     {
         cx.view.layer_edit = !edit;
@@ -1210,8 +1209,7 @@ fn size_step(ui: &Ui, cx: &mut Cx<'_>, show: &Show, rect: Rect) {
         next.get()
     );
     let id = Id::new("layer-size");
-    let response =
-        toggle_at(ui, rect, id, &label, cx.online, false, Token::Text).on_hover_text(hint);
+    let response = toggle_at(ui, rect, id, &label, cx.online, false, Token::Text).hint(hint);
     if response.clicked() {
         set_layer_size(cx, show, next);
     }
@@ -1459,9 +1457,7 @@ fn cue_choice(ui: &Ui, cx: &mut Cx<'_>, inner: Rect) -> Rect {
             picked,
             Token::Info,
         )
-        .on_hover_text(
-            "The cue bus of this screen: its Solo keys, clear solo, meter and talkback dim",
-        );
+        .hint("The cue bus of this screen: its Solo keys, clear solo, meter and talkback dim");
         if response.clicked() {
             cx.view.cue = cue;
         }
@@ -1575,9 +1571,7 @@ fn monitor_controls(
         false,
         Token::Text,
     )
-    .on_hover_text(
-        "Dim level, PFL trim, output delay, external input, solo in place, input priority",
-    );
+    .hint("Dim level, PFL trim, output delay, external input, solo in place, input priority");
     if response.clicked() {
         cx.view.overlay = Some((Overlay::Monitor, levels.left_bottom()));
     }

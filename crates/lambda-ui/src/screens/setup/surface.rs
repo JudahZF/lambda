@@ -18,8 +18,11 @@ use lambda_protocol::{
 
 use super::COLUMN;
 use super::host::{Group, outcome, send};
-use crate::app::Cx;
-use crate::theme::widgets::{action, list_row, note, section, state, text, toggle};
+use crate::app::{Armed, Cx};
+use crate::theme::widgets::Hint as _;
+use crate::theme::widgets::{
+    action, guard_note, list_row, note, section, state, text, toggle, two_step,
+};
 use crate::theme::{Role, Token, space};
 
 /// The surface that the operator edits, while it differs from the host's.
@@ -129,7 +132,16 @@ pub(super) fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
             Token::Dim,
         );
     }
-    let change = units(ui, online, &draft, saved.as_ref(), &report, view.editing);
+    let editing = view.editing;
+    let change = units(
+        ui,
+        (online, &mut cx.view.armed),
+        &draft,
+        saved.as_ref(),
+        &report,
+        editing,
+    );
+    let view = &mut cx.view.setup.surface;
     ui.add_space(space::S8);
     unit_ports(ui, online, &settings, &mut draft, view.editing);
     ui.add_space(space::S8);
@@ -171,11 +183,24 @@ pub(super) fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
         if action(ui, "Cancel", pending, false).clicked() {
             cx.view.setup.surface = SurfaceView::default();
         }
-        if action(ui, "Remove surface", online && saved.is_some(), false).clicked() {
-            send(cx, Group::Surface, vec![HostChange::Surface(None)]);
-            cx.view.setup.surface = SurfaceView::default();
-        }
     });
+    let armed = cx.view.armed == Some(Armed::RemoveSurface);
+    if two_step(
+        ui,
+        &mut cx.view.armed,
+        Armed::RemoveSurface,
+        "Remove surface",
+        "Confirm remove",
+        online && saved.is_some(),
+    ) {
+        send(cx, Group::Surface, vec![HostChange::Surface(None)]);
+        cx.view.setup.surface = SurfaceView::default();
+    }
+    guard_note(
+        ui,
+        "The faders, keys and lamps of the surface stop. The show does not change.",
+        armed,
+    );
     if pending && complete.is_none() {
         note(ui, "Pick an input and an output for each unit.", Token::Dim);
     }
@@ -194,7 +219,7 @@ pub(super) fn show(ui: &mut Ui, cx: &mut Cx<'_>) {
 /// extender". Gives the change that a click asks for.
 fn units(
     ui: &mut Ui,
-    online: bool,
+    (online, armed): (bool, &mut Option<Armed>),
     draft: &Draft,
     saved: Option<&SurfaceSettings>,
     report: &[SurfaceState],
@@ -245,7 +270,16 @@ fn units(
             if action(ui, "Move right", online && index + 1 < count, false).clicked() {
                 change = Some(Change::Swap(index));
             }
-            if unit.extender && action(ui, "Remove", online, false).clicked() {
+            if unit.extender
+                && two_step(
+                    ui,
+                    armed,
+                    Armed::RemoveExtender(index),
+                    "Remove",
+                    "Confirm remove",
+                    online,
+                )
+            {
                 change = Some(Change::Remove(index));
             }
         });
@@ -254,7 +288,7 @@ fn units(
     let extenders = draft.units.iter().filter(|unit| unit.extender).count();
     let more = online && extenders < MAX_EXTENDERS;
     if action(ui, "Add extender", more, false)
-        .on_hover_text("A Mackie Control XT: 8 more strips, at the right")
+        .hint("A Mackie Control XT: 8 more strips, at the right")
         .clicked()
     {
         change = Some(Change::Add);

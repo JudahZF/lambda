@@ -18,6 +18,7 @@ use lambda_protocol::{Access, ClientsRequest, HostRequest, PairedClient, PairedI
 use super::host::{Group, outcome, send_request};
 use crate::app::{Command, Cx};
 use crate::screens::access::{pick_access, refused, words};
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{action, note, section, text, two_step};
 use crate::theme::{Role, Token, space};
 
@@ -85,8 +86,8 @@ pub(super) fn list(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         "Show remote clients"
     };
     if action(ui, label, denied.is_none(), false)
-        .on_hover_text("The clients paired with this engine and what each may change")
-        .on_disabled_hover_text(denied.as_deref().unwrap_or_default())
+        .hint("The clients paired with this engine and what each may change")
+        .why(denied.as_deref().unwrap_or_default())
         .clicked()
     {
         view.open = !view.open;
@@ -175,7 +176,7 @@ fn row(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, client: &PairedClient) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S8;
         if action(ui, "Change…", cx.online, editing)
-            .on_hover_text("Pick another access for this client")
+            .hint("Pick another access for this client")
             .clicked()
         {
             view.editing = (!editing).then_some(client.id);
@@ -183,8 +184,8 @@ fn row(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, client: &PairedClient) {
         let changed = pick != client.access;
         if editing
             && action(ui, "Apply", cx.online && changed, false)
-                .on_hover_text("Its sessions close; it connects again with the new access")
-                .on_disabled_hover_text("Pick another access first")
+                .hint("Its sessions close; it connects again with the new access")
+                .why("Pick another access first")
                 .clicked()
         {
             request = Some(ClientsRequest::SetAccess {
@@ -215,7 +216,7 @@ fn offer(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
     let view = &mut cx.view.setup.remote;
     let access = view.pick.clone();
     if action(ui, "New code", cx.online, false)
-        .on_hover_text("A pairing code for a new client with the access picked")
+        .hint("A pairing code for a new client with the access picked")
         .clicked()
     {
         view.offered = Some(ms(cx.now));

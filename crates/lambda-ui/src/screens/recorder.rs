@@ -19,6 +19,7 @@ use lambda_protocol::{
 use crate::app::{self, Command, Cx, Screen};
 use crate::meters::Peak;
 use crate::screens::patch::{io_label, source_format, source_name};
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
     action, galley, note, paint_state, paint_text, section, state, text, toggle, two_step,
     vertical_meter,
@@ -123,7 +124,7 @@ pub fn mark(left: &mut Ui, cx: &mut Cx<'_>, short: bool) {
         width,
     );
     if response
-        .on_hover_text("A recording runs. Open the Recorder")
+        .hint("A recording runs. Open the Recorder")
         .clicked()
     {
         cx.view.screen = Screen::Recorder;

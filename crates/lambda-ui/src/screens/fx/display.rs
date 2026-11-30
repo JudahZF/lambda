@@ -40,6 +40,7 @@ use super::{Controls, drag_set, highest, keep_graph, modifiers, reset, value_of}
 use crate::app::Cx;
 use crate::scale::Scale;
 use crate::theme::graph::{Axis, Graph, HANDLE, HandleLook, handle_area, paint_handle};
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{paint_text, toggle_at};
 use crate::theme::{LINE, ROW, Role, Token, radius, space};
 
@@ -164,9 +165,7 @@ impl View<'_> {
     /// its handles so they keep the pointer.
     fn describe(&self, ui: &Ui, description: &str) {
         let id = Id::new(("fx-display", self.controls.fx.id));
-        let response = ui
-            .interact(self.rect, id, Sense::hover())
-            .on_hover_text(description);
+        let response = ui.interact(self.rect, id, Sense::hover()).hint(description);
         response.widget_info(|| WidgetInfo::labeled(WidgetType::Image, true, description));
     }
 
@@ -252,7 +251,7 @@ impl View<'_> {
                 Id::new(("fx-display-handle", self.controls.fx.id, desc.id)),
                 sense,
             )
-            .on_hover_text(desc.name);
+            .hint(desc.name);
         let look = if editable {
             HandleLook::On
         } else {
@@ -1185,7 +1184,7 @@ impl View<'_> {
                 on,
                 Token::Accent,
             )
-            .on_hover_text(format!("Speed: {label}"));
+            .hint(format!("Speed: {label}"));
             if response.clicked() && !on {
                 #[allow(clippy::cast_precision_loss, reason = "a choice index")]
                 let value = index as f32;

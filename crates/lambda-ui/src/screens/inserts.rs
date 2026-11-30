@@ -27,6 +27,7 @@ use crate::edits::{
 };
 use crate::mirror::Notice;
 use crate::screens::notice::object_name;
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{ButtonKind, button, drop_target, list_row, note, popover_title, text};
 use crate::theme::{Role, Token, space};
 
@@ -241,7 +242,7 @@ fn compensation_row(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, fx: &FxInstance) 
     }
     let mark = if fx.uncompensated { "" } else { "✓" };
     if list_row(ui, "Latency compensation", mark, false, cx.online)
-        .on_hover_text("On: the other paths wait for this FX, so every sum stays aligned")
+        .hint("On: the other paths wait for this FX, so every sum stays aligned")
         .clicked()
     {
         cx.transact(vec![Edit::SetFxUncompensated {
@@ -342,7 +343,7 @@ pub fn menu(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, slot: InsertSlot) -> Opti
     let safe = fx_safe(&show.safes, id);
     let mark = if safe { "✓" } else { "" };
     if list_row(ui, "Recall safe", mark, false, online)
-        .on_hover_text("No scene recall changes this FX")
+        .hint("No scene recall changes this FX")
         .clicked()
     {
         let safes = with_fx_safe(&show.safes, id, !safe);
@@ -427,9 +428,8 @@ fn editor_rows(
     } else {
         ""
     };
-    let row = list_row(ui, "Parameters", mark, false, true).on_hover_text(
-        "The card shows the parameters, the latency and the costs in place of the editor",
-    );
+    let row = list_row(ui, "Parameters", mark, false, true)
+        .hint("The card shows the parameters, the latency and the costs in place of the editor");
     if row.clicked() {
         cx.view.plugins.parameters = !cx.view.plugins.parameters;
     }

@@ -19,6 +19,7 @@ use crate::app::{Cx, HostNotice, NoticeAction, NoticeLevel, Overlay};
 use crate::connect::ConnectError;
 use crate::mirror::{Notice, Rejection};
 use crate::screens::mixer;
+use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{action, dim_action, paint_text};
 use crate::theme::{HAIRLINE, LINE, Role, Token, radius, space};
 
@@ -1430,7 +1431,7 @@ fn line(
         .galley(message_rect.min, galley, Token::Text.color());
     if elided {
         ui.interact(message_rect, ui.id().with("message"), Sense::hover())
-            .on_hover_text(message);
+            .hint(message);
     }
 }
 
@@ -1461,7 +1462,7 @@ pub fn fault_line(
     let mut other = None;
     line(ui, text.title, token, &text.line, |actions| {
         other = more(actions, others);
-        dismissed = action(actions, "Dismiss  Esc", true, false).clicked();
+        dismissed = action(actions, "Dismiss", true, false).clicked();
         if text.has_more() {
             let label = match text.details.len() - 1 {
                 0 => "Details".to_owned(),
@@ -1564,7 +1565,7 @@ pub fn compact_line(
             if hideable
                 && notice.level == NoticeLevel::Warn
                 && action(actions, "Hide", true, false)
-                    .on_hover_text("Put this warning away until its words change")
+                    .hint("Put this warning away until its words change")
                     .clicked()
             {
                 done = Some(Compact::Hide(key(notice)));
