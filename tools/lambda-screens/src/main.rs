@@ -978,6 +978,22 @@ const SHOTS: &[Shot] = &[
         }
         true
     }),
+    // No banner: the most fader travel of a 1080p screen.
+    ("mixer-no-banner", |rig| {
+        rig.host.notices.clear();
+        rig.open(Screen::Mixer);
+        true
+    }),
+    // The processing block in its other states: Rack Tom with no EQ (its
+    // Gate stays), Snare Bot with four inserts (`+2`), Kick In's Gate
+    // bypassed and Snare Top's Compressor disabled. The Solo keys send
+    // AFL, while Hi-hat is soloed PFL.
+    ("mixer-inserts", |rig| {
+        inserts(rig);
+        rig.app.view_mut().solo_key = lambda_ui::screens::strip::SoloKey::Afl;
+        rig.open(Screen::Mixer);
+        true
+    }),
     ("mixer-unprotected", |rig| {
         rig.fake.send_host(fixture::unprotected_report());
         rig.open(Screen::Mixer);
@@ -1191,6 +1207,52 @@ fn warnings(rig: &mut Rig) {
     rig.open(Screen::Mixer);
 }
 
+/// Changes the inserts of the screens show for `mixer-inserts`: Rack Tom
+/// loses its EQ, Snare Bot gets a Gate, a Compressor and a Delay, Kick
+/// In's Gate is bypassed and Snare Top's Compressor is disabled.
+fn inserts(rig: &mut Rig) {
+    use lambda_model::{Change, Edit, FxInstance, ParamRef, ParamSet, ParamValue};
+    let show = rig.fake.show();
+    let channel = |name: &str| show.channels.iter().find(|channel| channel.name == name);
+    let fx_of = |name: &str, kind: FxKind| {
+        let channel = channel(name)?;
+        (channel.inserts.iter().flatten())
+            .find(|id| show.fx(**id).is_ok_and(|fx| fx.kind == kind))
+            .copied()
+    };
+    let mut edits = Vec::new();
+    if let Some(eq) = fx_of("Rack Tom", FxKind::Eq4) {
+        edits.push(Edit::RemoveFx(eq));
+    }
+    if let Some(snare) = channel("Snare Bot") {
+        let kinds = [FxKind::Gate, FxKind::Compressor, FxKind::Delay];
+        for (n, (kind, index)) in (0u128..).zip(kinds.into_iter().zip(1u8..)) {
+            let id = lambda_model::FxId(uuid::Uuid::from_u128(0xF00 + n));
+            edits.push(Edit::CreateFx {
+                fx: FxInstance::new(id, kind, snare.width),
+                slot: InsertSlot {
+                    strip: StripRef::Channel(snare.id),
+                    index,
+                },
+            });
+        }
+    }
+    if let Some(comp) = fx_of("Snare Top", FxKind::Compressor) {
+        edits.push(Edit::SetFxDisabled {
+            fx: comp,
+            disabled: true,
+        });
+    }
+    rig.fake.commit(Change::Edits(edits));
+    if let Some(gate) = fx_of("Kick In", FxKind::Gate) {
+        rig.fake.commit(Change::Sets(vec![ParamSet {
+            target: ParamRef::FxBypass(gate),
+            value: ParamValue::Switch(true),
+            ramp: None,
+        }]));
+    }
+}
+
 /// `section` of Setup, scrolled down by `page` window heights. Clients
 /// opens the remote clients.
 fn setup_page(rig: &mut Rig, section: Section, page: u8) -> bool {
@@ -1239,6 +1301,18 @@ fn main() {
             match rig.save(&path) {
                 Ok(()) => println!("{}", path.display()),
                 Err(error) => eprintln!("cannot write {}: {error}", path.display()),
+            }
+            // The fader travel of the first column of a mixer picture.
+            if name.starts_with("mixer") {
+                rig.ctx.enable_accesskit();
+                rig.frames(1);
+                if let Some(fader) = rig
+                    .faders
+                    .iter()
+                    .min_by(|a, b| a.left().total_cmp(&b.left()))
+                {
+                    println!("  fader travel {} px", fader.height());
+                }
             }
         }
     }
@@ -1311,9 +1385,9 @@ mod tests {
             let before = rig.faders.clone();
             rig.frames(3);
             assert_eq!(before, rig.faders, "{place}: the layout holds");
-            // Out of a mix nothing folds: the input meter (`in`) shows.
+            // Out of a mix nothing folds: the processing block shows.
             if !mix {
-                assert!(rig.find("in").is_some(), "{place}: nothing folds");
+                assert!(rig.find("+ FX").is_some(), "{place}: nothing folds");
             }
             // The rightmost fader is the cue column's level, not a strip's.
             let cue = (rig.faders.iter().map(egui::Rect::left)).fold(f32::MIN, f32::max);
@@ -1330,15 +1404,17 @@ mod tests {
         assert!(found.is_empty(), "{}", found.join("\n"));
     }
 
-    /// On a 1080p screen at 100 % and 85 %, no input chip of the show
+    /// On a 1080p screen at 100 % and 85 %, no source row of the show
     /// (ganged strips on source B among them) reads only "…"; at 100 % both
-    /// ganged strips (6 and 7, gang
-    /// "Toms", on source B) keep their gang mark and say B.
+    /// ganged strips (6 and 7, gang "Toms", on source B) keep their gang
+    /// mark and say B.
     #[test]
     fn no_input_chip_reads_only_an_ellipsis() {
         for variant in &VARIANTS {
             let mut rig = Rig::new(variant);
             warnings(&mut rig);
+            // Out of the mix: a mix folds the source rows.
+            rig.app.view_mut().mix = None;
             rig.frames(2);
             assert!(
                 rig.find("…").is_none(),
@@ -1346,7 +1422,7 @@ mod tests {
                 variant.name
             );
             if variant.name == "1080p-100" {
-                // The gang mark is in the chip row, over the first Mute.
+                // The gang mark is in the head, over the first Mute.
                 let mute = rig.find("Mute").map_or(0.0, |at| at.y);
                 let row = |rect: &Rect| rect.center().y < mute;
                 let marks: Vec<Rect> = (rig.texts.iter())
@@ -1359,12 +1435,13 @@ mod tests {
                     "{}: every ganged strip has its mark",
                     variant.name
                 );
-                // Both are on source B and say it in their chip row.
+                // Both are on source B and say it in their source row, in
+                // the column of their mark.
                 for mark in &marks {
                     let says_b = (rig.texts.iter()).any(|(text, rect)| {
                         row(rect)
-                            && rect.right() < mark.left()
-                            && rect.left() > mark.left() - 80.0
+                            && rect.right() < mark.right()
+                            && rect.left() > mark.right() - 120.0
                             && text.ends_with('B')
                     });
                     assert!(says_b, "{}: the strip at {mark:?} says B", variant.name);
