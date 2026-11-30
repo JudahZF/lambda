@@ -10,7 +10,9 @@ keys, the keyboard map, typed values (§3.2, §3.3) and the DCA spill (§4.3)
 overview (§6a) 10 November 2026; the insert menu, the IN button and the
 drag of an FX (§5.3) 10 November 2026; the mixer bank (§4: the column
 head, the source row, the processing block, the Solo key) and the scene
-block of the soft key bar (§3.2) 30 November 2026. It
+block of the soft key bar (§3.2) 30 November 2026; settings safety (§2.2:
+two steps, result lines, reasons on a press), the Setup rail, sub-tabs
+and cards (§6) and the Screen panel (§3) 30 November 2026. It
 replaces the Quanta Bench style (one monospace face, hairline columns,
 inverted selection). The style is
 Superposition's (`../superposition/docs/ui-design.md`), after T3 Code's
@@ -112,9 +114,14 @@ gets the same layouts; the rules below for narrower windows (from
   sit at the rail's foot, not over the columns; and under a window
   height of 900 px the soft key bar folds to a "Soft keys" switch in the
   top bar (§3.2). A 1920 × 1080 window at 100 % or 85 % keeps the bar.
-- A popover stays 12 px inside the window and is as tall as the window
-  lets it be; its contents scroll when they are taller than that, from
+- A popover stays 12 px inside the window, and above the soft key bar
+  and the name bar while that leaves it 480 px; it is as tall as that
+  room lets it be, and its contents scroll when they are taller, from
   the frame after the one that found them too tall (`widgets::popover`).
+  A list in a popover takes a share of that room
+  (`widgets::popover_room`: the soft key editor's key list and target
+  lists); a list on a Setup page takes the free height of the page
+  (`widgets::free_height`: the MIDI targets of a new binding).
   A long list in a popover (the Monitor popover's 40 solo-safe switches)
   is a sub-list that scrolls, with the important switches above it.
 - A list row keeps its label whole: when the label and its detail do not
@@ -147,14 +154,15 @@ gets the same layouts; the rules below for narrower windows (from
 - A banner is two lines high and its message wraps to two lines, so it
   is not cut.
 
-The display scale (`DisplayScale`, Setup, Clients, "Display scale") is
+The display scale (`DisplayScale`, in the top bar's Screen panel, §3) is
 the only size control: 85 %, 100 % (the default), 120 %, 150 % or
 200 %. It is the zoom of the egui context, so the text and every control
 grow together, and the layout has the window's size divided by the scale.
-Every size in this document is in layout pixels. Setup offers only the
-steps that leave at least 1920 layout pixels of window width
-(`DisplayScale::fits`): on a 1920 px window 85 and 100 %, on a 3840 px
-window every step. A scale that leaves less (a stored value of an older
+Every size in this document is in layout pixels. The Screen panel shows
+every step and takes only those that leave at least 1920 layout pixels
+of window width (`DisplayScale::fits`): on a 1920 px window 85 and
+100 %; 120, 150 and 200 % are faint, with the line "120 %, 150 % and
+200 % need a wider window."; on a 3840 px window every step. A scale that leaves less (a stored value of an older
 version, or a narrower window) falls back to 100 % with no error. After a change a prompt asks "Keep this size?"
 with Keep and Go back; with no answer in 10 s, or on Esc, it goes back to
 the scale before the change (`setup::scale_prompt`). On a 1920 × 1080
@@ -265,13 +273,24 @@ dot and `Recording 0:12:34` in the fault colour; a click on it opens the
 Recorder screen (§6c); and while the virtual soundcheck is on, a warn dot
 and `Virtual soundcheck: 24 channels on playback` with Return to live; a
 click on the words opens its panel on the Patch screen (§6a).
-At the right: the engine readouts in mono (DSP,
-misses, underruns, a waiting transaction, rate, block, latency, workers),
-then the engine pill (`PC · Online`, `Connecting`, `Offline`).
+At the right: the readouts that warn, in mono (a DSP load from 85 %,
+misses, underruns, a waiting transaction), then the engine pill (`PC ·
+Online`, `Connecting`, `Offline`), and at the right end "Screen", which
+opens the Screen panel.
 
-The engine status keeps its room first: the pill, DSP, misses and
-underruns always show. The other readouts follow while they fit, and
-the first that does not fit ends them. When the left part does not fit
+The Screen panel (`screens/screen.rs`) holds what belongs to this screen
+and not to the show: the display scale (§2.1) with its "Keep this
+size?" prompt; "Lock this screen" and "Set a PIN…" (the surface lock,
+§3.3; "Set a PIN…" opens the PIN field of the next lock); and every
+engine reading (DSP, misses, underruns, a waiting transaction, rate,
+block, latency, workers), two to a row. The top bar has no room for the
+readings at 16 px; a reading that warns stays in the bar. Lock is two
+taps from every screen: Screen, then "Lock this screen". Each part is
+local to the client, so every client has the whole panel; it opens with
+no show too.
+
+The engine status keeps its room first: the pill, Screen and the
+readouts that warn always show. When the left part does not fit
 in what is left, it leaves out, in this order (each step keeps the steps
 before it): the show's counts; the clipboard words and "Soft keys…"; the
 scene reading; the word "Lambda" (λ stays); the states, which move to
@@ -426,7 +445,7 @@ same ones. A key has a label, an optional colour and one action:
   live, as the scene action and the Mackie key do, and is off (disabled)
   while the virtual soundcheck is on.
 - Lock: the surface lock of this UI (§3.3, "Access and lock"), with the
-  PIN set in Setup, Clients, if any. `On` while locked; a hardware surface ignores
+  PIN set in the Screen panel, if any. `On` while locked; a hardware surface ignores
   it.
 
 The soft key bar sits over the name bar on every screen, while the show
@@ -617,11 +636,22 @@ says so. The single sources follow on the pages after. A group sends
 only the requests its members' faders could, so access does not
 change.
 There is no layer rail, name bar, soft key bar, verb, scene reading or cue
-column: nothing that the client cannot use. The surface lock (Setup and Connect: an
-optional PIN, then Lock) puts a modal "Locked" over the whole UI: no
-pointer, key or soft key reaches it, meters run on, and Unlock takes the
-PIN or, without one, two presses. It guards against a stray touch, not
-an attacker.
+column: nothing that the client cannot use. The surface lock (the
+Screen panel, §3: "Set a PIN…" for an optional PIN, then "Lock this
+screen"; or a Lock soft key) puts a modal "This screen is locked", 420
+px wide, over the whole UI, with one line that says how to unlock and
+that the audio is not affected: no pointer, key or soft key reaches it,
+meters run on, and Unlock takes the PIN (a field 48 px high) or, without
+one, two presses. It guards against a stray touch, not an attacker.
+
+**Connect.** Two columns of cards, as on Setup: "Engine" (the engine
+that the session talks to, its state, this client's access and why a
+link failed, with "Use this machine") and "Connect to an engine" (the
+address and the pairing code, each a field as wide as the card, and
+Connect) at the left; "On the network" and "Saved engines" (each with
+Connect and Forget, two steps) at the right. A pairing code shows in the
+Display role (28 px mono): in the pairing prompt and under New code in
+Setup › Clients.
 
 ### 3.4 Selection of many strips
 
@@ -1329,7 +1359,7 @@ values as knobs, each resetting to its default: Drive, Bias, HF and
 Output; or Drive and Output; or Drive, HF and Output. Every control
 sets `ParamRef::Preamp`; a change to or from Off makes a new plan and
 the strip fades); and **Meters** (the input level and the level before
-the fader, with a mouse only). A stereo channel also has its stereo mode (L/R, R/L, Mono,
+the fader, where the row has room for a fourth zone). A stereo channel also has its stereo mode (L/R, R/L, Mono,
 L/L, R/R, M/S, one lit, under its label) and its width (0 to 100 %) in
 the Input zone, after the delay unit. A mono channel shows neither. The direct outputs
 and the object follow under the zones. The
@@ -1519,7 +1549,7 @@ in the mix is:
 - no mix, or the strip is the mix bus: its own pan, the fader with its
   meter and the `fader` footer;
 - a bus that the strip can send to: its send to that bus in the bus's
-  colour (On, Pre | Post, Remove with a mouse, the send pan into a stereo
+  colour (On, Pre | Post, Remove in two steps, the send pan into a stereo
   or LCR bus, the LCR centre share or the surround position pad, the send
   level on the fader, the `send` footer); with no send, "+ Send" adds one
   at Off, and the fader is an inert outline;
@@ -1578,7 +1608,7 @@ cap, so a large window has a large graph), and sets
 by a drag on the graph what the graph shows: an EQ band's frequency and
 gain, a threshold, a crossover. The controls are small and sit close to
 what they change. No view of an EQ, a dynamics kind or a small effect
-scrolls at 1280 × 800 with a mouse or on a 1024 × 768 tablet (on a
+scrolls at 1280 × 800 or on a 1024 × 768 tablet (on a
 channel with a remote preamp, whose rows stand over the blocks, the tablet
 view can scroll); the 8-band EQ's eight blocks take one dense row there,
 and the 12-band EQ's blocks show a bank of six.
@@ -1626,7 +1656,7 @@ its `Output`, apart from its `Crossovers`) has a neutral border. A
 control whose switch is off (a key filter's frequency while the filter
 is out, a delay's tempo and division while Sync is off and its time
 while Sync is on) is dim and says so on hover; it still takes a change.
-A block's layout is kept while its blocks, width and density stay. The blocks of a row share its width; a block puts its
+A block's layout is kept while its blocks and width stay. The blocks of a row share its width; a block puts its
 value boxes in as many columns as hold their whole names. Where the
 blocks would take too much height (a dynamic EQ at 1280 × 800, every
 dense view on a tablet), the boxes are two lines (the name over the
@@ -2324,33 +2354,48 @@ goniometer of the selected tap while the Meters screen shows it
 
 ## 6. Setup
 
-Five sections, one at a time on every width, under a row of section
-names (Show, Audio, Control, Engine, Clients), in a view that scrolls
-down only. A section's groups stand side by side across the full width,
-as many columns as fit (each at least 420 px); the rest stack in order.
-The groups, in order:
+Five sections on a rail at the left (Show, Audio, Control, Engine,
+Clients), as the mixer's layer rail: each a button 176 px wide and
+`CONTROL` high, the shown one filled with the accent. Each section has a
+row of sub-tabs (`setup::Page`), and each sub-tab is a page of cards of
+at most 620 px (`theme::CARD`), in columns from the left
+(`widgets::card_columns`, `widgets::titled_card`). With the content of
+the picture tool's fixture no page scrolls at 1920 × 1080; a page with
+more scrolls on its own, not as one long Setup. The pages and their
+cards, in order:
 
-- Show (the default): the running show; the show library with the
-  autosaves.
-- Audio: "Audio and I/O" with the preamps; the preamp drivers and
-  network audio.
-- Control: the MIDI map and the new binding; the MIDI inputs, the MIDI
-  outputs and the Mackie Control surface; OSC and Object renderers.
-- Engine: the engine settings (where the costs come from, name, workers,
-  budget, and Apply), the admitted load and the session; plug-ins and
-  (on a host with one) the Windows VM; Status: what the engine reports
-  (kind, rates, block, latency), DSP time and the backends.
-- Clients: the display scale and the surface lock of this
-  client; Remote clients (each client is two lines and "Change…" opens
-  its access picker, so the list stays short).
+- Show (the default): Running show (the running show); Library (the show
+  library; the autosaves).
+- Audio: Devices and network (the audio device: the clock sources,
+  Refresh, more devices and the clock: rate, block, channels; network
+  audio); Preamps; Preamp drivers.
+- Control: MIDI (the MIDI map and the new binding; the MIDI inputs and
+  outputs); Surface (the Mackie Control surface; the ports of the unit
+  in Edit); OSC (OSC; object renderers).
+- Engine: Session (the engine settings: where the costs come from, the
+  admitted load, name, workers, budget; the session); Plug-ins
+  (plug-ins; on a host with one, the Windows VM); Status (what the engine
+  reports: kind, rates, block, latency, and the backends; DSP time).
+- Clients: Remote clients (the paired clients, each two lines with
+  "Change…" for its access picker; a new client, while the list shows).
 
-The DSP budget notice's "Setup" opens Engine. A change of section ends
-what waits for a second click there (a confirmation, except "Measure
-again" from the budget notice when Engine opens; Revoke; a picked clock
-source; an import with a conflict), and MIDI learn stops while another
-section shows. A drop of a VM installer and an export or import of a
-show file work in every section. An accepted installer drop opens
-Engine; each answer of the file dialog, other than Cancel, opens Show,
+In a card a label and its value share a row: the label in a column of
+190 px, centred on the 48 px row as its field is; text fields, list rows
+and status values fill the card's width (a number keeps its field).
+Revert and Apply sit at the right of the foot of the card that they act
+on; Revert drops the card's drafts. A destructive action stands on a
+line of its own with its line of what it does (§2.2), never at the foot
+of the window. The display scale and the surface lock are not in Setup:
+they are in the Screen panel (§3).
+
+The DSP budget notice's "Setup" opens Engine › Session. A change of
+page ends what waits for a second click there (a confirmation, except
+"Measure again" from the budget notice when Session opens; Revoke; a
+picked clock source; an import with a conflict), and MIDI learn stops
+while another page shows, also for a message in the frame of the tap. A
+drop of a VM installer and an export or import of a show file work on
+every page. An accepted installer drop opens Engine › Plug-ins; each
+answer of the file dialog, other than Cancel, opens Show › Library,
 where its result, progress or confirmation shows.
 
 A MIDI map row says what the binding does in words: "Ch 1  CC 7 → Kick
@@ -2397,7 +2442,7 @@ banner in the fault colour: why, which show runs now, the scenes that lost
 their stored values (by number and name), and where the file is, with
 Dismiss, which clears it for every client.
 
-"Audio and I/O" lists the devices as clock sources, with Tunnel and (where
+The audio device card lists the devices as clock sources, with Tunnel and (where
 the engine runs it) AES67; a pick asks before it switches. On a Core Audio
 clock, "More devices" follows: a switch for each other Core Audio device
 and each stored device that is gone, with its channel counts. A stored
@@ -2413,8 +2458,9 @@ names of the open device. The block size is a control only for a local
 device that takes one; for JACK, Tunnel and AES67 it is read-only and says
 who sets it.
 
-Under it, Preamps (`screens/setup/preamps.rs`), when the host knows a
-preamp target or the show holds a preamp: each target with its inputs
+Audio › Preamps (`screens/setup/preamps.rs`), when the host knows a
+preamp target or the show holds a preamp (else one line says that there
+is none): each target with its inputs
 (`In 3`) and `Offline` when its device does not answer; then Owner, a
 switch that sends the whole new owner list (`HostChange::PreampOwner`):
 only the owner changes a preamp; and "Add to show" (a preamp with the
@@ -2574,7 +2620,7 @@ overview (below). Where the
 backend names its channels, every label of an I/O channel has the name
 after the number, `In 3 · capture_3`, cut at its start when long.
 
-Over the input list, and on the Recorder screen under the player, the
+Over the input list, and on the Recorder screen in the Recorder card, the
 **virtual soundcheck** section has one action, "Virtual soundcheck…",
 with the count of channels that have a B patch. It opens a panel before
 anything changes:
@@ -2780,7 +2826,10 @@ The code is in `screens/scenes.rs`, `screens/scene_tools.rs` and
 
 Layout. A column at the left (320 px) with the transport and the list,
 and at the right the tabs of the selected scene (Scene, Scope, Tools,
-Cue lists). The list and each tab
+Cue lists). The Scene tab is two columns of cards, as on Setup: "Store
+the current mix" and the selected scene (its name, actions, notes and
+lock) at the left; its ramp and its actions and messages at the right.
+The list and each tab
 scroll by themselves, so Go and the list stay in view, every control can
 be reached, and no control is cut. A gap at the foot keeps a row that
 scrolls out of view clear of the bars under the screen. Every control
@@ -2970,8 +3019,10 @@ one `PutCueList` edit.
 
 The code is in `screens/recorder.rs`. The screen shows the state that the
 engine's host sends (architecture §8.11); without it, "This engine has no
-recorder." A line of the host's last failure or refusal, in warn, comes
-first.
+recorder." Two columns of cards, as on Setup: "Recorder" (with the
+virtual soundcheck under it) and "Player" (with its files, each with its
+detail on a line under its name). A line of the host's last failure or
+refusal, in warn, comes first in the Recorder card.
 
 **Recorder.** `Stopped`, or a fault dot and `Recording 0:12:34` in the
 fault colour with the file, the track count and the format; while frames
