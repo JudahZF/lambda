@@ -69,7 +69,7 @@ use crate::theme::widgets::{
     ButtonKind, button, focus_outline, note, paint_text, popover_title, text, toggle, toggle_at,
     typed_reading,
 };
-use crate::theme::{CONTROL, ROW, Role, Token, least, radius, space};
+use crate::theme::{CONTROL, ROW, Role, TARGET, Token, least, radius, space};
 
 /// How long phantom power needs a press, in seconds.
 pub const HOLD: f64 = 1.0;
@@ -89,8 +89,6 @@ const HIGH_PASS_STEPS: [f32; 13] = [
 const LABEL: f32 = 96.0;
 /// The width of the preamp popover.
 const POPOVER: f32 = 400.0;
-/// The widest track of a stepped control.
-const TRACK: f32 = 200.0;
 /// The width of a stepped control's reading.
 const READING: f32 = 60.0;
 
@@ -881,12 +879,14 @@ fn stepped(ui: &mut Ui, control: &Stepped<'_>) -> Option<Move> {
     let id = control.id;
     let down = next_step(steps, control.wanted, false);
     let up = next_step(steps, control.wanted, true);
+    let left = ui.cursor().left();
     let mut moved = step_button(ui, "−", down, control.why).map(Move::Step);
-    // The track, the steps and the reading take a finger.
+    // The track takes the width that −, + and the reading leave: + is as
+    // wide as −. The track, the steps and the reading take a finger.
     let height = CONTROL;
-    let room = ui.available_width() - READING - 2.0 * height - 3.0 * space::S4;
-    let (rect, _) =
-        ui.allocate_exact_size(Vec2::new(room.clamp(48.0, TRACK), height), Sense::hover());
+    let step = ui.cursor().left() - left;
+    let room = ui.available_width() - READING - step - ui.spacing().item_spacing.x;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(room.max(TARGET), height), Sense::hover());
     let sense = if enabled {
         Sense::click_and_drag()
     } else {
@@ -1125,7 +1125,8 @@ fn phantom(ui: &mut Ui, id: Id, why: Option<&str>, on: bool) -> bool {
 
 /// The gain reading of a mixer column.
 pub struct Readout {
-    /// The gain in dB with no unit (`39.6`): of the first preamp.
+    /// The gain in dB with its sign and no unit (`+38`, `+39.6`): of the
+    /// first preamp.
     pub text: String,
     /// False while the device is offline, or for a driver preamp that the
     /// host does not report: the reading is then the show's value.
@@ -1151,8 +1152,13 @@ pub fn readout(cx: &Cx<'_>, show: &Show, channel: &Channel) -> Option<Readout> {
             format!("{prefix}{}", gain_text(gain(side).0))
         })
         .collect();
+    // `+38`, or `+39.6` off the whole dB.
+    let text = format!("{db:+.1}");
+    let text = text
+        .strip_suffix(".0")
+        .map_or_else(|| text.clone(), str::to_owned);
     Some(Readout {
-        text: format!("{db:.1}"),
+        text,
         online,
         hover: format!("Preamp gain {}. Click to change it.", words.join(", ")),
     })
