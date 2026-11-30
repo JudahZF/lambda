@@ -874,7 +874,7 @@ fn key_step(ui: &Ui, response: &egui::Response, up: Option<f32>, down: Option<f3
 /// the track moves the value by the pointer's travel (Shift: finely), on
 /// the grid; a press alone does not move it. While it drags, a large
 /// reading shows the value over the track. With the keyboard focus, the
-/// arrow keys step it. A double-click on the reading types a value. A
+/// arrow keys step it. A tap on the reading opens the number pad. A
 /// disabled control is faint and says why on hover.
 fn stepped(ui: &mut Ui, control: &Stepped<'_>) -> Option<Move> {
     let enabled = control.why.is_none();
@@ -901,13 +901,18 @@ fn stepped(ui: &mut Ui, control: &Stepped<'_>) -> Option<Move> {
         moved = Some(Move::Step(next));
     }
     let (reading, _) = ui.allocate_exact_size(Vec2::new(READING, height), Sense::hover());
+    let entry = crate::theme::pad::ValueEntry {
+        title: control.name,
+        scale: &scale,
+        shown: control.device,
+        default: None,
+    };
     let typed = typed_reading(
         ui,
         id.with("typed"),
         reading,
         enabled,
-        &scale,
-        control.device,
+        &entry,
         control.token,
     );
     if let Some(value) = typed {

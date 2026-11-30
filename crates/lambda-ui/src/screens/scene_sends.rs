@@ -12,7 +12,6 @@
 
 use std::net::IpAddr;
 use std::num::NonZeroU16;
-use std::ops::RangeInclusive;
 
 use egui::{Ui, Vec2};
 use lambda_model::{
@@ -24,10 +23,9 @@ use lambda_protocol::{HostRequest, Request};
 use crate::app::{Armed, Command, Cx};
 use crate::mirror::Notice;
 use crate::theme::widgets::{
-    ButtonKind, Typed, button, galley, note, paint_text, segmented, text, text_field, two_step,
-    typed,
+    ButtonKind, button, galley, note, number, paint_text, segmented, text, text_field, two_step,
 };
-use crate::theme::{CONTROL, ROW, Role, Token, radius, space};
+use crate::theme::{CONTROL, Role, Token, space};
 
 /// The kind of MIDI message of the form.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -234,37 +232,6 @@ fn present_outputs(cx: &mut Cx<'_>) -> Option<Vec<String>> {
     )
 }
 
-/// A whole number in `range`, `width` wide, that a click or a tap turns
-/// into a typed field: text that does not read, or a number outside the
-/// range, shows the "cannot read" state of typed values.
-fn range_field(ui: &mut Ui, salt: &str, value: &mut u8, range: RangeInclusive<u8>, width: f32) {
-    let height = ROW;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
-    let id = ui.id().with(("scene-send-number", salt));
-    let read = |text: &str| text.trim().parse::<u8>().ok().filter(|n| range.contains(n));
-    match typed(ui, id, rect, true, &value.to_string(), read) {
-        Typed::Closed => {
-            ui.painter().rect_stroke(
-                rect,
-                radius::SMALL,
-                Token::Hairline.hairline(),
-                egui::StrokeKind::Inside,
-            );
-            paint_text(
-                ui,
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                value.to_string(),
-                Role::Mono,
-                Token::Text,
-                width,
-            );
-        }
-        Typed::Entered(entered) => *value = entered,
-        Typed::Open => {}
-    }
-}
-
 /// The sends of `scene`, the form of a new one, and the OSC targets.
 pub fn show(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, scene: &Scene) {
     let online = cx.online;
@@ -415,7 +382,7 @@ fn midi_form(ui: &mut Ui, draft: &mut SendDraft, show: &Show, present: Option<&[
     ui.with_layout(row(), |ui| {
         ui.spacing_mut().item_spacing = Vec2::splat(space::S4);
         label(ui, "Channel 1-16", Token::Dim);
-        range_field(ui, "channel", &mut draft.channel, 1..=16, 48.0);
+        number(ui, "MIDI channel", &mut draft.channel, 1..=16, 1.0, 48.0);
     });
     ui.with_layout(row(), |ui| {
         ui.spacing_mut().item_spacing = Vec2::splat(space::S4);
@@ -429,15 +396,21 @@ fn midi_form(ui: &mut Ui, draft: &mut SendDraft, show: &Show, present: Option<&[
     ui.with_layout(row(), |ui| {
         ui.spacing_mut().item_spacing = Vec2::splat(space::S4);
         let (first, second) = match draft.kind {
-            MidiKind::Program => ("Program 0-127", None),
-            MidiKind::Control => ("Controller 0-127", Some(("Value 0-127", 0))),
-            MidiKind::Note => ("Note 0-127", Some(("Velocity 1-127", 1))),
+            MidiKind::Program => (("Program 0-127", "Program"), None),
+            MidiKind::Control => (
+                ("Controller 0-127", "Controller"),
+                Some(("Value 0-127", "Value", 0)),
+            ),
+            MidiKind::Note => (
+                ("Note 0-127", "Note"),
+                Some(("Velocity 1-127", "Velocity", 1)),
+            ),
         };
-        label(ui, first, Token::Dim);
-        range_field(ui, "number", &mut draft.number, 0..=127, 56.0);
-        if let Some((second, low)) = second {
+        label(ui, first.0, Token::Dim);
+        number(ui, first.1, &mut draft.number, 0..=127, 1.0, 56.0);
+        if let Some((second, title, low)) = second {
             label(ui, second, Token::Dim);
-            range_field(ui, "value", &mut draft.value, low..=127, 56.0);
+            number(ui, title, &mut draft.value, low..=127, 1.0, 56.0);
         }
     });
 }

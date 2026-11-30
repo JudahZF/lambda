@@ -6,9 +6,7 @@
 
 use egui::{Align2, Id, Pos2, Rect, Sense, Ui, Vec2, WidgetInfo};
 
-use super::widgets::{
-    drag_position, drag_speed, keep_drag, paint_text, typed_reading, typed_reset, typing_open,
-};
+use super::widgets::{drag_position, drag_speed, keep_drag, paint_text, typed_reading};
 use super::{LINE, Role, Token, radius, space};
 use crate::scale::Scale;
 
@@ -152,7 +150,7 @@ pub fn keep_pending(ui: &Ui, id: Id, value: f32) {
 
 /// The touch-and-slide fader of a touched rotary control in `rect`, a
 /// tall fader beside the meters: its name at the top, its reading at the
-/// foot (a tap types a value, with Reset), and the track between. A drag
+/// foot (a tap opens the number pad, with Default), and the track between. A drag
 /// moves it relative to its value; Shift, or a finger far to the side of
 /// the track, moves it at down to a tenth of the speed. With no control, a
 /// hint. Returns the new value while it moves.
@@ -190,14 +188,12 @@ pub fn slide(ui: &mut Ui, rect: Rect, knob: Option<&Knob<'_>>) -> Option<f32> {
     let scale = knob.scale;
     let id = knob.id.with("slide");
     let typing = id.with("typed");
-    let open = typing_open(ui.ctx(), typing);
     let reading = Rect::from_min_max(Pos2::new(inner.left(), inner.bottom() - LINE), inner.max);
     let track = Rect::from_min_max(
         Pos2::new(inner.left(), inner.top() + LINE + space::S6),
         Pos2::new(inner.right(), reading.top() - space::S6),
     );
-    let reset_typed = typed_reset(ui, typing, track, knob.enabled);
-    let sense = if knob.enabled && !open {
+    let sense = if knob.enabled {
         Sense::drag()
     } else {
         Sense::hover()
@@ -230,39 +226,36 @@ pub fn slide(ui: &mut Ui, rect: Rect, knob: Option<&Knob<'_>>) -> Option<f32> {
         knob.name,
         Role::Label,
         Token::Dim,
-        inner.width(),
+        // The name takes the whole width: "Threshold" fits.
+        rect.width() - space::S2 * 2.0,
     );
-    let typed = typed_reading(
-        ui,
-        typing,
-        reading,
-        knob.enabled,
-        &scale,
+    let entry = super::pad::ValueEntry {
+        title: knob.full,
+        scale: &scale,
         shown,
-        Token::Text,
-    );
-    if !open {
-        let painter = ui.painter();
-        let bar = Rect::from_center_size(track.center(), Vec2::new(8.0, track.height()));
-        painter.rect_filled(bar, radius::SMALL, Token::SegmentOff.color());
-        let now = target.unwrap_or(position);
-        let y = bar.bottom() - bar.height() * now;
-        let fill = Rect::from_min_max(Pos2::new(bar.left(), y), bar.max);
-        let lit = if knob.enabled {
-            Token::Accent
-        } else {
-            Token::Faint
-        };
-        painter.rect_filled(fill, radius::SMALL, lit.color());
-        let thumb =
-            Rect::from_center_size(Pos2::new(bar.center().x, y), Vec2::new(track.width(), 14.0));
-        let token = if knob.enabled {
-            Token::Text
-        } else {
-            Token::Faint
-        };
-        painter.rect_filled(thumb, radius::SMALL, token.color());
-    }
+        default: Some(knob.reset),
+    };
+    let typed = typed_reading(ui, typing, reading, knob.enabled, &entry, Token::Text);
+    let painter = ui.painter();
+    let bar = Rect::from_center_size(track.center(), Vec2::new(8.0, track.height()));
+    painter.rect_filled(bar, radius::SMALL, Token::SegmentOff.color());
+    let now = target.unwrap_or(position);
+    let y = bar.bottom() - bar.height() * now;
+    let fill = Rect::from_min_max(Pos2::new(bar.left(), y), bar.max);
+    let lit = if knob.enabled {
+        Token::Accent
+    } else {
+        Token::Faint
+    };
+    painter.rect_filled(fill, radius::SMALL, lit.color());
+    let thumb =
+        Rect::from_center_size(Pos2::new(bar.center().x, y), Vec2::new(track.width(), 14.0));
+    let token = if knob.enabled {
+        Token::Text
+    } else {
+        Token::Faint
+    };
+    painter.rect_filled(thumb, radius::SMALL, token.color());
     response.widget_info(|| {
         let mut info = WidgetInfo::slider(knob.enabled, f64::from(shown), knob.full);
         info.current_text_value = Some(scale.label(shown));
@@ -272,7 +265,6 @@ pub fn slide(ui: &mut Ui, rect: Rect, knob: Option<&Knob<'_>>) -> Option<f32> {
     // Reset sends the parameter's default, also outside the travel.
     target
         .map(value_at)
-        .or(reset_typed.then_some(knob.reset))
         .or(typed)
         .filter(|value| value.total_cmp(&shown).is_ne())
 }

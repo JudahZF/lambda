@@ -155,7 +155,7 @@ fn form(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, draft: &mut RendererDraft) ->
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S8;
         cell(ui, "UDP port", LABEL, Role::Body, Token::Dim);
-        number(ui, &mut draft.port, 1..=u16::MAX, 64.0);
+        number(ui, "UDP port", &mut draft.port, 1..=u16::MAX, 1.0, 64.0);
     });
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S8;

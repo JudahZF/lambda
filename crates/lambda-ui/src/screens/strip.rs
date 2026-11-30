@@ -44,12 +44,12 @@ use crate::scale::{Scale, fader_label};
 use crate::screens::mixer::click_select;
 use crate::screens::patch::io_label;
 use crate::screens::{meters, plugin};
+use crate::theme::pad;
 use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
-    ChipTone, Typed, card, caused_at, chip_at, chip_width, dashed_rect, drag_position, drag_speed,
-    flash_line, focus_outline, galley, horizontal_meter, inline_slider, keep_drag, open_typing,
-    paint_state, paint_text, parse_value, segmented_at, toggle_at, touch_drag, typed, typed_reset,
-    typing_open, vertical_meter,
+    ChipTone, card, caused_at, chip_at, chip_width, dashed_rect, drag_position, drag_speed,
+    flash_line, focus_outline, galley, horizontal_meter, inline_slider, keep_drag, paint_state,
+    paint_text, segmented_at, toggle_at, touch_drag, vertical_meter,
 };
 use crate::theme::{CHIP, CONTROL, DOT, HAIRLINE, LINE, ROW, Role, Token, radius, space};
 
@@ -800,7 +800,7 @@ fn dca_fader(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, dca: DcaId, id: Id, inne
     let typed = level_reading(
         ui,
         cx,
-        id.with("fader"),
+        (id.with("fader"), "DCA level"),
         inner.right(),
         at.y,
         half,
@@ -1187,10 +1187,14 @@ fn footer(
     } else {
         inner.width() / 2.0
     };
+    let title = show.strip(strip).map_or_else(
+        |_| "Level".to_owned(),
+        |strip| format!("{} level", strip.name()),
+    );
     level_reading(
         ui,
         cx,
-        lower.id.with("fader"),
+        (lower.id.with("fader"), &title),
         inner.right(),
         at.y,
         width,
@@ -1201,15 +1205,15 @@ fn footer(
 
 /// The level of the fader `fader` in mono, right-aligned at `right` on the
 /// line at `y`, at most `width` wide, as `fader_label` reads it. A click or
-/// a tap on it, or Enter while the fader has the keyboard focus, types a
-/// level (`-6`, `-6 dB`, `off`); returns it on Enter, in the fader's range.
-/// While the field is open, Reset on the line over it sets 0 dB: the touch
-/// way to reset, beside the mouse's Ctrl-click (Cmd-click).
+/// a tap on it, or Enter while the fader has the keyboard focus, opens the
+/// number pad titled `title` (`-6`, `-6 dB`, `off`), with Default for 0 dB:
+/// the touch way to reset, beside the mouse's Ctrl-click (Cmd-click).
+/// Returns the typed level, in the fader's range.
 #[allow(clippy::too_many_arguments, reason = "one reading's place and state")]
 pub fn level_reading(
     ui: &mut Ui,
     cx: &Cx<'_>,
-    fader: Id,
+    (fader, title): (Id, &str),
     right: f32,
     y: f32,
     width: f32,
@@ -1223,55 +1227,34 @@ pub fn level_reading(
         && focused
         && ui.input(|input| input.key_pressed(egui::Key::Enter))
     {
-        open_typing(ui.ctx(), id);
+        pad::open(ui.ctx(), id, String::new());
     }
-    // The reading's line; the field is a row high.
-    let row = ROW;
     let rect = Rect::from_center_size(
         Pos2::new(right - width.max(0.0) / 2.0, y),
-        Vec2::new(width.max(0.0), row.max(LINE)),
+        Vec2::new(width.max(0.0), LINE),
+    );
+    paint_text(
+        ui,
+        rect.right_center(),
+        Align2::RIGHT_CENTER,
+        fader_label(level),
+        Role::Mono,
+        Token::Text,
+        rect.width(),
     );
     // An inert fader (a send that does not exist): the reading only reads,
     // and its hover says why, as the thumb's does.
     if let Some(why) = inert {
-        paint_text(
-            ui,
-            rect.right_center(),
-            Align2::RIGHT_CENTER,
-            fader_label(level),
-            Role::Mono,
-            Token::Text,
-            rect.width(),
-        );
         ui.interact(rect, id, Sense::hover()).hint(why);
         return None;
     }
-    // While the field is open, Reset sits on a row right over it, so it
-    // covers as little of the fader's foot as it can.
-    let reset = Rect::from_min_max(
-        Pos2::new(right - width.max(0.0) - space::S12, rect.top() - row),
-        Pos2::new(right, rect.top()),
-    );
-    if typed_reset(ui, id, reset, cx.online) {
-        return Some(0.0);
-    }
-    let read = |text: &str| parse_value(&Scale::FADER, text);
-    match typed(ui, id, rect, cx.online, &fader_label(level), read) {
-        Typed::Closed => {
-            paint_text(
-                ui,
-                rect.right_center(),
-                Align2::RIGHT_CENTER,
-                fader_label(level),
-                Role::Mono,
-                Token::Text,
-                rect.width(),
-            );
-            None
-        }
-        Typed::Open => None,
-        Typed::Entered(db) => Some(db),
-    }
+    let entry = pad::ValueEntry {
+        title,
+        scale: &Scale::FADER,
+        shown: level,
+        default: Some(0.0),
+    };
+    pad::reading(ui, id, rect, cx.online, &entry)
 }
 
 /// While the armed verb acts on `target`, marks `response`'s rectangle (an
@@ -2340,10 +2323,8 @@ pub fn fader(
     lowest: Option<f32>,
 ) -> (f32, Option<f32>) {
     let scale = Scale::FADER;
-    // While its level is being typed, the fader waits: Reset and the field
-    // sit over its foot.
     let absent = matches!(look, FaderLook::Absent(..));
-    let enabled = cx.online && !absent && !typing_open(ui.ctx(), id.with("typed"));
+    let enabled = cx.online && !absent;
     // A surround bus: a narrow bar per channel, 2 px and a 1 px gap.
     #[allow(clippy::cast_precision_loss, reason = "at most 12 channels")]
     // A mono meter is 10 px, a stereo meter two 8 px bars. A narrow column

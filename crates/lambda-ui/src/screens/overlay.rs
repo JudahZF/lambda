@@ -1315,10 +1315,10 @@ fn name_strips_form(
     ui.add_space(space::S8);
     let room = u16::try_from(edits::same_kind_from(show, form.strip).len()).unwrap_or(u16::MAX);
     choice_row(ui, "First number", |ui| {
-        number(ui, &mut form.start, 0..=9999, 56.0);
+        number(ui, "First number", &mut form.start, 0..=9999, 1.0, 56.0);
     });
     choice_row(ui, "Strips", |ui| {
-        number(ui, &mut form.count, 1..=room.max(1), 56.0);
+        number(ui, "Strips", &mut form.count, 1..=room.max(1), 1.0, 56.0);
         text(ui, format!("at most {room}"), Role::Body, Token::Dim);
     });
     let edits = edits::name_strips(show, form);
@@ -1993,7 +1993,7 @@ fn send_form(ui: &mut Ui, cx: &Cx<'_>, show: &Show, form: &mut SendForm) -> Outc
     form.output = form.output.min(last);
     choice_row(ui, "First output", |ui| {
         let mut first = form.output + 1;
-        number(ui, &mut first, 1..=last + 1, 56.0);
+        number(ui, "First output", &mut first, 1..=last + 1, 1.0, 56.0);
         form.output = first - 1;
         let outputs = io_label(
             crate::screens::patch::Port::Out,

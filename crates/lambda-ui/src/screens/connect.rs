@@ -7,16 +7,17 @@
 //! shows its state and, if it fails, the reason in plain words. It shows
 //! only when the app gives a [`Connector`].
 
-use egui::{Pos2, Sense, Ui, Vec2};
+use egui::{Id, Pos2, Sense, Ui, Vec2};
 
 use crate::app::{Armed, Cx};
 use crate::connect::{ConnectError, Connector, FoundEngine, PairingCode, SavedEngine};
 use crate::link::{EngineLink, LinkState};
+use crate::theme::pad;
 use crate::theme::widgets::{
     action, action_width, card_columns, galley, list_row, note, text, text_field, titled_card,
     two_step,
 };
-use crate::theme::{LINE, Role, Token, space};
+use crate::theme::{LINE, ROW, Role, Token, space};
 
 /// The state of the Connect screen.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -198,13 +199,41 @@ fn current(
     }
 }
 
+/// The pairing code, `width` wide: a tap opens the number pad, which takes
+/// six digits.
+fn code_field(ui: &mut Ui, code: &mut String, width: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, ROW), Sense::hover());
+    let id = Id::new("pairing-code");
+    let shown = if code.is_empty() {
+        ("six digits", Token::Faint)
+    } else {
+        (code.as_str(), Token::Text)
+    };
+    pad::field(ui, rect, id, (shown.0, shown.1, true), true);
+    let pad = pad::Pad {
+        title: "Pairing code",
+        limits: "6 digits",
+        current: shown.0,
+        keys: pad::Keys::default(),
+        default: false,
+    };
+    let read = |text: &str| {
+        text.parse::<PairingCode>()
+            .map(|_| text.trim().to_owned())
+            .map_err(|_| "A pairing code is six digits.".to_owned())
+    };
+    if let Some(pad::Entered::Value(typed)) = pad::show(ui.ctx(), id, &pad, read) {
+        *code = typed;
+    }
+}
+
 /// The address and pairing-code fields, and Connect.
 fn address(ui: &mut Ui, cx: &mut Cx<'_>, target: &mut Option<Target>) {
     text(ui, "Address", Role::Label, Token::Dim);
     let room = ui.available_width();
     text_field(ui, &mut cx.view.connect.address, "host or host:port", room);
     text(ui, "Pairing code", Role::Label, Token::Dim);
-    text_field(ui, &mut cx.view.connect.code, "six digits", room);
+    code_field(ui, &mut cx.view.connect.code, room);
     let code = cx.view.connect.code.trim();
     let parsed: Option<Result<PairingCode, _>> = (!code.is_empty()).then(|| code.parse());
     let address = cx.view.connect.address.trim().to_owned();

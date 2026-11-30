@@ -24,7 +24,9 @@ use crate::app::{Armed, Cx};
 use crate::screens::patch::{active_backend, io_label, port_label, port_names};
 use crate::screens::preamp::{driver_why, target_name};
 use crate::theme::widgets::Hint as _;
-use crate::theme::widgets::{action, guard_note, list_row, note, picker, text, toggle, two_step};
+use crate::theme::widgets::{
+    action, action_toggle, guard_note, list_row, note, picker, text, two_step,
+};
 use crate::theme::{ROW, Role, Token, space};
 
 /// The width of the link picker.
@@ -199,7 +201,8 @@ fn target_rows(
         ui.spacing_mut().item_spacing.x = space::S8;
         if let Some(owners) = owners {
             let owned = owners.contains(&report.target);
-            if toggle(ui, "Owner", cx.online, owned, Token::Text, None)
+            // As high as "Move to…" beside it: one height for the row.
+            if action_toggle(ui, "Owner", cx.online, owned, Token::Text)
                 .hint("This engine sets the gain, pad and phantom power")
                 .clicked()
             {

@@ -69,8 +69,9 @@ use crate::screens::notice::object_name;
 use crate::screens::patch::{backend_kind, clock_identity, ptp_state};
 use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
-    action, action_width, card_columns, card_heading, cell, focus_outline, free_height, guard_note,
-    list_row, note, number, paint_text, text, text_field, titled_card, toggle, two_step,
+    action, action_toggle, action_width, card_columns, card_heading, cell, focus_outline,
+    free_height, guard_note, list_row, note, number, paint_text, text, text_field, titled_card,
+    toggle, two_step,
 };
 use crate::theme::{CONTROL, LINE, ROW, Role, Token, radius, space};
 
@@ -1835,7 +1836,7 @@ fn audio_io(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
             ui.spacing_mut().item_spacing.x = space::S8;
             cell(ui, "PTP domain", LABEL, Role::Body, Token::Dim);
             let mut value = domain.get();
-            number(ui, &mut value, 0..=PtpDomain::MAX, 48.0);
+            number(ui, "PTP domain", &mut value, 0..=PtpDomain::MAX, 1.0, 48.0);
             if value != domain.get()
                 && let Some(domain) = PtpDomain::new(value)
             {
@@ -1948,7 +1949,7 @@ fn osc(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         ui.spacing_mut().item_spacing.x = space::S8;
         cell(ui, "UDP port", LABEL, Role::Body, Token::Dim);
         let mut port = cx.view.setup.osc_port.unwrap_or(settings.port.get());
-        number(ui, &mut port, 1..=u16::MAX, 64.0);
+        number(ui, "OSC UDP port", &mut port, 1..=u16::MAX, 1.0, 64.0);
         cx.view.setup.osc_port = (port != settings.port.get()).then_some(port);
         if let Some(port) = cx.view.setup.osc_port.and_then(NonZeroU16::new)
             && action(ui, "Apply", cx.online, false).clicked()
@@ -2401,7 +2402,7 @@ fn new_binding(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         ui.spacing_mut().item_spacing.x = space::S4;
         // A cell, so the label is centred on the row as the field is.
         cell(ui, "Ch", 24.0, Role::Body, Token::Dim);
-        number(ui, &mut form.channel, 1..=16, 40.0);
+        number(ui, "MIDI channel", &mut form.channel, 1..=16, 1.0, 40.0);
         ui.add_space(space::S8);
         let kinds = [
             MessageKind::ControlChange,
@@ -2417,7 +2418,7 @@ fn new_binding(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         }
         if form.kind != MessageKind::PitchBend {
             ui.add_space(space::S8);
-            number(ui, &mut form.number, 0..=127, 48.0);
+            number(ui, "Message number", &mut form.number, 0..=127, 1.0, 48.0);
         }
     });
     ui.add_space(space::S8);
@@ -2527,16 +2528,10 @@ fn learn_and_add(
         ui.spacing_mut().item_spacing.x = space::S8;
         let learning = cx.view.setup.learning;
         let label = if learning { "Listening" } else { "Learn" };
-        if toggle(
-            ui,
-            label,
-            can_learn || learning,
-            learning,
-            Token::Warn,
-            None,
-        )
-        .hint("Bind the next MIDI message that the engine receives")
-        .clicked()
+        // As high as "Add binding" beside it.
+        if action_toggle(ui, label, can_learn || learning, learning, Token::Warn)
+            .hint("Bind the next MIDI message that the engine receives")
+            .clicked()
         {
             cx.view.setup.learning = !learning && can_learn;
         }

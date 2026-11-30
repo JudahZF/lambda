@@ -1245,7 +1245,7 @@ fn the_patch_screen_adds_edits_and_removes_sends() {
     assert!(contains(&form, "L24, 48 kHz") && contains(&form, "at most 10"));
     let form = ui.click_text("125 µs");
     assert!(contains(&form, "at most 64"));
-    ui.click_text("+");
+    ui.click_in_row("at most 64", "+");
     ui.click_text("Add");
     let sends = fake.show().aes67.sends;
     let mut send = Aes67Send {

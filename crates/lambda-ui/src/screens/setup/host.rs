@@ -302,7 +302,7 @@ pub(super) fn engine(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, caps: &Capabilit
     });
     row(ui, "Workers", |ui| {
         let mut workers = view.workers.unwrap_or(caps.workers);
-        number(ui, &mut workers, 1..=u16::MAX, FIELD);
+        number(ui, "Workers", &mut workers, 1..=u16::MAX, 1.0, FIELD);
         view.workers = (workers != caps.workers).then_some(workers);
         let words = if settings.workers.is_some() {
             "set here"
@@ -314,7 +314,7 @@ pub(super) fn engine(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, caps: &Capabilit
     let budget = settings.budget.unwrap_or(70);
     row(ui, "Budget", |ui| {
         let mut percent = view.budget.unwrap_or(budget);
-        number(ui, &mut percent, 1..=100, FIELD);
+        number(ui, "Budget", &mut percent, 1..=100, 1.0, FIELD);
         view.budget = (percent != budget).then_some(percent);
         text(ui, "% of a block", Role::Body, Token::Dim);
     });
@@ -518,7 +518,14 @@ fn block(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
             let view = &mut cx.view.setup.host;
             row(ui, "Block", |ui| {
                 let mut frames = view.block.unwrap_or(settings.block);
-                number(ui, &mut frames, low.max(1)..=high.min(1024), FIELD);
+                number(
+                    ui,
+                    "Block",
+                    &mut frames,
+                    low.max(1)..=high.min(1024),
+                    1.0,
+                    FIELD,
+                );
                 view.block = (frames != settings.block).then_some(frames);
                 text(ui, "frames", Role::Body, Token::Dim);
             });
@@ -819,7 +826,7 @@ fn aes67_fields(ui: &mut Ui, view: &mut HostView, settings: &HostSettings) {
         let next = if toggle(ui, label, true, on, Token::Text, Some(40.0)).clicked() {
             if on { None } else { Some(DEFAULT_PRIORITY1) }
         } else if let Some(mut priority1) = master {
-            number(ui, &mut priority1, 0..=254, FIELD);
+            number(ui, "PTP priority 1", &mut priority1, 0..=254, 1.0, FIELD);
             text(ui, "Priority 1", Role::Body, Token::Dim);
             Some(priority1)
         } else {
@@ -970,7 +977,14 @@ fn rack_limits(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, limits: &PluginLimits)
             cell(ui, &label, LABEL, Role::Body, Token::Dim);
             text(ui, "rack time", Role::Body, Token::Dim);
             let mut floor = view.floors.get(&key).copied().unwrap_or(row.floor_us);
-            number(ui, &mut floor, 1..=100_000, FIELD);
+            number(
+                ui,
+                &format!("{label} rack time"),
+                &mut floor,
+                1..=100_000,
+                10.0,
+                FIELD,
+            );
             text(ui, "µs", Role::Body, Token::Dim);
             if row.changed {
                 text(ui, "changed", Role::Body, Token::Warn);
@@ -985,7 +999,7 @@ fn rack_limits(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, limits: &PluginLimits)
     }
     row(ui, "Workers", |ui| {
         let mut workers = view.plugin_workers.unwrap_or(limits.max_workers);
-        number(ui, &mut workers, 1..=64, FIELD);
+        number(ui, "Plug-in workers", &mut workers, 1..=64, 1.0, FIELD);
         view.plugin_workers = (workers != limits.max_workers).then_some(workers);
         text(ui, "processes", Role::Body, Token::Dim);
     });

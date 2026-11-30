@@ -35,10 +35,11 @@ pub fn panel(ui: &mut Ui, cx: &mut Cx<'_>) -> bool {
         };
         if action(ui, pin, true, cx.view.screen_pin).clicked() {
             cx.view.screen_pin = !cx.view.screen_pin;
+            lock.entry.clear();
         }
     });
-    if cx.view.screen_pin {
-        super::access::pin_draft(ui, &mut cx.view.surface);
+    if cx.view.screen_pin && super::access::pin_draft(ui, &mut cx.view.surface) {
+        cx.view.screen_pin = false;
     }
     note(
         ui,

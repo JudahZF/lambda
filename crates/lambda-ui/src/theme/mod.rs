@@ -13,7 +13,9 @@
 
 pub mod graph;
 pub mod hardware;
+pub mod keyboard;
 pub mod knob;
+pub mod pad;
 pub mod rotary;
 pub mod value_box;
 pub mod widgets;
@@ -281,6 +283,9 @@ pub enum Role {
     MonoSmall,
     /// Plex Mono 28 px: one value in a pad, or a pairing code.
     Display,
+    /// Inter 22 px: a digit or a letter on a key of a pad or the
+    /// on-screen keyboard.
+    Key,
 }
 
 impl Role {
@@ -296,6 +301,7 @@ impl Role {
             Self::Mono => FontId::new(14.0, FontFamily::Monospace),
             Self::MonoSmall => FontId::new(12.0, FontFamily::Monospace),
             Self::Display => FontId::new(28.0, FontFamily::Monospace),
+            Self::Key => FontId::new(22.0, FontFamily::Proportional),
         }
     }
 }

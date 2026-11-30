@@ -277,5 +277,5 @@ fn lock_is_two_taps_from_every_screen() {
     }
     ui.click_text("Screen");
     let painted = ui.click_text("Set a PIN…");
-    assert!(shows(&painted, "PIN for the next lock (optional)"));
+    assert!(shows(&painted, "Set"), "the PIN pad of the next lock");
 }

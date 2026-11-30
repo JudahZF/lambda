@@ -307,6 +307,43 @@ impl Harness {
         self.frame(vec![button(false)]);
     }
 
+    /// A tap of a finger at `pos`, as a touch screen gives it: the touch
+    /// with the pointer events that egui makes of it, the release and
+    /// the pointer gone in one frame. Then runs frames.
+    pub fn tap(&mut self, pos: Pos2) -> Vec<Painted> {
+        let modifiers = self.modifiers;
+        let touch = |phase| Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(1),
+            phase,
+            pos,
+            force: None,
+        };
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        self.frame(vec![
+            touch(egui::TouchPhase::Start),
+            Event::PointerMoved(pos),
+            button(true),
+        ]);
+        self.frame(vec![
+            touch(egui::TouchPhase::End),
+            button(false),
+            Event::PointerGone,
+        ]);
+        self.frames(2)
+    }
+
+    /// Taps the first painted `text`, then runs frames.
+    pub fn tap_text(&mut self, text: &str) -> Vec<Painted> {
+        let painted = self.frames(1);
+        self.tap(find(&painted, text).center())
+    }
+
     /// Scrolls at `pos` by `delta` points, then runs frames.
     pub fn scroll(&mut self, pos: Pos2, delta: Vec2) -> Vec<Painted> {
         let modifiers = self.modifiers;

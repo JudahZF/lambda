@@ -606,7 +606,7 @@ fn confirm_recall(cx: &Cx<'_>) -> bool {
 /// A scene number field.
 pub(crate) fn number_field(ui: &mut Ui, value: &mut u16) -> egui::Response {
     let width = least(Vec2::new(56.0, 0.0)).x;
-    number(ui, value, 0..=u16::MAX, width)
+    number(ui, "Scene number", value, 0..=u16::MAX, 1.0, width)
         .hint("The scene number. With no cue list, the list and Go follow number order.")
 }
 

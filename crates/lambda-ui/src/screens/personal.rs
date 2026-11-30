@@ -804,7 +804,7 @@ fn fader_and_reading(
     let typed = level_reading(
         body,
         cx,
-        id.with("fader"),
+        (id.with("fader"), "Level"),
         inner.right(),
         at.y,
         inner.width() / 2.0,

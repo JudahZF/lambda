@@ -509,7 +509,7 @@ type Step = (
 
 /// The places of the walk, with the gang and the channel of the popovers.
 #[allow(clippy::too_many_lines, reason = "a table: one entry per place")]
-fn steps(gang: lambda_model::GangId, kick: lambda_model::ChannelId) -> [Step; 28] {
+fn steps(gang: lambda_model::GangId, kick: lambda_model::ChannelId) -> [Step; 29] {
     use lambda_ui::Overlay;
     use lambda_ui::screens::patch::PatchMode;
     [
@@ -679,7 +679,12 @@ fn steps(gang: lambda_model::GangId, kick: lambda_model::ChannelId) -> [Step; 28
             Some(Overlay::Preamp(kick)),
             &|_| {},
         ),
-        ("typed level", Screen::Mixer, Scroll::No, None, &|_| {}),
+        ("number pad", Screen::Mixer, Scroll::No, None, &|_| {}),
+        // A touch on the engine's name: the on-screen keyboard.
+        ("keyboard", Screen::Setup, Scroll::No, None, &|view| {
+            view.setup.section = Page::Session.section();
+            view.setup.page = Some(Page::Session);
+        }),
         (
             "screen panel",
             Screen::Mixer,
@@ -696,7 +701,8 @@ fn steps(gang: lambda_model::GangId, kick: lambda_model::ChannelId) -> [Step; 28
 /// faults of [`faults`]: each is at least 48 px
 /// each way, in reach, whole and clear of the others. The places: the mixer with
 /// its layer rail,
-/// and with a typed level open (its Reset); the strip page with an EQ and
+/// and with the number pad open over it; the on-screen keyboard over
+/// Setup; the strip page with an EQ and
 /// with a compressor; Meters; the Patch list, matrix (with the Play and
 /// Rec groups) and routing; Scenes; the Recorder with files; each page of
 /// Setup, with the remote clients open; the Monitor, automixer, gang and
@@ -706,7 +712,7 @@ fn show_time_controls_take_a_finger() {
     use lambda_model::GangId;
     use lambda_protocol::Access;
     let mut found = Vec::new();
-    let (mut remote, mut reset, mut picked) = (false, false, false);
+    let (mut remote, mut pad, mut keyboard, mut picked) = (false, false, false, false);
     for size in [Vec2::new(1920.0, 1080.0), Vec2::new(1920.0, 1080.0) / 0.85] {
         let fake = preamp_fake();
         let mut ui = Harness::new(&fake);
@@ -755,29 +761,50 @@ fn show_time_controls_take_a_finger() {
                     picked |= shows(&painted, "Apply");
                 }
             }
-            if place == "typed level" {
+            // The controls that a popover, the pad or the keyboard covers.
+            let mut covered = popover.then(|| base.clone());
+            if place == "number pad" {
                 // Kick's level at the foot of its column: a tap opens the
-                // field and its Reset.
+                // number pad over the mixer.
                 let level = (painted.iter())
                     .filter(|line| line.text == "0.0" && line.rect.bottom() < size.y - 80.0)
                     .min_by(|a, b| a.rect.left().total_cmp(&b.rect.left()))
                     .map(|line| line.rect.center());
                 if let Some(level) = level {
-                    ui.click(level);
+                    ui.tap(level);
                     painted = ui.frames(3);
-                    reset |= shows(&painted, "Reset");
+                    pad |= shows(&painted, "Default") && shows(&painted, "OK");
+                    covered = Some(base.clone());
                 }
             }
-            let under = if popover { &base[..] } else { &[][..] };
+            if place == "keyboard" {
+                // The engine's name, the topmost text field (the number
+                // fields under it open the pad): a tap brings the keyboard
+                // over the page.
+                let field = (controls(&ui).into_iter())
+                    .filter(|(role, ..)| *role == egui::accesskit::Role::TextInput)
+                    .min_by(|a, b| a.2.top().total_cmp(&b.2.top()))
+                    .map(|(.., rect)| rect.center());
+                if let Some(field) = field {
+                    let page = controls(&ui);
+                    ui.tap(field);
+                    painted = ui.frames(3);
+                    keyboard |= lambda_ui::theme::keyboard::shows(&ui.ctx);
+                    covered = Some(page);
+                }
+            }
+            let under = covered.as_deref().unwrap_or_default();
             found.extend(faults(&ui, &painted, place, scroll, under));
         }
         ui.app.view_mut().overlay = None;
+        lambda_ui::theme::pad::cancel(&ui.ctx);
         fake.set_access(Access::Mix(vec![MON]));
         let painted = ui.frames(4);
         found.extend(faults(&ui, &painted, "personal mix", Scroll::Down, &[]));
     }
     assert!(remote, "the walk opened the remote clients");
-    assert!(reset, "the walk opened a typed level and its Reset");
+    assert!(pad, "the walk opened the number pad");
+    assert!(keyboard, "the walk brought the on-screen keyboard");
     assert!(picked, "the walk tapped a cross point of the matrix");
     assert!(found.is_empty(), "{}", found.join("\n"));
 }

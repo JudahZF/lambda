@@ -209,7 +209,14 @@ fn reserve(ui: &mut Ui, cx: &mut Cx<'_>, fx: FxId, frames: u32, editable: bool) 
         ui.spacing_mut().item_spacing.x = space::S6;
         text(ui, "Latency reserve", Role::Body, Token::Dim);
         ui.add_enabled_ui(editable, |ui| {
-            number(ui, &mut draft, 0..=MAX_LATENCY_RESERVE, 72.0);
+            number(
+                ui,
+                "Latency reserve",
+                &mut draft,
+                0..=MAX_LATENCY_RESERVE,
+                16.0,
+                72.0,
+            );
         });
         text(ui, "frames", Role::Body, Token::Dim);
         let changed = draft != frames;

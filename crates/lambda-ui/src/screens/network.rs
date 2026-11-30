@@ -344,13 +344,27 @@ fn form(
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = space::S4;
         text(ui, "Channel", Role::Body, Token::Dim);
-        number(ui, &mut form.channel, 1..=other_channels, 48.0);
+        number(
+            ui,
+            "Channel",
+            &mut form.channel,
+            1..=other_channels,
+            1.0,
+            48.0,
+        );
         ui.add_space(space::S8);
         text(ui, lambda_name, Role::Body, Token::Dim);
-        number(ui, &mut form.lambda, 1..=lambda_channels, 48.0);
+        number(
+            ui,
+            lambda_name,
+            &mut form.lambda,
+            1..=lambda_channels,
+            1.0,
+            48.0,
+        );
         ui.add_space(space::S8);
         text(ui, "Count", Role::Body, Token::Dim);
-        number(ui, &mut form.count, 1..=lambda_channels, 48.0);
+        number(ui, "Count", &mut form.count, 1..=lambda_channels, 1.0, 48.0);
     });
     ui.add_space(space::S4);
     let fits = u32::from(form.channel) + u32::from(form.count) - 1 <= u32::from(other_channels)

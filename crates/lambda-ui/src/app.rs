@@ -41,7 +41,7 @@ use crate::screens::strip::rail_colour;
 use crate::session::Session;
 use crate::theme::widgets::Hint as _;
 use crate::theme::widgets::{
-    cancel_typing, focus_outline, galley, list_row, paint_text, pill, tabs, text, toggle,
+    focus_outline, galley, list_row, paint_text, pill, tabs, text, toggle,
 };
 use crate::theme::{
     self, BANNER, CONTROL, DOT, HAIRLINE, NAME_BAR, ROW, Role, TOP_BAR, Token, radius, space,
@@ -386,6 +386,12 @@ pub struct View {
     pub tap: lambda_model::TapEstimator,
     /// The operator's display scale (Setup).
     pub scale: theme::DisplayScale,
+    /// True: a text field that takes the focus by a touch brings the
+    /// on-screen keyboard ([`theme::keyboard`]). The program around the
+    /// app sets it, as it sets the scale: on in the native app, off in a
+    /// browser, which has its own keyboard. The number pad and the PIN pad
+    /// do not depend on it.
+    pub keyboard: bool,
     /// The scale before the operator changed it, and the time of the
     /// change, while the "Keep this size?" prompt waits
     /// ([`screens::setup::scale_prompt`]).
@@ -403,7 +409,7 @@ pub struct View {
     pub followed: Option<StripRef>,
     /// The surface lock ([`screens::access`]).
     pub surface: screens::access::SurfaceLock,
-    /// True while the Screen panel shows the PIN field of the next lock.
+    /// True while the Screen panel shows the PIN pad of the next lock.
     pub screen_pin: bool,
     /// The recording that moves to or from the operator's files.
     pub recorder: screens::recorder::Transfers,
@@ -757,6 +763,7 @@ impl Default for View {
             soft_keys: SoftKeysView::default(),
             tap: lambda_model::TapEstimator::default(),
             scale: theme::DisplayScale::default(),
+            keyboard: true,
             scale_trial: None,
             personal: screens::personal::PersonalView::default(),
             hidden_notices: Vec::new(),
@@ -1238,6 +1245,8 @@ impl LambdaApp {
     /// host: an answer to the pairing request or the action of a notice.
     #[allow(clippy::too_many_lines, reason = "one frame, in order")]
     pub fn frame_with_host(&mut self, ui: &mut Ui, host: &HostState) -> Option<HostAction> {
+        // The on-screen keyboard's keys reach the field before any widget.
+        theme::keyboard::begin(ui.ctx(), self.view.keyboard);
         let now = ui.input(|input| input.time);
         // A dropped link ends the prompts, also when it opens again to the
         // same engine run.
@@ -1308,7 +1317,7 @@ impl LambdaApp {
             && !locked
             && !screens::plugin::holds_keys(ui.ctx())
             && ui.input(|input| input.key_pressed(egui::Key::Escape))
-            && !cancel_typing(ui.ctx())
+            && !theme::pad::cancel(ui.ctx())
             && self.view.overlay.take().is_none()
             && self.view.title_edit.take().is_none()
             && self.view.armed.take().is_none()
@@ -1508,6 +1517,7 @@ impl LambdaApp {
                 screens::overlay::pairing(ui.ctx(), request, show)
             })
             .map(HostAction::Pairing);
+        theme::keyboard::end(ui.ctx(), cx.view.keyboard);
         let commands = std::mem::take(&mut cx.commands);
         if dismiss {
             self.session.dismiss_notice();
@@ -1736,6 +1746,7 @@ fn keyboard(ui: &Ui, cx: &mut Cx<'_>) {
     use egui::Key;
     if cx.view.overlay.is_some()
         || ui.ctx().text_edit_focused()
+        || theme::pad::is_open(ui.ctx())
         || screens::plugin::holds_keys(ui.ctx())
         || screens::preamp::holds_keys(ui.ctx())
         || theme::rotary::holds_keys(ui.ctx())

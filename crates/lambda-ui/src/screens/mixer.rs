@@ -1411,7 +1411,7 @@ fn cue_level(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, inner: Rect, top: f32, p
     let typed = level_reading(
         ui,
         cx,
-        Id::new("cue-level"),
+        (Id::new("cue-level"), "Cue level"),
         inner.right(),
         footer.y,
         inner.width() / 2.0,

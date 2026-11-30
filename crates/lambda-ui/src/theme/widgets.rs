@@ -554,18 +554,165 @@ pub fn picker_at(
     response
 }
 
-/// A whole-number field: drag or type a value in `range`. Returns the
-/// response; the value changes in place.
+/// The width of a step button of [`number`].
+const STEP: f32 = 52.0;
+
+/// A number field: "− value +". The step buttons are [`ROW`] high and
+/// move the value by `step`, in `range`; a tap on the value opens the
+/// number pad ([`super::pad`]) titled `title`, which refuses a value out of
+/// `range`. With a mouse, a drag on the value moves it by steps (the
+/// wheel scrolls the page, as before). With the keyboard focus (Tab), the arrow keys step it, and
+/// Enter or a typed character opens the pad. The value is `width` wide.
+/// Returns the value's response; it is `changed` when the value changes.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one field: its three parts, its input and its pad"
+)]
 pub fn number<N: egui::emath::Numeric>(
     ui: &mut Ui,
+    title: &str,
     value: &mut N,
     range: std::ops::RangeInclusive<N>,
+    step: f64,
     width: f32,
 ) -> Response {
-    ui.add_sized(
-        Vec2::new(width, ROW),
-        egui::DragValue::new(value).range(range).speed(0.1),
-    )
+    let enabled = ui.is_enabled();
+    let (low, high) = (range.start().to_f64(), range.end().to_f64());
+    let now = value.to_f64();
+    let width = width.max(64.0);
+    // The ID of its place: sibling rows have the same `ui.id()`.
+    let (rect, place) = ui.allocate_exact_size(Vec2::new(STEP * 2.0 + width, ROW), Sense::hover());
+    let minus = Rect::from_min_size(rect.min, Vec2::new(STEP, ROW));
+    let plus = Rect::from_min_size(
+        Pos2::new(rect.right() - STEP, rect.top()),
+        Vec2::new(STEP, ROW),
+    );
+    let cell = Rect::from_min_max(minus.right_top(), plus.left_bottom());
+    let id = place.id.with("number");
+    let shown = number_text(now, N::INTEGRAL);
+    let mut response = super::pad::field(ui, cell, id, (&shown, Token::Text, false), enabled);
+    let step_key = |sign: f64| (now + sign * step).clamp(low, high);
+    let mut next = None;
+    for (rect, sign, glyph, room) in [
+        (minus, -1.0, "\u{2212}", now > low),
+        (plus, 1.0, "+", now < high),
+    ] {
+        let on = enabled && room;
+        let sense = if on { Sense::click() } else { Sense::hover() };
+        let part = ui.interact(rect, id.with(glyph), sense);
+        pressed_off(ui, &part, on);
+        if part.clicked() {
+            next = Some(step_key(sign));
+        }
+        let token = if on { Token::Text } else { Token::Faint };
+        if on && part.hovered() {
+            ui.painter()
+                .rect_filled(rect, radius::CONTROL, Token::HoverFill.color());
+        }
+        paint_text(
+            ui,
+            rect.center(),
+            Align2::CENTER_CENTER,
+            glyph,
+            Role::Title,
+            token,
+            STEP,
+        );
+        let label = if sign < 0.0 { "Step down" } else { "Step up" };
+        part.widget_info(|| WidgetInfo::labeled(WidgetType::Button, on, label));
+    }
+    // The three parts are one field: a border round them, dividers
+    // between.
+    let painter = ui.painter();
+    painter.rect_stroke(
+        rect,
+        radius::CONTROL,
+        Token::Hairline.hairline(),
+        StrokeKind::Inside,
+    );
+    for x in [cell.left(), cell.right()] {
+        painter.line_segment(
+            [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+            Token::Hairline.hairline(),
+        );
+    }
+    if enabled {
+        if let Some(sign) = super::knob::key_step(ui, &response) {
+            next = Some(step_key(f64::from(sign)));
+        }
+        // A mouse drag: a step for each 10 points, kept between frames.
+        if response.dragged() {
+            let key = id.with("drag");
+            let delta = response.drag_delta();
+            let kept: f32 = ui.data(|data| data.get_temp(key)).unwrap_or(0.0) + delta.x - delta.y;
+            let steps = (kept / 10.0).trunc();
+            ui.data_mut(|data| data.insert_temp(key, kept - steps * 10.0));
+            if steps != 0.0 {
+                next = Some(step_key(f64::from(steps)));
+            }
+        }
+    }
+    let limits = format!(
+        "{} to {}",
+        number_text(low, N::INTEGRAL),
+        number_text(high, N::INTEGRAL)
+    );
+    let pad = super::pad::Pad {
+        title,
+        limits: &limits,
+        current: &shown,
+        keys: super::pad::Keys::number(low < 0.0, !N::INTEGRAL),
+        default: false,
+    };
+    let read = |text: &str| {
+        let number: f64 = text
+            .trim()
+            .replace(',', ".")
+            .replace('\u{2212}', "-")
+            .parse()
+            .ok()
+            .filter(|number: &f64| number.is_finite() && (!N::INTEGRAL || number.fract() == 0.0))
+            .ok_or_else(|| {
+                let kind = if N::INTEGRAL {
+                    "a whole number"
+                } else {
+                    "a number"
+                };
+                format!("Not a number. Type {kind} from {limits}.")
+            })?;
+        if number < low || number > high {
+            return Err(format!("{text} is out of range: {limits}."));
+        }
+        Ok(number)
+    };
+    if let Some(super::pad::Entered::Value(typed)) = super::pad::show(ui.ctx(), id, &pad, read) {
+        next = Some(typed);
+    }
+    if let Some(next) = next {
+        // A step on a fractional value stays on the step's grid.
+        let next = if N::INTEGRAL {
+            next
+        } else {
+            (next / step).round() * step
+        };
+        let next = N::from_f64(next.clamp(low, high));
+        if next != *value {
+            *value = next;
+            response.mark_changed();
+        }
+    }
+    response
+}
+
+/// The text of a number field's value: whole, or with at most two
+/// decimals.
+fn number_text(value: f64, integral: bool) -> String {
+    if integral {
+        format!("{value:.0}")
+    } else {
+        let text = format!("{value:.2}");
+        text.trim_end_matches('0').trim_end_matches('.').to_owned()
+    }
 }
 
 /// A rounded toggle, as wide as its label or `width`. When on, it fills
@@ -591,6 +738,15 @@ pub fn toggle(
     let (rect, response) = ui.allocate_exact_size(size, sense);
     pressed_off(ui, &response, enabled);
     paint_toggle(ui, rect, response, label, enabled, on, lit)
+}
+
+/// A [`toggle`] as high as an [`action`] ([`CONTROL`]), for a row that
+/// holds actions too: one height for the row.
+pub fn action_toggle(ui: &mut Ui, label: &str, enabled: bool, on: bool, lit: Token) -> Response {
+    let size = Vec2::new(toggle_width(ui, label), CONTROL);
+    // The ID of its place: sibling rows have the same `ui.id()`.
+    let (rect, place) = ui.allocate_exact_size(size, Sense::hover());
+    toggle_at(ui, rect, place.id.with("toggle"), label, enabled, on, lit)
 }
 
 /// The width of a [`toggle`] that is as wide as its label.
@@ -1200,20 +1356,36 @@ pub fn list_row(ui: &mut Ui, label: &str, detail: &str, current: bool, enabled: 
     response
 }
 
-/// A single-line text field.
+/// A single-line text field. While it has the focus, it tells the
+/// on-screen keyboard ([`super::keyboard`]) its hint (the keyboard's
+/// label), its text and its caret.
 pub fn text_field(ui: &mut Ui, value: &mut String, hint: &str, width: f32) -> Response {
     let margin = field_margin(ui);
-    ui.add(
-        egui::TextEdit::singleline(value)
-            .font(Role::Body.font())
-            .hint_text(
-                egui::RichText::new(hint)
-                    .font(Role::Body.font())
-                    .color(Token::Faint.color()),
-            )
-            .margin(margin)
-            .desired_width(width),
-    )
+    let output = egui::TextEdit::singleline(value)
+        .font(Role::Body.font())
+        .hint_text(
+            egui::RichText::new(hint)
+                .font(Role::Body.font())
+                .color(Token::Faint.color()),
+        )
+        .margin(margin)
+        .desired_width(width)
+        .show(ui);
+    let response = output.response.response;
+    if response.has_focus() {
+        let caret = output
+            .cursor_range
+            .map_or(value.chars().count(), |range| range.primary.index);
+        let field = super::keyboard::Field {
+            id: response.id,
+            label: hint.to_owned(),
+            text: value.clone(),
+            caret,
+            rect: response.rect,
+        };
+        super::keyboard::note_field(ui.ctx(), field);
+    }
+    response
 }
 
 /// The margin of a one-line text field in the body font that makes it a
@@ -1252,11 +1424,20 @@ pub fn popover<R>(
         Pos2::new(full.right(), foot(ctx, top)),
     );
     let width = width.min(window.width() - EDGES);
+    // While the on-screen keyboard shows, the popover moves up above it
+    // as far as the top bar lets it. Its height does not change, so its
+    // rows (and the focused field) stay as they are.
+    let place = super::keyboard::top(ctx).map_or(window, |keyboard| {
+        Rect::from_min_max(
+            window.min,
+            Pos2::new(window.right(), window.bottom().min(keyboard)),
+        )
+    });
     egui::Area::new(id)
         .order(egui::Order::Foreground)
         .fixed_pos(pos)
         .pivot(pivot)
-        .constrain_to(window.shrink(space::S12))
+        .constrain_to(place.shrink(space::S12))
         .fade_in(false)
         // egui sizes a new area at most 400 px high; a popover's scroll
         // area would stay at that. The window's height is the bound.
@@ -1347,7 +1528,7 @@ pub fn free_height(ui: &Ui, below: f32) -> f32 {
 }
 
 /// The frame of a popover or a modal.
-fn popover_frame() -> egui::Frame {
+pub(super) fn popover_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(Token::Surface.color())
         .stroke(Token::Hairline.hairline())
@@ -1442,9 +1623,9 @@ fn paint_track(ui: &Ui, rect: Rect, position: f32, enabled: bool) -> Rect {
 /// finely); a click alone does not. Ctrl-click (Cmd-click on macOS) sets
 /// `reset`. Returns the new value while the operator moves it. A disabled
 /// slider is faint and does not react. The reading is the scale's label,
-/// which a click, a tap or Enter on the track lets the operator type (with
-/// Reset beside the field), or `reading` when given (a plug-in's own text),
-/// which is not typed. The track is [`ROW`] high.
+/// which a click, a tap or Enter on the track opens in the number pad
+/// (with Default for `reset`), or `reading` when given (a plug-in's own
+/// text), which is not typed. The track is [`ROW`] high.
 #[allow(clippy::too_many_arguments, reason = "one control's facts")]
 pub fn slider(
     ui: &mut Ui,
@@ -1466,13 +1647,11 @@ pub fn slider(
         Vec2::new(width - 8.0, track_height),
     );
     let typing = id.with("typed");
-    // While the field is open, Reset covers the track and takes the click.
-    let sense = if enabled && !typing_open(ui.ctx(), typing) {
+    let sense = if enabled {
         Sense::click_and_drag()
     } else {
         Sense::hover()
     };
-    let reset_typed = reading.is_none() && typed_reset(ui, typing, track_rect, enabled);
     let response = ui.interact(track_rect.expand2(Vec2::new(4.0, 2.0)), id, sense);
     // The drag keeps a position, not a value, so it can leave "Off".
     let position = drag_position(ui, &response, id, scale.position(value));
@@ -1491,9 +1670,6 @@ pub fn slider(
         label_row.max,
     );
     let token = if enabled { Token::Text } else { Token::Dim };
-    if reading.is_none() {
-        open_on_enter(ui, &response, typing);
-    }
     let typed = if let Some(reading) = reading {
         paint_text(
             ui,
@@ -1506,27 +1682,20 @@ pub fn slider(
         );
         None
     } else {
-        // The open field takes the right of the track's row, beside Reset.
-        let field = if typing_open(ui.ctx(), typing) {
-            Rect::from_min_max(
-                Pos2::new(track_rect.center().x, track_rect.top()),
-                track_rect.max,
-            )
-        } else {
-            reading_rect
+        super::pad::open_on_enter(ui, &response, typing);
+        let entry = super::pad::ValueEntry {
+            title: name,
+            scale: &scale,
+            shown,
+            default: Some(reset),
         };
-        typed_reading(ui, typing, field, enabled, &scale, shown, token)
+        typed_reading(ui, typing, reading_rect, enabled, &entry, token)
     };
-    let track = if typing_open(ui.ctx(), typing) {
-        track_rect
-    } else {
-        paint_track(ui, track_rect, position, enabled)
-    };
+    let track = paint_track(ui, track_rect, position, enabled);
     focus_outline(ui, &response, track_rect);
     response.widget_info(|| WidgetInfo::slider(enabled, f64::from(shown), name));
     let reset = scale.position(reset);
-    let target =
-        horizontal_target(ui, &response, track, position, reset).or(reset_typed.then_some(reset));
+    let target = horizontal_target(ui, &response, track, position, reset);
     keep_drag(ui, &response, id, target);
     target
         .map(|position| scale.value(position))
@@ -1535,9 +1704,9 @@ pub fn slider(
 }
 
 /// A one-row slider: a track, then the reading in mono at the right. It
-/// acts as [`slider`]; `name` is for screen readers. While its typed value
-/// is open, Reset covers the track. Under 80 px wide it leaves out the
-/// reading and shows it on hover. It is [`ROW`] high.
+/// acts as [`slider`]; `name` is for screen readers and the number pad's
+/// title. Under 80 px wide it leaves out the reading and shows it on
+/// hover. It is [`ROW`] high.
 pub fn inline_slider(
     ui: &mut Ui,
     id: Id,
@@ -1576,28 +1745,28 @@ pub fn inline_slider(
         Pos2::new(rect.right() - reading, rect.bottom()),
     );
     let typing = id.with("typed");
-    // While the field is open, Reset covers the track and takes the click.
-    let sense = if enabled && !typing_open(ui.ctx(), typing) {
+    let sense = if enabled {
         Sense::click_and_drag()
     } else {
         Sense::hover()
     };
-    let reset_typed = typed_reset(ui, typing, track_rect, enabled);
     let response = ui.interact(track_rect, id, sense);
     let position = drag_position(ui, &response, id, scale.position(value));
     let shown = scale.value(position);
-    let track = if typing_open(ui.ctx(), typing) {
-        track_rect
-    } else {
-        paint_track(ui, track_rect, position, enabled)
-    };
+    let track = paint_track(ui, track_rect, position, enabled);
     let (response, typed) = if width >= 80.0 {
-        open_on_enter(ui, &response, typing);
+        super::pad::open_on_enter(ui, &response, typing);
         let reading = Rect::from_min_max(
             Pos2::new(rect.right() - reading_width, rect.top()),
             rect.max,
         );
-        let typed = typed_reading(ui, typing, reading, enabled, &scale, shown, Token::Dim);
+        let entry = super::pad::ValueEntry {
+            title: name,
+            scale: &scale,
+            shown,
+            default: Some(reset),
+        };
+        let typed = typed_reading(ui, typing, reading, enabled, &entry, Token::Dim);
         (response, typed)
     } else {
         (response.hint(scale.label(shown)), None)
@@ -1605,8 +1774,7 @@ pub fn inline_slider(
     focus_outline(ui, &response, track_rect);
     response.widget_info(|| WidgetInfo::slider(enabled, f64::from(shown), name));
     let reset = scale.position(reset);
-    let target =
-        horizontal_target(ui, &response, track, position, reset).or(reset_typed.then_some(reset));
+    let target = horizontal_target(ui, &response, track, position, reset);
     keep_drag(ui, &response, id, target);
     target
         .map(|position| scale.value(position))
@@ -1614,220 +1782,36 @@ pub fn inline_slider(
         .filter(|target| target.total_cmp(&shown).is_ne())
 }
 
-/// The egui memory key of the open typed value ([`Typing`]). One typed
-/// value is open at a time.
-fn typing_key() -> Id {
-    Id::new("typed-value")
-}
-
-/// The open typed value: the ID of its reading, the text so far, whether
-/// the field had its first focus, and whether Enter found text that does
-/// not read.
-#[derive(Clone, Debug)]
-struct Typing {
-    owner: Id,
-    text: String,
-    focused: bool,
-    refused: bool,
-}
-
-/// What a typed value did in one frame.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Typed<T> {
-    /// No field: the caller paints the reading.
-    Closed,
-    /// The field is open in place of the reading.
-    Open,
-    /// The operator pressed Enter on text that reads as this value. The
-    /// field is closed.
-    Entered(T),
-}
-
-/// True while the typed value of `id` is open.
-pub fn typing_open(ctx: &egui::Context, id: Id) -> bool {
-    ctx.data(|data| data.get_temp::<Typing>(typing_key()))
-        .is_some_and(|typing| typing.owner == id)
-}
-
-/// Opens the typed value of `id`, in place of any other.
-pub fn open_typing(ctx: &egui::Context, id: Id) {
-    let typing = Typing {
-        owner: id,
-        text: String::new(),
-        focused: false,
-        refused: false,
-    };
-    ctx.data_mut(|data| data.insert_temp(typing_key(), typing));
-}
-
-/// Opens the typed value of `id` when Enter is pressed while `control` (a
-/// track or a fader) has the keyboard focus: the keyboard's way to type a
-/// value.
-pub fn open_on_enter(ui: &Ui, control: &Response, id: Id) {
-    if control.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
-        open_typing(ui.ctx(), id);
-    }
-}
-
-/// While the typed value of `id` is open, Reset in `rect`: it sets the
-/// control to its reset value and closes the field. It is the touch way to
-/// reset, as Ctrl-click (Cmd-click) is the mouse way. Call it before
-/// [`typed`] in the frame, so it still shows on the frame of the click that
-/// takes the focus from the field. Returns true on its click.
-pub fn typed_reset(ui: &Ui, id: Id, rect: Rect, enabled: bool) -> bool {
-    if !typing_open(ui.ctx(), id) {
-        return false;
-    }
-    let label = "Reset";
-    let width = galley(ui, label, Role::Body, Token::Text, f32::INFINITY)
-        .size()
-        .x
-        + space::S8 * 2.0;
-    // A finger-size target: `rect` is a row of that height.
-    let size = least(Vec2::new(width, rect.height().max(LINE)));
-    let place = Rect::from_min_size(
-        Pos2::new(rect.left(), rect.center().y - size.y / 2.0),
-        Vec2::new(size.x.min(rect.width().max(size.x)), size.y),
-    );
-    let clicked = toggle_at(
-        ui,
-        place,
-        id.with("reset"),
-        label,
-        enabled,
-        false,
-        Token::Text,
-    )
-    .hint("Set the default value")
-    .clicked();
-    if clicked {
-        cancel_typing(ui.ctx());
-    }
-    clicked
-}
-
-/// A reading in `rect` that a click or a tap turns into a text field in
-/// its place, with the reading as the hint ([`open_on_enter`] is the
-/// keyboard's way). Enter gives the value that `read` makes of the text.
-/// Text that does not read keeps the field open, outlined in the fault
-/// colour, with "Cannot read" and what to type at its side. Esc
-/// ([`cancel_typing`]) or a click elsewhere closes the field with no
-/// change. A disabled reading does not open. The reading takes a finger
-/// around it.
-pub fn typed<T>(
-    ui: &mut Ui,
-    id: Id,
-    rect: Rect,
-    enabled: bool,
-    hint: &str,
-    read: impl Fn(&str) -> Option<T>,
-) -> Typed<T> {
-    let open = ui
-        .data(|data| data.get_temp::<Typing>(typing_key()))
-        .filter(|typing| typing.owner == id);
-    let Some(mut typing) = open else {
-        let sense = if enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        };
-        let area = hit(rect);
-        let response = ui.interact(area, id.with("reading"), sense);
-        if response.hint("Click to type a value").clicked() {
-            open_typing(ui.ctx(), id);
-        }
-        return Typed::Closed;
-    };
-    let before = typing.text.clone();
-    let field = egui::TextEdit::singleline(&mut typing.text)
-        .id(id.with("field"))
-        .font(Role::Mono.font())
-        .hint_text(
-            egui::RichText::new(hint)
-                .font(Role::Mono.font())
-                .color(Token::Dim.color()),
-        )
-        .margin(egui::Margin::symmetric(4, 0))
-        .desired_width(rect.width());
-    let response = ui.put(rect, field);
-    if typing.text != before {
-        typing.refused = false;
-    }
-    if !typing.focused {
-        response.request_focus();
-        typing.focused = true;
-    } else if !response.has_focus() {
-        let entered =
-            response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-        if !entered {
-            ui.data_mut(|data| data.remove::<Typing>(typing_key()));
-            return Typed::Closed;
-        }
-        if let Some(value) = read(&typing.text) {
-            ui.data_mut(|data| data.remove::<Typing>(typing_key()));
-            return Typed::Entered(value);
-        }
-        // The text does not read: the field stays, with the reason.
-        typing.refused = true;
-        typing.focused = false;
-    }
-    if typing.refused {
-        ui.painter().rect_stroke(
-            rect.expand(space::S2),
-            radius::SMALL,
-            Stroke::new(HAIRLINE, Token::Fault.color()),
-            StrokeKind::Outside,
-        );
-        response.show_tooltip_text(
-            "Cannot read this. Type a number with an optional unit: -6, -6 dB, 2k, 1.5 s, L30, C, off",
-        );
-    }
-    ui.data_mut(|data| data.insert_temp(typing_key(), typing));
-    Typed::Open
-}
-
-/// Closes the open typed value, if any, with no change. Returns true when
-/// one was open: Esc then does nothing else.
-pub fn cancel_typing(ctx: &egui::Context) -> bool {
-    ctx.data_mut(|data| {
-        let open = data.get_temp::<Typing>(typing_key()).is_some();
-        data.remove::<Typing>(typing_key());
-        open
-    })
-}
-
-/// The reading of `shown` on `scale` at the right of `rect`, which a click
-/// or a tap turns into a typed value ([`typed`]). Returns the typed
-/// value, in the scale's range, when the operator presses Enter on one
-/// that reads ([`parse_value`]).
+/// The reading of `entry` at the right of `rect`, in mono, which a click
+/// or a tap turns into the number pad ([`super::pad::reading`]). A reading
+/// that does not fit leaves out its unit, so its number stays whole.
+/// Returns the typed value, or the default, when the operator gives one.
 pub fn typed_reading(
-    ui: &mut Ui,
+    ui: &Ui,
     id: Id,
     rect: Rect,
     enabled: bool,
-    scale: &Scale,
-    shown: f32,
+    entry: &super::pad::ValueEntry<'_>,
     token: Token,
 ) -> Option<f32> {
-    let reading = scale.label(shown);
-    match typed(ui, id, rect, enabled, &reading, |text| {
-        parse_value(scale, text)
-    }) {
-        Typed::Closed => {
-            paint_text(
-                ui,
-                rect.right_center(),
-                Align2::RIGHT_CENTER,
-                reading,
-                Role::Mono,
-                token,
-                rect.width(),
-            );
-            None
-        }
-        Typed::Open => None,
-        Typed::Entered(value) => Some(value),
-    }
+    let label = entry.scale.label(entry.shown);
+    let wide = galley(ui, label.as_str(), Role::Mono, token, f32::INFINITY)
+        .size()
+        .x;
+    let shown = match label.rsplit_once(' ') {
+        Some((number, _)) if wide > rect.width() => number.to_owned(),
+        _ => label,
+    };
+    paint_text(
+        ui,
+        rect.right_center(),
+        Align2::RIGHT_CENTER,
+        shown,
+        Role::Mono,
+        token,
+        rect.width(),
+    );
+    super::pad::reading(ui, id, rect, enabled, entry)
 }
 
 /// The value that `text` gives on `scale`, in its range: a number with an
@@ -1839,6 +1823,13 @@ pub fn typed_reading(
 /// with a sign (`L-30`) or a second number is `None`, and the field says
 /// it cannot read it.
 pub fn parse_value(scale: &Scale, text: &str) -> Option<f32> {
+    read_value(scale, text).map(|value| value.clamp(scale.min, scale.max))
+}
+
+/// The value that `text` gives on `scale`, as [`parse_value`] reads it,
+/// but not clamped to the scale's range: the number pad refuses a value
+/// outside it.
+pub fn read_value(scale: &Scale, text: &str) -> Option<f32> {
     // The minus sign and the dashes read as a minus. Every step works on
     // characters, so no text can cut a character in two.
     let text: String = text
@@ -1864,7 +1855,7 @@ pub fn parse_value(scale: &Scale, text: &str) -> Option<f32> {
         let (number, unit) = split_number(&text)?;
         number * unit_factor(scale.format, unit.trim())?
     };
-    value.is_finite().then(|| value.clamp(scale.min, scale.max))
+    value.is_finite().then_some(value)
 }
 
 /// A number at the start of `text` and what follows it. The number is an
@@ -2037,9 +2028,20 @@ pub fn drop_target(ui: &Ui, rect: Rect, corner: egui::CornerRadius, words: &str)
     );
 }
 
+/// How long an armed [`two_step`] waits for its second tap, in seconds.
+pub const ARMED_TIME: f64 = 10.0;
+
+/// The egui memory key of the armed [`two_step`]: its ID and when it was
+/// armed.
+fn armed_key() -> Id {
+    Id::new("two-step-armed")
+}
+
 /// An action for a change that cannot be undone, such as a removal. The
 /// first click arms it: `armed` holds `this`, and the action shows
-/// `confirm`, selected. The second click returns true and disarms it.
+/// `confirm`, selected, with Cancel beside it. The second click returns
+/// true and disarms it. Cancel, or [`ARMED_TIME`] with no second click,
+/// disarms it.
 pub fn two_step<T: PartialEq>(
     ui: &mut Ui,
     armed: &mut Option<T>,
@@ -2048,17 +2050,58 @@ pub fn two_step<T: PartialEq>(
     confirm: &str,
     enabled: bool,
 ) -> bool {
+    let id = ui.id().with(("two-step", label));
+    let now = ui.input(|input| input.time);
+    if armed.as_ref() == Some(&this) {
+        let since = ui.data(|data| data.get_temp::<(Id, f64)>(armed_key()));
+        match since {
+            Some((owner, at)) if owner == id && now - at >= ARMED_TIME => *armed = None,
+            Some((owner, at)) if owner == id => {
+                #[allow(clippy::cast_possible_truncation, reason = "a few seconds")]
+                let left = (ARMED_TIME - (now - at)) as f32;
+                ui.ctx().request_repaint_after_secs(left);
+            }
+            _ => {
+                ui.data_mut(|data| data.insert_temp(armed_key(), (id, now)));
+            }
+        }
+    }
     let confirming = armed.as_ref() == Some(&this);
     let shown = if confirming { confirm } else { label };
-    // The confirm keeps the look of the action it confirms.
+    // The confirm keeps the look of the action it confirms; Cancel is
+    // beside it, on its row.
     let kind = ActionKind::of(label);
-    if !action_in(ui, shown, kind, Token::Text, enabled, confirming).clicked() {
+    let pair = |ui: &mut Ui| {
+        let clicked = action_in(ui, shown, kind, Token::Text, enabled, true).clicked();
+        (clicked, action(ui, "Cancel", true, false).clicked())
+    };
+    let (clicked, cancel) = match (confirming, ui.layout().is_horizontal()) {
+        (true, true) => pair(ui),
+        // In a column, the pair takes a row of its own.
+        (true, false) => {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = space::S8;
+                pair(ui)
+            })
+            .inner
+        }
+        (false, _) => {
+            let clicked = action_in(ui, shown, kind, Token::Text, enabled, false).clicked();
+            (clicked, false)
+        }
+    };
+    if cancel {
+        *armed = None;
+        return false;
+    }
+    if !clicked {
         return false;
     }
     if confirming {
         *armed = None;
     } else {
         *armed = Some(this);
+        ui.data_mut(|data| data.insert_temp(armed_key(), (id, now)));
     }
     confirming
 }
@@ -2104,7 +2147,7 @@ struct Reason {
 
 /// Notes a press on a disabled shared control, so that its reason
 /// ([`Hint::hint`]) shows as a line of text: a finger has no hover.
-fn pressed_off(ui: &Ui, response: &Response, enabled: bool) {
+pub(super) fn pressed_off(ui: &Ui, response: &Response, enabled: bool) {
     if !enabled && response.contains_pointer() && ui.input(|input| input.pointer.primary_pressed())
     {
         let pass = ui.ctx().cumulative_pass_nr();

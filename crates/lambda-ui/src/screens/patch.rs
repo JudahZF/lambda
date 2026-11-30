@@ -976,7 +976,7 @@ fn fixed_latency(
     };
     #[allow(clippy::cast_precision_loss, reason = "at most 100 000 µs")]
     let most = MAX_FIXED_LATENCY_US as f32 / 1000.0;
-    number(ui, &mut ms, 0.0..=most, 64.0);
+    number(ui, "Latency", &mut ms, 0.0..=most, 0.1, 64.0);
     text(ui, "ms", Role::Body, Token::Dim);
     if ms.to_bits() == current.to_bits() {
         if cx
@@ -1148,7 +1148,14 @@ fn receive_delay(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show) {
         cell(ui, "Receive delay", NAME, Role::Body, Token::Dim);
         let current = show.aes67.delay.us();
         let mut us = cx.view.receive_delay.unwrap_or(current);
-        number(ui, &mut us, 1..=ReceiveDelay::MAX_US, 72.0);
+        number(
+            ui,
+            "Receive delay",
+            &mut us,
+            1..=ReceiveDelay::MAX_US,
+            100.0,
+            72.0,
+        );
         text(ui, "µs", Role::Body, Token::Dim);
         cx.view.receive_delay = (us != current).then_some(us);
         if let Some(delay) = cx.view.receive_delay.and_then(ReceiveDelay::from_us)
