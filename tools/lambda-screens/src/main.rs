@@ -34,7 +34,14 @@ struct Variant {
     scale: DisplayScale,
 }
 
-const VARIANTS: [Variant; 8] = [
+const VARIANTS: [Variant; 9] = [
+    // A 15.6-inch 1080p console screen at 100 %.
+    Variant {
+        name: "1080p-100",
+        size: Vec2::new(1920.0, 1080.0),
+        touch: true,
+        scale: DisplayScale::X100,
+    },
     Variant {
         name: "mouse-1600x1000",
         size: Vec2::new(1600.0, 1000.0),
@@ -1418,7 +1425,7 @@ mod tests {
     /// say B.
     #[test]
     fn no_input_chip_reads_only_an_ellipsis() {
-        for variant in &VARIANTS[1..3] {
+        for variant in &VARIANTS[2..4] {
             let mut rig = Rig::new(variant);
             warnings(&mut rig);
             rig.frames(2);
@@ -1473,7 +1480,7 @@ mod tests {
                 .contains(name)
         });
         for (name, shot) in editors {
-            for variant in &VARIANTS[1..3] {
+            for variant in &VARIANTS[2..4] {
                 let mut rig = Rig::new(variant);
                 if !shot(&mut rig) {
                     continue;
