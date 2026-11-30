@@ -273,6 +273,31 @@ pub(crate) fn request(cx: &mut Cx<'_>, request: SceneRequest) {
     cx.commands.push(Command::Request(Request::Scene(request)));
 }
 
+/// True if Go acts now: the client may recall scenes, the link is up, the
+/// show has a next scene, and no scene request of this client waits for
+/// its answer (the next scene may be about to change). The one rule of
+/// every Go: the Scenes screen, the soft key bar and a Go soft key.
+pub fn can_go(cx: &Cx<'_>, show: &Show) -> bool {
+    cx.online
+        && cx
+            .mirror
+            .access()
+            .allows(&Request::Scene(SceneRequest::Next))
+        && show.pointers.next.is_some_and(|id| show.scene(id).is_ok())
+        && !cx.mirror.scene_waits()
+}
+
+/// Recalls the next scene when Go acts ([`can_go`]). The request names the
+/// scene, so the engine recalls that scene or none. Go needs no second
+/// click.
+pub fn go(cx: &mut Cx<'_>, show: &Show) {
+    if can_go(cx, show)
+        && let Some(go) = lambda_protocol::guarded_go(show)
+    {
+        request(cx, go);
+    }
+}
+
 /// Go, as wide as its area and the tallest control of the screen, names
 /// what it recalls and whether it waits; then Previous, Next and Undo
 /// recall; then the ramp that runs and the recall fault, if any. Go sends
@@ -298,12 +323,11 @@ fn transport(ui: &mut Ui, cx: &mut Cx<'_>, show: &Show, width: f32) {
         None => "No next scene. Choose one with Next, or with Set as next on a scene.",
     };
     ui.add_space(space::S8);
-    if go_button(ui, &label, width, online && next.is_some() && !waiting)
+    if go_button(ui, &label, width, can_go(cx, show))
         .on_hover_text(hint)
         .clicked()
-        && let Some(go) = lambda_protocol::guarded_go(show)
     {
-        request(cx, go);
+        go(cx, show);
     }
     ui.add_space(space::S4);
     ui.horizontal_wrapped(|ui| {

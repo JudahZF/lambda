@@ -5,7 +5,9 @@
 //! action names, or into a change of UI state (a mix, a spill): [`press`]
 //! is the one path of a click on the bar and of F1 to F12 (with Shift, 13
 //! to 24). The bar lines up with the mixer: its "Soft keys…" entry sits
-//! over the layer rail, and the keys start over the first column.
+//! over the layer rail, and the keys start over the first column. For a
+//! client that may recall scenes, the right end of the bar holds the next
+//! scene, ‹, › and Go ([`scene_block`]).
 
 use egui::{Align2, Id, Pos2, Rect, Sense, Ui, Vec2};
 use lambda_model::{
@@ -212,7 +214,7 @@ fn step_look(cx: &Cx<'_>, show: &Show, step: SceneStep) -> Look {
         SceneStep::Go => {
             let waiting = cx.mirror.scene_waits();
             Look {
-                enabled: online && next.is_some() && !waiting,
+                enabled: super::scenes::can_go(cx, show),
                 state: words(match next {
                     Some(next) if waiting => format!("{next} · waiting"),
                     Some(next) => next,
@@ -346,11 +348,7 @@ pub fn press(cx: &mut Cx<'_>, show: &Show, key: &SoftKey) {
     match key.action {
         SoftKeyAction::Control(MidiAction::RecallScene(id)) => scene(cx, SceneRequest::Recall(id)),
         // The key shows the next scene or cue, so Go names it.
-        SoftKeyAction::Control(MidiAction::Scene(SceneStep::Go)) => {
-            if let Some(go) = lambda_protocol::guarded_go(show) {
-                scene(cx, go);
-            }
-        }
+        SoftKeyAction::Control(MidiAction::Scene(SceneStep::Go)) => super::scenes::go(cx, show),
         SoftKeyAction::Control(MidiAction::Scene(step)) => scene(
             cx,
             match step {
@@ -452,7 +450,19 @@ pub fn bar(ui: &mut Ui, cx: &mut Cx<'_>) {
     if entry.clicked() {
         open_editor(cx, rail.left_top() - Vec2::new(0.0, 520.0));
     }
-    let keys = layout.body;
+    let mut keys = layout.body;
+    // The next scene and Go take the right end, for a client that may
+    // recall scenes, while the show has scenes.
+    let scenes = !show.scenes.is_empty()
+        && cx
+            .mirror
+            .access()
+            .allows(&Request::Scene(SceneRequest::Next));
+    if scenes {
+        let block = Rect::from_min_max(Pos2::new(keys.right() - SCENE_BLOCK, keys.top()), keys.max);
+        scene_block(ui, cx, show, block);
+        keys.max.x = block.left() - space::S12;
+    }
     let count = show.soft_keys.len();
     #[allow(clippy::cast_precision_loss, reason = "at most 24 keys")]
     let width = ((keys.width() - space::S6 * (count as f32 - 1.0)) / count as f32).min(STRIP_WIDTH);
@@ -464,6 +474,167 @@ pub fn bar(ui: &mut Ui, cx: &mut Cx<'_>) {
         if key_at(ui, cx, show, key, index, rect).clicked() {
             press(cx, show, key);
         }
+    }
+}
+
+/// The width of the next scene's box in the scene block.
+const NEXT: f32 = 250.0;
+/// The width of Go in the scene block.
+const GO: f32 = 112.0;
+/// The width of the scene block of the bar: the next scene, ‹, › and Go.
+const SCENE_BLOCK: f32 = NEXT + (KEY + space::S8) * 2.0 + space::S8 + GO;
+
+/// The scene block in `rect`, at the right end of the bar: the next scene
+/// (`Next scene` over its number and name; a tap opens Scenes), ‹ and ›
+/// (the previous and the next scene become the next one), and Go, the
+/// Scenes screen's Go ([`super::scenes::go`]) with its rule.
+fn scene_block(ui: &Ui, cx: &mut Cx<'_>, show: &Show, rect: Rect) {
+    let next = Rect::from_min_size(rect.min, Vec2::new(NEXT, rect.height()));
+    next_scene_box(ui, cx, show, next);
+    let mut left = next.right() + space::S8;
+    for (arrow, request, hint) in [
+        (
+            "‹",
+            SceneRequest::Previous,
+            "The previous scene becomes the next one",
+        ),
+        (
+            "›",
+            SceneRequest::Next,
+            "The scene after it becomes the next one",
+        ),
+    ] {
+        let step = Rect::from_min_size(Pos2::new(left, rect.top()), Vec2::new(KEY, rect.height()));
+        left = step.right() + space::S8;
+        let id = Id::new(("bar-scene-step", arrow));
+        if toggle_at(ui, step, id, arrow, cx.online, false, Token::Text)
+            .on_hover_text(hint)
+            .clicked()
+        {
+            cx.commands.push(Command::Request(Request::Scene(request)));
+        }
+    }
+    let go = Rect::from_min_max(Pos2::new(rect.right() - GO, rect.top()), rect.max);
+    go_key(ui, cx, show, go);
+}
+
+/// The next scene's box of the scene block in `rect`: `Next scene` (and
+/// `waiting` while a scene request waits) over the next scene's number
+/// and name, or `No next scene`. A tap opens Scenes.
+fn next_scene_box(ui: &Ui, cx: &mut Cx<'_>, show: &Show, next: Rect) {
+    let response = ui.interact(next, Id::new("bar-next-scene"), Sense::click());
+    let fill = if response.hovered() {
+        Token::HoverFill
+    } else {
+        Token::Surface
+    };
+    let painter = ui.painter();
+    painter.rect_filled(next, radius::CONTROL, fill.color());
+    painter.rect_stroke(
+        next,
+        radius::CONTROL,
+        Token::Hairline.hairline(),
+        egui::StrokeKind::Inside,
+    );
+    let inner = next.shrink2(Vec2::new(space::S10, space::S4));
+    let waiting = cx.mirror.scene_waits();
+    paint_text(
+        ui,
+        Pos2::new(inner.left(), inner.top() + LINE / 2.0),
+        Align2::LEFT_CENTER,
+        if waiting {
+            "Next scene · waiting"
+        } else {
+            "Next scene"
+        },
+        Role::Label,
+        Token::Dim,
+        inner.width(),
+    );
+    let line = Rect::from_min_max(Pos2::new(inner.left(), inner.bottom() - LINE), inner.max);
+    let scene = show.pointers.next.and_then(|id| show.scene(id).ok());
+    let words = match scene {
+        Some(scene) if show.pointers.list.is_none() => {
+            crate::screens::strip::paint_head(
+                ui,
+                line,
+                &scene.number.to_string(),
+                &scene.name,
+                line.right(),
+            );
+            format!("{} {}", scene.number, scene.name)
+        }
+        Some(scene) => {
+            let label = super::scenes::cue_label(show, show.pointers.cue, scene);
+            crate::screens::strip::paint_head(ui, line, "", &label, line.right());
+            label
+        }
+        None => {
+            let words = "No next scene";
+            paint_text(
+                ui,
+                line.left_center(),
+                Align2::LEFT_CENTER,
+                words,
+                Role::Body,
+                Token::Dim,
+                line.width(),
+            );
+            words.to_owned()
+        }
+    };
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            true,
+            format!("Next scene {words}"),
+        )
+    });
+    if response
+        .on_hover_text(format!("Next scene: {words}. Open Scenes"))
+        .clicked()
+    {
+        cx.view.screen = crate::app::Screen::Scenes;
+        cx.view.overlay = None;
+    }
+}
+
+/// Go of the scene block in `rect`: filled in the success colour while it
+/// acts ([`super::scenes::can_go`]), else faint.
+fn go_key(ui: &Ui, cx: &mut Cx<'_>, show: &Show, rect: Rect) {
+    let enabled = super::scenes::can_go(cx, show);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let response = ui.interact(rect, Id::new("bar-go"), sense);
+    let (fill, text) = match (enabled, response.hovered()) {
+        (false, _) => (Token::SegmentOff.color(), Token::Faint),
+        (true, false) => (Token::Success.color(), Token::Base),
+        (true, true) => (Token::Success.color().gamma_multiply(0.85), Token::Base),
+    };
+    ui.painter().rect_filled(rect, radius::CONTROL, fill);
+    paint_text(
+        ui,
+        rect.center(),
+        Align2::CENTER_CENTER,
+        "Go",
+        Role::Title,
+        text,
+        rect.width(),
+    );
+    crate::theme::widgets::focus_outline(ui, &response, rect);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, "Go"));
+    let hint = if enabled {
+        "Recalls the next scene, then makes the scene after it the next one."
+    } else if cx.mirror.scene_waits() {
+        "Waits for the engine's answer to the last scene request."
+    } else {
+        "No next scene. Choose one with ‹ and ›."
+    };
+    if response.on_hover_text(hint).clicked() {
+        super::scenes::go(cx, show);
     }
 }
 
