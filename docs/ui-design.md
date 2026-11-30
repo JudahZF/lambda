@@ -12,7 +12,10 @@ drag of an FX (§5.3) 10 November 2026; the mixer bank (§4: the column
 head, the source row, the processing block, the Solo key) and the scene
 block of the soft key bar (§3.2) 30 November 2026; settings safety (§2.2:
 two steps, result lines, reasons on a press), the Setup rail, sub-tabs
-and cards (§6) and the Screen panel (§3) 30 November 2026. It
+and cards (§6) and the Screen panel (§3) 30 November 2026; text and
+number entry on glass (§3.3: the number pad, number fields, the PIN pad,
+the on-screen keyboard) and the guard's Cancel and time (§2.2) 30
+November 2026. It
 replaces the Quanta Bench style (one monospace face, hairline columns,
 inverted selection). The style is
 Superposition's (`../superposition/docs/ui-design.md`), after T3 Code's
@@ -72,6 +75,7 @@ Type (16 px text on a 22 px line):
 | Mono | Plex Mono 400 | 14 | levels, routes, counts, readouts |
 | MonoSmall | Plex Mono 400 | 12 | fader and meter scales only |
 | Display | Plex Mono 400 | 28 | one value in a pad, a pairing code |
+| Key | Inter 400 | 22 | a digit or a letter on a key of a pad or the on-screen keyboard |
 
 Heights: top bar 64 px, banner 62 px (a 56 px card that holds 52 px
 actions), name bar 84 px, the soft key bar 64 px (keys 52 px), buttons,
@@ -80,7 +84,8 @@ list rows and status rows 48 px (`ROW`), chips 24 px. Stacked rows have an
 8 px gap. The fader cap is 38 × 22 px, a slider thumb 16 × 28 px, a mono
 meter 10 px and a stereo meter two 8 px bars. An EQ handle has an 11 px
 radius. The least mixer column is 108 px; a pinned column (Main, the
-mix) is 132 px. A form popover is 440 px wide.
+mix) is 132 px. A form popover is 440 px wide. A key of the number pad
+and the PIN pad is 68 px high, a key of the on-screen keyboard 60 px.
 
 ### 2.1 One set of sizes, and the display scale
 
@@ -124,6 +129,10 @@ gets the same layouts; the rules below for narrower windows (from
   (`widgets::free_height`: the MIDI targets of a new binding).
   A long list in a popover (the Monitor popover's 40 solo-safe switches)
   is a sub-list that scrolls, with the important switches above it.
+  While the on-screen keyboard shows (§3.3), a popover moves up above
+  it as far as the top bar lets it; its height and its rows stay, so the
+  field in it keeps the focus, and Done closes the keyboard to show what
+  it still covers.
 - A list row keeps its label whole: when the label and its detail do not
   both fit, the detail goes to the hover. A screen paints inside its
   panel only, never over the top bar or the name bar.
@@ -149,8 +158,8 @@ gets the same layouts; the rules below for narrower windows (from
   effect control is one row: the name, the track and the reading.
 - A knob or a value box takes a drag, the wheel and the arrow keys; a
   tap brings it to the touch-and-slide fader beside the view's meters,
-  which types a value and moves finely. A click does not open a typed
-  field on the knob or the box.
+  which moves finely, and a tap on that fader's reading opens the number
+  pad (§3.3). A click does not open the pad on the knob or the box.
 - A banner is two lines high and its message wraps to two lines, so it
   is not cut.
 
@@ -234,11 +243,12 @@ States read from across a dark room, in words or shape and colour:
   `-40`, `-60` and the meter marks `0`, `-6`, `-12`, `-20`, `-40`, so a
   fader mark never reads as the meter's dBFS beside it.
 - **A typed value is read as meant or not at all**
-  (`widgets::parse_value`): a number with a unit of its scale (before a
+  (`widgets::read_value`): a number with a unit of its scale (before a
   space or not), `2k`, `1k2` and `2 kHz` for hertz, a pan side before or
   after the number (`L30`, `30 L`); an unknown unit, a thousands comma
   (`1,500`), a side with a sign (`L-30`) or a second number shows "Cannot
-  read".
+  read". The number pad refuses a value outside the control's range,
+  with the range in words (`300 is out of range: 0 to 254.`).
 - **Actions** (`widgets::action`) are small buttons, one look per kind on
   every screen (`ActionKind::of`, from the label's first word): quiet
   (a hairline border on the base fill), primary (Recall, Store, Record,
@@ -248,8 +258,10 @@ States read from across a dark room, in words or shape and colour:
 - **Every destructive action takes two steps** (`widgets::two_step`): an
   action whose label starts with a danger word, and Restart VM and Reset
   pairing. The first tap arms it and shows its confirm label (`Confirm
-  remove`); the second acts. Esc, another section of Setup or another
-  armed action disarms it. Where the action stops the audio or takes
+  remove`) with Cancel beside it, so a finger has a way out; the second
+  tap acts. Cancel, Esc, another section of Setup, another armed action,
+  or 10 s with no second tap (`widgets::ARMED_TIME`) disarms it. It is
+  one widget for every guard. Where the action stops the audio or takes
   something out of the show (Restart the engine, a rate change, Restart
   VM, Remove from show, Remove surface, Reset pairing), a line next to it
   says what it does before the first tap (`widgets::guard_note`); while it
@@ -281,7 +293,7 @@ opens the Screen panel.
 The Screen panel (`screens/screen.rs`) holds what belongs to this screen
 and not to the show: the display scale (§2.1) with its "Keep this
 size?" prompt; "Lock this screen" and "Set a PIN…" (the surface lock,
-§3.3; "Set a PIN…" opens the PIN field of the next lock); and every
+§3.3; "Set a PIN…" opens the PIN pad of the next lock); and every
 engine reading (DSP, misses, underruns, a waiting transaction, rate,
 block, latency, workers), two to a row. The top bar has no room for the
 readings at 16 px; a reading that warns stays in the bar. Lock is two
@@ -332,8 +344,8 @@ same banner as the engine's notice and replaces it: the title is the verb,
 in the info colour, or in the warn colour when the UI refused. It stays
 until Dismiss, Esc or the next notice.
 
-Esc does the first of these that applies: it cancels a typed value
-(§3.3), closes the overlay, cancels a rename in place, disarms a two-step
+Esc does the first of these that applies: it closes the number pad
+with no change (§3.3), closes the overlay, cancels a rename in place, disarms a two-step
 action, disarms the verb, ends the spill, keeps only the primary of a
 selection of many (§3.4), ends the mix, or dismisses the notice.
 
@@ -526,7 +538,7 @@ or the pairing request is open; with Ctrl, Cmd or Alt held, no key acts
 | Ctrl-click or Cmd-click | On a name tile, a column's free space or a routing row name: add the strip or group to the selection, or remove it (§3.4) |
 | Shift-click | The same places: select the range from the primary strip (§3.4) |
 | Esc | The first that applies of the Esc order (§3) |
-| Enter | On a focused fader, slider track or rotary control (Tab): type a value. In a typed value: set it |
+| Enter | On a focused fader, slider track, touch-and-slide fader or number field (Tab): open the number pad. In the number pad: OK |
 
 Up and Down act on what the selected column's fader is bound to: the
 strip's fader, or in a mix the send that the fader shows (a missing send
@@ -555,27 +567,87 @@ for itself: F5 reloads the page, F11 is full screen and F12 opens the
 developer tools, and Shift with them can do the same. Every soft key is on
 the bar, so the pointer reaches each one.
 
-A click or a tap on a fader's level (a strip, send, DCA or cue column) or
-on a slider's reading, or Enter while the fader or the slider's track
-has the keyboard focus, opens a small text field in its place, with the
-reading as the hint. The operator types a number; the unit is optional
-(`-6`, `-6 dB`; `2k` or `2 kHz` for hertz; `1.5 s` for milliseconds; a
-delay in its shown unit, so `12` is 12 m when the delay shows metres),
-`L30`, `C` or `R30` for pan, and `off` or `-inf` for the bottom of a
-fader. The minus sign (−) and the dashes (– —) read as a minus, and a
-decimal comma as a point (`−6`, `-1,5`); no text can stop the UI. Enter
-sets it, in the control's range, as the same parameter set as a drag;
-text that does not read keeps the field open with a fault outline and
-"Cannot read this" with what to type beside it. Esc or a click elsewhere
-closes the field with no change. While the field is open, Reset beside
-it sets the default (0 dB for a fader): the deliberate touch way to
-reset. The field and Reset are rows a finger high: a fader's Reset sits
-over its field and the fader waits until the field closes; a slider's
-field and Reset take the row of its track. Ctrl-click or Cmd-click on
-the fader's track or a slider's track resets too. A
+**The number pad** (`theme::pad`) is the one way to type a number, for
+a finger, a mouse and a keyboard. A click or a tap on a fader's level (a
+strip, send, DCA or cue column), on a slider's reading, on the reading of
+the touch-and-slide fader of a knob or a value box (§5.1), or on a
+preamp's gain or high-pass reading, or Enter while the fader or the
+track has the keyboard focus, opens it: a popover in the middle of the
+screen over a dimmed backdrop, 420 px wide. Its title says what it sets
+(`Kick level`, `Threshold`, `PTP priority 1`) and, at the right, the
+range in the control's unit (`-60.0 dB to 0.0 dB`). Under it, the
+display: the text so far in the Display role in a field with an accent
+ring (the value now, faint, while it is empty), and a line for the
+reason why OK does not take the text. Then keys 68 px high in three
+columns: 1 to 9; then Backspace, 0 and OK; where the value takes them,
+a row of the sign (−, or L for a pan), 0 and the point (or R for a
+pan) over Backspace, Off (a fader) and OK. Under the keys, "Default"
+at the left where the value has a default, and Cancel at the right.
+
+The text reads as a typed value reads (§2.2): a number with an optional
+unit (`-6`, `-6 dB`; `2k` or `2 kHz` for hertz; `1.5 s` for
+milliseconds; a delay in its shown unit, so `12` is 12 m when the delay
+shows metres), `L30`, `C` or `R30` for pan, and `off` or `-inf` for the
+bottom of a fader. The minus sign (−) and the dashes (– —) read as a
+minus, and a decimal comma as a point (`−6`, `-1,5`); no text can stop
+the UI. OK is off while the text does not read ("Cannot read this…") or
+is out of range (`12.0 dB is out of range: off to +10.0 dB.`), and the
+reason shows under the display and on a press of OK. OK sets the
+value as the same parameter set as a drag, and closes the pad. Default
+sets the default (0 dB for a fader, the parameter's default for a
+knob): the deliberate touch way to reset, as Ctrl-click (Cmd-click) on a
+track is the mouse way. Cancel, Esc or a tap on the backdrop closes the
+pad with no change. A hardware keyboard types into the pad: any text
+(so `2k`, `L30` and `off` still type), Backspace, Enter (OK) and Esc
+(Cancel); while the pad is open no key of the keyboard map acts. A
 double-click or two quick taps on a fader's track do nothing, so a strip
-at Off cannot jump to unity. A send that does not exist yet does not
-reset.
+at Off cannot jump to unity. A send that does not exist yet opens no
+pad.
+
+**Number fields** (`widgets::number`): every whole number of a form or a
+Setup page is "− value +": two step buttons 52 × 48 px and the value
+between them, one field with dividers. − and + step by the field's step
+(1 for counts, ports, channels, PTP priority and domain, the scene
+number, a MIDI channel and message number; 10 µs for a rack time; 16
+frames for a latency reserve; 100 µs for the receive delay; 0.1 ms for a
+fixed latency) and are faint at the ends of the range. A tap on the
+value opens the number pad with the field's name and range, with no
+Default. A mouse drag on the value steps it (a step each 10 points); the
+wheel scrolls the page. With the keyboard focus (Tab) the arrow keys
+step it, and Enter or a typed character opens the pad with that
+character. Enter on the pad of "Move cue to place" also moves the cue,
+as Enter in the old field did.
+
+**The on-screen keyboard** (`theme::keyboard`) is for a console with no
+hardware keyboard. It is a panel docked at the foot of the window, over
+the soft key bar and the name bar, 12 px inside the window:
+
+- It shows when a text field takes the focus by a touch (also a field
+  that opens with the focus a moment after a tap on Rename). It does not
+  show when the focus comes from a mouse click or Tab. A touch on the
+  focused field brings it back after Done.
+- It hides on Done, when the field loses the focus (Enter in a one-line
+  field ends it), and at once when a hardware key is pressed: that key
+  still reaches the field, so a hardware keyboard types as before.
+- Its top row repeats the field's label (the field's hint) and its text
+  with the caret, so the operator sees the text where the panel covers
+  the field; at the right, "A hardware key hides this keyboard."
+- Keys 60 px high: the letters (q to p with Backspace, a to l with
+  Enter, z to m, - and . with Shift), then "123", Space, ‹ and ›
+  (the caret) and Done. Shift is for one letter; a second tap holds it
+  (`Caps lock`), a third lets go; while it is on the key fills with the
+  accent tint and the letters show as capitals. "123" shows the digits
+  and the signs that names and addresses need (`@ # % & ( ) - _ / . , :
+  ; ' " + = ! ?`), and "ABC" goes back.
+- A key gives the field egui's own input events in the next frame (the
+  text, Backspace, the arrows, Enter), so every text field
+  (`widgets::text_field`, the one text field of the UI) takes them with
+  no code of its own; a press on the panel does not take the focus from
+  the field.
+- The program around the app turns it on or off (`View::keyboard`, as
+  it sets the display scale): on in the desktop app, off in the web
+  client, because a browser on a touch device brings its own keyboard.
+  The number pad and the PIN pad are always on.
 
 **Drags.** A fader, a slider or a rotary control moves relative to where
 it is: a press does not move it. A drag moves it at full speed while the
@@ -641,14 +713,27 @@ Screen panel, §3: "Set a PIN…" for an optional PIN, then "Lock this
 screen"; or a Lock soft key) puts a modal "This screen is locked", 420
 px wide, over the whole UI, with one line that says how to unlock and
 that the audio is not affected: no pointer, key or soft key reaches it,
-meters run on, and Unlock takes the PIN (a field 48 px high) or, without
-one, two presses. It guards against a stray touch, not an attacker.
+meters run on, and Unlock takes the PIN or, without one, two presses. It
+guards against a stray touch, not an attacker.
+
+**The PIN pad** (`pad::pin_pad`): a PIN is digits only, at most 8. The
+lock dialog and "Set a PIN…" in the Screen panel have the same pad: a
+row of dots (one circle for each digit of the PIN, filled for each digit
+in; never the digits), then 1 to 9, Backspace, 0 and the confirm key
+(`Unlock`, or `Set`), 68 px high, in three columns. A hardware keyboard
+types digits, Backspace and Enter (the confirm key) into it. A wrong PIN
+clears the dots and says "Wrong PIN. Try again." in the warn colour
+until the next digit; the screen stays locked. Set with no digits sets no
+PIN, so Unlock then takes two presses. As the PIN can only come from the
+pad, a screen with no keyboard is never locked out
+(`tests/entry.rs`).
 
 **Connect.** Two columns of cards, as on Setup: "Engine" (the engine
 that the session talks to, its state, this client's access and why a
 link failed, with "Use this machine") and "Connect to an engine" (the
-address and the pairing code, each a field as wide as the card, and
-Connect) at the left; "On the network" and "Saved engines" (each with
+address, a text field, and the pairing code, a field that opens the
+number pad and takes six digits, each as wide as the card, and Connect)
+at the left; "On the network" and "Saved engines" (each with
 Connect and Forget, two steps) at the right. A pairing code shows in the
 Display role (28 px mono): in the pairing prompt and under New code in
 Setup › Clients.
@@ -1024,7 +1109,7 @@ section) has one of three roles:
 
 A strip with no send to B shows "+ Send" in the place of On, its other
 send controls off, and the fader as an outline at the bottom that takes
-no drag, no typed level and no Reset, by mouse or by touch; its hover
+no drag, no number pad and no Default, by mouse or by touch; its hover
 says "Press + Send first", and the footer says `no send`.
 "+ Send" adds the send (`AddSend`, at B's preset tap, at Off) in one
 transaction; a brush on the fader while scrolling adds nothing. While
@@ -1700,10 +1785,10 @@ of the range) does not reach it.
   its band's colour (the accent outside a band), from the low end or from
   0 on a range across 0. A vertical drag moves it relative to where it is
   (Shift, or the pointer far to the side: finely, as **Drags** says); the
-  wheel over it moves it (Shift: finely); a click types a value in a
-  small card under the box, at least 168 px wide, with Reset at its
-  right (§3.3); a double click resets it; Tab gives it the focus, then
-  the arrow keys step it and Enter types a value. Its accessible name is
+  wheel over it moves it (Shift: finely); a click or a tap brings it to
+  the touch-and-slide fader (below), whose reading opens the number pad
+  (§3.3); a double click resets it; Tab gives it the focus, then the
+  arrow keys step it. Its accessible name is
   the parameter's whole name, its value the number and the reading. It is
   48 px high.
 - An on/off parameter is a lit button named after it (`High-pass`), or a
@@ -1718,7 +1803,8 @@ of the range) does not reach it.
 - A finger that touches a value box (or a face's knob)
   brings it to the **touch-and-slide fader**, a tall fader at the right
   of the meter column with the control's name at its top and its reading
-  at its foot (a tap types a value, with Reset); a drag on the box itself
+  at its foot (a tap opens the number pad, with Default; a reading that
+  does not fit leaves out its unit); a drag on the box itself
   moves it too. The fader moves relative to its value, and finely with
   the finger far to its side (§3.3, **Drags**). A face knob's fader moves
   as the knob does: its legend, its travel (the model's part of the
@@ -1756,8 +1842,9 @@ of the range) does not reach it.
   | Valve Preamp | a two-stage tube preamp (warm brown, brass-capped knobs) | Drive, Bass, Treble, Stage 2 (dim with one triode); the Stages buttons under a glass tube; Output and Mix in the strip | the tube: its heater and plate glow with the live input level and the drive |
   | Amp + Cab | a classic amp head (brushed gold plate, black skirted knobs) | the Amp model buttons; Drive, Bass, Mid, Treble, Presence, Output; the Cab buttons and Mix in the strip | ten drive LEDs, -24 to +18 dBFS (green, amber from 0, red from +6), from the `Drive level` meter |
 
-  Each knob has its exact reading in a window under it (a click opens the
-  typing card) and its whole name and value on hover. Its scale always
+  Each knob has its exact reading in a window under it (a tap brings it
+  to the touch-and-slide fader, whose reading opens the number pad) and
+  its whole name and value on hover. Its scale always
   has words: a stepped knob its steps (its end and middle steps where the
   words would meet the next knob), a continuous knob its end words, and a
   large one words at round values (1, 2, 5 and their tens) between. Both
@@ -2915,10 +3002,9 @@ does), and one for each output that a scene of the show sends to but
 that is not there now, which says `not connected now` in warn and stays
 selectable; `Channel 1-16`; Program change, Control change or Note on;
 and its numbers, `Program 0-127`, `Controller 0-127` and `Value 0-127`,
-or `Note 0-127` and `Velocity 1-127`. Each number is a reading that a
-click or a tap turns into a typed field; text that does not read or a
-number outside its range keeps the field open with the "cannot read"
-outline. For OSC a
+or `Note 0-127` and `Velocity 1-127`. Each number is a number field
+(− value +, §3.3): a tap on the value opens the number pad, which
+refuses a number outside its range. For OSC a
 target (a toggle each), the address and the arguments (words apart by
 spaces: a whole number, a number with a point, else a string). "Send now"
 tries the form's message; Add puts it on the scene. A line says what the
