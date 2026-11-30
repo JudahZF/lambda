@@ -178,6 +178,9 @@ fn run(options: cli::Options) -> Result<(), Box<dyn std::error::Error>> {
                 .with_connector(Box::new(connector))
                 .with_files(Box::new(DesktopFiles::new(creation.egui_ctx.clone())));
             ui.view_mut().scale = scale;
+            // A console screen has no keyboard: a text field that takes a
+            // touch brings Lambda's own.
+            ui.view_mut().keyboard = true;
             ui.view_mut().personal.groups = groups_from_text(&groups);
             if let Some(address) = options.remote {
                 let view = ui.view_mut();

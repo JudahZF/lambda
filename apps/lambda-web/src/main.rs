@@ -79,6 +79,8 @@ fn main() {
                         .with_files(Box::new(files::WebFiles::new(creation.egui_ctx.clone())));
                     let view = app.view_mut();
                     view.scale = scale;
+                    // A browser on a touch device brings its own keyboard.
+                    view.keyboard = false;
                     view.personal.groups = groups_from_text(&groups);
                     if !paired {
                         view.screen = Screen::Connect;
