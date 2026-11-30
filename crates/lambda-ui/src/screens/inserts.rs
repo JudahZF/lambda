@@ -70,8 +70,9 @@ fn copied_fx(cx: &Cx<'_>) -> Option<PresetFx> {
 }
 
 /// The menu, the drag and the drop of the insert position `slot` whose
-/// tile, with corners `corner`, answered `response`. Returns true when one
-/// of them acted, so the caller does not treat the response as a click. No
+/// tile, with corners `corner`, answered `response`. A secondary click or
+/// a long press ([`LONG_PRESS`]) opens the menu. Returns true when one of
+/// them acted, so the caller does not treat the response as a click. No
 /// drag starts while a popover is open, so a long press that opens the
 /// menu and then moves drags nothing.
 pub fn gestures(
@@ -81,14 +82,6 @@ pub fn gestures(
     response: &Response,
     (slot, corner): (InsertSlot, CornerRadius),
 ) -> bool {
-    if response.secondary_clicked() {
-        let at = response
-            .interact_pointer_pos()
-            .unwrap_or_else(|| response.rect.left_bottom());
-        open_menu(cx, slot, at);
-        return true;
-    }
-    let ctx = ui.ctx();
     let moved = ui.input(|input| {
         let pointer = &input.pointer;
         pointer
@@ -96,6 +89,61 @@ pub fn gestures(
             .zip(pointer.latest_pos())
             .is_some_and(|(from, to)| from.distance(to) >= DRAG_THRESHOLD)
     });
+    match long_press(ui, response, moved) {
+        Some(true) => {}
+        Some(false) => return true,
+        None if response.secondary_clicked() => {}
+        None => {
+            return drag_and_drop(ui, cx, show, response, (slot, corner), moved);
+        }
+    }
+    let at = response
+        .interact_pointer_pos()
+        .unwrap_or_else(|| response.rect.left_bottom());
+    open_menu(cx, slot, at);
+    true
+}
+
+/// How long a press on an insert lasts, in seconds, before it opens the
+/// insert menu.
+pub const LONG_PRESS: f64 = 0.5;
+
+/// The state of a long press on `response`: `Some(true)` in the frame that
+/// a press reaches [`LONG_PRESS`] without a move, `Some(false)` while that
+/// press lasts and in the frame that it ends (its release is not a tap),
+/// `None` else. While a press waits, it asks for the frame at its end.
+fn long_press(ui: &Ui, response: &Response, moved: bool) -> Option<bool> {
+    let key = egui::Id::new("insert-long-press");
+    if ui.data(|data| data.get_temp::<egui::Id>(key)) == Some(response.id) {
+        if !ui.input(|input| input.pointer.any_down()) {
+            ui.data_mut(|data| data.remove::<egui::Id>(key));
+        }
+        return Some(false);
+    }
+    if moved || !response.is_pointer_button_down_on() {
+        return None;
+    }
+    let (now, start) = ui.input(|input| (input.time, input.pointer.press_start_time()));
+    let left = LONG_PRESS - (now - start?);
+    if left > 0.0 {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs_f64(left));
+        return None;
+    }
+    ui.data_mut(|data| data.insert_temp(key, response.id));
+    Some(true)
+}
+
+/// The drag and the drop of [`gestures`]. Returns true when one acted.
+fn drag_and_drop(
+    ui: &Ui,
+    cx: &mut Cx<'_>,
+    show: &Show,
+    response: &Response,
+    (slot, corner): (InsertSlot, CornerRadius),
+    moved: bool,
+) -> bool {
+    let ctx = ui.ctx();
     if response.dragged()
         && moved
         && cx.online
