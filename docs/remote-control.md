@@ -86,8 +86,8 @@ the engine sees the request; the UI only follows it.
   Its UI shows the personal mix of its first bus (the sends
   as faders, the bus master, paging, and groups of sends that stay on the
   client and send only these requests) and the meters, and nothing that it
-  cannot use: no operator notice either; it suits a musician's phone in portrait (a personal monitor
-  mix).
+  cannot use: no operator notice either. It suits a musician's personal
+  monitor mix.
 - **View**: an observer of the mix. It reads what it needs to draw the
   show (the show, meters, the host report and settings, scene bodies and
   plug-in states by reference, plug-in editor pictures) and changes

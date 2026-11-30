@@ -312,12 +312,12 @@ realistic show (40 channels, 8 mixes, DCAs, an automix group, 30 scenes, a
 recorder that records) and rasterises egui's triangles itself. It writes
 each picture (the mixer, a mix, a spill, the strip page, the meters, Patch,
 Routing, Scenes, the Recorder, Setup, every popover, pairing, Connect, the
-lock, a refused typed value and the recovery banner) for a mouse at
-1600 × 1000 and 1280 × 800, a touch tablet at 1024 × 768, a phone at
-390 × 844 and a 1080p touch screen at a display scale of 120 % and of
-150 %: `nix develop -c cargo run --release -p lambda-screens -- [OUT_DIR]
-[FILTER]` (default `target/screens`; FILTER keeps the pictures or variants
-whose name holds it). Do not commit the pictures.
+lock, a refused typed value and the recovery banner) for a 1080p console
+screen at a display scale of 100 % and of 85 % (`1080p-100`, `1080p-85`):
+`nix develop -c cargo run --release -p lambda-screens -- [OUT_DIR]
+[FILTER] [SIZES]` (default `target/screens`; FILTER keeps the pictures or
+variants whose name holds it; SIZES keeps the variants named in a
+comma-separated list). Do not commit the pictures.
 
 ### Headless engine
 
@@ -722,8 +722,7 @@ Verified by tests on Linux (x86_64):
   on) and OSC messages after recall go from the host of the engine in
   control to a MIDI output or a named OSC target; both run once and are
   not undone.
-  The Scenes screen works with a mouse and in touch mode on a tablet and a
-  phone. Not built: a drag to reorder cues (Up, Down and Move to… do it),
+  The Scenes screen works with a mouse and with a finger. Not built: a drag to reorder cues (Up, Down and Move to… do it),
   an undo of a capture.
 - Object positions to a renderer (package E2): the show names object
   renderers (ADM-OSC v1.0, an IP address and port; Setup, Control, "Object

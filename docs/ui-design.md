@@ -82,9 +82,10 @@ There is one UI, for a finger, a mouse and a keyboard. It has one set of
 sizes, the sizes above. There is no mouse density and no touch mode. On a
 15.6-inch 1920 × 1080 screen one pixel is 0.18 mm, so at 100 % a button
 is 9.4 mm high and a capital of body text is 2.1 mm. The smallest window
-that the UI supports is 1920 × 1080 layout pixels. A phone UI is a
-separate product; the layouts for smaller windows and phones below are
-older code that stays as it is until a later change removes it.
+that the UI supports is 1920 × 1080 layout pixels. This UI has no phone
+layout: a phone UI is a separate product. A window under 1920 × 1080
+gets the same layouts; the rules below for narrower windows (from
+1024 px) stay as they are, and nobody tunes or checks them.
 
 - Every control that acts during a show is at least 48 × 48 px
   (`TARGET`). A control drawn smaller (a chip that a click opens, a typed
@@ -107,10 +108,6 @@ older code that stays as it is until a later change removes it.
   sit at the rail's foot, not over the columns; and under a window
   height of 900 px the soft key bar folds to a "Soft keys" switch in the
   top bar (§3.2). A 1920 × 1080 window at 100 % or 85 % keeps the bar.
-- On a phone (a mixer under 520 px wide, `mixer::PHONE`) there is no layer
-  rail: one row of layer buttons sits over the columns, and under it the
-  page row (`Columns 1–3 of 14`); three columns show at 390 px. Layer
-  editing and the layer size are on a wider screen.
 - A popover stays 12 px inside the window and is as tall as the window
   lets it be; its contents scroll when they are taller than that, from
   the frame after the one that found them too tall (`widgets::popover`).
@@ -125,15 +122,11 @@ older code that stays as it is until a later change removes it.
   steps, each keeping the ones before: shorter words, the tabs into the
   screen menu, the states into "N warnings", a second row, a third row.
   The tabs fold only when the first row has no room for them. A take
-  that runs is the red dot and its time in the first row. At the last
-  step the gaps of the first row are 6 px. A Mix client's top bar has none of the engine's
+  that runs is the red dot and its time in the first row. A Mix client's
+  top bar has none of the engine's
   recorder, soundcheck or other operators' states, and it gets no
   operator notices (no banner of the engine or of the host program); a
   View client gets them with no action.
-- The phone's layer row: the layers in a strip that scrolls sideways (each
-  button at least 48 px), then Main (the first strip of the main section,
-  by its number when it is not a main bus) and Cue (when the section holds
-  it), which jump to the page that holds them, and "+ Add…".
 - The strip page shows the used insert blocks, the first free one and
   the selected one, as the mixer folds its slots, with gaps that keep the
   finger areas of IN and the menu button apart; the mix column stays at
@@ -142,23 +135,13 @@ older code that stays as it is until a later change removes it.
   meters (dynamics) at the left and the controls at the right, so a
   band's Shape, Frequency, Gain and Q, or a compressor's threshold,
   ratio, attack, release and gain reduction, show without a scroll. An
-  effect control is one row: the name, the track and the reading. On a
-  phone the page stacks and an open effect takes its whole height.
+  effect control is one row: the name, the track and the reading.
 - A knob or a value box takes a drag, the wheel and the arrow keys; a
   tap brings it to the touch-and-slide fader beside the view's meters,
   which types a value and moves finely. A click does not open a typed
   field on the knob or the box.
-- On a phone a loudness row stacks: the numbers in four lines, each bar
-  under the one before, then Stop, Reset and Remove; the goniometer goes
-  under the rows.
-- On a phone a banner is two lines high and its message wraps, so it is
-  not cut. A recorder file's name has its own row over its buttons, and
-  the strip page's header says "Settings…" and the name in the body
-  size.
-- On a phone the strip page's blocks are rows across the top, two rows
-  (the input and inserts 1–4, then 5–8 under them) when a block would be
-  narrower than 72 px, so every name is readable; the card and the mix
-  column stack under them.
+- A banner is two lines high and its message wraps to two lines, so it
+  is not cut.
 
 The display scale (`DisplayScale`, Setup, Clients, "Display scale") is
 the only size control: 85 %, 100 % (the default), 120 %, 150 % or
@@ -216,7 +199,7 @@ States read from across a dark room, in words or shape and colour:
   shows its red dot and time in the first row; a recall fault and the
   show recovery are banners, whole width, with Details when the message
   does not fit; the lock covers the whole UI. Nothing of a safety state is
-  ever cut or off screen, from 360 px up.
+  ever cut or off screen, from 1024 px up.
 - **One grammar for a switch** (`widgets::toggle`): off has a fill, a
   visible border and full-strength text; on fills with its colour;
   disabled is faint text in a faint outline with no fill, its reason on
@@ -746,8 +729,7 @@ the second one does not show.
 
 **Narrow windows** (`mixer::layout`; the name bar and the soft key bar
 use the same layout, so the tiles line up). A layer column is at least
-56 px wide with a mouse, 96 px in touch mode (`min_column`). The
-breakpoints follow from the width:
+108 px wide (`mixer::MIN_COLUMN`). The breakpoints follow from the width:
 
 1. The layer's columns fit beside the whole main section: the layout
    above (a 1600 px desktop, every layer size).
@@ -756,19 +738,17 @@ breakpoints follow from the width:
    after the layer's columns (a 1024 px tablet).
 3. Else, when even that leaves room for fewer than two columns, nothing
    is pinned: the layer's columns, the main buses and the cue column all
-   page (a phone in portrait, 390 px: two columns of about 135 px).
+   page. No window of 1024 px or more gets this step.
 
 Columns that do not fit show page by page, as many on each page (16
 columns that fit 13 show as two pages of 8). At the foot of the layer rail,
-over Edit, `1–8 of 16` says which show, over the page buttons ‹ and ›; on
-a phone, which has no rail, a row over the columns says `Columns 1–3 of
-14` between them
+over Edit, `1–8 of 16` says which show, over the page buttons ‹ and ›
 (`View::page`, UI state; it stays when the layer changes). The page
 follows the selection: each time the selected strip changes (a click on a
 tile, Left or Right, a surface's Select, a soft key), the page that holds
 its column shows, so the column that the fader and mute keys act on is in
 view (`mixer::follow_selection`). The operator can page away after. With nothing
-"+ Add…" at the rail's foot (on a phone, in the layer row) holds "+ Add
+"+ Add…" at the rail's foot holds "+ Add
 bus", and "+ DCA" and "+ Mute group", which add one group each with the
 next free name (`DCA 1`, `Mute 1`); no column gives it height, so the
 Main and Cue faders keep their share. The cue column starts with
@@ -1066,7 +1046,7 @@ switch 26 November 2026), top to bottom, the show-time controls first:
   out of trouble; a second puts it back.
 - The members as columns, 96 px each, in the group's order, side by side in
   a row that scrolls sideways with its scroll bar always in view (the
-  popover is wide enough for six; a phone scrolls): the channel name; the state beside a dot:
+  popover is wide enough for six): the channel name; the state beside a dot:
   `Open` (success dot) or `Closed` (faint dot) as the engine's meter says
   (NOM: its gate; gain sharing: a gain of −10 dB or more), or why it
   passes at unity (`Group off` and `Muted` in warn, `Bypassed`, `Not
@@ -1230,9 +1210,7 @@ On a shorter page an effect editor needs the height: the blocks stand in
 a column at the left (112 px) and the card is beside them, with a caret
 left at its block (SQ, which keeps the channel overview beside a
 block's page). The flow follows the page height alone, so opening or
-closing a card never moves the blocks under the pointer. Under a 744 px
-page (a phone) the card is under the blocks and the mix column under the
-card; the page scrolls.
+closing a card never moves the blocks under the pointer.
 
 **Blocks.** The blocks follow the signal, with no labels: the input
 block, then the eight insert blocks. In the row each is 80 px high and
@@ -1492,7 +1470,7 @@ wider, the first strip of the mixer's main section (`mixer::pinned`, §4.1)
 that is not this strip shows in a second column at the right of the mix
 column: its number and name (`M1 Main`), then its lower part
 (`strip::mix_part`) as the mixer's main section draws it. A narrower page
-or a phone does not show it: the card keeps the room.
+does not show it: the card keeps the room.
 
 The channel's direct outputs and its object (renderer, number, position,
 distance; `screens/object.rs`) are at the foot of its input card.
@@ -1530,17 +1508,13 @@ scrolls at 1280 × 800 with a mouse or on a 1024 × 768 tablet (on a
 channel with a remote preamp, whose rows stand over the blocks, the tablet
 view can scroll); the 8-band EQ's eight blocks take one dense row there,
 and the 12-band EQ's blocks show a bank of six.
-On a phone (a popout under 520 px) a view stacks: the display 140 px
-high, so the first blocks share the first screen with it, then the
-blocks, then the meters; the page scrolls.
 
 Every view's actions are in the card's title row (§5), after the name:
 Bypass, Disable (one `SetFxDisabled` transaction), Library (the presets
 of the kind, §5.2) and Remove (two steps); a kind that takes a side-chain
 key adds its Key source and Listen (below), one unit that wraps whole;
 the Delay adds `Tap` (below, **Displays from the values**, Delay).
-On a phone the row has no Library and Remove: they are in the insert's
-menu (`Library…`, `Remove`). Under that row, the view of a disabled
+The insert's menu also has `Library…` and `Remove`. Under that row, the view of a disabled
 built-in FX says `Disabled: it uses no DSP and adds no latency.` with
 Enable; a refusal shows on the banner. A plug-in's card and a
 placeholder have the same row; Library needs the link and a kind that the
@@ -1748,9 +1722,7 @@ of the range) does not reach it.
   240 px of the width; the meters are at the right. As the character
   compressor's face, the face takes what a history plot of 100 px leaves,
   keeps its proportions at the width, and is compact where a roomy face
-  does not fit the height (a one-row plate, no words under it). On a
-  phone it stacks: the plate, the side part (the tube and Stages, or the
-  Amp buttons and the LEDs), then the knobs two in a row. A choice is a
+  does not fit the height (a one-row plate, no words under it). A choice is a
   row of push buttons, the current one lit; each button's accessible name
   is `Name: option` (`Cab: 4x12 Stack`), and where the whole words need
   more rows than the room holds, a button has the first word of its
@@ -2281,8 +2253,8 @@ goniometer of the selected tap while the Meters screen shows it
 Five sections, one at a time on every width, under a row of section
 names (Show, Audio, Control, Engine, Clients), in a view that scrolls
 down only. A section's groups stand side by side across the full width,
-as many columns as fit (each at least 420 px); the rest stack in order,
-and a phone has one column. The groups, in order:
+as many columns as fit (each at least 420 px); the rest stack in order.
+The groups, in order:
 
 - Show (the default): the running show; the show library with the
   autosaves.
@@ -2566,7 +2538,7 @@ source. The per-channel `A | B` choice of the input list stays; a change
 there while the mode is on shows in the panel.
 
 The list puts the inputs beside the outputs where both fit. On a narrower
-screen (a tablet, a phone) it is one column that scrolls only down: the
+screen (a tablet) it is one column that scrolls only down: the
 inputs, then the outputs, direct outputs, tie lines and alignment groups.
 There each channel's row wraps: its name, width and `A | B` choice, then
 `Source A` and `Source B`, each with its picker.
@@ -2706,10 +2678,6 @@ a send picks it: it has an accent ring, and the editor beside the grid
 shows it. A click on a row name selects the strip, with Ctrl, Cmd and
 Shift as §3.4. A hatched cell does nothing.
 
-Narrower than the grid's names and three bus columns beside the editor
-(a phone, a narrow tablet), the editor goes under the grid, which keeps
-the upper half.
-
 The editor: the send's name (`Kick to Main`), its level (a slider whose
 reading takes a typed level, §3.3), On, Pre fader, the pan when the bus
 is stereo, and Remove, then Confirm remove. With no send picked it says
@@ -2724,11 +2692,9 @@ read-only; "Change in the Patch matrix" opens the matrix.
 The code is in `screens/scenes.rs`, `screens/scene_tools.rs` and
 `screens/cue_lists.rs`. Scene recall stays on this screen (decision 7).
 
-Layout. At 900 px and wider: a column at the left (320 px) with the
-transport and the list, and at the right the tabs of the selected scene
-(Scene, Scope, Tools, Cue lists). Narrower (a tablet in portrait, a
-phone): the transport, the list (in its own scroll area, at most a third
-of the height), then the tabs, one under the other. The list and each tab
+Layout. A column at the left (320 px) with the transport and the list,
+and at the right the tabs of the selected scene (Scene, Scope, Tools,
+Cue lists). The list and each tab
 scroll by themselves, so Go and the list stay in view, every control can
 be reached, and no control is cut. A gap at the foot keeps a row that
 scrolls out of view clear of the bars under the screen. In touch mode
