@@ -227,6 +227,51 @@ impl Rig {
         self.frames(2);
     }
 
+    /// A tap of a finger at `pos`: the touch and the pointer events that
+    /// a touch screen gives, then a frame with no pointer.
+    fn tap(&mut self, pos: Pos2) {
+        let touch = |phase| Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(1),
+            phase,
+            pos,
+            force: None,
+        };
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        self.frame(vec![
+            touch(egui::TouchPhase::Start),
+            Event::PointerMoved(pos),
+            button(true),
+        ]);
+        self.frame(vec![
+            touch(egui::TouchPhase::End),
+            button(false),
+            Event::PointerGone,
+        ]);
+        self.frames(2);
+    }
+
+    /// Taps the first shown `text`, top to bottom. False if none shows.
+    fn tap_text(&mut self, text: &str) -> bool {
+        let Some(at) = self.find(text) else {
+            eprintln!("  no {text:?} to tap");
+            return false;
+        };
+        self.tap(at);
+        true
+    }
+
+    /// Taps each of `texts` in turn: keys of a pad or the keyboard. False
+    /// if one does not show.
+    fn tap_keys(&mut self, texts: &[&str]) -> bool {
+        texts.iter().all(|text| self.tap_text(text))
+    }
+
     fn key(&mut self, key: egui::Key) {
         let event = |pressed| Event::Key {
             key,
@@ -1024,6 +1069,69 @@ const SHOTS: &[Shot] = &[
         setup_page(rig, Page::Preamps);
         rig.click_text("Remove from show");
         true
+    }),
+    // The number pad over a Setup page: a tap on PTP priority 1's value.
+    ("pad-setup", |rig| {
+        setup_page(rig, Page::Devices);
+        rig.tap_text("250") && rig.tap_keys(&["1", "2"])
+    }),
+    // A stepper row after a tap on +: the change waits for Apply.
+    ("stepper-row", |rig| {
+        setup_page(rig, Page::Devices);
+        rig.tap_text("+")
+    }),
+    // The number pad over the touch-and-slide fader of a knob: a tap on
+    // its reading, then -, 1 and 2.
+    ("pad-knob", |rig| {
+        rig.app.view_mut().insert = Some(2);
+        rig.open(Screen::Strip);
+        let Some(name) = rig.find("Threshold") else {
+            return false;
+        };
+        rig.tap(name + Vec2::new(0.0, 30.0));
+        rig.tap_text("-18.0") && rig.tap_keys(&["\u{2212}", "1", "2"])
+    }),
+    // The pairing code on Connect, typed on the number pad.
+    ("pad-pairing", |rig| {
+        rig.open(Screen::Connect);
+        rig.tap_text("six digits") && rig.tap_keys(&["4", "8", "2"])
+    }),
+    // The lock with a PIN: two digits in.
+    ("lock-pin", |rig| {
+        let surface = &mut rig.app.view_mut().surface;
+        surface.draft = "1234".into();
+        surface.lock();
+        rig.open(Screen::Mixer);
+        rig.tap_keys(&["1", "2"])
+    }),
+    // Set a PIN in the Screen panel: the PIN pad, two digits in.
+    ("screen-set-pin", |rig| {
+        rig.open(Screen::Mixer);
+        rig.tap_text("Screen") && rig.tap_text("Set a PIN…") && rig.tap_keys(&["5", "8"])
+    }),
+    // The on-screen keyboard under a Setup text field that took a touch.
+    ("keyboard-setup", |rig| {
+        setup_page(rig, Page::Devices);
+        rig.tap_text("192.168.10.2/24")
+    }),
+    // The keyboard with a rename popover: Rename, then a touch on the
+    // field, then Shift.
+    ("keyboard-rename", |rig| {
+        let lead = StripRef::Channel(rig.ids.lead);
+        rig.overlay(Screen::Mixer, Overlay::StripSettings(lead));
+        if !rig.tap_text("Rename") {
+            return false;
+        }
+        let Some(field) = rig.find("Lead Vox") else {
+            return false;
+        };
+        rig.tap(field);
+        rig.tap_text("Shift")
+    }),
+    // The keyboard's digits and signs.
+    ("keyboard-symbols", |rig| {
+        setup_page(rig, Page::Devices);
+        rig.tap_text("192.168.10.2/24") && rig.tap_text("123")
     }),
     // A press on a disabled control says why: Import… with no file link.
     ("reason-shown", |rig| {
