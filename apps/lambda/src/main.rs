@@ -1,24 +1,25 @@
-//! Lambda desktop: the local host, the operator UI and remote connections.
+//! Lambda desktop: Tauri 3 + Chromium (CEF) shell hosting the local engine,
+//! remote WebSocket/CBOR server, and operator web UI.
+
+#![allow(
+    clippy::needless_pass_by_value,
+    reason = "Tauri #[tauri::command] extractors require State<'_, T> by value"
+)]
 
 mod cli;
 
+use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use eframe::egui;
-use lambda::connector::DesktopConnector;
-use lambda::files::DesktopFiles;
-use lambda::network::TunnelNetwork;
+use lambda::connector::{DesktopConnector, FoundEngine, SavedEngine};
+use lambda::network::{NetworkState, TunnelNetwork};
 use lambda_host::server::{PairingCode, PairingPrompt, Server, ServerConfig};
-use lambda_host::{ClockStatus, InputStatus};
-use lambda_host::{Host, HostConfig, Paths, Settings};
-use lambda_ui::{
-    Connector, DisplayScale, HostAction, HostNotice, HostState, LambdaApp, NoticeAction,
-    NoticeLevel, PairingAction, PairingRequest, Screen,
-    screens::personal::{groups_from_text, groups_text},
-};
+use lambda_host::{ClockStatus, Host, HostConfig, InputStatus, Paths, Settings};
+use serde::Serialize;
 
+#[tauri_runtime_cef::cef_entry_point]
 fn main() -> ExitCode {
     let options = match cli::parse(std::env::args_os().skip(1)) {
         Ok(options) => options,
@@ -103,6 +104,217 @@ fn save_host_options(options: &cli::Options) -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
+struct Pairing {
+    name: String,
+    code: PairingCode,
+    expires: Instant,
+    access: lambda_protocol::Access,
+}
+
+impl From<PairingPrompt> for Pairing {
+    fn from(prompt: PairingPrompt) -> Self {
+        Self {
+            name: prompt.client_name,
+            code: prompt.code,
+            expires: Instant::now() + prompt.valid_for,
+            access: prompt.access,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct PairingDto {
+    name: String,
+    code: String,
+    expires_in_secs: u64,
+    access: String,
+}
+
+#[derive(Serialize)]
+struct HostNoticeDto {
+    level: &'static str,
+    title: &'static str,
+    message: String,
+}
+
+#[derive(Serialize)]
+struct DesktopStatusDto {
+    engine_name: String,
+    local_port: u16,
+    remote_target: Option<String>,
+    server_running: bool,
+    pairing: Option<PairingDto>,
+    notices: Vec<HostNoticeDto>,
+}
+
+struct DesktopInner {
+    server: Server,
+    connector: DesktopConnector,
+    pairing: Option<Pairing>,
+    error: Option<String>,
+    network_rx: mpsc::Receiver<lambda_host::tunnel::TunnelControl>,
+    network: Option<TunnelNetwork>,
+}
+
+struct DesktopState {
+    host: Arc<Host>,
+    remote_target: Option<String>,
+    local_port: u16,
+    inner: Mutex<DesktopInner>,
+}
+
+impl DesktopState {
+    fn poll_inner(inner: &mut DesktopInner) {
+        if inner.network.is_none()
+            && let Ok(control) = inner.network_rx.try_recv()
+        {
+            let mut net = TunnelNetwork::new(control);
+            net.refresh();
+            inner.network = Some(net);
+        }
+        while let Some(prompt) = inner.server.try_pairing() {
+            inner.pairing = Some(prompt.into());
+        }
+        if inner
+            .pairing
+            .as_ref()
+            .is_some_and(|pairing| pairing.expires <= Instant::now())
+        {
+            inner.pairing = None;
+        }
+    }
+}
+
+#[tauri::command]
+fn desktop_status(state: tauri::State<'_, DesktopState>) -> Result<DesktopStatusDto, String> {
+    let mut inner = state
+        .inner
+        .lock()
+        .map_err(|_| "desktop state poisoned".to_owned())?;
+    DesktopState::poll_inner(&mut inner);
+    let mut notices = Vec::new();
+    if let Some(error) = &inner.error {
+        notices.push(HostNoticeDto {
+            level: "fault",
+            title: "Pairing",
+            message: error.clone(),
+        });
+    }
+    if !inner.server.is_running() {
+        notices.push(HostNoticeDto {
+            level: "fault",
+            title: "Remote control",
+            message: "The server stopped.".into(),
+        });
+    }
+    let status = state.host.status();
+    if let Some(error) = status.fault {
+        notices.push(HostNoticeDto {
+            level: "fault",
+            title: "Local engine",
+            message: error.to_string(),
+        });
+    } else if let ClockStatus::Waiting { error, .. } = status.clock {
+        notices.push(HostNoticeDto {
+            level: "warn",
+            title: "Local audio",
+            message: format!("Waiting for the clock: {error}. Controls work; audio is silent."),
+        });
+    }
+    if let InputStatus::Failed(error) = status.midi {
+        notices.push(HostNoticeDto {
+            level: "warn",
+            title: "Local MIDI",
+            message: error.to_string(),
+        });
+    }
+    if let InputStatus::Failed(error) = status.osc {
+        notices.push(HostNoticeDto {
+            level: "warn",
+            title: "Local OSC input",
+            message: error.to_string(),
+        });
+    }
+    let pairing = inner.pairing.as_ref().map(|p| PairingDto {
+        name: p.name.clone(),
+        code: p.code.to_string(),
+        expires_in_secs: p
+            .expires
+            .saturating_duration_since(Instant::now())
+            .as_secs(),
+        access: format!("{:?}", p.access),
+    });
+    Ok(DesktopStatusDto {
+        engine_name: state.host.settings().name.clone(),
+        local_port: state.local_port,
+        remote_target: state.remote_target.clone(),
+        server_running: inner.server.is_running(),
+        pairing,
+        notices,
+    })
+}
+
+#[tauri::command]
+fn restart_local_engine(state: tauri::State<'_, DesktopState>) {
+    state.host.restart();
+}
+
+#[tauri::command]
+fn reset_pairing(state: tauri::State<'_, DesktopState>) -> Result<(), String> {
+    let mut inner = state
+        .inner
+        .lock()
+        .map_err(|_| "desktop state poisoned".to_owned())?;
+    inner.pairing = None;
+    inner
+        .server
+        .reset_pairing()
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn saved_engines(state: tauri::State<'_, DesktopState>) -> Result<Vec<SavedEngine>, String> {
+    let inner = state
+        .inner
+        .lock()
+        .map_err(|_| "desktop state poisoned".to_owned())?;
+    Ok(inner.connector.saved())
+}
+
+#[tauri::command]
+fn found_engines(state: tauri::State<'_, DesktopState>) -> Result<Vec<FoundEngine>, String> {
+    let inner = state
+        .inner
+        .lock()
+        .map_err(|_| "desktop state poisoned".to_owned())?;
+    Ok(inner.connector.found())
+}
+
+#[tauri::command]
+fn forget_engine(state: tauri::State<'_, DesktopState>, address: String) -> Result<(), String> {
+    let inner = state
+        .inner
+        .lock()
+        .map_err(|_| "desktop state poisoned".to_owned())?;
+    inner.connector.forget(&address);
+    Ok(())
+}
+
+#[tauri::command]
+fn tunnel_state(state: tauri::State<'_, DesktopState>) -> Result<Option<NetworkState>, String> {
+    let mut inner = state
+        .inner
+        .lock()
+        .map_err(|_| "desktop state poisoned".to_owned())?;
+    DesktopState::poll_inner(&mut inner);
+    Ok(inner.network.as_mut().map(|net| net.state().clone()))
+}
+
+fn web_dist_dir() -> Option<PathBuf> {
+    let candidate = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web/dist");
+    candidate.join("index.html").is_file().then_some(candidate)
+}
+
 fn run(options: cli::Options) -> Result<(), Box<dyn std::error::Error>> {
     save_host_options(&options)?;
     let host = Arc::new(Host::start(HostConfig {
@@ -124,15 +336,11 @@ fn run(options: cli::Options) -> Result<(), Box<dyn std::error::Error>> {
             port: host.settings().port,
             engine_name: host.settings().name.clone(),
             engine_id: host.settings().engine,
-            web: None,
+            web: web_dist_dir(),
         },
     )?;
-    let mut connector =
-        DesktopConnector::new(host.hub(), host.paths().remote_clients().to_owned())?;
-    let link = match &options.remote {
-        Some(address) => connector.connect(address, None),
-        None => connector.local(),
-    };
+    let local_port = server.local_addr().port();
+    let connector = DesktopConnector::new(host.hub(), host.paths().remote_clients().to_owned())?;
     let (network_tx, network_rx) = mpsc::sync_channel(1);
     let network_host = Arc::downgrade(&host);
     if host.settings().tunnel_interfaces.is_some() {
@@ -152,264 +360,33 @@ fn run(options: cli::Options) -> Result<(), Box<dyn std::error::Error>> {
                 }
             })?;
     }
-    // The UI's display scale of this client, kept beside the host's
-    // settings. A file of an older version (`ui-touch-mode`) has no
-    // meaning now and stays unread.
-    let scale_file = host.paths().root().join("ui-display-scale");
-    let scale = std::fs::read_to_string(&scale_file)
-        .ok()
-        .and_then(|word| DisplayScale::from_word(word.trim()))
-        .unwrap_or_default();
-    // The personal mix's groups of this client, kept the same way.
-    let groups_file = host.paths().root().join("ui-send-groups");
-    let groups = std::fs::read_to_string(&groups_file).unwrap_or_default();
-    let native = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Lambda")
-            .with_inner_size([1600.0, 920.0])
-            .with_min_inner_size([1200.0, 720.0]),
-        ..eframe::NativeOptions::default()
-    };
-    eframe::run_native(
-        "Lambda",
-        native,
-        Box::new(move |creation| {
-            let mut ui = LambdaApp::new(&creation.egui_ctx, link, None)
-                .with_connector(Box::new(connector))
-                .with_files(Box::new(DesktopFiles::new(creation.egui_ctx.clone())));
-            ui.view_mut().scale = scale;
-            // A console screen has no keyboard: a text field that takes a
-            // touch brings Lambda's own.
-            ui.view_mut().keyboard = true;
-            ui.view_mut().personal.groups = groups_from_text(&groups);
-            if let Some(address) = options.remote {
-                let view = ui.view_mut();
-                view.screen = Screen::Connect;
-                view.connect.address.clone_from(&address);
-                view.connect.current = Some(address);
-            }
-            Ok(Box::new(DesktopApp {
-                ui: Some(ui),
-                server,
-                host,
-                pairing: None,
-                error: None,
-                network_attached: false,
-                network: network_rx,
-                scale: (scale_file, scale),
-                groups: (groups_file, groups),
-            }))
+
+    let desktop_state = DesktopState {
+        host,
+        remote_target: options.remote,
+        local_port,
+        inner: Mutex::new(DesktopInner {
+            server,
+            connector,
+            pairing: None,
+            error: None,
+            network_rx,
+            network: None,
         }),
-    )
-    .map_err(|error| error.to_string().into())
-}
+    };
 
-struct Pairing {
-    name: String,
-    code: PairingCode,
-    expires: Instant,
-    /// What the client that enters the code may change, as the server has it.
-    access: lambda_protocol::Access,
-}
-
-impl From<PairingPrompt> for Pairing {
-    fn from(prompt: PairingPrompt) -> Self {
-        Self {
-            name: prompt.client_name,
-            code: prompt.code,
-            expires: Instant::now() + prompt.valid_for,
-            access: prompt.access,
-        }
-    }
-}
-
-struct DesktopApp {
-    ui: Option<LambdaApp>,
-    server: Server,
-    host: Arc<Host>,
-    pairing: Option<Pairing>,
-    error: Option<String>,
-    network_attached: bool,
-    network: mpsc::Receiver<lambda_host::tunnel::TunnelControl>,
-    /// The file of the UI's display scale, and the scale that it holds.
-    scale: (std::path::PathBuf, DisplayScale),
-    /// The file of the personal mix's groups, and the text that it holds.
-    groups: (std::path::PathBuf, String),
-}
-
-impl eframe::App for DesktopApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        if !self.network_attached
-            && let Ok(control) = self.network.try_recv()
-            && let Some(app) = self.ui.take()
-        {
-            self.ui = Some(app.with_network(Box::new(TunnelNetwork::new(control))));
-            self.network_attached = true;
-        }
-        while let Some(prompt) = self.server.try_pairing() {
-            self.pairing = Some(prompt.into());
-        }
-        if self
-            .pairing
-            .as_ref()
-            .is_some_and(|pairing| pairing.expires <= Instant::now())
-        {
-            self.pairing = None;
-        }
-        let state = self.host_state();
-        let action = self
-            .ui
-            .as_mut()
-            .and_then(|app| app.frame_with_host(ui, &state));
-        if let Some(scale) = (self.ui.as_ref())
-            .map(LambdaApp::display_scale)
-            .filter(|scale| *scale != self.scale.1)
-        {
-            self.scale.1 = scale;
-            if let Err(error) = std::fs::write(&self.scale.0, scale.word()) {
-                self.error = Some(format!("The display scale was not saved: {error}"));
-            }
-        }
-        if let Some(groups) = (self.ui.as_ref())
-            .map(|app| groups_text(app.send_groups()))
-            .filter(|groups| *groups != self.groups.1)
-        {
-            if let Err(error) = std::fs::write(&self.groups.0, &groups) {
-                self.error = Some(format!("The groups were not saved: {error}"));
-            }
-            self.groups.1 = groups;
-        }
-        match action {
-            Some(HostAction::Pairing(PairingAction::Reset)) => {
-                if let Err(error) = self.server.reset_pairing() {
-                    self.error = Some(error.to_string());
-                }
-                self.pairing = None;
-            }
-            Some(HostAction::Pairing(PairingAction::Dismiss)) => self.pairing = None,
-            Some(HostAction::Pairing(PairingAction::Access(access))) => {
-                // The prompt shows what the server took, not the click.
-                match self.server.set_pairing_access(access) {
-                    Ok(Some(access)) => {
-                        if let Some(pairing) = &mut self.pairing {
-                            pairing.access = access;
-                        }
-                    }
-                    Ok(None) => self.pairing = None,
-                    Err(error) => self.error = Some(error.to_string()),
-                }
-            }
-            Some(HostAction::Notice(NoticeAction::RestartEngine)) => self.host.restart(),
-            // The app sends the return to its engine itself.
-            Some(HostAction::Notice(
-                NoticeAction::ReturnToMain
-                | NoticeAction::DismissRecovery
-                | NoticeAction::OpenSetup
-                | NoticeAction::MeasureCosts
-                | NoticeAction::ConfirmMeasure,
-            ))
-            | None => {}
-        }
-        // Both links and pairing prompts are polled, also while the pointer is idle.
-        ui.ctx().request_repaint_after(Duration::from_millis(16));
-    }
-}
-
-impl DesktopApp {
-    /// The desktop's own notices and pairing request. The app shows the
-    /// host report of the engine it talks to. While that engine is remote,
-    /// or the local link has no report yet (a hello waits while the local
-    /// engine is down), the local engine's state shows from the host here,
-    /// so a fault keeps its Restart action.
-    fn host_state(&self) -> HostState {
-        let mut state = HostState {
-            pairing: self.pairing.as_ref().map(|pairing| PairingRequest {
-                name: pairing.name.clone(),
-                code: pairing.code.to_string(),
-                expires_in: pairing.expires.saturating_duration_since(Instant::now()),
-                access: pairing.access.clone(),
-            }),
-            ..HostState::default()
-        };
-        if let Some(error) = &self.error {
-            state.notices.push(HostNotice {
-                actions: Vec::new(),
-                level: NoticeLevel::Fault,
-                title: "Pairing",
-                message: error.clone(),
-            });
-        }
-        if !self.server.is_running() {
-            state.notices.push(HostNotice {
-                actions: Vec::new(),
-                level: NoticeLevel::Fault,
-                title: "Remote control",
-                message: "The server stopped.".into(),
-            });
-        }
-        if self
-            .ui
-            .as_ref()
-            .is_some_and(|app| !app.shows_local_report())
-        {
-            state.notices.extend(self.local_notices());
-        }
-        state
-    }
-
-    /// The state of the engine that this process hosts.
-    fn local_notices(&self) -> Vec<HostNotice> {
-        let mut notices = Vec::new();
-        let status = self.host.status();
-        if let Some(error) = status.fault {
-            notices.push(HostNotice {
-                level: NoticeLevel::Fault,
-                title: "Local engine",
-                message: error.to_string(),
-                actions: vec![NoticeAction::RestartEngine],
-            });
-        } else if let ClockStatus::Waiting { error, .. } = status.clock {
-            notices.push(HostNotice {
-                actions: Vec::new(),
-                level: NoticeLevel::Warn,
-                title: "Local audio",
-                message: format!("Waiting for the clock: {error}. Controls work; audio is silent."),
-            });
-        }
-        if let Some(reasons) = status.unadmitted {
-            notices.push(HostNotice {
-                actions: Vec::new(),
-                level: NoticeLevel::Fault,
-                title: "Local show",
-                // Names come from the UI's show where it holds the same
-                // objects; others show as short IDs.
-                message: format!(
-                    "Cannot run on this engine; audio is silent. {}",
-                    lambda_ui::screens::notice::reasons_line(
-                        &reasons,
-                        self.ui
-                            .as_ref()
-                            .and_then(|app| app.session().mirror().show()),
-                    )
-                ),
-            });
-        }
-        if let InputStatus::Failed(error) = status.midi {
-            notices.push(HostNotice {
-                actions: Vec::new(),
-                level: NoticeLevel::Warn,
-                title: "Local MIDI",
-                message: error.to_string(),
-            });
-        }
-        if let InputStatus::Failed(error) = status.osc {
-            notices.push(HostNotice {
-                actions: Vec::new(),
-                level: NoticeLevel::Warn,
-                title: "Local OSC input",
-                message: error.to_string(),
-            });
-        }
-        notices
-    }
+    tauri::Builder::default()
+        .runtime(tauri_runtime_cef::Cef::default())
+        .manage(desktop_state)
+        .invoke_handler(tauri::generate_handler![
+            desktop_status,
+            restart_local_engine,
+            reset_pairing,
+            saved_engines,
+            found_engines,
+            forget_engine,
+            tunnel_state,
+        ])
+        .run(tauri::generate_context!())
+        .map_err(|error| error.to_string().into())
 }

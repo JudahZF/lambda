@@ -1,49 +1,35 @@
-# The web client, `apps/lambda-web`: a directory with index.html, main.js and the
-# wasm-bindgen output, for `lambda-engine serve --web DIR`.
+# The Lambda web client (`web/`): a Vite static bundle (index.html, assets/*, fonts/*)
+# served by `lambda-engine serve --web DIR` and embedded by the Tauri 3 + CEF desktop app.
 {
   lib,
-  makeRustPlatform,
-  rustToolchain,
-  wasm-bindgen-cli,
+  stdenvNoCC,
+  nodejs_22,
+  pnpm,
 }:
 let
-  rustPlatform = makeRustPlatform {
-    cargo = rustToolchain;
-    rustc = rustToolchain;
-  };
   manifest = lib.importTOML ../Cargo.toml;
 in
-rustPlatform.buildRustPackage {
+stdenvNoCC.mkDerivation {
   pname = "lambda-web";
   inherit (manifest.workspace.package) version;
-  src = lib.fileset.toSource {
-    root = ../.;
-    fileset = lib.fileset.unions [
-      ../Cargo.toml
-      ../Cargo.lock
-      ../apps
-      ../crates
-      ../tools
-    ];
-  };
-  cargoLock = {
-    lockFile = ../Cargo.lock;
-    allowBuiltinFetchGit = true;
-  };
-  # wasm-bindgen-cli must be the version of the wasm-bindgen crate (apps/lambda-web/Cargo.toml).
-  nativeBuildInputs = [ wasm-bindgen-cli ];
-  doCheck = false;
+  src = ../web;
+  nativeBuildInputs = [
+    nodejs_22
+    pnpm
+  ];
   buildPhase = ''
     runHook preBuild
-    cargo build --offline --release -p lambda-web --target wasm32-unknown-unknown
+    if [ -d dist ] && [ -f dist/index.html ]; then
+      echo "Using prebuilt web/dist bundle"
+    else
+      pnpm build
+    fi
     runHook postBuild
   '';
   installPhase = ''
     runHook preInstall
     mkdir -p $out
-    wasm-bindgen --target web --no-typescript --out-name lambda_web --out-dir $out \
-      target/wasm32-unknown-unknown/release/lambda-web.wasm
-    cp apps/lambda-web/index.html apps/lambda-web/main.js $out/
+    cp -r dist/. $out/
     runHook postInstall
   '';
 }

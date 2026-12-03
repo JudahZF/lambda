@@ -64,11 +64,13 @@
 
     with subtest("the control port serves the web client"):
         page = machine.succeed("curl -sk https://localhost:5190/")
-        assert '<canvas id="lambda">' in page, page
+        assert '<div id="root">' in page, page
+        m = re.search(r'src="(/assets/[^"]+\.js)"', page)
+        assert m is not None, page
         kind = machine.succeed(
-            "curl -sk -o /dev/null -w '%{content_type}' https://localhost:5190/lambda_web_bg.wasm"
+            f"curl -sk -o /dev/null -w '%{{content_type}}' https://localhost:5190{m.group(1)}"
         )
-        assert kind == "application/wasm", kind
+        assert kind in ("text/javascript", "application/javascript"), kind
 
     with subtest("pair prints a code over the local socket"):
         machine.succeed("test \"$(stat -c '%U %a' /var/lib/lambda/local.sock)\" = 'lambda 600'")

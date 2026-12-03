@@ -1,0 +1,185 @@
+import * as React from "react";
+import { Button } from "@/components/ui/button";
+import { parseTypedValue } from "@/lib/tokens";
+
+export interface NumberPadProps {
+  title: string;
+  unit: "dB" | "Hz" | "ms" | "pan" | "%" | "Q";
+  min: number;
+  max: number;
+  current: number;
+  onCommit: (value: number) => void;
+  onClose: () => void;
+}
+
+/**
+ * Touch-first Number Pad (ui-design.md §3.3):
+ * - 68 px key height (`h-[4.25rem]`)
+ * - Strict range validation & unit parsing ("Cannot read" on invalid input)
+ */
+export function NumberPad({
+  title,
+  unit,
+  min,
+  max,
+  current,
+  onCommit,
+  onClose,
+}: NumberPadProps) {
+  const [draft, setDraft] = React.useState(
+    Number.isFinite(current) ? String(Math.round(current * 10) / 10) : ""
+  );
+  const [error, setError] = React.useState<string | null>(null);
+
+  const append = (ch: string) => {
+    setError(null);
+    setDraft((prev) => prev + ch);
+  };
+
+  const commit = () => {
+    const parsed = parseTypedValue(draft, unit);
+    if (parsed === null) {
+      setError("Cannot read");
+      return;
+    }
+    if (Number.isFinite(parsed) && (parsed < min || parsed > max)) {
+      setError(`Range ${min} to ${max} ${unit}`);
+      return;
+    }
+    onCommit(parsed);
+    onClose();
+  };
+
+  const keys = ["7", "8", "9", "4", "5", "6", "1", "2", "3", "-", "0", "."];
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/65"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div className="w-[24rem] rounded-[10px] border border-hairline bg-surface p-4 shadow-2xl flex flex-col gap-3">
+        <div className="flex items-center justify-between">
+          <h2 className="text-[1.0625rem] font-semibold text-ink">{title}</h2>
+          <span className="font-mono text-[0.875rem] text-ink-dim">{unit}</span>
+        </div>
+
+        <div className="rounded-[6px] console-well px-3 py-2 flex items-center justify-between min-h-[3.5rem]">
+          <span className="font-mono text-[1.75rem] text-ink tabular-nums">
+            {draft || "—"}
+          </span>
+          <span className="font-mono text-[0.875rem] text-ink-dim">{unit}</span>
+        </div>
+
+        {error && <p className="text-[0.875rem] text-fault">{error}</p>}
+
+        <div className="grid grid-cols-3 gap-2">
+          {keys.map((k) => (
+            <button
+              key={k}
+              type="button"
+              onClick={() => append(k)}
+              className="h-[4.25rem] rounded-[6px] border border-hairline bg-hover-fill console-keycap text-[1.375rem] font-medium text-ink cursor-pointer active:bg-segment-off"
+            >
+              {k}
+            </button>
+          ))}
+        </div>
+
+        <div className="grid grid-cols-3 gap-2">
+          <Button size="control" variant="outline" onClick={() => setDraft((d) => d.slice(0, -1))}>
+            Back
+          </Button>
+          {unit === "dB" ? (
+            <Button size="control" variant="outline" onClick={() => { onCommit(-Infinity); onClose(); }}>
+              −∞
+            </Button>
+          ) : (
+            <Button size="control" variant="outline" onClick={() => setDraft("")}>
+              Clear
+            </Button>
+          )}
+          <Button size="control" variant="primary" onClick={commit}>
+            Apply
+          </Button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** Docked On-Screen QWERTY Keyboard (60 px key height; never dismisses active popovers). */
+export function TouchKeyboard({
+  label,
+  initialValue,
+  onCommit,
+  onClose,
+}: {
+  label: string;
+  initialValue: string;
+  onCommit: (value: string) => void;
+  onClose: () => void;
+}) {
+  const [text, setText] = React.useState(initialValue);
+  const rows = [
+    ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
+    ["Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P"],
+    ["A", "S", "D", "F", "G", "H", "J", "K", "L"],
+    ["Z", "X", "C", "V", "B", "N", "M", "-"],
+  ];
+
+  return (
+    <div
+      data-touch-keyboard="true"
+      className="fixed inset-x-0 bottom-0 z-[60] border-t border-hairline bg-surface p-3 shadow-2xl flex flex-col gap-2"
+    >
+      <div className="flex items-center gap-3">
+        <span className="text-[0.875rem] text-ink-dim">{label}</span>
+        <div className="flex-1 h-[3rem] rounded-[6px] console-well px-3 flex items-center font-mono text-[1rem] text-ink">
+          {text}
+          <span className="ml-0.5 inline-block w-0.5 h-5 bg-accent" />
+        </div>
+        <Button size="row" variant="outline" onClick={() => setText((t) => t.slice(0, -1))}>
+          Backspace
+        </Button>
+        <Button size="row" variant="outline" onClick={onClose}>
+          Cancel
+        </Button>
+        <Button
+          size="row"
+          variant="primary"
+          onClick={() => {
+            onCommit(text);
+            onClose();
+          }}
+        >
+          Done
+        </Button>
+      </div>
+      {rows.map((row, ri) => (
+        <div key={ri} className="flex justify-center gap-1.5">
+          {row.map((ch) => (
+            <button
+              key={ch}
+              type="button"
+              onClick={() => setText((t) => t + ch)}
+              className="h-[3.75rem] min-w-[4rem] flex-1 max-w-[5.5rem] rounded-[6px] border border-hairline bg-hover-fill console-keycap text-[1.25rem] text-ink cursor-pointer active:bg-segment-off"
+            >
+              {ch}
+            </button>
+          ))}
+        </div>
+      ))}
+      <div className="flex justify-center">
+        <button
+          type="button"
+          onClick={() => setText((t) => t + " ")}
+          className="h-[3.5rem] w-[26rem] rounded-[6px] border border-hairline bg-hover-fill console-keycap text-[1rem] text-ink cursor-pointer active:bg-segment-off"
+        >
+          Space
+        </button>
+      </div>
+    </div>
+  );
+}

@@ -27,8 +27,9 @@ const POLICY: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; 
 pub(crate) struct WebFiles(HashMap<String, (&'static str, Vec<u8>)>);
 
 impl WebFiles {
-    /// Reads the files with a known type directly in `dir`. Subdirectories
-    /// and other files are left out.
+    /// Reads the files with a known type in `dir` and its subdirectories
+    /// (for example `assets/` and `fonts/` from the Vite build). Symlinks
+    /// and unknown file types are skipped.
     ///
     /// # Errors
     ///
@@ -37,26 +38,7 @@ impl WebFiles {
     pub(crate) fn load(dir: &Path) -> io::Result<Self> {
         let mut files = HashMap::new();
         let mut total = 0;
-        for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            let Some(kind) = content_type(&name) else {
-                continue;
-            };
-            if !entry.file_type()?.is_file() {
-                continue;
-            }
-            total += entry.metadata()?.len();
-            if total > MAX_FILES {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "the web client files are larger than 64 MiB",
-                ));
-            }
-            files.insert(name, (kind, std::fs::read(entry.path())?));
-        }
+        Self::walk(dir, "", &mut files, &mut total)?;
         if !files.contains_key("index.html") {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -64,6 +46,51 @@ impl WebFiles {
             ));
         }
         Ok(Self(files))
+    }
+
+    fn walk(
+        dir: &Path,
+        prefix: &str,
+        files: &mut HashMap<String, (&'static str, Vec<u8>)>,
+        total: &mut u64,
+    ) -> io::Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name.starts_with('.') || name.contains('/') || name.contains('\\') || name == ".." {
+                continue;
+            }
+            let file_type = entry.file_type()?;
+            if file_type.is_symlink() {
+                continue;
+            }
+            let rel = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if file_type.is_dir() {
+                Self::walk(&entry.path(), &rel, files, total)?;
+                continue;
+            }
+            if !file_type.is_file() {
+                continue;
+            }
+            let Some(kind) = content_type(&rel) else {
+                continue;
+            };
+            *total += entry.metadata()?.len();
+            if *total > MAX_FILES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "the web client files are larger than 64 MiB",
+                ));
+            }
+            files.insert(rel, (kind, std::fs::read(entry.path())?));
+        }
+        Ok(())
     }
 
     /// The file for a request path: `/` is `index.html`.
@@ -77,12 +104,15 @@ impl WebFiles {
 fn content_type(name: &str) -> Option<&'static str> {
     Some(match name.rsplit_once('.')?.1 {
         "html" => "text/html; charset=utf-8",
-        "js" => "text/javascript; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
         "wasm" => "application/wasm",
         "css" => "text/css; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
         "svg" => "image/svg+xml",
         "png" => "image/png",
         "ico" => "image/x-icon",
+        "ttf" => "font/ttf",
+        "woff2" => "font/woff2",
         _ => return None,
     })
 }
@@ -246,6 +276,29 @@ mod tests {
         ] {
             assert!(files.get(path).is_none(), "{path}");
         }
+    }
+
+    #[test]
+    fn loads_nested_vite_assets_and_fonts_safely() {
+        let dir = std::env::temp_dir().join(format!("lambda-web-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        std::fs::create_dir_all(dir.join("fonts")).unwrap();
+        std::fs::write(dir.join("index.html"), b"<!doctype html>").unwrap();
+        std::fs::write(dir.join("assets/index.js"), b"console.log(1)").unwrap();
+        std::fs::write(dir.join("fonts/Inter-Regular.ttf"), b"font").unwrap();
+        std::fs::write(dir.join("assets/ignored.map"), b"sourcemap").unwrap();
+
+        let files = WebFiles::load(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(files.get("/").unwrap().0, "text/html; charset=utf-8");
+        assert_eq!(
+            files.get("/assets/index.js").unwrap().0,
+            "text/javascript; charset=utf-8"
+        );
+        assert_eq!(files.get("/fonts/Inter-Regular.ttf").unwrap().0, "font/ttf");
+        assert!(files.get("/assets/ignored.map").is_none());
+        assert!(files.get("/assets/../index.html").is_none());
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -9,9 +9,27 @@ use std::thread;
 use lambda_client::{Browser, Connection, FileStore, RemoteError, RemoteLink, wire};
 use lambda_host::clients::Hub;
 use lambda_model::cbor;
-use lambda_ui::{Connector, EngineLink, FoundEngine, PairingCode, SavedEngine};
+use serde::Serialize;
 
-use crate::link::{LocalLink, RemoteUiLink};
+use crate::link::{EngineLink, LocalLink, RemoteUiLink};
+
+/// A remote engine discovered on the LAN via DNS-SD.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct FoundEngine {
+    /// Human-readable engine name.
+    pub name: String,
+    /// Host and port string.
+    pub address: String,
+}
+
+/// A remote engine with saved local credentials.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SavedEngine {
+    /// Display name for the saved engine.
+    pub name: String,
+    /// Host and port string.
+    pub address: String,
+}
 
 struct Store {
     root: PathBuf,
@@ -19,7 +37,7 @@ struct Store {
     saved: Mutex<Vec<SavedEngine>>,
 }
 
-/// Makes local links and asynchronous, pinned remote links for the UI.
+/// Makes local links and asynchronous, pinned remote links for the desktop shell.
 /// Address records live apart from the host's hashed server tokens.
 pub struct DesktopConnector {
     hub: Hub,
@@ -29,7 +47,7 @@ pub struct DesktopConnector {
 }
 
 impl DesktopConnector {
-    /// Reads saved addresses before the GUI starts. UI methods do no file I/O.
+    /// Reads saved addresses before the GUI starts.
     ///
     /// # Errors
     /// A directory or saved address record cannot be read.
@@ -67,10 +85,9 @@ impl DesktopConnector {
             }),
         })
     }
-}
 
-impl Connector for DesktopConnector {
-    fn found(&mut self) -> Vec<FoundEngine> {
+    /// Engines currently discovered via DNS-SD.
+    pub fn found(&self) -> Vec<FoundEngine> {
         self.discovery
             .as_ref()
             .map(Browser::found)
@@ -85,7 +102,8 @@ impl Connector for DesktopConnector {
             .collect()
     }
 
-    fn saved(&self) -> Vec<SavedEngine> {
+    /// Saved remote engine addresses.
+    pub fn saved(&self) -> Vec<SavedEngine> {
         self.store
             .saved
             .try_lock()
@@ -93,18 +111,17 @@ impl Connector for DesktopConnector {
             .unwrap_or_default()
     }
 
-    fn connect(&mut self, address: &str, code: Option<PairingCode>) -> Box<dyn EngineLink> {
+    /// Starts an asynchronous, pinned TLS connection to `address`.
+    pub fn connect(&self, address: &str, code: Option<String>) -> Box<dyn EngineLink> {
         let address = address.trim().to_owned();
         let store = Arc::clone(&self.store);
-        // The code is used once; reconnects use the stored token.
         let mut code = code;
         Box::new(RemoteUiLink(Connection::start(move || {
-            // Serialize credential changes with Forget, never on the UI thread.
             let _guard = store.io.lock().map_err(|_| RemoteError::InvalidStore)?;
             let directory = address_directory(&store.root, &address);
             let code = code
                 .take()
-                .map(|code| code.to_string().parse())
+                .map(|code| code.parse())
                 .transpose()
                 .map_err(|_| RemoteError::WrongPairingCode)?;
             let link = RemoteLink::connect(
@@ -127,11 +144,13 @@ impl Connector for DesktopConnector {
         })))
     }
 
-    fn local(&mut self) -> Box<dyn EngineLink> {
+    /// Attaches to the in-process local engine hub.
+    pub fn local(&self) -> Box<dyn EngineLink> {
         Box::new(LocalLink::new(self.hub.attach()))
     }
 
-    fn forget(&mut self, address: &str) {
+    /// Removes saved credentials for `address` off the caller's thread.
+    pub fn forget(&self, address: &str) {
         let store = Arc::clone(&self.store);
         let address = address.trim().to_owned();
         if let Err(error) = thread::Builder::new()
@@ -179,9 +198,6 @@ mod tests {
     use super::*;
     use lambda_host::clients::Inbox;
 
-    /// A main engine and its backup are two saved engines, so an operator
-    /// can reconnect to the backup after the main dies (plan P5). Forget
-    /// removes one and keeps the other.
     #[test]
     fn saved_addresses_reload_and_forget_removes_their_credentials() {
         let directory = tempfile::tempdir().unwrap();
@@ -194,7 +210,7 @@ mod tests {
         }
         let client_dir = address_directory(directory.path(), address);
         let (hub, _inbox) = Inbox::new();
-        let mut connector = DesktopConnector::new(hub, directory.path().to_owned()).unwrap();
+        let connector = DesktopConnector::new(hub, directory.path().to_owned()).unwrap();
         let saved: Vec<_> = connector
             .saved()
             .into_iter()

@@ -1,20 +1,193 @@
-//! Tunnel control adapted to the operator UI's network types.
+//! Tunnel control adapted to the desktop shell's serializable network types.
 
 use std::num::NonZeroU16;
 
 use lambda_host::tunnel::{Query, TunnelControl};
-use lambda_ui::network::{
-    Direction, EndpointKey, NetChannel, NetDevice, NetEndpoint, NetRoute, NetStatus, NetworkLink,
-    NetworkState, RouteOp, RouteRequest,
-};
+use serde::Serialize;
 use tunnel_device::{Adoption, Pending};
 use tunnel_types::{
     ChannelRef, ClockState, DeviceRecord, DeviceState, EndpointId, EndpointKind, EndpointRecord,
     Route, RouteOpKind, TxnReply,
 };
 
+/// Opaque 16-byte endpoint key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+pub struct EndpointKey(pub [u8; 16]);
+
+/// Direction of a Tunnel audio endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Direction {
+    /// Transmits audio into the Tunnel fabric.
+    Source,
+    /// Receives audio from the Tunnel fabric.
+    Sink,
+}
+
+/// Live adoption and clock lock state of the local Tunnel device.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "matches Tunnel DeviceStatus orthogonal status flags"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct NetStatus {
+    /// Whether the device belongs to a Tunnel system.
+    pub adopted: bool,
+    /// Whether the device is registered with the system master.
+    pub registered: bool,
+    /// Whether this device is the current Tunnel clock master.
+    pub master: bool,
+    /// Whether PTP clock lock is achieved.
+    pub locked: bool,
+}
+
+/// Summary of one Tunnel device on the network.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct NetDevice {
+    /// Device name.
+    pub name: String,
+    /// Hardware or software model name.
+    pub model: String,
+    /// Whether the device is currently online.
+    pub online: bool,
+}
+
+/// Summary of one Tunnel source or sink endpoint.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct NetEndpoint {
+    /// Unique endpoint identifier.
+    pub id: EndpointKey,
+    /// Source or sink direction.
+    pub direction: Direction,
+    /// Human-readable label.
+    pub label: String,
+    /// Owning device name, when known.
+    pub device: Option<String>,
+    /// Number of audio channels in this endpoint.
+    pub channels: u16,
+}
+
+/// Reference to one channel on a Tunnel endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct NetChannel {
+    /// Endpoint identifier.
+    pub endpoint: EndpointKey,
+    /// Zero-based channel index.
+    pub channel: u16,
+}
+
+/// A single channel-to-channel Tunnel route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct NetRoute {
+    /// Transmitting channel.
+    pub source: NetChannel,
+    /// Receiving channel.
+    pub sink: NetChannel,
+}
+
+/// Contiguous span of routes between one source and one sink.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct NetRouteSpan {
+    /// Starting transmitting channel.
+    pub source: NetChannel,
+    /// Starting receiving channel.
+    pub sink: NetChannel,
+    /// Number of consecutive routed channels.
+    pub count: NonZeroU16,
+}
+
+/// Route mutation operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteOp {
+    /// Add routes.
+    Add,
+    /// Remove routes.
+    Remove,
+}
+
+/// Target of a route change involving Lambda's own Tunnel endpoints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteRequest {
+    /// Route a remote source into Lambda's inputs starting at `input`.
+    Into {
+        /// Remote source channel.
+        source: NetChannel,
+        /// Starting Lambda input channel.
+        input: u16,
+    },
+    /// Route Lambda's outputs starting at `output` to a remote sink.
+    From {
+        /// Starting Lambda output channel.
+        output: u16,
+        /// Remote sink channel.
+        sink: NetChannel,
+    },
+}
+
+/// Snapshot of the Tunnel fabric state exposed to the operator UI.
+#[derive(Clone, Debug, Serialize)]
+pub struct NetworkState {
+    /// Local Tunnel device clock/adoption status.
+    pub status: Option<NetStatus>,
+    /// Endpoint key for Lambda's inputs.
+    pub inputs: EndpointKey,
+    /// Endpoint key for Lambda's outputs.
+    pub outputs: EndpointKey,
+    /// Discovered Tunnel devices.
+    pub devices: Vec<NetDevice>,
+    /// Discovered Tunnel endpoints.
+    pub endpoints: Vec<NetEndpoint>,
+    /// Active Tunnel routes.
+    pub routes: Vec<NetRoute>,
+    /// True while a query or route transaction is in flight.
+    pub busy: bool,
+    /// Last network error, if any.
+    pub error: Option<String>,
+}
+
+impl NetworkState {
+    /// Finds an endpoint by key.
+    pub fn endpoint(&self, id: EndpointKey) -> Option<&NetEndpoint> {
+        self.endpoints.iter().find(|endpoint| endpoint.id == id)
+    }
+
+    /// Groups active routes targeting Lambda's inputs into contiguous spans.
+    pub fn into_lambda(&self) -> Vec<NetRouteSpan> {
+        let mut routes: Vec<NetRoute> = self
+            .routes
+            .iter()
+            .copied()
+            .filter(|route| route.sink.endpoint == self.inputs)
+            .collect();
+        routes.sort_unstable_by_key(|route| {
+            (
+                route.sink.channel,
+                route.source.endpoint.0,
+                route.source.channel,
+            )
+        });
+        let mut spans: Vec<NetRouteSpan> = Vec::new();
+        for route in routes {
+            if let Some(last) = spans.last_mut()
+                && last.source.endpoint == route.source.endpoint
+                && last.source.channel.checked_add(last.count.get()) == Some(route.source.channel)
+                && last.sink.channel.checked_add(last.count.get()) == Some(route.sink.channel)
+                && let Some(next) = last.count.checked_add(1)
+            {
+                last.count = next;
+                continue;
+            }
+            spans.push(NetRouteSpan {
+                source: route.source,
+                sink: route.sink,
+                count: NonZeroU16::MIN,
+            });
+        }
+        spans
+    }
+}
+
 /// Polls Tunnel queries and route replies without waiting on the UI thread.
-/// The host must supply the control of its own persistent Tunnel device.
 pub struct TunnelNetwork {
     control: TunnelControl,
     state: NetworkState,
@@ -27,7 +200,7 @@ pub struct TunnelNetwork {
 }
 
 impl TunnelNetwork {
-    /// Uses the host's control. The first screen refresh starts the queries.
+    /// Uses the host's control. The first refresh starts the queries.
     pub fn new(control: TunnelControl) -> Self {
         let endpoints = control.endpoints();
         Self {
@@ -136,15 +309,15 @@ impl TunnelNetwork {
             || self.route_query.is_some()
             || self.transaction.is_some();
     }
-}
 
-impl NetworkLink for TunnelNetwork {
-    fn state(&mut self) -> &NetworkState {
+    /// Polls pending replies and returns the latest network snapshot.
+    pub fn state(&mut self) -> &NetworkState {
         self.poll();
         &self.state
     }
 
-    fn refresh(&mut self) {
+    /// Starts asynchronous queries for devices, endpoints, and routes.
+    pub fn refresh(&mut self) {
         self.state.error = None;
         if self.device_query.is_none() {
             self.device_query = Some(self.control.devices());
@@ -158,7 +331,8 @@ impl NetworkLink for TunnelNetwork {
         self.state.busy = true;
     }
 
-    fn route(&mut self, op: RouteOp, request: RouteRequest, count: NonZeroU16) {
+    /// Submits a route add/remove transaction.
+    pub fn route(&mut self, op: RouteOp, request: RouteRequest, count: NonZeroU16) {
         if self.transaction.is_some() {
             self.state.error = Some("Wait for the current route request to finish.".into());
             return;

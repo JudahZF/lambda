@@ -1,6 +1,6 @@
 [package]
 name = "lambda"
-description = "Lambda desktop app: UI and engine in one process, and remote engines through lambda-client."
+description = "Lambda desktop app (Tauri 3 + Chromium/CEF): React/@ui-sdk console UI and engine in one process, and remote engines through lambda-client."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,17 +8,22 @@ authors.workspace = true
 publish.workspace = true
 
 [dependencies]
-eframe.workspace = true
-lambda-ui.workspace = true
 lambda-client.workspace = true
 lambda-host.workspace = true
 lambda-model.workspace = true
 lambda-protocol.workspace = true
 pollster = "0.4"
 rfd = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "3.0.0-alpha.6", features = ["gtk4"] }
+tauri-runtime-cef = "3.0.0-alpha.7"
 tempfile = "3.27"
 tunnel-types.workspace = true
 tunnel-device.workspace = true
+
+[build-dependencies]
+tauri-build = "3.0.0-alpha.4"
 
 [lints]
 workspace = true
