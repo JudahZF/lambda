@@ -3,9 +3,83 @@
 use lambda_client::{Connection, ConnectionState, RemoteError};
 use lambda_host::clients::ClientHandle;
 use lambda_protocol::{ClientMessage, EngineMessage};
-use lambda_ui::{ConnectError, EngineLink, LinkClosed, LinkState};
+use serde::Serialize;
 
-/// An in-process client adapted to the UI contract.
+/// Returned when a link is no longer accepting outbound messages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinkClosed;
+
+/// Current connection state of an engine link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LinkState {
+    /// Connecting or reconnecting in the background.
+    Connecting,
+    /// Open and passing protocol messages.
+    Connected,
+    /// Closed or failed.
+    Disconnected,
+}
+
+/// Plain error categories surfaced to the operator UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConnectError {
+    /// The remote address or client name was rejected.
+    InvalidAddress,
+    /// The engine requires a pairing code before issuing a token.
+    PairingRequired,
+    /// The pairing code was rejected.
+    WrongCode,
+    /// Pairing is temporarily locked after repeated failures.
+    PairingLocked,
+    /// The pairing code expired before it was submitted.
+    PairingExpired,
+    /// The remote engine's TLS certificate no longer matches the pin.
+    CertificateChanged,
+    /// The connection attempt timed out.
+    TimedOut,
+    /// A TLS handshake or transport error occurred.
+    Tls,
+    /// The peer violated the Lambda wire protocol.
+    Protocol,
+    /// Local credential storage failed.
+    Storage,
+    /// The connection was closed by the peer or locally.
+    Closed,
+    /// The remote host could not be reached.
+    Unreachable,
+}
+
+/// Nonblocking transport interface between the desktop UI and an engine.
+pub trait EngineLink: Send {
+    /// Enqueues a client protocol message.
+    ///
+    /// # Errors
+    /// Returns [`LinkClosed`] if the underlying channel is closed.
+    fn send(&mut self, message: ClientMessage) -> Result<(), LinkClosed>;
+
+    /// Polls one inbound engine message without blocking.
+    fn poll(&mut self) -> Option<EngineMessage>;
+
+    /// Current transport state.
+    fn state(&self) -> LinkState;
+
+    /// Last transport or pairing failure, if any.
+    fn failure(&self) -> Option<ConnectError>;
+
+    /// Whether this link targets the in-process local engine.
+    fn is_local(&self) -> bool {
+        false
+    }
+
+    /// Number of successful transport opens across reconnects.
+    fn opens(&self) -> u32 {
+        u32::from(self.state() == LinkState::Connected)
+    }
+}
+
+/// An in-process client adapted to [`EngineLink`].
 pub struct LocalLink {
     handle: ClientHandle,
     closed: bool,
@@ -55,9 +129,8 @@ impl EngineLink for LocalLink {
     }
 }
 
-/// A remote engine link for the UI. [`Connection`] opens it off the UI
-/// thread and opens it again after link loss; the UI then says hello and
-/// resyncs. Drop cancels it without waiting for a connection deadline.
+/// A remote engine link for the desktop shell. [`Connection`] opens it off the
+/// UI thread and opens it again after link loss.
 pub struct RemoteUiLink(pub Connection);
 
 impl EngineLink for RemoteUiLink {
@@ -125,7 +198,6 @@ mod tests {
         let handle = hub.attach();
         let id = handle.id();
         let mut link = LocalLink::new(handle);
-        // The UI offers to restart the engine only on this link.
         assert!(link.is_local());
         let hello = ClientMessage::Hello(ClientHello {
             version: PROTOCOL_VERSION,
@@ -222,8 +294,6 @@ mod tests {
         for reply in &replies {
             inbox.send(id, reply.clone());
         }
-        // The server says the access first: a code that a client asked
-        // for pairs a client that only views.
         let mut received = Vec::new();
         while received.len() < replies.len() + 1 {
             if let Some(message) = link.poll() {

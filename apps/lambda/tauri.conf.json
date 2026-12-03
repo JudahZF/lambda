@@ -1,0 +1,30 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Lambda",
+  "version": "0.1.0",
+  "identifier": "dev.quanta.lambda",
+  "build": {
+    "frontendDist": "../../web/dist",
+    "devUrl": "http://127.0.0.1:5173"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Lambda",
+        "width": 1600,
+        "height": 920,
+        "minWidth": 1200,
+        "minHeight": 720,
+        "resizable": true,
+        "backgroundColor": "#0A0A0A"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' ws: wss: http://127.0.0.1:* https://127.0.0.1:* https://localhost:*"
+    }
+  },
+  "bundle": {
+    "active": false
+  }
+}

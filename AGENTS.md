@@ -74,8 +74,8 @@ repository holds the PC engine, its host, the operator UI and the apps.
 - jack2 has only 8 server registry slots. Stop a test `jackd` with SIGTERM
   and wait for it. Do not use SIGKILL except as a timeout fallback; a killed
   server keeps its slot.
-- Do not open GUI windows. UI tests draw on an `egui::Context` without a
-  window.
+- Do not open GUI windows. Frontend UI tests run in Vitest (`cd web && pnpm run check`)
+  and visual checks run in headless Chromium.
 
 ## Code rules
 
@@ -87,5 +87,6 @@ repository holds the PC engine, its host, the operator UI and the apps.
   one-line wrapper functions.
 - Doc comments are short and plain (Simplified Technical English). Each test
   has a clear and lasting purpose.
-- `lambda-ui` talks to an engine only through `EngineLink`. It does not
-  depend on `lambda-host` or `lambda-engine`.
+- `web/` (React 19 + shadcn/ui + `@ui-sdk/react`) talks to an engine only through
+  the CBOR WebSocket protocol or Tauri desktop commands. It does not depend on
+  `lambda-host` or `lambda-engine`.

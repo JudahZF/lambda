@@ -65,11 +65,7 @@
             pluginHelpers = if x86 then plugin-helpers else null;
           };
           # The web client that the engine serves (`serve --web`).
-          lambda-web = pkgs.callPackage ./nix/web.nix {
-            rustToolchain = pkgs.rust-bin.stable."1.95.0".default.override {
-              targets = [ "wasm32-unknown-unknown" ];
-            };
-          };
+          lambda-web = pkgs.callPackage ./nix/web.nix { };
         in
         {
           inherit lambda-engine lambda-web;
@@ -119,15 +115,38 @@
       devShells = forAllSystems (
         pkgs:
         let
-          # Libraries that eframe opens at run time on Linux.
+          # Libraries that Tauri 3 + Chromium (CEF / GTK4) opens on Linux.
           guiLibs = with pkgs; [
+            gtk4
+            glib
+            cairo
+            pango
+            gdk-pixbuf
+            graphene
+            atk
+            at-spi2-atk
+            nss
+            nspr
+            dbus
+            cups
+            libdrm
+            mesa
+            expat
             libxkbcommon
             wayland
             libGL
             libx11
-            libxcursor
+            libxcomposite
+            libxdamage
+            libxext
+            libxfixes
             libxrandr
+            libxrender
+            libxtst
+            libxcursor
             libxi
+            libxcb
+            alsa-lib
           ];
           default = pkgs.mkShell {
             packages =
@@ -138,15 +157,14 @@
                     "rustfmt"
                     "rust-src"
                   ];
-                  # Type-checks the macOS backends from Linux; builds the web client.
+                  # Type-checks the macOS backends from Linux.
                   targets = [
                     "aarch64-apple-darwin"
-                    "wasm32-unknown-unknown"
                   ];
                 })
                 pkgs.pkg-config
-                # The same version as wasm-bindgen in apps/lambda-web/Cargo.toml.
-                pkgs.wasm-bindgen-cli
+                pkgs.nodejs_22
+                pkgs.pnpm
               ]
               ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux (
                 [

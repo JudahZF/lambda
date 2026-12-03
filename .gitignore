@@ -1,2 +1,5 @@
 /target/
 /result
+/web/node_modules/
+/web/dist/
+/apps/lambda/gen/

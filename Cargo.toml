@@ -7,14 +7,11 @@ members = [
     "crates/lambda-engine",
     "crates/lambda-host",
     "crates/lambda-client",
-    "crates/lambda-ui",
     "crates/lambda-preamp-driver",
     "crates/ah-dt-preamp",
     "apps/lambda",
     "apps/lambda-engine",
-    "apps/lambda-web",
     "tools/lambda-vectors",
-    "tools/lambda-screens",
     "tools/preamp-driver-example",
     "tools/ah-dt-driver",
 ]
@@ -35,7 +32,6 @@ lambda-dsp = { path = "crates/lambda-dsp" }
 lambda-engine = { path = "crates/lambda-engine" }
 lambda-host = { path = "crates/lambda-host" }
 lambda-client = { path = "crates/lambda-client" }
-lambda-ui = { path = "crates/lambda-ui" }
 lambda-preamp-driver = { path = "crates/lambda-preamp-driver" }
 ah-dt-preamp = { path = "crates/ah-dt-preamp" }
 
@@ -69,8 +65,6 @@ thiserror = "2.0"
 rtrb = "0.4"
 # Pure-Rust DEFLATE: the streamed editor's pixels (the host encodes, every UI target decodes).
 miniz_oxide = "=0.8.9"
-eframe = "0.34.1"
-egui = "0.34.1"
 
 # One codegen unit and thin LTO let the small per-sample helpers of
 # `lambda-dsp` inline into the engine. `panic` stays "unwind": the DSP pool
