@@ -396,11 +396,14 @@ fn an_unreachable_renderer_counts_errors_and_holds_nothing_up() {
         slowest < Duration::from_millis(5),
         "a report read took {slowest:?}"
     );
-    // The worker writes the report when a counter changes.
+    // The worker writes the report when a counter changes, after it sends: wait for the
+    // counts of both renderers.
     let deadline = Instant::now() + Duration::from_secs(2);
     let report = loop {
         let report = renderers.report();
-        if report.first().is_some_and(|r| r.errors >= 5) || Instant::now() > deadline {
+        let settled = report.first().is_some_and(|r| r.errors >= 5)
+            && report.get(1).is_some_and(|r| r.sent >= 21);
+        if settled || Instant::now() > deadline {
             break report;
         }
         thread::sleep(Duration::from_millis(10));
