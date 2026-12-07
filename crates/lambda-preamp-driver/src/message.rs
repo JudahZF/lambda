@@ -463,7 +463,10 @@ fn envelope<T: Encode<()>>(kind: u32, body: &T) -> Vec<u8> {
     let written = (e.map(2).and_then(|e| e.u32(0)).and_then(|e| e.u32(kind)))
         .and_then(|e| e.u32(1))
         .and_then(|e| e.encode(body));
-    // A vector does not fail, and no body type reports an error.
+    #[allow(
+        clippy::expect_used,
+        reason = "a vector does not fail, and no body type reports an error"
+    )]
     written.expect("encoding to a Vec does not fail");
     e.into_writer()
 }

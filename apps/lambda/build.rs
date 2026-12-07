@@ -2,6 +2,10 @@
 
 use std::path::PathBuf;
 
+#[allow(
+    clippy::expect_used,
+    reason = "Cargo sets CARGO_MANIFEST_DIR for every build script"
+)]
 fn main() {
     let manifest_dir = PathBuf::from(
         std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR must be set"),

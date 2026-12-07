@@ -1,0 +1,23 @@
+# Kernels run on the real-time side: no lock, no I/O, no clock and no thread.
+# `tests/no_alloc.rs` checks allocation; these lints check the rest.
+disallowed-types = [
+    { path = "std::sync::Mutex", reason = "real-time code takes no lock" },
+    { path = "std::sync::RwLock", reason = "real-time code takes no lock" },
+    { path = "std::sync::Condvar", reason = "real-time code does not wait" },
+    { path = "std::sync::mpsc::Sender", reason = "real-time code hands off through rtrb rings or atomics" },
+    { path = "std::sync::mpsc::Receiver", reason = "real-time code hands off through rtrb rings or atomics" },
+    { path = "std::fs::File", reason = "real-time code does no I/O" },
+    { path = "std::time::Instant", reason = "a kernel counts frames; it reads no clock" },
+    { path = "std::time::SystemTime", reason = "a kernel counts frames; it reads no clock" },
+]
+disallowed-methods = [
+    { path = "std::thread::spawn", reason = "a kernel starts no thread" },
+    { path = "std::thread::sleep", reason = "real-time code does not wait" },
+]
+disallowed-macros = [
+    { path = "std::print", reason = "real-time code does no I/O" },
+    { path = "std::println", reason = "real-time code does no I/O" },
+    { path = "std::eprint", reason = "real-time code does no I/O" },
+    { path = "std::eprintln", reason = "real-time code does no I/O" },
+    { path = "std::dbg", reason = "real-time code does no I/O" },
+]

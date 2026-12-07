@@ -517,6 +517,10 @@ impl Insert {
         fade: bool,
     ) -> Self {
         let kernel = |width: Width| {
+            #[allow(
+                clippy::expect_used,
+                reason = "the plan holds a BlockFrames, which is in 1..=MAX_BLOCK_FRAMES"
+            )]
             let config = KernelConfig::new(rate, width, frames)
                 .expect("BlockFrames is in 1..=MAX_BLOCK_FRAMES");
             let mut fx = Fx::new(instance.kind, &config)?;

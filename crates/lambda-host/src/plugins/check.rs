@@ -461,6 +461,10 @@ pub fn rack_show(plugin: PluginRef, rate: SampleRate) -> (Show, FxId) {
         });
     }
     show.channels = vec![a, b];
+    #[allow(
+        clippy::expect_used,
+        reason = "the show is built above from fixed parts, so it is valid"
+    )]
     show.validate().expect("the rack show is valid");
     (show, id)
 }

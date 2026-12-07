@@ -23,6 +23,9 @@
 //! `spec/dsp/` is the written contract for every kernel. Units, buffers and
 //! real-time rules follow `docs/architecture.md` sections 3 and 4.
 
+// Tests print measured values. `clippy.toml` forbids printing in the kernels.
+#![cfg_attr(test, allow(clippy::disallowed_macros))]
+
 pub mod automix;
 pub mod base;
 mod catalog;

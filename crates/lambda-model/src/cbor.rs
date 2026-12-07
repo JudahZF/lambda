@@ -47,6 +47,10 @@ impl From<DecodeError> for CborError {
 ///
 /// Only if an `Encode` impl reports an error. No impl of this crate or of
 /// `lambda-protocol` does, and writing to a vector cannot fail.
+#[allow(
+    clippy::expect_used,
+    reason = "a vector does not fail, and no Encode impl here reports an error"
+)]
 pub fn encode<T: Encode<()>>(value: &T) -> Vec<u8> {
     minicbor::to_vec(value).expect("encoding to a Vec does not fail")
 }
