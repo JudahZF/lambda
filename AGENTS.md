@@ -3,25 +3,20 @@
 Lambda is a live audio mixer with two engines (the PC engine here, the Qubit
 role on FPGA hardware) and one show model and control protocol. This
 repository holds the PC engine, its host, the operator UI and the apps.
-`README.md` gives the map, the commands and the status.
+
+- Build and test only inside the Nix dev shell, from the repository root:
+  `nix develop -c cargo test -p <crate>`. Use your own `CARGO_TARGET_DIR`
+  when other agents build at the same time.
+- A change is done when `nix develop -c tools/check.sh` passes. It holds
+  every rule that a tool can check.
+- Never touch the user's audio server, MIDI devices or network. Do not open
+  GUI windows. JACK tests start a private `jackd`
+  (`crates/lambda-host/tests/support/mod.rs`).
 
 ## Read first
 
 - `docs/architecture.md` is the design contract. Code follows it. When a
   change breaks a rule there, change the rule in the same change.
-- `plans/2026-10-03-lambda-pc-engine-plan.html` holds the product decisions
-  for the PC engine and the Lambda-wide decisions.
-  `plans/2026-09-25-lambda-mixer-product-plan.html` holds the accepted
-  product requirements. Earlier Qubit console proposals do not override
-  them.
-- `../qubit/plans/roles/2026-09-25-lambda-mixer.html` defines the Qubit
-  role boundary. Hardware capacity and sizing belong in Qubit
-  (`../qubit/plans/`), not here.
-- `../plans/2026-10-02-quanta-product-split.html`: Lambda owns all mixing
-  and effects. Network audio is Tunnel (`../tunnel`); the PC engine also
-  speaks AES67 through the shared `quanta-aes67` crate (amended 5 November
-  2026). Do not design audio transport here. UI-to-engine control is
-  Lambda's own WebSocket + CBOR protocol.
 
 ## Specs and their owners
 
@@ -51,42 +46,3 @@ repository holds the PC engine, its host, the operator UI and the apps.
   its settings, and pass audio through. Never drop or reject it.
 - The PC engine has no fixed capacity. It admits a show against the device,
   the measured cost and the structural caps.
-
-## Build and test
-
-- Build and test only inside the Nix dev shell, from the repository root:
-  `nix develop -c cargo test -p <crate>`. Use your own `CARGO_TARGET_DIR`
-  when other agents build at the same time.
-- `quanta-audio-io` and Tunnel are pinned git dependencies on SSH remotes.
-  To build against a local `quanta-audio-io` checkout, add a `[patch]`
-  entry for its git URL in your local Cargo config; do not commit it.
-- Tests for JACK, the ALSA sequencer and DNS-SD are `#[ignore]`; run them
-  with `-- --include-ignored`.
-- Before you finish: `cargo fmt`, and `cargo clippy --workspace
-  --all-targets` with no warnings. The workspace is clippy-clean (`all` and
-  `pedantic`).
-
-## JACK, MIDI and network etiquette
-
-- Never touch the user's audio server, MIDI devices or network. JACK tests
-  start a private `jackd` with the dummy driver and a unique server name
-  (`crates/lambda-host/tests/support/mod.rs`).
-- jack2 has only 8 server registry slots. Stop a test `jackd` with SIGTERM
-  and wait for it. Do not use SIGKILL except as a timeout fallback; a killed
-  server keeps its slot.
-- Do not open GUI windows. Frontend UI tests run in Vitest (`cd web && pnpm run check`)
-  and visual checks run in headless Chromium.
-
-## Code rules
-
-- Rust 2024, Rust 1.95. The workspace forbids `unsafe` (`unsafe_code =
-  "forbid"`). FFI lives in `quanta-audio-io`.
-- Real-time code (the I/O callback, DSP workers, kernels) follows
-  architecture section 4: no allocation, no lock, no I/O.
-- No `unwrap` or `expect` on run-time failure paths outside tests. No
-  one-line wrapper functions.
-- Doc comments are short and plain (Simplified Technical English). Each test
-  has a clear and lasting purpose.
-- `web/` (React 19 + shadcn/ui + `@ui-sdk/react`) talks to an engine only through
-  the CBOR WebSocket protocol or Tauri desktop commands. It does not depend on
-  `lambda-host` or `lambda-engine`.
