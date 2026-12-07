@@ -468,6 +468,18 @@ mod tests {
     use super::*;
     use crate::cost::OpCount;
 
+    /// A stored table has no cost for a kind that is new, so a new FX kind
+    /// or generator kind raises [`FORMAT_VERSION`]. After that change, add
+    /// the version to the history above and set this lock.
+    #[test]
+    fn a_new_measured_kind_raises_the_format_version() {
+        let kinds = (
+            FxKind::ALL.len(),
+            lambda_dsp::generator::GeneratorKind::ALL.len(),
+        );
+        assert_eq!((FORMAT_VERSION, kinds), (10, (31, 3)));
+    }
+
     #[test]
     fn tables_round_trip_and_encoding_does_not_depend_on_map_order() {
         let block = BlockFrames::new(64).unwrap();

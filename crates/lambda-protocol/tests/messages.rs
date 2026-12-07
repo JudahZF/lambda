@@ -1256,6 +1256,29 @@ fn assert_matches_schema(rule: &str, bytes: &[u8], what: &str) {
     }
 }
 
+/// The FNV-1a hash of the schema without its comments and white space.
+fn schema_hash() -> u64 {
+    SCHEMA
+        .lines()
+        .flat_map(|line| line.split(';').next().unwrap_or_default().bytes())
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
+}
+
+/// A change to the schema is a decision about the build number: if a peer
+/// of the build before cannot read the change, raise `PRERELEASE_BUILD`
+/// (see its comment). Then set this lock to the new pair.
+#[test]
+fn a_schema_change_decides_the_build_number() {
+    assert_eq!(
+        (lambda_protocol::PRERELEASE_BUILD, schema_hash()),
+        (7, 0x0b46_c9d4_639b_62f7),
+        "spec/protocol.cddl changed"
+    );
+}
+
 #[test]
 fn every_message_round_trips_and_matches_the_schema() {
     // One validation per direction: the schema parse is slow.

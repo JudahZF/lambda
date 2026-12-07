@@ -449,6 +449,57 @@ mod tests {
         }
     }
 
+    /// Spec "Level and peak bound": the bound also holds through jumps of
+    /// the frequency between its ends, for a kind whose state follows the
+    /// frequency.
+    #[test]
+    fn a_frequency_jump_keeps_the_peak_bound() {
+        for rate in SampleRate::ALL {
+            for kind in GeneratorKind::ALL {
+                let mut generator = on(rate, kind, MAX_FREQ_HZ, MAX_LEVEL_DB);
+                let mut block = [0.0_f32; 1024];
+                let mut peak = 0.0_f32;
+                for jump in 0..256 {
+                    let hz = if jump % 2 == 0 {
+                        MIN_FREQ_HZ
+                    } else {
+                        MAX_FREQ_HZ
+                    };
+                    generator.set_frequency(hz);
+                    generator.render(&mut block);
+                    peak = block.iter().fold(peak, |p, x| p.max(x.abs()));
+                }
+                assert!(peak < 1.0, "{rate:?} {kind:?}: {peak}");
+            }
+        }
+    }
+
+    /// Every noise kind reads the one noise sequence and keeps the state of
+    /// the others up to date: after a change from one noise kind to another,
+    /// the samples are those of a generator that played the new kind from
+    /// the start.
+    #[test]
+    fn the_noise_kinds_read_one_sequence() {
+        let noise = GeneratorKind::ALL
+            .into_iter()
+            .filter(|kind| *kind != GeneratorKind::Sine);
+        for first in noise.clone() {
+            for second in noise.clone().filter(|kind| *kind != first) {
+                let mut changed = on(SampleRate::Hz48000, first, 1_000.0, -20.0);
+                render(&mut changed, 4_096);
+                changed.set_kind(second);
+                changed.reset();
+                let mut steady = on(SampleRate::Hz48000, second, 1_000.0, -20.0);
+                render(&mut steady, 4_096);
+                assert_eq!(
+                    render(&mut changed, 1_024),
+                    render(&mut steady, 1_024),
+                    "{first:?} then {second:?}"
+                );
+            }
+        }
+    }
+
     /// Spec "Block independence": 1-frame and 1024-frame blocks give the
     /// same samples, with control changes at the same frames.
     #[test]
