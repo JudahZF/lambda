@@ -14,6 +14,11 @@ use crate::{
 pub(crate) const LINES: usize = 8;
 pub(crate) const DIFFUSERS: usize = 3;
 pub(crate) const RIGHT_DIFFUSION_SCALE: f64 = 1.113;
+/// The most frames of one [`Fdn::run`]. It is below the shortest line
+/// delay of every mode: 126 frames (Ambience at 50% size and 48 kHz, less
+/// the modulation depth).
+pub(crate) const SEGMENT: usize = 32;
+/// Frames between absorption designs. One segment holds them all.
 const COEFFICIENT_INTERVAL: u8 = 32;
 const MAX_REFERENCE_ABSORPTION_POLE: f64 = 0.99;
 const INV_SQRT_8: f32 = std::f32::consts::FRAC_1_SQRT_2 * 0.5;
@@ -105,7 +110,26 @@ impl Mode {
     }
 }
 
-/// A ring of samples with linear-interpolated reads.
+/// Splits a delay of at least 0 frames into whole frames and the fraction.
+///
+/// For a delay of at least 0 the cast truncates, which is `floor`, and the
+/// fraction is `delay - delay.floor()`: SSE2 has no `floor` instruction, so
+/// this saves a libm call per read. A delay of `-0.0` gives a fraction of
+/// `-0.0`, not `+0.0`; the read is the same, because a ring holds no `-0.0`.
+#[inline]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "delays are nonnegative and below 2^31 frames"
+)]
+fn split(delay: f64) -> (usize, f32) {
+    let whole = delay as i32;
+    (whole as usize, (delay - f64::from(whole)) as f32)
+}
+
+/// A ring of samples with linear-interpolated reads. Its length is a power
+/// of two, so a mask wraps every index. Every stored sample is flushed, so
+/// the ring holds no `-0.0`.
 #[derive(Debug)]
 pub(crate) struct DelayLine {
     samples: Box<[f32]>,
@@ -120,66 +144,67 @@ impl DelayLine {
         reason = "maximum delay is positive and below 40000 frames"
     )]
     pub(crate) fn new(max_delay: f64) -> Self {
+        let len = (max_delay.ceil() as usize + 2).next_power_of_two();
         Self {
-            samples: vec![0.0; max_delay.ceil() as usize + 2].into_boxed_slice(),
+            samples: vec![0.0; len].into_boxed_slice(),
             next: 0,
         }
     }
 
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "delay is nonnegative and inside the allocated ring"
-    )]
+    /// Reads `delay` frames before slot `newest`. `delay` is at least 0
+    /// and below the ring length.
+    #[inline]
     fn tap_from(&self, newest: usize, delay: f64) -> f32 {
-        let whole = delay.floor() as usize;
-        let fraction = (delay - delay.floor()) as f32;
-        let newer = if newest >= whole {
-            newest - whole
-        } else {
-            self.samples.len() + newest - whole
-        };
-        let older = if newer == 0 {
-            self.samples.len() - 1
-        } else {
-            newer - 1
-        };
+        let (whole, fraction) = split(delay);
+        let mask = self.samples.len() - 1;
+        let newer = newest.wrapping_sub(whole) & mask;
+        let older = newer.wrapping_sub(1) & mask;
         self.samples[newer] + fraction * (self.samples[older] - self.samples[newer])
     }
 
     /// Reads `delay` frames before the slot that the next push writes.
+    #[inline]
     pub(crate) fn tap(&self, delay: f64) -> f32 {
         self.tap_from(self.next, delay)
     }
 
     /// Reads `delay` frames before the last written slot.
+    #[inline]
     fn tap_written(&self, delay: f64) -> f32 {
-        let last = if self.next == 0 {
-            self.samples.len() - 1
-        } else {
-            self.next - 1
-        };
-        self.tap_from(last, delay)
+        self.tap_from(self.next.wrapping_sub(1), delay)
     }
 
+    #[inline]
     pub(crate) fn push(&mut self, input: f32) {
         self.samples[self.next] = flush_subnormal(input);
-        self.next += 1;
-        if self.next == self.samples.len() {
-            self.next = 0;
-        }
+        self.next = (self.next + 1) & (self.samples.len() - 1);
+    }
+
+    /// Copies `out.len()` samples from slot `start` on.
+    fn copy_from(&self, start: usize, out: &mut [f32]) {
+        let start = start & (self.samples.len() - 1);
+        let (first, second) = out.split_at_mut(out.len().min(self.samples.len() - start));
+        first.copy_from_slice(&self.samples[start..start + first.len()]);
+        second.copy_from_slice(&self.samples[..second.len()]);
+    }
+
+    /// Writes `block`, whose samples are flushed, as one push per sample.
+    fn write(&mut self, block: &[f32]) {
+        let start = self.next;
+        let (first, second) = block.split_at(block.len().min(self.samples.len() - start));
+        self.samples[start..start + first.len()].copy_from_slice(first);
+        self.samples[..second.len()].copy_from_slice(second);
+        self.next = (start + block.len()) & (self.samples.len() - 1);
     }
 
     /// Writes `input`, then reads `delay` frames back. A zero delay returns
     /// `input`.
+    #[inline]
     pub(crate) fn predelay(&mut self, input: f32, delay: f64) -> f32 {
         // Store first: a zero predelay must return this frame, not old ring data.
         self.samples[self.next] = flush_subnormal(input);
         let output = self.tap(delay);
-        self.next += 1;
-        if self.next == self.samples.len() {
-            self.next = 0;
-        }
+        self.next = (self.next + 1) & (self.samples.len() - 1);
         flush_subnormal(output)
     }
 
@@ -196,11 +221,53 @@ pub(crate) struct AllPass {
 }
 
 impl AllPass {
+    #[inline]
     pub(crate) fn process(&mut self, input: f32, frames: f64, gain: f32) -> f32 {
         let delayed = self.delay.tap(frames);
         let output = flush_subnormal(delayed - gain * input);
         self.delay.push(input + gain * output);
         output
+    }
+
+    /// Runs `samples`, at most [`SEGMENT`] frames, through the diffuser in
+    /// place with a fixed delay of `frames`, at least 1 frame, and the gain
+    /// `gain(n)` in frame `n`. Frame by frame this is
+    /// [`AllPass::process`]. A run of at most `whole` frames reads only
+    /// samples that were written before the run, so each run reads its
+    /// delayed samples as one slice, then writes its block.
+    pub(crate) fn process_block(
+        &mut self,
+        samples: &mut [f32],
+        frames: f64,
+        gain: impl Fn(usize) -> f32,
+    ) {
+        let (whole, fraction) = split(frames);
+        let mut history = [0.0; SEGMENT + 1];
+        let mut written = [0.0; SEGMENT];
+        for (index, run) in samples.chunks_mut(whole).enumerate() {
+            let len = run.len();
+            // `history[n]` and `history[n + 1]` are the older and newer
+            // samples around the read of frame `n`.
+            self.delay.copy_from(
+                self.delay.next.wrapping_sub(whole + 1),
+                &mut history[..=len],
+            );
+            let (older, newer) = (&history[..len], &history[1..=len]);
+            for (n, (((sample, written), &older), &newer)) in run
+                .iter_mut()
+                .zip(&mut written)
+                .zip(older)
+                .zip(newer)
+                .enumerate()
+            {
+                let gain = gain(index * whole + n);
+                let delayed = newer + fraction * (older - newer);
+                let output = flush_subnormal(delayed - gain * *sample);
+                *written = flush_subnormal(*sample + gain * output);
+                *sample = output;
+            }
+            self.delay.write(&written[..len]);
+        }
     }
 }
 
@@ -220,14 +287,14 @@ pub(crate) struct Fdn {
 
 impl Fdn {
     /// Allocates line `i` for delays up to `max_frames[i]`.
-    pub(crate) fn new(max_frames: [f64; LINES]) -> Self {
+    pub(crate) fn new(max_frames: [f64; LINES], rate: f64) -> Self {
         Self {
             lines: max_frames.map(DelayLine::new),
             absorption_state: [0.0; LINES],
             absorption_gain: [0.0; LINES],
             absorption_pole: [0.0; LINES],
             bass_shelf: [0.0; LINES],
-            bass_pole: 0.0,
+            bass_pole: one_pole(BASS_CROSSOVER_HZ, rate),
             bass_state: [0.0; LINES],
         }
     }
@@ -236,9 +303,14 @@ impl Fdn {
     /// `high_decay_ratio` is the Nyquist RT60 over the DC RT60, and
     /// `bass_decay_ratio` the DC RT60 of the bass shelf over the DC RT60
     /// (1 is no shelf).
+    ///
+    /// A ratio of exactly 1 gives the exponent of the DC gain, and a rate of
+    /// 48 kHz a power of exactly 1, so those cases skip the libm call: its
+    /// result would have the same bits.
     #[allow(
         clippy::cast_possible_truncation,
-        reason = "stable filter coefficients are in the f32 range"
+        clippy::float_cmp,
+        reason = "stable filter coefficients are in the f32 range; exact ratios skip a libm call"
     )]
     pub(crate) fn design(
         &mut self,
@@ -249,58 +321,105 @@ impl Fdn {
         bass_decay_ratio: f64,
         rate: f64,
     ) {
-        self.bass_pole = one_pole(BASS_CROSSOVER_HZ, rate);
+        let decay_gain = |ratio: f64, gain: f64, delay_seconds: f64| {
+            if ratio == 1.0 {
+                gain
+            } else {
+                (-3.0 * std::f64::consts::LN_10 * delay_seconds / (rt60_seconds * ratio)).exp()
+            }
+        };
         for (i, base_frames) in base_frames.into_iter().enumerate() {
             let delay_seconds = base_frames * size / 48_000.0;
             let gain = (-3.0 * std::f64::consts::LN_10 * delay_seconds / rt60_seconds).exp();
-            let high_gain = (-3.0 * std::f64::consts::LN_10 * delay_seconds
-                / (rt60_seconds * high_decay_ratio))
-                .exp();
+            let high_gain = decay_gain(high_decay_ratio, gain, delay_seconds);
             self.absorption_gain[i] = gain as f32;
             // A ratio of exactly 1 gives the same exponent, so the shelf is 0.
-            let bass_gain = (-3.0 * std::f64::consts::LN_10 * delay_seconds
-                / (rt60_seconds * bass_decay_ratio))
-                .exp();
+            let bass_gain = decay_gain(bass_decay_ratio, gain, delay_seconds);
             self.bass_shelf[i] = (bass_gain / gain - 1.0) as f32;
             // Limit the 48 kHz pole, then preserve its time constant at this rate.
             let reference_pole =
                 ((gain - high_gain) / (gain + high_gain)).min(MAX_REFERENCE_ABSORPTION_POLE);
-            self.absorption_pole[i] = reference_pole.powf(48_000.0 / rate) as f32;
+            self.absorption_pole[i] = if rate == 48_000.0 {
+                reference_pole
+            } else {
+                reference_pole.powf(48_000.0 / rate)
+            } as f32;
         }
     }
 
-    /// Runs one frame: reads every line at `frames`, then writes feedback
-    /// plus the injected input. Returns the left and right wet outputs.
-    pub(crate) fn step(&mut self, frames: &[f64; LINES], input: [f32; 2]) -> [f32; 2] {
-        let mut taps = [0.0; LINES];
-        let mut feedback = [0.0; LINES];
-        for i in 0..LINES {
-            taps[i] = flush_subnormal(self.lines[i].tap(frames[i]));
-            let pole = self.absorption_pole[i];
-            self.absorption_state[i] =
-                flush_subnormal((1.0 - pole) * taps[i] + pole * self.absorption_state[i]);
-            let mut absorbed = self.absorption_state[i];
-            let bass_shelf = self.bass_shelf[i];
-            if bass_shelf == 0.0 {
-                self.bass_state[i] = 0.0;
-            } else {
-                let bass_pole = self.bass_pole;
-                self.bass_state[i] =
-                    flush_subnormal((1.0 - bass_pole) * absorbed + bass_pole * self.bass_state[i]);
-                absorbed = flush_subnormal(absorbed + bass_shelf * self.bass_state[i]);
+    /// Runs `input.len()` frames, at most [`SEGMENT`]: in frame `n`, reads
+    /// every line at `delays[n]`, then writes feedback plus the injected
+    /// input. Writes the left and right wet outputs to `wet`.
+    ///
+    /// Every delay is longer than a segment, so no read reaches a slot that
+    /// the segment writes. So all ring reads run first, then the lines run
+    /// as lanes frame by frame (they are independent until the Hadamard
+    /// matrix), then all ring writes. Each line does the same operations as
+    /// in a frame-by-frame loop.
+    #[inline]
+    pub(crate) fn run(
+        &mut self,
+        mut delays: impl FnMut(usize) -> [f64; LINES],
+        input: &[[f32; 2]],
+        wet: &mut [[f32; 2]],
+    ) {
+        let len = input.len();
+        let mut taps = [[0.0; LINES]; SEGMENT];
+        for (n, taps) in taps[..len].iter_mut().enumerate() {
+            for ((tap, line), delay) in taps.iter_mut().zip(&self.lines).zip(delays(n)) {
+                *tap = flush_subnormal(line.tap_from(line.next + n, delay));
             }
-            feedback[i] = flush_subnormal(self.absorption_gain[i] * absorbed);
         }
-        hadamard(&mut feedback);
-        let mut wet = [0.0; 2];
-        for i in 0..LINES {
-            let right_sign = if i % 2 == 0 { 1.0 } else { -1.0 };
-            let injection = (INPUT_GAIN * INV_SQRT_8) * (input[0] + right_sign * input[1]);
-            self.lines[i].push(feedback[i] + injection);
-            wet[0] += LEFT_OUTPUT_SIGNS[i] * taps[i];
-            wet[1] += RIGHT_OUTPUT_SIGNS[i] * taps[i];
+        let absorption_pole = self.absorption_pole;
+        let absorption_gain = self.absorption_gain;
+        let bass_shelf = self.bass_shelf;
+        let bass_pole = self.bass_pole;
+        let bass_on = bass_shelf.iter().any(|&shelf| shelf != 0.0);
+        let mut absorption_state = self.absorption_state;
+        let mut bass_state = self.bass_state;
+        let mut writes = [[0.0; SEGMENT]; LINES];
+        for (n, ((taps, input), wet)) in taps.iter().zip(input).zip(wet).enumerate() {
+            for i in 0..LINES {
+                let pole = absorption_pole[i];
+                absorption_state[i] =
+                    flush_subnormal((1.0 - pole) * taps[i] + pole * absorption_state[i]);
+            }
+            let mut absorbed = absorption_state;
+            if bass_on {
+                for i in 0..LINES {
+                    if bass_shelf[i] == 0.0 {
+                        bass_state[i] = 0.0;
+                    } else {
+                        bass_state[i] = flush_subnormal(
+                            (1.0 - bass_pole) * absorbed[i] + bass_pole * bass_state[i],
+                        );
+                        absorbed[i] = flush_subnormal(absorbed[i] + bass_shelf[i] * bass_state[i]);
+                    }
+                }
+            } else {
+                bass_state = [0.0; LINES];
+            }
+            let mut feedback: [f32; LINES] =
+                std::array::from_fn(|i| flush_subnormal(absorption_gain[i] * absorbed[i]));
+            hadamard(&mut feedback);
+            // A right sign of -1 makes `left + -right`, which is `left - right`.
+            let injection = [
+                (INPUT_GAIN * INV_SQRT_8) * (input[0] + input[1]),
+                (INPUT_GAIN * INV_SQRT_8) * (input[0] - input[1]),
+            ];
+            let mut sums = [0.0; 2];
+            for i in 0..LINES {
+                writes[i][n] = flush_subnormal(feedback[i] + injection[i % 2]);
+                sums[0] += LEFT_OUTPUT_SIGNS[i] * taps[i];
+                sums[1] += RIGHT_OUTPUT_SIGNS[i] * taps[i];
+            }
+            *wet = [sums[0] * INV_SQRT_8, sums[1] * INV_SQRT_8];
         }
-        [wet[0] * INV_SQRT_8, wet[1] * INV_SQRT_8]
+        self.absorption_state = absorption_state;
+        self.bass_state = bass_state;
+        for (line, writes) in self.lines.iter_mut().zip(&writes) {
+            line.write(&writes[..len]);
+        }
     }
 
     pub(crate) fn reset(&mut self) {
@@ -310,6 +429,20 @@ impl Fdn {
         self.absorption_state.fill(0.0);
         self.bass_state.fill(0.0);
     }
+}
+
+/// The smoothed controls of one frame.
+#[derive(Clone, Copy, Debug, Default)]
+struct Controls {
+    /// The predelay in frames.
+    predelay: f64,
+    size: f64,
+    width: f32,
+    mix: f32,
+    early_gain: f32,
+    low_pole: f32,
+    low_amount: f32,
+    high_pole: f32,
 }
 
 /// A room, hall, plate, classic or ambience reverb for mono and stereo
@@ -377,116 +510,249 @@ impl Reverb {
         );
     }
 
-    /// Ticks the cut controls, then runs the wet low cut and the wet high
-    /// cut on each wet channel. Each state follows the wet signal even when
-    /// its cut is off, and an off cut leaves the wet value unchanged, bit
-    /// for bit.
-    fn cut(&mut self, wet: &mut [f32; 2]) {
-        let low_pole = self.low_cut_pole.tick().clamp(0.0, 1.0);
-        let low_amount = self.low_cut_amount.tick().clamp(0.0, 1.0);
-        let high_pole = self.high_cut_pole.tick().clamp(0.0, 1.0);
-        let channels = self.width.channels();
-        let states = self.low_cut_state.iter_mut().zip(&mut self.high_cut_state);
-        for (wet, (low, high)) in wet.iter_mut().zip(states).take(channels) {
-            *low = flush_subnormal((1.0 - low_pole) * *wet + low_pole * *low);
-            if low_amount > 0.0 {
-                *wet = flush_subnormal(*wet - low_amount * *low);
-            }
-            if high_pole > 0.0 {
-                *high = flush_subnormal((1.0 - high_pole) * *wet + high_pole * *high);
-                *wet = *high;
-            } else {
-                *high = *wet;
-            }
+    /// The smoothers, in the order that `reset` jumps them.
+    fn smoothers(&mut self) -> [&mut Smoother; 11] {
+        [
+            &mut self.predelay_ms,
+            &mut self.decay_ms,
+            &mut self.damping_percent,
+            &mut self.size_percent,
+            &mut self.width_percent,
+            &mut self.mix_percent,
+            &mut self.early_percent,
+            &mut self.bass_decay,
+            &mut self.low_cut_pole,
+            &mut self.low_cut_amount,
+            &mut self.high_cut_pole,
+        ]
+    }
+
+    /// Ticks every smoother one frame and returns the controls of that
+    /// frame.
+    fn tick(&mut self) -> Controls {
+        self.decay_ms.tick();
+        self.damping_percent.tick();
+        self.bass_decay.tick();
+        Controls {
+            predelay: f64::from(self.predelay_ms.tick()) * self.rate * 0.001,
+            size: f64::from(self.size_percent.tick()) * 0.01,
+            width: self.width_percent.tick() * 0.01,
+            mix: self.mix_percent.tick() * 0.01,
+            early_gain: self.early_percent.tick() * 0.01,
+            low_pole: self.low_cut_pole.tick().clamp(0.0, 1.0),
+            low_amount: self.low_cut_amount.tick().clamp(0.0, 1.0),
+            high_pole: self.high_cut_pole.tick().clamp(0.0, 1.0),
         }
     }
 
-    fn frame(&mut self, input: [f32; 2]) -> [f32; 2] {
-        let predelay = f64::from(self.predelay_ms.tick()) * self.rate * 0.001;
-        self.decay_ms.tick();
-        self.damping_percent.tick();
-        let size = f64::from(self.size_percent.tick()) * 0.01;
-        let width = self.width_percent.tick() * 0.01;
-        let mix = self.mix_percent.tick() * 0.01;
-        let early_gain = self.early_percent.tick() * 0.01;
-        self.bass_decay.tick();
-        if self.coefficient_clock == 0 {
-            self.update_absorption();
-        }
-        self.coefficient_clock += 1;
-        if self.coefficient_clock == COEFFICIENT_INTERVAL {
-            self.coefficient_clock = 0;
-        }
-
-        let rate_scale = self.rate / 48_000.0;
-        let (diffusion_frames, diffusion_gain) = self.mode.diffusion();
-        let mut diffused = [0.0; 2];
-        let mut early = [0.0; 2];
-        for channel in 0..self.width.channels() {
-            let mut sample = self.predelays[channel].predelay(input[channel], predelay);
-            let channel_scale = if channel == 0 {
-                1.0
-            } else {
-                RIGHT_DIFFUSION_SCALE
-            };
-            if self.mode == Mode::Ambience || early_gain > 0.0 {
-                let gains = if channel == 0 {
-                    EARLY_LEFT_GAINS
-                } else {
-                    EARLY_RIGHT_GAINS
-                };
-                for (base_frames, gain) in EARLY_FRAMES.into_iter().zip(gains) {
-                    let frames = predelay + base_frames * rate_scale * size * channel_scale;
-                    early[channel] += gain * self.predelays[channel].tap_written(frames);
+    /// Processes `C` channels in segments that end where the coefficient
+    /// clock wraps, so an absorption design can only fall on the first
+    /// frame of a segment. The controls of a segment are ticked before it
+    /// renders; the design reads the smoothers after the first tick, as a
+    /// per-frame loop would. When every smoother is settled, a tick returns
+    /// the same values on every frame, so the segment renders with the
+    /// controls of one tick, which lets the compiler hoist their work.
+    fn run<const C: usize>(&mut self, channels: &mut [&mut [f32]]) {
+        let frames = channels[0].len();
+        let mut controls = [Controls::default(); SEGMENT];
+        let mut start = 0;
+        while start < frames {
+            let len =
+                (frames - start).min(usize::from(COEFFICIENT_INTERVAL - self.coefficient_clock));
+            let controls = &mut controls[..len];
+            let settled = self
+                .smoothers()
+                .iter()
+                .all(|smoother| smoother.is_settled());
+            controls[0] = self.tick();
+            if self.coefficient_clock == 0 {
+                self.update_absorption();
+            }
+            if !settled {
+                for control in &mut controls[1..] {
+                    *control = self.tick();
                 }
             }
-            for (diffuser, base_frames) in self.diffusers[channel].iter_mut().zip(diffusion_frames)
-            {
-                sample = diffuser.process(
-                    sample,
-                    base_frames * rate_scale * size * channel_scale,
-                    diffusion_gain,
-                );
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "a segment is at most COEFFICIENT_INTERVAL frames"
+            )]
+            let advanced = self.coefficient_clock + len as u8;
+            self.coefficient_clock = advanced % COEFFICIENT_INTERVAL;
+            if settled {
+                let control = controls[0];
+                self.render::<C>(len, |_| control, true, channels, start);
+            } else {
+                self.render::<C>(len, |n| controls[n], false, channels, start);
             }
-            diffused[channel] = sample;
+            start += len;
+        }
+    }
+
+    /// Renders `len` frames of `C` channels from frame `start`, with the
+    /// controls `controls(n)` in frame `n`, stage by stage: the input path
+    /// of each channel, then the FDN, then the output path. Only the FDN
+    /// joins the channels. When `settled`, every frame has the same
+    /// controls, so the diffusers run block by block.
+    fn render<const C: usize>(
+        &mut self,
+        len: usize,
+        controls: impl Fn(usize) -> Controls,
+        settled: bool,
+        channels: &mut [&mut [f32]],
+        start: usize,
+    ) {
+        let (diffused, early) = self.input::<C>(len, &controls, settled, channels, start);
+        let rate_scale = self.rate / 48_000.0;
+        let line_frames = self.mode.line_frames().map(|base| base * rate_scale);
+        let depth = MODULATION_MS * self.rate * 0.001;
+        let steps = self.phase_steps;
+        let mut phases = self.phases;
+        let mut wet = [[0.0; 2]; SEGMENT];
+        let mut delays = [[0.0; LINES]; SEGMENT];
+        for (n, delays) in delays[..len].iter_mut().enumerate() {
+            let size = controls(n).size;
+            for i in 0..LINES {
+                let phase = f64::from(phases[i]) / 4_294_967_296.0;
+                let triangle = if phase < 0.5 {
+                    4.0 * phase - 1.0
+                } else {
+                    3.0 - 4.0 * phase
+                };
+                delays[i] = line_frames[i] * size + depth * triangle;
+                phases[i] = phases[i].wrapping_add(steps[i]);
+            }
+        }
+        self.fdn
+            .run(|n| delays[n], &diffused[..len], &mut wet[..len]);
+        self.phases = phases;
+
+        self.output::<C>(&mut wet[..len], &early, &controls, channels, start);
+    }
+
+    /// The input path of `len` frames of `C` channels from frame `start`:
+    /// the predelay, the early reflections and the diffusers. Returns the
+    /// diffused input and the early reflections of each frame.
+    fn input<const C: usize>(
+        &mut self,
+        len: usize,
+        controls: &impl Fn(usize) -> Controls,
+        settled: bool,
+        channels: &[&mut [f32]],
+        start: usize,
+    ) -> ([[f32; 2]; SEGMENT], [[f32; 2]; SEGMENT]) {
+        let rate_scale = self.rate / 48_000.0;
+        let ambience = self.mode == Mode::Ambience;
+        let mut diffused = [[0.0; 2]; SEGMENT];
+        let mut early = [[0.0; 2]; SEGMENT];
+        let (diffusion_frames, diffusion_gain) = self.mode.diffusion();
+        let diffusion_frames = diffusion_frames.map(|base| base * rate_scale);
+        let early_frames = EARLY_FRAMES.map(|base| base * rate_scale);
+        for channel in 0..C {
+            let (channel_scale, gains) = if channel == 0 {
+                (1.0, EARLY_LEFT_GAINS)
+            } else {
+                (RIGHT_DIFFUSION_SCALE, EARLY_RIGHT_GAINS)
+            };
+            let predelay_line = &mut self.predelays[channel];
+            let diffusers = &mut self.diffusers[channel];
+            let mut samples = [0.0; SEGMENT];
+            let samples = &mut samples[..len];
+            samples.copy_from_slice(&channels[channel][start..start + len]);
+            for (n, sample) in samples.iter_mut().enumerate() {
+                let control = controls(n);
+                let (predelay, size) = (control.predelay, control.size);
+                *sample = predelay_line.predelay(*sample, predelay);
+                if ambience || control.early_gain > 0.0 {
+                    for (base_frames, gain) in early_frames.into_iter().zip(gains) {
+                        let frames = predelay + base_frames * size * channel_scale;
+                        early[n][channel] += gain * predelay_line.tap_written(frames);
+                    }
+                }
+            }
+            if settled {
+                let size = controls(0).size;
+                for (diffuser, base_frames) in diffusers.iter_mut().zip(diffusion_frames) {
+                    diffuser.process_block(samples, base_frames * size * channel_scale, |_| {
+                        diffusion_gain
+                    });
+                }
+            } else {
+                for (n, sample) in samples.iter_mut().enumerate() {
+                    let size = controls(n).size;
+                    for (diffuser, base_frames) in diffusers.iter_mut().zip(diffusion_frames) {
+                        *sample = diffuser.process(
+                            *sample,
+                            base_frames * size * channel_scale,
+                            diffusion_gain,
+                        );
+                    }
+                }
+            }
+            for (diffused, &sample) in diffused.iter_mut().zip(samples.iter()) {
+                diffused[channel] = sample;
+            }
         }
 
-        let mut frames = [0.0; LINES];
-        for (i, base_frames) in self.mode.line_frames().into_iter().enumerate() {
-            let phase = f64::from(self.phases[i]) / 4_294_967_296.0;
-            let triangle = if phase < 0.5 {
-                4.0 * phase - 1.0
-            } else {
-                3.0 - 4.0 * phase
-            };
-            frames[i] =
-                base_frames * rate_scale * size + MODULATION_MS * self.rate * 0.001 * triangle;
-            self.phases[i] = self.phases[i].wrapping_add(self.phase_steps[i]);
-        }
-        let mut wet = self.fdn.step(&frames, diffused);
-        if self.mode == Mode::Ambience {
-            // Ambience has the bank built in at level 1; the control adds to it.
-            let early_level = 1.0 + early_gain;
-            for channel in 0..2 {
-                wet[channel] = flush_subnormal(
-                    AMBIENCE_LATE_GAIN * wet[channel] + early_level * early[channel],
-                );
+        (diffused, early)
+    }
+
+    /// The output path of the frames in `wet` from frame `start`: the early
+    /// reflections, the width, the wet cuts and the mix.
+    fn output<const C: usize>(
+        &mut self,
+        wet: &mut [[f32; 2]],
+        early: &[[f32; 2]; SEGMENT],
+        controls: &impl Fn(usize) -> Controls,
+        channels: &mut [&mut [f32]],
+        start: usize,
+    ) {
+        let ambience = self.mode == Mode::Ambience;
+        for (n, (wet, early)) in wet.iter_mut().zip(early).enumerate() {
+            let control = controls(n);
+            let early_gain = control.early_gain;
+            if ambience {
+                // Ambience has the bank built in at level 1; the control adds to it.
+                let early_level = 1.0 + early_gain;
+                for channel in 0..C {
+                    wet[channel] = flush_subnormal(
+                        AMBIENCE_LATE_GAIN * wet[channel] + early_level * early[channel],
+                    );
+                }
+            } else if early_gain > 0.0 {
+                for channel in 0..C {
+                    wet[channel] = flush_subnormal(wet[channel] + early_gain * early[channel]);
+                }
             }
-        } else if early_gain > 0.0 {
-            for channel in 0..2 {
-                wet[channel] = flush_subnormal(wet[channel] + early_gain * early[channel]);
+            if C == 2 {
+                let mid = 0.5 * (wet[0] + wet[1]);
+                let stereo_side = 0.5 * (wet[0] - wet[1]) * control.width;
+                *wet = [mid + stereo_side, mid - stereo_side];
+            }
+            // The wet low cut, then the wet high cut. Each state follows the
+            // wet signal even when its cut is off, and an off cut leaves the
+            // wet value unchanged, bit for bit.
+            let mix = control.mix;
+            for channel in 0..C {
+                let wet = &mut wet[channel];
+                let low = &mut self.low_cut_state[channel];
+                let high = &mut self.high_cut_state[channel];
+                *low = flush_subnormal((1.0 - control.low_pole) * *wet + control.low_pole * *low);
+                if control.low_amount > 0.0 {
+                    *wet = flush_subnormal(*wet - control.low_amount * *low);
+                }
+                if control.high_pole > 0.0 {
+                    *high = flush_subnormal(
+                        (1.0 - control.high_pole) * *wet + control.high_pole * *high,
+                    );
+                    *wet = *high;
+                } else {
+                    *high = *wet;
+                }
+                let sample = &mut channels[channel][start + n];
+                *sample = flush_subnormal((1.0 - mix) * *sample + mix * *wet);
             }
         }
-        if self.width == Width::Stereo {
-            let mid = 0.5 * (wet[0] + wet[1]);
-            let stereo_side = 0.5 * (wet[0] - wet[1]) * width;
-            wet = [mid + stereo_side, mid - stereo_side];
-        }
-        self.cut(&mut wet);
-        [
-            flush_subnormal((1.0 - mix) * input[0] + mix * wet[0]),
-            flush_subnormal((1.0 - mix) * input[1] + mix * wet[1]),
-        ]
     }
 }
 
@@ -554,6 +820,7 @@ impl Kernel for Reverb {
                 Mode::Hall
                     .line_frames()
                     .map(|base| base * rate_scale * 2.0 + MODULATION_MS * rate * 0.001),
+                rate,
             ),
             phases: PHASE_SEEDS,
             phase_steps: std::array::from_fn(|i| {
@@ -608,19 +875,8 @@ impl Kernel for Reverb {
 
     fn process(&mut self, channels: &mut [&mut [f32]]) {
         match self.width {
-            Width::Mono => {
-                for sample in channels[0].iter_mut() {
-                    *sample = self.frame([*sample, 0.0])[0];
-                }
-            }
-            Width::Stereo => {
-                let (left, right) = channels.split_at_mut(1);
-                for (left, right) in left[0].iter_mut().zip(right[0].iter_mut()) {
-                    let output = self.frame([*left, *right]);
-                    *left = output[0];
-                    *right = output[1];
-                }
-            }
+            Width::Mono => self.run::<1>(channels),
+            Width::Stereo => self.run::<2>(channels),
         }
     }
 
@@ -638,19 +894,7 @@ impl Kernel for Reverb {
         self.high_cut_state = [0.0; 2];
         self.phases = PHASE_SEEDS;
         self.coefficient_clock = 0;
-        for smoother in [
-            &mut self.predelay_ms,
-            &mut self.decay_ms,
-            &mut self.damping_percent,
-            &mut self.size_percent,
-            &mut self.width_percent,
-            &mut self.mix_percent,
-            &mut self.early_percent,
-            &mut self.bass_decay,
-            &mut self.low_cut_pole,
-            &mut self.low_cut_amount,
-            &mut self.high_cut_pole,
-        ] {
+        for smoother in self.smoothers() {
             smoother.jump(smoother.target());
         }
         self.update_absorption();

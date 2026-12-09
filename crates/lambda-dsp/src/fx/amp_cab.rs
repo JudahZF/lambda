@@ -13,7 +13,9 @@ use crate::{
 };
 
 use super::eq::{Coefficients, Design, FilterState, Shape, tangent};
-use super::saturation::{HALF_BAND_ODD, LATENCY_FRAMES, PHASE_TAPS};
+use super::saturation::{
+    CHUNK, HALF_BAND_ODD, LANES, LATENCY_FRAMES, PHASE_TAPS, add_fir, flush_branch,
+};
 
 const BUTTERWORTH_Q: f64 = std::f64::consts::FRAC_1_SQRT_2;
 /// The tone stack: bass shelf, mid bell and treble shelf, then the
@@ -24,6 +26,12 @@ const TREBLE: (f32, f64) = (2_500.0, BUTTERWORTH_Q);
 const PRESENCE: (f32, f64) = (4_500.0, BUTTERWORTH_Q);
 /// The corner of the coupling high-passes in the oversampled stages, in Hz.
 const COUPLING_HZ: f64 = 10.0;
+/// The history at the head of the toned line: the upsampler reads 31
+/// frames back.
+const TONED_HISTORY: usize = PHASE_TAPS - 1;
+/// The history at the head of the even line: the wet path reads the even
+/// phase 16 frames back.
+const EVEN_HISTORY: usize = PHASE_TAPS / 2;
 
 /// One gain stage: `((tanh(gain * x + bias) - tanh(bias)) * scale`, with
 /// unity slope at 0 for a gain of 1.
@@ -190,8 +198,8 @@ struct Coupling {
 
 impl Coupling {
     fn tick(self, memory: &mut f32, input: f32) -> f32 {
-        let output = flush_subnormal(self.b0 * input + *memory);
-        *memory = flush_subnormal(-self.b0 * input - self.a1 * output);
+        let output = flush_branch(self.b0 * input + *memory);
+        *memory = flush_branch(-self.b0 * input - self.a1 * output);
         output
     }
 }
@@ -207,89 +215,264 @@ struct Controls {
 }
 
 /// The signal state of one channel.
-#[derive(Clone, Debug, Default)]
+///
+/// A chunk runs in stages, each over all its frames: the input filters, the
+/// upsampler FIR, the oversampled stages, the downsampler FIR, then the
+/// presence and cab filters and the mix. Each line holds its history (frame
+/// `-h` at index 0 for a history of `h` frames), then the frames of the
+/// chunk, so each FIR window is one slice.
+#[derive(Clone, Debug)]
 struct Channel {
-    dry: [f32; LATENCY_FRAMES],
-    high_pass: FilterState,
-    tone: [FilterState; 3],
-    input_history: [f32; PHASE_TAPS],
-    even_history: [f32; PHASE_TAPS],
-    odd_history: [f32; PHASE_TAPS],
-    cursor: usize,
+    /// The flushed input.
+    dry: [f32; LATENCY_FRAMES + CHUNK],
+    /// The input high-pass, then the bass, mid and treble sections.
+    input_filters: [FilterState; 4],
+    /// The presence section, then the cab sections.
+    output_filters: [FilterState; 6],
+    /// Per chunk frame: the signal of the filter cascades.
+    filtered: [f64; CHUNK],
+    /// The toned input of the oversampled stages.
+    toned: [f32; TONED_HISTORY + CHUNK],
+    /// The shaped even phase.
+    even: [f32; EVEN_HISTORY + CHUNK],
+    /// The shaped odd phase.
+    odd: [f32; PHASE_TAPS + CHUNK],
+    /// The high-rate samples of the chunk, in high-rate order.
+    high: [f32; 2 * CHUNK],
+    /// Per chunk frame: the upsampler FIR sum, then the downsampled wet
+    /// sample.
+    work: [f32; CHUNK],
     /// The coupling memories: after the second preamp stage's input, after
     /// the preamp and after the power stage.
     coupling: [f32; 3],
-    presence: FilterState,
-    cab: [FilterState; 5],
+}
+
+impl Default for Channel {
+    fn default() -> Self {
+        Self {
+            dry: [0.0; LATENCY_FRAMES + CHUNK],
+            input_filters: [FilterState::default(); 4],
+            output_filters: [FilterState::default(); 6],
+            filtered: [0.0; CHUNK],
+            toned: [0.0; TONED_HISTORY + CHUNK],
+            even: [0.0; EVEN_HISTORY + CHUNK],
+            odd: [0.0; PHASE_TAPS + CHUNK],
+            high: [0.0; 2 * CHUNK],
+            work: [0.0; CHUNK],
+            coupling: [0.0; 3],
+        }
+    }
 }
 
 impl Channel {
-    /// Runs one oversampled sample through the preamp and power stage.
-    fn shape(&mut self, voicing: &Voicing, coupling: Coupling, input: f32) -> f32 {
-        let mut x = voicing.first.apply(input);
+    /// Runs the high-rate samples of `high` through the preamp and power
+    /// stage, each stage over all samples: a curve has no state, so its
+    /// calls overlap. Each sample sees the same operations in the same
+    /// order as when the samples run one at a time.
+    fn shape(&mut self, samples: usize, voicing: &Voicing, coupling: Coupling) {
+        let high = &mut self.high[..samples];
+        for x in high.iter_mut() {
+            *x = voicing.first.apply(*x);
+        }
         if let Some(second) = voicing.second {
-            x = second.apply(coupling.tick(&mut self.coupling[0], x));
-        }
-        let x = coupling.tick(&mut self.coupling[1], x);
-        let x = voicing.power.apply(x);
-        voicing.trim * coupling.tick(&mut self.coupling[2], x)
-    }
-
-    /// Processes one frame. Returns the output and the level that enters
-    /// the oversampled stages.
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "filter states run in f64; audio is stored in f32"
-    )]
-    fn process(
-        &mut self,
-        input: f32,
-        controls: &Controls,
-        voicing: &Voicing,
-        coupling: Coupling,
-        cab: Option<&[Coefficients; 5]>,
-    ) -> (f32, f32) {
-        let dry = self.dry[self.cursor];
-        self.dry[self.cursor] = flush_subnormal(input);
-
-        let mut x = self
-            .high_pass
-            .tick(f64::from(input * controls.drive), voicing.high_pass);
-        for (state, coefficients) in self.tone.iter_mut().zip(controls.tone) {
-            x = state.tick(x, coefficients);
-        }
-        let toned = flush_subnormal(x as f32);
-        self.input_history[self.cursor] = toned;
-
-        // The half-band pair of `ToneSaturation`, in the same order.
-        let delayed = (self.cursor + PHASE_TAPS / 2) % PHASE_TAPS;
-        let even = self.input_history[delayed];
-        let mut odd = 0.0;
-        for (tap, coefficient) in HALF_BAND_ODD.iter().enumerate() {
-            odd += coefficient * self.input_history[(self.cursor + PHASE_TAPS - tap) % PHASE_TAPS];
-        }
-        let shaped_even = flush_subnormal(self.shape(voicing, coupling, even));
-        let shaped_odd = flush_subnormal(self.shape(voicing, coupling, 2.0 * odd));
-        self.even_history[self.cursor] = shaped_even;
-        let mut wet = 0.5 * self.even_history[delayed];
-        for (tap, coefficient) in HALF_BAND_ODD.iter().enumerate() {
-            wet +=
-                coefficient * self.odd_history[(self.cursor + PHASE_TAPS - 1 - tap) % PHASE_TAPS];
-        }
-        self.odd_history[self.cursor] = shaped_odd;
-        self.cursor = (self.cursor + 1) % PHASE_TAPS;
-
-        let mut y = self.presence.tick(f64::from(wet), controls.presence);
-        if let Some(sections) = cab {
-            for (state, coefficients) in self.cab.iter_mut().zip(sections) {
-                y = state.tick(y, *coefficients);
+            for x in high.iter_mut() {
+                *x = coupling.tick(&mut self.coupling[0], *x);
+            }
+            for x in high.iter_mut() {
+                *x = second.apply(*x);
             }
         }
-        let wet = y as f32;
-        let out =
-            flush_subnormal((1.0 - controls.mix) * dry + controls.mix * controls.output * wet);
-        (out, toned)
+        for x in high.iter_mut() {
+            *x = coupling.tick(&mut self.coupling[1], *x);
+        }
+        for x in high.iter_mut() {
+            *x = voicing.power.apply(*x);
+        }
+        for x in high {
+            *x = flush_subnormal(voicing.trim * coupling.tick(&mut self.coupling[2], *x));
+        }
     }
+
+    /// Writes the high-rate samples of the chunk from the toned line: the
+    /// half-band of `ToneSaturation`, each sum added tap by tap from the
+    /// newest frame.
+    fn upsample(&mut self, frames: usize) {
+        let groups = frames.div_ceil(LANES) * LANES;
+        self.work[..groups].fill(0.0);
+        add_fir(&HALF_BAND_ODD, &self.toned, &mut self.work[..groups]);
+        // The even phase is the toned input of frame n - 16.
+        for ((pair, &odd), &even) in self
+            .high
+            .chunks_exact_mut(2)
+            .zip(&self.work[..frames])
+            .zip(&self.toned[TONED_HISTORY - PHASE_TAPS / 2..])
+        {
+            pair[0] = even;
+            pair[1] = 2.0 * odd;
+        }
+    }
+
+    /// Writes the shaped phases to their lines and downsamples them into
+    /// `work`: the even phase of frame n - 16 and the odd phases of frames
+    /// n - 32 to n - 1.
+    fn downsample(&mut self, frames: usize) {
+        for ((pair, even), odd) in self.high[..2 * frames]
+            .chunks_exact(2)
+            .zip(&mut self.even[EVEN_HISTORY..])
+            .zip(&mut self.odd[PHASE_TAPS..])
+        {
+            *even = pair[0];
+            *odd = pair[1];
+        }
+        let groups = frames.div_ceil(LANES) * LANES;
+        for (wet, &even) in self.work[..groups].iter_mut().zip(&self.even) {
+            *wet = 0.5 * even;
+        }
+        add_fir(&HALF_BAND_ODD, &self.odd, &mut self.work[..groups]);
+    }
+
+    /// Moves the newest frames of each line to its history.
+    fn shift(&mut self, frames: usize) {
+        self.dry.copy_within(frames..frames + LATENCY_FRAMES, 0);
+        self.toned.copy_within(frames..frames + TONED_HISTORY, 0);
+        self.even.copy_within(frames..frames + EVEN_HISTORY, 0);
+        self.odd.copy_within(frames..frames + PHASE_TAPS, 0);
+    }
+}
+
+/// The fixed parts of an [`AmpCab`] that a chunk reads.
+#[derive(Clone, Copy, Debug)]
+struct Fixed {
+    voicing: Voicing,
+    coupling: Coupling,
+    cab: Option<[Coefficients; 5]>,
+}
+
+/// Runs the frames `range`, at most [`CHUNK`], of `channels` through
+/// `states`, one channel after the other. Returns the largest level into
+/// the oversampled stages: a largest magnitude does not depend on the order.
+fn process_range(
+    states: &mut [Channel; 2],
+    channels: &mut [&mut [f32]],
+    range: std::ops::Range<usize>,
+    fixed: &Fixed,
+    controls: impl Fn(usize) -> Controls + Copy,
+) -> f32 {
+    states
+        .iter_mut()
+        .zip(channels)
+        .fold(0.0, |peak, (state, channel)| {
+            peak.max(process_chunk(
+                state,
+                &mut channel[range.clone()],
+                fixed,
+                controls,
+            ))
+        })
+}
+
+/// Runs `x` through the SVF sections `states` in series, in place.
+/// `coefficients(k, f)` gives the coefficients of section `k` at frame `f`.
+///
+/// Section `k` ticks frame `n - k` in iteration `n`, so the sections of one
+/// iteration do not wait for each other and their recursions overlap. Each
+/// section still ticks its frames in order with the same input, so every
+/// output keeps its bits.
+fn cascade<const K: usize>(
+    states: &mut [FilterState; K],
+    x: &mut [f64],
+    coefficients: impl Fn(usize, usize) -> Coefficients,
+) {
+    let frames = x.len();
+    // `pipe[k]`: the output of section k - 1 that section k ticks next.
+    let mut pipe = [0.0; K];
+    for n in 0..frames + K - 1 {
+        // The last section first: it takes its input before the section
+        // before it writes the next one.
+        for k in (0..K).rev() {
+            // Before its first frame, `n - k` wraps to a large index.
+            let frame = n.wrapping_sub(k);
+            if frame >= frames {
+                continue;
+            }
+            let input = if k == 0 { x[frame] } else { pipe[k] };
+            let output = states[k].tick(input, coefficients(k, frame));
+            if k + 1 == K {
+                x[frame] = output;
+            } else {
+                pipe[k + 1] = output;
+            }
+        }
+    }
+}
+
+/// Runs one chunk of at most [`CHUNK`] frames of one channel, with the
+/// controls of each chunk frame. Returns the largest level into the
+/// oversampled stages.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "filter states run in f64; audio is stored in f32"
+)]
+fn process_chunk(
+    state: &mut Channel,
+    samples: &mut [f32],
+    fixed: &Fixed,
+    controls: impl Fn(usize) -> Controls,
+) -> f32 {
+    let frames = samples.len();
+    for (frame, &input) in samples.iter().enumerate() {
+        state.dry[LATENCY_FRAMES + frame] = flush_subnormal(input);
+        state.filtered[frame] = f64::from(input * controls(frame).drive);
+    }
+    cascade(
+        &mut state.input_filters,
+        &mut state.filtered[..frames],
+        |k, frame| match k.checked_sub(1) {
+            None => fixed.voicing.high_pass,
+            Some(band) => controls(frame).tone[band],
+        },
+    );
+    let mut peak = 0.0_f32;
+    for (toned, &x) in state.toned[TONED_HISTORY..]
+        .iter_mut()
+        .zip(&state.filtered[..frames])
+    {
+        *toned = flush_subnormal(x as f32);
+        peak = peak.max(toned.abs());
+    }
+    state.upsample(frames);
+    state.shape(2 * frames, &fixed.voicing, fixed.coupling);
+    state.downsample(frames);
+    for (x, &wet) in state.filtered.iter_mut().zip(&state.work[..frames]) {
+        *x = f64::from(wet);
+    }
+    let presence = |frame| controls(frame).presence;
+    if let Some(cab) = &fixed.cab {
+        cascade(
+            &mut state.output_filters,
+            &mut state.filtered[..frames],
+            |k, frame| match k.checked_sub(1) {
+                None => presence(frame),
+                Some(section) => cab[section],
+            },
+        );
+    } else {
+        let [first, ..] = &mut state.output_filters;
+        cascade(
+            std::array::from_mut(first),
+            &mut state.filtered[..frames],
+            |_, frame| presence(frame),
+        );
+    }
+    for (frame, (sample, &y)) in samples.iter_mut().zip(&state.filtered).enumerate() {
+        let controls = controls(frame);
+        let wet = y as f32;
+        let dry = state.dry[frame];
+        *sample =
+            flush_subnormal((1.0 - controls.mix) * dry + controls.mix * controls.output * wet);
+    }
+    state.shift(frames);
+    peak
 }
 
 /// A guitar and bass amp with a cabinet. The wet and dry paths have a
@@ -300,20 +483,28 @@ pub struct AmpCab {
     channel_count: usize,
     rate_hz: f64,
     tangents: [f64; 4],
-    coupling: Coupling,
-    voicing: Voicing,
-    cab: Option<[Coefficients; 5]>,
+    fixed: Fixed,
     drive: Smoother,
     tone: [Smoother; 3],
     presence: Smoother,
     output: Smoother,
     mix: Smoother,
     controls: Controls,
+    /// The controls of each frame of a chunk while a ramp runs.
+    ramp: [Controls; CHUNK],
     /// The largest level into the oversampled stages in the last block.
     peak: f32,
 }
 
 impl AmpCab {
+    fn is_settled(&self) -> bool {
+        self.drive.is_settled()
+            && self.tone.iter().all(Smoother::is_settled)
+            && self.presence.is_settled()
+            && self.output.is_settled()
+            && self.mix.is_settled()
+    }
+
     fn shelf(shape: Shape, tangent: f64, gain_db: f32, q: f64) -> Coefficients {
         let a = 10.0_f64.powf(f64::from(gain_db) / 40.0);
         Design::band(shape, tangent, a, a.sqrt(), q).into()
@@ -408,29 +599,33 @@ impl Kernel for AmpCab {
         let k = (PI * COUPLING_HZ / (2.0 * rate_hz)).tan();
         let tangents = [BASS.0, MID.0, TREBLE.0, PRESENCE.0].map(|hz| tangent(hz, rate_hz));
         let flat = Design::band(Shape::Bell, 0.0, 1.0, 1.0, 1.0).into();
+        let controls = Controls {
+            drive: 1.0,
+            tone: [flat; 3],
+            presence: flat,
+            output: 1.0,
+            mix: 1.0,
+        };
         let mut amp = Self {
             channels: std::array::from_fn(|_| Channel::default()),
             channel_count: config.width().channels(),
             rate_hz,
             tangents,
-            coupling: Coupling {
-                b0: (1.0 / (1.0 + k)) as f32,
-                a1: ((k - 1.0) / (k + 1.0)) as f32,
+            fixed: Fixed {
+                voicing: Self::voicing(MODELS[1], rate_hz),
+                coupling: Coupling {
+                    b0: (1.0 / (1.0 + k)) as f32,
+                    a1: ((k - 1.0) / (k + 1.0)) as f32,
+                },
+                cab: None,
             },
-            voicing: Self::voicing(MODELS[1], rate_hz),
-            cab: None,
             drive: Smoother::new(0.0, rate, PARAM_RAMP_MS),
             tone: std::array::from_fn(|_| Smoother::new(0.0, rate, PARAM_RAMP_MS)),
             presence: Smoother::new(0.0, rate, PARAM_RAMP_MS),
             output: Smoother::new(0.0, rate, PARAM_RAMP_MS),
             mix: Smoother::new(1.0, rate, PARAM_RAMP_MS),
-            controls: Controls {
-                drive: 1.0,
-                tone: [flat; 3],
-                presence: flat,
-                output: 1.0,
-                mix: 1.0,
-            },
+            controls,
+            ramp: [controls; CHUNK],
             peak: 0.0,
         };
         for param in Self::PARAMS {
@@ -449,17 +644,18 @@ impl Kernel for AmpCab {
         match id.0 {
             1 => {
                 let model = MODELS[value.round().clamp(0.0, 3.0) as usize];
-                self.voicing = Self::voicing(model, self.rate_hz);
+                self.fixed.voicing = Self::voicing(model, self.rate_hz);
             }
             2 => self.drive.set_target(value),
             3..=5 => self.tone[usize::from(id.0 - 3)].set_target(value),
             6 => self.presence.set_target(value),
             7 => {
-                let was_off = self.cab.is_none();
-                self.cab = Self::cab_design(value.round().clamp(0.0, 4.0) as usize, self.rate_hz);
-                if was_off && self.cab.is_some() {
+                let was_off = self.fixed.cab.is_none();
+                self.fixed.cab =
+                    Self::cab_design(value.round().clamp(0.0, 4.0) as usize, self.rate_hz);
+                if was_off && self.fixed.cab.is_some() {
                     for channel in &mut self.channels {
-                        channel.cab = [FilterState::default(); 5];
+                        channel.output_filters[1..].fill(FilterState::default());
                     }
                 }
             }
@@ -470,23 +666,28 @@ impl Kernel for AmpCab {
     }
 
     fn process(&mut self, channels: &mut [&mut [f32]]) {
+        let count = channels.len().min(self.channel_count);
+        let channels = &mut channels[..count];
+        let frames = channels.first().map_or(0, |channel| channel.len());
         let mut peak = 0.0_f32;
-        for frame in 0..channels[0].len() {
-            let controls = self.next_controls();
-            for (state, samples) in self.channels[..self.channel_count]
-                .iter_mut()
-                .zip(channels.iter_mut())
-            {
-                let (out, level) = state.process(
-                    samples[frame],
-                    &controls,
-                    &self.voicing,
-                    self.coupling,
-                    self.cab.as_ref(),
-                );
-                samples[frame] = out;
-                peak = peak.max(level.abs());
-            }
+        for start in (0..frames).step_by(CHUNK) {
+            let range = start..frames.min(start + CHUNK);
+            let level = if self.is_settled() {
+                // A settled frame changes nothing, so one serves the chunk.
+                let controls = self.next_controls();
+                process_range(&mut self.channels, channels, range, &self.fixed, |_| {
+                    controls
+                })
+            } else {
+                for frame in 0..range.len() {
+                    self.ramp[frame] = self.next_controls();
+                }
+                let ramp = &self.ramp;
+                process_range(&mut self.channels, channels, range, &self.fixed, |frame| {
+                    ramp[frame]
+                })
+            };
+            peak = peak.max(level);
         }
         self.peak = peak;
     }

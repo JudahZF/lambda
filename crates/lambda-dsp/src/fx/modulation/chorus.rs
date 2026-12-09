@@ -71,6 +71,16 @@ pub struct Chorus {
     mix: Smoother,
 }
 
+/// The smoothed controls of one frame.
+#[derive(Clone, Copy, Debug)]
+struct Controls {
+    centre: f64,
+    excursion: f64,
+    width: f32,
+    pole: f32,
+    wet_fraction: f32,
+}
+
 impl Chorus {
     /// The model's wet signal for each channel, before width and tone.
     fn voices(&self, centre: f64, excursion: f64) -> [f32; 2] {
@@ -107,12 +117,73 @@ impl Chorus {
                 wet = [a - DIMENSION_CROSS * b, b - DIMENSION_CROSS * a];
             }
             Model::Doubler => {
+                let rise = RandomLfo::rise(self.phase);
                 for (channel, wet) in wet.iter_mut().enumerate().take(self.channels) {
-                    *wet = tap(channel, self.random[channel].value(self.phase));
+                    *wet = tap(channel, self.random[channel].value(rise));
                 }
             }
         }
         wet
+    }
+
+    /// Advances the smoothers by one frame.
+    fn tick_controls(&mut self) -> Controls {
+        let depth = self.depth.tick().clamp(0.0, 1.0);
+        let centre = self.delay_frames.tick();
+        let width = self.width.tick().clamp(0.0, 1.0);
+        let pole = self.high_cut_pole.tick().clamp(0.0, 1.0);
+        let wet_fraction = self.mix.tick().clamp(0.0, 1.0);
+        let limit = (self.model.excursion_ms() * self.frames_per_ms).min(0.9 * centre);
+        Controls {
+            centre: f64::from(centre),
+            excursion: f64::from(depth * limit),
+            width,
+            pole,
+            wet_fraction,
+        }
+    }
+
+    fn settled(&self) -> bool {
+        [
+            &self.depth,
+            &self.delay_frames,
+            &self.width,
+            &self.high_cut_pole,
+            &self.mix,
+        ]
+        .iter()
+        .all(|smoother| smoother.is_settled())
+    }
+
+    /// Runs one frame with `controls`.
+    fn frame(&mut self, channels: &mut [&mut [f32]], frame: usize, controls: Controls) {
+        let Controls {
+            centre,
+            excursion,
+            width,
+            pole,
+            wet_fraction,
+        } = controls;
+        let mut wet = self.voices(centre, excursion);
+        if self.channels == 2 {
+            let mid = 0.5 * (wet[0] + wet[1]);
+            let side = 0.5 * (wet[0] - wet[1]);
+            wet = [mid + width * side, mid - width * side];
+        }
+        for (channel, samples) in channels.iter_mut().enumerate() {
+            self.tone[channel] =
+                flush_subnormal((1.0 - pole) * wet[channel] + pole * self.tone[channel]);
+            let dry = samples[frame];
+            samples[frame] = mix(dry, self.tone[channel], wet_fraction);
+            self.lines[channel].push(dry);
+        }
+        let (phase, wrapped) = self.phase.overflowing_add(self.step);
+        self.phase = phase;
+        if wrapped {
+            for random in &mut self.random {
+                random.advance();
+            }
+        }
     }
 }
 
@@ -164,34 +235,17 @@ impl Kernel for Chorus {
     }
 
     fn process(&mut self, channels: &mut [&mut [f32]]) {
-        for frame in 0..channels[0].len() {
-            let depth = self.depth.tick().clamp(0.0, 1.0);
-            let centre = self.delay_frames.tick();
-            let width = self.width.tick().clamp(0.0, 1.0);
-            let pole = self.high_cut_pole.tick().clamp(0.0, 1.0);
-            let wet_fraction = self.mix.tick().clamp(0.0, 1.0);
-            let limit = (self.model.excursion_ms() * self.frames_per_ms).min(0.9 * centre);
-            let excursion = depth * limit;
-            let mut wet = self.voices(f64::from(centre), f64::from(excursion));
-            if self.channels == 2 {
-                let mid = 0.5 * (wet[0] + wet[1]);
-                let side = 0.5 * (wet[0] - wet[1]);
-                wet = [mid + width * side, mid - width * side];
+        let frames = channels[0].len();
+        let mut start = 0;
+        while start < frames {
+            let controls = self.tick_controls();
+            // Settled smoothers give the same value on every tick, so one
+            // set of controls serves the rest of the block.
+            let end = if self.settled() { frames } else { start + 1 };
+            for frame in start..end {
+                self.frame(channels, frame, controls);
             }
-            for (channel, samples) in channels.iter_mut().enumerate() {
-                self.tone[channel] =
-                    flush_subnormal((1.0 - pole) * wet[channel] + pole * self.tone[channel]);
-                let dry = samples[frame];
-                samples[frame] = mix(dry, self.tone[channel], wet_fraction);
-                self.lines[channel].push(dry);
-            }
-            let (phase, wrapped) = self.phase.overflowing_add(self.step);
-            self.phase = phase;
-            if wrapped {
-                for random in &mut self.random {
-                    random.advance();
-                }
-            }
+            start = end;
         }
     }
 

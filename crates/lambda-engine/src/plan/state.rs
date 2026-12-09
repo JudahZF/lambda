@@ -104,17 +104,23 @@ impl MuteGains {
     pub(super) fn record(&mut self, mute: &mut Mute, post: &mut Planar) {
         self.settled = mute.settled();
         if self.settled.is_some() || self.frames.is_empty() {
-            stage_gain(post, self.settled, || mute.next_gain());
+            stage_gain(post, self.settled, |gains| mute.next_gains(gains));
             return;
         }
-        let mut frames = self.frames.iter_mut();
-        linked_gain(post, || {
-            let gain = mute.next_gain();
-            if let Some(frame) = frames.next() {
-                *frame = gain;
+        let mut kept = self.frames.iter_mut();
+        linked_gain(post, |gains| {
+            mute.next_gains(gains);
+            // `gains` first: a zip must not take a slot that it does not fill.
+            for (gain, kept) in gains.iter().zip(kept.by_ref()) {
+                *kept = *gain;
             }
-            gain
         });
+    }
+
+    /// True if the mute is settled at unity: a tap before the mute passes
+    /// as it is.
+    fn is_unity(&self) -> bool {
+        (self.settled).is_some_and(|gain| gain.to_bits() == 1.0_f32.to_bits())
     }
 
     /// Applies the block's gains to one side of a tap: nothing while the
@@ -187,7 +193,9 @@ impl InputStage {
     /// Applies the linked trim, then the polarity of each side, in place.
     /// A surround bus has one polarity for every channel: the left one.
     pub(super) fn trim(&mut self, signal: &mut Planar) {
-        stage_gain(signal, self.trim.settled(), || self.trim.next_gain());
+        stage_gain(signal, self.trim.settled(), |gains| {
+            self.trim.next_gains(gains);
+        });
         let shared = signal.channels() > 2;
         let side_of = |index: usize| if shared { 0 } else { index.min(1) };
         for (side, switch) in self.polarity.iter_mut().enumerate() {
@@ -336,15 +344,9 @@ impl StripFade {
         } = taps;
         let mut tap = pre_insert.as_mut().filter(|_| self.pre_insert);
         let Self { ramp, wait, .. } = self;
-        let mut frame = 0;
-        linked_gain(pre, || {
-            let gain = ramp.next_gain();
-            if *wait > 0 {
-                *wait -= 1;
-                if *wait == 0 {
-                    ramp.set_muted(false);
-                }
-            }
+        let mut start = 0;
+        linked_gain(pre, |gains| {
+            held_gains(ramp, wait, gains);
             let [first, second] = &mut listens;
             for follower in [
                 tap.as_deref_mut(),
@@ -355,11 +357,13 @@ impl StripFade {
             .flatten()
             {
                 for side in follower.iter_mut() {
-                    side[frame] = flush_subnormal(side[frame] * gain);
+                    let samples = &mut side[start..start + gains.len()];
+                    for (sample, gain) in samples.iter_mut().zip(&*gains) {
+                        *sample = flush_subnormal(*sample * gain);
+                    }
                 }
             }
-            frame += 1;
-            gain
+            start += gains.len();
         });
     }
 }
@@ -779,19 +783,26 @@ impl Insert {
     /// `F(wet * g + dry * (1 - g))`, one share `g` per frame for every
     /// channel. `listen` takes `F(key * g)`.
     fn crossfade(&mut self, signal: &mut Planar, mut listen: Option<[&mut [f32]; 2]>) {
-        let mix =
-            |wet: f32, dry: f32, share: f32| flush_subnormal(wet * share + dry * (1.0 - share));
-        for frame in 0..signal.frames() {
-            let share = self.wet.next_gain();
-            for (output, dry) in signal.iter_mut().zip(self.dry.iter()) {
-                output[frame] = mix(output[frame], dry[frame], share);
-            }
-            if let Some(sides) = &mut listen {
-                for side in sides.iter_mut() {
-                    side[frame] = flush_subnormal(side[frame] * share);
+        let Self { wet, dry, .. } = self;
+        gain_chunks(
+            signal.frames(),
+            |shares| wet.next_gains(shares),
+            |frames, shares| {
+                for (output, dry) in signal.iter_mut().zip(dry.iter()) {
+                    let mixed = output[frames.clone()].iter_mut().zip(&dry[frames.clone()]);
+                    for ((output, dry), share) in mixed.zip(shares) {
+                        *output = flush_subnormal(*output * share + dry * (1.0 - share));
+                    }
                 }
-            }
-        }
+                if let Some(sides) = &mut listen {
+                    for side in sides.iter_mut() {
+                        for (sample, share) in side[frames.clone()].iter_mut().zip(shares) {
+                            *sample = flush_subnormal(*sample * share);
+                        }
+                    }
+                }
+            },
+        );
     }
 }
 
@@ -1198,22 +1209,35 @@ impl Source {
         let channels = signal.channels();
         let mono_signal = channels == 1;
         let before_mute = tap == Tap::PreFader;
-        // The copy writes the first `channels`; the rest of the shared
-        // scratch may hold a wider source of the bus before.
-        for side in scratch.iter_mut().skip(channels) {
-            side.fill(0.0);
-        }
-        for (side, source) in scratch.iter_mut().zip(signal) {
-            side.copy_from_slice(source);
-            if before_mute {
-                from.mute.apply(side);
+        // The copy writes the first `channels`. Only a surround rule reads
+        // more: there the rest of the shared scratch must not hold a wider
+        // source of the bus before.
+        if self.wide.is_some() {
+            for side in scratch.iter_mut().skip(channels) {
+                side.fill(0.0);
             }
         }
-        if (self.rise.settled()).is_none_or(|gain| gain.to_bits() != 1.0_f32.to_bits()) {
-            linked_gain(scratch, || self.rise.next_gain());
-        }
-        for (side, delay) in scratch.iter_mut().zip(self.delay.iter_mut()).take(channels) {
-            delay.process(side);
+        let risen = (self.rise.settled()).is_some_and(|gain| gain.to_bits() == 1.0_f32.to_bits());
+        let sides = scratch.iter_mut().zip(signal).zip(self.delay.iter_mut());
+        if risen && (!before_mute || from.mute.is_unity()) {
+            // The common case: nothing acts on the tap before its delay, so
+            // the delay reads the tap itself.
+            for ((side, source), delay) in sides {
+                delay.process_from(source, side);
+            }
+        } else {
+            for ((side, source), _) in sides {
+                side.copy_from_slice(source);
+                if before_mute {
+                    from.mute.apply(side);
+                }
+            }
+            if !risen {
+                linked_gain(scratch, |gains| self.rise.next_gains(gains));
+            }
+            for (side, delay) in scratch.iter_mut().zip(self.delay.iter_mut()).take(channels) {
+                delay.process(side);
+            }
         }
         // Keep the delay filled while off, and mix the complete fade-out.
         let Self {
@@ -1233,16 +1257,15 @@ impl Source {
             Some(gain) if gain.to_bits() == 1.0_f32.to_bits() => {}
             _ => {
                 let mut audible = false;
-                linked_gain(scratch, || {
-                    let gain = mute.next_gain() * switch.next_gain();
-                    if *hold > 0 {
-                        *hold -= 1;
-                        if *hold == 0 {
-                            switch.set_muted(false);
-                        }
+                let mut route = [0.0; GAIN_CHUNK];
+                linked_gain(scratch, |gains| {
+                    let route = &mut route[..gains.len()];
+                    mute.next_gains(gains);
+                    held_gains(switch, hold, route);
+                    for (gain, route) in gains.iter_mut().zip(route) {
+                        *gain *= *route;
+                        audible |= *gain > 0.0;
                     }
-                    audible |= gain > 0.0;
-                    gain
                 });
                 if !audible {
                     return;
@@ -1266,10 +1289,7 @@ impl Source {
             (Some(bus_left), Some(bus_right)) => {
                 self.send.add_stereo(left, right, bus_left, bus_right);
             }
-            (Some(bus), None) if mono_signal => {
-                self.send.gain.process(left);
-                sum_into(left, 1.0, bus);
-            }
+            (Some(bus), None) if mono_signal => self.send.gain.add(left, bus),
             (Some(bus), None) => {
                 sum_into(right, 1.0, left);
                 self.send.gain.process(left);
@@ -1536,7 +1556,15 @@ impl External {
         for (side, to) in scratch.iter_mut().enumerate() {
             to.copy_from_slice(input.channel(first + side));
         }
-        linked_gain(scratch, || self.gain.next_gain() * self.on.next_gain());
+        let mut on = [0.0; GAIN_CHUNK];
+        linked_gain(scratch, |gains| {
+            let on = &mut on[..gains.len()];
+            self.gain.next_gains(gains);
+            self.on.next_gains(on);
+            for (gain, on) in gains.iter_mut().zip(on) {
+                *gain *= *on;
+            }
+        });
         for (to, from) in bus.iter_mut().zip(scratch.iter()) {
             sum_into(from, 1.0, to);
         }
@@ -1629,7 +1657,7 @@ impl CueSource {
                 monitor.trim_pfl(input);
             }
             if (gate.settled()).is_none_or(|gain| gain.to_bits() != 1.0_f32.to_bits()) {
-                linked_gain(input, || gate.next_gain());
+                linked_gain(input, |gains| gate.next_gains(gains));
             }
         });
     }
@@ -1699,9 +1727,8 @@ impl Monitor {
     pub(super) fn start_block(&mut self, frames: usize) {
         self.pfl_settled = self.pfl_trim.settled();
         if self.pfl_settled.is_none() {
-            for gain in self.pfl_gains.iter_mut().take(frames) {
-                *gain = self.pfl_trim.next_gain();
-            }
+            let frames = frames.min(self.pfl_gains.len());
+            self.pfl_trim.next_gains(&mut self.pfl_gains[..frames]);
         }
     }
 
@@ -1742,7 +1769,7 @@ impl Monitor {
         {
             return;
         }
-        stage_gain(bus, self.dim.settled(), || self.dim.next_gain());
+        stage_gain(bus, self.dim.settled(), |gains| self.dim.next_gains(gains));
     }
 }
 
@@ -1872,6 +1899,19 @@ impl Compensation {
         }
     }
 
+    /// [`Compensation::process`] from `input` into `output`: the first
+    /// stage reads the input, so no copy comes before it.
+    pub(super) fn process_from(&mut self, input: &[f32], output: &mut [f32]) {
+        let mut stages = self.stages.iter_mut();
+        match stages.next() {
+            Some(first) => first.process_from(input, output),
+            None => output.copy_from_slice(input),
+        }
+        for stage in stages {
+            stage.process(output);
+        }
+    }
+
     /// Clears the delay lines and ends any crossfade.
     pub(super) fn reset(&mut self) {
         self.stages.iter_mut().for_each(AlignmentDelay::reset);
@@ -1919,13 +1959,17 @@ pub(super) const fn polarity(invert: bool) -> Polarity {
     }
 }
 
+/// The frames of one pass over the moving part of a block: the gains of
+/// these frames fit a buffer on the stack.
+pub(super) const GAIN_CHUNK: usize = 64;
+
 /// [`linked_gain`] for a stage that may be `settled` at a gain: then the
 /// same `F(x * gain)` on each sample, a channel at a time, so that the loop
 /// vectorizes. A settled stage gives its settled gain on every frame and
 /// does not move, so the result is bit-identical.
-pub(super) fn stage_gain(signal: &mut Planar, settled: Option<f32>, next: impl FnMut() -> f32) {
+pub(super) fn stage_gain(signal: &mut Planar, settled: Option<f32>, fill: impl FnMut(&mut [f32])) {
     let Some(gain) = settled else {
-        linked_gain(signal, next);
+        linked_gain(signal, fill);
         return;
     };
     for side in signal.iter_mut() {
@@ -1935,34 +1979,48 @@ pub(super) fn stage_gain(signal: &mut Planar, settled: Option<f32>, next: impl F
     }
 }
 
-/// Applies one gain per frame from `next` to every side of `signal` in
-/// place: a stereo-linked trim, mute, fader or cue level.
-pub(super) fn linked_gain(signal: &mut Planar, mut next: impl FnMut() -> f32) {
-    if signal.channels() > 2 {
-        for frame in 0..signal.frames() {
-            let gain = next();
-            for side in signal.iter_mut() {
-                side[frame] = flush_subnormal(side[frame] * gain);
+/// Applies one gain per frame to every side of `signal` in place: a
+/// stereo-linked trim, mute, fader or cue level. `fill` writes the gains of
+/// the next frames, as many as its slice holds; it gets the frames of the
+/// block in order, a chunk at a time.
+pub(super) fn linked_gain(signal: &mut Planar, fill: impl FnMut(&mut [f32])) {
+    gain_chunks(signal.frames(), fill, |frames, gains| {
+        for side in signal.iter_mut() {
+            for (sample, gain) in side[frames.clone()].iter_mut().zip(gains) {
+                *sample = flush_subnormal(*sample * gain);
             }
         }
-        return;
+    });
+}
+
+/// Calls `each` with each chunk of the `frames` of a block, in order, and
+/// the gains that `fill` writes for the frames of that chunk.
+pub(super) fn gain_chunks(
+    frames: usize,
+    mut fill: impl FnMut(&mut [f32]),
+    mut each: impl FnMut(Range<usize>, &[f32]),
+) {
+    let mut gains = [0.0; GAIN_CHUNK];
+    for start in (0..frames).step_by(GAIN_CHUNK) {
+        let chunk = start..frames.min(start + GAIN_CHUNK);
+        let gains = &mut gains[..chunk.len()];
+        fill(gains);
+        each(chunk, gains);
     }
-    let mut sides = signal.iter_mut();
-    match (sides.next(), sides.next()) {
-        (Some(left), Some(right)) => {
-            for (left, right) in left.iter_mut().zip(right) {
-                let gain = next();
-                *left = flush_subnormal(*left * gain);
-                *right = flush_subnormal(*right * gain);
-            }
-        }
-        (Some(mono), None) => {
-            for sample in mono {
-                *sample = flush_subnormal(*sample * next());
-            }
-        }
-        _ => {}
+}
+
+/// Writes the next gains of `ramp`, which starts to open on the frame
+/// after `hold` frames more: a strip or a route that waits at zero until a
+/// delay is full.
+pub(super) fn held_gains(ramp: &mut Mute, hold: &mut u32, gains: &mut [f32]) {
+    let waits = (*hold).min(u32::try_from(gains.len()).unwrap_or(u32::MAX));
+    let (waiting, rest) = gains.split_at_mut(waits as usize);
+    ramp.next_gains(waiting);
+    *hold -= waits;
+    if waits > 0 && *hold == 0 {
+        ramp.set_muted(false);
     }
+    ramp.next_gains(rest);
 }
 
 /// Writes the fold to stereo of the surround `signal` into the first two
@@ -2003,12 +2061,7 @@ pub(super) fn pan_into(pan: &mut Pan, signal: &Planar, panned: &mut Planar) {
                     *out = flush_subnormal(sample * right_gain);
                 }
             } else {
-                let frames = left.iter().zip(right).zip(out_left).zip(out_right);
-                for (((left, right), out_left), out_right) in frames {
-                    let [left_gain, right_gain] = pan.next_gains(Width::Stereo);
-                    *out_left = flush_subnormal(left * left_gain);
-                    *out_right = flush_subnormal(right * right_gain);
-                }
+                pan_moving(pan, Width::Stereo, [left, right], [out_left, out_right]);
             }
         }
         (Some(mono), None) => {
@@ -2020,14 +2073,34 @@ pub(super) fn pan_into(pan: &mut Pan, signal: &Planar, panned: &mut Planar) {
                     *out = flush_subnormal(sample * right_gain);
                 }
             } else {
-                for ((sample, out_left), out_right) in mono.iter().zip(out_left).zip(out_right) {
-                    let [left_gain, right_gain] = pan.next_gains(Width::Mono);
-                    *out_left = flush_subnormal(sample * left_gain);
-                    *out_right = flush_subnormal(sample * right_gain);
-                }
+                pan_moving(pan, Width::Mono, [mono, mono], [out_left, out_right]);
             }
         }
         _ => {}
+    }
+}
+
+/// Writes each side of `signal` times its pan gain of each frame into
+/// `panned`, while `pan` moves. A mono strip gives its one side twice.
+fn pan_moving(pan: &mut Pan, width: Width, signal: [&[f32]; 2], panned: [&mut [f32]; 2]) {
+    let [left, right] = signal;
+    let [out_left, out_right] = panned;
+    let (mut left_gains, mut right_gains) = ([0.0; GAIN_CHUNK], [0.0; GAIN_CHUNK]);
+    for start in (0..left.len()).step_by(GAIN_CHUNK) {
+        let frames = start..left.len().min(start + GAIN_CHUNK);
+        let left_gains = &mut left_gains[..frames.len()];
+        let right_gains = &mut right_gains[..frames.len()];
+        pan.next_gains_block(width, left_gains, right_gains);
+        let sides = [
+            (left, &mut *out_left, &*left_gains),
+            (right, &mut *out_right, &*right_gains),
+        ];
+        for (side, out, gains) in sides {
+            let samples = out[frames.clone()].iter_mut().zip(&side[frames.clone()]);
+            for ((out, sample), gain) in samples.zip(gains) {
+                *out = flush_subnormal(sample * gain);
+            }
+        }
     }
 }
 

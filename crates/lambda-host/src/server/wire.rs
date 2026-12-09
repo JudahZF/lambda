@@ -7,7 +7,7 @@ use std::path::Path;
 
 pub(crate) use lambda_client::wire::{
     EXPIRED, LOCKED, PAIR_CODE, PAIR_FAILED, PAIR_OK, PAIR_READY, PAIR_REQUEST, STORE_FAILED,
-    WRONG_CODE, atomic_write, constant_time_eq, fingerprint, flush, hex, read_binary,
+    WRONG_CODE, atomic_write, constant_time_eq, feed_binary, fingerprint, flush, hex, read_binary,
     secure_directory, valid_name, websocket_config, write_binary,
 };
 

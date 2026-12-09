@@ -79,6 +79,11 @@ lto = "thin"
 codegen-units = 1
 panic = "unwind"
 
+# The DSP tests sweep long signals: unoptimised, they take most of the time
+# of a test run. Debug assertions and overflow checks stay on.
+[profile.dev.package.lambda-dsp]
+opt-level = 2
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"

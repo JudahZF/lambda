@@ -913,13 +913,24 @@ impl Show {
     /// The first error of an edit, or of [`Show::validate`].
     pub fn apply(&mut self, edits: &[Edit]) -> Result<(), ModelError> {
         let mut next = self.clone();
-        for edit in edits {
-            next.apply_edit(edit)?;
-        }
-        next.drop_lost_positions();
-        next.validate()?;
+        next.apply_in_place(edits)?;
         *self = next;
         Ok(())
+    }
+
+    /// As [`Show::apply`], with no copy of the show: on error the show is
+    /// part-way through the edits. Only for a copy that the caller drops
+    /// on error, such as a candidate show.
+    ///
+    /// # Errors
+    ///
+    /// As [`Show::apply`].
+    pub fn apply_in_place(&mut self, edits: &[Edit]) -> Result<(), ModelError> {
+        for edit in edits {
+            self.apply_edit(edit)?;
+        }
+        self.drop_lost_positions();
+        self.validate()
     }
 
     /// Applies a committed change. As [`Show::apply`] and
@@ -935,7 +946,7 @@ impl Show {
             Change::Sets(sets) => self.apply_sets(sets),
             Change::Combined { edits, sets } => {
                 let mut next = self.clone();
-                next.apply(edits)?;
+                next.apply_in_place(edits)?;
                 next.apply_sets(sets)?;
                 *self = next;
                 Ok(())

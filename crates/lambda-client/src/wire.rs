@@ -40,6 +40,9 @@ pub const EXPIRED: u8 = 2;
 /// `pair-failed` reason: the server could not save the token.
 pub const STORE_FAILED: u8 = 3;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Frames that [`feed_binary`] queues wait in a buffer of this size until
+/// a flush, so that a batch shares write calls and TLS records.
+const WRITE_BUFFER_BYTES: usize = 64 * 1024;
 
 /// SHA-256 of `bytes`: certificate pins, token hashes and file names.
 pub fn fingerprint(bytes: &[u8]) -> [u8; 32] {
@@ -73,11 +76,12 @@ pub fn valid_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 128 && !name.chars().any(char::is_control)
 }
 
-/// The WebSocket limits of both ends.
+/// The WebSocket limits of both ends. The write buffer holds at most
+/// [`WRITE_BUFFER_BYTES`] and one message, below its maximum.
 pub fn websocket_config() -> WebSocketConfig {
     WebSocketConfig::default()
         .read_buffer_size(8192)
-        .write_buffer_size(0)
+        .write_buffer_size(WRITE_BUFFER_BYTES)
         .max_write_buffer_size(2 * MAX_FRAME_BYTES)
         .max_frame_size(Some(MAX_FRAME_BYTES))
         .max_message_size(Some(MAX_FRAME_BYTES))
@@ -107,7 +111,7 @@ where
     }
 }
 
-/// Writes one binary message within the write deadline.
+/// Writes one binary message and flushes it, within the write deadline.
 ///
 /// # Errors
 /// The message is too large, the socket failed or the deadline passed.
@@ -115,20 +119,43 @@ pub async fn write_binary<S>(socket: &mut WebSocketStream<S>, bytes: Vec<u8>) ->
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let message = binary(bytes)?;
+    tokio::time::timeout(WRITE_TIMEOUT, socket.send(message))
+        .await
+        .map_err(|_| write_timed_out())?
+}
+
+/// Queues one binary message without a flush, within the write deadline.
+/// It goes out with the next [`flush`] or [`write_binary`], or before
+/// that when the write buffer fills.
+///
+/// # Errors
+/// The message is too large, the socket failed or the deadline passed.
+pub async fn feed_binary<S>(socket: &mut WebSocketStream<S>, bytes: Vec<u8>) -> Result<(), Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let message = binary(bytes)?;
+    tokio::time::timeout(WRITE_TIMEOUT, socket.feed(message))
+        .await
+        .map_err(|_| write_timed_out())?
+}
+
+fn binary(bytes: Vec<u8>) -> Result<Message, Error> {
     if bytes.len() > MAX_FRAME_BYTES {
         return Err(Error::Io(io::Error::new(
             io::ErrorKind::InvalidData,
             "frame exceeds limit",
         )));
     }
-    tokio::time::timeout(WRITE_TIMEOUT, socket.send(Message::Binary(bytes.into())))
-        .await
-        .map_err(|_| {
-            Error::Io(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "WebSocket write timed out",
-            ))
-        })?
+    Ok(Message::Binary(bytes.into()))
+}
+
+fn write_timed_out() -> Error {
+    Error::Io(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "WebSocket write timed out",
+    ))
 }
 
 /// Flushes queued frames (such as a pong) within the write deadline.

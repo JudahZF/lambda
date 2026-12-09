@@ -91,11 +91,11 @@ use crate::id::{
     BusId, CueListId, DcaId, FxId, GroupRef, ListCueId, MuteGroupId, ObjectRef, SceneId, StripRef,
 };
 use crate::param::{
-    BusParam, ChannelParam, ParamGroup, ParamRef, ParamSet, ParamValue, Ramp, SendParam,
+    BusParam, ChannelParam, ParamGroup, ParamRef, ParamSet, ParamValue, Ramp, SendParam, StripValue,
 };
 use crate::preamp::PreampSetting;
 use crate::scene_actions::SceneSend;
-use crate::show::Show;
+use crate::show::{Lookup, Objects, Show};
 use crate::softkey::SoftKeyAction;
 use crate::strip::{Colour, Strip};
 
@@ -871,14 +871,14 @@ impl Show {
     /// are never captured. In a virtual soundcheck a channel's source is
     /// the one from before the mode.
     pub fn capture(&self, scope: &RecallScope) -> Vec<Setting> {
-        let owners = self.owners();
-        self.capture_order()
-            .filter(|target| owners.in_scope(target, scope))
-            .filter_map(|target| {
+        let lookup = self.lookup();
+        self.capture_values(&lookup)
+            .filter(|(target, _)| lookup.in_scope(target, scope))
+            .filter_map(|(target, found)| {
                 // In a virtual soundcheck a scene stores the live source.
                 let value = match self.soundcheck_value(&target) {
                     Some(value) => value,
-                    None => self.param(&target).ok()?.0,
+                    None => found.ok()?.0,
                 };
                 Some(Setting { target, value })
             })
@@ -896,19 +896,24 @@ impl Show {
     pub fn plan_recall(&self, scene: &Scene, content: &SceneContent) -> RecallPlan {
         // Each set, and whether the parameter is continuous.
         let mut sets = Vec::new();
-        let owners = self.owners();
+        let lookup = self.lookup();
         for setting in &content.values {
             let target = setting.target;
-            let in_scope = owners.in_scope(&target, &scene.scope);
-            let safe = owners.in_scope(&target, &self.safes);
+            let owner = lookup.owner(&target);
+            let in_scope = scope_holds(&target, owner, &scene.scope);
+            let safe = scope_holds(&target, owner, &self.safes);
             // In a virtual soundcheck no recall changes source A or B.
             if !in_scope || safe || self.soundcheck_holds(&target) {
                 continue;
             }
-            let Ok((_, spec)) = self.param(&target) else {
+            let Ok((value, spec)) = lookup.param(&target) else {
                 continue;
             };
-            let current = self.known_value(&target);
+            // As `Show::known_value`: only a plug-in value can be unknown.
+            let current = match target {
+                ParamRef::Plugin(..) => lookup.known_value(&target),
+                _ => Some(value),
+            };
             if current == Some(setting.value) || spec.check(target, setting.value).is_err() {
                 continue;
             }
@@ -939,7 +944,7 @@ impl Show {
                 _ => None,
             })
             .collect();
-        let before = |target: &ParamRef| match self.known_value(target) {
+        let before = |target: &ParamRef| match lookup.known_value(target) {
             Some(ParamValue::Number(value)) => value,
             _ => f32::NEG_INFINITY,
         };
@@ -975,9 +980,19 @@ impl Show {
 
     /// Every parameter that a scene can store, in capture order.
     pub(crate) fn capture_order(&self) -> impl Iterator<Item = ParamRef> + '_ {
+        self.capture_values(self).map(|(target, _)| target)
+    }
+
+    /// [`Show::capture_order`], each parameter with what [`Show::param`]
+    /// gives for it, with the objects from `objects`.
+    fn capture_values<'a>(
+        &'a self,
+        objects: &'a impl Objects,
+    ) -> impl Iterator<Item = StripValue> + 'a {
+        let groups = self.group_params().into_iter();
         self.strips()
-            .flat_map(|strip| self.strip_params(strip.strip_ref()))
-            .chain(self.group_params())
+            .flat_map(|strip| self.strip_values(objects, strip.strip_ref()))
+            .chain(groups.map(|target| (target, self.param_in(objects, &target))))
     }
 
     /// True if `scope` holds `target`. For a value of an FX instance that
@@ -987,35 +1002,12 @@ impl Show {
     pub fn in_scope(&self, target: &ParamRef, scope: &RecallScope) -> bool {
         scope_holds(target, self.owner(target), scope)
     }
-
-    /// The owner of every FX instance, for many scope checks in a row
-    /// ([`Owners::in_scope`]): [`Show::owner`] searches the strips for an
-    /// instance each time.
-    pub fn owners(&self) -> Owners<'_> {
-        let fx = (self.strips())
-            .flat_map(|strip| {
-                let at = strip.strip_ref();
-                strip.inserts().iter().flatten().map(move |fx| (*fx, at))
-            })
-            .collect();
-        Owners { show: self, fx }
-    }
 }
 
-/// The strip of each FX instance of a show ([`Show::owners`]).
-pub struct Owners<'a> {
-    show: &'a Show,
-    fx: HashMap<FxId, StripRef>,
-}
-
-impl Owners<'_> {
-    /// As [`Show::in_scope`].
+impl Lookup<'_> {
+    /// As [`Show::in_scope`], for many scope checks in a row.
     pub fn in_scope(&self, target: &ParamRef, scope: &RecallScope) -> bool {
-        let owner = match target.fx() {
-            Some(fx) => self.fx.get(&fx).copied(),
-            None => self.show.owner(target),
-        };
-        scope_holds(target, owner, scope)
+        scope_holds(target, self.owner(target), scope)
     }
 }
 

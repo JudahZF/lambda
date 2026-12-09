@@ -1,12 +1,11 @@
 //! The wideband de-esser kernel. See `spec/dsp/deesser.md`.
 
-use super::Memo;
-use super::dynamics::{KeyFrame, write_listen};
-use crate::math::{fast_db_to_gain, fast_gain_to_db};
+use super::dynamics::{CHUNK, KeyChunk, apply_reduction, flush_predicted, ramp};
+use crate::math::fast_gain_to_db;
 use crate::{
     Kernel, KernelConfig, MeterDesc, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother,
-    flush_subnormal,
 };
+use std::hint::cold_path;
 
 const DETECTOR_MS: f32 = 1.0;
 /// The share of the threshold power below which the band level is surely
@@ -22,9 +21,9 @@ struct BandState {
 
 impl BandState {
     fn process(&mut self, input: f32, coefficients: BandCoefficients) -> f32 {
-        let output = flush_subnormal(coefficients.b0 * input + self.z1);
-        self.z1 = flush_subnormal(-coefficients.a1 * output + self.z2);
-        self.z2 = flush_subnormal(coefficients.b2 * input - coefficients.a2 * output);
+        let output = flush_predicted(coefficients.b0 * input + self.z1);
+        self.z1 = flush_predicted(-coefficients.a1 * output + self.z2);
+        self.z2 = flush_predicted(coefficients.b2 * input - coefficients.a2 * output);
         output
     }
 }
@@ -103,42 +102,14 @@ pub struct DeEsser {
     block_reduction_db: f32,
     /// The largest band power of the last block, linear.
     block_power: f32,
-    /// `fast_db_to_gain` of the negated reduction: it holds while the
-    /// reduction is at rest.
-    gain: Memo,
-}
-
-impl DeEsser {
-    /// `quiet` is a band power below which the level is surely below the
-    /// threshold, so the wanted reduction is 0 without a dB conversion.
-    fn gain_for_power(&mut self, power: f32, threshold_db: f32, amount_db: f32, quiet: f64) -> f32 {
-        self.band_power = flush_subnormal(
-            self.power_coefficient * self.band_power + (1.0 - self.power_coefficient) * power,
-        );
-        let desired_db = if self.band_power > 0.0 && f64::from(self.band_power) >= quiet {
-            // A power in dB is half the amplitude dB of the same value.
-            let level_db = 0.5 * fast_gain_to_db(self.band_power);
-            wanted_reduction_db(level_db, threshold_db, amount_db)
-        } else {
-            0.0
-        };
-        let coefficient = if desired_db > self.reduction_db {
-            self.attack_coefficient
-        } else {
-            self.release_coefficient
-        };
-        self.reduction_db = flush_subnormal(
-            (desired_db + coefficient * (self.reduction_db - desired_db)).clamp(0.0, amount_db),
-        );
-        self.block_reduction_db = self.block_reduction_db.max(self.reduction_db);
-        self.block_power = self.block_power.max(self.band_power);
-        self.gain.get(-self.reduction_db, fast_db_to_gain)
-    }
 }
 
 impl DeEsser {
     /// One block, keyed from `key` or from the audio. See
     /// [`Kernel::process_keyed`]. The listen output is the band-passed key.
+    /// Each chunk runs in stages: the ramps and coefficients, the band
+    /// filter and its power (serial), the wanted reduction, the reduction
+    /// (serial) and the gain.
     fn run(
         &mut self,
         channels: &mut [&mut [f32]],
@@ -154,39 +125,101 @@ impl DeEsser {
         } else {
             0.0
         };
-        for frame in 0..channels[0].len() {
-            let update_band = !self.frequency.is_settled() || !self.q.is_settled();
-            let update_attack = !self.attack.is_settled();
-            let update_release = !self.release.is_settled();
-            let frequency = self.frequency.tick();
-            let q = self.q.tick();
-            let threshold = self.threshold.tick();
-            let amount = self.amount.tick();
-            let attack = self.attack.tick();
-            let release = self.release.tick();
-            if update_band {
-                self.coefficients = BandCoefficients::new(self.rate, frequency, q);
+        let frames = channels[0].len();
+        for start in (0..frames).step_by(CHUNK) {
+            let len = CHUNK.min(frames - start);
+            let [mut threshold, mut amount] = [[0.0_f32; CHUNK]; 2];
+            ramp(&mut self.threshold, &mut threshold[..len]);
+            ramp(&mut self.amount, &mut amount[..len]);
+            // The coefficients of each frame: the stored ones while their
+            // ramps are settled.
+            let mut band = [self.coefficients; CHUNK];
+            let mut attack = [self.attack_coefficient; CHUNK];
+            let mut release = [self.release_coefficient; CHUNK];
+            let ramps = [&self.frequency, &self.q, &self.attack, &self.release];
+            if !ramps.iter().all(|ramp| ramp.is_settled()) {
+                for i in 0..len {
+                    let update_band = !self.frequency.is_settled() || !self.q.is_settled();
+                    let update_attack = !self.attack.is_settled();
+                    let update_release = !self.release.is_settled();
+                    let frequency = self.frequency.tick();
+                    let q = self.q.tick();
+                    let attack_ms = self.attack.tick();
+                    let release_ms = self.release.tick();
+                    if update_band {
+                        self.coefficients = BandCoefficients::new(self.rate, frequency, q);
+                    }
+                    if update_attack {
+                        self.attack_coefficient = time_coefficient(self.rate, attack_ms);
+                    }
+                    if update_release {
+                        self.release_coefficient = time_coefficient(self.rate, release_ms);
+                    }
+                    band[i] = self.coefficients;
+                    attack[i] = self.attack_coefficient;
+                    release[i] = self.release_coefficient;
+                }
             }
-            if update_attack {
-                self.attack_coefficient = time_coefficient(self.rate, attack);
+            // The band filter and the band power: frames outside, channels
+            // inside, so the recurrences overlap.
+            let mut keys = KeyChunk::read(channels, key, start, len);
+            let mut band_power = [0.0_f32; CHUNK];
+            let power_coefficient = self.power_coefficient;
+            for i in 0..len {
+                let mut power = 0.0_f32;
+                for (samples, state) in keys.channels_mut().iter_mut().zip(&mut self.bands) {
+                    samples[i] = state.process(samples[i], band[i]);
+                    power = power.max(samples[i] * samples[i]);
+                }
+                self.band_power = flush_predicted(
+                    power_coefficient * self.band_power + (1.0 - power_coefficient) * power,
+                );
+                band_power[i] = self.band_power;
             }
-            if update_release {
-                self.release_coefficient = time_coefficient(self.rate, release);
+            keys.listen(&mut listen, start);
+            // The wanted reduction. A band power below `quiet` surely asks
+            // for none. Both sides are computed and one is selected: the
+            // power is noise near the threshold, so a branch mispredicts.
+            // The reduction stage clamps by the same amounts, so this clamp
+            // panics on no other amount.
+            let mut desired = [0.0_f32; CHUNK];
+            for i in 0..len {
+                // A power in dB is half the amplitude dB of the same value.
+                let level_db = 0.5 * fast_gain_to_db(band_power[i]);
+                let wanted = wanted_reduction_db(level_db, threshold[i], amount[i]);
+                let loud = band_power[i] > 0.0 && f64::from(band_power[i]) >= quiet;
+                desired[i] = if loud { wanted } else { 0.0 };
             }
-
-            let input = KeyFrame::read(channels, key, frame);
-            let mut detected = [0.0_f32; 2];
-            let mut power = 0.0_f32;
-            for (channel, sample) in input.samples().iter().enumerate() {
-                detected[channel] = self.bands[channel].process(*sample, self.coefficients);
-                power = power.max(detected[channel] * detected[channel]);
+            let mut reduction = [0.0_f32; CHUNK];
+            for i in 0..len {
+                reduction[i] = self.follow(desired[i], attack[i], release[i], amount[i]);
+                self.block_reduction_db = self.block_reduction_db.max(reduction[i]);
+                self.block_power = self.block_power.max(band_power[i]);
             }
-            write_listen(&mut listen, frame, &detected[..input.len]);
-            let gain = self.gain_for_power(power, threshold, amount, quiet);
-            for samples in channels.iter_mut() {
-                samples[frame] = flush_subnormal(samples[frame] * gain);
-            }
+            apply_reduction(channels, start, &reduction[..len]);
         }
+    }
+
+    /// One frame of the reduction: it follows `desired` dB with the attack
+    /// or the release coefficient. Returns the new reduction.
+    fn follow(&mut self, desired: f32, attack: f32, release: f32, amount: f32) -> f32 {
+        let coefficient = if desired > self.reduction_db {
+            attack
+        } else {
+            release
+        };
+        let next = desired + coefficient * (self.reduction_db - desired);
+        // `next.clamp(0.0, amount)`, with the common case as a branch that the
+        // predictor learns, off the dependency chain. In `0..=amount` the
+        // clamp returns `next` and cannot panic.
+        let next = if (0.0..=amount).contains(&next) {
+            next
+        } else {
+            cold_path();
+            next.clamp(0.0, amount)
+        };
+        self.reduction_db = flush_predicted(next);
+        self.reduction_db
     }
 
     /// The settled static curve.
@@ -232,7 +265,6 @@ impl Kernel for DeEsser {
             reduction_db: 0.0,
             block_reduction_db: 0.0,
             block_power: 0.0,
-            gain: Memo::new(0.0, fast_db_to_gain),
         }
     }
 
@@ -503,17 +535,17 @@ mod tests {
                 let tau_release = f64::from(release) * f64::from(rate.hz()) / 1000.0;
                 let attack_frames = tau_attack.round() as u32;
                 let release_frames = tau_release.round() as u32;
-                kernel.band_power = 0.25;
                 let target_db = 10.0 * 0.25_f64.log10() + 20.0;
+                let desired = wanted_reduction_db(0.5 * fast_gain_to_db(0.25), -20.0, 24.0);
+                let (attack, release) = (kernel.attack_coefficient, kernel.release_coefficient);
                 for _ in 0..attack_frames {
-                    kernel.gain_for_power(0.25, -20.0, 24.0, 0.0);
+                    kernel.follow(desired, attack, release, 24.0);
                 }
                 let expected = target_db * (1.0 - (-f64::from(attack_frames) / tau_attack).exp());
                 assert!((f64::from(kernel.reduction_db) - expected).abs() < 0.01);
                 let before_release = f64::from(kernel.reduction_db);
-                kernel.band_power = 0.0;
                 for _ in 0..release_frames {
-                    kernel.gain_for_power(0.0, -20.0, 24.0, 0.0);
+                    kernel.follow(0.0, attack, release, 24.0);
                 }
                 let expected = before_release * (-f64::from(release_frames) / tau_release).exp();
                 assert!((f64::from(kernel.reduction_db) - expected).abs() < 0.01);

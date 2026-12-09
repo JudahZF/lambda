@@ -4,8 +4,8 @@
 use std::f64::consts::PI;
 
 use crate::{
-    Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, db_to_gain,
-    flush_subnormal,
+    Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SUBNORMAL_FLOOR, SampleRate, Smoother,
+    db_to_gain, flush_subnormal,
 };
 
 pub(crate) const PHASE_TAPS: usize = 32;
@@ -131,6 +131,26 @@ pub(crate) fn shelf_coefficients(kind: ShelfKind, gain_db: f32, k: f64) -> Shelf
     }
 }
 
+/// [`flush_subnormal`] as a branch, which the predictor learns: a select
+/// would put its compare on the dependency chain of a recursion. The test
+/// is on the bits: below the floor in magnitude (NaN is not), and not
+/// `+0.0`, which the flush keeps. So silence does not take the cold path.
+#[inline]
+pub(crate) fn flush_branch(x: f32) -> f32 {
+    let bits = x.to_bits();
+    if bits & 0x7fff_ffff < SUBNORMAL_FLOOR.to_bits() && bits != 0 {
+        zero()
+    } else {
+        x
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn zero() -> f32 {
+    0.0
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ShelfState {
     memory: f32,
@@ -138,8 +158,8 @@ pub(crate) struct ShelfState {
 
 impl ShelfState {
     pub(crate) fn process(&mut self, input: f32, coefficients: ShelfCoefficients) -> f32 {
-        let output = flush_subnormal(coefficients.b0 * input + self.memory);
-        self.memory = flush_subnormal(coefficients.b1 * input - coefficients.a1 * output);
+        let output = flush_branch(coefficients.b0 * input + self.memory);
+        self.memory = flush_branch(coefficients.b1 * input - coefficients.a1 * output);
         output
     }
 }
@@ -175,8 +195,8 @@ impl StageTwoCurve {
     }
 
     fn high_pass(self, memory: &mut f32, input: f32) -> f32 {
-        let output = flush_subnormal(self.b0 * input + *memory);
-        *memory = flush_subnormal(-self.b0 * input - self.a1 * output);
+        let output = flush_branch(self.b0 * input + *memory);
+        *memory = flush_branch(-self.b0 * input - self.a1 * output);
         output
     }
 }
@@ -214,23 +234,100 @@ pub(crate) struct FrameControls {
     pub(crate) stage_two_curve: StageTwoCurve,
 }
 
+/// A block runs in chunks of at most this many frames.
+pub(crate) const CHUNK: usize = 64;
+/// The frames that a FIR loop computes at once.
+pub(crate) const LANES: usize = 8;
+/// The history at the head of each line of a [`ChannelState`]. A rebuild
+/// reads the toned input 63 frames back; the wet path reads the odd phase
+/// 32 frames back and the even phase 16 frames back.
+const TONED_HISTORY: usize = TONED_FRAMES;
+const EVEN_HISTORY: usize = PHASE_TAPS / 2;
+const ODD_HISTORY: usize = PHASE_TAPS;
+const DRY_HISTORY: usize = LATENCY_FRAMES;
+const _: () = assert!(CHUNK.is_multiple_of(LANES));
+
+/// Adds the FIR `taps` of each frame `f` to `sums[f]`: `taps[t] *
+/// line[f + T - 1 - t]` for t = 0 to T - 1, newest frame first, in this
+/// order, as one frame at a time adds them. [`LANES`] frames run at once as
+/// lanes that each do the operations of their frame alone, so every sum
+/// keeps its bits. `sums` holds whole groups of [`LANES`] frames.
+pub(crate) fn add_fir<const T: usize>(taps: &[f32; T], line: &[f32], sums: &mut [f32]) {
+    for (window, sums) in line
+        .windows(T - 1 + LANES)
+        .step_by(LANES)
+        .zip(sums.chunks_exact_mut(LANES))
+    {
+        let mut lanes = [0.0; LANES];
+        lanes.copy_from_slice(sums);
+        for (t, &tap) in taps.iter().enumerate() {
+            for (sum, &x) in lanes.iter_mut().zip(&window[T - 1 - t..]) {
+                *sum += tap * x;
+            }
+        }
+        sums.copy_from_slice(&lanes);
+    }
+}
+
+/// `sums[f] = half_band_odd_sum(&line[f..f + PHASE_TAPS])` for each frame
+/// `f`, [`LANES`] frames at a time. Each lane adds in the order of
+/// [`half_band_odd_sum`], so every sum has its bits. `sums` holds whole
+/// groups of [`LANES`] frames.
+pub(crate) fn half_band_odd_sums(line: &[f32], sums: &mut [f32]) {
+    /// Adds pair `j` of the frames of `window` to `fold`.
+    fn add_pair(fold: &mut [f32; LANES], window: &[f32], j: usize) {
+        let low = &window[j..];
+        let high = &window[PHASE_TAPS - 1 - j..];
+        for ((sum, &low), &high) in fold.iter_mut().zip(low).zip(high) {
+            *sum += (low + high) * HALF_BAND_ODD[j];
+        }
+    }
+    for (window, sums) in line
+        .windows(PHASE_TAPS - 1 + LANES)
+        .step_by(LANES)
+        .zip(sums.chunks_exact_mut(LANES))
+    {
+        // Fold lane `k` takes pairs j = k, k + 4, k + 8, k + 12.
+        let mut folds = [[0.0_f32; LANES]; FOLD_LANES];
+        for base in (0..PHASE_TAPS / 2).step_by(FOLD_LANES) {
+            let [a0, a1, a2, a3] = &mut folds;
+            add_pair(a0, window, base);
+            add_pair(a1, window, base + 1);
+            add_pair(a2, window, base + 2);
+            add_pair(a3, window, base + 3);
+        }
+        let [a0, a1, a2, a3] = folds;
+        for (lane, sum) in sums.iter_mut().enumerate() {
+            *sum = (a0[lane] + a1[lane]) + (a2[lane] + a3[lane]);
+        }
+    }
+}
+
 /// The signal state of one channel: the tone shelves, the 2x oversampler
 /// and the dry delay.
 ///
-/// The rings that a FIR reads are stored twice (frame `f` at `f % n` and
-/// `f % n + n`), so each FIR window is one slice, in tap order.
+/// A chunk runs in stages, each over all its frames: the shelves, the
+/// upsampler FIR, the saturation, then the downsampler FIR and the mix.
+/// Each line holds its history (frame `-h` at index 0 for a history of `h`
+/// frames), then the frames of the chunk, so each FIR window is one slice,
+/// in tap order.
 #[derive(Clone, Debug)]
 pub(crate) struct ChannelState {
     bass: ShelfState,
     treble: ShelfState,
-    /// The toned stage-one input of the last 64 frames, twice.
-    toned: [f32; 2 * TONED_FRAMES],
-    even_history: [f32; PHASE_TAPS],
-    /// The odd phase of the last 32 frames, twice.
-    odd_history: [f32; 2 * PHASE_TAPS],
-    dry_history: [f32; LATENCY_FRAMES],
-    /// The frame count modulo 64. The 32-frame rings use it modulo 32.
-    position: usize,
+    /// The toned stage-one input.
+    toned: [f32; TONED_HISTORY + CHUNK],
+    /// The saturated even phase.
+    even: [f32; EVEN_HISTORY + CHUNK],
+    /// The saturated odd phase.
+    odd: [f32; ODD_HISTORY + CHUNK],
+    /// The flushed input.
+    dry: [f32; DRY_HISTORY + CHUNK],
+    /// Per chunk frame: the odd phase before `tanh`, then the odd-phase sum
+    /// of the downsampler.
+    work: [f32; CHUNK],
+    /// Per chunk frame: false when the output is the dry sample.
+    wet: [bool; CHUNK],
     /// The newest frames, at most 32, whose phase histories are not yet
     /// written. A dry frame defers them; the next wet frame writes them.
     stale: usize,
@@ -245,11 +342,12 @@ impl Default for ChannelState {
         Self {
             bass: ShelfState::default(),
             treble: ShelfState::default(),
-            toned: [0.0; 2 * TONED_FRAMES],
-            even_history: [0.0; PHASE_TAPS],
-            odd_history: [0.0; 2 * PHASE_TAPS],
-            dry_history: [0.0; LATENCY_FRAMES],
-            position: 0,
+            toned: [0.0; TONED_HISTORY + CHUNK],
+            even: [0.0; EVEN_HISTORY + CHUNK],
+            odd: [0.0; ODD_HISTORY + CHUNK],
+            dry: [0.0; DRY_HISTORY + CHUNK],
+            work: [0.0; CHUNK],
+            wet: [true; CHUNK],
             stale: 0,
             finite: TONED_FRAMES,
             stage_two: StageTwoState::default(),
@@ -258,40 +356,26 @@ impl Default for ChannelState {
 }
 
 impl ChannelState {
-    /// The upsampler at the frame at ring `position`: the toned input of
-    /// frame `n - 16` (even phase) and the odd phase FIR, before `tanh`.
-    fn phases(&self, position: usize) -> (f32, f32) {
-        let newest = position + TONED_FRAMES;
-        let odd = half_band_odd_sum(&self.toned[newest + 1 - PHASE_TAPS..=newest]);
-        (self.toned[newest - PHASE_TAPS / 2], odd)
-    }
-
-    /// Writes the phase histories of the stale frames, as a wet frame with
-    /// stage two off writes them.
-    fn rebuild(&mut self) {
+    /// Writes the phase histories of the stale frames before chunk frame
+    /// `frame`, as a wet frame with stage two off writes them. An even phase
+    /// more than 16 frames old is not stored: no frame reads it again.
+    fn rebuild(&mut self, frame: usize) {
         for age in 1..=self.stale {
-            let position = (self.position + TONED_FRAMES - age) % TONED_FRAMES;
-            let (even, odd) = self.phases(position);
-            let cursor = position % PHASE_TAPS;
-            self.even_history[cursor] = flush_subnormal(even.tanh());
-            let odd = flush_subnormal((2.0 * odd).tanh());
-            self.odd_history[cursor] = odd;
-            self.odd_history[cursor + PHASE_TAPS] = odd;
+            let newest = TONED_HISTORY + frame - age;
+            let odd = half_band_odd_sum(&self.toned[newest + 1 - PHASE_TAPS..=newest]);
+            if let Some(index) = (EVEN_HISTORY + frame).checked_sub(age) {
+                self.even[index] = flush_subnormal(self.toned[newest - PHASE_TAPS / 2].tanh());
+            }
+            self.odd[ODD_HISTORY + frame - age] = flush_subnormal((2.0 * odd).tanh());
         }
         self.stale = 0;
     }
 
-    pub(crate) fn process(&mut self, input: f32, controls: FrameControls) -> f32 {
-        let cursor = self.position % PHASE_TAPS;
-        let dry = self.dry_history[cursor];
-        self.dry_history[cursor] = flush_subnormal(input);
-
-        let driven = input * controls.drive_gain;
-        let bass = self.bass.process(driven, controls.bass);
-        let toned = self.treble.process(bass, controls.treble);
-        self.toned[self.position] = toned;
-        self.toned[self.position + TONED_FRAMES] = toned;
-        self.finite = if toned.is_finite() {
+    /// Saturates both phases of chunk frame `frame`. Needs the toned input
+    /// of the frame and its odd phase in `work`.
+    fn saturate(&mut self, frame: usize, controls: &FrameControls) {
+        let toned = TONED_HISTORY + frame;
+        self.finite = if self.toned[toned].is_finite() {
             (self.finite + 1).min(TONED_FRAMES)
         } else {
             0
@@ -304,39 +388,126 @@ impl ChannelState {
         if controls.mix == 0.0 && controls.stage_two_blend <= 0.0 && self.finite == TONED_FRAMES {
             self.stage_two = StageTwoState::default();
             self.stale = (self.stale + 1).min(PHASE_TAPS);
-            self.position = (self.position + 1) % TONED_FRAMES;
-            return dry;
+            self.wet[frame] = false;
+            return;
         }
-        self.rebuild();
+        self.rebuild(frame);
 
         // At high-rate frame 2n, only the centre tap meets a nonzero input.
-        let (even, odd) = self.phases(self.position);
-        let mut saturated_even = flush_subnormal(even.tanh());
-        let mut saturated_odd = flush_subnormal((2.0 * odd).tanh());
+        let mut even = flush_subnormal(self.toned[toned - PHASE_TAPS / 2].tanh());
+        let mut odd = flush_subnormal((2.0 * self.work[frame]).tanh());
         if controls.stage_two_blend > 0.0 {
             // High-rate order: the even phase comes first.
-            saturated_even = flush_subnormal(self.stage_two.process(saturated_even, &controls));
-            saturated_odd = flush_subnormal(self.stage_two.process(saturated_odd, &controls));
+            even = flush_subnormal(self.stage_two.process(even, controls));
+            odd = flush_subnormal(self.stage_two.process(odd, controls));
         } else {
             self.stage_two = StageTwoState::default();
         }
-        self.even_history[cursor] = saturated_even;
-
-        // Keep high-rate frame 2n. The odd phase uses frame 2n-1 and older,
-        // so store the current odd phase only after this convolution.
-        let delayed = (cursor + PHASE_TAPS / 2) % PHASE_TAPS;
-        let wet = 0.5 * self.even_history[delayed]
-            + half_band_odd_sum(&self.odd_history[cursor..cursor + PHASE_TAPS]);
-        self.odd_history[cursor] = saturated_odd;
-        self.odd_history[cursor + PHASE_TAPS] = saturated_odd;
-        self.position = (self.position + 1) % TONED_FRAMES;
+        self.even[EVEN_HISTORY + frame] = even;
+        self.odd[ODD_HISTORY + frame] = odd;
         // Stage-two state can hold a NaN after the toned input is finite
         // again. A phase that is not finite keeps the next frames wet.
-        if !(saturated_even.is_finite() && saturated_odd.is_finite()) {
+        if !(even.is_finite() && odd.is_finite()) {
             self.finite = 0;
         }
+        self.wet[frame] = true;
+    }
 
-        flush_subnormal((1.0 - controls.mix) * dry + controls.mix * controls.output_gain * wet)
+    /// Downsamples and mixes the saturated chunk into `samples`, then
+    /// moves the newest frames of each line to its history.
+    fn finish(&mut self, samples: &mut [f32], controls: impl Fn(usize) -> FrameControls) {
+        let frames = samples.len();
+        // Keep high-rate frame 2n: the even phase of frame n - 16 and the
+        // odd phases of frames n - 32 to n - 1. A dry frame's sum is unused.
+        let groups = frames.div_ceil(LANES) * LANES;
+        half_band_odd_sums(&self.odd, &mut self.work[..groups]);
+        for (frame, (((sample, &sum), &even), &dry)) in samples
+            .iter_mut()
+            .zip(&self.work)
+            .zip(&self.even)
+            .zip(&self.dry)
+            .enumerate()
+        {
+            *sample = if self.wet[frame] {
+                let controls = controls(frame);
+                let wet = 0.5 * even + sum;
+                flush_subnormal(
+                    (1.0 - controls.mix) * dry + controls.mix * controls.output_gain * wet,
+                )
+            } else {
+                dry
+            };
+        }
+        self.toned.copy_within(frames..frames + TONED_HISTORY, 0);
+        self.even.copy_within(frames..frames + EVEN_HISTORY, 0);
+        self.odd.copy_within(frames..frames + ODD_HISTORY, 0);
+        self.dry.copy_within(frames..frames + DRY_HISTORY, 0);
+    }
+}
+
+/// Runs one chunk of at most [`CHUNK`] frames through `N` channels, with
+/// the controls of each chunk frame. The channels are lanes of each loop,
+/// so their recursions overlap; each lane does the operations of its
+/// channel alone, in the same order.
+fn process_chunk<const N: usize>(
+    mut states: [&mut ChannelState; N],
+    mut samples: [&mut [f32]; N],
+    controls: impl Fn(usize) -> FrameControls + Copy,
+) {
+    let frames = samples[0].len();
+    let mut shelves = states.each_ref().map(|state| (state.bass, state.treble));
+    for frame in 0..frames {
+        let controls = controls(frame);
+        for ((bass, treble), (state, samples)) in
+            shelves.iter_mut().zip(states.iter_mut().zip(&samples))
+        {
+            let driven = samples[frame] * controls.drive_gain;
+            let toned = treble.process(bass.process(driven, controls.bass), controls.treble);
+            state.toned[TONED_HISTORY + frame] = toned;
+        }
+    }
+    let groups = frames.div_ceil(LANES) * LANES;
+    for ((state, (bass, treble)), samples) in states.iter_mut().zip(shelves).zip(&samples) {
+        state.bass = bass;
+        state.treble = treble;
+        for (dry, &input) in state.dry[DRY_HISTORY..].iter_mut().zip(samples.iter()) {
+            *dry = flush_subnormal(input);
+        }
+        // The upsampler's odd phase of frame n: toned frames n - 31 to n.
+        half_band_odd_sums(
+            &state.toned[TONED_HISTORY + 1 - PHASE_TAPS..],
+            &mut state.work[..groups],
+        );
+    }
+    for frame in 0..frames {
+        let controls = controls(frame);
+        for state in &mut states {
+            state.saturate(frame, &controls);
+        }
+    }
+    for (state, samples) in states.into_iter().zip(&mut samples) {
+        state.finish(samples, controls);
+    }
+}
+
+/// Runs the frames `range`, at most [`CHUNK`], of the first one or two
+/// `channels` through `states`. `controls(f)` gives the controls of frame
+/// `f` of the range.
+pub(crate) fn process_channels(
+    states: &mut [ChannelState; 2],
+    channels: &mut [&mut [f32]],
+    range: std::ops::Range<usize>,
+    controls: impl Fn(usize) -> FrameControls + Copy,
+) {
+    let [left, right] = states;
+    match channels {
+        [] => {}
+        [mono] => process_chunk([left], [&mut mono[range]], controls),
+        [one, two, ..] => process_chunk(
+            [left, right],
+            [&mut one[range.clone()], &mut two[range]],
+            controls,
+        ),
     }
 }
 
@@ -360,9 +531,28 @@ pub struct ToneSaturation {
     stages: Smoother,
     stage_two_drive: Smoother,
     controls: FrameControls,
+    /// True when `controls.stage_two_gain` is not yet the gain of the
+    /// stage-two drive.
+    stage_two_stale: bool,
+    /// The controls of each frame of a chunk while a ramp runs.
+    ramp: [FrameControls; CHUNK],
 }
 
 impl ToneSaturation {
+    fn is_settled(&self) -> bool {
+        [
+            &self.drive,
+            &self.bass,
+            &self.treble,
+            &self.output,
+            &self.mix,
+            &self.stages,
+            &self.stage_two_drive,
+        ]
+        .iter()
+        .all(|smoother| smoother.is_settled())
+    }
+
     fn next_controls(&mut self) -> FrameControls {
         if !self.drive.is_settled() {
             self.controls.drive_gain = db_to_gain(self.drive.tick());
@@ -379,9 +569,15 @@ impl ToneSaturation {
         }
         self.controls.mix = self.mix.tick() / 100.0;
         if !self.stage_two_drive.is_settled() {
-            self.controls.stage_two_gain = db_to_gain(self.stage_two_drive.tick());
+            self.stage_two_drive.tick();
+            self.stage_two_stale = true;
         }
         self.controls.stage_two_blend = self.stages.tick();
+        // Stage two reads its gain only while its blend is above 0.
+        if self.stage_two_stale && self.controls.stage_two_blend > 0.0 {
+            self.controls.stage_two_gain = db_to_gain(self.stage_two_drive.value());
+            self.stage_two_stale = false;
+        }
         self.controls
     }
 
@@ -410,6 +606,16 @@ impl Kernel for ToneSaturation {
         let rate = config.rate();
         let bass_k = (PI * 200.0 / f64::from(rate.hz())).tan();
         let treble_k = (PI * 4000.0 / f64::from(rate.hz())).tan();
+        let controls = FrameControls {
+            drive_gain: 1.0,
+            bass: shelf_coefficients(ShelfKind::Low, 0.0, bass_k),
+            treble: shelf_coefficients(ShelfKind::High, 0.0, treble_k),
+            output_gain: 1.0,
+            mix: 1.0,
+            stage_two_gain: db_to_gain(6.0),
+            stage_two_blend: 0.0,
+            stage_two_curve: StageTwoCurve::new(rate),
+        };
         Self {
             channels: std::array::from_fn(|_| ChannelState::default()),
             channel_count: config.width().channels(),
@@ -422,16 +628,9 @@ impl Kernel for ToneSaturation {
             mix: Smoother::new(100.0, rate, PARAM_RAMP_MS),
             stages: Smoother::new(0.0, rate, PARAM_RAMP_MS),
             stage_two_drive: Smoother::new(6.0, rate, PARAM_RAMP_MS),
-            controls: FrameControls {
-                drive_gain: 1.0,
-                bass: shelf_coefficients(ShelfKind::Low, 0.0, bass_k),
-                treble: shelf_coefficients(ShelfKind::High, 0.0, treble_k),
-                output_gain: 1.0,
-                mix: 1.0,
-                stage_two_gain: db_to_gain(6.0),
-                stage_two_blend: 0.0,
-                stage_two_curve: StageTwoCurve::new(rate),
-            },
+            controls,
+            stage_two_stale: false,
+            ramp: [controls; CHUNK],
         }
     }
 
@@ -449,13 +648,21 @@ impl Kernel for ToneSaturation {
     }
 
     fn process(&mut self, channels: &mut [&mut [f32]]) {
-        for frame in 0..channels[0].len() {
-            let controls = self.next_controls();
-            for (state, samples) in self.channels[..self.channel_count]
-                .iter_mut()
-                .zip(channels.iter_mut())
-            {
-                samples[frame] = state.process(samples[frame], controls);
+        let count = channels.len().min(self.channel_count);
+        let channels = &mut channels[..count];
+        let frames = channels.first().map_or(0, |channel| channel.len());
+        for start in (0..frames).step_by(CHUNK) {
+            let range = start..frames.min(start + CHUNK);
+            if self.is_settled() {
+                // A settled frame changes nothing, so one serves the chunk.
+                let controls = self.next_controls();
+                process_channels(&mut self.channels, channels, range, |_| controls);
+            } else {
+                for frame in 0..range.len() {
+                    self.ramp[frame] = self.next_controls();
+                }
+                let ramp = &self.ramp;
+                process_channels(&mut self.channels, channels, range, |frame| ramp[frame]);
             }
         }
     }
@@ -472,6 +679,7 @@ impl Kernel for ToneSaturation {
         self.stages.jump(self.stages.target());
         self.stage_two_drive.jump(self.stage_two_drive.target());
         self.controls = self.settled_controls();
+        self.stage_two_stale = false;
     }
 }
 
@@ -824,9 +1032,9 @@ mod tests {
                         state
                             .toned
                             .iter()
-                            .chain(&state.even_history)
-                            .chain(&state.odd_history)
-                            .chain(&state.dry_history)
+                            .chain(&state.even)
+                            .chain(&state.odd)
+                            .chain(&state.dry)
                             .chain([
                                 &state.bass.memory,
                                 &state.treble.memory,

@@ -31,7 +31,7 @@ use super::rack::{Rack, RackStats};
 use super::signals::{Reads, Signals};
 use super::state::{
     Compensation, Cue, CueDelay, CueSource, External, Insert, KeyFeed, Listen, Monitor, Source,
-    StripState, Taps, linked_gain, pan_into, polarity, rising, stage_gain,
+    StripState, Taps, gain_chunks, linked_gain, pan_into, polarity, rising, stage_gain,
 };
 use super::{FxCells, Layout, Meters, ParamSlot, PlanConfig, PlanId, Planar};
 
@@ -1421,13 +1421,18 @@ impl Plan {
                         if (fade.settled()).is_none_or(|gain| gain.to_bits() != 1.0_f32.to_bits()) {
                             let sides =
                                 plan.first..plan.first + plan.channels.min(cue.bus.channels());
-                            for frame in 0..output.frames() {
-                                let gain = fade.next_gain();
-                                for side in sides.clone() {
-                                    let sample = &mut output.channel_mut(side)[frame];
-                                    *sample = lambda_dsp::flush_subnormal(*sample * gain);
-                                }
-                            }
+                            gain_chunks(
+                                output.frames(),
+                                |gains| fade.next_gains(gains),
+                                |frames, gains| {
+                                    for side in sides.clone() {
+                                        let samples = &mut output.channel_mut(side)[frames.clone()];
+                                        for (sample, gain) in samples.iter_mut().zip(gains) {
+                                            *sample = lambda_dsp::flush_subnormal(*sample * gain);
+                                        }
+                                    }
+                                },
+                            );
                         }
                     }
                     _ => copy_out(&mut output, plan, &state.borrow().scratch),
@@ -1719,7 +1724,9 @@ impl Plan {
         // unity (`F(x * 1) == x`) changes nothing.
         match state.fader.settled() {
             Some(gain) if gain.to_bits() == 1.0_f32.to_bits() => {}
-            settled => stage_gain(&mut taps.post, settled, || state.fader.next_gain()),
+            settled => stage_gain(&mut taps.post, settled, |gains| {
+                state.fader.next_gains(gains);
+            }),
         }
         pan_into(&mut state.pan, &taps.post, &mut taps.panned);
         self.tap(index, MeterTap::PostFader, taps.output(), analysing);
@@ -1802,7 +1809,7 @@ impl Plan {
             idle.process(self.strips[index].taps.borrow().output(), scratch, |_| {});
             if idle_gate.settled() != Some(0.0) {
                 if idle_gate.settled() != Some(1.0) {
-                    linked_gain(scratch, || idle_gate.next_gain());
+                    linked_gain(scratch, |gains| idle_gate.next_gains(gains));
                 }
                 for (to, from) in bus.iter_mut().zip(scratch.iter()) {
                     to.copy_from_slice(from);
@@ -1836,7 +1843,7 @@ impl Plan {
         match normal.settled() {
             Some(gain) if gain.to_bits() == 1.0_f32.to_bits() => {}
             Some(gain) if gain.to_bits() == 0.0_f32.to_bits() => bus.fill(0.0),
-            _ => linked_gain(bus, || normal.next_gain()),
+            _ => linked_gain(bus, |gains| normal.next_gains(gains)),
         }
         listen.set_muted(running.is_none() || running != wanted);
         if running.is_none() {
@@ -1850,12 +1857,18 @@ impl Plan {
                     sum_into(from, 1.0, to);
                 }
             } else {
-                for frame in 0..frames {
-                    let gain = listen.next_gain();
-                    for (to, from) in bus.iter_mut().zip(key.iter()) {
-                        to[frame] += lambda_dsp::flush_subnormal(from[frame] * gain);
-                    }
-                }
+                gain_chunks(
+                    frames,
+                    |gains| listen.next_gains(gains),
+                    |frames, gains| {
+                        for (to, from) in bus.iter_mut().zip(key.iter()) {
+                            let samples = to[frames.clone()].iter_mut().zip(&from[frames.clone()]);
+                            for ((to, from), gain) in samples.zip(gains) {
+                                *to += lambda_dsp::flush_subnormal(from * gain);
+                            }
+                        }
+                    },
+                );
             }
         }
         own.set_quiet(listen.settled() == Some(0.0));
@@ -1863,7 +1876,7 @@ impl Plan {
             external.mix(&self.input.borrow(), first, scratch, bus);
         }
         monitor.mono(bus);
-        stage_gain(bus, level.settled(), || level.next_gain());
+        stage_gain(bus, level.settled(), |gains| level.next_gains(gains));
         monitor.dim(bus);
         self.meters.cue(id, peaks(bus));
         if id == CueId::A {
@@ -1914,7 +1927,7 @@ impl Plan {
                 }
             }
             if (fade.settled()).is_none_or(|gain| gain.to_bits() != 1.0_f32.to_bits()) {
-                linked_gain(scratch, || fade.next_gain());
+                linked_gain(scratch, |gains| fade.next_gains(gains));
             }
             for (destination, delay) in scratch.iter_mut().zip(delays.iter_mut()) {
                 delay.process(destination);

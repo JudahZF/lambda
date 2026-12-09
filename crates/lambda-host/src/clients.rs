@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use lambda_engine::control::{ClientId, Outgoing};
 use lambda_protocol::{ClientMessage, ClientsRequest, EngineMessage, Failure, Response};
+use tokio::sync::Notify;
 
 use crate::server::PairingState;
 
@@ -42,10 +43,23 @@ enum Queue {
     Bounded(SyncSender<EngineMessage>),
 }
 
+/// Wakes the client's [`ClientHandle::ready`] when it is dropped.
+#[derive(Debug)]
+struct WakeOnDrop(Arc<Notify>);
+
+impl Drop for WakeOnDrop {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
 #[derive(Debug)]
 struct Outbox {
     queue: Queue,
     connected: Arc<AtomicBool>,
+    /// Declared after `queue`: fields drop in order, so a reader that this
+    /// wakes finds the queue closed.
+    wake: WakeOnDrop,
 }
 
 impl Outbox {
@@ -53,7 +67,9 @@ impl Outbox {
         match &self.queue {
             Queue::Unbounded(sender) => sender.send(message).map_err(|_| Disconnected),
             Queue::Bounded(sender) => sender.try_send(message).map_err(|_| Disconnected),
-        }
+        }?;
+        self.wake.0.notify_one();
+        Ok(())
     }
 }
 
@@ -92,9 +108,11 @@ impl Hub {
     fn attach_queue(&self, queue: Queue, from_engine: Receiver<EngineMessage>) -> ClientHandle {
         let id = ClientId(self.next.fetch_add(1, Ordering::Relaxed));
         let connected = Arc::new(AtomicBool::new(true));
+        let wake = Arc::new(Notify::new());
         let to_client = Outbox {
             queue,
             connected: Arc::clone(&connected),
+            wake: WakeOnDrop(Arc::clone(&wake)),
         };
         // If the loop has stopped, the handle reports `Disconnected` on use.
         let _ = self.attach.send((id, to_client));
@@ -103,6 +121,7 @@ impl Hub {
             inbound: self.inbound.clone(),
             from_engine,
             connected,
+            wake,
         }
     }
 }
@@ -114,6 +133,7 @@ pub struct ClientHandle {
     inbound: Sender<Inbound>,
     from_engine: Receiver<EngineMessage>,
     connected: Arc<AtomicBool>,
+    wake: Arc<Notify>,
 }
 
 impl ClientHandle {
@@ -150,6 +170,17 @@ impl ClientHandle {
             Err(TryRecvError::Empty) => Ok(None),
             Err(TryRecvError::Disconnected) => Err(Disconnected),
         }
+    }
+
+    /// A future that ends when [`Self::try_recv`] may have something: the
+    /// engine sent a message, or the client was detached, or the control
+    /// loop stopped. A wake can find nothing new. One wake can stand for
+    /// many messages, so the reader takes what is there before it waits
+    /// again. The future does not borrow the handle, so a task can hold it
+    /// across an `.await`.
+    pub fn ready(&self) -> impl Future<Output = ()> + Send + 'static {
+        let wake = Arc::clone(&self.wake);
+        async move { wake.notified().await }
     }
 
     /// Waits up to `timeout` for the next message from the engine.
@@ -340,5 +371,35 @@ mod tests {
         assert_eq!(fast.try_recv(), Ok(Some(message)));
         assert!(matches!(inbox.drain().as_slice(), [Inbound::Detached(id)] if *id == slow.id()));
         assert_eq!(inbox.clients().collect::<Vec<_>>(), vec![fast.id()]);
+    }
+
+    /// The WebSocket bridge waits on `ready`, not on a timer, so each change
+    /// that `try_recv` can see must wake it: a message, the detach of a full
+    /// queue, and the end of the control loop.
+    #[test]
+    fn ready_wakes_on_a_message_a_detach_and_a_stop() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let woken = |client: &ClientHandle| {
+            let ready = client.ready();
+            runtime
+                .block_on(async { tokio::time::timeout(Duration::from_secs(5), ready).await })
+                .is_ok()
+        };
+        let (hub, mut inbox) = Inbox::new();
+        let slow = hub.attach_bounded(std::num::NonZeroUsize::MIN);
+        let other = hub.attach();
+        let message = EngineMessage::Pong;
+        inbox.send(slow.id(), message.clone());
+        assert!(woken(&slow));
+        // The queue stays full, so the next message detaches the client.
+        inbox.send(slow.id(), message);
+        assert!(woken(&slow));
+        assert_eq!(slow.try_recv(), Err(Disconnected));
+        drop(inbox);
+        assert!(woken(&other));
+        assert_eq!(other.try_recv(), Err(Disconnected));
     }
 }

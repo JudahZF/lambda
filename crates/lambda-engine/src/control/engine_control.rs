@@ -1,5 +1,6 @@
 //! The engine control state and its request handling.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -31,7 +32,7 @@ use super::{ClientId, METER_INTERVAL, Origin, Outgoing, Restart, TELEMETRY_INTER
 use crate::cost::{self, Admission, BUS_PROFILES, CostModel, Policy};
 use crate::engine::{EngineConfig, FxKinds};
 use crate::plan::{
-    IoChannels, Layout, METER_TAPS, MeterSource, ParamRecord, Plan, PlanConfig, PlanId,
+    IoChannels, Layout, METER_TAPS, MeterSource, ParamRecord, ParamSlot, Plan, PlanConfig, PlanId,
     SPECTRUM_TAPS,
 };
 use crate::rack::RackConfig;
@@ -270,6 +271,9 @@ pub struct EngineControl {
     limits: Limits,
     ramps: Ramps,
     waiting: Vec<ParamRecord>,
+    /// The index in `waiting` of the record of each plan slot: a slot has
+    /// one record, so a burst of sets finds it without a search.
+    waiting_at: HashMap<(PlanId, ParamSlot), usize>,
     /// Input gain records that wait to go to the lead.
     gains: input_gains::InputGains,
     /// The ends of the recall ramps that run, each at its time. An engine
@@ -420,6 +424,7 @@ impl EngineControl {
             limits: Limits::default(),
             ramps: Ramps::default(),
             waiting: Vec::new(),
+            waiting_at: HashMap::new(),
             gains: input_gains::InputGains::default(),
             recall_ends: Vec::new(),
             recall_changed: false,
@@ -1325,7 +1330,7 @@ impl EngineControl {
             }
         }
         let mut candidate = self.show.clone();
-        if let Err(error) = candidate.apply(&edits) {
+        if let Err(error) = candidate.apply_in_place(&edits) {
             return self.invalid(error);
         }
         if edits.iter().any(|edit| matches!(edit, Edit::PutScene(_)))
@@ -1512,6 +1517,7 @@ impl EngineControl {
         self.admission = admission;
         self.unadmitted = None;
         self.waiting.clear();
+        self.waiting_at.clear();
         // The audio side runs the current revision until this plan
         // installs: also for a recompile, which commits no revision.
         self.plan_revisions.push_back((plan.id(), self.revision));
@@ -1914,14 +1920,12 @@ impl EngineControl {
             slot,
             value,
         };
-        if let Some(old) = self
-            .waiting
-            .iter_mut()
-            .find(|old| old.plan == record.plan && old.slot == record.slot)
-        {
-            *old = record;
-        } else {
-            self.waiting.push(record);
+        match self.waiting_at.entry((record.plan, record.slot)) {
+            Entry::Occupied(at) => self.waiting[*at.get()] = record,
+            Entry::Vacant(at) => {
+                at.insert(self.waiting.len());
+                self.waiting.push(record);
+            }
         }
     }
 
@@ -1941,6 +1945,10 @@ impl EngineControl {
             unsent.iter().any(|plan| plan.id() == record.plan)
                 || self.link.send_param(*record).is_err()
         });
+        self.waiting_at.clear();
+        (self.waiting_at).extend(
+            (self.waiting.iter().enumerate()).map(|(at, record)| ((record.plan, record.slot), at)),
+        );
     }
 
     fn plugin_request(

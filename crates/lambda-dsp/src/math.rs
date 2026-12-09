@@ -53,32 +53,28 @@ const LOG2: [f32; 5] = [
 /// becomes the exponent bits. `fast_exp2(0.0)` is exactly 1.0 and the
 /// result does not fall as `x` rises. `x ≥ 128` gives infinity; `x < -126`
 /// (below the smallest normal `f32`) gives 0.0; NaN gives NaN.
+///
+/// The edge cases are selects at the end, not early returns: a loop of
+/// this function then has no branch, and vectorizes.
 #[inline]
 pub fn fast_exp2(x: f32) -> f32 {
-    if x >= 128.0 {
-        return f32::INFINITY;
-    }
-    if x < -126.0 {
-        return 0.0;
-    }
-    if x.is_nan() {
-        return x;
-    }
+    let inside = (-126.0..128.0).contains(&x);
+    let y = if inside { x } else { 0.0 };
     #[allow(
         clippy::cast_possible_truncation,
-        reason = "x is in -126..128, so the integer part fits an i32"
+        reason = "y is in -126..128, so the integer part fits an i32"
     )]
-    let truncated = x as i32;
+    let truncated = y as i32;
     #[allow(
         clippy::cast_precision_loss,
         reason = "the integer part is in -127..=127, exact in f32"
     )]
-    let floor = truncated - i32::from(truncated as f32 > x);
+    let floor = truncated - i32::from(truncated as f32 > y);
     #[allow(
         clippy::cast_precision_loss,
         reason = "the integer part is in -127..=127, exact in f32"
     )]
-    let f = x - floor as f32;
+    let f = y - floor as f32;
     let [c1, c2, c3, c4, c5] = EXP2;
     let p = 1.0 + f * (c1 + f * (c2 + f * (c3 + f * (c4 + f * c5))));
     #[allow(
@@ -86,7 +82,15 @@ pub fn fast_exp2(x: f32) -> f32 {
         reason = "floor + 127 is in 1..=254, a normal biased exponent"
     )]
     let scale = f32::from_bits(((floor + 127) as u32) << 23);
-    p * scale
+    if inside {
+        p * scale
+    } else if x >= 128.0 {
+        f32::INFINITY
+    } else if x < -126.0 {
+        0.0
+    } else {
+        x
+    }
 }
 
 /// `log2(x)` from the exponent bits and a degree-5 polynomial. No libm

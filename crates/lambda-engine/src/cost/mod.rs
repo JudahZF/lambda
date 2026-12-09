@@ -56,6 +56,11 @@ pub enum Op {
     /// ramp and compensation delay. Also bounds output compensation. The
     /// width is the source's.
     Source(Width),
+    /// One source summed into a mono bus: as [`Op::Source`], with the send
+    /// gain and no pan, which is most of the price of a moving mono source.
+    /// A table with no entry for it prices it as [`Op::Source`], which
+    /// bounds it.
+    MonoSource(Width),
     /// One I/O channel copied in (patch input) or out (output patch).
     IoChannel,
     /// The signal generator: one block of its costliest kind, with its

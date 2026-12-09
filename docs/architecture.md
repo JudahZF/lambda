@@ -785,6 +785,24 @@ call. They match Tunnel `docs/architecture.md` section 10.
   caps only. When the clock opens, admission checks the measured budget; a
   stored show that does not fit plays silence and the host reports its
   reasons.
+- The price of an op is that of its costliest block: every ramp of the op
+  moves on every frame, because a scene recall can move every control of
+  a show at once. So the moving paths of the base strip run in blocks, as
+  the settled paths do (`lambda-dsp/src/base.rs`): a ramp gives the values
+  of up to 64 frames in one loop (a frame's value depends only on its place
+  in the ramp), a tap crossfade of a delay reads both taps for those frames
+  and blends them as slices, and a send takes its gain and pan gains from
+  such buffers. Each has the bits of its frame-by-frame rule, which stays
+  in the code as the reference of the tests. The constant-power pan law of
+  a block comes from a polynomial that proves, for each value, that it
+  rounds to the `f32` that libm's `cos` and `sin` give (`pan_law.rs`); about
+  one position in a million does not pass the proof and takes libm. A
+  source into a mono bus has its own op (`Op::MonoSource`): it has no pan,
+  which is most of the price of a moving mono source into a stereo bus. A
+  table without that op prices it as `Op::Source`. The calibration runs
+  each delay ring of a workload once before it measures: the first write
+  to a page of new memory is a page fault, not the cost of the delay. The
+  table format is 11.
 
 ### 5.1 Plug-in racks
 
@@ -1067,7 +1085,8 @@ are atomics in the plan; the control thread reads them about every 33 ms
 `Subscribe` asks for. A plan swap starts new cells.
 
 - **Always on**: the strip meters (one peak per channel: up to 12 on a
-  surround bus), the gain reduction of each insert and the cue meter (in
+  surround bus), the gain reduction of each insert whose kind reports one
+  (`FxKind::reports_gain_reduction`; not a plug-in) and the cue meter (in
   the cue task, after the cue level).
 - **FX detail meters** (`Subscribe::fx`, `FxMeters`): the sample peaks
   before and after an insert, and the kernel's meter values
@@ -2033,6 +2052,16 @@ Tests never touch the user's audio server, MIDI devices or network:
   renders. A kernel change must regenerate them. The bytes are exact only on
   x86_64 Linux, so the byte comparison runs only there; the check of the
   traces against their declared measurements runs on every platform.
+- `cargo bench -p lambda-engine --bench dsp` is the speed tool, not a test
+  (`crates/lambda-engine/benches/dsp.rs`). `-- kernels` times every kernel,
+  settled and with every parameter moving; `-- show` times a 52-channel
+  show; `-- calibrate` prints the admission table of this machine and what
+  admission makes of that show. `-- fingerprint` hashes every output bit of
+  every kernel and of the show over seeded random parameters, moves, block
+  sizes and signals: a change that must not alter the audio prints the same
+  lines before and after it. The hashes hold for one machine and libm, so
+  they are not stored. The vectors cover the specified points; the
+  fingerprint covers the rest of the parameter space.
 - The plug-in tests (`lambda-host` `plugins_jack`) run real workers on a
   private JACK server, with the test plug-ins that the `plugins` dev shell
   builds from source: ZamComp (zam-plugins), and Lambda Test FX
@@ -2129,7 +2158,10 @@ hold one `ClientHandle`. The control loop owns the `Inbox`.
 
 - A local handle has an unbounded queue. A WebSocket session has a bounded
   backlog of 128 messages; when it fills, the hub detaches the client and
-  the control thread does not block.
+  the control thread does not block. The hub wakes the session's bridge
+  (`ClientHandle::ready`) when it queues a message or detaches the client;
+  the bridge sends what waits, up to 64 messages, with one flush. No
+  session polls on a timer.
 - The loop answers each request, then sends the ordered `out` list. It calls
   `EngineControl::tick` every 5 ms (`host::TICK`) and checks the session
   every second (`CHECK_INTERVAL`). Each pass adds one to
@@ -4530,6 +4562,48 @@ a unit file and a README; it needs the glibc version that the README names.
 
 ## 10. Recorded plan choices and deferred work
 
+- Speed of the DSP path (9 December 2026). No output bit changed: every
+  kernel, the preamp model and a 52-channel show give the hashes of the
+  code before (`cargo bench -p lambda-engine --bench dsp -- fingerprint`,
+  section 7), and the reference vectors are the same files. What changed
+  is the order of independent work, not the arithmetic of a sample:
+  - **Chains side by side.** A kernel was bound by the length of one
+    recurrence, not by the work. Series filter sections now run with a
+    skew of frames between them (`fx/eq.rs`, `run_series`), stereo sides
+    and parallel bands and voices run as lanes of one loop, and FIR sums
+    run several frames at a time, each in its own order of additions.
+  - **Rare checks off the chain.** A subnormal flush on a recurrence is a
+    branch that the predictor learns, with the flush out of line, where a
+    select put its compare on the chain.
+  - **Settled work once.** While no parameter moves, a chunk of 64 frames
+    takes one set of controls, and coefficient designs and libm calls run
+    only when an input of theirs changes its bits. `floor`, `round` and
+    `fract` are libm calls on the x86-64 baseline; the hot paths use casts
+    where the value range makes them equal.
+  - **Stages over a chunk.** Paths with no feedback (key, curve, gain,
+    oversampling FIRs, wave shapers) run as their own loops over a chunk,
+    so they vectorize; `fast_exp2` has selects in place of early returns
+    for the same reason.
+  - **The mix path and admission**: section 5, "The price of an op".
+  - **Edits.** `Show::lookup` finds objects by ID through maps built once;
+    validation, scene capture and recall and the parameter slot table of a
+    layout use it, where each lookup searched a list.
+  Left as they are, each for a reason: the limiter and the transient
+  shaper (no bit-identical form was faster); the designs of a moving EQ
+  band, de-esser and reverb (libm calls whose arguments change on every
+  frame); a bypassed insert still runs its kernel (section 5); the plan
+  build still makes the state of every strip, also of a strip that
+  carries (`Plan::install` needs it when the plan before is not the one
+  it was built against). `fx/multiband.rs` holds lane forms of
+  `FilterState::tick`, `PeakDetector::tick` and `fast_log2`: a change to
+  one of those must change its lane form, and the fingerprint shows a
+  difference. The process does not lock its memory (`mlockall` needs FFI,
+  so it belongs in `quanta-audio-io`): a DSP worker takes a page fault on
+  the first write to a page of a new delay ring or kernel after a plan
+  change, and the calibration leaves such faults out of its prices. The
+  build targets the x86-64 baseline; `-C target-cpu=x86-64-v3` gives the
+  same bits and about 15% less time on a large show, and is a product
+  decision about the oldest CPU.
 - Bus formats (14 November 2026, the faults and console features plan, E1;
   decisions 7, 8 and 9). A bus has a format; channels and FX kernels stay
   mono or stereo. The format encodes as the channel count in the bus's old

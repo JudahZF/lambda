@@ -18,7 +18,7 @@ use crate::cue::{CueBus, CueId};
 use crate::error::ModelError;
 use crate::fx::PluginParamId;
 use crate::id::{AutomixGroupId, BusId, ChannelId, DcaId, FxId, MuteGroupId, StripRef};
-use crate::show::Show;
+use crate::show::{Objects, Show};
 use crate::signals::{GeneratorParam, TalkbackParam};
 use crate::strip::{BusSend, Position, Solo, SourceSide, Tap};
 
@@ -726,6 +726,32 @@ pub fn send_param(send: &BusSend, param: SendParam) -> (ParamValue, ValueSpec) {
     }
 }
 
+/// The values of the FX instance `instance` (ID `fx`) after its bypass, as
+/// [`Show::param`] gives them: its catalogue parameters, then the plug-in
+/// values that the show holds.
+fn instance_values(
+    fx: FxId,
+    instance: &crate::fx::FxInstance,
+) -> impl Iterator<Item = StripValue> + '_ {
+    let catalogue = instance.kind.params().iter().map(move |desc| {
+        let value = (
+            ParamValue::Number(instance.params.value(desc)),
+            ValueSpec::fx(desc),
+        );
+        (ParamRef::Fx(fx, desc.id), Ok(value))
+    });
+    let plugin = (instance.plugin.iter()).flat_map(move |plugin| {
+        plugin.values.0.iter().map(move |(id, value)| {
+            let value = (
+                ParamValue::Number(*value),
+                ValueSpec::number(range::NORMALIZED),
+            );
+            (ParamRef::Plugin(fx, *id), Ok(value))
+        })
+    });
+    catalogue.chain(plugin)
+}
+
 /// The position parameters of a channel, in order.
 pub const POSITION_PARAMS: [ChannelParam; 5] = [
     ChannelParam::Azimuth,
@@ -795,6 +821,9 @@ pub struct ParamSet {
     pub ramp: Option<Ramp>,
 }
 
+/// One parameter of a strip and what [`Show::param`] gives for it.
+pub(crate) type StripValue = (ParamRef, Result<(ParamValue, ValueSpec), ModelError>);
+
 /// A mutable place that holds one value.
 enum Slot<'a> {
     Number(&'a mut f32),
@@ -821,14 +850,23 @@ impl Show {
     /// [`ModelError::NotFound`] when the object does not exist, and
     /// [`ModelError::NoSuchParam`] when the object has no such parameter.
     pub fn param(&self, target: &ParamRef) -> Result<(ParamValue, ValueSpec), ModelError> {
+        self.param_in(self, target)
+    }
+
+    /// [`Show::param`], with the objects from `objects`.
+    pub(crate) fn param_in(
+        &self,
+        objects: &impl Objects,
+        target: &ParamRef,
+    ) -> Result<(ParamValue, ValueSpec), ModelError> {
         use ParamValue::{Number, Switch};
         let no_param = || ModelError::NoSuchParam(*target);
         Ok(match *target {
             ParamRef::Channel(id, param) => self
-                .channel_param(self.channel(id)?, param)
+                .channel_param(objects.channel(id)?, param)
                 .ok_or_else(no_param)?,
             ParamRef::Bus(id, param) => {
-                let bus = self.bus(id)?;
+                let bus = objects.bus(id)?;
                 match param {
                     BusParam::Mute => (Switch(bus.mute), ValueSpec::Switch),
                     BusParam::Fader => (Number(bus.fader_db), ValueSpec::number(range::FADER_DB)),
@@ -848,19 +886,19 @@ impl Show {
                 }
             }
             ParamRef::Send { from, to, param } => {
-                let send = self
+                let send = objects
                     .strip(from)?
                     .sends()
                     .iter()
                     .find(|send| send.bus == to)
                     .ok_or(ModelError::NoSuchSend { from, to })?;
-                if !send_params(self.bus(to)?.format).contains(&param) {
+                if !send_params(objects.bus(to)?.format).contains(&param) {
                     return Err(no_param());
                 }
                 send_param(send, param)
             }
             ParamRef::Fx(id, param) => {
-                let fx = self.fx(id)?;
+                let fx = objects.fx(id)?;
                 let desc = fx
                     .kind
                     .params()
@@ -869,21 +907,21 @@ impl Show {
                     .ok_or_else(no_param)?;
                 (Number(fx.params.value(desc)), ValueSpec::fx(desc))
             }
-            ParamRef::FxBypass(id) => (Switch(self.fx(id)?.bypass), ValueSpec::Switch),
+            ParamRef::FxBypass(id) => (Switch(objects.fx(id)?.bypass), ValueSpec::Switch),
             ParamRef::Preamp(id, param) => {
-                let channel = self.channel(id)?;
+                let channel = objects.channel(id)?;
                 let desc = (crate::PREAMP_PARAMS.iter())
                     .find(|desc| desc.id == param)
                     .ok_or_else(no_param)?;
                 (Number(channel.preamp.value(desc)), ValueSpec::fx(desc))
             }
             ParamRef::Plugin(id, param) => {
-                let plugin = self.fx(id)?.plugin.as_ref().ok_or_else(no_param)?;
+                let plugin = objects.fx(id)?.plugin.as_ref().ok_or_else(no_param)?;
                 let value = plugin.values.0.get(&param).copied().unwrap_or(0.0);
                 (Number(value), ValueSpec::number(range::NORMALIZED))
             }
             ParamRef::Solo(strip) | ParamRef::SoloB(strip) => {
-                self.strip(strip)?;
+                objects.strip(strip)?;
                 let cue = target.cue().unwrap_or_default();
                 (ParamValue::Solo(self.solo(cue, strip)), ValueSpec::Solo)
             }
@@ -907,11 +945,20 @@ impl Show {
     /// exist or the show does not know the value: a plug-in parameter that
     /// the instance's values do not hold.
     pub fn known_value(&self, target: &ParamRef) -> Option<ParamValue> {
+        self.known_value_in(self, target)
+    }
+
+    /// [`Show::known_value`], with the objects from `objects`.
+    pub(crate) fn known_value_in(
+        &self,
+        objects: &impl Objects,
+        target: &ParamRef,
+    ) -> Option<ParamValue> {
         if let ParamRef::Plugin(fx, param) = *target {
-            let values = &self.fx(fx).ok()?.plugin.as_ref()?.values;
+            let values = &objects.fx(fx).ok()?.plugin.as_ref()?.values;
             return values.0.get(&param).map(|value| ParamValue::Number(*value));
         }
-        self.param(target).ok().map(|(value, _)| value)
+        self.param_in(objects, target).ok().map(|(value, _)| value)
     }
 
     /// The current value of a parameter of channel `ch` and the values
@@ -1027,12 +1074,26 @@ impl Show {
     /// Cue B. Empty if the
     /// strip does not exist.
     pub fn strip_params(&self, strip: StripRef) -> Vec<ParamRef> {
+        let values = self.strip_values(self, strip);
+        values.into_iter().map(|(target, _)| target).collect()
+    }
+
+    /// [`Show::strip_params`], each with what [`Show::param`] gives for it,
+    /// with the objects from `objects`. The walk holds each object, so it
+    /// finds no parameter by its ID: the IDs of an FX kind and of the
+    /// preamp are unique.
+    pub(crate) fn strip_values(&self, objects: &impl Objects, strip: StripRef) -> Vec<StripValue> {
+        use ParamValue::Number;
         let mut params = Vec::new();
-        let Ok(view) = self.strip(strip) else {
+        let Ok(view) = objects.strip(strip) else {
             return params;
         };
+        let found = |target: ParamRef| (target, self.param_in(objects, &target));
         match strip {
             StripRef::Channel(id) => {
+                let Ok(ch) = objects.channel(id) else {
+                    return params;
+                };
                 let mut base = vec![
                     ChannelParam::Source,
                     ChannelParam::Trim,
@@ -1051,17 +1112,21 @@ impl Show {
                     ChannelParam::Fader,
                     ChannelParam::Pan,
                 ]);
-                let ch = self.channel(id).ok();
-                if ch.is_some_and(|ch| self.has_position(ch)) {
+                if self.has_position(ch) {
                     base.extend(POSITION_PARAMS);
                 }
-                if ch.is_some_and(|ch| ch.object.is_some()) {
+                if ch.object.is_some() {
                     base.push(ChannelParam::Distance);
                 }
-                params.extend(base.into_iter().map(|p| ParamRef::Channel(id, p)));
-                params.extend(
-                    (crate::PREAMP_PARAMS.iter()).map(|desc| ParamRef::Preamp(id, desc.id)),
-                );
+                params.extend(base.into_iter().map(|param| {
+                    let target = ParamRef::Channel(id, param);
+                    let value = self.channel_param(ch, param);
+                    (target, value.ok_or(ModelError::NoSuchParam(target)))
+                }));
+                params.extend((crate::PREAMP_PARAMS.iter()).map(|desc| {
+                    let value = (Number(ch.preamp.value(desc)), ValueSpec::fx(desc));
+                    (ParamRef::Preamp(id, desc.id), Ok(value))
+                }));
                 if self.automix_of(id).is_some() {
                     params.extend(
                         [
@@ -1069,7 +1134,7 @@ impl Show {
                             AutomixMemberParam::Bypass,
                             AutomixMemberParam::Chair,
                         ]
-                        .map(|param| ParamRef::AutomixMember(id, param)),
+                        .map(|param| found(ParamRef::AutomixMember(id, param))),
                     );
                 }
             }
@@ -1088,33 +1153,34 @@ impl Show {
                 if format != BusFormat::Mono {
                     base.push(BusParam::FollowPan);
                 }
-                params.extend(base.into_iter().map(|p| ParamRef::Bus(id, p)));
+                params.extend(base.into_iter().map(|p| found(ParamRef::Bus(id, p))));
             }
         }
         for send in view.sends() {
-            let format = self.bus(send.bus).map_or(BusFormat::Mono, |bus| bus.format);
-            params.extend(send_params(format).into_iter().map(|param| ParamRef::Send {
-                from: strip,
-                to: send.bus,
-                param,
+            let bus = objects.bus(send.bus);
+            let format = bus.as_ref().map_or(BusFormat::Mono, |bus| bus.format);
+            // A second send to a bus has the values of the first, as in
+            // `Show::param`.
+            let first = (view.sends().iter())
+                .find(|other| other.bus == send.bus)
+                .unwrap_or(send);
+            params.extend(send_params(format).into_iter().map(|param| {
+                let target = ParamRef::Send {
+                    from: strip,
+                    to: send.bus,
+                    param,
+                };
+                let value = bus.as_ref().map(|_| send_param(first, param));
+                (target, value.map_err(Clone::clone))
             }));
         }
         for fx in view.inserts().iter().flatten() {
-            params.push(ParamRef::FxBypass(*fx));
-            if let Ok(instance) = self.fx(*fx) {
-                params.extend(
-                    instance
-                        .kind
-                        .params()
-                        .iter()
-                        .map(|desc| ParamRef::Fx(*fx, desc.id)),
-                );
-                if let Some(plugin) = &instance.plugin {
-                    params.extend(plugin.values.0.keys().map(|id| ParamRef::Plugin(*fx, *id)));
-                }
+            params.push(found(ParamRef::FxBypass(*fx)));
+            if let Ok(instance) = objects.fx(*fx) {
+                params.extend(instance_values(*fx, instance));
             }
         }
-        params.extend([ParamRef::Solo(strip), ParamRef::SoloB(strip)]);
+        params.extend([found(ParamRef::Solo(strip)), found(ParamRef::SoloB(strip))]);
         params
     }
 

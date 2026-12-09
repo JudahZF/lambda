@@ -1512,6 +1512,36 @@ fn a_text_over_its_limit_is_refused() {
     assert!(matches!(show.validate(), Err(ModelError::TextSize(_))));
 }
 
+/// The lookup for many parameters in a row, and the strip walk that
+/// validation, capture and the plan use, give what the show gives for one
+/// parameter: the same value, values, error and owner. Also on a show that
+/// does not validate: a second send to a bus, a send to no bus, an insert
+/// with no instance and an instance in two inserts.
+#[test]
+fn a_lookup_gives_what_the_show_gives() {
+    let mut broken = example_show();
+    let kick = broken.channels.iter_mut().find(|ch| ch.id == KICK).unwrap();
+    let mut second = BusSend::new(MAIN, Tap::PreFader);
+    second.level_db = -6.0;
+    kick.sends.push(second);
+    kick.sends
+        .push(BusSend::new(BusId::generate(), Tap::PostFader));
+    broken.fx.retain(|fx| fx.id != COMP);
+    let free = broken.buses[0].inserts.iter().position(Option::is_none);
+    broken.buses[0].inserts[free.unwrap()] = Some(HPF);
+    for show in [example_show(), broken] {
+        let lookup = show.lookup();
+        for strip in show.strips().map(lambda_model::Strip::strip_ref) {
+            for (target, found) in lookup.strip_values(strip) {
+                assert_eq!(found, show.param(&target), "{target:?}");
+                assert_eq!(lookup.param(&target), show.param(&target));
+                assert_eq!(lookup.known_value(&target), show.known_value(&target));
+                assert_eq!(lookup.owner(&target), show.owner(&target));
+            }
+        }
+    }
+}
+
 /// Architecture section 6, "Limits": the wide length bounds the encoded
 /// show after any parameter set that adds no key, also a set that widens a
 /// float (0.5 to 0.1) or fills a section that the document left out (the

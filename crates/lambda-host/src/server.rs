@@ -43,6 +43,9 @@ const MAX_PAIRING: usize = 2;
 const REMOTE_BACKLOG: std::num::NonZeroUsize = std::num::NonZeroUsize::new(128).unwrap();
 const MAX_SESSIONS: usize = 64;
 const MAX_TOKENS: usize = 4096;
+/// The most engine messages that a session sends in one flush, so that it
+/// also reads its socket during a long burst.
+const BATCH: usize = 64;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A random code for one pairing window.
@@ -940,14 +943,19 @@ async fn authenticate(
 /// a refused one gets its failure from the bridge and never reaches the
 /// engine. A change of the client's access, or its revocation, closes the
 /// session.
+///
+/// The hub wakes the bridge when it queues a message for the client. The
+/// bridge then sends the messages that wait, in order and up to [`BATCH`],
+/// and flushes them once.
 async fn bridge(
     mut socket: Socket,
     handle: crate::clients::ClientHandle,
     mut session: Session,
 ) -> Result<(), ServerError> {
-    let mut poll = tokio::time::interval(Duration::from_millis(2));
-    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // True when the last batch was full: more may wait without a new wake.
+    let mut full = false;
     loop {
+        let ready = handle.ready();
         tokio::select! {
             message = socket.next() => {
                 match message {
@@ -989,21 +997,28 @@ async fn bridge(
                 let _ = socket.close(None).await;
                 return Ok(());
             }
-            _ = poll.tick() => {
-                for _ in 0..64 {
+            () = async { if !full { ready.await } } => {
+                let mut sent = 0;
+                let mut refused = false;
+                while sent < BATCH && !refused {
                     let Some(message) = handle.try_recv().map_err(|_| ServerError::WorkerFailed)? else { break };
-                    let refused = matches!(message, EngineMessage::Refused(_));
+                    refused = matches!(message, EngineMessage::Refused(_));
                     let mut bytes = cbor::encode(&message);
                     // An answer that does not fit one message fails; the
                     // client stays connected.
                     if let EngineMessage::Response(id, _) = &message && bytes.len() > MAX_FRAME_BYTES {
                         bytes = cbor::encode(&EngineMessage::Response(*id, Box::new(lambda_protocol::Response::Failed(lambda_protocol::Failure::TooLarge))));
                     }
-                    wire::write_binary(&mut socket, bytes).await.map_err(|_| ServerError::WebSocket)?;
-                    if refused {
-                        let _ = socket.close(None).await;
-                        return Ok(());
-                    }
+                    wire::feed_binary(&mut socket, bytes).await.map_err(|_| ServerError::WebSocket)?;
+                    sent += 1;
+                }
+                full = sent == BATCH;
+                if sent > 0 {
+                    wire::flush(&mut socket).await.map_err(|_| ServerError::WebSocket)?;
+                }
+                if refused {
+                    let _ = socket.close(None).await;
+                    return Ok(());
                 }
             }
         }

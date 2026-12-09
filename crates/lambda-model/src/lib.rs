@@ -124,7 +124,7 @@ pub use scene_actions::{
     ActionTarget, MAX_OSC_ARGS, MAX_OSC_TARGETS, MidiSend, OscArg, OscTarget, SceneSend,
     action_target, needs_holder, scene_can_run,
 };
-pub use show::{ClockSource, FORMAT_VERSION, Format, Show};
+pub use show::{ClockSource, FORMAT_VERSION, Format, Lookup, Show};
 pub use signals::{Generator, GeneratorParam, Signal, Talkback, TalkbackParam};
 pub use softkey::{MAX_SOFT_KEYS, SoftKey, SoftKeyAction};
 pub use soundcheck::{KeptSource, Soundcheck, StartSource};
