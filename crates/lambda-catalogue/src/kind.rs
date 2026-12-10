@@ -1,12 +1,10 @@
-//! The FX catalogue: every FX kind and its fixed facts.
+//! Every FX kind and its fixed facts: wire codes, names, families, which
+//! kinds take a key or report gain reduction, and the Qubit baseline.
+//! [`FxKind::params`] and [`FxKind::meters`] are in `fx/mod.rs`.
 //!
-//! [`FxKind::params`] and [`FxKind::latency`] come from the kernel modules
-//! (see `fx/mod.rs`). This module owns the wire codes, names, families
-//! and the Qubit baseline.
-//!
-//! [`FxKind::Plugin`] has no kernel here: an engine hosts it (a VST3 rack).
-//! Its parameters belong to each instance, not to this catalogue, so its
-//! parameter list is empty and its kernel latency is zero.
+//! [`FxKind::Plugin`] has no kernel in `lambda-dsp`: an engine hosts it (a
+//! VST3 rack). Its parameters belong to each instance, not to this
+//! catalogue, so its parameter list is empty.
 
 use std::fmt;
 
@@ -37,8 +35,9 @@ pub enum FxKind {
     Reverb = 10,
     /// Delay.
     Delay = 11,
-    /// A hosted VST3 plug-in. It has no kernel in this crate, no catalogue
-    /// parameters and no fixed latency: the engine runs it in a rack.
+    /// A hosted VST3 plug-in. It has no kernel in `lambda-dsp`, no
+    /// catalogue parameters and no fixed latency: the engine runs it in a
+    /// rack.
     Plugin = 12,
     /// 31-band graphic EQ on ISO third-octave centres.
     GraphicEq = 13,
@@ -169,7 +168,7 @@ impl FxKind {
         Self::AmpCab,
     ];
 
-    /// Every kind with a kernel in this crate, in wire-code order: all
+    /// Every kind with a kernel in `lambda-dsp`, in wire-code order: all
     /// kinds but [`FxKind::Plugin`].
     pub const KERNELS: [Self; 30] = [
         Self::EqBand,
@@ -274,14 +273,14 @@ impl FxKind {
         }
     }
 
-    /// True if this crate has a kernel for the kind.
+    /// True if `lambda-dsp` has a kernel for the kind.
     pub const fn has_kernel(self) -> bool {
         !matches!(self, Self::Plugin)
     }
 
     /// True if the kind's kernel reports gain reduction for a meter: its
-    /// [`crate::Fx::gain_reduction_db`] can be above 0. False for kinds
-    /// that always report 0 and for [`FxKind::Plugin`].
+    /// gain reduction can be above 0. False for kinds that always report 0
+    /// and for [`FxKind::Plugin`].
     pub const fn reports_gain_reduction(self) -> bool {
         matches!(
             self,
@@ -299,7 +298,7 @@ impl FxKind {
     }
 
     /// True if the kind's detector can read a side-chain key
-    /// ([`crate::Kernel::process_keyed`]): the compressors, the gate, the
+    /// (`lambda_dsp::Kernel::process_keyed`): the compressors, the gate, the
     /// expanders, the de-esser, the dynamic EQ and the multiband
     /// compressor. Not the limiter or the transient shaper.
     pub const fn takes_key(self) -> bool {
@@ -359,7 +358,7 @@ impl TryFrom<u16> for FxKind {
 mod tests {
     use std::collections::HashSet;
 
-    use crate::{Kernel, ParamDesc, ParamKind, Taper, Unit, base::Base};
+    use crate::{ParamDesc, ParamKind, Taper, Unit, base};
 
     use super::*;
 
@@ -381,38 +380,6 @@ mod tests {
         assert_eq!(FxKind::try_from(0), Err(UnknownFxKind(0)));
     }
 
-    /// Every family has a kind and every kind one family; the families of
-    /// the curve views hold exactly the kinds that have their curve, and
-    /// only the plug-in kind is in the plug-in family.
-    #[test]
-    fn families_cover_every_kind() {
-        use crate::{Response, SampleRate, Transfer};
-        for family in FxFamily::ALL {
-            assert!(
-                FxKind::ALL.iter().any(|kind| kind.family() == family),
-                "{family:?} has no kind"
-            );
-        }
-        let rate = SampleRate::Hz48000;
-        for kind in FxKind::ALL {
-            let response = Response::new(kind, [], rate).is_some();
-            let bands = Transfer::new(kind, [], rate).map(|transfer| transfer.band_count());
-            let transfer = bands.is_some();
-            match kind.family() {
-                FxFamily::Eq | FxFamily::GraphicEq => assert!(response, "{kind:?}"),
-                FxFamily::Dynamics => {
-                    assert!(transfer || kind == FxKind::TransientShaper, "{kind:?}");
-                    assert!(kind.reports_gain_reduction(), "{kind:?}");
-                }
-                FxFamily::Multiband => assert!(bands > Some(1), "{kind:?}"),
-                FxFamily::Time | FxFamily::Modulation | FxFamily::Colour => {
-                    assert!(!response && !transfer, "{kind:?}");
-                }
-                FxFamily::Plugin => assert_eq!(kind, FxKind::Plugin),
-            }
-        }
-    }
-
     #[test]
     fn qubit_baseline_ends_at_tone_saturation() {
         let inside: Vec<FxKind> = FxKind::ALL
@@ -429,7 +396,7 @@ mod tests {
         let lists = FxKind::KERNELS
             .into_iter()
             .map(|kind| (kind.name(), kind.params()))
-            .chain([("base", Base::PARAMS)]);
+            .chain([("base", base::PARAMS)]);
         for (owner, params) in lists {
             assert!(!params.is_empty(), "{owner}: no parameters");
             let ids: HashSet<u16> = params.iter().map(|p| p.id.0).collect();
@@ -483,7 +450,7 @@ mod tests {
         let lists = FxKind::KERNELS
             .into_iter()
             .map(|kind| (kind.name(), kind.params()))
-            .chain([("base", Base::PARAMS)]);
+            .chain([("base", base::PARAMS)]);
         for (owner, params) in lists {
             let groups: HashSet<(u8, &str)> = params
                 .iter()

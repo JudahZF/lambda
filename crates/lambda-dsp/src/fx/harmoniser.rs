@@ -6,26 +6,19 @@
 //! a two-tap shifter on one shared mono delay line, with a delay, a level,
 //! a pan and a detune.
 
+use lambda_catalogue::fx::harmoniser::MAX_DELAY_MS;
+
 use crate::{
-    Kernel, KernelConfig, MeterDesc, MeterId, MeterRead, PARAM_RAMP_MS, ParamDesc, ParamId,
-    SampleRate, Smoother, Unit, base::pan_gains, db_to_gain,
+    Kernel, KernelConfig, MeterDesc, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother,
+    base::pan_gains, db_to_gain,
 };
 
 use super::pitch::{DelayLine, Shifter};
 use super::pitch_detect::{
-    DORIAN, MAJOR, MINOR, MIXOLYDIAN, PENTATONIC_MAJOR, PENTATONIC_MINOR, PitchDetector, ROOTS,
+    DORIAN, MAJOR, MINOR, MIXOLYDIAN, PENTATONIC_MAJOR, PENTATONIC_MINOR, PitchDetector,
     nearest_note, scale_step,
 };
 
-const MODES: &[&str] = &["AutoKey", "Fixed"];
-const SCALES: &[&str] = &[
-    "Major",
-    "Minor",
-    "Pent. major",
-    "Pent. minor",
-    "Dorian",
-    "Mixolydian",
-];
 /// The pitch classes of each `scale` choice.
 const SCALE_NOTES: [&[i32]; 6] = [
     MAJOR,
@@ -37,53 +30,8 @@ const SCALE_NOTES: [&[i32]; 6] = [
 ];
 /// The tap sweep window, as in `PitchShift`.
 const WINDOW_MS: f64 = 30.0;
-/// The largest voice delay.
-const MAX_DELAY_MS: f32 = 100.0;
 /// `AutoKey` harmonises the root in octave 4 until the first voiced estimate.
 const FIRST_OCTAVE_NOTE: i32 = 60;
-
-macro_rules! voice_params {
-    ($(($n:literal, $interval:literal, $level:expr, $pan:literal, $delay:literal, $detune:literal)),+ $(,)?) => {
-        &[
-            ParamDesc::choice(1, "mode", "Mode", MODES, 0),
-            ParamDesc::choice(2, "root", "Root", ROOTS, 0),
-            ParamDesc::choice(3, "scale", "Scale", SCALES, 0),
-            ParamDesc::linear(4, "mix_percent", "Mix", Unit::Percent, 0.0, 100.0, 50.0),
-            $(
-                ParamDesc::linear(
-                    $n * 16 + 1,
-                    concat!("voice", $n, "_interval"),
-                    concat!("Voice ", $n, " interval"),
-                    Unit::Semitones, -12.0, 12.0, $interval,
-                ).in_group(concat!("Voice ", $n), $n).with_step(1.0),
-                ParamDesc::linear(
-                    $n * 16 + 2,
-                    concat!("voice", $n, "_level_db"),
-                    concat!("Voice ", $n, " level"),
-                    Unit::Db, f32::NEG_INFINITY, 0.0, $level,
-                ).in_group(concat!("Voice ", $n), $n),
-                ParamDesc::linear(
-                    $n * 16 + 3,
-                    concat!("voice", $n, "_pan_percent"),
-                    concat!("Voice ", $n, " pan"),
-                    Unit::Percent, -100.0, 100.0, $pan,
-                ).in_group(concat!("Voice ", $n), $n),
-                ParamDesc::linear(
-                    $n * 16 + 4,
-                    concat!("voice", $n, "_delay_ms"),
-                    concat!("Voice ", $n, " delay"),
-                    Unit::Ms, 0.0, MAX_DELAY_MS, $delay,
-                ).in_group(concat!("Voice ", $n), $n),
-                ParamDesc::linear(
-                    $n * 16 + 5,
-                    concat!("voice", $n, "_detune_cents"),
-                    concat!("Voice ", $n, " detune"),
-                    Unit::Cents, -25.0, 25.0, $detune,
-                ).in_group(concat!("Voice ", $n), $n),
-            )+
-        ]
-    };
-}
 
 /// One harmony voice.
 #[derive(Debug)]
@@ -162,21 +110,9 @@ impl Harmoniser {
 }
 
 impl Kernel for Harmoniser {
-    const PARAMS: &'static [ParamDesc] = voice_params![
-        (1, 2.0, -3.0, -50.0, 8.0, 4.0),
-        (2, -3.0, -3.0, 50.0, 14.0, -4.0),
-        (3, 4.0, f32::NEG_INFINITY, -85.0, 20.0, 7.0),
-        (4, 7.0, f32::NEG_INFINITY, 85.0, 26.0, -7.0),
-    ];
+    const PARAMS: &'static [ParamDesc] = lambda_catalogue::fx::harmoniser::HARMONISER_PARAMS;
 
-    const METERS: &'static [MeterDesc] = &[MeterDesc {
-        id: MeterId(1),
-        key: "detected_midi",
-        name: "Detected note",
-        unit: Unit::None,
-        read: MeterRead::Last,
-        group: None,
-    }];
+    const METERS: &'static [MeterDesc] = lambda_catalogue::fx::harmoniser::HARMONISER_METERS;
 
     fn latency(_rate: SampleRate) -> u32 {
         0

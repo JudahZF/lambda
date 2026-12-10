@@ -5,8 +5,8 @@ use super::dynamics::time_step;
 use crate::math::{fast_db_to_gain, fast_gain_to_db};
 use crate::true_peak::{DELAY, TAPS, interval_peak};
 use crate::{
-    Kernel, KernelConfig, MeterDesc, MeterId, MeterRead, PARAM_RAMP_MS, ParamDesc, ParamId,
-    SUBNORMAL_FLOOR, SampleRate, Smoother, Unit, db_to_gain, flush_subnormal, gain_to_db,
+    Kernel, KernelConfig, MeterDesc, PARAM_RAMP_MS, ParamDesc, ParamId, SUBNORMAL_FLOOR,
+    SampleRate, Smoother, db_to_gain, flush_subnormal, gain_to_db,
 };
 
 /// The fixed-point scale of the moving average: `e = 1` is `Q`.
@@ -28,8 +28,6 @@ const ALL_PHASES: [usize; 4] = [0, 1, 2, 3];
 const DETECTING: u8 = (1 << (DELAY + 1)) - 1;
 /// The mode bit of frame `n - D`: its true-peak gain guards it.
 const GUARDED: u8 = 1 << DELAY;
-/// The labels of the `detect` choice.
-const DETECT_LABELS: &[&str] = &["Sample", "True peak"];
 
 /// A linked look-ahead peak limiter with a fixed 1.5 ms look-ahead.
 ///
@@ -213,24 +211,9 @@ impl LimiterCurve {
 }
 
 impl Kernel for Limiter {
-    const PARAMS: &'static [ParamDesc] = &[
-        ParamDesc::linear(1, "drive_db", "Drive", Unit::Db, 0.0, 24.0, 0.0),
-        ParamDesc::linear(2, "ceiling_db", "Ceiling", Unit::Db, -12.0, 0.0, -1.0),
-        ParamDesc::log(3, "release_ms", "Release", Unit::Ms, 10.0, 1_000.0, 100.0),
-        ParamDesc::choice(4, "detect", "Detect", DETECT_LABELS, 0),
-    ];
+    const PARAMS: &'static [ParamDesc] = lambda_catalogue::fx::limiter::LIMITER_PARAMS;
 
-    const METERS: &'static [MeterDesc] = &[
-        MeterDesc::DETECTOR,
-        MeterDesc {
-            id: MeterId(2),
-            key: "detected_peak_db",
-            name: "Detected peak",
-            unit: Unit::Db,
-            read: MeterRead::Max,
-            group: None,
-        },
-    ];
+    const METERS: &'static [MeterDesc] = lambda_catalogue::fx::limiter::LIMITER_METERS;
 
     /// 1.5 ms: 72 frames at 48 kHz, 144 at 96 kHz.
     fn latency(rate: SampleRate) -> u32 {

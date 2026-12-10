@@ -4,8 +4,7 @@ use super::one_pole;
 use crate::fx::Memo;
 use crate::math::fast_db_to_gain;
 use crate::{
-    Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, Unit,
-    flush_subnormal,
+    Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, flush_subnormal,
 };
 
 /// The attack time of the fast and the sustain followers, in ms.
@@ -68,21 +67,8 @@ pub struct TransientShaper {
 }
 
 impl Kernel for TransientShaper {
-    const PARAMS: &'static [ParamDesc] = &[
-        ParamDesc::linear(1, "attack_db", "Attack", Unit::Db, -24.0, 24.0, 0.0),
-        ParamDesc::linear(2, "sustain_db", "Sustain", Unit::Db, -24.0, 24.0, 0.0),
-        ParamDesc::log(
-            3,
-            "attack_time_ms",
-            "Attack time",
-            Unit::Ms,
-            1.0,
-            100.0,
-            15.0,
-        ),
-        ParamDesc::linear(4, "output_db", "Output", Unit::Db, -24.0, 12.0, 0.0),
-        ParamDesc::linear(5, "mix_percent", "Mix", Unit::Percent, 0.0, 100.0, 100.0),
-    ];
+    const PARAMS: &'static [ParamDesc] =
+        lambda_catalogue::fx::enhancer::transient::TRANSIENT_SHAPER_PARAMS;
 
     fn latency(_rate: SampleRate) -> u32 {
         0

@@ -6,7 +6,7 @@
 //! catalogue range; a test checks each row. A parameter that a row does
 //! not set has its catalogue default.
 
-use lambda_dsp::{FxKind, ParamId};
+use lambda_catalogue::{FxKind, ParamId};
 
 use super::{Preset, PresetBody, PresetFx, PresetId};
 use crate::fx::ParamValues;

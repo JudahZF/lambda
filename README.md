@@ -8,8 +8,7 @@ control protocol:
 
 This repository contains the PC engine, its host, the operator UI, the
 desktop app and the headless engine. The same UI controls any Lambda engine
-through the control protocol. The repository was spelled `lamda` until
-3 October 2026; its remote keeps that name until it is renamed.
+through the control protocol.
 
 ## Run
 
@@ -380,7 +379,7 @@ package and a Linux tarball:
 
 ```nix
 # flake.nix of the machine
-inputs.lambda.url = "git+ssh://git@origin.cursor.com/judahzf/lamda.git";
+inputs.lambda.url = "github:JudahZF/lambda";
 # In the NixOS configuration:
 imports = [ lambda.nixosModules.default ];
 services.lambda-engine = {
@@ -455,10 +454,18 @@ layout.
 With a Qubit engine, the UI runs on a separate device. The Qubit 2 target is
 Z7020 at 96 kHz with 128×128 network audio over Tunnel and no local audio
 I/O; AES67 devices connect through the Qubit IO role. Hardware figures are
-planning estimates. Hardware capacity and sizing stay in Qubit: the
-[Qubit execution and sizing plan](../qubit/plans/2026-09-24-qubit-2-mixer-plan.html)
- is the source, and
-`python3 plans/calculations/render_qubit_mixer_plan.py` in `../qubit`
-regenerates it. Do not keep another capacity table in Lambda. The PC engine
+planning estimates. Hardware capacity and sizing live in the Qubit
+repository; do not keep another capacity table in Lambda. The PC engine
 has no fixed capacity: it admits each show against the active device, its
 measured DSP cost and structural limits.
+
+## License
+
+- **Core engine, host, desktop app, headless engine, web UI, and NixOS
+  appliance module**: dual-licensed under **GNU AGPLv3** ([LICENSE](LICENSE))
+  or a **Commercial License** ([COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md)).
+- **Protocol, model, catalogue, client, preamp driver SDK, and specs**:
+  **MIT** ([LICENSE-MIT](LICENSE-MIT)).
+
+See [TRADEMARKS.md](TRADEMARKS.md) for trademark policy and
+[CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines.

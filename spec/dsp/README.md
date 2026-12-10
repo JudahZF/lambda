@@ -1,6 +1,6 @@
 # Lambda DSP specification
 
-Status: **draft**, 3 October 2026. Source of decisions: [the PC engine plan](../../plans/2026-10-03-lambda-pc-engine-plan.html), section 07.
+Status: **draft**, 3 October 2026.
 
 A DSP spec is the contract for one kernel. Two implementations follow it:
 
@@ -47,10 +47,10 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as in RFC 2119
 Each document has these sections, in this order. A document that covers several kernels repeats the sections for each kernel, or states once what they share.
 
 1. **Purpose.** What the kernel does, in one paragraph.
-2. **Parameters.** One table with the columns: ID, key, name, unit, min, max, default, taper, kind (continuous, toggle, or choice with its labels), smoothing. It MUST match the `PARAMS` list of the kernel type in `lambda-dsp`. Say how each parameter is smoothed (ramp time and domain) or that it is not. The units are dB, Hz, ms, ratio, %, semitones, cents, BPM, degrees and none. A kind with parts (bands, voices, stages, a key filter) names the group of each part below the table: a name and an index from 1, unique within the kind; band `n` is group `Band n`, index `n`. A parameter that moves in steps states its step; a parameter without a step takes any value in its range.
+2. **Parameters.** One table with the columns: ID, key, name, unit, min, max, default, taper, kind (continuous, toggle, or choice with its labels), smoothing. It MUST match the parameter list of the kind in `lambda-catalogue` (`FxKind::params`), which the kernel type in `lambda-dsp` uses. Say how each parameter is smoothed (ramp time and domain) or that it is not. The units are dB, Hz, ms, ratio, %, semitones, cents, BPM, degrees and none. A kind with parts (bands, voices, stages, a key filter) names the group of each part below the table: a name and an index from 1, unique within the kind; band `n` is group `Band n`, index `n`. A parameter that moves in steps states its step; a parameter without a step takes any value in its range.
 3. **Signal flow.** The order of operations from input to output, as a list or a diagram. Name the detector path and the gain path of dynamics kernels.
 4. **Equations.** The filter designs, static curves, ballistics and gain laws, with enough detail to implement them again: coefficient formulas, the domain of each value (linear or dB), and where state is flushed.
-5. **Meters.** Only for a kind with meter values beyond the gain reduction. One table with the columns: ID, key, name, unit, read, group. It MUST match the `METERS` list of the kernel type in `lambda-dsp`. Then what each value measures, in the terms of the equations.
+5. **Meters.** Only for a kind with meter values beyond the gain reduction. One table with the columns: ID, key, name, unit, read, group. It MUST match the meter list of the kind in `lambda-catalogue` (`FxKind::meters`), which the kernel type in `lambda-dsp` uses. Then what each value measures, in the terms of the equations.
 6. **Latency.** The latency in frames at 48 kHz and 96 kHz. It MUST be fixed for the kind and rate and MUST NOT depend on parameter values. `Plugin` has no kernel and no spec: an engine hosts it in a rack (`docs/architecture.md` section 5.1) and declares the rack's latency itself, one block plus the sum of the plug-ins' latency reserves. That latency is fixed while a show runs; a plug-in that reports more than its reserve falls back to dry audio.
 7. **Stereo behaviour.** For a stereo instance: independent channels or linked, and how they are linked (for example, the detector uses the larger of the two channel levels).
 8. **Reset and warm-up.** The state after `reset` and after creation, and how many frames the kernel needs before its output meets the tolerances.

@@ -1,7 +1,7 @@
 //! Starter shows: the content of a new show, and the Standard channel
 //! template.
 
-use lambda_dsp::{FxKind, Width};
+use lambda_catalogue::{FxKind, Width};
 use minicbor::{Decode, Encode};
 
 use crate::edit::{Edit, InsertSlot};

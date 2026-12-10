@@ -4,8 +4,8 @@ use std::f64::consts::{PI, SQRT_2};
 
 use crate::fx::eq::{Coefficients, Design, FilterState, tangent};
 use crate::{
-    Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, Unit,
-    db_to_gain, flush_subnormal,
+    Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, db_to_gain,
+    flush_subnormal,
 };
 
 /// The corner of the rumble high-passes on the band and the sub, in Hz.
@@ -136,29 +136,7 @@ pub struct BassEnhancer {
 }
 
 impl Kernel for BassEnhancer {
-    const PARAMS: &'static [ParamDesc] = &[
-        ParamDesc::log(1, "freq_hz", "Frequency", Unit::Hz, 30.0, 250.0, 100.0),
-        ParamDesc::linear(
-            2,
-            "sub_db",
-            "Sub",
-            Unit::Db,
-            f32::NEG_INFINITY,
-            12.0,
-            f32::NEG_INFINITY,
-        ),
-        ParamDesc::linear(
-            3,
-            "harmonics_db",
-            "Harmonics",
-            Unit::Db,
-            f32::NEG_INFINITY,
-            12.0,
-            f32::NEG_INFINITY,
-        ),
-        ParamDesc::linear(4, "dry_db", "Dry", Unit::Db, f32::NEG_INFINITY, 0.0, 0.0),
-        ParamDesc::linear(5, "output_db", "Output", Unit::Db, -24.0, 12.0, 0.0),
-    ];
+    const PARAMS: &'static [ParamDesc] = lambda_catalogue::fx::enhancer::bass::BASS_ENHANCER_PARAMS;
 
     fn latency(_rate: SampleRate) -> u32 {
         0

@@ -1,5 +1,5 @@
 # Superposition's plug-in helpers for the Lambda engine, built from the Superposition source
-# (product plan section 04: Lambda ships them, it does not copy them):
+# (Lambda ships them, it does not copy them):
 #
 #   $out/libexec/lambda/sp-plugin-worker, sp-plugin-scanner         native helpers
 #   $out/libexec/lambda/sp-ivshmem-server                           Linux: a VM port's server
@@ -41,7 +41,7 @@ let
     "sp-plugin-scanner"
   ];
   # The native build also has the window streamer on Linux, and the port server of the
-  # Windows plug-in VM (plans/2026-11-06-windows-plugin-vm.html).
+  # Windows plug-in VM.
   native = helpers ++ lib.optionals linux [
     "-p"
     "sp-window-streamer"

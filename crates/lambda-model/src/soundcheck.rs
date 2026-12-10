@@ -208,7 +208,7 @@ impl Show {
 
 #[cfg(test)]
 mod tests {
-    use lambda_dsp::{SampleRate, Width};
+    use lambda_catalogue::{SampleRate, Width};
 
     use super::*;
     use crate::control::MidiAction;

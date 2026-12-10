@@ -12,7 +12,7 @@ use lambda_dsp::base::{
     AlignmentDelay, GAIN_RAMP_MS, GainStage, MAX_BUS_DELAY_MS, MUTE_RAMP_MS, Mute, PeakMeter,
     StereoMode, delay_samples, sum_into,
 };
-use lambda_dsp::{BusFormat, MAX_BUS_CHANNELS, MAX_METERS, SampleRate, Width};
+use lambda_dsp::{BusFormat, FxLatency, MAX_BUS_CHANNELS, MAX_METERS, SampleRate, Width};
 use lambda_model::{
     AutomixGroupParam, AutomixMemberParam, BusId, BusSend, CueId, DirectTap, FxId, FxInstance,
     ParamRef, ParamValue, Show, Solo, SourceSide, StripRef, Tap,

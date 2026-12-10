@@ -8,15 +8,13 @@
 use std::f64::consts::PI;
 
 use crate::{
-    Kernel, KernelConfig, MeterDesc, MeterId, MeterRead, PARAM_RAMP_MS, ParamDesc, ParamId,
-    SUBNORMAL_FLOOR, SampleRate, Smoother, Unit, db_to_gain, flush_subnormal, gain_to_db,
+    Kernel, KernelConfig, MeterDesc, PARAM_RAMP_MS, ParamDesc, ParamId, SUBNORMAL_FLOOR,
+    SampleRate, Smoother, db_to_gain, flush_subnormal, gain_to_db,
 };
 
 use super::eq::{Coefficients, Design, FilterState, Shape, tangent};
 use super::saturation::{HALF_BAND_ODD, LATENCY_FRAMES, PHASE_TAPS};
 
-const AMPS: &[&str] = &["Clean", "Crunch", "Lead", "Bass"];
-const CABS: &[&str] = &["Off", "1x12 Open", "2x12 Brit", "4x12 Stack", "4x10 Bass"];
 const BUTTERWORTH_Q: f64 = std::f64::consts::FRAC_1_SQRT_2;
 /// The tone stack: bass shelf, mid bell and treble shelf, then the
 /// presence shelf after the power stage: corner in Hz and Q.
@@ -392,26 +390,9 @@ impl AmpCab {
 }
 
 impl Kernel for AmpCab {
-    const PARAMS: &'static [ParamDesc] = &[
-        ParamDesc::choice(1, "amp", "Amp", AMPS, 1),
-        ParamDesc::linear(2, "drive_db", "Drive", Unit::Db, 0.0, 36.0, 12.0),
-        ParamDesc::linear(3, "bass_db", "Bass", Unit::Db, -12.0, 12.0, 0.0),
-        ParamDesc::linear(4, "mid_db", "Mid", Unit::Db, -12.0, 12.0, 0.0),
-        ParamDesc::linear(5, "treble_db", "Treble", Unit::Db, -12.0, 12.0, 0.0),
-        ParamDesc::linear(6, "presence_db", "Presence", Unit::Db, -12.0, 12.0, 0.0),
-        ParamDesc::choice(7, "cab", "Cab", CABS, 1),
-        ParamDesc::linear(8, "output_db", "Output", Unit::Db, -24.0, 12.0, 0.0),
-        ParamDesc::linear(9, "mix_percent", "Mix", Unit::Percent, 0.0, 100.0, 100.0),
-    ];
+    const PARAMS: &'static [ParamDesc] = lambda_catalogue::fx::amp_cab::AMP_CAB_PARAMS;
 
-    const METERS: &'static [MeterDesc] = &[MeterDesc {
-        id: MeterId(1),
-        key: "drive_level_db",
-        name: "Drive level",
-        unit: Unit::Db,
-        read: MeterRead::Max,
-        group: None,
-    }];
+    const METERS: &'static [MeterDesc] = lambda_catalogue::fx::amp_cab::AMP_CAB_METERS;
 
     fn latency(_rate: SampleRate) -> u32 {
         32

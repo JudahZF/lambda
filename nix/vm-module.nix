@@ -1,4 +1,4 @@
-# The Windows plug-in VM (plans/2026-11-06-windows-plugin-vm.html, phase V3):
+# The Windows plug-in VM (phase V3):
 # services.lambda-engine.pluginVm. nixos-module.nix imports it.
 #
 # - lambda-vm-install.service: the first, unattended install of the user's Windows ISO.
@@ -7,9 +7,9 @@
 # - lambda-vm-recover.path: the operator's VmRestart or VmReset of a stopped VM. The engine
 #   writes /run/lambda-vm/recover; this root-owned unit clears the start limit and starts the VM.
 #
-# Differences from the plan, both simpler: the VM unit's start script pins the vCPUs (QMP
-# thread IDs, then taskset and chrt), not the engine; guest RAM is a hugetlb memfd, so no
-# hugetlbfs mount is needed.
+# Two choices keep it simple: the VM unit's start script pins the vCPUs (QMP thread IDs,
+# then taskset and chrt), not the engine; guest RAM is a hugetlb memfd, so no hugetlbfs mount
+# is needed.
 { packagesFor }:
 {
   config,

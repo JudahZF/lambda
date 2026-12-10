@@ -17,9 +17,10 @@
 //! - [`Starter::edits`] fills a new show: the Standard channel template,
 //!   and for most starters a main bus, channels and monitor buses.
 //!
-//! FX kinds and their parameter descriptors come from the `lambda-dsp`
-//! catalogue. A [`FxKind::Plugin`] instance carries its own plug-in data
-//! ([`PluginFx`]) and parameter values by VST3 parameter ID. All encoding is deterministic CBOR; `spec/protocol.cddl` is
+//! FX kinds and their parameter descriptors come from `lambda-catalogue`;
+//! the model does not depend on `lambda-dsp`. A [`FxKind::Plugin`] instance
+//! carries its own plug-in data ([`PluginFx`]) and parameter values by VST3
+//! parameter ID. All encoding is deterministic CBOR; `spec/protocol.cddl` is
 //! the schema. No I/O.
 
 mod aes67;
@@ -136,10 +137,10 @@ pub use template::{ChannelTemplate, MAX_TEMPLATE_INSERTS, TemplateFx};
 pub use tempo::{DELAY_TEMPO, TAP_DEBOUNCE, TAP_TIMEOUT, TEMPO_BPM, TapEstimator, tempo_set};
 pub use validate::MAX_TEXT_BYTES;
 
-/// The `lambda-dsp` types that the model uses in its public API.
-pub use lambda_dsp::base::StereoMode;
-pub use lambda_dsp::generator::GeneratorKind;
-pub use lambda_dsp::preamp_model::{PARAMS as PREAMP_PARAMS, PreampModelKind};
-pub use lambda_dsp::{
+/// The `lambda-catalogue` types that the model uses in its public API.
+pub use lambda_catalogue::base::StereoMode;
+pub use lambda_catalogue::generator::GeneratorKind;
+pub use lambda_catalogue::preamp_model::{PARAMS as PREAMP_PARAMS, PreampModelKind};
+pub use lambda_catalogue::{
     BusFormat, FxKind, ParamDesc, ParamId, ParamKind, SampleRate, Taper, Unit, Width,
 };

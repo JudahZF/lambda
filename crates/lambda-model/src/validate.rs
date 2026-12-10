@@ -2,8 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use lambda_dsp::base::StereoMode;
-use lambda_dsp::{BusFormat, FxKind, Width};
+use lambda_catalogue::base::StereoMode;
+use lambda_catalogue::{BusFormat, FxKind, Width};
 
 use crate::aes67::AES67_CHANNELS;
 use crate::control::MidiAction;

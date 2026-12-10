@@ -201,7 +201,7 @@ pub struct StripMeters {
     pub automix_open: bool,
 }
 
-/// One meter value of an FX kind (`lambda_dsp::MeterDesc`). CDDL
+/// One meter value of an FX kind (`lambda_catalogue::MeterDesc`). CDDL
 /// `fx-meter`: `[id, value]`.
 #[derive(Clone, Copy, Debug, PartialEq, Encode, Decode)]
 pub struct FxMeter {

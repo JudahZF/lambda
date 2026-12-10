@@ -24,7 +24,7 @@ pub mod rotary;
 pub mod saturation;
 pub mod vocal_tuner;
 
-use crate::{FxKind, Kernel, KernelConfig, MeterDesc, ParamDesc, ParamId, SampleRate};
+use crate::{FxKind, Kernel, KernelConfig, ParamId, SampleRate};
 
 /// A one-entry cache of a pure `f32` function, keyed on the input bits.
 ///
@@ -68,7 +68,15 @@ pub struct Fx {
     state: State,
 }
 
-/// Builds `State`, `Fx` dispatch and the per-kind lookups from one table.
+/// The kernel latency of an FX kind: the latency that its kernel adds, in
+/// frames. It is fixed for the kind and rate. Zero for [`FxKind::Plugin`]:
+/// the engine sets a rack's latency.
+pub trait FxLatency {
+    /// The kernel latency at `rate`, in frames.
+    fn latency(self, rate: SampleRate) -> u32;
+}
+
+/// Builds `State`, `Fx` dispatch and the latency lookup from one table.
 macro_rules! kernels {
     ($($kind:ident => $ty:ty),+ $(,)?) => {
         #[derive(Debug)]
@@ -81,35 +89,23 @@ macro_rules! kernels {
             $($kind($ty)),+
         }
 
-        impl FxKind {
-            /// The parameter descriptors of this kind. Empty for
-            /// [`FxKind::Plugin`]: a plug-in's parameters belong to the
-            /// instance.
-            pub fn params(self) -> &'static [ParamDesc] {
-                match self {
-                    $(Self::$kind => <$ty as Kernel>::PARAMS,)+
-                    Self::Plugin => &[],
-                }
-            }
-
-            /// The meter values of this kind beyond the gain reduction, in
-            /// the order that [`Fx::meters`] writes them. Empty for most
-            /// kinds and for [`FxKind::Plugin`].
-            pub fn meters(self) -> &'static [MeterDesc] {
-                match self {
-                    $(Self::$kind => <$ty as Kernel>::METERS,)+
-                    Self::Plugin => &[],
-                }
-            }
-
-            /// The kernel latency of this kind at `rate`, in frames. Zero
-            /// for [`FxKind::Plugin`]: the engine sets a rack's latency.
-            pub fn latency(self, rate: SampleRate) -> u32 {
+        impl FxLatency for FxKind {
+            fn latency(self, rate: SampleRate) -> u32 {
                 match self {
                     $(Self::$kind => <$ty as Kernel>::latency(rate),)+
                     Self::Plugin => 0,
                 }
             }
+        }
+
+        /// The descriptors of each kernel are the catalogue's.
+        #[cfg(test)]
+        #[test]
+        fn kernels_use_the_catalogue_descriptors() {
+            $(
+                assert_eq!(<$ty as Kernel>::PARAMS, FxKind::$kind.params(), stringify!($kind));
+                assert_eq!(<$ty as Kernel>::METERS, FxKind::$kind.meters(), stringify!($kind));
+            )+
         }
 
         impl Fx {
@@ -337,7 +333,7 @@ mod tests {
                     );
                 }
             }
-            let has_detector = meters.contains(&MeterDesc::DETECTOR);
+            let has_detector = meters.contains(&crate::MeterDesc::DETECTOR);
             let curve = crate::Transfer::new(kind, [], SampleRate::Hz48000).is_some();
             assert_eq!(
                 has_detector,
@@ -345,6 +341,38 @@ mod tests {
                 "{}",
                 kind.name()
             );
+        }
+    }
+
+    /// Every family has a kind and every kind one family; the families of
+    /// the curve views hold exactly the kinds that have their curve, and
+    /// only the plug-in kind is in the plug-in family.
+    #[test]
+    fn families_cover_every_kind() {
+        use crate::{FxFamily, Response, Transfer};
+        for family in FxFamily::ALL {
+            assert!(
+                FxKind::ALL.iter().any(|kind| kind.family() == family),
+                "{family:?} has no kind"
+            );
+        }
+        let rate = SampleRate::Hz48000;
+        for kind in FxKind::ALL {
+            let response = Response::new(kind, [], rate).is_some();
+            let bands = Transfer::new(kind, [], rate).map(|transfer| transfer.band_count());
+            let transfer = bands.is_some();
+            match kind.family() {
+                FxFamily::Eq | FxFamily::GraphicEq => assert!(response, "{kind:?}"),
+                FxFamily::Dynamics => {
+                    assert!(transfer || kind == FxKind::TransientShaper, "{kind:?}");
+                    assert!(kind.reports_gain_reduction(), "{kind:?}");
+                }
+                FxFamily::Multiband => assert!(bands > Some(1), "{kind:?}"),
+                FxFamily::Time | FxFamily::Modulation | FxFamily::Colour => {
+                    assert!(!response && !transfer, "{kind:?}");
+                }
+                FxFamily::Plugin => assert_eq!(kind, FxKind::Plugin),
+            }
         }
     }
 

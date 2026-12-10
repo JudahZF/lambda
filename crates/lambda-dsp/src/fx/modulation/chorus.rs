@@ -1,16 +1,15 @@
 //! Chorus with four models: chorus, ensemble, dimension and doubler.
 
+use lambda_catalogue::fx::modulation::chorus::MAX_DELAY_MS;
+
 use super::{
-    DelayLine, HALF_TURN, HIGH_CUT_OFF_HZ, QUARTER_TURN, RandomLfo, SIXTH_TURN, Shape, THIRD_TURN,
-    TWO_THIRDS_TURN, low_pass_pole, mix, phase_step,
+    DelayLine, HALF_TURN, QUARTER_TURN, RandomLfo, SIXTH_TURN, Shape, THIRD_TURN, TWO_THIRDS_TURN,
+    low_pass_pole, mix, phase_step,
 };
 use crate::{
-    Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, Unit,
-    flush_subnormal,
+    Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, flush_subnormal,
 };
 
-const MODELS: &[&str] = &["Chorus", "Ensemble", "Dim Chorus", "ADT Doubler"];
-const MAX_DELAY_MS: f32 = 50.0;
 /// The largest excursion of any model, in ms.
 const MAX_EXCURSION_MS: f32 = 4.0;
 /// The gain of each of the three ensemble voices.
@@ -118,31 +117,7 @@ impl Chorus {
 }
 
 impl Kernel for Chorus {
-    const PARAMS: &'static [ParamDesc] = &[
-        ParamDesc::choice(1, "model", "Model", MODELS, 0),
-        ParamDesc::log(2, "rate_hz", "Rate", Unit::Hz, 0.05, 10.0, 0.8),
-        ParamDesc::linear(3, "depth_percent", "Depth", Unit::Percent, 0.0, 100.0, 50.0),
-        ParamDesc::log(4, "delay_ms", "Delay", Unit::Ms, 1.0, MAX_DELAY_MS, 8.0),
-        ParamDesc::linear(
-            5,
-            "width_percent",
-            "Width",
-            Unit::Percent,
-            0.0,
-            100.0,
-            100.0,
-        ),
-        ParamDesc::log(
-            6,
-            "high_cut_hz",
-            "High cut",
-            Unit::Hz,
-            1_000.0,
-            HIGH_CUT_OFF_HZ,
-            12_000.0,
-        ),
-        ParamDesc::linear(7, "mix_percent", "Mix", Unit::Percent, 0.0, 100.0, 50.0),
-    ];
+    const PARAMS: &'static [ParamDesc] = lambda_catalogue::fx::modulation::chorus::CHORUS_PARAMS;
 
     fn latency(_rate: SampleRate) -> u32 {
         0
@@ -249,6 +224,8 @@ impl Kernel for Chorus {
     reason = "tests check exact values and use small frame counts"
 )]
 mod tests {
+    use lambda_catalogue::fx::modulation::HIGH_CUT_OFF_HZ;
+
     use super::super::testing::{awkward_input, make, render, same_bits, sine};
     use super::*;
     use crate::{MAX_BLOCK_FRAMES, Width};

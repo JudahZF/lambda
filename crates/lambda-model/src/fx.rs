@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-use lambda_dsp::{FxKind, ParamDesc, ParamId, Width};
+use lambda_catalogue::{FxKind, ParamDesc, ParamId, Width};
 use minicbor::data::Type;
 use minicbor::decode::{self, Decoder};
 use minicbor::encode::{self, Encoder, Write};

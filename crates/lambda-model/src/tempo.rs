@@ -8,7 +8,7 @@
 
 use std::ops::RangeInclusive;
 
-use lambda_dsp::{FxKind, ParamId};
+use lambda_catalogue::{FxKind, ParamId};
 
 use crate::id::FxId;
 use crate::param::{ParamRef, ParamSet, ParamValue};
@@ -114,7 +114,7 @@ impl Show {
 
 #[cfg(test)]
 mod tests {
-    use lambda_dsp::{SampleRate, Width};
+    use lambda_catalogue::{SampleRate, Width};
 
     use super::*;
     use crate::fx::FxInstance;

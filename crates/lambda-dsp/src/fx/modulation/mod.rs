@@ -14,6 +14,8 @@ pub use phaser::Phaser;
 
 use std::f64::consts::{PI, TAU};
 
+use lambda_catalogue::fx::modulation::HIGH_CUT_OFF_HZ;
+
 use crate::{SampleRate, flush_subnormal};
 
 /// One full LFO turn in phase steps: the phase is a wrapping `u32`.
@@ -26,9 +28,6 @@ const TWO_THIRDS_TURN: u32 = 0xAAAA_AAAB;
 const SIXTH_TURN: u32 = 0x2AAA_AAAB;
 /// The shortest delay that the cubic read accepts, in frames.
 const MIN_DELAY_FRAMES: f64 = 2.0;
-/// A high cut at this value bypasses the low-pass.
-const HIGH_CUT_OFF_HZ: f32 = 20_000.0;
-const SHAPES: &[&str] = &["Sine", "Triangle"];
 
 /// The LFO phase step per frame for `rate_hz`.
 #[allow(

@@ -1,13 +1,12 @@
 //! Flanger with soft, vintage and through-zero models.
 
-use super::{DelayLine, SHAPES, Shape, low_pass_pole, mix, phase_offset, phase_step};
+use lambda_catalogue::fx::modulation::flanger::MAX_MANUAL_MS;
+
+use super::{DelayLine, Shape, low_pass_pole, mix, phase_offset, phase_step};
 use crate::{
-    Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, Unit,
-    flush_subnormal,
+    Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, flush_subnormal,
 };
 
-const MODELS: &[&str] = &["Soft", "Vintage", "Through-zero"];
-const MAX_MANUAL_MS: f32 = 10.0;
 /// The largest sweep of any model, in ms.
 const MAX_SWEEP_MS: f32 = 5.0;
 /// The low-pass cutoff in the soft model's feedback path, in Hz.
@@ -66,32 +65,7 @@ pub struct Flanger {
 }
 
 impl Kernel for Flanger {
-    const PARAMS: &'static [ParamDesc] = &[
-        ParamDesc::choice(1, "model", "Model", MODELS, 1),
-        ParamDesc::log(2, "rate_hz", "Rate", Unit::Hz, 0.02, 10.0, 0.25),
-        ParamDesc::linear(3, "depth_percent", "Depth", Unit::Percent, 0.0, 100.0, 70.0),
-        ParamDesc::log(4, "delay_ms", "Manual", Unit::Ms, 0.1, MAX_MANUAL_MS, 1.0),
-        ParamDesc::linear(
-            5,
-            "feedback_percent",
-            "Feedback",
-            Unit::Percent,
-            -95.0,
-            95.0,
-            50.0,
-        ),
-        ParamDesc::linear(
-            6,
-            "stereo_phase_deg",
-            "Stereo phase",
-            Unit::Degrees,
-            0.0,
-            180.0,
-            90.0,
-        ),
-        ParamDesc::linear(7, "mix_percent", "Mix", Unit::Percent, 0.0, 100.0, 50.0),
-        ParamDesc::choice(8, "shape", "LFO shape", SHAPES, 1),
-    ];
+    const PARAMS: &'static [ParamDesc] = lambda_catalogue::fx::modulation::flanger::FLANGER_PARAMS;
 
     fn latency(_rate: SampleRate) -> u32 {
         0

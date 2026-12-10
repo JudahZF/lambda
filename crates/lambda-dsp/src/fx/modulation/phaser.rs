@@ -2,13 +2,11 @@
 
 use std::f64::consts::PI;
 
-use super::{SHAPES, Shape, mix, phase_offset, phase_step};
+use super::{Shape, mix, phase_offset, phase_step};
 use crate::{
-    Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, Unit,
-    flush_subnormal,
+    Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, flush_subnormal,
 };
 
-const STAGES: &[&str] = &["4", "8", "12"];
 const MAX_STAGES: usize = 12;
 /// The sweep at depth 100%, in octaves either side of the centre.
 const SWEEP_OCTAVES: f64 = 2.0;
@@ -62,32 +60,7 @@ impl Phaser {
 }
 
 impl Kernel for Phaser {
-    const PARAMS: &'static [ParamDesc] = &[
-        ParamDesc::choice(1, "stages", "Stages", STAGES, 0),
-        ParamDesc::log(2, "rate_hz", "Rate", Unit::Hz, 0.02, 10.0, 0.5),
-        ParamDesc::linear(3, "depth_percent", "Depth", Unit::Percent, 0.0, 100.0, 70.0),
-        ParamDesc::log(4, "centre_hz", "Centre", Unit::Hz, 100.0, 5_000.0, 800.0),
-        ParamDesc::linear(
-            5,
-            "feedback_percent",
-            "Feedback",
-            Unit::Percent,
-            -95.0,
-            95.0,
-            30.0,
-        ),
-        ParamDesc::linear(
-            6,
-            "stereo_phase_deg",
-            "Stereo phase",
-            Unit::Degrees,
-            0.0,
-            180.0,
-            90.0,
-        ),
-        ParamDesc::linear(7, "mix_percent", "Mix", Unit::Percent, 0.0, 100.0, 50.0),
-        ParamDesc::choice(8, "shape", "LFO shape", SHAPES, 0),
-    ];
+    const PARAMS: &'static [ParamDesc] = lambda_catalogue::fx::modulation::phaser::PHASER_PARAMS;
 
     fn latency(_rate: SampleRate) -> u32 {
         0

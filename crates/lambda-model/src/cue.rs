@@ -376,7 +376,7 @@ const fn solo_off(cue: CueId, strip: StripRef) -> ParamSet {
 
 #[cfg(test)]
 mod tests {
-    use lambda_dsp::{SampleRate, Width};
+    use lambda_catalogue::{SampleRate, Width};
 
     use super::*;
     use crate::id::{ChannelId, ShowId};

@@ -840,7 +840,7 @@ strip-meters = {
 ; sample peaks since the last frame, in dBFS; -inf is silence.
 meter-tap = &( input: 0, pre-fader: 1, post-fader: 2 )
 
-fx-meter = [id: u16, value: f32]              ; lambda_dsp MeterDesc ID, in its unit
+fx-meter = [id: u16, value: f32]              ; lambda_catalogue MeterDesc ID, in its unit
 
 fx-meters = {
   0 => fx-id,

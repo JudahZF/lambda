@@ -1,29 +1,13 @@
 //! A stereo delay with filtered feedback and digital, bucket-brigade or
 //! tape character. See `spec/dsp/delay.md`.
 
+use lambda_catalogue::fx::delay::{DEFAULT_AGE_PERCENT, LOW_PASS_OFF_HZ, MAX_TIME_MS};
+
 use super::eq::{Coefficients, Design, FilterState, Shape, tangent};
 use crate::{
-    Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, Unit,
-    flush_subnormal,
+    Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, flush_subnormal,
 };
 
-const DIVISIONS: &[&str] = &[
-    "1/2",
-    "dotted 1/4",
-    "1/4",
-    "1/4 triplet",
-    "dotted 1/8",
-    "1/8",
-    "1/8 triplet",
-    "dotted 1/16",
-    "1/16",
-    "1/16 triplet",
-    "1/32",
-];
-const MAX_TIME_MS: f32 = 2_000.0;
-const LOW_PASS_OFF_HZ: f32 = 20_000.0;
-const CHARACTERS: &[&str] = &["Digital", "BBD Echo", "Tape Echo"];
-const DEFAULT_AGE_PERCENT: f32 = 25.0;
 const ANALOG_INTERVAL: u8 = 32;
 const NOISE_SEED: u32 = 0x6d2b_79f5;
 const DRIFT_SEED: u32 = 0x9e37_79b9;
@@ -457,44 +441,7 @@ impl Delay {
 }
 
 impl Kernel for Delay {
-    const PARAMS: &'static [ParamDesc] = &[
-        ParamDesc::log(1, "time_ms", "Time", Unit::Ms, 1.0, MAX_TIME_MS, 350.0),
-        ParamDesc::linear(
-            2,
-            "feedback_percent",
-            "Feedback",
-            Unit::Percent,
-            0.0,
-            95.0,
-            30.0,
-        ),
-        ParamDesc::log(
-            3,
-            "high_cut_hz",
-            "High cut",
-            Unit::Hz,
-            20.0,
-            LOW_PASS_OFF_HZ,
-            8_000.0,
-        ),
-        ParamDesc::linear(4, "mix_percent", "Mix", Unit::Percent, 0.0, 100.0, 100.0),
-        ParamDesc::toggle(5, "sync", "Sync", false),
-        ParamDesc::linear(6, "tempo_bpm", "Tempo", Unit::Bpm, 30.0, 300.0, 120.0),
-        ParamDesc::choice(7, "division", "Division", DIVISIONS, 2),
-        ParamDesc::linear(8, "low_cut_hz", "Low cut", Unit::Hz, 0.0, 2_000.0, 120.0),
-        ParamDesc::toggle(9, "ping_pong", "Ping-pong", false),
-        ParamDesc::choice(10, "character", "Character", CHARACTERS, 0),
-        ParamDesc::linear(
-            11,
-            "age_percent",
-            "Age",
-            Unit::Percent,
-            0.0,
-            100.0,
-            DEFAULT_AGE_PERCENT,
-        ),
-        ParamDesc::toggle(12, "noise", "Noise", false),
-    ];
+    const PARAMS: &'static [ParamDesc] = lambda_catalogue::fx::delay::DELAY_PARAMS;
 
     fn latency(_rate: SampleRate) -> u32 {
         0

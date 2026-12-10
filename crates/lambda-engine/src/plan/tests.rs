@@ -5,7 +5,7 @@ use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::time::Duration;
 
-use lambda_dsp::{FxKind, ParamId, SampleRate, Width};
+use lambda_dsp::{FxKind, FxLatency, ParamId, SampleRate, Width};
 use lambda_model::{
     Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ClockSource, CueId, DirectTap,
     FxId, FxInstance, InputPatch, IoChannel, OutputPatch, OutputSource, Show, ShowId, Solo,

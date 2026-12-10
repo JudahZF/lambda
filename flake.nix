@@ -12,7 +12,7 @@
     superposition = {
       # The plug-in helpers must speak the protocol of the sp-rack-lane revision in Cargo.toml:
       # update this input when that revision changes.
-      url = "git+ssh://git@origin.cursor.com/judahzf/superposition.git";
+      url = "github:JudahZF/superposition";
       inputs.rust-overlay.follows = "rust-overlay";
     };
   };
@@ -52,7 +52,7 @@
         pkgs:
         let
           x86 = pkgs.stdenv.hostPlatform.isx86_64;
-          # Superposition's worker, scanner and Wine bridge (product plan section 04).
+          # Superposition's worker, scanner and Wine bridge.
           plugin-helpers = pkgs.callPackage ./nix/plugin-helpers.nix {
             rustToolchain = pkgs.rust-bin.stable."1.95.0".default.override {
               targets = [ "x86_64-pc-windows-gnu" ];

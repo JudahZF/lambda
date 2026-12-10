@@ -12,7 +12,7 @@
 use std::net::Ipv4Addr;
 use std::num::NonZeroU8;
 
-use lambda_dsp::SampleRate;
+use lambda_catalogue::SampleRate;
 use minicbor::decode::{self, Decoder};
 use minicbor::encode::{self, Encoder, Write};
 use minicbor::{Decode, Encode};

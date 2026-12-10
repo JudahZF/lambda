@@ -1,16 +1,15 @@
 //! A gated reverb: a dense FDN tail that a gate opens on each hit. See
 //! `spec/dsp/gated_reverb.md`.
 
+use lambda_catalogue::fx::gated_reverb::{LOW_PASS_OFF_HZ, MAX_PREDELAY_MS};
+
 use super::delay::one_pole;
 use super::reverb::{AllPass, DIFFUSERS, DelayLine, Fdn, Mode, RIGHT_DIFFUSION_SCALE};
 use crate::{
-    Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, Unit, Width,
+    Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, Width,
     db_to_gain, flush_subnormal,
 };
 
-const MODELS: &[&str] = &["Classic", "Panned", "Heavy"];
-const MAX_PREDELAY_MS: f32 = 100.0;
-const LOW_PASS_OFF_HZ: f32 = 20_000.0;
 const ATTACK_MS: f64 = 1.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -219,41 +218,7 @@ impl GatedReverb {
 }
 
 impl Kernel for GatedReverb {
-    const PARAMS: &'static [ParamDesc] = &[
-        ParamDesc::choice(1, "model", "Model", MODELS, 0),
-        ParamDesc::linear(
-            2,
-            "predelay_ms",
-            "Pre-delay",
-            Unit::Ms,
-            0.0,
-            MAX_PREDELAY_MS,
-            5.0,
-        ),
-        ParamDesc::log(3, "gate_ms", "Gate time", Unit::Ms, 20.0, 1_000.0, 250.0),
-        ParamDesc::log(4, "release_ms", "Release", Unit::Ms, 1.0, 500.0, 30.0),
-        ParamDesc::linear(5, "threshold_db", "Threshold", Unit::Db, -60.0, 0.0, -30.0),
-        ParamDesc::linear(
-            6,
-            "density_percent",
-            "Density",
-            Unit::Percent,
-            0.0,
-            100.0,
-            75.0,
-        ),
-        ParamDesc::log(
-            7,
-            "high_cut_hz",
-            "High cut",
-            Unit::Hz,
-            500.0,
-            LOW_PASS_OFF_HZ,
-            10_000.0,
-        ),
-        ParamDesc::linear(8, "low_cut_hz", "Low cut", Unit::Hz, 0.0, 1_000.0, 100.0),
-        ParamDesc::linear(9, "mix_percent", "Mix", Unit::Percent, 0.0, 100.0, 100.0),
-    ];
+    const PARAMS: &'static [ParamDesc] = lambda_catalogue::fx::gated_reverb::GATED_REVERB_PARAMS;
 
     fn latency(_rate: SampleRate) -> u32 {
         0

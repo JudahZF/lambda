@@ -4,8 +4,8 @@
 use std::f64::consts::PI;
 
 use crate::{
-    Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, Unit,
-    db_to_gain, flush_subnormal,
+    Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, db_to_gain,
+    flush_subnormal,
 };
 
 pub(crate) const PHASE_TAPS: usize = 32;
@@ -13,7 +13,6 @@ pub(crate) const LATENCY_FRAMES: usize = 32;
 /// The toned input frames that a [`ChannelState`] keeps: enough to rebuild
 /// both phase histories (the 32 odd phases use 63 toned frames).
 const TONED_FRAMES: usize = 2 * PHASE_TAPS;
-const STAGES: &[&str] = &["Single Triode", "Dual Stage"];
 /// The corner of both stage-two coupling high-passes, in Hz.
 const COUPLING_HZ: f64 = 10.0;
 /// The bias of the stage-two curve. It moves the operating point off the
@@ -401,24 +400,7 @@ impl ToneSaturation {
 }
 
 impl Kernel for ToneSaturation {
-    const PARAMS: &'static [ParamDesc] = &[
-        ParamDesc::linear(1, "drive_db", "Drive", Unit::Db, 0.0, 24.0, 0.0).in_group("Stage 1", 1),
-        ParamDesc::linear(2, "bass_db", "Bass", Unit::Db, -12.0, 12.0, 0.0).in_group("Tone", 2),
-        ParamDesc::linear(3, "treble_db", "Treble", Unit::Db, -12.0, 12.0, 0.0).in_group("Tone", 2),
-        ParamDesc::linear(4, "output_db", "Output", Unit::Db, -24.0, 12.0, 0.0),
-        ParamDesc::linear(5, "mix_percent", "Mix", Unit::Percent, 0.0, 100.0, 100.0),
-        ParamDesc::choice(6, "stages", "Stages", STAGES, 0).in_group("Stage 2", 3),
-        ParamDesc::linear(
-            7,
-            "stage_two_drive_db",
-            "Stage two drive",
-            Unit::Db,
-            0.0,
-            24.0,
-            6.0,
-        )
-        .in_group("Stage 2", 3),
-    ];
+    const PARAMS: &'static [ParamDesc] = lambda_catalogue::fx::saturation::TONE_SATURATION_PARAMS;
 
     fn latency(_rate: SampleRate) -> u32 {
         32

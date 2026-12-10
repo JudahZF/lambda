@@ -19,11 +19,22 @@ cargo test "$@"
 # spec/vectors is the output of lambda-vectors. It is not edited by hand.
 cargo run --quiet -p lambda-vectors -- check
 
-# A client reaches an engine only through the protocol.
-if cargo tree -p lambda-client --edges normal --prefix none | grep -E '^lambda-(host|engine) '; then
-    echo "error: lambda-client depends on an engine crate" >&2
+# Every crate states its license.
+if cargo metadata --format-version 1 --no-deps | grep -q '"license":null'; then
+    echo "error: a workspace crate has no license in its Cargo.toml" >&2
     exit 1
 fi
+
+# The MIT crates link no AGPL crate. So a client reaches an engine only through the protocol,
+# and the show model gets the FX catalogue from lambda-catalogue, not from the kernels.
+for crate in lambda-catalogue lambda-model lambda-protocol lambda-client lambda-preamp-driver \
+    ah-dt-preamp ah-dt-driver preamp-driver-example; do
+    if cargo tree -p "$crate" --edges normal --prefix none |
+        grep -E '^(lambda|lambda-dsp|lambda-engine|lambda-engine-bin|lambda-host|lambda-vectors) v'; then
+        echo "error: $crate (MIT) depends on an AGPL crate" >&2
+        exit 1
+    fi
+done
 
 # The web UI: types, tests and the bundle.
 pnpm --dir web install --frozen-lockfile

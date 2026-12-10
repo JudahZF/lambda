@@ -4,9 +4,11 @@
 //! reuse the TPT SVF of [`super::eq`]. The curve choice sets how each
 //! band's Q follows its gain; the default is constant Q.
 
+use lambda_catalogue::fx::graphic_eq::{CURVE_ID, OUTPUT_ID};
+
 use crate::{
-    Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, Unit,
-    db_to_gain, flush_subnormal,
+    Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, db_to_gain,
+    flush_subnormal,
 };
 
 use super::eq::{Coefficients, Design, FilterState, Shape, tangent};
@@ -15,11 +17,6 @@ use crate::curve::{Band as ResponseBand, Biquad, Response};
 /// The number of bands.
 const BANDS: usize = 31;
 
-/// The parameter ID of the output trim. Band `n` (1..=31) has ID `n`.
-const OUTPUT_ID: u16 = 32;
-/// The parameter ID of the curve choice.
-const CURVE_ID: u16 = 33;
-const CURVES: &[&str] = &["Constant Q", "Proportional Q", "Digi-Q", "Hybrid"];
 /// The Q factor of the narrow curves: half the bandwidth.
 const NARROW: f64 = 2.0;
 
@@ -74,24 +71,6 @@ impl Curve {
 fn band_q(centre_hz: f32, rate_hz: f64) -> f64 {
     let omega = 2.0 * std::f64::consts::PI * f64::from(centre_hz) / rate_hz;
     0.5 / (std::f64::consts::LN_2 / 6.0 * omega / omega.sin()).sinh()
-}
-
-macro_rules! graphic_params {
-    ($(($id:literal, $key:literal, $name:literal)),+ $(,)?) => {
-        &[
-            $(ParamDesc::linear(
-                $id,
-                concat!("gain_", $key, "_db"),
-                $name,
-                Unit::Db,
-                -12.0,
-                12.0,
-                0.0,
-            ).in_group(concat!("Band ", $id), $id),)+
-            ParamDesc::linear(OUTPUT_ID, "output_db", "Output", Unit::Db, -12.0, 12.0, 0.0),
-            ParamDesc::choice(CURVE_ID, "curve", "Curve", CURVES, 0),
-        ]
-    };
 }
 
 /// The exact centre of band `number` (1..=31): `1000 * 10^((number - 18) / 10)` Hz.
@@ -212,39 +191,7 @@ impl GraphicEq {
 }
 
 impl Kernel for GraphicEq {
-    const PARAMS: &'static [ParamDesc] = graphic_params![
-        (1, "20hz", "20 Hz"),
-        (2, "25hz", "25 Hz"),
-        (3, "31_5hz", "31.5 Hz"),
-        (4, "40hz", "40 Hz"),
-        (5, "50hz", "50 Hz"),
-        (6, "63hz", "63 Hz"),
-        (7, "80hz", "80 Hz"),
-        (8, "100hz", "100 Hz"),
-        (9, "125hz", "125 Hz"),
-        (10, "160hz", "160 Hz"),
-        (11, "200hz", "200 Hz"),
-        (12, "250hz", "250 Hz"),
-        (13, "315hz", "315 Hz"),
-        (14, "400hz", "400 Hz"),
-        (15, "500hz", "500 Hz"),
-        (16, "630hz", "630 Hz"),
-        (17, "800hz", "800 Hz"),
-        (18, "1khz", "1 kHz"),
-        (19, "1_25khz", "1.25 kHz"),
-        (20, "1_6khz", "1.6 kHz"),
-        (21, "2khz", "2 kHz"),
-        (22, "2_5khz", "2.5 kHz"),
-        (23, "3_15khz", "3.15 kHz"),
-        (24, "4khz", "4 kHz"),
-        (25, "5khz", "5 kHz"),
-        (26, "6_3khz", "6.3 kHz"),
-        (27, "8khz", "8 kHz"),
-        (28, "10khz", "10 kHz"),
-        (29, "12_5khz", "12.5 kHz"),
-        (30, "16khz", "16 kHz"),
-        (31, "20khz", "20 kHz"),
-    ];
+    const PARAMS: &'static [ParamDesc] = lambda_catalogue::fx::graphic_eq::GRAPHIC_EQ_PARAMS;
 
     fn latency(_rate: SampleRate) -> u32 {
         0

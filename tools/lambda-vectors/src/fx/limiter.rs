@@ -1,6 +1,6 @@
 //! Vector points for `Limiter`. See `spec/dsp/limiter.md`.
 
-use lambda_dsp::{FxKind, SampleRate, Width, db_to_gain};
+use lambda_dsp::{FxKind, FxLatency, SampleRate, Width, db_to_gain};
 
 use super::{AutomationPoint, Point, Schedule, render_input};
 use crate::{

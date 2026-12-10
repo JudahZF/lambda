@@ -383,7 +383,7 @@ impl Default for OscSettings {
 
 #[cfg(test)]
 mod tests {
-    use lambda_dsp::{FxKind, ParamKind, SampleRate, Width};
+    use lambda_catalogue::{FxKind, ParamKind, SampleRate, Width};
 
     use super::*;
     use crate::{

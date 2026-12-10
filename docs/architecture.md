@@ -1,10 +1,7 @@
 # Lambda: architecture
 
-This document is the design contract for the Lambda workspace. The product
-decisions are in [the PC engine plan](../plans/2026-10-03-lambda-pc-engine-plan.html)
-and [the product plan](../plans/2026-09-25-lambda-mixer-product-plan.html).
-This document says how the code implements them. Keep it true: when the code
-changes a rule here, change the rule in the same commit.
+This document is the design contract for the Lambda workspace. Keep it true:
+when the code changes a rule here, change the rule in the same commit.
 
 Other documents:
 
@@ -23,8 +20,9 @@ Other documents:
 
 | Crate | Internal and product dependencies | Purpose |
 | --- | --- | --- |
-| `lambda-dsp` | nothing in the workspace | Kernels for the base strip operations and every FX kind. The FX catalogue: kinds and parameter descriptors. No threads, no I/O, no allocation after `prepare`. |
-| `lambda-model` | `lambda-dsp` (catalogue only) | The versioned show model: stable IDs, channels, buses, inserts, FX instances, patch, cue bus, scenes, recall safes, MIDI and OSC maps, templates, AES67 streams, surface layers. Presets and the factory preset table. Validation, edits and migrations. No I/O. |
+| `lambda-catalogue` | nothing in the workspace | MIT-licensed FX catalogue: FX kinds, parameter descriptors, sample rate and format types. No I/O. |
+| `lambda-dsp` | `lambda-catalogue` | Kernels for the base strip operations and every FX kind. No threads, no I/O, no allocation after `prepare`. |
+| `lambda-model` | `lambda-catalogue` | The versioned show model: stable IDs, channels, buses, inserts, FX instances, patch, cue bus, scenes, recall safes, MIDI and OSC maps, templates, AES67 streams, surface layers. Presets and the factory preset table. Validation, edits and migrations. No I/O. |
 | `lambda-protocol` | `lambda-model` | Control messages, their CBOR encoding, capabilities, admission results, revisions. No transport. The CDDL schema is `spec/protocol.cddl`. |
 | `lambda-engine` | `lambda-dsp`, `lambda-model`, `lambda-protocol` | The CPU engine: control side, plan compiler, cost model and admission, DSP worker pool (`exec`), plug-in racks (`rack`, the engine side only), scenes, show store and preset store, offline runner. Block in, block out. No OS audio, no sockets, no async runtime, no worker processes. |
 | `lambda-client` | `lambda-model`, `lambda-protocol` | The remote engine link, with no audio: the TLS WebSocket + CBOR transport (`RemoteLink`), reconnect after link loss (`Connection`), pairing, DNS-SD browsing (`discover`, `Browser`), and token and pin storage behind `CredentialStore` (`FileStore` on the desktop). Its `wire` module is the wire format that the server shares. It must not depend on `lambda-host` or `lambda-engine`, and must build for `aarch64-linux-android` (section 2). |
@@ -789,10 +787,8 @@ call. They match Tunnel `docs/architecture.md` section 10.
 
 ### 5.1 Plug-in racks
 
-The plan is the [Lambda PC product plan](../plans/2026-11-05-lambda-pc-product-plan.html),
-sections 04 and 05. VST3 plug-ins run in Superposition's worker processes,
-outside the engine. `lambda_engine::rack` is the engine side; it has no OS
-code.
+VST3 plug-ins run in Superposition's worker processes, outside the engine.
+`lambda_engine::rack` is the engine side; it has no OS code.
 
 - A `FxKind::Plugin` instance holds a plug-in reference (class ID, name,
   vendor, version, native or Windows), a state blob, normalized parameter
@@ -2367,8 +2363,7 @@ outputs", of 128 channels each; their IDs are kept in `tunnel/endpoints`.
 **AES67 (Linux).** AES67 is off until the host settings contain the AES67
 interface (`--aes67-interface IPv4[/PREFIX]`). The first session with the
 AES67 clock starts the AES67 I/O (`aes67::Aes67Io`); a session with another
-clock stops it. The [AES67 plan](../plans/2026-11-05-lambda-aes67-plan.html)
-gives the design. On other platforms the AES67 clock fails with
+clock stops it. On other platforms the AES67 clock fails with
 `ClockError::Aes67Unsupported`, and the engine does not declare AES67.
 
 - **PTP.** The Tunnel PTP driver with the open profile (IEEE 1588 default
@@ -2724,9 +2719,7 @@ listens on. It removes the socket when it stops.
 
 ### 8.8 Redundancy
 
-The [Lambda PC product plan](../plans/2026-11-05-lambda-pc-product-plan.html)
-(section 08, decisions D6, D9 and D11, amended 5 November 2026) gives the
-product rules. Tunnel's protected flows carry the audio (Tunnel spec
+Tunnel's protected flows carry the audio (Tunnel spec
 `03-redundancy.md` section 9 and `05-authority-and-routing.md` section 8.8,
 accepted 5 November 2026): a receiver plays the main side's flows and, at the
 first main slot that is missing, cuts to the backup side's and stays there
@@ -3652,7 +3645,7 @@ rack test replaces a worker twice while an output without a rack stays
 bit-identical (no lost engine block at 128 frames); the 8-hour P2 gate
 (`best_path --rack`) counts replacements and underruns at 32 frames.
 
-**Windows plug-in VM** (`plugins::vm`, `plans/2026-11-06-windows-plugin-vm.html`).
+**Windows plug-in VM** (`plugins::vm`).
 With `LAMBDA_VM_RUN` (the NixOS module sets it, with `LAMBDA_VM_PORTS`,
 `LAMBDA_VM_WINDOWS_VCPUS` and `LAMBDA_VM_IMAGE_ID`), the supervisor has a
 `VmHost`. `lambda-vm.service` runs QEMU and one `sp-ivshmem-server` per VM

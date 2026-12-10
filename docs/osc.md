@@ -140,7 +140,7 @@ and input priority have no OSC address yet.
 
 `<instance uuid>` is the stable UUID of an allocated FX instance, not its
 insert position. `<param key>` is the exact `ParamDesc.key` from that FX
-kind's `lambda-dsp` catalogue, for example `threshold_db` for a compressor.
+kind in `lambda-catalogue`, for example `threshold_db` for a compressor.
 `bypass` is not a catalogue key; it is the bypass of the instance. FX
 switches and choices also use float32 arguments, but their values must be
 whole numbers accepted by the catalogue. OSC pan values are converted to the

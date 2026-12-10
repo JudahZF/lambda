@@ -6,27 +6,16 @@
 //! line, and two shelves shape the formant tilt of the wet signal.
 
 use crate::{
-    Kernel, KernelConfig, MeterDesc, MeterId, MeterRead, PARAM_RAMP_MS, ParamDesc, ParamId,
-    SampleRate, Smoother, Unit,
+    Kernel, KernelConfig, MeterDesc, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother,
 };
 
 use super::eq::{Coefficients, Design, FilterState, Shape, tangent};
 use super::pitch::{DelayLine, Shifter};
 use super::pitch_detect::{
     CHROMATIC, DORIAN, MAJOR, MINOR, MIXOLYDIAN, PENTATONIC_MAJOR, PENTATONIC_MINOR, PitchDetector,
-    ROOTS, in_scale, nearest_note,
+    in_scale, nearest_note,
 };
 
-const MODES: &[&str] = &["Natural", "Gridder"];
-const SCALES: &[&str] = &[
-    "Chromatic",
-    "Major",
-    "Minor",
-    "Pent. major",
-    "Pent. minor",
-    "Dorian",
-    "Mixolydian",
-];
 /// The pitch classes of each `scale` choice.
 const SCALE_NOTES: [&[i32]; 7] = [
     CHROMATIC,
@@ -160,67 +149,9 @@ impl VocalTuner {
 }
 
 impl Kernel for VocalTuner {
-    const PARAMS: &'static [ParamDesc] = &[
-        ParamDesc::choice(1, "mode", "Mode", MODES, 0),
-        ParamDesc::choice(2, "root", "Root", ROOTS, 0),
-        ParamDesc::choice(3, "scale", "Scale", SCALES, 0),
-        ParamDesc::log(4, "speed_ms", "Speed", Unit::Ms, 1.0, 200.0, 35.0),
-        ParamDesc::linear(
-            5,
-            "amount_percent",
-            "Amount",
-            Unit::Percent,
-            0.0,
-            100.0,
-            100.0,
-        ),
-        ParamDesc::linear(
-            6,
-            "humanise_percent",
-            "Humanise",
-            Unit::Percent,
-            0.0,
-            100.0,
-            20.0,
-        ),
-        ParamDesc::linear(
-            7,
-            "formant_semitones",
-            "Formant",
-            Unit::Semitones,
-            -12.0,
-            12.0,
-            0.0,
-        ),
-        ParamDesc::linear(8, "mix_percent", "Mix", Unit::Percent, 0.0, 100.0, 100.0),
-    ];
+    const PARAMS: &'static [ParamDesc] = lambda_catalogue::fx::vocal_tuner::VOCAL_TUNER_PARAMS;
 
-    const METERS: &'static [MeterDesc] = &[
-        MeterDesc {
-            id: MeterId(1),
-            key: "detected_midi",
-            name: "Detected note",
-            unit: Unit::None,
-            read: MeterRead::Last,
-            group: None,
-        },
-        MeterDesc {
-            id: MeterId(2),
-            key: "target_midi",
-            name: "Target note",
-            unit: Unit::None,
-            read: MeterRead::Last,
-            group: None,
-        },
-        MeterDesc {
-            id: MeterId(3),
-            key: "correction_cents",
-            name: "Correction",
-            unit: Unit::Cents,
-            read: MeterRead::Last,
-            group: None,
-        },
-    ];
+    const METERS: &'static [MeterDesc] = lambda_catalogue::fx::vocal_tuner::VOCAL_TUNER_METERS;
 
     fn latency(_rate: SampleRate) -> u32 {
         0

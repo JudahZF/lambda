@@ -8,9 +8,7 @@ host. The schema of every message and of the manifest is
 driver authors is [`crates/lambda-preamp-driver`](../crates/lambda-preamp-driver).
 The worked case in this repository is
 [`tools/preamp-driver-example`](../tools/preamp-driver-example/README.md).
-The design is in plan `2026-11-16-lambda-preamp-driver-packages`
-([plans](../plans/2026-11-16-lambda-preamp-driver-packages-plan.html)), and
-the host side is in [architecture section 8.10](architecture.md#810-remote-preamps).
+The host side is in [architecture section 8.10](architecture.md#810-remote-preamps).
 
 ## 1. What a driver is
 
@@ -57,7 +55,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-lambda-preamp-driver = { git = "ssh://git@origin.cursor.com/judahzf/lamda.git", rev = "<commit>" }
+lambda-preamp-driver = { git = "https://github.com/JudahZF/lambda.git", rev = "<commit>" }
 ```
 
 The crate depends on no other Lambda crate. It gives you the message

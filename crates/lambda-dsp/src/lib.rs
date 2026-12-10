@@ -1,7 +1,9 @@
-//! Lambda DSP kernels and the FX catalogue.
+//! Lambda DSP kernels.
 //!
-//! - [`FxKind`] lists the FX kinds, with wire codes, parameters and latency;
-//!   [`FxFamily`] groups them for views and pickers.
+//! - [`FxKind`] lists the FX kinds, with wire codes and parameters;
+//!   [`FxFamily`] groups them for views and pickers. Both are in
+//!   `lambda-catalogue`, which this crate re-exports; [`FxLatency`] adds the
+//!   kernel latency of each kind.
 //! - [`Kernel`] is the contract for one kernel. [`Fx`] holds an instance of
 //!   any FX kind; [`base::Base`] is the base strip kernel.
 //! - [`Response`] and [`Transfer`] are the settled frequency response and
@@ -28,7 +30,6 @@
 
 pub mod automix;
 pub mod base;
-mod catalog;
 pub mod correlation;
 mod curve;
 pub mod fx;
@@ -36,19 +37,18 @@ pub mod generator;
 mod kernel;
 pub mod loudness;
 mod math;
-mod meter;
-mod param;
 pub mod preamp_model;
 mod smooth;
 pub mod surround;
 pub mod true_peak;
 
-pub use catalog::{FxFamily, FxKind, UnknownFxKind};
 pub use curve::{Response, Transfer};
-pub use fx::Fx;
-pub use kernel::{Kernel, KernelConfig, MAX_BLOCK_FRAMES, SampleRate, UnsupportedRate, Width};
+pub use fx::{Fx, FxLatency};
+pub use kernel::{Kernel, KernelConfig, MAX_BLOCK_FRAMES};
+pub use lambda_catalogue::{
+    BusFormat, FxFamily, FxKind, MAX_BUS_CHANNELS, MAX_METERS, MeterDesc, MeterId, MeterRead,
+    ParamDesc, ParamGroup, ParamId, ParamKind, SampleRate, Taper, Unit, UnknownFxKind,
+    UnsupportedRate, Width,
+};
 pub use math::{SUBNORMAL_FLOOR, db_to_gain, flush_subnormal, gain_to_db};
-pub use meter::{MAX_METERS, MeterDesc, MeterId, MeterRead};
-pub use param::{ParamDesc, ParamGroup, ParamId, ParamKind, Taper, Unit};
 pub use smooth::{Blend, Crossfade, PARAM_RAMP_MS, Smoother};
-pub use surround::{BusFormat, MAX_BUS_CHANNELS};

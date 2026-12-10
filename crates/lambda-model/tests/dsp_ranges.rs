@@ -1,6 +1,6 @@
 //! The model and DSP base descriptors must use the same numeric ranges.
 
-use lambda_dsp::{Kernel, Unit, base::Base};
+use lambda_catalogue::{Unit, base};
 use lambda_model::range;
 
 #[test]
@@ -13,7 +13,7 @@ fn channel_and_bus_ranges_match_the_base_descriptors() {
         ("fader_db", range::FADER_DB, Unit::Db),
         ("pan_percent", range::PAN, Unit::Percent),
     ] {
-        let descriptor = Base::PARAMS
+        let descriptor = base::PARAMS
             .iter()
             .find(|descriptor| descriptor.key == key)
             .expect("shared base parameter must have a descriptor");

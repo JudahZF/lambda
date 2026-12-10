@@ -1,0 +1,16 @@
+[package]
+name = "lambda-catalogue"
+description = "The Lambda FX catalogue: FX kinds, parameter and meter descriptors, sample rates, widths and bus formats. No DSP."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish.workspace = true
+license = "MIT"
+repository.workspace = true
+
+# Shared by the engine, the model and remote clients: no other Lambda crate.
+[dependencies]
+
+[lints]
+workspace = true

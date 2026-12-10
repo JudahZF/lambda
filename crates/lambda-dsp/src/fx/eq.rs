@@ -5,51 +5,8 @@ use std::f64::consts::{PI, SQRT_2};
 use crate::curve::{Band as ResponseBand, Biquad, Response};
 use crate::{
     Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SUBNORMAL_FLOOR, SampleRate, Smoother,
-    Unit, flush_subnormal,
+    flush_subnormal,
 };
-
-pub(crate) const SHAPES: &[&str] = &["Bell", "Low shelf", "High shelf"];
-/// The shapes of an `Eq12` band: the three band shapes, then two cuts.
-const CUT_SHAPES: &[&str] = &["Bell", "Low shelf", "High shelf", "High-pass", "Low-pass"];
-pub(crate) const DEFAULT_Q: f32 = 0.707;
-
-macro_rules! band_params {
-    ($shapes:expr; $(($band:literal, $freq_hz:literal)),+ $(,)?) => {
-        &[$(
-            ParamDesc::choice(
-                $band * 16 + 1,
-                concat!("band", $band, "_shape"),
-                concat!("Band ", $band, " shape"),
-                $shapes,
-                0,
-            ).in_group(concat!("Band ", $band), $band),
-            ParamDesc::log(
-                $band * 16 + 2,
-                concat!("band", $band, "_freq_hz"),
-                concat!("Band ", $band, " frequency"),
-                Unit::Hz, 20.0, 20_000.0, $freq_hz,
-            ).in_group(concat!("Band ", $band), $band),
-            ParamDesc::linear(
-                $band * 16 + 3,
-                concat!("band", $band, "_gain_db"),
-                concat!("Band ", $band, " gain"),
-                Unit::Db, -18.0, 18.0, 0.0,
-            ).in_group(concat!("Band ", $band), $band),
-            ParamDesc::log(
-                $band * 16 + 4,
-                concat!("band", $band, "_q"),
-                concat!("Band ", $band, " Q"),
-                Unit::None, 0.1, 10.0, DEFAULT_Q,
-            ).in_group(concat!("Band ", $band), $band),
-            ParamDesc::toggle(
-                $band * 16 + 5,
-                concat!("band", $band, "_enabled"),
-                concat!("Band ", $band, " enabled"),
-                true,
-            ).in_group(concat!("Band ", $band), $band),
-        )+]
-    };
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Shape {
@@ -572,13 +529,7 @@ equalizer!(
     "One bell, low-shelf or high-shelf EQ band.",
     1,
     3,
-    &[
-        ParamDesc::choice(1, "shape", "Shape", SHAPES, 0),
-        ParamDesc::log(2, "freq_hz", "Frequency", Unit::Hz, 20.0, 20_000.0, 1_000.0),
-        ParamDesc::linear(3, "gain_db", "Gain", Unit::Db, -18.0, 18.0, 0.0),
-        ParamDesc::log(4, "q", "Q", Unit::None, 0.1, 10.0, DEFAULT_Q),
-        ParamDesc::toggle(5, "enabled", "Enabled", true),
-    ],
+    lambda_catalogue::fx::eq::EQ_BAND_PARAMS,
     false
 );
 
@@ -587,7 +538,7 @@ equalizer!(
     "Four independent EQ bands in series, in band-number order.",
     4,
     3,
-    band_params![SHAPES; (1, 120.0), (2, 480.0), (3, 2_000.0), (4, 8_500.0)],
+    lambda_catalogue::fx::eq::EQ4_PARAMS,
     true
 );
 
@@ -596,17 +547,7 @@ equalizer!(
     "Eight independent EQ bands in series, in band-number order.",
     8,
     3,
-    band_params![
-        SHAPES;
-        (1, 60.0),
-        (2, 120.0),
-        (3, 250.0),
-        (4, 500.0),
-        (5, 1_000.0),
-        (6, 2_000.0),
-        (7, 4_000.0),
-        (8, 8_000.0),
-    ],
+    lambda_catalogue::fx::eq::EQ8_PARAMS,
     true
 );
 
@@ -616,21 +557,7 @@ equalizer!(
      is a bell, a shelf, or a 12 dB/oct high-pass or low-pass.",
     12,
     5,
-    band_params![
-        CUT_SHAPES;
-        (1, 40.0),
-        (2, 63.0),
-        (3, 100.0),
-        (4, 160.0),
-        (5, 250.0),
-        (6, 400.0),
-        (7, 630.0),
-        (8, 1_000.0),
-        (9, 1_600.0),
-        (10, 2_500.0),
-        (11, 4_000.0),
-        (12, 8_000.0),
-    ],
+    lambda_catalogue::fx::eq::EQ12_PARAMS,
     true
 );
 
@@ -688,11 +615,7 @@ impl HpLp {
 }
 
 impl Kernel for HpLp {
-    const PARAMS: &'static [ParamDesc] = &[
-        ParamDesc::choice(1, "mode", "Mode", &["High-pass", "Low-pass"], 0),
-        ParamDesc::choice(2, "slope", "Slope", &["12 dB/oct", "24 dB/oct"], 0),
-        ParamDesc::log(3, "freq_hz", "Frequency", Unit::Hz, 10.0, 20_000.0, 80.0),
-    ];
+    const PARAMS: &'static [ParamDesc] = lambda_catalogue::fx::eq::HP_LP_PARAMS;
 
     fn latency(_rate: SampleRate) -> u32 {
         0
@@ -842,6 +765,8 @@ impl Kernel for HpLp {
     reason = "test stimuli have small indices and some checks require exact output"
 )]
 mod tests {
+    use lambda_catalogue::fx::eq::DEFAULT_Q;
+
     use super::*;
     use crate::{FxKind, MAX_BLOCK_FRAMES, Width, kernel::testing::assert_passes_through};
 

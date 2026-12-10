@@ -7,7 +7,7 @@
 //! uses the shortest of half and single precision that holds it exactly.
 //! Decoders ignore unknown map keys.
 //!
-//! The field codecs are for types that `lambda-dsp` owns, and for fields
+//! The field codecs are for types that `lambda-catalogue` owns, and for fields
 //! whose stored form needs a rule. Use them with `#[cbor(with = "...")]`.
 
 use std::cell::Cell;
@@ -345,10 +345,10 @@ pub mod dim_db {
     }
 }
 
-/// Codec for [`lambda_dsp::base::StereoMode`]: its code, 0 to 5. CDDL
+/// Codec for [`lambda_catalogue::base::StereoMode`]: its code, 0 to 5. CDDL
 /// `stereo-mode`.
 pub mod stereo_mode {
-    use lambda_dsp::base::StereoMode;
+    use lambda_catalogue::base::StereoMode;
 
     use super::{DecodeError, Decoder, EncodeError, Encoder, Write};
 
@@ -378,10 +378,10 @@ pub mod stereo_mode {
     }
 }
 
-/// Codec for [`lambda_dsp::SampleRate`]: the rate in hertz, 48 000 or
+/// Codec for [`lambda_catalogue::SampleRate`]: the rate in hertz, 48 000 or
 /// 96 000. CDDL `rate`.
 pub mod rate {
-    use lambda_dsp::SampleRate;
+    use lambda_catalogue::SampleRate;
 
     use super::{DecodeError, Decoder, EncodeError, Encoder, Write};
 
@@ -411,10 +411,10 @@ pub mod rate {
     }
 }
 
-/// Codec for [`lambda_dsp::Width`]: the channel count, 1 or 2. CDDL
+/// Codec for [`lambda_catalogue::Width`]: the channel count, 1 or 2. CDDL
 /// `width`.
 pub mod width {
-    use lambda_dsp::Width;
+    use lambda_catalogue::Width;
 
     use super::{DecodeError, Decoder, EncodeError, Encoder, Write};
 
@@ -450,11 +450,11 @@ pub mod width {
     }
 }
 
-/// Codec for [`lambda_dsp::BusFormat`]: its channel count, 1, 2, 3, 6, 8,
+/// Codec for [`lambda_catalogue::BusFormat`]: its channel count, 1, 2, 3, 6, 8,
 /// 10 or 12. CDDL `bus-format`. An engine that does not know a code fails
 /// to decode the document.
 pub mod bus_format {
-    use lambda_dsp::BusFormat;
+    use lambda_catalogue::BusFormat;
 
     use super::{DecodeError, Decoder, EncodeError, Encoder, Write};
 
@@ -488,7 +488,7 @@ pub mod bus_format {
 /// `has_nil`, as [`full_width`].
 pub mod spread {
     use super::{DecodeError, Decoder, EncodeError, Encoder, Write, float};
-    use lambda_dsp::surround::DEFAULT_SPREAD_DEG;
+    use lambda_catalogue::surround::DEFAULT_SPREAD_DEG;
 
     /// Encodes `value`.
     ///
@@ -563,9 +563,9 @@ pub mod off_db {
     }
 }
 
-/// Codec for [`lambda_dsp::FxKind`]: its wire code. CDDL `fx-kind`.
+/// Codec for [`lambda_catalogue::FxKind`]: its wire code. CDDL `fx-kind`.
 pub mod fx_kind {
-    use lambda_dsp::FxKind;
+    use lambda_catalogue::FxKind;
 
     use super::{DecodeError, Decoder, EncodeError, Encoder, Write};
 
@@ -595,9 +595,9 @@ pub mod fx_kind {
     }
 }
 
-/// Codec for [`lambda_dsp::ParamId`]: its number. CDDL `param-id`.
+/// Codec for [`lambda_catalogue::ParamId`]: its number. CDDL `param-id`.
 pub mod param_id {
-    use lambda_dsp::ParamId;
+    use lambda_catalogue::ParamId;
 
     use super::{DecodeError, Decoder, EncodeError, Encoder, Write};
 

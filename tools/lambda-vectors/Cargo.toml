@@ -6,6 +6,8 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 publish.workspace = true
+license = "AGPL-3.0-only"
+repository.workspace = true
 
 [dependencies]
 lambda-dsp.workspace = true

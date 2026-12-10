@@ -1,6 +1,6 @@
 //! Channel templates: insert contents applied when a channel is created.
 
-use lambda_dsp::FxKind;
+use lambda_catalogue::FxKind;
 use minicbor::{Decode, Encode};
 
 use crate::edit::{Edit, InsertSlot};

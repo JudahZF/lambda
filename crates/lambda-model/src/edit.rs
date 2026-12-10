@@ -4,7 +4,7 @@
 //! model applies them deterministically: the engine broadcasts committed
 //! changes, and every client replays them on its own copy of the show.
 
-use lambda_dsp::{BusFormat, SampleRate, Width};
+use lambda_catalogue::{BusFormat, SampleRate, Width};
 use minicbor::{Decode, Encode};
 
 use crate::aes67::{Aes67Receive, Aes67Send, ReceiveDelay};

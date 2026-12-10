@@ -1,5 +1,4 @@
-//! The Windows plug-in VM, host side (`plans/2026-11-06-windows-plugin-vm.html`, sections 05
-//! and 08).
+//! The Windows plug-in VM, host side.
 //!
 //! `lambda-vm.service` runs QEMU and one port server per VM port. The engine reaches them
 //! through the sockets in `LAMBDA_VM_RUN` (`/run/lambda-vm`):

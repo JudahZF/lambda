@@ -10,7 +10,9 @@
 //! members, then [`Member::apply`] for every member. The result does not
 //! depend on how the frames are split into blocks.
 
-use std::ops::RangeInclusive;
+pub use lambda_catalogue::automix::{
+    DEFAULT_NOM_STEP_DB, DEFAULT_THRESHOLD_DB, NOM_STEP_DB, THRESHOLD_DB, WEIGHT_DB,
+};
 
 use crate::base::Mute;
 use crate::{MAX_BLOCK_FRAMES, PARAM_RAMP_MS, SampleRate, Smoother, db_to_gain, flush_subnormal};
@@ -22,16 +24,6 @@ pub const RELEASE_MS: f32 = 50.0;
 /// The level added to every member's detector (−100 dBFS): no division by
 /// zero, and silent members share the gain by weight.
 pub const LEVEL_FLOOR: f32 = 1e-5;
-/// The range of a member's weight, dB.
-pub const WEIGHT_DB: RangeInclusive<f32> = -12.0..=12.0;
-/// The range of the NOM gate threshold, dB below the loudest member.
-pub const THRESHOLD_DB: RangeInclusive<f32> = -20.0..=0.0;
-/// The NOM gate threshold of a new group, dB.
-pub const DEFAULT_THRESHOLD_DB: f32 = -6.0;
-/// The range of the NOM step, dB for each doubling of open microphones.
-pub const NOM_STEP_DB: RangeInclusive<f32> = 0.0..=6.0;
-/// The NOM step of a new group, dB.
-pub const DEFAULT_NOM_STEP_DB: f32 = 3.0;
 /// How fast a member's noise floor rises, dB per second.
 pub const NOISE_RISE_DB_S: f32 = 6.0;
 /// How far over its noise floor a member must be for its gate to open, dB.

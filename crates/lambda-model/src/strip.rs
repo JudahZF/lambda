@@ -1,7 +1,7 @@
 //! Channels, buses, sends and the small enums that they use.
 
-use lambda_dsp::base::StereoMode;
-use lambda_dsp::{BusFormat, Width};
+use lambda_catalogue::base::StereoMode;
+use lambda_catalogue::{BusFormat, Width};
 use minicbor::decode::{self, Decoder};
 use minicbor::encode::{self, Encoder, Write};
 use minicbor::{Decode, Encode};
@@ -125,12 +125,12 @@ impl Position {
         elevation: 0.0,
         divergence: 0.0,
         centre: 100.0,
-        spread: lambda_dsp::surround::DEFAULT_SPREAD_DEG,
+        spread: lambda_catalogue::surround::DEFAULT_SPREAD_DEG,
     };
 
     /// The position in DSP units: shares from percent to 0..1.
-    pub fn dsp(self) -> lambda_dsp::surround::Position {
-        lambda_dsp::surround::Position {
+    pub fn dsp(self) -> lambda_catalogue::surround::Position {
+        lambda_catalogue::surround::Position {
             azimuth: self.azimuth,
             elevation: self.elevation,
             divergence: self.divergence / 100.0,

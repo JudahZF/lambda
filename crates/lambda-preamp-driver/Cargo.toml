@@ -6,6 +6,8 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 publish.workspace = true
+license = "MIT"
+repository.workspace = true
 
 # For driver authors and for the host: no other Lambda crate.
 [dependencies]

@@ -10,8 +10,8 @@ mod factory;
 
 use std::fmt;
 
-use lambda_dsp::base::StereoMode;
-use lambda_dsp::{FxKind, ParamId, Width};
+use lambda_catalogue::base::StereoMode;
+use lambda_catalogue::{FxKind, ParamId, Width};
 use minicbor::decode::{self, Decoder};
 use minicbor::encode::{self, Encoder, Write};
 use minicbor::{Decode, Encode};

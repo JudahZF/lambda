@@ -9,7 +9,7 @@
 //! opens talkback. The engine clears both on switches in a show that it
 //! loads or starts with.
 
-use lambda_dsp::generator::{DEFAULT_FREQ_HZ, DEFAULT_LEVEL_DB, GeneratorKind};
+use lambda_catalogue::generator::{DEFAULT_FREQ_HZ, DEFAULT_LEVEL_DB, GeneratorKind};
 use minicbor::{Decode, Encode};
 
 use crate::cue::CueId;
@@ -137,7 +137,7 @@ pub enum TalkbackParam {
 
 /// Codec for a [`GeneratorKind`] as its code.
 mod kind {
-    use lambda_dsp::generator::GeneratorKind;
+    use lambda_catalogue::generator::GeneratorKind;
     use minicbor::decode::{Decoder, Error as DecodeError};
     use minicbor::encode::{Encoder, Error as EncodeError, Write};
 

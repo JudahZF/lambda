@@ -1,6 +1,5 @@
-//! A Windows plug-in rack in the real host, routed to the Windows plug-in VM
-//! (`plans/2026-11-06-windows-plugin-vm.html`), on a private JACK server, and
-//! the VM screen from QEMU's VNC socket.
+//! A Windows plug-in rack in the real host, routed to the Windows plug-in VM,
+//! on a private JACK server, and the VM screen from QEMU's VNC socket.
 //!
 //! It needs the phase V0 VM in agent mode with the Lambda test plug-in
 //! (`tools/vm-v0`, `V0_MODE=agent`): `LAMBDA_TEST_VM_DIR` names its directory.

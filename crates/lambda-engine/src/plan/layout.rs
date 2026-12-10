@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::time::Duration;
 
 use lambda_dsp::preamp_model::PreampModel;
-use lambda_dsp::{BusFormat, FxKind, ParamId, SampleRate, Width};
+use lambda_dsp::{BusFormat, FxKind, FxLatency, ParamId, SampleRate, Width};
 use lambda_model::{
     AlignmentGroupId, AutomixGroupParam, AutomixMemberParam, BusId, BusParam, Channel,
     ChannelParam, CueId, CueParam, CueSource, DirectTap, FxId, FxInstance, GeneratorParam,

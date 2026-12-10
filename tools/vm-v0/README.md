@@ -1,11 +1,11 @@
 # Phase V0: the Windows plug-in VM probe
 
-Phase V0 of `plans/2026-11-06-windows-plugin-vm.html` asks one question: can a Windows
-guest answer a rack lane at 32 frames and 96 kHz inside the window that the reference
-show gives its channel racks? This harness builds that guest by hand and measures it.
+Phase V0 of the Windows plug-in VM asks one question: can a Windows guest answer a
+rack lane at 32 frames and 96 kHz inside the window that the reference show gives its
+channel racks? This harness builds that guest by hand and measures it.
 
 It is not the product VM (phase V3 builds that in `nix/`). It has two VM ports, the
-layout of the plan's section 06 for devbox, no network device and no display window.
+layout for devbox, no network device and no display window.
 
 ## What runs
 

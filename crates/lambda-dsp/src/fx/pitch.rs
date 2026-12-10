@@ -6,9 +6,11 @@
 
 use std::f64::consts::PI;
 
+use lambda_catalogue::fx::pitch::{MAX_DELAY_MS, MAX_FEEDBACK};
+
 use crate::{
-    Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, Unit,
-    base::pan_gains, db_to_gain, flush_subnormal,
+    Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, base::pan_gains,
+    db_to_gain, flush_subnormal,
 };
 
 /// The length of the tap sweep window.
@@ -16,53 +18,6 @@ const WINDOW_MS: f64 = 30.0;
 /// The crossfade length, as a fraction of one sweep. Two crossfades per
 /// sweep, so one tap plays alone half of the time.
 const CROSSFADE: f64 = 0.25;
-/// The largest voice delay parameter.
-const MAX_DELAY_MS: f32 = 500.0;
-/// The largest feedback. With at most 1.25 of Hermite gain, the loop stays below unity.
-const MAX_FEEDBACK: f32 = 0.75;
-
-macro_rules! voice_params {
-    ($(($base:literal, $key:literal, $name:literal, $cents:literal, $delay_ms:literal, $pan:literal)),+ $(,)?) => {
-        &[
-            ParamDesc::linear(1, "mix_percent", "Mix", Unit::Percent, 0.0, 100.0, 50.0),
-            ParamDesc::linear(
-                2, "feedback_percent", "Feedback", Unit::Percent, 0.0, MAX_FEEDBACK * 100.0, 0.0,
-            ),
-            $(
-                ParamDesc::linear(
-                    $base + 1,
-                    concat!("voice_", $key, "_semitones"),
-                    concat!("Voice ", $name, " pitch"),
-                    Unit::Semitones, -12.0, 12.0, 0.0,
-                ).in_group(concat!("Voice ", $name), $base / 16),
-                ParamDesc::linear(
-                    $base + 2,
-                    concat!("voice_", $key, "_fine_cents"),
-                    concat!("Voice ", $name, " fine"),
-                    Unit::Cents, -50.0, 50.0, $cents,
-                ).in_group(concat!("Voice ", $name), $base / 16),
-                ParamDesc::linear(
-                    $base + 3,
-                    concat!("voice_", $key, "_delay_ms"),
-                    concat!("Voice ", $name, " delay"),
-                    Unit::Ms, 0.0, MAX_DELAY_MS, $delay_ms,
-                ).in_group(concat!("Voice ", $name), $base / 16),
-                ParamDesc::linear(
-                    $base + 4,
-                    concat!("voice_", $key, "_level_db"),
-                    concat!("Voice ", $name, " level"),
-                    Unit::Db, f32::NEG_INFINITY, 0.0, 0.0,
-                ).in_group(concat!("Voice ", $name), $base / 16),
-                ParamDesc::linear(
-                    $base + 5,
-                    concat!("voice_", $key, "_pan_percent"),
-                    concat!("Voice ", $name, " pan"),
-                    Unit::Percent, -100.0, 100.0, $pan,
-                ).in_group(concat!("Voice ", $name), $base / 16),
-            )+
-        ]
-    };
-}
 
 /// Evaluates the 4-point cubic Hermite (Catmull-Rom) curve through
 /// `[x(-1), x(0), x(1), x(2)]` at `u` in `0..1`, in `f32`.
@@ -379,10 +334,7 @@ pub struct PitchShift {
 }
 
 impl Kernel for PitchShift {
-    const PARAMS: &'static [ParamDesc] = voice_params![
-        (16, "a", "A", 9.0, 0.0, -60.0),
-        (32, "b", "B", -9.0, 10.0, 60.0),
-    ];
+    const PARAMS: &'static [ParamDesc] = lambda_catalogue::fx::pitch::PITCH_SHIFT_PARAMS;
 
     fn latency(_rate: SampleRate) -> u32 {
         0

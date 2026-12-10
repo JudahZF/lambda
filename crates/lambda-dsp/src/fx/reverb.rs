@@ -3,9 +3,11 @@
 //! The delay rings, all-pass diffusers and FDN core are shared with the
 //! gated reverb (`gated_reverb.rs`).
 
+use lambda_catalogue::fx::reverb::HIGH_CUT_OFF_HZ;
+
 use super::delay::one_pole;
 use crate::{
-    Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, Unit, Width,
+    Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, Width,
     flush_subnormal,
 };
 
@@ -30,7 +32,6 @@ const PHASE_SEEDS: [u32; LINES] = [
 const MODULATION_HZ: [f64; LINES] = [0.071, 0.083, 0.097, 0.113, 0.127, 0.139, 0.157, 0.173];
 const LEFT_OUTPUT_SIGNS: [f32; LINES] = [1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0];
 const RIGHT_OUTPUT_SIGNS: [f32; LINES] = [1.0, 1.0, 1.0, 1.0, -1.0, -1.0, -1.0, -1.0];
-const MODES: &[&str] = &["Room", "Hall", "Plate 140", "Hall 224", "Ambience"];
 /// Early reflection taps of the Ambience mode: base frames at 48 kHz.
 const EARLY_FRAMES: [f64; LINES] = [149.0, 251.0, 379.0, 509.0, 661.0, 829.0, 1013.0, 1231.0];
 const EARLY_LEFT_GAINS: [f32; LINES] = [0.17, -0.145, 0.125, -0.105, 0.09, -0.075, 0.065, -0.055];
@@ -38,8 +39,6 @@ const EARLY_RIGHT_GAINS: [f32; LINES] = [0.17, 0.145, -0.125, -0.105, 0.09, 0.07
 /// The FDN output gain of the Ambience mode. Early reflections carry most
 /// of its energy.
 const AMBIENCE_LATE_GAIN: f32 = 0.35;
-/// The high cut at this value or above is off.
-const HIGH_CUT_OFF_HZ: f32 = 20_000.0;
 /// The low cut at 0 Hz is off; the filter then rests at this corner.
 const LOW_CUT_REST_HZ: f64 = 20.0;
 /// The crossover of the bass decay shelf in each FDN line, in Hz.
@@ -509,52 +508,7 @@ fn hadamard(values: &mut [f32; LINES]) {
 }
 
 impl Kernel for Reverb {
-    const PARAMS: &'static [ParamDesc] = &[
-        ParamDesc::choice(1, "mode", "Mode", MODES, 1),
-        ParamDesc::linear(2, "predelay_ms", "Pre-delay", Unit::Ms, 0.0, 200.0, 20.0),
-        ParamDesc::log(3, "decay_ms", "Decay", Unit::Ms, 200.0, 10_000.0, 1_800.0),
-        ParamDesc::linear(5, "mix_percent", "Mix", Unit::Percent, 0.0, 100.0, 100.0),
-        ParamDesc::linear(6, "size_percent", "Size", Unit::Percent, 50.0, 200.0, 100.0),
-        ParamDesc::linear(
-            7,
-            "width_percent",
-            "Width",
-            Unit::Percent,
-            0.0,
-            100.0,
-            100.0,
-        ),
-        // ID 4 belonged to the removed damping_hz draft. Do not reuse it.
-        ParamDesc::linear(
-            8,
-            "damping_percent",
-            "Damping",
-            Unit::Percent,
-            0.0,
-            100.0,
-            50.0,
-        ),
-        ParamDesc::linear(9, "low_cut_hz", "Low cut", Unit::Hz, 0.0, 1_000.0, 0.0),
-        ParamDesc::log(
-            10,
-            "high_cut_hz",
-            "High cut",
-            Unit::Hz,
-            500.0,
-            HIGH_CUT_OFF_HZ,
-            HIGH_CUT_OFF_HZ,
-        ),
-        ParamDesc::linear(
-            11,
-            "early_percent",
-            "Early reflections",
-            Unit::Percent,
-            0.0,
-            100.0,
-            0.0,
-        ),
-        ParamDesc::linear(12, "bass_decay", "Bass decay", Unit::Ratio, 0.5, 2.0, 1.0),
-    ];
+    const PARAMS: &'static [ParamDesc] = lambda_catalogue::fx::reverb::REVERB_PARAMS;
 
     fn latency(_rate: SampleRate) -> u32 {
         0

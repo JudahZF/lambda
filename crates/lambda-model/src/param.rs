@@ -6,9 +6,9 @@
 
 use std::ops::RangeInclusive;
 
-use lambda_dsp::base::StereoMode;
-use lambda_dsp::generator::GeneratorKind;
-use lambda_dsp::{BusFormat, ParamDesc, ParamId, ParamKind, Width};
+use lambda_catalogue::base::StereoMode;
+use lambda_catalogue::generator::GeneratorKind;
+use lambda_catalogue::{BusFormat, ParamDesc, ParamId, ParamKind, Width};
 use minicbor::decode::{self, Decoder};
 use minicbor::encode::{self, Encoder, Write};
 use minicbor::{Decode, Encode};
@@ -23,7 +23,7 @@ use crate::signals::{GeneratorParam, TalkbackParam};
 use crate::strip::{BusSend, Position, Solo, SourceSide, Tap};
 
 /// The value ranges of the base strip, sends and the cue bus. The model
-/// owns these ranges; FX ranges come from the `lambda-dsp` catalogue.
+/// owns these ranges; FX ranges come from `lambda-catalogue`.
 pub mod range {
     use std::ops::RangeInclusive;
 
@@ -59,11 +59,11 @@ pub mod range {
     pub const CUE_DELAY_MS: RangeInclusive<f32> = BUS_DELAY_MS;
     /// Signal generator frequency, Hz.
     pub const GENERATOR_HZ: RangeInclusive<f32> =
-        lambda_dsp::generator::MIN_FREQ_HZ..=lambda_dsp::generator::MAX_FREQ_HZ;
+        lambda_catalogue::generator::MIN_FREQ_HZ..=lambda_catalogue::generator::MAX_FREQ_HZ;
     /// Signal generator level, dBFS: the sine peak, the noise RMS. At the
     /// top no kind reaches full scale.
     pub const GENERATOR_DB: RangeInclusive<f32> =
-        lambda_dsp::generator::MIN_LEVEL_DB..=lambda_dsp::generator::MAX_LEVEL_DB;
+        lambda_catalogue::generator::MIN_LEVEL_DB..=lambda_catalogue::generator::MAX_LEVEL_DB;
     /// Talkback level, dB. `-inf` is off.
     pub const TALKBACK_DB: RangeInclusive<f32> = f32::NEG_INFINITY..=10.0;
     /// Azimuth of a position, degrees: 0 at the front, positive to the

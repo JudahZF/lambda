@@ -10,7 +10,7 @@
 
 use std::num::NonZeroU16;
 
-use lambda_dsp::{FxKind, ParamId, SampleRate, Width, db_to_gain};
+use lambda_dsp::{FxKind, FxLatency, ParamId, SampleRate, Width, db_to_gain};
 use lambda_engine::offline::{Offline, OfflineConfig};
 use lambda_engine::plan::{BlockFrames, IoChannels, Planar};
 use lambda_model::{

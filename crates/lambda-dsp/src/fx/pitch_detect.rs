@@ -9,6 +9,8 @@
 //! boundaries and its cost is the same on every frame. It allocates
 //! nothing.
 
+pub use lambda_catalogue::fx::ROOTS;
+
 use crate::{SampleRate, flush_subnormal};
 
 use super::eq::{Coefficients, Design, FilterState, tangent};
@@ -39,11 +41,6 @@ const VOICED_ON: f32 = 0.15;
 const VOICED_OFF: f32 = 0.3;
 /// The lowest mean square of a voiced window: −55 dBFS RMS.
 const SILENCE: f32 = 3.162_277_7e-6;
-
-/// The root note choices, from C.
-pub const ROOTS: &[&str] = &[
-    "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
-];
 
 // The pitch classes of each scale, in semitones above the root.
 /// Every semitone.

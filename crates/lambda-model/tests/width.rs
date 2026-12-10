@@ -146,7 +146,7 @@ fn going_to_mono_resets_the_stereo_image_and_the_bus_stereo_values() {
     let main = StripRef::Bus(MAIN);
     assert_eq!(
         show.bus(MAIN).unwrap().format,
-        lambda_dsp::BusFormat::Stereo
+        lambda_catalogue::BusFormat::Stereo
     );
     show.apply(&[set_width(kick, Width::Stereo)]).unwrap();
     show.channels[0].stereo_mode = StereoMode::MidSide;

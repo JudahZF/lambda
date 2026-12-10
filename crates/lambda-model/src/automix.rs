@@ -47,11 +47,11 @@ pub enum AutomixGroupParam {
     #[n(0)]
     On,
     /// The NOM gate threshold in dB below the loudest member (see
-    /// [`lambda_dsp::automix::THRESHOLD_DB`]).
+    /// [`lambda_catalogue::automix::THRESHOLD_DB`]).
     #[n(1)]
     Threshold,
     /// The NOM step in dB for each doubling of open microphones (see
-    /// [`lambda_dsp::automix::NOM_STEP_DB`]).
+    /// [`lambda_catalogue::automix::NOM_STEP_DB`]).
     #[n(2)]
     NomStep,
 }
@@ -60,7 +60,7 @@ pub enum AutomixGroupParam {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
 #[cbor(index_only)]
 pub enum AutomixMemberParam {
-    /// The weight in dB (see [`lambda_dsp::automix::WEIGHT_DB`]).
+    /// The weight in dB (see [`lambda_catalogue::automix::WEIGHT_DB`]).
     #[n(0)]
     Weight,
     /// True while the member passes at unity and is not in the sum.
@@ -149,8 +149,8 @@ impl AutomixGroup {
             members: Vec::new(),
             mode: AutomixMode::GainSharing,
             monitors: false,
-            threshold_db: lambda_dsp::automix::DEFAULT_THRESHOLD_DB,
-            nom_step_db: lambda_dsp::automix::DEFAULT_NOM_STEP_DB,
+            threshold_db: lambda_catalogue::automix::DEFAULT_THRESHOLD_DB,
+            nom_step_db: lambda_catalogue::automix::DEFAULT_NOM_STEP_DB,
         }
     }
 }
@@ -213,11 +213,11 @@ impl Show {
                     AutomixGroupParam::On => (Switch(group.on), ValueSpec::Switch),
                     AutomixGroupParam::Threshold => (
                         Number(group.threshold_db),
-                        number(lambda_dsp::automix::THRESHOLD_DB),
+                        number(lambda_catalogue::automix::THRESHOLD_DB),
                     ),
                     AutomixGroupParam::NomStep => (
                         Number(group.nom_step_db),
-                        number(lambda_dsp::automix::NOM_STEP_DB),
+                        number(lambda_catalogue::automix::NOM_STEP_DB),
                     ),
                 }
             }
@@ -229,7 +229,7 @@ impl Show {
                 match param {
                     AutomixMemberParam::Weight => (
                         Number(member.weight_db),
-                        number(lambda_dsp::automix::WEIGHT_DB),
+                        number(lambda_catalogue::automix::WEIGHT_DB),
                     ),
                     AutomixMemberParam::Bypass => (Switch(member.bypass), ValueSpec::Switch),
                     AutomixMemberParam::Chair => (Switch(member.chair), ValueSpec::Switch),
