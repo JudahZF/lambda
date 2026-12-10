@@ -27,15 +27,10 @@ nix develop -c tools/check.sh -p lambda-host
 
 `tools/check.sh` checks formatting (`cargo fmt`), `clippy` (including `-D clippy::unwrap_used -D clippy::expect_used` outside tests), the test suite, generated DSP test vectors, client/engine crate boundaries, the web UI build and tests, and the Superposition revision pin.
 
-## Contributor License Agreement (Inbound Dual-Licensing Grant)
+## Contributor License Agreement
 
-Lambda's core product is dual-licensed under the GNU AGPLv3 and a commercial license, while its ecosystem and SDK crates are MIT-licensed (see [`COMMERCIAL_LICENSE.md`](COMMERCIAL_LICENSE.md)). To keep the project dual-licensable without having to re-contact every contributor for future license terms, all contributions are accepted under the following terms:
+Lambda's core product is dual-licensed under the GNU AGPLv3 and a commercial license (see [`COMMERCIAL_LICENSE.md`](COMMERCIAL_LICENSE.md)). So each contributor signs the [Contributor License Agreement](CLA.md) once. You keep the copyright in your work, and you give Judah Fuller a license to distribute it under the open-source licenses and under commercial licenses.
 
-By submitting a pull request, patch, or other contribution to this repository, you agree that:
-
-1. **You retain copyright** in your contributions. You are not assigning ownership of your work.
-2. **You grant Judah Fuller a perpetual, worldwide, non-exclusive, irrevocable, royalty-free copyright and patent license** to use, reproduce, modify, display, perform, distribute, and sublicense your contribution as part of Lambda — under both open-source licenses (including GNU AGPLv3 and MIT) and commercial licenses.
-3. **You have the right to grant this license.** Your contribution is your original work (or work you are legally authorized to submit under these terms), and if your employer or another party has rights to your work, you have obtained their permission to contribute it.
-4. **No warranty.** Unless required by law or agreed in writing, you provide your contribution on an "as is" basis, without warranties or conditions of any kind.
+When you open a pull request, a bot asks you to sign with a comment on the pull request. The `CLA signatures` check of the pull request passes when every author of its commits has signed.
 
 If you cannot agree to these terms, please do not submit a pull request. For questions about licensing or contributions, contact **judah@judahfuller.com**.
