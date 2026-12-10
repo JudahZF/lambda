@@ -1615,6 +1615,7 @@ impl Supervisor {
     /// Writes a committed value, unless it is the echo of a window edit,
     /// which the plug-in has already. A busy pipe keeps it for later.
     fn set_value(&mut self, fx: FxId, param: PluginParamId, value: f32) {
+        let shared = Arc::clone(&self.shared);
         let Some((rack, segment, local)) = self.find(fx) else {
             return;
         };
@@ -1627,6 +1628,11 @@ impl Supervisor {
         if plugin.feedback.echo(param, value) {
             return;
         }
+        // This value is newer than news of the parameter that the control
+        // thread did not take yet (an adopted value, a window edit). The
+        // engine would commit that news after this value and send it here
+        // as a write: the old value would come back.
+        lock(&shared).edits.remove(&(fx, param));
         plugin.values.insert(param, value);
         plugin.stale.insert(param);
         let Some(segment) = rack.segments.get_mut(segment) else {
@@ -2718,7 +2724,76 @@ pub fn helper_dir() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    use lambda_engine::plan::BlockFrames;
+    use lambda_engine::rack::{RackRuntime, RuntimeKind};
+    use lambda_model::{ChannelId, FxInstance, PluginRef, SampleRate, StripRef, Width};
+
     use super::*;
+
+    /// Defect: the parameters of a new instance were all read before the
+    /// operator's first value. The adopted value waited as news for the
+    /// control thread, the operator's value went to the plug-in, and then
+    /// the engine committed the news and wrote the old value back. A
+    /// committed value removes the news of its parameter.
+    #[test]
+    fn a_committed_value_removes_the_news_that_it_replaces() {
+        let dir = std::env::temp_dir().join(format!("lambda-news-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let mut supervisor = Supervisor::new(
+            SupervisorConfig {
+                helpers: dir.clone(),
+                folders: Some(Vec::new()),
+                dir: dir.clone(),
+                #[cfg(target_os = "linux")]
+                cores: Vec::new(),
+                #[cfg(target_os = "linux")]
+                vm: None,
+                window_cap: None,
+            },
+            Arc::clone(&shared),
+            Arc::new(AtomicU64::new(1)),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            None,
+        );
+        let fx = FxId::generate();
+        let plugin = PluginRef {
+            class_id: "0123456789ABCDEF0123456789ABCDEF".into(),
+            name: "Gain".into(),
+            ..PluginRef::default()
+        };
+        supervisor.open(OpenRack {
+            id: 1,
+            spec: RackSpec {
+                strip: StripRef::Channel(ChannelId::generate()),
+                width: Width::Mono,
+                rate: SampleRate::try_from(48_000).unwrap(),
+                block: BlockFrames::new(64).unwrap(),
+                window: Duration::from_millis(1),
+                plugins: vec![FxInstance::plugin(fx, Width::Mono, plugin)],
+                runtime: RackRuntime {
+                    kind: RuntimeKind::Linux,
+                    epoch: 0,
+                },
+            },
+            banks: [
+                SharedMemoryRegion::create(1).unwrap(),
+                SharedMemoryRegion::create(2).unwrap(),
+            ],
+            recovery: Arc::new(RackRecoverySignal::new()),
+            shared: Arc::new(LaneShared::new(0)),
+        });
+        let (gain, other) = (PluginParamId(7), PluginParamId(8));
+        lock(&shared)
+            .edits
+            .extend([((fx, gain), 0.5), ((fx, other), 0.5)]);
+
+        supervisor.set_value(fx, gain, 0.25);
+
+        let news: Vec<_> = lock(&shared).edits.keys().copied().collect();
+        assert_eq!(news, [(fx, other)], "the news of another parameter stays");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     /// Finding K3: a refused read is tried again until [`READ_TRIES`]
     /// refusals, then the parameter is unread, so adoption does not end
