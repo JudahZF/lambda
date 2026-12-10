@@ -3547,8 +3547,10 @@ pictures differs.
   (`lambda-editors-read`) per session reads it. The control loop gives the
   relay the clients' `Picture`, `StopPicture` and `Input` requests and the
   `OpenEditor` requests (for the holder), and sends the answers that the
-  relay made at each pass; it never waits for the relay. No real-time
-  thread touches any of it.
+  relay made at each pass; it never waits for the relay. The relay wakes
+  the control loop when an answer waits (`StreamHandle::wake_with`, a
+  `clients::Waker` on the loop's inbox), so the answer goes out at once,
+  not at the next 5 ms tick. No real-time thread touches any of it.
 - *Windows.* A normal window belongs to the instance whose worker
   (`_NET_WM_PID`) and zero-based slot (`_SUPERPOSITION_SLOT`) it carries
   (`Shared::owners`, which the supervisor updates when a worker starts or
@@ -3566,14 +3568,20 @@ pictures differs.
   a window that is new to it, a new size, or `full` give every tile. A run
   of changed tiles in one tile row (at most 16) is one rectangle of RGB
   rows, raw DEFLATE at level 1 (`miniz_oxide`: pure Rust, so every UI
-  target, the web client included, decodes it). Bounds: one picture per
-  client every 25 ms at most (40 a second, so a page that asks again at
-  once gets at least the 30 it needs); at most 768 KiB of pixel data per picture
+  target, the web client included, decodes it). Bounds: one picture of an
+  editor per client every 10 ms at most (100 a second: less than the
+  streamer's 1/60 s between captures of one window, so a window that
+  changes all the time is never held back, and a change soon after a
+  picture waits at most 10 ms; the VM screen keeps 25 ms); at most 768 KiB
+  of pixel data per picture
   (the rest is owed to the next one); one picture request per client in
   flight, so a slow client gets the latest pixels once, never a queue, and
   the hub's backlog of 128 messages never fills with pictures. A window
   shows once its first pixels came. ZamComp (800 × 107): about 40 KB for
   the whole window, 5.4 to 7.4 KB for one turned knob (two tile rectangles).
+  A drag step on its knob shows at the client about 10 ms after the input
+  (95th percentile 17 ms), nearly all of it before the streamer gets the
+  window's damage: the worker's editor draws the step at its own pace.
 - *Control.* The client that sent `OpenEditor` last holds the editor; only
   its input reaches the window (`Failed(NotInControl)` for another), and
   `Picture::control` tells each client. A client that goes holds nothing.
@@ -4945,6 +4953,20 @@ a unit file and a README; it needs the glibc version that the README names.
   is not ordered in; and fewer codec steps for an in-process client
   (zstd, then DEFLATE), which cost about 1 ms each for such a window and
   would need a protocol change.
+- Streamed editors without waits in Lambda (10 December 2026, section 8.9,
+  "Streamed editors"). Measured on Linux with ZamComp
+  (`plugins_editor::a_streamed_editor_shows_a_drag_soon`, 60 drag steps
+  each, from the input to the first picture at the client with the
+  step's look): 12 ms median, 21 ms 95th percentile after a quiet
+  window; 16 ms and 23 ms for a step soon after a picture. Two waits were
+  Lambda's: the answer waited up to 5 ms for the control loop's tick,
+  and a step soon after a picture waited up to 25 ms for the relay's
+  bound. Now the relay wakes the control loop, and the bound is 10 ms:
+  10 ms and 17 ms after quiet, 12 ms and 17 ms in a drag. The rest is the
+  worker's editor drawing the step (0 to 17 ms) and the streamer's capture;
+  zstd decoding (about 0.04 ms) and the DEFLATE encoding of a knob's
+  tiles (about 0.1 ms) were never the cost. The streamer already captures
+  on damage, at once after a quiet window, so it was not changed.
 - An editor fault is not the plug-in's (26 November 2026, the first Mac
   report). Its worker answers the supervisor's parameter reads on the
   window's thread, not by stopping its audio, and refuses other work that

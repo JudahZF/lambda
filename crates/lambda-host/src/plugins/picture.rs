@@ -16,7 +16,8 @@
 //!   its pixels as RGB rows, compressed with raw DEFLATE at level 1.
 //! - **Pace.** A client has one picture request at a time ([`Watch`]). It
 //!   gets its answer when something changed for it, at most every
-//!   [`PICTURE_INTERVAL`].
+//!   [`PICTURE_INTERVAL`] or the interval that its relay sets
+//!   ([`Watch::every`]).
 
 use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
@@ -24,9 +25,9 @@ use std::time::{Duration, Instant};
 use lambda_model::FxId;
 use lambda_protocol::{MAX_PICTURE_BYTES, Picture, PictureRect, PictureWindow, RequestId};
 
-/// The least time between two pictures for one client: 40 a second, above
-/// the 30 a second that a page needs, so a client that asks again at once
-/// gets at least 30.
+/// The least time between two pictures for one client, by default: 40 a
+/// second, above the 30 a second that a page needs, so a client that asks
+/// again at once gets at least 30.
 pub(super) const PICTURE_INTERVAL: Duration = Duration::from_millis(25);
 
 /// The tile edge, in pixels: the streamer's tile size.
@@ -259,6 +260,8 @@ pub(super) struct Watch {
     asked: Option<(RequestId, bool)>,
     /// When the client got its last picture.
     sent: Option<Instant>,
+    /// The least time between two pictures.
+    interval: Duration,
 }
 
 /// What [`Watch::poll`] found for a client.
@@ -278,7 +281,13 @@ impl Watch {
             viewer: Viewer::new(fx),
             asked: None,
             sent: None,
+            interval: PICTURE_INTERVAL,
         }
+    }
+
+    /// The same, with at least `interval` between two pictures.
+    pub(super) fn every(self, interval: Duration) -> Self {
+        Self { interval, ..self }
     }
 
     /// The picture request that waits.
@@ -312,7 +321,7 @@ impl Watch {
         if !full && !self.viewer.waits(screen, layers, control) {
             return Poll::Idle;
         }
-        let due = self.sent.map_or(now, |sent| sent + PICTURE_INTERVAL);
+        let due = self.sent.map_or(now, |sent| sent + self.interval);
         if due > now {
             return Poll::Wait(due - now);
         }
