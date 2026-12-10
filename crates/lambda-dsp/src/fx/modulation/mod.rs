@@ -16,10 +16,12 @@ use std::f64::consts::{PI, TAU};
 
 use lambda_catalogue::fx::modulation::HIGH_CUT_OFF_HZ;
 
-use crate::{SampleRate, flush_subnormal};
+use crate::{SUBNORMAL_FLOOR, SampleRate, flush_subnormal};
 
 /// One full LFO turn in phase steps: the phase is a wrapping `u32`.
 const TURN: f64 = 4_294_967_296.0;
+/// `1 / TURN`. A power of two, so `x * PER_TURN` has the bits of `x / TURN`.
+const PER_TURN: f64 = 1.0 / TURN;
 /// Fractions of a turn in phase steps, rounded to the nearest step.
 const QUARTER_TURN: u32 = 0x4000_0000;
 const HALF_TURN: u32 = 0x8000_0000;
@@ -46,7 +48,11 @@ fn phase_step(rate_hz: f32, rate: SampleRate) -> u32 {
     reason = "the clamped offset is in 0..=2^31"
 )]
 fn phase_offset(degrees: f32) -> u32 {
-    (f64::from(degrees.clamp(0.0, 180.0)) / 360.0 * TURN).round() as u32
+    let offset = f64::from(degrees.clamp(0.0, 180.0)) / 360.0 * TURN;
+    // `round` without the libm call: the offset is not negative, so the
+    // cast truncates to its floor, and the fraction below is exact.
+    let whole = offset as u32;
+    whole + u32::from(offset - f64::from(whole) >= 0.5)
 }
 
 /// The pole of a one-pole low-pass at `cutoff_hz`. The off value gives 0.
@@ -60,6 +66,27 @@ fn low_pass_pole(cutoff_hz: f32, rate: SampleRate) -> f32 {
     } else {
         (-TAU * f64::from(cutoff_hz) / f64::from(rate.hz())).exp() as f32
     }
+}
+
+/// [`flush_subnormal`] as a branch. The predictor learns it, so the flush
+/// stays off the dependency chain of a recurrence, where a select would
+/// add its latency to every sample. +0 is its own flush, so silence does
+/// not take the slow path.
+#[inline]
+fn flush_chain(x: f32) -> f32 {
+    if x.abs() < SUBNORMAL_FLOOR && x.to_bits() != 0 {
+        flushed()
+    } else {
+        x
+    }
+}
+
+/// The 0 of [`flush_chain`], out of line so that LLVM keeps the branch.
+/// `black_box` stops LLVM from folding the constant back into a select.
+#[cold]
+#[inline(never)]
+fn flushed() -> f32 {
+    std::hint::black_box(0.0)
 }
 
 /// The waveform of a periodic LFO.
@@ -81,10 +108,15 @@ impl Shape {
     /// The LFO value in -1..=1 at `phase`. Both shapes are 0 and rising at
     /// phase 0, and +1 at a quarter turn.
     fn value(self, phase: u32) -> f64 {
-        let turns = f64::from(phase) / TURN;
         match self {
-            Self::Sine => (TAU * turns).sin(),
-            Self::Triangle => 1.0 - 4.0 * ((turns + 0.25).fract() - 0.5).abs(),
+            Self::Sine => (TAU * (f64::from(phase) * PER_TURN)).sin(),
+            // `1 - 4 * |fract(turns + 1/4) - 1/2|` in phase steps. Every
+            // step of that form is an exact multiple of 2^-32 in -1..=2, so
+            // this integer form has the same bits.
+            Self::Triangle => {
+                let distance = phase.wrapping_add(QUARTER_TURN).abs_diff(HALF_TURN);
+                (f64::from(QUARTER_TURN) - f64::from(distance)) / f64::from(QUARTER_TURN)
+            }
         }
     }
 }
@@ -134,10 +166,15 @@ impl RandomLfo {
         self.to = self.draw();
     }
 
-    /// The value in -1..1 at `phase` within the current glide.
-    fn value(&self, phase: u32) -> f64 {
-        let turns = f64::from(phase) / TURN;
-        self.from + (self.to - self.from) * 0.5 * (1.0 - (PI * turns).cos())
+    /// The raised cosine `1 - cos(pi * turns)` at `phase`. It does not
+    /// depend on the targets, so LFOs at the same phase share it.
+    fn rise(phase: u32) -> f64 {
+        1.0 - (PI * (f64::from(phase) * PER_TURN)).cos()
+    }
+
+    /// The value in -1..1 at a [`rise`](Self::rise) within the current glide.
+    fn value(&self, rise: f64) -> f64 {
+        self.from + (self.to - self.from) * 0.5 * rise
     }
 }
 
@@ -180,8 +217,9 @@ impl DelayLine {
     )]
     fn read(&self, delay: f64) -> f32 {
         let delay = delay.clamp(MIN_DELAY_FRAMES, self.max_delay);
-        let whole = delay.floor();
-        let u = (delay - whole) as f32;
+        // The delay is positive, so the cast is its floor, with no libm call.
+        let whole = delay as u32;
+        let u = (delay - f64::from(whole)) as f32;
         let k = whole as usize;
         let y0 = self.sample(k);
         if u == 0.0 {
@@ -368,12 +406,12 @@ mod tests {
     fn random_lfo_is_bounded_and_continuous() {
         let mut lfo = RandomLfo::new(0x2545_F491);
         for _ in 0..1_000 {
-            let end = lfo.value(u32::MAX);
+            let end = lfo.value(RandomLfo::rise(u32::MAX));
             assert!((-1.0..1.0).contains(&end));
             lfo.advance();
-            assert!((lfo.value(0) - end).abs() < 1e-9);
+            assert!((lfo.value(RandomLfo::rise(0)) - end).abs() < 1e-9);
         }
         lfo.reset();
-        assert_eq!(lfo.value(0), 0.0);
+        assert_eq!(lfo.value(RandomLfo::rise(0)), 0.0);
     }
 }

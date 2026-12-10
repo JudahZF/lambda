@@ -45,6 +45,10 @@ pub struct FxCells {
     meters: &'static [MeterDesc],
     /// Gain reduction in positive dB.
     reduction: AtomicU32,
+    /// True if the kind reports gain reduction
+    /// ([`FxKind::reports_gain_reduction`]): only then do the strip meters
+    /// list the instance.
+    reports_reduction: bool,
     /// True while a client asks for the detail meters.
     detail: AtomicBool,
     /// Linear sample peaks before and after the insert, per channel.
@@ -129,6 +133,7 @@ impl FxCells {
             channels: fx.channels.clamp(1, MAX_BUS_CHANNELS),
             meters,
             reduction: AtomicU32::new(0),
+            reports_reduction: fx.kind.reports_gain_reduction(),
             detail: AtomicBool::new(false),
             peaks: Default::default(),
             values: meters.iter().map(|_| AtomicU32::new(0)).collect(),
@@ -296,8 +301,10 @@ impl Meters {
     }
 
     /// Reads and resets the cells of `strips`, in that order, as protocol
-    /// meters (dBFS peaks). Skips a strip that the plan does not meter.
-    /// Control thread only, so that no peak is lost; allocates.
+    /// meters (dBFS peaks). Skips a strip that the plan does not meter. The
+    /// gain reduction lists only the FX instances whose kind reports it, so
+    /// not a plug-in. Control thread only, so that no peak is lost;
+    /// allocates.
     pub fn read(&self, strips: &[StripRef]) -> Vec<StripMeters> {
         strips
             .iter()
@@ -315,9 +322,8 @@ impl Meters {
                     input: tap(MeterTap::Input),
                     pre_fader: tap(MeterTap::PreFader),
                     post_fader: tap(MeterTap::PostFader),
-                    reduction: cells
-                        .fx
-                        .iter()
+                    reduction: (cells.fx.iter())
+                        .filter(|fx| fx.reports_reduction)
                         .map(|fx| FxReduction {
                             fx: fx.id,
                             db: take(&fx.reduction),
@@ -432,20 +438,29 @@ mod tests {
     }
 
     /// A read gives the largest value since the last read, then resets.
+    /// The gain reduction lists only the instances whose kind reports it:
+    /// not an EQ, not a plug-in.
     #[test]
     fn read_returns_the_peak_and_resets() {
         let strip = StripRef::Channel(ChannelId::generate());
         let fx = FxId::generate();
+        let inserts = [
+            (FxId::generate(), FxKind::Eq4, true),
+            (fx, FxKind::Compressor, true),
+            (FxId::generate(), FxKind::Plugin, false),
+        ];
         let meters = Meters::new(
             [(
                 strip,
                 1,
-                vec![MeteredFx {
-                    id: fx,
-                    kind: FxKind::Compressor,
-                    channels: 1,
-                    kernel: true,
-                }],
+                (inserts.iter())
+                    .map(|&(id, kind, kernel)| MeteredFx {
+                        id,
+                        kind,
+                        channels: 1,
+                        kernel,
+                    })
+                    .collect(),
                 false,
             )],
             0,
@@ -454,7 +469,7 @@ mod tests {
         meters.peak(index, MeterTap::PostFader, wide(&[0.25, 0.0]));
         meters.peak(index, MeterTap::PostFader, wide(&[0.5, 0.0]));
         meters.peak(index, MeterTap::PostFader, wide(&[0.125, f32::NAN]));
-        meters.fx(index, 0).expect("the FX").reduction(6.0);
+        meters.fx(index, 1).expect("the FX").reduction(6.0);
 
         let first = meters.read(&[strip]);
         assert_eq!(first[0].post_fader, [gain_to_db(0.5)]);
@@ -463,7 +478,7 @@ mod tests {
 
         let second = meters.read(&[strip]);
         assert_eq!(second[0].post_fader, [f32::NEG_INFINITY]);
-        assert_eq!(second[0].reduction[0].db, 0.0);
+        assert_eq!(second[0].reduction, [FxReduction { fx, db: 0.0 }]);
     }
 
     /// Signed kernel values combine by their read mode: `Max` keeps the

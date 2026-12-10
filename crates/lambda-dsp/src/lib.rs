@@ -37,6 +37,7 @@ pub mod generator;
 mod kernel;
 pub mod loudness;
 mod math;
+mod pan_law;
 pub mod preamp_model;
 mod smooth;
 pub mod surround;

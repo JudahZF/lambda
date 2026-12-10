@@ -1439,26 +1439,27 @@ fn slot_table(
             }
         })
     };
-    let mut slots = HashMap::new();
+    let mut slots = Vec::new();
     let mut targets = Vec::new();
     let mut values = Vec::new();
-    let params = (show.strips())
-        .flat_map(|view| show.strip_params(view.strip_ref()))
-        .chain(CueId::ALL.into_iter().flat_map(|cue| {
+    let lookup = show.lookup();
+    let others = (CueId::ALL.into_iter())
+        .flat_map(|cue| {
             std::iter::once(ParamRef::cue_level(cue))
                 .chain(CueParam::ALL.map(|param| ParamRef::cue_param(cue, param)))
-        }))
+        })
         .chain(SIGNAL_PARAMS)
         .chain(show.automix_params());
-    for param in params {
-        let (Ok((value, _)), Some(target), Ok(slot)) = (
-            show.param(&param),
-            resolve(&param),
-            u32::try_from(targets.len()),
-        ) else {
+    let params = (show.strips())
+        .flat_map(|view| lookup.strip_values(view.strip_ref()))
+        .chain(others.map(|param| (param, lookup.param(&param))));
+    for (param, found) in params {
+        let (Ok((value, _)), Some(target), Ok(slot)) =
+            (found, resolve(&param), u32::try_from(targets.len()))
+        else {
             continue;
         };
-        let value = match (target, show.owner(&param)) {
+        let value = match (target, lookup.owner(&param)) {
             (Target::Fader(_), Some(strip)) => show
                 .acting_fader_db(strip)
                 .map_or(value, ParamValue::Number),
@@ -1469,11 +1470,13 @@ fn slot_table(
             }
             _ => value,
         };
-        slots.insert(param, ParamSlot(slot));
+        slots.push((param, ParamSlot(slot)));
         targets.push(target);
         values.push(value);
     }
-    (slots, targets, values)
+    // The map is sized once: growing it slot by slot costs more than the
+    // walk. A later slot of the same parameter replaces an earlier one.
+    (slots.into_iter().collect(), targets, values)
 }
 
 /// The plans that a task's cost reads.
@@ -1716,7 +1719,8 @@ fn cue_cost(ops: &mut Vec<OpCount>, strips: &[StripPlan], cue: CuePlan, rate: Sa
 /// The cost items of one source into a bus of format `to`: channel for
 /// channel into its own format, each source channel into each bus channel
 /// into another surround format, the fold and a stereo source into a
-/// stereo or mono bus, else the measured source op.
+/// stereo or mono bus, else the measured source op of a mono or of a
+/// stereo bus.
 fn source_cost(ops: &mut Vec<OpCount>, from: &StripPlan, to: BusFormat) {
     let format = from.format;
     if to.is_surround() && format == to {
@@ -1730,6 +1734,8 @@ fn source_cost(ops: &mut Vec<OpCount>, from: &StripPlan, to: BusFormat) {
     } else if format.is_surround() {
         add(ops, wide_op(WideOp::Source, format.channels()), 1);
         add(ops, Op::Source(Width::Stereo), 1);
+    } else if to == BusFormat::Mono {
+        add(ops, Op::MonoSource(from.width), 1);
     } else {
         add(ops, Op::Source(from.width), 1);
     }

@@ -39,8 +39,11 @@ struct Voice {
     /// Scale steps (`AutoKey`) or semitones (`Fixed`).
     interval: i32,
     detune_cents: f32,
-    /// The pitch ratio of the current shift.
-    ratio: f64,
+    /// The current shift, in semitones.
+    shift: f64,
+    /// The sweep step of `shift`. It is designed only when the shift
+    /// changes its bits.
+    step: f64,
     shifter: Shifter,
     delay_frames: Smoother,
     gain: Smoother,
@@ -53,7 +56,8 @@ impl Voice {
         Self {
             interval: 0,
             detune_cents: 0.0,
-            ratio: 1.0,
+            shift: 0.0,
+            step: 0.0,
             shifter: Shifter::new(rate),
             delay_frames: Smoother::new(0.0, rate, PARAM_RAMP_MS),
             gain: Smoother::new(0.0, rate, PARAM_RAMP_MS),
@@ -91,20 +95,29 @@ pub struct Harmoniser {
 }
 
 impl Harmoniser {
-    /// Sets the ratio and hold of every voice from its interval, the mode,
-    /// the scale and the input note.
+    /// Sets the sweep step and hold of voice `index` from its interval, the
+    /// mode, the scale and the input note.
     #[allow(clippy::float_cmp, reason = "a hold is for an exact zero shift")]
-    fn update_shifts(&mut self) {
+    fn update_shift(&mut self, index: usize) {
         let note = self.note.unwrap_or(self.root + FIRST_OCTAVE_NOTE);
-        for voice in &mut self.voices {
-            let semitones = if self.fixed {
-                voice.interval
-            } else {
-                scale_step(self.scale, self.root, note, voice.interval) - note
-            };
-            let shift = f64::from(semitones) + f64::from(voice.detune_cents) / 100.0;
-            voice.ratio = (shift / 12.0).exp2();
-            voice.shifter.set_unity(shift == 0.0);
+        let voice = &mut self.voices[index];
+        let semitones = if self.fixed {
+            voice.interval
+        } else {
+            scale_step(self.scale, self.root, note, voice.interval) - note
+        };
+        let shift = f64::from(semitones) + f64::from(voice.detune_cents) / 100.0;
+        if shift.to_bits() != voice.shift.to_bits() {
+            voice.shift = shift;
+            voice.step = Shifter::step((shift / 12.0).exp2(), self.window_frames);
+        }
+        voice.shifter.set_unity(shift == 0.0);
+    }
+
+    /// Sets the sweep step and hold of every voice.
+    fn update_shifts(&mut self) {
+        for index in 0..self.voices.len() {
+            self.update_shift(index);
         }
     }
 }
@@ -170,11 +183,12 @@ impl Kernel for Harmoniser {
             }
             4 => self.mix.set_target(value / 100.0),
             17..=21 | 33..=37 | 49..=53 | 65..=69 => {
-                let voice = &mut self.voices[usize::from(id.0 / 16 - 1)];
+                let index = usize::from(id.0 / 16 - 1);
+                let voice = &mut self.voices[index];
                 match id.0 % 16 {
                     1 => {
                         voice.interval = value.round().clamp(-12.0, 12.0) as i32;
-                        self.update_shifts();
+                        self.update_shift(index);
                     }
                     2 => voice.gain.set_target(db_to_gain(value)),
                     3 => voice.pan.set_target(value / 100.0),
@@ -183,7 +197,7 @@ impl Kernel for Harmoniser {
                         .set_target((f64::from(value) * self.frames_per_ms) as f32),
                     _ => {
                         voice.detune_cents = value;
-                        self.update_shifts();
+                        self.update_shift(index);
                     }
                 }
             }
@@ -215,7 +229,8 @@ impl Kernel for Harmoniser {
             let mut wet = [0.0_f32; 2];
             for voice in &mut self.voices {
                 let delay = f64::from(voice.delay_frames.tick());
-                if !voice.pan.is_settled() {
+                // Mono reads no pan, so its pan never ticks.
+                if self.stereo && !voice.pan.is_settled() {
                     voice.pan_gains = pan_gains(voice.pan.tick());
                 }
                 let gain = voice.gain.tick().clamp(0.0, 1.0);
@@ -226,7 +241,7 @@ impl Kernel for Harmoniser {
                 let shifted = gain
                     * voice
                         .shifter
-                        .tick(&self.line, self.window_frames, delay, voice.ratio);
+                        .tick(&self.line, self.window_frames, delay, voice.step);
                 if self.stereo {
                     wet[0] += voice.pan_gains[0] * shifted;
                     wet[1] += voice.pan_gains[1] * shifted;

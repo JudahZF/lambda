@@ -3,9 +3,9 @@
 
 pub use lambda_catalogue::base::{MAX_ALIGNMENT_MS, StereoMode};
 
-use crate::flush_subnormal;
 use crate::surround::MAX_BUS_CHANNELS;
 use crate::{Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Width};
+use crate::{flush_subnormal, pan_law};
 
 /// The trim, fader and send gain ramp time, in milliseconds.
 pub const GAIN_RAMP_MS: f32 = 10.0;
@@ -90,6 +90,35 @@ impl Ramp {
         self.value
     }
 
+    /// Advances `out.len()` frames and writes the value of each: the values
+    /// of that many [`Ramp::tick`] calls, bit for bit. The value of a frame
+    /// depends only on its place in the ramp, so the loop keeps no state and
+    /// vectorizes.
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "audio gains use f32 precision"
+    )]
+    pub(crate) fn fill(&mut self, out: &mut [f32]) {
+        let (moving, settled) = out.split_at_mut(self.remaining().min(out.len()));
+        let (low, high) = (self.start.min(self.target), self.start.max(self.target));
+        let start = f64::from(self.start);
+        let span = f64::from(self.target) - start;
+        let frames = f64::from(self.frames);
+        for (value, elapsed) in moving.iter_mut().zip(self.elapsed + 1..) {
+            let fraction = f64::from(elapsed) / frames;
+            *value = flush_subnormal(((start + span * fraction) as f32).clamp(low, high));
+        }
+        // `moving` is at most the frames that remain, a `u32`.
+        self.elapsed += moving.len() as u32;
+        if let Some(last) = moving.last_mut() {
+            if self.elapsed == self.frames {
+                *last = self.target;
+            }
+            self.value = *last;
+        }
+        settled.fill(self.value);
+    }
+
     pub(crate) fn reset(&mut self) {
         self.value = self.target;
         self.start = self.target;
@@ -137,14 +166,23 @@ fn linear_gain(db: f32) -> Option<f32> {
     }
 }
 
+/// The frames of one pass over the moving part of a block: the values of a
+/// ramp for these frames fit a buffer on the stack.
+const CHUNK: usize = 64;
+
 /// Applies `y = F(x * g)` in place, with `g` the next gain of `ramp` for each
 /// frame. Frames after the ramp ends share its one settled gain, so that
 /// loop has no ramp state and can vectorize. The result is bit for bit that
-/// of a `tick` per frame.
+/// of a `tick` per frame: a ramp value is flushed already.
 fn apply_ramp(ramp: &mut Ramp, samples: &mut [f32]) {
     let (moving, settled) = samples.split_at_mut(ramp.remaining().min(samples.len()));
-    for sample in moving {
-        *sample = flush_subnormal(*sample * flush_subnormal(ramp.tick()));
+    let mut gains = [0.0; CHUNK];
+    for chunk in moving.chunks_mut(CHUNK) {
+        let gains = &mut gains[..chunk.len()];
+        ramp.fill(gains);
+        for (sample, gain) in chunk.iter_mut().zip(gains) {
+            *sample = flush_subnormal(*sample * *gain);
+        }
     }
     let gain = flush_subnormal(ramp.value());
     for sample in settled {
@@ -184,9 +222,40 @@ impl GainStage {
         flush_subnormal(gain)
     }
 
+    /// Advances `gains.len()` frames and writes the gain of each, as that
+    /// many [`GainStage::next_gain`] calls give them.
+    pub fn next_gains(&mut self, gains: &mut [f32]) {
+        self.gain.fill(gains);
+    }
+
     /// Applies the gain to a mono block in place.
     pub fn process(&mut self, samples: &mut [f32]) {
         apply_ramp(&mut self.gain, samples);
+    }
+
+    /// Adds `F(x * g)` of a mono block to an equal-length destination:
+    /// [`GainStage::process`] and a sum at unity in one pass, with the same
+    /// bits (`y * 1` is `y`).
+    pub fn add(&mut self, source: &[f32], destination: &mut [f32]) {
+        debug_assert_eq!(source.len(), destination.len());
+        let moving = self.gain.remaining().min(source.len());
+        let (source_moving, source) = source.split_at(moving);
+        let (destination_moving, destination) = destination.split_at_mut(moving);
+        let mut gains = [0.0; CHUNK];
+        let chunks = source_moving
+            .chunks(CHUNK)
+            .zip(destination_moving.chunks_mut(CHUNK));
+        for (source, destination) in chunks {
+            let gains = &mut gains[..source.len()];
+            self.gain.fill(gains);
+            for ((destination, &sample), gain) in destination.iter_mut().zip(source).zip(gains) {
+                *destination += flush_subnormal(sample * *gain);
+            }
+        }
+        let gain = flush_subnormal(self.gain.value());
+        for (destination, &sample) in destination.iter_mut().zip(source) {
+            *destination += flush_subnormal(sample * gain);
+        }
     }
 
     /// The gain of every next frame while no new target comes. `None`
@@ -314,18 +383,140 @@ impl AlignmentDelay {
         flush_subnormal(output)
     }
 
-    /// Processes a mono block in place. A fade, or a request that starts
-    /// one, runs frame by frame; the settled rest of the block runs in
-    /// slices. The result is bit for bit that of `process_sample`.
-    pub fn process(&mut self, samples: &mut [f32]) {
-        let mut start = 0;
-        while start < samples.len()
-            && (self.elapsed < self.fade_frames || self.requested != self.current)
-        {
-            samples[start] = self.process_sample(samples[start]);
-            start += 1;
+    /// Processes a mono block in place: a fade in chunks ([`Self::fade`]),
+    /// the settled rest of the block in slices. The result is bit for bit
+    /// that of `process_sample`.
+    pub fn process(&mut self, mut samples: &mut [f32]) {
+        while !samples.is_empty() {
+            if self.elapsed == self.fade_frames {
+                if self.requested == self.current {
+                    self.process_settled(samples);
+                    return;
+                }
+                self.destination = self.requested;
+                self.elapsed = 0;
+            }
+            let left = (self.fade_frames - self.elapsed) as usize;
+            let frames = samples.len().min(CHUNK).min(left);
+            let (chunk, rest) = std::mem::take(&mut samples).split_at_mut(frames);
+            self.fade(chunk);
+            samples = rest;
         }
-        self.process_settled(&mut samples[start..]);
+    }
+
+    /// Processes a mono block from `input` into `output`, with the result
+    /// of [`Self::process`] on a copy of `input`. While the tap is settled,
+    /// the ring and the output take the input with no copy between them.
+    pub fn process_from(&mut self, mut input: &[f32], mut output: &mut [f32]) {
+        debug_assert_eq!(input.len(), output.len());
+        if self.elapsed < self.fade_frames || self.requested != self.current {
+            output.copy_from_slice(input);
+            self.process(output);
+            return;
+        }
+        let len = self.history.len();
+        let delay = self.current;
+        let gap = len - delay;
+        while !input.is_empty() {
+            let write = self.write;
+            let read = self.tap_index(delay);
+            let frames = input.len().min(len - write).min(len - read);
+            let (now, later) = input.split_at(frames);
+            let (out, out_later) = std::mem::take(&mut output).split_at_mut(frames);
+            if delay == 0 {
+                // A frame's tap is its own slot: one pass.
+                let slots = &mut self.history[write..write + frames];
+                for ((slot, out), &sample) in slots.iter_mut().zip(out).zip(now) {
+                    *slot = flush_subnormal(sample);
+                    *out = *slot;
+                }
+            } else {
+                let take = |history: &mut [f32]| {
+                    let slots = &mut history[write..write + frames];
+                    for (slot, &sample) in slots.iter_mut().zip(now) {
+                        *slot = flush_subnormal(sample);
+                    }
+                };
+                if frames <= gap {
+                    // As in `process_settled`: write all, then read all.
+                    take(&mut self.history);
+                    out.copy_from_slice(&self.history[read..read + frames]);
+                } else {
+                    // Here `read = write + gap`: frame `i` reads the old
+                    // sample of a slot that frame `i + gap` writes later.
+                    // So read all, then write all.
+                    out.copy_from_slice(&self.history[read..read + frames]);
+                    take(&mut self.history);
+                }
+            }
+            self.write = if write + frames == len {
+                0
+            } else {
+                write + frames
+            };
+            input = later;
+            output = out_later;
+        }
+    }
+
+    /// Runs `samples.len()` frames of the tap crossfade that is in
+    /// progress: at most [`CHUNK`], and at most the frames that the fade
+    /// has left. Each tap is read for the whole chunk first, so the blend
+    /// is a loop over slices with no ring state.
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "audio samples use f32 precision"
+    )]
+    fn fade(&mut self, samples: &mut [f32]) {
+        let frames = samples.len();
+        let (mut old, mut new) = ([0.0; CHUNK], [0.0; CHUNK]);
+        let (old, new) = (&mut old[..frames], &mut new[..frames]);
+        self.read_tap(self.current, samples, old);
+        self.read_tap(self.destination, samples, new);
+        let len = self.history.len();
+        let mut inputs = &*samples;
+        while !inputs.is_empty() {
+            let (now, later) = inputs.split_at(inputs.len().min(len - self.write));
+            let slots = &mut self.history[self.write..self.write + now.len()];
+            for (slot, &sample) in slots.iter_mut().zip(now) {
+                *slot = flush_subnormal(sample);
+            }
+            self.write = (self.write + now.len()) % len;
+            inputs = later;
+        }
+        let fade_frames = f64::from(self.fade_frames);
+        let taps = old.iter().zip(&*new).zip(self.elapsed + 1..);
+        for (sample, ((&old, &new), elapsed)) in samples.iter_mut().zip(taps) {
+            let (old, new) = (f64::from(old), f64::from(new));
+            let alpha = f64::from(elapsed) / fade_frames;
+            *sample = flush_subnormal((old + (new - old) * alpha) as f32);
+        }
+        // `frames` is at most the frames that the fade has left, a `u32`.
+        self.elapsed += frames as u32;
+        if self.elapsed == self.fade_frames {
+            // The last frame of a fade plays the new tap alone.
+            self.current = self.destination;
+            if let (Some(sample), Some(&new)) = (samples.last_mut(), new.last()) {
+                *sample = new;
+            }
+        }
+    }
+
+    /// Writes what tap `delay` gives for the next `out.len()` frames.
+    /// `input` holds the samples of those frames, which the ring has not
+    /// taken yet. The first `delay` frames read the ring, where no write of
+    /// these frames comes before the read; a later frame reads the input of
+    /// `delay` frames before it, flushed as the ring will hold it.
+    fn read_tap(&self, delay: usize, input: &[f32], out: &mut [f32]) {
+        let (ring, fresh) = out.split_at_mut(delay.min(out.len()));
+        // The slots from `write - delay` on wrap at most once.
+        let start = self.tap_index(delay);
+        let (first, wrapped) = ring.split_at_mut(ring.len().min(self.history.len() - start));
+        first.copy_from_slice(&self.history[start..start + first.len()]);
+        wrapped.copy_from_slice(&self.history[..wrapped.len()]);
+        for (out, &sample) in fresh.iter_mut().zip(input) {
+            *out = flush_subnormal(sample);
+        }
     }
 
     /// Processes a block at the settled tap `D` as whole-slice ring writes
@@ -529,6 +720,12 @@ impl Mute {
         flush_subnormal(gain)
     }
 
+    /// Advances `gains.len()` frames and writes the gain of each, as that
+    /// many [`Mute::next_gain`] calls give them.
+    pub fn next_gains(&mut self, gains: &mut [f32]) {
+        self.gain.fill(gains);
+    }
+
     /// The gain of every next frame while no new target comes: 1 or 0. `None`
     /// during a ramp.
     pub fn settled(&self) -> Option<f32> {
@@ -565,6 +762,23 @@ pub fn pan_gains(position: f32) -> [f32; 2] {
     } else {
         let angle = (f64::from(position) + 1.0) * std::f64::consts::FRAC_PI_4;
         [angle.cos() as f32, angle.sin() as f32]
+    }
+}
+
+/// Writes [`pan_gains`] of each position: from [`pan_law::gains`], with no
+/// libm call, unless a block holds a position that it does not decide (an
+/// end of the range, or about one position in a million).
+fn pan_gains_block(positions: &[f32], left: &mut [f32], right: &mut [f32]) {
+    let blocks = positions
+        .chunks(pan_law::BLOCK)
+        .zip(left.chunks_mut(pan_law::BLOCK))
+        .zip(right.chunks_mut(pan_law::BLOCK));
+    for ((positions, left), right) in blocks {
+        if !pan_law::gains(positions, left, right) {
+            for ((&position, left), right) in positions.iter().zip(left).zip(right) {
+                [*left, *right] = pan_gains(position);
+            }
+        }
     }
 }
 
@@ -637,6 +851,37 @@ impl Pan {
         self.gains
     }
 
+    /// Advances `left.len()` frames and writes the gains of each for
+    /// `source_width`, as that many [`Pan::next_gains`] calls give them.
+    pub fn next_gains_block(&mut self, source_width: Width, left: &mut [f32], right: &mut [f32]) {
+        debug_assert_eq!(left.len(), right.len());
+        let moving = self.moving_frames(source_width).min(left.len());
+        let (left_moving, left_settled) = left.split_at_mut(moving);
+        let (right_moving, right_settled) = right.split_at_mut(moving);
+        let mut positions = [0.0; CHUNK];
+        let chunks = left_moving
+            .chunks_mut(CHUNK)
+            .zip(right_moving.chunks_mut(CHUNK));
+        for (left, right) in chunks {
+            let positions = &mut positions[..left.len()];
+            self.position.fill(positions);
+            match source_width {
+                Width::Mono => pan_gains_block(positions, left, right),
+                Width::Stereo => {
+                    for ((&position, left), right) in positions.iter().zip(left).zip(right) {
+                        [*left, *right] = balance_gains(position);
+                    }
+                }
+            }
+        }
+        if let (Some(&left), Some(&right)) = (left_moving.last(), right_moving.last()) {
+            self.gains = [left, right];
+            self.source_width = source_width;
+        }
+        left_settled.fill(self.gains[0]);
+        right_settled.fill(self.gains[1]);
+    }
+
     /// Jumps to the requested position without a ramp.
     pub fn reset(&mut self) {
         self.position.reset();
@@ -674,6 +919,24 @@ impl Send {
             .min(frames)
     }
 
+    /// Advances the gain and the pan for `source_width` by `frames` frames
+    /// (at most [`CHUNK`]) into the buffers, and gives the gain and the pan
+    /// gains of each frame.
+    fn moving_gains<'a>(
+        &mut self,
+        source_width: Width,
+        frames: usize,
+        gains: &'a mut [f32; CHUNK],
+        pans: &'a mut [[f32; CHUNK]; 2],
+    ) -> (&'a [f32], [&'a [f32]; 2]) {
+        let gains = &mut gains[..frames];
+        self.gain.gain.fill(gains);
+        let [left, right] = pans;
+        let (left, right) = (&mut left[..frames], &mut right[..frames]);
+        self.pan.next_gains_block(source_width, left, right);
+        (gains, [left, right])
+    }
+
     /// Adds a mono source into equal-length left and right destination buffers.
     #[inline]
     pub fn add_mono(&mut self, source: &[f32], left: &mut [f32], right: &mut [f32]) {
@@ -683,11 +946,22 @@ impl Send {
         let (source_moving, source) = source.split_at(moving);
         let (left_moving, left) = left.split_at_mut(moving);
         let (right_moving, right) = right.split_at_mut(moving);
-        for ((&sample, left), right) in source_moving.iter().zip(left_moving).zip(right_moving) {
-            let scaled = sample * self.gain.next_gain();
-            let [left_gain, right_gain] = self.pan.next_gains(Width::Mono);
-            *left += scaled * left_gain;
-            *right += scaled * right_gain;
+        let (mut gains, mut pans) = ([0.0; CHUNK], [[0.0; CHUNK]; 2]);
+        let chunks = source_moving
+            .chunks(CHUNK)
+            .zip(left_moving.chunks_mut(CHUNK))
+            .zip(right_moving.chunks_mut(CHUNK));
+        for ((source, left), right) in chunks {
+            let (gains, [left_gains, right_gains]) =
+                self.moving_gains(Width::Mono, source.len(), &mut gains, &mut pans);
+            let frames = source.iter().zip(gains).zip(left).zip(left_gains);
+            for (((&sample, &gain), left), &left_gain) in frames {
+                *left += (sample * gain) * left_gain;
+            }
+            let frames = source.iter().zip(gains).zip(right).zip(right_gains);
+            for (((&sample, &gain), right), &right_gain) in frames {
+                *right += (sample * gain) * right_gain;
+            }
         }
         let gain = flush_subnormal(self.gain.gain.value());
         let [left_gain, right_gain] = self.pan.gains;
@@ -715,16 +989,23 @@ impl Send {
         let (source_right_moving, source_right) = source_right.split_at(moving);
         let (left_moving, left) = left.split_at_mut(moving);
         let (right_moving, right) = right.split_at_mut(moving);
-        for (((&source_left, &source_right), left), right) in source_left_moving
-            .iter()
-            .zip(source_right_moving)
-            .zip(left_moving)
-            .zip(right_moving)
-        {
-            let gain = self.gain.next_gain();
-            let [left_gain, right_gain] = self.pan.next_gains(Width::Stereo);
-            *left += (source_left * gain) * left_gain;
-            *right += (source_right * gain) * right_gain;
+        let (mut gains, mut pans) = ([0.0; CHUNK], [[0.0; CHUNK]; 2]);
+        let chunks = source_left_moving
+            .chunks(CHUNK)
+            .zip(source_right_moving.chunks(CHUNK))
+            .zip(left_moving.chunks_mut(CHUNK))
+            .zip(right_moving.chunks_mut(CHUNK));
+        for (((source_left, source_right), left), right) in chunks {
+            let (gains, [left_gains, right_gains]) =
+                self.moving_gains(Width::Stereo, source_left.len(), &mut gains, &mut pans);
+            let frames = source_left.iter().zip(gains).zip(left).zip(left_gains);
+            for (((&sample, &gain), left), &left_gain) in frames {
+                *left += (sample * gain) * left_gain;
+            }
+            let frames = source_right.iter().zip(gains).zip(right).zip(right_gains);
+            for (((&sample, &gain), right), &right_gain) in frames {
+                *right += (sample * gain) * right_gain;
+            }
         }
         let gain = flush_subnormal(self.gain.gain.value());
         let [left_gain, right_gain] = self.pan.gains;
@@ -1505,8 +1786,9 @@ mod tests {
         ranges
     }
 
-    /// The block path of the delay (slices while settled) gives the outputs
-    /// and the ring contents of `process_sample`, bit for bit. It covers
+    /// The block paths of the delay (slices while settled, in place and
+    /// from a copy) give the outputs and the ring contents of
+    /// `process_sample`, bit for bit. It covers
     /// zero, small and full delays, rings shorter than a block, every wrap,
     /// edge values, and fades and queued requests across block edges.
     #[test]
@@ -1526,42 +1808,53 @@ mod tests {
                     .chain([mixed.to_vec()])
                 {
                     let mut block = AlignmentDelay::new(rate, max_ms);
+                    let mut copy = AlignmentDelay::new(rate, max_ms);
                     let mut frame = AlignmentDelay::new(rate, max_ms);
                     let mut output = input.clone();
+                    let mut copied = vec![0.0; input.len()];
                     let mut reference = input.clone();
                     for range in partition(input.len(), &blocks) {
                         let delay = delays[(range.start / period) % delays.len()];
                         block.set_delay_samples(delay);
+                        copy.set_delay_samples(delay);
                         frame.set_delay_samples(delay);
                         block.process(&mut output[range.clone()]);
+                        copy.process_from(&input[range.clone()], &mut copied[range.clone()]);
                         for sample in &mut reference[range] {
                             *sample = frame.process_sample(*sample);
                         }
                     }
                     let case = format!("{max_ms} ms, period {period}, blocks {blocks:?}");
                     assert_eq!(bits(&output), bits(&reference), "{case}");
-                    assert_eq!(bits(&block.history), bits(&frame.history), "{case}");
-                    assert_eq!(
-                        (block.write, block.current, block.elapsed),
-                        (frame.write, frame.current, frame.elapsed),
-                        "{case}"
-                    );
+                    assert_eq!(bits(&copied), bits(&reference), "{case}, from a copy");
+                    for delay in [&block, &copy] {
+                        assert_eq!(bits(&delay.history), bits(&frame.history), "{case}");
+                        assert_eq!(
+                            (delay.write, delay.current, delay.elapsed),
+                            (frame.write, frame.current, frame.elapsed),
+                            "{case}"
+                        );
+                    }
                 }
             }
         }
     }
 
-    /// A gain or mute block (one settled gain after the ramp) is bit for
-    /// bit a `next_gain` per frame, for ramps that cross block edges.
+    /// A gain or mute block (one settled gain after the ramp), in place or
+    /// added to a sum, is bit for bit a `next_gain` per frame, for ramps
+    /// that cross block edges.
     #[test]
     fn ramped_gain_blocks_are_bit_identical_to_frame_by_frame() {
         let rate = SampleRate::Hz48000;
         let input = edge_signal(4096);
         for blocks in BLOCKS {
-            let mut gain = [GainStage::new(rate, 0.0), GainStage::new(rate, 0.0)];
+            let mut gain = [0.0; 3].map(|db| GainStage::new(rate, db));
             let mut mute = [Mute::new(rate), Mute::new(rate)];
             let mut output = input.clone();
             let mut reference = input.clone();
+            // A destination that is not silent: the sum adds to it.
+            let mut sum = vec![0.25; input.len()];
+            let mut summed = sum.clone();
             for range in partition(input.len(), &[blocks]) {
                 // A new target every 700 frames: the 480- and 240-frame
                 // ramps cross block edges and some retarget mid-ramp. A
@@ -1573,12 +1866,17 @@ mod tests {
                 }
                 gain[0].process(&mut output[range.clone()]);
                 mute[0].process(&mut output[range.clone()]);
-                for sample in &mut reference[range] {
-                    *sample = flush_subnormal(*sample * gain[1].next_gain());
+                gain[2].set_gain_db(db);
+                gain[2].add(&input[range.clone()], &mut sum[range.clone()]);
+                for (frame, sample) in range.clone().zip(&mut reference[range]) {
+                    let gain = gain[1].next_gain();
+                    summed[frame] += flush_subnormal(*sample * gain);
+                    *sample = flush_subnormal(*sample * gain);
                     *sample = flush_subnormal(*sample * mute[1].next_gain());
                 }
             }
             assert_eq!(bits(&output), bits(&reference), "blocks {blocks}");
+            assert_eq!(bits(&sum), bits(&summed), "sum, blocks {blocks}");
         }
     }
 

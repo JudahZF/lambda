@@ -11,14 +11,22 @@ use std::f64::consts::PI;
 
 pub use lambda_catalogue::preamp_model::{PARAMS, PreampModelKind};
 
-use crate::fx::saturation::{ShelfCoefficients, ShelfKind, ShelfState, shelf_coefficients};
+use crate::fx::saturation::{
+    CHUNK, LANES, ShelfCoefficients, ShelfKind, ShelfState, add_fir, flush_branch,
+    shelf_coefficients,
+};
 use crate::{
     Blend, Crossfade, PARAM_RAMP_MS, ParamKind, SampleRate, Smoother, db_to_gain, flush_subnormal,
 };
 
-/// The length of every FIR history ring. It holds 16 base-rate frames.
-const RING: usize = 16;
-const MASK: usize = RING - 1;
+/// The taps of each phase of the half-band FIR.
+const TAPS: usize = 16;
+/// The history at the head of the input and even lines: the FIRs and the
+/// dry delay read 15 frames back.
+const HISTORY: usize = TAPS - 1;
+/// The history at the head of the odd line: the wet path reads 8 frames
+/// back.
+const ODD_HISTORY: usize = 8;
 /// The corner of the coupling high-passes, in Hz.
 const COUPLING_HZ: f64 = 10.0;
 /// The corner of the dual-stage valve HF shelf, in Hz.
@@ -33,7 +41,7 @@ const TRANSFORMER_LOW_HZ: f64 = 120.0;
 /// The even-index taps `h[2j]`, j = 0..15, of the 31-tap half-band FIR: an
 /// ideal half-band with a Kaiser window (beta 5.8), normalised to a sum of
 /// 0.5. The centre tap `h[15]` is 0.5; the other odd-index taps are zero.
-const HALF_BAND: [f32; RING] = [
+const HALF_BAND: [f32; TAPS] = [
     -3.786_528e-4,
     1.957_129_2e-3,
     -5.556_913e-3,
@@ -250,8 +258,8 @@ impl OnePole {
 
     fn process(self, memory: &mut f32, input: f32) -> f32 {
         let driven = self.gain * input;
-        let output = flush_subnormal(driven + *memory);
-        *memory = flush_subnormal(self.sign * driven - self.pole * output);
+        let output = flush_branch(driven + *memory);
+        *memory = flush_branch(self.sign * driven - self.pole * output);
         output
     }
 }
@@ -307,61 +315,126 @@ struct Slot {
 }
 
 impl Slot {
-    /// Runs one high-rate sample through the model of `setting`.
-    fn run(&mut self, setting: Setting, x: f32, controls: &Controls, fixed: &Fixed) -> f32 {
+    /// Runs the high-rate samples `u` through the model of `setting` into
+    /// `y`, before the flush. Each curve runs over all samples as its own
+    /// loop: a curve has no state, so its calls overlap. The filters run
+    /// as short recursive loops. Each sample sees the same operations in
+    /// the same order as when the samples run one at a time.
+    fn run(
+        &mut self,
+        setting: Setting,
+        u: &[f32],
+        y: &mut [f32],
+        controls: &Controls,
+        fixed: &Fixed,
+    ) {
         let coupling = fixed.coupling;
-        let driven = x * controls.drive;
-        let shaped = match setting.model {
-            PreampModelKind::Off => return x,
+        let drive = controls.drive;
+        let output = controls.output;
+        match setting.model {
+            PreampModelKind::Off => y.copy_from_slice(u),
             PreampModelKind::DualValve => {
                 let (first_gain, second_gain) = stage_gains(setting.hi_drive);
                 let curve = |valve| match valve {
                     Valve::Triode => controls.triode,
                     Valve::Pentode => controls.pentode,
                 };
-                let first = curve(setting.stage_one).eval(first_gain * driven) / first_gain;
-                let mut v = coupling.process(&mut self.interstage, first);
-                if let Some(valve) = setting.stage_two {
-                    v = curve(valve).eval(second_gain * v) / second_gain;
+                let first = curve(setting.stage_one);
+                for (y, &x) in y.iter_mut().zip(u) {
+                    *y = first.eval(first_gain * (x * drive)) / first_gain;
                 }
-                let v = coupling.process(&mut self.output, v);
-                self.tone.process(v, controls.valve_hf)
+                for y in y.iter_mut() {
+                    *y = coupling.process(&mut self.interstage, *y);
+                }
+                if let Some(valve) = setting.stage_two {
+                    let second = curve(valve);
+                    for y in y.iter_mut() {
+                        *y = second.eval(second_gain * *y) / second_gain;
+                    }
+                }
+                for y in y {
+                    let v = coupling.process(&mut self.output, *y);
+                    *y = self.tone.process(v, controls.valve_hf) * output;
+                }
             }
             PreampModelKind::TubeStage => {
                 let voice = &fixed.voices[setting.voice];
-                let first = voice.first.eval(voice.first_gain * driven) / voice.first_gain;
-                let mut v = coupling.process(&mut self.interstage, first);
-                if let Some(curve) = voice.second {
-                    v = curve.eval(voice.second_gain * v) / voice.second_gain;
+                for (y, &x) in y.iter_mut().zip(u) {
+                    *y = voice.first.eval(voice.first_gain * (x * drive)) / voice.first_gain;
                 }
-                let toned = driven + self.tone.process(v - driven, voice.tone);
-                coupling.process(&mut self.output, toned)
+                for y in y.iter_mut() {
+                    *y = coupling.process(&mut self.interstage, *y);
+                }
+                if let Some(curve) = voice.second {
+                    for y in y.iter_mut() {
+                        *y = curve.eval(voice.second_gain * *y) / voice.second_gain;
+                    }
+                }
+                for (y, &x) in y.iter_mut().zip(u) {
+                    let driven = x * drive;
+                    let toned = driven + self.tone.process(*y - driven, voice.tone);
+                    *y = coupling.process(&mut self.output, toned) * output;
+                }
             }
             PreampModelKind::Transformer => {
-                let low = fixed.low_band.process(&mut self.low, driven);
-                let core = driven - low + 0.5 * (2.0 * low).tanh();
-                let v = 2.0 * (0.5 * core).tanh();
-                let v = coupling.process(&mut self.output, v);
-                self.tone.process(v, controls.transformer_hf)
+                for (y, &x) in y.iter_mut().zip(u) {
+                    *y = fixed.low_band.process(&mut self.low, x * drive);
+                }
+                for (y, &x) in y.iter_mut().zip(u) {
+                    let low = *y;
+                    *y = x * drive - low + 0.5 * (2.0 * low).tanh();
+                }
+                for y in y.iter_mut() {
+                    *y = 2.0 * (0.5 * *y).tanh();
+                }
+                for y in y {
+                    let v = coupling.process(&mut self.output, *y);
+                    *y = self.tone.process(v, controls.transformer_hf) * output;
+                }
             }
-        };
-        shaped * controls.output
+        }
     }
 }
 
-/// The signal state of one side: the FIR histories and two model copies.
-#[derive(Clone, Copy, Debug, Default)]
+/// The signal state of one side: the FIR lines and two model copies.
+///
+/// A chunk runs in stages, each over all its frames: the upsampler FIR, the
+/// model, then the downsampler FIR and the `In` switch. Each line holds its
+/// history (frame `-h` at index 0 for a history of `h` frames), then the
+/// frames of the chunk, so each FIR window is one slice.
+#[derive(Clone, Copy, Debug)]
 struct Side {
-    input: [f32; RING],
-    even: [f32; RING],
-    odd: [f32; RING],
+    input: [f32; HISTORY + CHUNK],
+    /// The model output of the even phase.
+    even: [f32; HISTORY + CHUNK],
+    /// The model output of the odd phase.
+    odd: [f32; ODD_HISTORY + CHUNK],
+    /// Per chunk frame: the upsampler FIR sum, then the wet sample.
+    work: [f32; CHUNK],
+    /// The high-rate model input of the chunk, in high-rate order.
+    high: [f32; 2 * CHUNK],
+    /// The model output of each sample of `high`.
+    shaped: [f32; 2 * CHUNK],
     slots: [Slot; 2],
+}
+
+impl Default for Side {
+    fn default() -> Self {
+        Self {
+            input: [0.0; HISTORY + CHUNK],
+            even: [0.0; HISTORY + CHUNK],
+            odd: [0.0; ODD_HISTORY + CHUNK],
+            work: [0.0; CHUNK],
+            high: [0.0; 2 * CHUNK],
+            shaped: [0.0; 2 * CHUNK],
+            slots: [Slot::default(); 2],
+        }
+    }
 }
 
 /// What both sides of one frame share.
 #[derive(Clone, Copy, Debug)]
 struct Frame {
-    cursor: usize,
     active: usize,
     setting: Blend<Setting>,
     switch: Blend<bool>,
@@ -377,13 +450,16 @@ impl Side {
         } else {
             (&mut new[0], &mut old[0])
         };
+        let run = |slot: &mut Slot, setting| {
+            let mut y = [0.0];
+            slot.run(setting, &[u], &mut y, &frame.controls, fixed);
+            y[0]
+        };
         match frame.setting {
-            Blend::Settled(setting) => {
-                flush_subnormal(active.run(setting, u, &frame.controls, fixed))
-            }
+            Blend::Settled(setting) => flush_subnormal(run(active, setting)),
             Blend::Fade { from, to, alpha } => {
-                let old = f64::from(active.run(from, u, &frame.controls, fixed));
-                let new = f64::from(other.run(to, u, &frame.controls, fixed));
+                let old = f64::from(run(active, from));
+                let new = f64::from(run(other, to));
                 #[allow(
                     clippy::cast_possible_truncation,
                     reason = "audio samples use f32 precision"
@@ -393,26 +469,57 @@ impl Side {
         }
     }
 
-    /// Processes one base-rate sample.
-    fn process(&mut self, x: f32, frame: &Frame, fixed: &Fixed) -> f32 {
-        let cursor = frame.cursor;
-        self.input[cursor] = x;
-        let dry = self.input[(cursor + 1) & MASK];
-        let mut sum = 0.0;
-        for (j, &tap) in HALF_BAND.iter().enumerate() {
-            sum += tap * self.input[(cursor + RING - j) & MASK];
+    /// Writes the input of a chunk and runs the upsampler into `high`.
+    fn upsample(&mut self, samples: &[f32]) {
+        let frames = samples.len();
+        self.input[HISTORY..HISTORY + frames].copy_from_slice(samples);
+        let groups = frames.div_ceil(LANES) * LANES;
+        self.work[..groups].fill(0.0);
+        add_fir(&HALF_BAND, &self.input, &mut self.work[..groups]);
+        // At high-rate frame 2n + 1, only the centre tap meets a nonzero
+        // input: frame n - 7.
+        for ((pair, &sum), &odd) in self
+            .high
+            .chunks_exact_mut(2)
+            .zip(&self.work[..frames])
+            .zip(&self.input[HISTORY - 7..])
+        {
+            pair[0] = 2.0 * sum;
+            pair[1] = odd;
         }
-        let even = self.model(2.0 * sum, frame, fixed);
-        let odd = self.model(self.input[(cursor + RING - 7) & MASK], frame, fixed);
-        self.even[cursor] = even;
-        let mut wet = 0.5 * self.odd[(cursor + RING - 8) & MASK];
-        for (j, &tap) in HALF_BAND.iter().enumerate() {
-            wet += tap * self.even[(cursor + RING - j) & MASK];
+    }
+
+    /// Flushes the model output into the phase lines, runs the
+    /// downsampler FIR and the `In` switch of each frame into
+    /// `samples`, then moves the newest frames of each line to its history.
+    fn downsample(&mut self, samples: &mut [f32], switch: &[Blend<bool>]) {
+        let frames = samples.len();
+        // A flush of a flushed sample changes nothing.
+        for ((pair, even), odd) in self.shaped[..2 * frames]
+            .chunks_exact(2)
+            .zip(&mut self.even[HISTORY..])
+            .zip(&mut self.odd[ODD_HISTORY..])
+        {
+            *even = flush_subnormal(pair[0]);
+            *odd = flush_subnormal(pair[1]);
         }
-        self.odd[cursor] = odd;
-        frame
-            .switch
-            .mix(|on| if on { flush_subnormal(wet) } else { dry })
+        let groups = frames.div_ceil(LANES) * LANES;
+        // Start with the centre term: the odd phase of frame n - 8.
+        for (wet, &odd) in self.work[..groups].iter_mut().zip(&self.odd) {
+            *wet = 0.5 * odd;
+        }
+        add_fir(&HALF_BAND, &self.even, &mut self.work[..groups]);
+        for (((sample, &wet), &dry), switch) in samples
+            .iter_mut()
+            .zip(&self.work)
+            .zip(&self.input)
+            .zip(switch)
+        {
+            *sample = switch.mix(|on| if on { flush_subnormal(wet) } else { dry });
+        }
+        self.input.copy_within(frames..frames + HISTORY, 0);
+        self.even.copy_within(frames..frames + HISTORY, 0);
+        self.odd.copy_within(frames..frames + ODD_HISTORY, 0);
     }
 }
 
@@ -422,7 +529,6 @@ impl Side {
 pub struct PreampModel {
     sides: [Side; 2],
     channels: usize,
-    cursor: usize,
     fixed: Fixed,
     requested: Setting,
     in_on: bool,
@@ -437,6 +543,8 @@ pub struct PreampModel {
     hf: Smoother,
     output: Smoother,
     controls: Controls,
+    /// The `In` switch of each frame of a chunk.
+    switches: [Blend<bool>; CHUNK],
 }
 
 impl PreampModel {
@@ -451,7 +559,6 @@ impl PreampModel {
         let mut model = Self {
             sides: [Side::default(); 2],
             channels: channels.clamp(1, 2),
-            cursor: 0,
             fixed,
             requested: Setting::OFF,
             in_on: true,
@@ -471,6 +578,7 @@ impl PreampModel {
                 valve_hf: shelf_coefficients(ShelfKind::High, 0.0, fixed.valve_hf_k),
                 transformer_hf: shelf_coefficients(ShelfKind::High, 0.0, fixed.transformer_hf_k),
             },
+            switches: [Blend::Settled(false); CHUNK],
         };
         model.controls = model.settled_controls();
         model
@@ -579,7 +687,6 @@ impl PreampModel {
             _ => {}
         }
         Frame {
-            cursor: self.cursor,
             active: self.active,
             setting,
             switch: self.switch.advance(),
@@ -587,12 +694,61 @@ impl PreampModel {
         }
     }
 
+    /// True when every ramp and crossfade is settled: then each frame is
+    /// the same as the last.
+    fn is_settled(&self) -> bool {
+        self.drive.is_settled()
+            && self.bias.is_settled()
+            && self.hf.is_settled()
+            && self.output.is_settled()
+            && self.setting.settled().is_some()
+            && self.switch.settled().is_some()
+    }
+
+    /// Processes one chunk of at most [`CHUNK`] frames on the first `N`
+    /// sides. In a ramp or crossfade, the model runs frame by frame and the
+    /// sides are lanes of that loop; each does the operations of its side
+    /// alone.
+    fn chunk<const N: usize>(&mut self, mut samples: [&mut [f32]; N]) {
+        for (side, samples) in self.sides.iter_mut().zip(&samples) {
+            side.upsample(samples);
+        }
+        let frames = samples[0].len();
+        // A settled frame changes nothing, so one serves the whole chunk.
+        // Its setting is settled too, so only the active model copy runs,
+        // stage by stage.
+        if let Some(Frame {
+            active,
+            setting: Blend::Settled(setting),
+            switch,
+            controls,
+        }) = self.is_settled().then(|| self.next_frame())
+        {
+            self.switches[..frames].fill(switch);
+            for side in &mut self.sides[..N] {
+                let (u, y) = (&side.high[..2 * frames], &mut side.shaped[..2 * frames]);
+                side.slots[active].run(setting, u, y, &controls, &self.fixed);
+            }
+        } else {
+            for index in 0..frames {
+                let frame = self.next_frame();
+                self.switches[index] = frame.switch;
+                for side in &mut self.sides[..N] {
+                    for phase in 2 * index..2 * index + 2 {
+                        side.shaped[phase] = side.model(side.high[phase], &frame, &self.fixed);
+                    }
+                }
+            }
+        }
+        for (side, samples) in self.sides.iter_mut().zip(&mut samples) {
+            side.downsample(samples, &self.switches);
+        }
+    }
+
     /// Processes a mono block in place.
     pub fn process_mono(&mut self, samples: &mut [f32]) {
-        for sample in samples {
-            let frame = self.next_frame();
-            *sample = self.sides[0].process(*sample, &frame, &self.fixed);
-            self.cursor = (self.cursor + 1) & MASK;
+        for chunk in samples.chunks_mut(CHUNK) {
+            self.chunk([chunk]);
         }
     }
 
@@ -601,11 +757,8 @@ impl PreampModel {
     pub fn process_stereo(&mut self, left: &mut [f32], right: &mut [f32]) {
         debug_assert_eq!(self.channels, 2);
         debug_assert_eq!(left.len(), right.len());
-        for (left, right) in left.iter_mut().zip(right) {
-            let frame = self.next_frame();
-            *left = self.sides[0].process(*left, &frame, &self.fixed);
-            *right = self.sides[1].process(*right, &frame, &self.fixed);
-            self.cursor = (self.cursor + 1) & MASK;
+        for (left, right) in left.chunks_mut(CHUNK).zip(right.chunks_mut(CHUNK)) {
+            self.chunk([left, right]);
         }
     }
 
@@ -613,7 +766,6 @@ impl PreampModel {
     /// target.
     pub fn reset(&mut self) {
         self.sides = [Side::default(); 2];
-        self.cursor = 0;
         self.setting.settle();
         self.switch.settle();
         self.active = 0;

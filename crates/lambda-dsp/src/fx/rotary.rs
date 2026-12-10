@@ -14,7 +14,7 @@ use crate::{
 };
 
 use super::eq::{Coefficients, Design, FilterState, tangent};
-use super::pitch::DelayLine;
+use super::pitch::hermite;
 
 const CROSSOVER_HZ: f32 = 800.0;
 
@@ -54,6 +54,78 @@ fn inertia(time_ms: f32, rate_hz: f64) -> f64 {
     1.0 - (-1_000.0 / (f64::from(time_ms) * rate_hz)).exp()
 }
 
+/// The ring length of a Doppler line: the longest line, the horn's at
+/// 96 kHz, needs 128.
+const LINE_FRAMES: usize = 128;
+
+/// The Doppler line of a rotor: `pitch::DelayLine` with the same pushes,
+/// reads and clamp, in a fixed ring. A larger ring holds the same sample
+/// at each delay that the clamp lets a read reach.
+#[derive(Debug)]
+struct DopplerLine {
+    buffer: [f32; LINE_FRAMES],
+    newest: usize,
+    /// The clamp of `pitch::DelayLine::read` for a line of this length.
+    max_delay: f64,
+}
+
+impl DopplerLine {
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "the length is at most LINE_FRAMES"
+    )]
+    fn new(max_delay_frames: usize) -> Self {
+        let len = (max_delay_frames + 3).next_power_of_two();
+        debug_assert!(len <= LINE_FRAMES, "{len}");
+        Self {
+            buffer: [0.0; LINE_FRAMES],
+            newest: 0,
+            max_delay: (len - 3) as f64,
+        }
+    }
+
+    fn push(&mut self, sample: f32) {
+        self.newest = (self.newest + 1) % LINE_FRAMES;
+        self.buffer[self.newest] = flush_subnormal(sample);
+    }
+
+    fn at(&self, delay: usize) -> f32 {
+        self.buffer[self.newest.wrapping_sub(delay) % LINE_FRAMES]
+    }
+
+    /// Reads `delay_frames` before the newest sample, as
+    /// `pitch::DelayLine::read` does.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the clamped delay is in 1..LINE_FRAMES"
+    )]
+    fn read(&self, delay_frames: f64) -> f32 {
+        let delay = delay_frames.clamp(1.0, self.max_delay);
+        // The delay is positive, so the cast is its floor, with no libm call.
+        let whole = delay as u32;
+        let fraction = (delay - f64::from(whole)) as f32;
+        let whole = whole as usize;
+        let x0 = self.at(whole);
+        if fraction == 0.0 {
+            x0
+        } else {
+            let points = [
+                self.at(whole - 1),
+                x0,
+                self.at(whole + 1),
+                self.at(whole + 2),
+            ];
+            hermite(points, fraction)
+        }
+    }
+
+    fn clear(&mut self) {
+        self.buffer = [0.0; LINE_FRAMES];
+        self.newest = 0;
+    }
+}
+
 /// One rotor: its speed, angle and Doppler line.
 #[derive(Debug)]
 struct Rotor {
@@ -67,7 +139,7 @@ struct Rotor {
     /// rotor keeps its angle.
     angle: [f64; 2],
     angle_phase: u64,
-    line: DelayLine,
+    line: DopplerLine,
 }
 
 impl Rotor {
@@ -88,8 +160,10 @@ impl Rotor {
         if self.rate_hz.abs() < 1e-20 {
             self.rate_hz = 0.0;
         }
+        // The phase is in 0..1 and the step is not negative and far below
+        // one turn, so `next - next.floor()` is this, with no libm call.
         let next = self.phase + self.rate_hz / rate_hz;
-        self.phase = next - next.floor();
+        self.phase = if next >= 1.0 { next - 1.0 } else { next };
         if self.phase.to_bits() != self.angle_phase {
             let (sin, cos) = (TAU * self.phase).sin_cos();
             self.angle = [cos, sin];
@@ -158,6 +232,20 @@ impl Crossover {
     }
 }
 
+/// The frames of one chunk of `Rotary::process`.
+const CHUNK_FRAMES: usize = 64;
+
+/// The values of one frame that do not depend on the audio.
+#[derive(Clone, Copy, Debug, Default)]
+struct Controls {
+    mix: f32,
+    /// The horn and drum gains.
+    gains: [f32; 2],
+    half_spread: [f64; 2],
+    /// `[cos, sin]` of the horn and the drum angle.
+    angles: [[f64; 2]; 2],
+}
+
 /// A rotary speaker with a horn and a drum rotor.
 #[derive(Debug)]
 pub struct Rotary {
@@ -206,7 +294,7 @@ impl Kernel for Rotary {
             phase: 0.0,
             angle: [1.0, 0.0],
             angle_phase: 0.0_f64.to_bits(),
-            line: DelayLine::new(
+            line: DopplerLine::new(
                 ((model.base_delay_ms + model.doppler_ms) * frames_per_ms).ceil() as usize,
             ),
         };
@@ -257,38 +345,56 @@ impl Kernel for Rotary {
         reason = "mic facing cosines are in -1..=1"
     )]
     fn process(&mut self, channels: &mut [&mut [f32]]) {
-        for frame in 0..channels[0].len() {
-            let mix = self.mix.tick().clamp(0.0, 1.0);
-            let balance = self.balance.tick().clamp(-1.0, 1.0);
-            if !self.spread.is_settled() {
-                self.spread.tick();
-                self.update_spread();
+        // Each chunk runs in two loops. The first advances everything that
+        // does not hear the audio (smoothers, rotors) and makes all the libm
+        // calls; the second runs the audio with no call. Each part keeps its
+        // own order of updates, so the output is the same.
+        let frames = channels[0].len();
+        let mut controls = [Controls::default(); CHUNK_FRAMES];
+        for start in (0..frames).step_by(CHUNK_FRAMES) {
+            let end = (start + CHUNK_FRAMES).min(frames);
+            for control in &mut controls[..end - start] {
+                let mix = self.mix.tick().clamp(0.0, 1.0);
+                let balance = self.balance.tick().clamp(-1.0, 1.0);
+                if !self.spread.is_settled() {
+                    self.spread.tick();
+                    self.update_spread();
+                }
+                *control = Controls {
+                    mix,
+                    gains: [(1.0 + balance).min(1.0), (1.0 - balance).min(1.0)],
+                    half_spread: self.half_spread,
+                    angles: [self.horn.turn(self.rate_hz), self.drum.turn(self.rate_hz)],
+                };
             }
-            let input = if self.stereo {
-                0.5 * (channels[0][frame] + channels[1][frame])
-            } else {
-                channels[0][frame]
-            };
-            let [low, high] = self.crossover.split(input);
-            self.horn.line.push(high);
-            self.drum.line.push(low);
-            let horn_gain = (1.0 + balance).min(1.0);
-            let drum_gain = (1.0 - balance).min(1.0);
-            let [c, s] = self.half_spread;
-            let mut wet = [0.0; 2];
-            for (rotor, gain) in [(&mut self.horn, horn_gain), (&mut self.drum, drum_gain)] {
-                let [cos, sin] = rotor.turn(self.rate_hz);
-                // The left mic is at -spread/2, the right mic at +spread/2.
-                wet[0] += gain * rotor.mic(cos * c - sin * s, self.frames_per_ms);
-                wet[1] += gain * rotor.mic(cos * c + sin * s, self.frames_per_ms);
-            }
-            if !self.stereo {
-                wet[0] = 0.5 * (wet[0] + wet[1]);
-            }
-            for (channel, samples) in channels.iter_mut().enumerate() {
-                let dry = samples[frame];
-                if mix > 0.0 {
-                    samples[frame] = (1.0 - mix) * dry + mix * wet[channel];
+            for (frame, control) in (start..end).zip(&controls) {
+                let input = if self.stereo {
+                    0.5 * (channels[0][frame] + channels[1][frame])
+                } else {
+                    channels[0][frame]
+                };
+                let [low, high] = self.crossover.split(input);
+                self.horn.line.push(high);
+                self.drum.line.push(low);
+                let [c, s] = control.half_spread;
+                let mut wet = [0.0; 2];
+                for ((rotor, gain), [cos, sin]) in [&self.horn, &self.drum]
+                    .into_iter()
+                    .zip(control.gains)
+                    .zip(control.angles)
+                {
+                    // The left mic is at -spread/2, the right mic at +spread/2.
+                    wet[0] += gain * rotor.mic(cos * c - sin * s, self.frames_per_ms);
+                    wet[1] += gain * rotor.mic(cos * c + sin * s, self.frames_per_ms);
+                }
+                if !self.stereo {
+                    wet[0] = 0.5 * (wet[0] + wet[1]);
+                }
+                for (channel, samples) in channels.iter_mut().enumerate() {
+                    let dry = samples[frame];
+                    if control.mix > 0.0 {
+                        samples[frame] = (1.0 - control.mix) * dry + control.mix * wet[channel];
+                    }
                 }
             }
         }

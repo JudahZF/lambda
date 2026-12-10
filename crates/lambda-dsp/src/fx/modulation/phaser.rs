@@ -2,10 +2,8 @@
 
 use std::f64::consts::PI;
 
-use super::{Shape, mix, phase_offset, phase_step};
-use crate::{
-    Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, flush_subnormal,
-};
+use super::{Shape, flush_chain, mix, phase_offset, phase_step};
+use crate::{Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother};
 
 const MAX_STAGES: usize = 12;
 /// The sweep at depth 100%, in octaves either side of the centre.
@@ -146,28 +144,26 @@ impl Kernel for Phaser {
                 self.phase = self.phase.wrapping_add(self.step);
             }
             self.control_phase = (self.control_phase + run) % CONTROL_FRAMES;
-            for (channel, samples) in channels.iter_mut().enumerate() {
-                let a = self.coefficients[channel];
-                let stages = &mut self.stages[channel][..self.stage_count];
-                let mut previous = self.feedback_state[channel];
-                for ((sample, &g), &m) in samples[start..start + run]
-                    .iter_mut()
-                    .zip(&feedback)
-                    .zip(&wet_fraction)
-                {
-                    let dry = *sample;
-                    let mut signal = flush_subnormal(dry + g * previous);
-                    for stage in stages.iter_mut() {
-                        let output = flush_subnormal(a * (signal - stage.output) + stage.input);
+            // The channels run in one frame loop, so the two stage chains,
+            // which do not depend on each other, overlap.
+            let count = self.stage_count;
+            let mut previous = self.feedback_state;
+            for (frame, (&g, &m)) in (start..start + run).zip(feedback.iter().zip(&wet_fraction)) {
+                for (channel, samples) in channels.iter_mut().enumerate() {
+                    let a = self.coefficients[channel];
+                    let dry = samples[frame];
+                    let mut signal = flush_chain(dry + g * previous[channel]);
+                    for stage in &mut self.stages[channel][..count] {
+                        let output = flush_chain(a * (signal - stage.output) + stage.input);
                         stage.input = signal;
                         stage.output = output;
                         signal = output;
                     }
-                    previous = signal;
-                    *sample = mix(dry, signal, m);
+                    previous[channel] = signal;
+                    samples[frame] = mix(dry, signal, m);
                 }
-                self.feedback_state[channel] = previous;
             }
+            self.feedback_state = previous;
             start += run;
         }
     }

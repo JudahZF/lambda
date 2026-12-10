@@ -81,6 +81,10 @@ pub struct VocalTuner {
     target_cents: f32,
     /// The applied correction, in cents.
     correction: f32,
+    /// The correction of `step`, and the sweep step for it. A settled
+    /// correction keeps its bits, so the step needs no new `exp2`.
+    stepped: f32,
+    step: f64,
     detected_midi: f32,
     target_midi: f32,
 }
@@ -190,6 +194,8 @@ impl Kernel for VocalTuner {
             centre: 0.0,
             target_cents: 0.0,
             correction: 0.0,
+            stepped: 0.0,
+            step: 0.0,
             detected_midi: 0.0,
             target_midi: 0.0,
         };
@@ -253,11 +259,15 @@ impl Kernel for VocalTuner {
             }
             self.shifter.set_unity(self.correction == 0.0);
             self.line.push(input);
-            let ratio = (f64::from(self.correction) / 1_200.0).exp2();
-            let mut wet = f64::from(
-                self.shifter
-                    .tick(&self.line, self.window_frames, 0.0, ratio),
-            );
+            if self.correction.to_bits() != self.stepped.to_bits() {
+                self.stepped = self.correction;
+                let ratio = (f64::from(self.correction) / 1_200.0).exp2();
+                self.step = Shifter::step(ratio, self.window_frames);
+            }
+            let shifted = self
+                .shifter
+                .tick(&self.line, self.window_frames, 0.0, self.step);
+            let mut wet = f64::from(shifted);
             for (state, coefficients) in
                 self.formant_state.iter_mut().zip(self.formant_coefficients)
             {

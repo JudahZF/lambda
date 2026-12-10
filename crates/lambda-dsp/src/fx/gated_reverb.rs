@@ -4,7 +4,7 @@
 use lambda_catalogue::fx::gated_reverb::{LOW_PASS_OFF_HZ, MAX_PREDELAY_MS};
 
 use super::delay::one_pole;
-use super::reverb::{AllPass, DIFFUSERS, DelayLine, Fdn, Mode, RIGHT_DIFFUSION_SCALE};
+use super::reverb::{AllPass, DIFFUSERS, DelayLine, Fdn, Mode, RIGHT_DIFFUSION_SCALE, SEGMENT};
 use crate::{
     Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, Width,
     db_to_gain, flush_subnormal,
@@ -146,75 +146,149 @@ impl GatedReverb {
         );
     }
 
+    /// The smoothers, in the order that `reset` jumps them.
+    fn smoothers(&mut self) -> [&mut Smoother; 6] {
+        [
+            &mut self.predelay_ms,
+            &mut self.density_percent,
+            &mut self.high_pass_pole,
+            &mut self.high_pass_amount,
+            &mut self.low_pass_pole,
+            &mut self.mix,
+        ]
+    }
+
+    /// Ticks every smoother one frame and returns the controls of that
+    /// frame.
+    fn tick(&mut self) -> Controls {
+        Controls {
+            predelay: f64::from(self.predelay_ms.tick()) * self.rate * 0.001,
+            diffusion_gain: 0.4 + 0.35 * (self.density_percent.tick() * 0.01),
+            high_pass_pole: self.high_pass_pole.tick().clamp(0.0, 1.0),
+            high_pass_amount: self.high_pass_amount.tick().clamp(0.0, 1.0),
+            low_pass_pole: self.low_pass_pole.tick().clamp(0.0, 1.0),
+            mix: self.mix.tick().clamp(0.0, 1.0),
+        }
+    }
+
+    /// Processes `C` channels in segments of at most [`SEGMENT`] frames,
+    /// stage by stage: the controls, the predelays and the gate, the
+    /// diffusers of each channel, the FDN, then the output path. Each state
+    /// sees the same operations in the same order as in a frame-by-frame
+    /// loop. When every smoother is settled, a tick returns the same values
+    /// on every frame, so one tick fills the segment.
     #[allow(
         clippy::cast_possible_truncation,
         reason = "envelope and pan gains are in 0..=1"
     )]
-    fn frame(&mut self, input: [f32; 2]) -> [f32; 2] {
-        let predelay = f64::from(self.predelay_ms.tick()) * self.rate * 0.001;
-        let diffusion_gain = 0.4 + 0.35 * (self.density_percent.tick() * 0.01);
-        let high_pass_pole = self.high_pass_pole.tick().clamp(0.0, 1.0);
-        let high_pass_amount = self.high_pass_amount.tick().clamp(0.0, 1.0);
-        let low_pass_pole = self.low_pass_pole.tick().clamp(0.0, 1.0);
-        let mix = self.mix.tick().clamp(0.0, 1.0);
-
+    fn run<const C: usize>(&mut self, channels: &mut [&mut [f32]]) {
+        let frames = channels[0].len();
         let rate_scale = self.rate / 48_000.0;
-        let channels = self.width.channels();
-        let mut delayed = [0.0; 2];
-        for (channel, delayed) in delayed.iter_mut().enumerate().take(channels) {
-            *delayed = self.predelays[channel].predelay(input[channel], predelay);
-        }
-        let level = delayed[0].abs().max(delayed[1].abs());
-        let envelope = self.gate.tick(level) as f32;
-
         let space = self.model.space();
-        let mut diffused = [0.0; 2];
-        for channel in 0..channels {
-            let channel_scale = if channel == 0 {
-                1.0
-            } else {
-                RIGHT_DIFFUSION_SCALE
-            };
-            let mut sample = delayed[channel];
-            for (diffuser, base_frames) in
-                self.diffusers[channel].iter_mut().zip(space.diffusion().0)
+        let diffusion_frames = space.diffusion().0.map(|base| base * rate_scale);
+        let line_frames = space.line_frames().map(|base| base * rate_scale);
+        let panned = self.model == Model::Panned && C == 2;
+        let mut controls = [Controls::default(); SEGMENT];
+        let mut start = 0;
+        while start < frames {
+            let len = (frames - start).min(SEGMENT);
+            let controls = &mut controls[..len];
+            if self
+                .smoothers()
+                .iter()
+                .all(|smoother| smoother.is_settled())
             {
-                sample = diffuser.process(
-                    sample,
-                    base_frames * rate_scale * channel_scale,
-                    diffusion_gain,
-                );
+                controls.fill(self.tick());
+            } else {
+                for control in controls.iter_mut() {
+                    *control = self.tick();
+                }
             }
-            diffused[channel] = sample;
-        }
-        let frames = space.line_frames().map(|base| base * rate_scale);
-        let mut wet = self.fdn.step(&frames, diffused);
-        if self.model == Model::Panned && self.width == Width::Stereo {
-            let mono = (wet[0] + wet[1]) * std::f32::consts::FRAC_1_SQRT_2;
-            let pan = self.gate.pan;
-            wet = [
-                mono * (0.5 * (1.0 - pan)).sqrt() as f32,
-                mono * (0.5 * (1.0 + pan)).sqrt() as f32,
-            ];
-        }
 
-        let mut output = input;
-        for channel in 0..channels {
-            self.high_pass_state[channel] = flush_subnormal(
-                (1.0 - high_pass_pole) * wet[channel]
-                    + high_pass_pole * self.high_pass_state[channel],
-            );
-            let high_pass = wet[channel] - high_pass_amount * self.high_pass_state[channel];
-            self.low_pass_state[channel] = flush_subnormal(
-                (1.0 - low_pass_pole) * high_pass + low_pass_pole * self.low_pass_state[channel],
-            );
-            let gated = envelope * self.low_pass_state[channel];
-            if mix > 0.0 {
-                output[channel] = (1.0 - mix) * input[channel] + mix * gated;
+            let mut delayed = [[0.0; 2]; SEGMENT];
+            let mut envelope = [0.0; SEGMENT];
+            let mut pan = [0.0; SEGMENT];
+            for (n, control) in controls.iter().enumerate() {
+                for channel in 0..C {
+                    delayed[n][channel] = self.predelays[channel]
+                        .predelay(channels[channel][start + n], control.predelay);
+                }
+                let level = delayed[n][0].abs().max(delayed[n][1].abs());
+                envelope[n] = self.gate.tick(level) as f32;
+                pan[n] = self.gate.pan;
             }
+
+            for channel in 0..C {
+                let channel_scale = if channel == 0 {
+                    1.0
+                } else {
+                    RIGHT_DIFFUSION_SCALE
+                };
+                let mut samples = [0.0; SEGMENT];
+                for (sample, delayed) in samples.iter_mut().zip(&delayed[..len]) {
+                    *sample = delayed[channel];
+                }
+                // The diffuser delays are fixed, so they run block by block.
+                for (diffuser, base_frames) in
+                    self.diffusers[channel].iter_mut().zip(diffusion_frames)
+                {
+                    diffuser.process_block(&mut samples[..len], base_frames * channel_scale, |n| {
+                        controls[n].diffusion_gain
+                    });
+                }
+                for (delayed, sample) in delayed.iter_mut().zip(samples) {
+                    delayed[channel] = sample;
+                }
+            }
+
+            let mut wet = [[0.0; 2]; SEGMENT];
+            self.fdn
+                .run(|_| line_frames, &delayed[..len], &mut wet[..len]);
+
+            for (n, (control, mut wet)) in controls.iter().zip(wet).enumerate() {
+                if panned {
+                    let mono = (wet[0] + wet[1]) * std::f32::consts::FRAC_1_SQRT_2;
+                    wet = [
+                        mono * (0.5 * (1.0 - pan[n])).sqrt() as f32,
+                        mono * (0.5 * (1.0 + pan[n])).sqrt() as f32,
+                    ];
+                }
+                for channel in 0..C {
+                    let high_pass_pole = control.high_pass_pole;
+                    let low_pass_pole = control.low_pass_pole;
+                    self.high_pass_state[channel] = flush_subnormal(
+                        (1.0 - high_pass_pole) * wet[channel]
+                            + high_pass_pole * self.high_pass_state[channel],
+                    );
+                    let high_pass =
+                        wet[channel] - control.high_pass_amount * self.high_pass_state[channel];
+                    self.low_pass_state[channel] = flush_subnormal(
+                        (1.0 - low_pass_pole) * high_pass
+                            + low_pass_pole * self.low_pass_state[channel],
+                    );
+                    let gated = envelope[n] * self.low_pass_state[channel];
+                    let mix = control.mix;
+                    if mix > 0.0 {
+                        let sample = &mut channels[channel][start + n];
+                        *sample = (1.0 - mix) * *sample + mix * gated;
+                    }
+                }
+            }
+            start += len;
         }
-        output
     }
+}
+
+/// The smoothed controls of one frame.
+#[derive(Clone, Copy, Debug, Default)]
+struct Controls {
+    /// The predelay in frames.
+    predelay: f64,
+    diffusion_gain: f32,
+    high_pass_pole: f32,
+    high_pass_amount: f32,
+    low_pass_pole: f32,
+    mix: f32,
 }
 
 impl Kernel for GatedReverb {
@@ -249,7 +323,7 @@ impl Kernel for GatedReverb {
                     ),
                 })
             }),
-            fdn: Fdn::new(Mode::Hall.line_frames().map(|base| base * rate_scale)),
+            fdn: Fdn::new(Mode::Hall.line_frames().map(|base| base * rate_scale), rate),
             high_pass_state: [0.0; 2],
             low_pass_state: [0.0; 2],
             gate: Gate {
@@ -303,19 +377,8 @@ impl Kernel for GatedReverb {
 
     fn process(&mut self, channels: &mut [&mut [f32]]) {
         match self.width {
-            Width::Mono => {
-                for sample in channels[0].iter_mut() {
-                    *sample = self.frame([*sample, 0.0])[0];
-                }
-            }
-            Width::Stereo => {
-                let (left, right) = channels.split_at_mut(1);
-                for (left, right) in left[0].iter_mut().zip(right[0].iter_mut()) {
-                    let output = self.frame([*left, *right]);
-                    *left = output[0];
-                    *right = output[1];
-                }
-            }
+            Width::Mono => self.run::<1>(channels),
+            Width::Stereo => self.run::<2>(channels),
         }
     }
 
@@ -332,14 +395,7 @@ impl Kernel for GatedReverb {
         self.high_pass_state = [0.0; 2];
         self.low_pass_state = [0.0; 2];
         self.gate.reset();
-        for smoother in [
-            &mut self.predelay_ms,
-            &mut self.density_percent,
-            &mut self.high_pass_pole,
-            &mut self.high_pass_amount,
-            &mut self.low_pass_pole,
-            &mut self.mix,
-        ] {
+        for smoother in self.smoothers() {
             smoother.jump(smoother.target());
         }
     }

@@ -8,7 +8,7 @@
 //! exact delay and the latency is the same for every model.
 
 use super::dynamics::{KeyFrame, high_pass_coefficient, parallel_gain, time_step, write_listen};
-use super::saturation::{PHASE_TAPS, half_band_odd_sum};
+use super::saturation::{LANES, PHASE_TAPS, half_band_odd_sums};
 use crate::{
     Kernel, KernelConfig, MeterDesc, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother,
     db_to_gain, flush_subnormal, gain_to_db,
@@ -20,6 +20,8 @@ const RMS_MS: f32 = 10.0;
 const VU_MS: f32 = 15.0;
 const DC_BLOCK_HZ: f32 = 5.0;
 const CENTRE: usize = PHASE_TAPS / 2;
+/// The frames that a block runs at a time.
+const CHUNK_FRAMES: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Topology {
@@ -419,7 +421,7 @@ impl Follower {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct FrameAudio {
     gain: f32,
     blend: f32,
@@ -428,17 +430,16 @@ struct FrameAudio {
     dc: f32,
 }
 
-/// The signal state of one channel. The rings that a FIR reads are stored
-/// twice (frame `f` at `f % 32` and `f % 32 + 32`), so each FIR window is
-/// one slice, in tap order.
+/// The signal state of one channel. Each history holds the last 32
+/// frames, oldest first.
 #[derive(Clone, Debug)]
 struct ChannelState {
     key_input: f32,
     key_output: f32,
     /// The compressed signal: the interpolator input and the 32-frame delay.
-    compressed: [f32; 2 * PHASE_TAPS],
+    compressed: [f32; PHASE_TAPS],
     even: [f32; PHASE_TAPS],
-    odd: [f32; 2 * PHASE_TAPS],
+    odd: [f32; PHASE_TAPS],
     dry: [f32; PHASE_TAPS],
     /// The newest frames, at most 32, whose even and odd phases are both 0.
     /// The decimator output of 32 such frames is exactly +0.
@@ -452,15 +453,38 @@ impl Default for ChannelState {
         Self {
             key_input: 0.0,
             key_output: 0.0,
-            compressed: [0.0; 2 * PHASE_TAPS],
+            compressed: [0.0; PHASE_TAPS],
             even: [0.0; PHASE_TAPS],
-            odd: [0.0; 2 * PHASE_TAPS],
+            odd: [0.0; PHASE_TAPS],
             dry: [0.0; PHASE_TAPS],
             silent: PHASE_TAPS,
             dc_input: 0.0,
             dc_output: 0.0,
         }
     }
+}
+
+/// A history of 32 frames, then the frames of a chunk.
+type Line = [f32; PHASE_TAPS + CHUNK_FRAMES];
+
+/// The history, then room for the frames of a chunk.
+fn line(history: &[f32; PHASE_TAPS]) -> Line {
+    let mut line = [0.0; PHASE_TAPS + CHUNK_FRAMES];
+    line[..PHASE_TAPS].copy_from_slice(history);
+    line
+}
+
+/// [`half_band_odd_sum`](super::saturation::half_band_odd_sum) of the
+/// 32-frame window that starts at `line[first + k]`, for each frame `k` of
+/// the first `frames`, in whole groups of [`LANES`] frames.
+fn odd_sums(line: &Line, first: usize, frames: usize) -> [f32; CHUNK_FRAMES] {
+    let mut sums = [0.0; CHUNK_FRAMES];
+    let groups = frames.next_multiple_of(LANES);
+    half_band_odd_sums(
+        &line[first..first + groups + PHASE_TAPS - 1],
+        &mut sums[..groups],
+    );
+    sums
 }
 
 impl ChannelState {
@@ -476,50 +500,83 @@ impl ChannelState {
         }
     }
 
-    fn process(&mut self, input: f32, cursor: usize, shaper: &Shaper, audio: FrameAudio) -> f32 {
-        let centre = (cursor + CENTRE) % PHASE_TAPS;
-        let dry = self.dry[cursor];
-        self.dry[cursor] = flush_subnormal(input);
-        let delayed = self.compressed[cursor];
-        let compressed = flush_subnormal(input * audio.gain);
-        self.compressed[cursor] = compressed;
-        self.compressed[cursor + PHASE_TAPS] = compressed;
+    /// Processes a chunk of at most [`CHUNK_FRAMES`] frames in place, with
+    /// the shaper and the audio controls of each frame.
+    ///
+    /// The chunk runs in three passes over lines of history and chunk
+    /// frames: the compressed signal, then the shaped phases, then the
+    /// decimator, the DC blocker and the mix. A pass reads only the passes
+    /// before it, and each FIR window is a slice of a line in the order of
+    /// one pass per frame, so the operations of each frame stay the same.
+    fn process(&mut self, samples: &mut [f32], shapers: &[Shaper], audio: &[FrameAudio]) {
+        let length = samples.len();
+        let mut compressed = line(&self.compressed);
+        let mut dry = line(&self.dry);
+        for (((compressed, dry), sample), audio) in compressed[PHASE_TAPS..]
+            .iter_mut()
+            .zip(&mut dry[PHASE_TAPS..])
+            .zip(&*samples)
+            .zip(audio)
+        {
+            *dry = flush_subnormal(*sample);
+            *compressed = flush_subnormal(sample * audio.gain);
+        }
 
-        // Interpolate only when the residual can be nonzero.
-        let (even, odd) = if audio.blend == 0.0 {
-            (0.0, 0.0)
-        } else {
-            let odd = half_band_odd_sum(&self.compressed[cursor + 1..=cursor + PHASE_TAPS]);
-            (
-                shaper.residual(self.compressed[centre], audio.blend),
-                shaper.residual(2.0 * odd, audio.blend),
-            )
-        };
-        let even = flush_subnormal(even);
-        self.even[cursor] = even;
-        // Stored zeros are +0, so 32 silent frames give a sum of +0 terms.
-        let residual = if self.silent == PHASE_TAPS {
-            0.0
-        } else {
-            0.5 * self.even[centre] + half_band_odd_sum(&self.odd[cursor..cursor + PHASE_TAPS])
-        };
-        let odd = flush_subnormal(odd);
-        self.odd[cursor] = odd;
-        self.odd[cursor + PHASE_TAPS] = odd;
-        self.silent = if even == 0.0 && odd == 0.0 {
-            (self.silent + 1).min(PHASE_TAPS)
-        } else {
-            0
-        };
+        // Interpolate only when the residual can be nonzero. Frame `k` of
+        // the chunk is at `k + 32`: its window holds the 32 compressed frames
+        // up to it, and its centre is 16 frames back.
+        let mut even = line(&self.even);
+        let mut odd = line(&self.odd);
+        let sums = odd_sums(&compressed, 1, length);
+        for (frame, ((shaper, audio), sum)) in
+            shapers.iter().zip(audio).zip(sums).take(length).enumerate()
+        {
+            let (shaped_even, shaped_odd) = if audio.blend == 0.0 {
+                (0.0, 0.0)
+            } else {
+                (
+                    shaper.residual(compressed[frame + CENTRE], audio.blend),
+                    shaper.residual(2.0 * sum, audio.blend),
+                )
+            };
+            even[frame + PHASE_TAPS] = flush_subnormal(shaped_even);
+            odd[frame + PHASE_TAPS] = flush_subnormal(shaped_odd);
+        }
 
-        let blocked = flush_subnormal(
-            audio.dc * (residual - self.dc_input) + (2.0 * audio.dc - 1.0) * self.dc_output,
-        );
-        self.dc_input = flush_subnormal(residual);
-        self.dc_output = blocked;
+        let sums = odd_sums(&odd, 0, length);
+        for (frame, ((sample, audio), sum)) in samples.iter_mut().zip(audio).zip(sums).enumerate() {
+            // Stored zeros are +0, so 32 silent frames give a sum of +0 terms.
+            // The odd window holds the 32 frames before this one.
+            let residual = if self.silent == PHASE_TAPS {
+                0.0
+            } else {
+                0.5 * even[frame + CENTRE] + sum
+            };
+            self.silent = if even[frame + PHASE_TAPS] == 0.0 && odd[frame + PHASE_TAPS] == 0.0 {
+                (self.silent + 1).min(PHASE_TAPS)
+            } else {
+                0
+            };
 
-        let wet = delayed + blocked;
-        flush_subnormal((1.0 - audio.mix) * dry + audio.mix * audio.makeup * wet)
+            let blocked = flush_subnormal(
+                audio.dc * (residual - self.dc_input) + (2.0 * audio.dc - 1.0) * self.dc_output,
+            );
+            self.dc_input = flush_subnormal(residual);
+            self.dc_output = blocked;
+
+            let wet = compressed[frame] + blocked;
+            *sample =
+                flush_subnormal((1.0 - audio.mix) * dry[frame] + audio.mix * audio.makeup * wet);
+        }
+
+        for (history, line) in [
+            (&mut self.compressed, &compressed),
+            (&mut self.dry, &dry),
+            (&mut self.even, &even),
+            (&mut self.odd, &odd),
+        ] {
+            history.copy_from_slice(&line[length..length + PHASE_TAPS]);
+        }
     }
 }
 
@@ -551,7 +608,6 @@ pub struct CharacterCompressor {
     detectors: Detectors,
     follower: Follower,
     channels: [ChannelState; 2],
-    cursor: usize,
     meter: f32,
     /// The largest detector level of the last block, in dB.
     detector_db: f32,
@@ -571,81 +627,103 @@ impl CharacterCompressor {
         let channel_count = self.channel_count.min(channels.len());
         self.meter = 0.0;
         self.detector_db = f32::NEG_INFINITY;
-        for frame in 0..channels[0].len() {
-            let threshold = self.threshold.tick();
-            let ratio = self.ratio.tick();
-            if !self.makeup.is_settled() {
-                self.makeup_gain = db_to_gain(self.makeup.tick());
+        let length = channels[0].len();
+        let mut start = 0;
+        while start < length {
+            let end = length.min(start + CHUNK_FRAMES);
+            // The shaper and the audio controls of each frame.
+            let mut shapers = [self.shaper; CHUNK_FRAMES];
+            let mut audio = [FrameAudio::default(); CHUNK_FRAMES];
+            for (frame, (shaper, audio)) in (start..end).zip(shapers.iter_mut().zip(&mut audio)) {
+                *audio = self.control(model, feedback, channels, key, &mut listen, frame);
+                *shaper = self.shaper;
             }
-            let colour_moving = !self.colour.is_settled();
-            let amount = self.colour.tick() * 0.01;
-            if colour_moving && matches!(model.colour, Colour::Drive { .. }) {
-                self.shaper = Shaper::for_model(model.colour, amount);
-            }
-            let mix = self.mix.tick() * 0.01;
-            let hold = f64::from(self.hold.tick());
-            let key_coefficient = self.key_coefficient.tick();
-            let key_blend = self.key_blend.tick();
-
-            let input = KeyFrame::read(channels, key, frame);
-            let mut keys = [0.0_f32; 2];
-            let mut peak = 0.0_f32;
-            for ((state, sample), out) in
-                self.channels.iter_mut().zip(input.samples()).zip(&mut keys)
-            {
-                *out = state.key(*sample, key_coefficient, key_blend);
-                peak = peak.max(out.abs());
-            }
-            write_listen(&mut listen, frame, &keys[..input.len]);
-            self.detectors.tick(peak, self.rms_step, self.vu_step);
-            let level = self.detectors.level_db(model.detector, peak);
-            self.detector_db = self.detector_db.max(level);
-
-            #[allow(
-                clippy::cast_possible_truncation,
-                reason = "the reduction is a bounded dB control value"
-            )]
-            let (over, attack, release) = if feedback {
-                // The loop gain is `ratio`; a step of at most 1/ratio keeps
-                // the loop monotone.
-                let limit = f64::from(ratio.recip());
-                (
-                    level - threshold - self.follower.reduction as f32,
-                    self.steps.attack.min(limit),
-                    self.steps.release.min(limit),
-                )
-            } else {
-                (level - threshold, self.steps.attack, self.steps.release)
-            };
-            let target = f64::from(model.target_db(over, ratio));
-            #[allow(
-                clippy::cast_possible_truncation,
-                reason = "the reduction is a bounded dB control value"
-            )]
-            let reduction = self
-                .follower
-                .tick(target, self.steps, attack, release, hold) as f32;
-            self.meter = self.meter.max(reduction);
-
-            let blend = match model.colour {
-                Colour::Blend { .. } => amount,
-                Colour::Reactive { .. } => amount * (0.25 + 0.75 * (reduction / 15.0).min(1.0)),
-                Colour::Drive { .. } => 1.0,
-            };
-            let audio = FrameAudio {
-                gain: db_to_gain(-reduction),
-                blend,
-                makeup: self.makeup_gain,
-                mix,
-                dc: self.dc,
-            };
             for (state, channel) in self.channels[..channel_count]
                 .iter_mut()
                 .zip(channels.iter_mut())
             {
-                channel[frame] = state.process(channel[frame], self.cursor, &self.shaper, audio);
+                state.process(&mut channel[start..end], &shapers, &audio);
             }
-            self.cursor = (self.cursor + 1) % PHASE_TAPS;
+            start = end;
+        }
+    }
+
+    /// Advances the controls, the key filter, the detectors and the
+    /// follower by frame `frame`, and returns the audio controls of the
+    /// frame.
+    fn control(
+        &mut self,
+        model: &Model,
+        feedback: bool,
+        channels: &[&mut [f32]],
+        key: Option<&[&[f32]]>,
+        listen: &mut Option<&mut [&mut [f32]]>,
+        frame: usize,
+    ) -> FrameAudio {
+        let threshold = self.threshold.tick();
+        let ratio = self.ratio.tick();
+        if !self.makeup.is_settled() {
+            self.makeup_gain = db_to_gain(self.makeup.tick());
+        }
+        let colour_moving = !self.colour.is_settled();
+        let amount = self.colour.tick() * 0.01;
+        if colour_moving && matches!(model.colour, Colour::Drive { .. }) {
+            self.shaper = Shaper::for_model(model.colour, amount);
+        }
+        let mix = self.mix.tick() * 0.01;
+        let hold = f64::from(self.hold.tick());
+        let key_coefficient = self.key_coefficient.tick();
+        let key_blend = self.key_blend.tick();
+
+        let input = KeyFrame::read(channels, key, frame);
+        let mut keys = [0.0_f32; 2];
+        let mut peak = 0.0_f32;
+        for ((state, sample), out) in self.channels.iter_mut().zip(input.samples()).zip(&mut keys) {
+            *out = state.key(*sample, key_coefficient, key_blend);
+            peak = peak.max(out.abs());
+        }
+        write_listen(listen, frame, &keys[..input.len]);
+        self.detectors.tick(peak, self.rms_step, self.vu_step);
+        let level = self.detectors.level_db(model.detector, peak);
+        self.detector_db = self.detector_db.max(level);
+
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "the reduction is a bounded dB control value"
+        )]
+        let (over, attack, release) = if feedback {
+            // The loop gain is `ratio`; a step of at most 1/ratio keeps
+            // the loop monotone.
+            let limit = f64::from(ratio.recip());
+            (
+                level - threshold - self.follower.reduction as f32,
+                self.steps.attack.min(limit),
+                self.steps.release.min(limit),
+            )
+        } else {
+            (level - threshold, self.steps.attack, self.steps.release)
+        };
+        let target = f64::from(model.target_db(over, ratio));
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "the reduction is a bounded dB control value"
+        )]
+        let reduction = self
+            .follower
+            .tick(target, self.steps, attack, release, hold) as f32;
+        self.meter = self.meter.max(reduction);
+
+        let blend = match model.colour {
+            Colour::Blend { .. } => amount,
+            Colour::Reactive { .. } => amount * (0.25 + 0.75 * (reduction / 15.0).min(1.0)),
+            Colour::Drive { .. } => 1.0,
+        };
+        FrameAudio {
+            gain: db_to_gain(-reduction),
+            blend,
+            makeup: self.makeup_gain,
+            mix,
+            dc: self.dc,
         }
     }
 
@@ -769,7 +847,6 @@ impl Kernel for CharacterCompressor {
             detectors: Detectors::default(),
             follower: Follower::default(),
             channels: std::array::from_fn(|_| ChannelState::default()),
-            cursor: 0,
             meter: 0.0,
             detector_db: f32::NEG_INFINITY,
         };
@@ -850,7 +927,6 @@ impl Kernel for CharacterCompressor {
         for channel in &mut self.channels {
             *channel = ChannelState::default();
         }
-        self.cursor = 0;
         self.meter = 0.0;
         self.detector_db = f32::NEG_INFINITY;
     }

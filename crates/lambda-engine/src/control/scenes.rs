@@ -87,7 +87,8 @@ fn record_holds(record: &UndoRecord, show: &Show) -> bool {
     let scenes = [pointers.last, pointers.next];
     let strips = (record.names.iter().map(|setting| setting.strip))
         .chain(record.members.iter().map(|setting| setting.strip));
-    (record.values.iter()).all(|setting| show.param(&setting.target).is_ok())
+    let lookup = show.lookup();
+    (record.values.iter()).all(|setting| lookup.param(&setting.target).is_ok())
         && (record.preamps.iter()).all(|setting| show.preamp(setting.preamp).is_ok())
         && { strips }.all(|strip| show.strip(strip).is_ok())
         && (scenes.into_iter().flatten()).all(|id| show.scene(id).is_ok())
@@ -353,7 +354,8 @@ impl EngineControl {
         // is heard first.
         if !scene.actions.is_empty() {
             let mut candidate = self.show.clone();
-            let staged = (candidate.apply(&edits)).and_then(|()| candidate.apply_sets(&start));
+            let staged =
+                (candidate.apply_in_place(&edits)).and_then(|()| candidate.apply_sets(&start));
             if staged.is_ok() {
                 let mut actions = candidate.scene_action_values(scene);
                 // A safe target is the action's own to skip, with its gang
@@ -547,7 +549,7 @@ impl EngineControl {
             return Ok(());
         }
         let mut after = self.show.clone();
-        (after.apply(edits))
+        (after.apply_in_place(edits))
             .and_then(|()| after.apply_sets(start))
             .and_then(|()| after.apply_sets(end))
             .map_err(|error| self.invalid(error))?;
@@ -628,7 +630,7 @@ impl EngineControl {
     /// `content`, in its scope and out of the safes: a recall sets them,
     /// also where the planner emits no set as the value holds already.
     fn stored_faders(&self, scene: &Scene, content: &SceneContent) -> Vec<ParamSet> {
-        let owners = self.show.owners();
+        let lookup = self.show.lookup();
         (content.values.iter())
             .filter(|setting| {
                 let target = setting.target;
@@ -637,8 +639,8 @@ impl EngineControl {
                     ParamRef::Channel(_, ChannelParam::Fader)
                         | ParamRef::Bus(_, lambda_model::BusParam::Fader)
                         | ParamRef::DcaFader(_)
-                ) && owners.in_scope(&target, &scene.scope)
-                    && !owners.in_scope(&target, &self.show.safes)
+                ) && lookup.in_scope(&target, &scene.scope)
+                    && !lookup.in_scope(&target, &self.show.safes)
             })
             .map(|setting| ParamSet {
                 target: setting.target,
@@ -700,14 +702,14 @@ impl EngineControl {
         if waiting.is_empty() {
             return waiting;
         }
-        let owners = self.show.owners();
+        let lookup = self.show.lookup();
         (content.values.iter())
             .filter(|setting| {
                 let target = setting.target;
                 waiting.contains(&target)
-                    && owners.in_scope(&target, &scene.scope)
-                    && !owners.in_scope(&target, &self.show.safes)
-                    && (self.show.param(&target)).is_ok_and(|(_, spec)| spec.accepts(setting.value))
+                    && lookup.in_scope(&target, &scene.scope)
+                    && !lookup.in_scope(&target, &self.show.safes)
+                    && (lookup.param(&target)).is_ok_and(|(_, spec)| spec.accepts(setting.value))
             })
             .map(|setting| setting.target)
             .collect()

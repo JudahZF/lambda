@@ -16,7 +16,7 @@ use crate::loudness::{LOUDNESS_TARGET_LUFS, MAX_LOUDNESS_TAPS, TRUE_PEAK_LIMIT_D
 use crate::param::{BusParam, ChannelParam, ParamRef, ParamValue, ValueSpec};
 use crate::patch::{DirectTap, MAX_ALIGNMENT_GROUPS, MAX_FIXED_LATENCY_US};
 use crate::scene::{GroupSet, MAX_SCENES, RecallScope, StripSet};
-use crate::show::Show;
+use crate::show::{Objects, Show};
 use crate::softkey::{MAX_SOFT_KEYS, SoftKeyAction};
 use crate::strip::{Bus, STRIP_INSERTS};
 use crate::template::MAX_TEMPLATE_INSERTS;
@@ -227,6 +227,7 @@ impl Show {
     }
 
     fn check_strips(&self) -> Result<(), ModelError> {
+        let lookup = self.lookup();
         for strip in self.strips() {
             let at = strip.strip_ref();
             let count = strip.inserts().len();
@@ -237,7 +238,7 @@ impl Show {
                 });
             }
             for id in strip.inserts().iter().flatten() {
-                let fx = self.fx(*id).map_err(|_| ModelError::Dangling {
+                let fx = lookup.fx(*id).map_err(|_| ModelError::Dangling {
                     from: at.into(),
                     to: ObjectRef::Fx(*id),
                 })?;
@@ -247,7 +248,7 @@ impl Show {
             }
             let mut targets = HashSet::new();
             for send in strip.sends() {
-                let to = self.bus(send.bus).map_err(|_| ModelError::Dangling {
+                let to = lookup.bus(send.bus).map_err(|_| ModelError::Dangling {
                     from: at.into(),
                     to: ObjectRef::Bus(send.bus),
                 })?;
@@ -279,8 +280,8 @@ impl Show {
                     });
                 }
             }
-            for target in self.strip_params(at) {
-                let (value, spec) = self.param(&target)?;
+            for (target, found) in lookup.strip_values(at) {
+                let (value, spec) = found?;
                 spec.check(target, value)?;
             }
         }

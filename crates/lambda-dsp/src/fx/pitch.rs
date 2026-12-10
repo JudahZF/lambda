@@ -37,6 +37,8 @@ const TAME_LIMIT: f32 = 1e36;
 pub(crate) struct DelayLine {
     buffer: Vec<f32>,
     mask: usize,
+    /// The longest delay that a read takes, `len - 3`, below 2^32.
+    longest: f64,
     newest: usize,
     /// The newest pushes, at most the length, below [`TAME_LIMIT`]. At the
     /// length, every read of the line is finite.
@@ -46,11 +48,13 @@ pub(crate) struct DelayLine {
 impl DelayLine {
     /// Makes a cleared line that reads delays up to at least `max_delay_frames`.
     /// Allocates.
+    #[allow(clippy::cast_precision_loss, reason = "the line is far below 2^52")]
     pub(crate) fn new(max_delay_frames: usize) -> Self {
         let len = (max_delay_frames + 3).next_power_of_two();
         Self {
             buffer: vec![0.0; len],
             mask: len - 1,
+            longest: (len - 3) as f64,
             newest: 0,
             tame: len,
         }
@@ -77,13 +81,15 @@ impl DelayLine {
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        clippy::cast_precision_loss,
-        reason = "the delay is clamped to the line length, far below 2^52; the fraction is in 0..1"
+        reason = "the delay is clamped to the line length, below 2^32; the fraction is in 0..1"
     )]
     pub(crate) fn read(&self, delay_frames: f64) -> f32 {
-        let delay = delay_frames.clamp(1.0, (self.mask - 2) as f64);
-        let whole = delay.floor() as usize;
-        let fraction = (delay - whole as f64) as f32;
+        let delay = delay_frames.clamp(1.0, self.longest);
+        // The delay is in `1..2^32` (or NaN, which both forms cast to 0),
+        // so the cast is its floor, without a libm call.
+        let whole = delay as u32;
+        let fraction = (delay - f64::from(whole)) as f32;
+        let whole = whole as usize;
         let x0 = self.at(whole);
         if fraction == 0.0 {
             x0
@@ -125,28 +131,40 @@ fn tap_weight(phase: f64) -> f64 {
     }
 }
 
-/// Two crossfaded taps whose pitch ratio may change on every frame: the
-/// shifter of the vocal kinds (`spec/dsp/vocal_tuner.md`, "Shifter"). It
-/// follows the tap sweep, tap gains and hold of [`PitchShift`], with the
-/// sweep step set from the ratio of each frame.
+/// Two crossfaded taps whose sweep step may change on every frame: the
+/// voice of [`PitchShift`] and the shifter of the vocal kinds
+/// (`spec/dsp/vocal_tuner.md`, "Shifter"). It holds the tap sweep, tap
+/// gains and hold of `spec/dsp/pitch.md`.
 #[derive(Debug)]
 pub(crate) struct Shifter {
-    /// The sweep phase of tap 0, in `0..1`.
+    /// The sweep phase of tap 0, in `0..1`. Never -0.
     phase: f64,
     /// 1 holds the sweep and fades to one tap; used at a ratio of exactly 1.
     hold: Smoother,
     /// The tap that a hold keeps: true for tap 0.
     hold_tap0: bool,
+    /// The phase of the last tap weight, and that weight. A held sweep
+    /// keeps its phase bits, so its weight needs no new `sin`.
+    weighed: f64,
+    weight: f32,
 }
 
 impl Shifter {
     /// A shifter in the reset state: held on tap 0 at phase 0.5.
+    #[allow(clippy::cast_possible_truncation, reason = "tap weights are in 0..=1")]
     pub(crate) fn new(rate: SampleRate) -> Self {
         Self {
             phase: 0.5,
             hold: Smoother::new(1.0, rate, PARAM_RAMP_MS),
             hold_tap0: true,
+            weighed: 0.5,
+            weight: tap_weight(0.5) as f32,
         }
+    }
+
+    /// The sweep step per frame for `ratio` in a window of `window` frames.
+    pub(crate) fn step(ratio: f64, window: f64) -> f64 {
+        (1.0 - ratio) / window
     }
 
     /// Requests the hold when `unity` (the ratio is exactly 1) and the
@@ -165,9 +183,9 @@ impl Shifter {
 
     /// Advances one frame: reads the two taps at `delay` frames plus their
     /// sweep positions in a window of `window` frames, then moves the
-    /// sweep for `ratio`, unless held.
+    /// sweep by `step` (from [`Shifter::step`]), unless held.
     #[allow(clippy::cast_possible_truncation, reason = "tap weights are in 0..=1")]
-    pub(crate) fn tick(&mut self, line: &DelayLine, window: f64, delay: f64, ratio: f64) -> f32 {
+    pub(crate) fn tick(&mut self, line: &DelayLine, window: f64, delay: f64, step: f64) -> f32 {
         let hold = self.hold.tick().clamp(0.0, 1.0);
         let phase0 = self.phase;
         let phase1 = if phase0 >= 0.5 {
@@ -175,103 +193,16 @@ impl Shifter {
         } else {
             phase0 + 0.5
         };
-        let free = tap_weight(phase0) as f32;
+        if phase0.to_bits() != self.weighed.to_bits() {
+            self.weighed = phase0;
+            self.weight = tap_weight(phase0) as f32;
+        }
+        let free = self.weight;
         let kept = if self.hold_tap0 { 1.0 } else { 0.0 };
         let weight0 = free + hold * (kept - free);
         let weight1 = 1.0 - weight0;
-        let out = weight0 * line.read(delay + window * phase0)
-            + weight1 * line.read(delay + window * phase1);
-        if hold == 0.0 {
-            let next = self.phase + (1.0 - ratio) / window;
-            let next = next - next.floor();
-            self.phase = if next >= 1.0 { 0.0 } else { next };
-        }
-        out
-    }
-
-    /// Returns to the reset state; the hold jumps to its target.
-    pub(crate) fn reset(&mut self) {
-        self.phase = 0.5;
-        self.hold_tap0 = true;
-        self.hold.jump(self.hold.target());
-    }
-
-    /// The current hold ramp value: 1 is one tap at a fixed delay.
-    #[cfg(test)]
-    pub(crate) fn hold_value(&self) -> f32 {
-        self.hold.value()
-    }
-}
-
-/// One shifted voice: two crossfaded taps, a level and a pan.
-#[derive(Debug)]
-struct Voice {
-    semitones: f32,
-    cents: f32,
-    /// The sweep phase step per frame: `(1 - ratio) / W`.
-    step: f64,
-    /// The sweep phase of tap 0, in `0..1`.
-    phase: f64,
-    /// 1 holds the sweep and fades to one tap; used at a shift of exactly 0.
-    hold: Smoother,
-    /// The tap that a hold keeps: true for tap 0.
-    hold_tap0: bool,
-    delay_frames: Smoother,
-    gain: Smoother,
-    pan: Smoother,
-    pan_gains: [f32; 2],
-}
-
-impl Voice {
-    fn new(rate: SampleRate) -> Self {
-        Self {
-            semitones: 0.0,
-            cents: 0.0,
-            step: 0.0,
-            phase: 0.5,
-            hold: Smoother::new(1.0, rate, PARAM_RAMP_MS),
-            hold_tap0: true,
-            delay_frames: Smoother::new(0.0, rate, PARAM_RAMP_MS),
-            gain: Smoother::new(1.0, rate, PARAM_RAMP_MS),
-            pan: Smoother::new(0.0, rate, PARAM_RAMP_MS),
-            pan_gains: pan_gains(0.0),
-        }
-    }
-
-    #[allow(
-        clippy::float_cmp,
-        reason = "a hold is for an exact zero shift and exact 0/1 targets"
-    )]
-    fn update_shift(&mut self, window_frames: f64) {
-        let shift = f64::from(self.semitones) + f64::from(self.cents) / 100.0;
-        let ratio = (shift / 12.0).exp2();
-        self.step = (1.0 - ratio) / window_frames;
-        let hold = if shift == 0.0 { 1.0 } else { 0.0 };
-        if hold != self.hold.target() {
-            if hold == 1.0 && self.hold.value() == 0.0 {
-                self.hold_tap0 = tap_weight(self.phase) >= 0.5;
-            }
-            self.hold.set_target(hold);
-        }
-    }
-
-    /// Advances one frame and returns the shifted sample before level and pan.
-    #[allow(clippy::cast_possible_truncation, reason = "tap weights are in 0..=1")]
-    fn tick(&mut self, line: &DelayLine, window_frames: f64) -> f32 {
-        let hold = self.hold.tick().clamp(0.0, 1.0);
-        let delay = f64::from(self.delay_frames.tick());
-        let phase0 = self.phase;
-        let phase1 = if phase0 >= 0.5 {
-            phase0 - 0.5
-        } else {
-            phase0 + 0.5
-        };
-        let free = tap_weight(phase0) as f32;
-        let kept = if self.hold_tap0 { 1.0 } else { 0.0 };
-        let weight0 = free + hold * (kept - free);
-        let weight1 = 1.0 - weight0;
-        let read0 = || line.read(delay + window_frames * phase0);
-        let read1 = || line.read(delay + window_frames * phase1);
+        let read0 = || line.read(delay + window * phase0);
+        let read1 = || line.read(delay + window * phase1);
         // A tap of weight 0 adds a signed zero when every read is finite. It
         // changes the sum only if the other term is -0, so only then is it read.
         let finite = line.tame == line.buffer.len();
@@ -293,24 +224,86 @@ impl Voice {
             weight0 * read0() + weight1 * read1()
         };
         if hold == 0.0 {
-            let next = self.phase + self.step;
-            let next = next - next.floor();
-            self.phase = if next >= 1.0 { 0.0 } else { next };
+            let next = self.phase + step;
+            // The phase is never -0, so neither is `next`. In `0..1` its
+            // floor is +0 and `next - floor` is `next`: only a wrap needs
+            // `floor`, a libm call on x86-64.
+            self.phase = if (0.0..1.0).contains(&next) {
+                next
+            } else {
+                let next = next - next.floor();
+                if next >= 1.0 { 0.0 } else { next }
+            };
         }
         out
     }
 
-    fn next_gains(&mut self) -> (f32, [f32; 2]) {
-        if !self.pan.is_settled() {
+    /// Returns to the reset state; the hold jumps to its target.
+    pub(crate) fn reset(&mut self) {
+        self.phase = 0.5;
+        self.hold_tap0 = true;
+        self.hold.jump(self.hold.target());
+    }
+
+    /// The current hold ramp value: 1 is one tap at a fixed delay.
+    #[cfg(test)]
+    pub(crate) fn hold_value(&self) -> f32 {
+        self.hold.value()
+    }
+}
+
+/// One shifted voice: a shifter, a delay, a level and a pan.
+#[derive(Debug)]
+struct Voice {
+    semitones: f32,
+    cents: f32,
+    /// The sweep phase step per frame: `(1 - ratio) / W`.
+    step: f64,
+    /// Holds at a shift of exactly 0.
+    shifter: Shifter,
+    delay_frames: Smoother,
+    gain: Smoother,
+    pan: Smoother,
+    pan_gains: [f32; 2],
+}
+
+impl Voice {
+    fn new(rate: SampleRate) -> Self {
+        Self {
+            semitones: 0.0,
+            cents: 0.0,
+            step: 0.0,
+            shifter: Shifter::new(rate),
+            delay_frames: Smoother::new(0.0, rate, PARAM_RAMP_MS),
+            gain: Smoother::new(1.0, rate, PARAM_RAMP_MS),
+            pan: Smoother::new(0.0, rate, PARAM_RAMP_MS),
+            pan_gains: pan_gains(0.0),
+        }
+    }
+
+    #[allow(clippy::float_cmp, reason = "a hold is for an exact zero shift")]
+    fn update_shift(&mut self, window_frames: f64) {
+        let shift = f64::from(self.semitones) + f64::from(self.cents) / 100.0;
+        self.step = Shifter::step((shift / 12.0).exp2(), window_frames);
+        self.shifter.set_unity(shift == 0.0);
+    }
+
+    /// Advances one frame and returns the shifted sample before level and pan.
+    fn tick(&mut self, line: &DelayLine, window_frames: f64) -> f32 {
+        let delay = f64::from(self.delay_frames.tick());
+        self.shifter.tick(line, window_frames, delay, self.step)
+    }
+
+    /// Advances the level, and the pan if `stereo`: mono reads no pan.
+    fn next_gains(&mut self, stereo: bool) -> (f32, [f32; 2]) {
+        if stereo && !self.pan.is_settled() {
             self.pan_gains = pan_gains(self.pan.tick());
         }
         (self.gain.tick().clamp(0.0, 1.0), self.pan_gains)
     }
 
     fn reset(&mut self) {
-        self.phase = 0.5;
-        self.hold_tap0 = true;
-        self.hold.jump(self.hold.target());
+        self.shifter.reset();
         self.delay_frames.jump(self.delay_frames.target());
         self.gain.jump(self.gain.target());
         self.pan.jump(self.pan.target());
@@ -411,8 +404,8 @@ impl Kernel for PitchShift {
                 self.voices[0].tick(&self.line, self.window_frames),
                 self.voices[1].tick(&self.line, self.window_frames),
             ];
-            let (gain0, pan0) = self.voices[0].next_gains();
-            let (gain1, pan1) = self.voices[1].next_gains();
+            let (gain0, pan0) = self.voices[0].next_gains(self.stereo);
+            let (gain1, pan1) = self.voices[1].next_gains(self.stereo);
             let shifted = [gain0 * raw[0], gain1 * raw[1]];
             self.returned = flush_subnormal(0.5 * (shifted[0] + shifted[1]));
             for (channel, samples) in channels.iter_mut().enumerate() {
@@ -571,7 +564,7 @@ mod tests {
             let warm = rate.hz() as usize / 25;
             let mut audio = vec![input[..warm].to_vec()];
             render(&mut shifter, &mut audio, 64);
-            let weight = tap_weight(shifter.voices[0].phase);
+            let weight = tap_weight(shifter.voices[0].shifter.phase);
             assert!(
                 (0.2..0.8).contains(&weight),
                 "the test needs a mid crossfade: {weight}"
@@ -579,13 +572,16 @@ mod tests {
             shifter.set_param(ParamId(17), 0.0);
             let mut audio = vec![input[warm..].to_vec()];
             render(&mut shifter, &mut audio, 64);
-            let phase = shifter.voices[0].phase;
-            assert_eq!(shifter.voices[0].hold.value(), 1.0);
+            let phase = shifter.voices[0].shifter.phase;
+            assert_eq!(shifter.voices[0].shifter.hold_value(), 1.0);
             let tail = &audio[0][audio[0].len() - rate.hz() as usize / 10..];
             let rms = (tail.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>() / tail.len() as f64)
                 .sqrt();
             assert!((rms - 0.5 / 2.0_f64.sqrt()).abs() < 1e-3, "{rate:?}: {rms}");
-            assert_eq!(phase, shifter.voices[0].phase, "the sweep stays held");
+            assert_eq!(
+                phase, shifter.voices[0].shifter.phase,
+                "the sweep stays held"
+            );
         }
     }
 

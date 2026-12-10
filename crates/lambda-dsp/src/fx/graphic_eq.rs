@@ -11,7 +11,9 @@ use crate::{
     flush_subnormal,
 };
 
-use super::eq::{Coefficients, Design, FilterState, Shape, tangent};
+use super::eq::{
+    Cached, Coefficients, Design, FilterState, SeriesSection, Shape, run_series, tangent,
+};
 use crate::curve::{Band as ResponseBand, Biquad, Response};
 
 /// The number of bands.
@@ -94,69 +96,98 @@ struct Band {
     state: [FilterState; 2],
 }
 
+/// The frames of a moving block that share one amplitude cache.
+const CHUNK: usize = 64;
+
+/// The bell amplitude `A` of a gain, and its square root: the part of a
+/// band design that depends on the gain only.
+fn amplitude(gain_db: f32) -> [f64; 2] {
+    // A = 1 gives the output mix [1, 0, 0]: a zero-gain frame is exactly dry.
+    let a = if gain_db == 0.0 {
+        1.0
+    } else {
+        10.0_f64.powf(f64::from(gain_db) / 40.0)
+    };
+    [a, a.sqrt()]
+}
+
 impl Band {
     fn design(&self, gain_db: f32, curve: Curve) -> Coefficients {
-        // A = 1 gives the output mix [1, 0, 0]: a zero-gain frame is exactly dry.
-        let a = if gain_db == 0.0 {
-            1.0
-        } else {
-            10.0_f64.powf(f64::from(gain_db) / 40.0)
-        };
-        let q = curve.q(self.q, gain_db);
-        Design::band(Shape::Bell, self.tangent, a, a.sqrt(), q).into()
+        self.design_with(amplitude(gain_db), gain_db, curve)
     }
 
-    /// Runs the band over one block, in place.
+    fn design_with(&self, [a, sqrt_a]: [f64; 2], gain_db: f32, curve: Curve) -> Coefficients {
+        let q = curve.q(self.q, gain_db);
+        Design::band(Shape::Bell, self.tangent, a, sqrt_a, q).into()
+    }
+
+    /// True when the band is settled at 0 dB. It is skipped, and its
+    /// state is zero.
+    fn is_flat(&self) -> bool {
+        self.gain.is_settled() && self.gain.value() == 0.0
+    }
+
+    /// Runs settled `bands` in series over one block, in place, and skips
+    /// the flat ones.
+    fn run_settled<const N: usize>(bands: &mut [Self; N], channels: &mut [&mut [f32]]) {
+        let mut sections = [SeriesSection::IDLE; N];
+        let mut count = 0;
+        let active = bands.iter().filter(|band| !band.is_flat());
+        for (section, band) in sections.iter_mut().zip(active) {
+            *section = SeriesSection {
+                coefficients: band.coefficients,
+                weight: 0.0,
+                state: band.state,
+            };
+            count += 1;
+        }
+        run_series::<N>(&mut sections[..count], channels, |_, wet, _| wet);
+        let active = bands.iter_mut().filter(|band| !band.is_flat());
+        for (band, section) in active.zip(sections) {
+            band.state = section.state;
+        }
+    }
+
+    /// Runs the band over at most [`CHUNK`] frames, in place. `amplitudes`
+    /// holds the last amplitude of each frame, which the bands share: a
+    /// ramp to one target moves many bands alike.
     #[allow(
         clippy::cast_possible_truncation,
         reason = "audio is f32; recursive state stays f64"
     )]
-    fn process(&mut self, channels: &mut [&mut [f32]], curve: Curve) {
+    fn process(
+        &mut self,
+        channels: &mut [&mut [f32]],
+        curve: Curve,
+        amplitudes: &mut [Cached<[f64; 2]>; CHUNK],
+    ) {
         if self.gain.is_settled() {
-            // A flat, settled band is skipped. Its state is already zero.
-            if self.gain.value() == 0.0 {
-                return;
-            }
-            let coefficients = self.coefficients;
-            let [left_state, right_state] = &mut self.state;
-            let tick = |state: &mut FilterState, sample: &mut f32| {
-                *sample = flush_subnormal(state.tick(f64::from(*sample), coefficients) as f32);
-            };
-            match channels {
-                // One loop for both channels lets their recursions overlap.
-                [left, right] => {
-                    for (l, r) in left.iter_mut().zip(right.iter_mut()) {
-                        tick(left_state, l);
-                        tick(right_state, r);
-                    }
-                }
-                _ => {
-                    for sample in channels[0].iter_mut() {
-                        tick(left_state, sample);
-                    }
-                }
-            }
+            Self::run_settled(std::array::from_mut(self), channels);
             return;
         }
-        for frame in 0..channels[0].len() {
+        // The filter state stays in a local, out of memory, for the block.
+        let mut states = self.state;
+        for (frame, cached) in (0..channels[0].len()).zip(amplitudes) {
             if self.gain.is_settled() {
                 if self.gain.value() == 0.0 {
-                    return;
+                    break;
                 }
             } else {
                 let gain = self.gain.tick();
-                self.coefficients = self.design(gain, curve);
+                self.coefficients = self.design_with(cached.get(gain, amplitude), gain, curve);
             }
-            for (state, channel) in self.state.iter_mut().zip(channels.iter_mut()) {
+            for (state, channel) in states.iter_mut().zip(channels.iter_mut()) {
                 let sample = &mut channel[frame];
-                *sample = flush_subnormal(state.tick(f64::from(*sample), self.coefficients) as f32);
+                *sample =
+                    flush_subnormal(state.tick_lone(f64::from(*sample), self.coefficients) as f32);
             }
             if self.gain.is_settled() && self.gain.value() == 0.0 {
                 // The band is dry from here on; a cold state makes the next
                 // ramp start clean.
-                self.state = [FilterState::default(); 2];
+                states = [FilterState::default(); 2];
             }
         }
+        self.state = states;
     }
 
     fn reset(&mut self, curve: Curve) {
@@ -246,8 +277,24 @@ impl Kernel for GraphicEq {
     }
 
     fn process(&mut self, channels: &mut [&mut [f32]]) {
-        for band in &mut self.bands {
-            band.process(channels, self.curve);
+        if self.bands.iter().all(|band| band.gain.is_settled()) {
+            Band::run_settled(&mut self.bands, channels);
+        } else {
+            let frames = channels.iter().map(|channel| channel.len()).min();
+            for start in (0..frames.unwrap_or(0)).step_by(CHUNK) {
+                let end = frames.unwrap_or(0).min(start + CHUNK);
+                let mut amplitudes = [Cached::new(0.0, amplitude); CHUNK];
+                let mut run = |chunk: &mut [&mut [f32]]| {
+                    for band in &mut self.bands {
+                        band.process(chunk, self.curve, &mut amplitudes);
+                    }
+                };
+                match channels {
+                    [left, right] => run(&mut [&mut left[start..end], &mut right[start..end]]),
+                    [mono, ..] => run(&mut [&mut mono[start..end]]),
+                    [] => {}
+                }
+            }
         }
         if self.output.is_settled() && self.output.value() == 0.0 {
             return;

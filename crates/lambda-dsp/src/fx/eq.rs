@@ -1,6 +1,7 @@
 //! TPT state-variable EQ kernels. See `spec/dsp/eq.md` for the contract.
 
 use std::f64::consts::{PI, SQRT_2};
+use std::ops::Range;
 
 use crate::curve::{Band as ResponseBand, Biquad, Response};
 use crate::{
@@ -146,6 +147,24 @@ pub(crate) struct FilterState {
     ic2: f64,
 }
 
+impl Coefficients {
+    /// One step of the section from the state `[ic1, ic2]`: the new state
+    /// before its flush, and the output. These are the operations of
+    /// [`FilterState::tick`], in its order; `tick` keeps its own copy, as
+    /// its callers compile best with it.
+    #[inline]
+    fn step(&self, [ic1, ic2]: [f64; 2], input: f64) -> ([f64; 2], f64) {
+        let v3 = input - ic2;
+        let v1 = self.a1 * ic1 + self.a2 * v3;
+        let v2 = ic2 + self.a2 * ic1 + self.a3 * v3;
+        let state = [2.0 * v1 - ic1, 2.0 * v2 - ic2];
+        (
+            state,
+            self.mix[0] * input + self.mix[1] * v1 + self.mix[2] * v2,
+        )
+    }
+}
+
 impl FilterState {
     pub(crate) fn tick(&mut self, input: f64, coefficients: Coefficients) -> f64 {
         let v3 = input - self.ic2;
@@ -155,6 +174,37 @@ impl FilterState {
         self.ic2 = flush_state(2.0 * v2 - self.ic2);
         coefficients.mix[0] * input + coefficients.mix[1] * v1 + coefficients.mix[2] * v2
     }
+
+    /// [`Self::tick`] with the state flush as a branch, taken only when it
+    /// changes a state. Its compare stays off the state recurrence, so a
+    /// lone filter, whose recurrence sets the pace, runs faster; where many
+    /// filters run side by side, the select of `tick` costs less.
+    #[inline]
+    pub(crate) fn tick_lone(&mut self, input: f64, coefficients: Coefficients) -> f64 {
+        let (mut state, output) = coefficients.step([self.ic1, self.ic2], input);
+        if flush_changes(state[0]) | flush_changes(state[1]) {
+            state = flush_states(state);
+        }
+        [self.ic1, self.ic2] = state;
+        output
+    }
+}
+
+/// True when [`flush_state`] changes the bits of `value`: a magnitude
+/// below the floor, other than `+0.0`. With the sign bit rotated to the
+/// bottom, `+0.0` is 0, `-0.0` is 1, and a magnitude orders as its bits.
+#[inline]
+fn flush_changes(value: f64) -> bool {
+    let floor = f64::from(SUBNORMAL_FLOOR).to_bits() << 1;
+    value.to_bits().rotate_left(1).wrapping_sub(1) < floor - 1
+}
+
+/// [`flush_state`] of each value: the cold path of a state flush. It takes
+/// and returns values, so the hot path keeps its state in registers.
+#[cold]
+#[inline(never)]
+fn flush_states(values: [f64; 2]) -> [f64; 2] {
+    values.map(flush_state)
 }
 
 pub(crate) fn flush_state(value: f64) -> f64 {
@@ -163,6 +213,390 @@ pub(crate) fn flush_state(value: f64) -> f64 {
     } else {
         value
     }
+}
+
+/// One section of [`run_series`]: a TPT SVF, its state per channel, and
+/// the weight that the output stage takes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SeriesSection {
+    pub(crate) coefficients: Coefficients,
+    pub(crate) weight: f64,
+    pub(crate) state: [FilterState; 2],
+}
+
+impl SeriesSection {
+    /// A section with zero coefficients and state.
+    pub(crate) const IDLE: Self = Self {
+        coefficients: Coefficients {
+            a1: 0.0,
+            a2: 0.0,
+            a3: 0.0,
+            mix: [0.0; 3],
+        },
+        weight: 0.0,
+        state: [FilterState { ic1: 0.0, ic2: 0.0 }; 2],
+    };
+}
+
+/// Runs `sections` (at most `N`, in series order) over a mono or stereo
+/// block, in place. A section maps its input `x` to `stage(x, wet,
+/// weight)` of its filter output `wet`, rounded to binary32 and flushed;
+/// the next section takes that sample. Each section holds its state in and
+/// out.
+///
+/// Step `n` runs section `k` on frame `n - SKEW * k`, so no section waits
+/// for another: the sections overlap their recurrences instead of running
+/// one after the other, and their lanes share SIMD registers. The skew
+/// gives a section output `SKEW` steps to reach the next section. Each
+/// frame still passes the sections in order, and each section takes its
+/// frames in order with the operations of [`FilterState::tick`], so each
+/// sample has the bits of the plain series. In the lanes the state flush
+/// is a select: a branch would serve two lanes. One section runs alone,
+/// with [`FilterState::tick_lone`].
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "audio is f32; recursive state stays f64"
+)]
+pub(crate) fn run_series<const N: usize>(
+    sections: &mut [SeriesSection],
+    channels: &mut [&mut [f32]],
+    stage: impl Fn(f64, f64, f64) -> f64,
+) {
+    if let [section] = sections {
+        // One section has no series to overlap. A plain loop keeps its
+        // state in registers, and its recurrence sets the pace.
+        let sample = |state: &mut FilterState, input: &mut f32| {
+            let x = f64::from(*input);
+            let wet = state.tick_lone(x, section.coefficients);
+            *input = flush_subnormal(stage(x, wet, section.weight) as f32);
+        };
+        let [mut left_state, mut right_state] = section.state;
+        match channels {
+            [left, right] => {
+                for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+                    sample(&mut left_state, l);
+                    sample(&mut right_state, r);
+                }
+            }
+            [mono, ..] => mono.iter_mut().for_each(|x| sample(&mut left_state, x)),
+            [] => {}
+        }
+        section.state = [left_state, right_state];
+        return;
+    }
+    match channels {
+        [left, right] => series_lanes::<N, 2>(sections, [left, right], stage, |_, _| {}),
+        [mono, ..] => series_lanes::<N, 1>(sections, [mono], stage, |_, _| {}),
+        [] => {}
+    }
+}
+
+/// A coefficient change of one section of [`series_lanes`]: the section
+/// has `coefficients` from frame `frame` of its block on.
+#[derive(Clone, Copy, Debug)]
+struct Change {
+    frame: usize,
+    coefficients: Coefficients,
+}
+
+impl Change {
+    const NONE: Self = Self {
+        frame: 0,
+        coefficients: SeriesSection::IDLE.coefficients,
+    };
+}
+
+/// The coefficient changes of the sections of [`series_lanes`], in frame
+/// order per section, and the next change of each. Change `i` of section
+/// `k` runs in step `frame + SKEW * k`, before the section runs that frame.
+struct Changes<const N: usize> {
+    lists: [[Change; MAX_CHANGES]; N],
+    counts: [usize; N],
+    next: [usize; N],
+    /// The step of the next change of any section: most steps have none,
+    /// and the lanes loop tests only this.
+    step: Option<usize>,
+}
+
+impl<const N: usize> Changes<N> {
+    const NONE: Self = Self {
+        lists: [[Change::NONE; MAX_CHANGES]; N],
+        counts: [0; N],
+        next: [0; N],
+        step: None,
+    };
+
+    /// Adds a change of section `k`, after its others. Returns false
+    /// when the list of the section is full.
+    fn push(&mut self, k: usize, change: Change) -> bool {
+        let Some(slot) = self.lists[k].get_mut(self.counts[k]) else {
+            return false;
+        };
+        *slot = change;
+        self.counts[k] += 1;
+        // A later change of a section comes after its next one.
+        let step = change.frame + SKEW * k;
+        self.step = Some(self.step.map_or(step, |next| next.min(step)));
+        true
+    }
+
+    /// The next change of section `k`.
+    fn next_of(&self, k: usize) -> Option<&Change> {
+        self.lists[k][..self.counts[k]].get(self.next[k])
+    }
+
+    fn next_step(&self) -> Option<usize> {
+        (0..N)
+            .filter_map(|k| Some(self.next_of(k)?.frame + SKEW * k))
+            .min()
+    }
+
+    /// Applies the changes of step `step` to `lanes`.
+    fn apply<const C: usize>(&mut self, step: usize, lanes: &mut Lanes<N>) {
+        if self.step != Some(step) {
+            return;
+        }
+        for k in 0..N {
+            if let Some(&change) = self.next_of(k)
+                && change.frame + SKEW * k == step
+            {
+                for c in 0..C {
+                    lanes.set_coefficients::<C>(k, c, change.coefficients);
+                }
+                self.next[k] += 1;
+            }
+        }
+        self.step = self.next_step();
+    }
+}
+
+/// The skew of [`run_series`]: section `k` runs frame `n - SKEW * k` in
+/// step `n`. [`Lanes::outputs`] holds `SKEW + 1` steps.
+const SKEW: usize = 2;
+
+/// Two lanes of [`Lanes`], aligned so that one load fills one SIMD
+/// register.
+#[derive(Clone, Copy)]
+#[repr(C, align(16))]
+struct Pair([f64; 2]);
+
+/// The lanes of [`run_series`] as a structure of arrays: pair `p` of each
+/// field fills one SIMD register. A lane is one channel of one section:
+/// stereo pairs the two channels of section `p`, mono pairs sections `2 p`
+/// and `2 p + 1`.
+struct Lanes<const N: usize> {
+    a1: [Pair; N],
+    a2: [Pair; N],
+    a3: [Pair; N],
+    mix: [[Pair; N]; 3],
+    weight: [Pair; N],
+    ic1: [Pair; N],
+    ic2: [Pair; N],
+    /// The lane outputs of the last steps: step `n` writes `n % (SKEW + 1)`.
+    outputs: [[Pair; N]; SKEW + 1],
+}
+
+impl<const N: usize> Lanes<N> {
+    const IDLE: Self = Self {
+        a1: [Pair([0.0; 2]); N],
+        a2: [Pair([0.0; 2]); N],
+        a3: [Pair([0.0; 2]); N],
+        mix: [[Pair([0.0; 2]); N]; 3],
+        weight: [Pair([0.0; 2]); N],
+        ic1: [Pair([0.0; 2]); N],
+        ic2: [Pair([0.0; 2]); N],
+        outputs: [[Pair([0.0; 2]); N]; SKEW + 1],
+    };
+
+    /// The pair and lane of channel `c` of section `k`.
+    const fn lane<const C: usize>(k: usize, c: usize) -> (usize, usize) {
+        if C == 2 { (k, c) } else { (k / 2, k % 2) }
+    }
+
+    /// Sets channel `c` of section `k` to `section`.
+    fn set<const C: usize>(&mut self, k: usize, c: usize, section: &SeriesSection) {
+        let (p, h) = Self::lane::<C>(k, c);
+        self.set_coefficients::<C>(k, c, section.coefficients);
+        self.weight[p].0[h] = section.weight;
+        self.ic1[p].0[h] = section.state[c].ic1;
+        self.ic2[p].0[h] = section.state[c].ic2;
+    }
+
+    /// Sets the coefficients of channel `c` of section `k`.
+    fn set_coefficients<const C: usize>(&mut self, k: usize, c: usize, coefficients: Coefficients) {
+        let (p, h) = Self::lane::<C>(k, c);
+        self.a1[p].0[h] = coefficients.a1;
+        self.a2[p].0[h] = coefficients.a2;
+        self.a3[p].0[h] = coefficients.a3;
+        for (mix, value) in self.mix.iter_mut().zip(coefficients.mix) {
+            mix[p].0[h] = value;
+        }
+    }
+
+    /// The state of channel `c` of section `k`.
+    fn state<const C: usize>(&self, k: usize, c: usize) -> FilterState {
+        let (p, h) = Self::lane::<C>(k, c);
+        FilterState {
+            ic1: self.ic1[p].0[h],
+            ic2: self.ic2[p].0[h],
+        }
+    }
+
+    /// Step `step` of `pairs`. The first section takes `input`; any other
+    /// takes the output of the section before it from step `step - SKEW`.
+    /// The two lanes of a pair do the same operations, so they share SIMD
+    /// registers.
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "audio is f32; recursive state stays f64"
+    )]
+    #[allow(
+        clippy::inline_always,
+        reason = "two loops call it, the settled and the moving one; out of line, the settled one slows down by 4 %"
+    )]
+    #[inline(always)]
+    fn run<const C: usize>(
+        &mut self,
+        pairs: Range<usize>,
+        step: usize,
+        input: [f64; 2],
+        stage: &impl Fn(f64, f64, f64) -> f64,
+    ) {
+        let [b0, b1, b2] = &mut self.outputs;
+        let (earlier, outputs) = match step % (SKEW + 1) {
+            0 => (&*b1, b0),
+            1 => (&*b2, b1),
+            _ => (&*b0, b2),
+        };
+        for p in pairs {
+            let x = if C == 2 {
+                p.checked_sub(1).map_or(input, |q| earlier[q].0)
+            } else {
+                let first = p.checked_sub(1).map_or(input[0], |q| earlier[q].0[1]);
+                [first, earlier[p].0[0]]
+            };
+            let lane = |h: usize| {
+                let coefficients = Coefficients {
+                    a1: self.a1[p].0[h],
+                    a2: self.a2[p].0[h],
+                    a3: self.a3[p].0[h],
+                    mix: [
+                        self.mix[0][p].0[h],
+                        self.mix[1][p].0[h],
+                        self.mix[2][p].0[h],
+                    ],
+                };
+                let ([new1, new2], wet) =
+                    coefficients.step([self.ic1[p].0[h], self.ic2[p].0[h]], x[h]);
+                let output = flush_subnormal(stage(x[h], wet, self.weight[p].0[h]) as f32);
+                [flush_state(new1), flush_state(new2), f64::from(output)]
+            };
+            let [[ic1_0, ic2_0, y0], [ic1_1, ic2_1, y1]] = [lane(0), lane(1)];
+            self.ic1[p] = Pair([ic1_0, ic1_1]);
+            self.ic2[p] = Pair([ic2_0, ic2_1]);
+            outputs[p] = Pair([y0, y1]);
+        }
+    }
+}
+
+/// The lanes of [`run_series`]. `changes` runs at the start of each step,
+/// after the newest section is set and before the lanes run: it may
+/// change the coefficients of a section from the frame that the section
+/// runs in that step.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "a lane output is a binary32 value"
+)]
+fn series_lanes<const N: usize, const C: usize>(
+    sections: &mut [SeriesSection],
+    channels: [&mut [f32]; C],
+    stage: impl Fn(f64, f64, f64) -> f64,
+    mut changes: impl FnMut(usize, &mut Lanes<N>),
+) {
+    let frames = channels
+        .iter()
+        .map(|channel| channel.len())
+        .min()
+        .unwrap_or(0);
+    let mut channels = channels.map(|channel| &mut channel[..frames]);
+    let count = sections.len().min(N);
+    let Some(last) = count.checked_sub(1).filter(|_| frames > 0) else {
+        return;
+    };
+    let sections = &mut sections[..count];
+    let pair = |k: usize| Lanes::<N>::lane::<C>(k, 0).0;
+    // A lane past the last section keeps zero coefficients and is never
+    // read.
+    let mut lanes = Lanes::<N>::IDLE;
+    for step in 0..frames + SKEW * last {
+        // Section `k` runs frame 0 in step `SKEW * k` and its last frame
+        // `frames - 1` steps later. A pair runs while one of its sections
+        // runs, so a lane can run outside the steps of its section, on any
+        // input: its state is set before its first frame and saved after
+        // its last.
+        let first = (step + 1).saturating_sub(frames).div_ceil(SKEW);
+        let newest = step / SKEW;
+        if step % SKEW == 0
+            && let Some(section) = sections.get(newest)
+        {
+            for c in 0..C {
+                lanes.set::<C>(newest, c, section);
+            }
+        }
+        changes(step, &mut lanes);
+        let mut input = [0.0; 2];
+        for (value, channel) in input.iter_mut().zip(&channels) {
+            *value = channel.get(step).map_or(0.0, |&sample| f64::from(sample));
+        }
+        lanes.run::<C>(pair(first)..pair(newest.min(last)) + 1, step, input, &stage);
+        if let Some(done) = (step + 1).checked_sub(frames).filter(|d| d % SKEW == 0)
+            && let Some(section) = sections.get_mut(done / SKEW)
+        {
+            for (c, state) in section.state.iter_mut().enumerate().take(C) {
+                *state = lanes.state::<C>(done / SKEW, c);
+            }
+        }
+        if let Some(frame) = step.checked_sub(SKEW * last) {
+            let (p, h) = Lanes::<N>::lane::<C>(last, 0);
+            let output = lanes.outputs[step % (SKEW + 1)][p].0;
+            for (c, channel) in channels.iter_mut().enumerate() {
+                channel[frame] = output[h + c] as f32;
+            }
+        }
+    }
+}
+
+/// The last result of a pure function of one `f32`. A call with the same
+/// input bits returns it, which has the bits of a new call. An instance
+/// caches one function only.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Cached<T> {
+    input: u32,
+    output: T,
+}
+
+impl<T: Copy> Cached<T> {
+    pub(crate) fn new(input: f32, f: impl FnOnce(f32) -> T) -> Self {
+        Self {
+            input: input.to_bits(),
+            output: f(input),
+        }
+    }
+
+    /// `f(input)`.
+    #[inline]
+    pub(crate) fn get(&mut self, input: f32, f: impl FnOnce(f32) -> T) -> T {
+        if input.to_bits() != self.input {
+            *self = Self::new(input, f);
+        }
+        self.output
+    }
+}
+
+/// The amplitude `A` of a band gain, and its square root.
+fn amplitude(gain_db: f32) -> [f64; 2] {
+    let a = 10.0_f64.powf(f64::from(gain_db) / 40.0);
+    [a, a.sqrt()]
 }
 
 pub(crate) fn tangent(freq_hz: f32, rate_hz: f64) -> f64 {
@@ -191,9 +625,16 @@ fn control_tick(countdown: &mut u32, moving: bool, settled: bool) -> bool {
     }
 }
 
+/// The frames of a moving block that [`Band::run_joint`] runs at once.
+const SEGMENT: usize = 64;
+
+/// The most designs of one band in a segment: one every
+/// [`CONTROL_FRAMES`], and the last frame of a ramp.
+const MAX_CHANGES: usize = SEGMENT / CONTROL_FRAMES as usize + 1;
+
 /// One parametric band with `S` shapes: the first `S` of
 /// [`Shape::WITH_CUTS`].
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Band<const S: usize> {
     rate_hz: f64,
     frequency: Smoother,
@@ -204,6 +645,9 @@ struct Band<const S: usize> {
     coefficients: Coefficients,
     /// Frames to the next coefficient design while a design ramp runs.
     control_countdown: u32,
+    /// The design inputs that a ramp of one parameter leaves unchanged.
+    cached_tangent: Cached<f64>,
+    cached_amplitude: Cached<[f64; 2]>,
     state: [FilterState; 2],
 }
 
@@ -234,7 +678,9 @@ impl<const S: usize> Band<S> {
         let frequency = params[1].default;
         let gain = params[2].default;
         let q = params[3].default;
-        let a = 10.0_f64.powf(f64::from(gain) / 40.0);
+        let cached_tangent = Cached::new(frequency, |frequency| tangent(frequency, rate_hz));
+        let cached_amplitude = Cached::new(gain, amplitude);
+        let [a, sqrt_a] = cached_amplitude.output;
         Self {
             rate_hz,
             frequency: Smoother::new(frequency, rate, PARAM_RAMP_MS),
@@ -248,15 +694,11 @@ impl<const S: usize> Band<S> {
                 )
             }),
             enabled: Smoother::new(params[4].default, rate, PARAM_RAMP_MS),
-            coefficients: Design::band(
-                shape,
-                tangent(frequency, rate_hz),
-                a,
-                a.sqrt(),
-                f64::from(q),
-            )
-            .into(),
+            coefficients: Design::band(shape, cached_tangent.output, a, sqrt_a, f64::from(q))
+                .into(),
             control_countdown: 0,
+            cached_tangent,
+            cached_amplitude,
             state: [FilterState::default(); 2],
         }
     }
@@ -287,9 +729,11 @@ impl<const S: usize> Band<S> {
             .shape_mix
             .map(|mix| f64::from(mix.value().clamp(0.0, 1.0)));
         let total: f64 = weights.iter().sum();
-        let tangent = tangent(self.frequency.value(), self.rate_hz);
-        let a = 10.0_f64.powf(f64::from(self.gain.value()) / 40.0);
-        let sqrt_a = a.sqrt();
+        let rate_hz = self.rate_hz;
+        let tangent = self
+            .cached_tangent
+            .get(self.frequency.value(), |f| tangent(f, rate_hz));
+        let [a, sqrt_a] = self.cached_amplitude.get(self.gain.value(), amplitude);
         let q = f64::from(self.q.value());
         let mut design = Design {
             g: 0.0,
@@ -318,9 +762,11 @@ impl<const S: usize> Band<S> {
         self.coefficients = design.into();
     }
 
-    /// Advances every smoother one frame and designs coefficients on the
-    /// control grid of [`control_tick`].
-    fn advance(&mut self) {
+    /// Ticks every smoother for the first frame of a run. Returns true
+    /// when the frame designs on the control grid of [`control_tick`]:
+    /// the caller then runs [`Self::update_coefficients`], before
+    /// [`Self::run_plain`].
+    fn first_frame(&mut self) -> bool {
         let moving = !self.design_is_settled();
         self.frequency.tick();
         self.gain.tick();
@@ -330,9 +776,70 @@ impl<const S: usize> Band<S> {
         }
         self.enabled.tick();
         let settled = self.design_is_settled();
-        if control_tick(&mut self.control_countdown, moving, settled) {
-            self.update_coefficients();
+        control_tick(&mut self.control_countdown, moving, settled)
+    }
+
+    /// Advances the band over the rest of a run of at most `weights.len()`
+    /// frames, after [`Self::first_frame`]. Returns the length of the run,
+    /// with the enable weight of each frame in `weights`. The other frames
+    /// of the run are those before the next design frame on the countdown
+    /// and before the next frame that settles a smoother. They only tick
+    /// the smoothers, so the coefficients and [`Self::is_dry`] hold for the
+    /// whole run: `is_dry` reads values only of settled smoothers.
+    fn run_plain(&mut self, weights: &mut [f64]) -> usize {
+        let settled = self.design_is_settled();
+        let mut plain = weights.len() - 1;
+        if !settled {
+            plain = plain.min(self.control_countdown as usize);
         }
+        // The plain frames tick copies of the smoothers, which keep each
+        // ramp in registers, out of memory. A tick leaves a settled
+        // smoother unchanged, so only the others tick: each its own
+        // frames, in order. The copies are scalars, not arrays: a wide
+        // copy of fields that `first_frame` has just stored would wait for
+        // those stores.
+        let mut settles = false;
+        let mut tick = |ramp: &Smoother| {
+            let mut ramp = *ramp;
+            if !ramp.is_settled() {
+                for _ in 0..plain {
+                    ramp.tick();
+                }
+                settles |= ramp.is_settled();
+            }
+            ramp
+        };
+        let frequency = tick(&self.frequency);
+        let gain = tick(&self.gain);
+        let q = tick(&self.q);
+        // The shapes move only after a shape change.
+        let shapes_move = !self.shape_mix.iter().all(Smoother::is_settled);
+        let shapes = shapes_move.then(|| self.shape_mix.each_ref().map(&mut tick));
+        let mut enabled = self.enabled;
+        weights[0] = f64::from(enabled.value().clamp(0.0, 1.0));
+        if enabled.is_settled() {
+            let weight = weights[0];
+            weights[1..=plain].fill(weight);
+        } else {
+            for weight in &mut weights[1..=plain] {
+                *weight = f64::from(enabled.tick().clamp(0.0, 1.0));
+            }
+            settles |= enabled.is_settled();
+        }
+        if settles {
+            // A smoother settles in the run: back to a run of one frame.
+            // This happens once per ramp end.
+            return 1;
+        }
+        (self.frequency, self.gain, self.q, self.enabled) = (frequency, gain, q, enabled);
+        if let Some(shapes) = shapes {
+            self.shape_mix = shapes;
+        }
+        if !settled {
+            // `plain` is at most the countdown: no frame of the run designs.
+            self.control_countdown -= u32::try_from(plain).unwrap_or(0);
+        }
+        plain + 1
     }
 
     /// True when no design smoother (shape, frequency, gain, Q) moves.
@@ -367,56 +874,229 @@ impl<const S: usize> Band<S> {
             || (self.gain.is_settled() && self.gain.value() == 0.0 && !self.has_cut())
     }
 
-    /// Runs the band over one block, frame by frame as in the spec order.
-    /// Bands are independent, so the series runs band after band. A settled
-    /// band skips the smoother ticks and keeps its coefficients in locals.
-    fn process_block(&mut self, channels: &mut [&mut [f32]]) {
-        if !self.is_settled() {
-            for frame in 0..channels[0].len() {
-                self.advance();
-                if self.is_dry() {
-                    // The frame that makes the band dry clears its state.
-                    self.state = [FilterState::default(); 2];
-                    for channel in channels.iter_mut() {
-                        channel[frame] = flush_subnormal(channel[frame]);
-                    }
-                    continue;
-                }
-                let enabled = f64::from(self.enabled.value().clamp(0.0, 1.0));
-                for (state, channel) in self.state.iter_mut().zip(channels.iter_mut()) {
-                    channel[frame] = band_sample(state, self.coefficients, enabled, channel[frame]);
-                }
-            }
-            return;
-        }
-        if self.is_dry() {
-            // A dry, settled band is skipped. Its state is already zero.
+    /// Runs settled `bands` in series over one block with [`run_series`].
+    /// A dry band passes its flushed input and keeps a zero state. Every
+    /// other band output is flushed already, so a dry band changes samples
+    /// only before the first band that is not dry.
+    fn run_settled<const N: usize>(bands: &mut [Self; N], channels: &mut [&mut [f32]]) {
+        if bands.first().is_some_and(Self::is_dry) {
             for sample in channels.iter_mut().flat_map(|channel| channel.iter_mut()) {
                 *sample = flush_subnormal(*sample);
             }
-            return;
         }
-        let coefficients = self.coefficients;
-        let enabled = f64::from(self.enabled.value().clamp(0.0, 1.0));
+        let mut sections = [SeriesSection::IDLE; N];
+        let mut count = 0;
+        for (section, band) in sections
+            .iter_mut()
+            .zip(bands.iter().filter(|b| !b.is_dry()))
+        {
+            *section = SeriesSection {
+                coefficients: band.coefficients,
+                weight: f64::from(band.enabled.value().clamp(0.0, 1.0)),
+                state: band.state,
+            };
+            count += 1;
+        }
+        run_series::<N>(&mut sections[..count], channels, band_mix);
+        for (band, section) in bands.iter_mut().filter(|b| !b.is_dry()).zip(sections) {
+            band.state = section.state;
+        }
+    }
+
+    /// Runs moving `bands` in series over one block, in segments of
+    /// [`SEGMENT`] frames: jointly where [`Self::run_joint`] can, else band
+    /// after band. Bands are independent, so either order gives each band
+    /// its input samples in frame order.
+    fn run_moving<const N: usize>(bands: &mut [Self; N], channels: &mut [&mut [f32]]) {
+        let frames = channels.iter().map(|channel| channel.len()).min();
+        for start in (0..frames.unwrap_or(0)).step_by(SEGMENT) {
+            let mut segment = |channels: &mut [&mut [f32]]| {
+                // One band has no series to overlap.
+                if N == 1 || !Self::run_joint(bands, channels) {
+                    for band in bands.iter_mut() {
+                        band.run_alone(channels);
+                    }
+                }
+            };
+            let frames = start..frames.unwrap_or(0).min(start + SEGMENT);
+            match channels {
+                [left, right] => segment(&mut [&mut left[frames.clone()], &mut right[frames]]),
+                [mono, ..] => segment(&mut [&mut mono[frames]]),
+                [] => {}
+            }
+        }
+    }
+
+    /// Runs `bands` over one segment of at most [`SEGMENT`] frames as the
+    /// sections of [`series_lanes`], each of which changes its coefficients
+    /// on the design frames of its band. That needs, for every band, a
+    /// settled enable weight and an [`Self::is_dry`] that holds for the
+    /// segment. Within a block a band can turn dry, never back, so
+    /// `is_dry` before and after the segment tells. Returns false, with
+    /// the bands as they were, when that fails or, which the design grid
+    /// prevents, a band designs more than [`MAX_CHANGES`] times.
+    fn run_joint<const N: usize>(bands: &mut [Self; N], channels: &mut [&mut [f32]]) -> bool {
+        if !bands.iter().all(|band| band.enabled.is_settled()) {
+            return false;
+        }
+        let dry = bands.each_ref().map(Self::is_dry);
+        let before = bands.clone();
+        // The section of each band that is not dry.
+        let mut section_of = [None; N];
+        let mut count = 0;
+        for (section, dry) in section_of.iter_mut().zip(dry) {
+            if !dry {
+                *section = Some(count);
+                count += 1;
+            }
+        }
+        let initial = bands.each_ref().map(|band| band.coefficients);
+        let frames = channels
+            .iter()
+            .map(|channel| channel.len())
+            .min()
+            .unwrap_or(0);
+        let mut changes = Changes::<N>::NONE;
+        let fits = Self::advance(bands, &mut changes, section_of, frames);
+        if !fits
+            || bands
+                .iter()
+                .zip(dry)
+                .any(|(band, dry)| band.is_dry() != dry)
+        {
+            *bands = before;
+            return false;
+        }
+        if dry.first() == Some(&true) {
+            for sample in channels.iter_mut().flat_map(|channel| channel.iter_mut()) {
+                *sample = flush_subnormal(*sample);
+            }
+        }
+        let mut sections = [SeriesSection::IDLE; N];
+        for ((band, section), coefficients) in bands.iter_mut().zip(section_of).zip(initial) {
+            match section {
+                Some(k) => {
+                    sections[k] = SeriesSection {
+                        coefficients,
+                        weight: f64::from(band.enabled.value().clamp(0.0, 1.0)),
+                        state: band.state,
+                    };
+                }
+                // A dry frame clears the state of its band.
+                None => band.state = [FilterState::default(); 2],
+            }
+        }
+        let sections = &mut sections[..count];
         match channels {
             [left, right] => {
-                let [mut l_state, mut r_state] = self.state;
-                for (l, r) in left.iter_mut().zip(right.iter_mut()) {
-                    *l = band_sample(&mut l_state, coefficients, enabled, *l);
-                    *r = band_sample(&mut r_state, coefficients, enabled, *r);
-                }
-                self.state = [l_state, r_state];
+                series_lanes::<N, 2>(sections, [left, right], band_mix, |step, lanes| {
+                    changes.apply::<2>(step, lanes);
+                });
             }
-            _ => {
-                for (state, channel) in self.state.iter_mut().zip(channels.iter_mut()) {
-                    let mut local = *state;
-                    for sample in channel.iter_mut() {
-                        *sample = band_sample(&mut local, coefficients, enabled, *sample);
-                    }
-                    *state = local;
-                }
+            [mono, ..] => series_lanes::<N, 1>(sections, [mono], band_mix, |step, lanes| {
+                changes.apply::<1>(step, lanes);
+            }),
+            [] => {}
+        }
+        for (band, section) in bands.iter_mut().zip(section_of) {
+            if let Some(k) = section {
+                band.state = sections[k].state;
             }
         }
+        true
+    }
+
+    /// Advances every band over `frames` frames, and adds the designs of
+    /// each band with a section to `changes`. Returns false when a list of
+    /// changes is full. One run of each band per round: the designs of a
+    /// round run back to back, and they are independent, so their
+    /// latencies overlap.
+    fn advance<const N: usize>(
+        bands: &mut [Self; N],
+        changes: &mut Changes<N>,
+        section_of: [Option<usize>; N],
+        frames: usize,
+    ) -> bool {
+        let mut fits = true;
+        let mut starts = [0; N];
+        let mut weights = [0.0; CONTROL_FRAMES as usize];
+        while starts.iter().any(|&start| start < frames) {
+            let mut designs = [false; N];
+            for ((band, start), designs) in bands.iter_mut().zip(starts).zip(&mut designs) {
+                *designs = start < frames && band.first_frame();
+            }
+            for (band, designs) in bands.iter_mut().zip(designs) {
+                if designs {
+                    band.update_coefficients();
+                }
+            }
+            let bands = bands.iter_mut().zip(&mut starts).zip(designs);
+            for (((band, start), designs), section) in bands.zip(section_of) {
+                if *start == frames {
+                    continue;
+                }
+                if designs && let Some(k) = section {
+                    let coefficients = band.coefficients;
+                    let frame = *start;
+                    fits &= changes.push(
+                        k,
+                        Change {
+                            frame,
+                            coefficients,
+                        },
+                    );
+                }
+                let limit = (frames - *start).min(weights.len());
+                *start += band.run_plain(&mut weights[..limit]);
+            }
+        }
+        fits
+    }
+
+    /// Runs the band alone over `channels`, run after run.
+    fn run_alone(&mut self, channels: &mut [&mut [f32]]) {
+        // The filter state stays in a local, out of memory, for the block.
+        let mut states = self.state;
+        let mut weights = [0.0; CONTROL_FRAMES as usize];
+        let end = channels.iter().map(|channel| channel.len()).min();
+        let end = end.unwrap_or(0);
+        let mut start = 0;
+        while start < end {
+            let limit = (end - start).min(weights.len());
+            if self.first_frame() {
+                self.update_coefficients();
+            }
+            let run = self.run_plain(&mut weights[..limit]);
+            let (frames, weights) = (start..start + run, &weights[..run]);
+            start += run;
+            if self.is_dry() {
+                // The frame that makes the band dry clears its state.
+                states = [FilterState::default(); 2];
+                for channel in channels.iter_mut() {
+                    let samples = channel[frames.clone()].iter_mut();
+                    samples.for_each(|x| *x = flush_subnormal(*x));
+                }
+                continue;
+            }
+            let coefficients = self.coefficients;
+            let [left_state, right_state] = &mut states;
+            match channels {
+                [left, right] => {
+                    let samples = left[frames.clone()].iter_mut().zip(&mut right[frames]);
+                    for ((l, r), &weight) in samples.zip(weights) {
+                        *l = band_sample(left_state, coefficients, weight, *l);
+                        *r = band_sample(right_state, coefficients, weight, *r);
+                    }
+                }
+                [mono, ..] => {
+                    for (x, &weight) in mono[frames].iter_mut().zip(weights) {
+                        *x = band_sample(left_state, coefficients, weight, *x);
+                    }
+                }
+                [] => {}
+            }
+        }
+        self.state = states;
     }
 
     /// The settled response: the section mixed with the dry input by the
@@ -456,8 +1136,13 @@ fn band_sample(
     input: f32,
 ) -> f32 {
     let dry = f64::from(input);
-    let wet = state.tick(dry, coefficients);
-    flush_subnormal((dry + enabled * (wet - dry)) as f32)
+    let wet = state.tick_lone(dry, coefficients);
+    flush_subnormal(band_mix(dry, wet, enabled) as f32)
+}
+
+/// The section output `wet` mixed with the dry input by the enable weight.
+fn band_mix(dry: f64, wet: f64, enabled: f64) -> f64 {
+    dry + enabled * (wet - dry)
 }
 
 // Concrete types keep the closed catalogue small. All band counts share the
@@ -510,8 +1195,10 @@ macro_rules! equalizer {
             }
 
             fn process(&mut self, channels: &mut [&mut [f32]]) {
-                for band in &mut self.bands {
-                    band.process_block(channels);
+                if self.bands.iter().all(Band::is_settled) {
+                    Band::run_settled(&mut self.bands, channels);
+                } else {
+                    Band::run_moving(&mut self.bands, channels);
                 }
             }
 
@@ -612,6 +1299,47 @@ impl HpLp {
     fn second_is_off(&self) -> bool {
         self.fourth_order_mix.is_settled() && self.fourth_order_mix.value() <= 0.0
     }
+
+    /// Advances the filter over one run of at most `weights.len()` frames
+    /// and returns its length, with the order weight of each frame in
+    /// `weights`. As in `Band::run_plain`, the first frame may design and
+    /// the others, before the next design frame and the next frame that
+    /// settles a smoother, only tick. So the coefficients and
+    /// [`Self::second_is_off`] hold for the whole run.
+    fn run(&mut self, weights: &mut [f64]) -> usize {
+        let moving = !self.is_settled();
+        self.frequency.tick();
+        self.low_pass_mix.tick();
+        weights[0] = f64::from(self.fourth_order_mix.tick().clamp(0.0, 1.0));
+        let settled = self.is_settled();
+        if control_tick(&mut self.control_countdown, moving, settled) {
+            self.update_coefficients();
+        }
+        if self.is_settled() {
+            // No smoother moves: every other frame of the run is the same.
+            let weight = weights[0];
+            weights.fill(weight);
+            return weights.len();
+        }
+        let plain = (weights.len() - 1).min(self.control_countdown as usize);
+        // Copies keep the ramps in registers, out of memory.
+        let mut ramps = [self.frequency, self.low_pass_mix, self.fourth_order_mix];
+        let settled = ramps.map(|ramp| ramp.is_settled());
+        for weight in &mut weights[1..=plain] {
+            let [frequency, low_pass, fourth_order] = &mut ramps;
+            frequency.tick();
+            low_pass.tick();
+            *weight = f64::from(fourth_order.tick().clamp(0.0, 1.0));
+        }
+        if ramps.map(|ramp| ramp.is_settled()) != settled {
+            // A smoother settles in the run: back to a run of one frame.
+            return 1;
+        }
+        [self.frequency, self.low_pass_mix, self.fourth_order_mix] = ramps;
+        // `plain` is at most the countdown: no frame of the run designs.
+        self.control_countdown -= u32::try_from(plain).unwrap_or(0);
+        plain + 1
+    }
 }
 
 impl Kernel for HpLp {
@@ -665,33 +1393,19 @@ impl Kernel for HpLp {
             if self.second_is_off() {
                 // 12 dB/oct: only the first section runs. The second
                 // section's state is already zero.
-                let sample = |state: &mut FilterState, input: f32| {
-                    flush_subnormal(state.tick(f64::from(input), first_c) as f32)
-                };
-                let [left_state, right_state] = &mut self.state[0];
-                match channels {
-                    // One loop for both channels lets their recursions overlap.
-                    [left, right] => {
-                        for (l, r) in left.iter_mut().zip(right.iter_mut()) {
-                            *l = sample(left_state, *l);
-                            *r = sample(right_state, *r);
-                        }
-                    }
-                    _ => {
-                        for (state, channel) in [left_state, right_state].into_iter().zip(channels)
-                        {
-                            for value in channel.iter_mut() {
-                                *value = sample(state, *value);
-                            }
-                        }
-                    }
-                }
+                let mut first = [SeriesSection {
+                    coefficients: first_c,
+                    weight: 0.0,
+                    state: self.state[0],
+                }];
+                run_series::<1>(&mut first, channels, |_, wet, _| wet);
+                self.state[0] = first[0].state;
                 return;
             }
             let fourth_order = f64::from(self.fourth_order_mix.value().clamp(0.0, 1.0));
             let sample = |state: &mut [FilterState; 2], input: f32| {
-                let first = state[0].tick(f64::from(input), first_c);
-                let second = state[1].tick(first, second_c);
+                let first = state[0].tick_lone(f64::from(input), first_c);
+                let second = state[1].tick_lone(first, second_c);
                 flush_subnormal((first + fourth_order * (second - first)) as f32)
             };
             match channels {
@@ -718,33 +1432,54 @@ impl Kernel for HpLp {
             }
             return;
         }
-        for frame in 0..channels[0].len() {
-            let moving = !self.is_settled();
-            self.frequency.tick();
-            self.low_pass_mix.tick();
-            let fourth_order = f64::from(self.fourth_order_mix.tick().clamp(0.0, 1.0));
-            let settled = self.is_settled();
-            if control_tick(&mut self.control_countdown, moving, settled) {
-                self.update_coefficients();
-            }
+        // The filter states stay in locals, out of memory, for the block:
+        // the two sections of each channel.
+        let mut states = [0, 1].map(|channel| [self.state[0][channel], self.state[1][channel]]);
+        let mut weights = [0.0; CONTROL_FRAMES as usize];
+        let frames = channels[0].len();
+        let mut start = 0;
+        while start < frames {
+            let limit = (frames - start).min(weights.len());
+            let length = self.run(&mut weights[..limit]);
+            let (run, weights) = (start..start + length, &weights[..length]);
+            start += length;
             let second_off = self.second_is_off();
             if second_off {
                 // The frame that settles the order at 12 dB/oct clears the
                 // second section.
-                self.state[1] = [FilterState::default(); 2];
+                for state in &mut states {
+                    state[1] = FilterState::default();
+                }
             }
-            for (index, channel) in channels.iter_mut().enumerate() {
-                let first =
-                    self.state[0][index].tick(f64::from(channel[frame]), self.coefficients[0]);
+            let [first_c, second_c] = self.coefficients;
+            let sample = |state: &mut [FilterState; 2], input: f32, fourth_order: f64| {
+                let first = state[0].tick_lone(f64::from(input), first_c);
                 let output = if second_off {
                     first
                 } else {
-                    let second = self.state[1][index].tick(first, self.coefficients[1]);
+                    let second = state[1].tick_lone(first, second_c);
                     first + fourth_order * (second - first)
                 };
-                channel[frame] = flush_subnormal(output as f32);
+                flush_subnormal(output as f32)
+            };
+            let [left_state, right_state] = &mut states;
+            match channels {
+                [left, right] => {
+                    let samples = left[run.clone()].iter_mut().zip(&mut right[run]);
+                    for ((l, r), &weight) in samples.zip(weights) {
+                        *l = sample(left_state, *l, weight);
+                        *r = sample(right_state, *r, weight);
+                    }
+                }
+                [mono, ..] => {
+                    for (x, &weight) in mono[run].iter_mut().zip(weights) {
+                        *x = sample(left_state, *x, weight);
+                    }
+                }
+                [] => {}
             }
         }
+        self.state = [0, 1].map(|section| states.map(|state| state[section]));
     }
 
     fn reset(&mut self) {
@@ -845,6 +1580,34 @@ mod tests {
             Shape::HighPass | Shape::LowPass => unreachable!("the RBJ cases are the band shapes"),
         };
         polynomial_response_db(b, denominator, rate, frequency)
+    }
+
+    /// The branch of `tick_lone` flushes exactly the states that
+    /// `flush_state` changes, so it keeps the bits of the select.
+    #[test]
+    fn eq_flush_branch_matches_flush_state() {
+        let floor = f64::from(SUBNORMAL_FLOOR);
+        for value in [
+            0.0,
+            -0.0,
+            floor,
+            -floor,
+            floor.next_down(),
+            -floor.next_down(),
+            f64::MIN_POSITIVE / 2.0,
+            1.0,
+            -1.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            -f64::NAN,
+        ] {
+            assert_eq!(
+                flush_changes(value),
+                flush_state(value).to_bits() != value.to_bits(),
+                "{value:e}"
+            );
+        }
     }
 
     #[test]

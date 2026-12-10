@@ -10,7 +10,8 @@ use crate::{
 
 use super::eq::{Coefficients, Design, FilterState, Shape, flush_state, tangent};
 use super::saturation::{
-    ChannelState, FrameControls, LATENCY_FRAMES, ShelfKind, StageTwoCurve, shelf_coefficients,
+    CHUNK, ChannelState, FrameControls, LATENCY_FRAMES, ShelfKind, StageTwoCurve, process_channels,
+    shelf_coefficients,
 };
 use crate::curve::{Band as ResponseBand, Biquad, Response};
 
@@ -46,6 +47,50 @@ fn choice(value: f32, count: usize) -> usize {
         .unwrap_or(0)
 }
 
+/// The last frequency and its [`tangent`]. A gain ramp redesigns a band on
+/// every frame, but its frequency stays.
+#[derive(Clone, Copy, Debug)]
+struct TangentCache {
+    frequency: u32,
+    tangent: f64,
+}
+
+impl TangentCache {
+    fn new(frequency: f32, rate_hz: f64) -> Self {
+        Self {
+            frequency: frequency.to_bits(),
+            tangent: tangent(frequency, rate_hz),
+        }
+    }
+
+    fn get(&mut self, frequency: f32, rate_hz: f64) -> f64 {
+        if frequency.to_bits() != self.frequency {
+            *self = Self::new(frequency, rate_hz);
+        }
+        self.tangent
+    }
+}
+
+/// Runs `states` over the frames `range` of `channels`, frame by frame, so
+/// the recursions of the channels overlap.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "audio is f32; recursive state stays f64"
+)]
+fn run_band(
+    states: &mut [FilterState; 2],
+    channels: &mut [&mut [f32]],
+    range: std::ops::Range<usize>,
+    coefficients: Coefficients,
+) {
+    for frame in range {
+        for (state, channel) in states.iter_mut().zip(channels.iter_mut()) {
+            let sample = &mut channel[frame];
+            *sample = flush_subnormal(state.tick(f64::from(*sample), coefficients) as f32);
+        }
+    }
+}
+
 /// A shelf or bell with a proportional-Q law.
 #[derive(Debug)]
 struct ToneBand {
@@ -57,6 +102,7 @@ struct ToneBand {
     /// High Q weight.
     switch: Smoother,
     coefficients: Coefficients,
+    tangent: TangentCache,
     state: [FilterState; 2],
 }
 
@@ -69,6 +115,7 @@ impl ToneBand {
             gain: Smoother::new(0.0, rate, PARAM_RAMP_MS),
             switch: Smoother::new(switch, rate, PARAM_RAMP_MS),
             coefficients: Design::band(Shape::Bell, 0.0, 1.0, 1.0, 1.0).into(),
+            tangent: TangentCache::new(frequency, f64::from(rate.hz())),
             state: [FilterState::default(); 2],
         };
         band.reset();
@@ -90,7 +137,7 @@ impl ToneBand {
         self.frequency.is_settled() && self.gain.is_settled() && self.switch.is_settled()
     }
 
-    fn design(&self) -> Coefficients {
+    fn design(&mut self) -> Coefficients {
         let gain = self.effective_gain_db();
         // A = 1 gives the output mix [1, 0, 0]: a flat frame is exactly dry.
         let a = if gain == 0.0 {
@@ -108,27 +155,19 @@ impl ToneBand {
                 SHELF_Q + SHELF_Q_RISE * magnitude / SHELF_Q_GAIN_DB
             }
         };
-        let tangent = tangent(self.frequency.value(), self.rate_hz);
+        let tangent = self.tangent.get(self.frequency.value(), self.rate_hz);
         Design::band(self.shape, tangent, a, a.sqrt(), q).into()
     }
 
     /// Runs the band over one block, in place.
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "audio is f32; recursive state stays f64"
-    )]
     fn process(&mut self, channels: &mut [&mut [f32]]) {
         if self.is_settled() {
             // A flat, settled band is skipped. Its state is already zero.
             if self.effective_gain_db() == 0.0 {
                 return;
             }
-            for (state, channel) in self.state.iter_mut().zip(channels.iter_mut()) {
-                for sample in channel.iter_mut() {
-                    *sample =
-                        flush_subnormal(state.tick(f64::from(*sample), self.coefficients) as f32);
-                }
-            }
+            let frames = channels.first().map_or(0, |channel| channel.len());
+            run_band(&mut self.state, channels, 0..frames, self.coefficients);
             return;
         }
         for frame in 0..channels[0].len() {
@@ -142,10 +181,12 @@ impl ToneBand {
                 self.switch.tick();
                 self.coefficients = self.design();
             }
-            for (state, channel) in self.state.iter_mut().zip(channels.iter_mut()) {
-                let sample = &mut channel[frame];
-                *sample = flush_subnormal(state.tick(f64::from(*sample), self.coefficients) as f32);
-            }
+            run_band(
+                &mut self.state,
+                channels,
+                frame..frame + 1,
+                self.coefficients,
+            );
             if self.is_settled() && self.effective_gain_db() == 0.0 {
                 self.state = [FilterState::default(); 2];
             }
@@ -180,6 +221,7 @@ struct HighPass {
     /// The one-pole gain `g / (1 + g)`.
     one_pole: f64,
     section: Coefficients,
+    tangent: TangentCache,
     one_pole_state: [f64; 2],
     state: [FilterState; 2],
 }
@@ -192,6 +234,7 @@ impl HighPass {
             on: Smoother::new(on, rate, PARAM_RAMP_MS),
             one_pole: 0.0,
             section: Design::hp_lp(0.0, 1.0, 0.0).into(),
+            tangent: TangentCache::new(frequency, f64::from(rate.hz())),
             one_pole_state: [0.0; 2],
             state: [FilterState::default(); 2],
         };
@@ -226,7 +269,7 @@ impl HighPass {
     }
 
     fn update(&mut self) {
-        let g = tangent(self.frequency.value(), self.rate_hz);
+        let g = self.tangent.get(self.frequency.value(), self.rate_hz);
         self.one_pole = g / (1.0 + g);
         self.section = Design::hp_lp(g, 1.0, 0.0).into();
     }
@@ -297,6 +340,11 @@ pub struct ConsoleEq {
     transformer: [ChannelState; 2],
     output: Smoother,
     output_gain: f32,
+    /// The transformer controls of each frame of a chunk while a ramp runs.
+    ramp: [FrameControls; CHUNK],
+    /// The output trim of each frame of a chunk while a ramp runs, or
+    /// `None` at exact unity.
+    trims: [Option<f32>; CHUNK],
 }
 
 impl ConsoleEq {
@@ -328,6 +376,17 @@ impl Kernel for ConsoleEq {
     fn new(config: &KernelConfig) -> Self {
         let rate = config.rate();
         let flat_shelf = shelf_coefficients(ShelfKind::Low, 0.0, 1.0);
+        let controls = FrameControls {
+            drive_gain: 1.0,
+            bass: flat_shelf,
+            treble: flat_shelf,
+            output_gain: 1.0,
+            mix: 0.0,
+            // The transformer is one stage: the second stage stays out.
+            stage_two_gain: 1.0,
+            stage_two_blend: 0.0,
+            stage_two_curve: StageTwoCurve::new(rate),
+        };
         let mut eq = Self {
             channel_count: config.width().channels(),
             high_pass: HighPass::new(rate, 80.0, 0.0),
@@ -336,20 +395,12 @@ impl Kernel for ConsoleEq {
             high: ToneBand::new(Shape::HighShelf, rate, HIGH_HZ, 1.0),
             drive: Smoother::new(0.0, rate, PARAM_RAMP_MS),
             engaged: Smoother::new(0.0, rate, PARAM_RAMP_MS),
-            controls: FrameControls {
-                drive_gain: 1.0,
-                bass: flat_shelf,
-                treble: flat_shelf,
-                output_gain: 1.0,
-                mix: 0.0,
-                // The transformer is one stage: the second stage stays out.
-                stage_two_gain: 1.0,
-                stage_two_blend: 0.0,
-                stage_two_curve: StageTwoCurve::new(rate),
-            },
+            controls,
             transformer: std::array::from_fn(|_| ChannelState::default()),
             output: Smoother::new(0.0, rate, PARAM_RAMP_MS),
             output_gain: 1.0,
+            ramp: [controls; CHUNK],
+            trims: [None; CHUNK],
         };
         eq.reset();
         eq
@@ -393,26 +444,47 @@ impl Kernel for ConsoleEq {
         self.low.process(channels);
         self.mid.process(channels);
         self.high.process(channels);
-        for frame in 0..channels[0].len() {
-            if !self.drive.is_settled() || !self.engaged.is_settled() {
-                self.drive.tick();
-                self.engaged.tick();
-                self.update_controls();
+        let count = channels.len().min(self.channel_count);
+        let channels = &mut channels[..count];
+        let frames = channels.first().map_or(0, |channel| channel.len());
+        for start in (0..frames).step_by(CHUNK) {
+            let range = start..frames.min(start + CHUNK);
+            if self.drive.is_settled() && self.engaged.is_settled() && self.output.is_settled() {
+                // A settled frame changes nothing, so one serves the chunk.
+                let controls = self.controls;
+                process_channels(&mut self.transformer, channels, range.clone(), |_| controls);
+                if self.output.value() != 0.0 {
+                    for channel in channels.iter_mut() {
+                        for sample in &mut channel[range.clone()] {
+                            *sample = flush_subnormal(*sample * self.output_gain);
+                        }
+                    }
+                }
+                continue;
             }
-            if !self.output.is_settled() {
-                self.output_gain = db_to_gain(self.output.tick());
+            for frame in 0..range.len() {
+                if !self.drive.is_settled() || !self.engaged.is_settled() {
+                    self.drive.tick();
+                    self.engaged.tick();
+                    self.update_controls();
+                }
+                if !self.output.is_settled() {
+                    self.output_gain = db_to_gain(self.output.tick());
+                }
+                let unity = self.output.is_settled() && self.output.value() == 0.0;
+                self.ramp[frame] = self.controls;
+                self.trims[frame] = (!unity).then_some(self.output_gain);
             }
-            let unity = self.output.is_settled() && self.output.value() == 0.0;
-            for (state, channel) in self.transformer[..self.channel_count]
-                .iter_mut()
-                .zip(channels.iter_mut())
-            {
-                let sample = state.process(channel[frame], self.controls);
-                channel[frame] = if unity {
-                    sample
-                } else {
-                    flush_subnormal(sample * self.output_gain)
-                };
+            let ramp = &self.ramp;
+            process_channels(&mut self.transformer, channels, range.clone(), |frame| {
+                ramp[frame]
+            });
+            for channel in channels.iter_mut() {
+                for (sample, trim) in channel[range.clone()].iter_mut().zip(&self.trims) {
+                    if let Some(gain) = trim {
+                        *sample = flush_subnormal(*sample * gain);
+                    }
+                }
             }
         }
     }

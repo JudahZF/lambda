@@ -64,6 +64,85 @@ pub struct Flanger {
     mix: Smoother,
 }
 
+/// The smoothed controls of one frame.
+#[derive(Clone, Copy, Debug)]
+struct Controls {
+    manual: f32,
+    feedback: f32,
+    offset: u32,
+    wet_fraction: f32,
+    sweep: f64,
+}
+
+impl Flanger {
+    /// Advances the smoothers by one frame.
+    fn tick_controls(&mut self) -> Controls {
+        let depth = self.depth.tick().clamp(0.0, 1.0);
+        Controls {
+            manual: self.manual_frames.tick(),
+            feedback: self.feedback.tick().clamp(-MAX_FEEDBACK, MAX_FEEDBACK),
+            offset: phase_offset(self.stereo_phase_deg.tick()),
+            wet_fraction: self.mix.tick().clamp(0.0, 1.0),
+            sweep: f64::from(depth * self.model.sweep_ms() * self.frames_per_ms),
+        }
+    }
+
+    fn settled(&self) -> bool {
+        [
+            &self.depth,
+            &self.manual_frames,
+            &self.feedback,
+            &self.stereo_phase_deg,
+            &self.mix,
+        ]
+        .iter()
+        .all(|smoother| smoother.is_settled())
+    }
+
+    /// Runs one frame with `controls`.
+    fn frame(&mut self, channels: &mut [&mut [f32]], frame: usize, controls: Controls) {
+        let Controls {
+            manual,
+            feedback,
+            offset,
+            wet_fraction,
+            sweep,
+        } = controls;
+        let sweep_ms = self.model.sweep_ms();
+        for (channel, samples) in channels.iter_mut().enumerate() {
+            let phase = if channel == 0 {
+                self.phase
+            } else {
+                self.phase.wrapping_add(offset)
+            };
+            let value = self.shape.value(phase);
+            let (swept, wet) = if self.model == Model::ThroughZero {
+                let centre = f64::from(manual + sweep_ms * self.frames_per_ms);
+                let swept = self.swept[channel].read(centre + sweep * value);
+                let reference = self.reference[channel].read(centre);
+                (swept, 0.5 * (reference - swept))
+            } else {
+                let delay = f64::from(manual) + sweep * 0.5 * (1.0 + value);
+                let swept = self.swept[channel].read(delay);
+                (swept, swept)
+            };
+            self.damping[channel] = flush_subnormal(
+                (1.0 - self.damping_pole) * swept + self.damping_pole * self.damping[channel],
+            );
+            let returned = if self.model == Model::Soft {
+                self.damping[channel]
+            } else {
+                swept
+            };
+            let dry = samples[frame];
+            samples[frame] = mix(dry, wet, wet_fraction);
+            self.swept[channel].push(dry + feedback * returned);
+            self.reference[channel].push(dry);
+        }
+        self.phase = self.phase.wrapping_add(self.step);
+    }
+}
+
 impl Kernel for Flanger {
     const PARAMS: &'static [ParamDesc] = lambda_catalogue::fx::modulation::flanger::FLANGER_PARAMS;
 
@@ -113,45 +192,17 @@ impl Kernel for Flanger {
     }
 
     fn process(&mut self, channels: &mut [&mut [f32]]) {
-        let sweep_ms = self.model.sweep_ms();
-        for frame in 0..channels[0].len() {
-            let depth = self.depth.tick().clamp(0.0, 1.0);
-            let manual = self.manual_frames.tick();
-            let feedback = self.feedback.tick().clamp(-MAX_FEEDBACK, MAX_FEEDBACK);
-            let offset = phase_offset(self.stereo_phase_deg.tick());
-            let wet_fraction = self.mix.tick().clamp(0.0, 1.0);
-            let sweep = f64::from(depth * sweep_ms * self.frames_per_ms);
-            for (channel, samples) in channels.iter_mut().enumerate() {
-                let phase = if channel == 0 {
-                    self.phase
-                } else {
-                    self.phase.wrapping_add(offset)
-                };
-                let value = self.shape.value(phase);
-                let (swept, wet) = if self.model == Model::ThroughZero {
-                    let centre = f64::from(manual + sweep_ms * self.frames_per_ms);
-                    let swept = self.swept[channel].read(centre + sweep * value);
-                    let reference = self.reference[channel].read(centre);
-                    (swept, 0.5 * (reference - swept))
-                } else {
-                    let delay = f64::from(manual) + sweep * 0.5 * (1.0 + value);
-                    let swept = self.swept[channel].read(delay);
-                    (swept, swept)
-                };
-                self.damping[channel] = flush_subnormal(
-                    (1.0 - self.damping_pole) * swept + self.damping_pole * self.damping[channel],
-                );
-                let returned = if self.model == Model::Soft {
-                    self.damping[channel]
-                } else {
-                    swept
-                };
-                let dry = samples[frame];
-                samples[frame] = mix(dry, wet, wet_fraction);
-                self.swept[channel].push(dry + feedback * returned);
-                self.reference[channel].push(dry);
+        let frames = channels[0].len();
+        let mut start = 0;
+        while start < frames {
+            let controls = self.tick_controls();
+            // Settled smoothers give the same value on every tick, so one
+            // set of controls serves the rest of the block.
+            let end = if self.settled() { frames } else { start + 1 };
+            for frame in start..end {
+                self.frame(channels, frame, controls);
             }
-            self.phase = self.phase.wrapping_add(self.step);
+            start = end;
         }
     }
 

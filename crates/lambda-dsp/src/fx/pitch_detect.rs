@@ -29,6 +29,14 @@ const SPAN: usize = WINDOW + MAX_LAG + 1;
 const HOP: u32 = 64;
 /// The history length, a power of two above `SPAN`.
 const HISTORY: usize = 512;
+/// The lags that one batch of the analysis computes together.
+const LANES: usize = 16;
+/// The window samples that each frame of a batch adds to every lag.
+const SEGMENT: usize = WINDOW / LANES;
+const _: () = assert!(WINDOW.is_multiple_of(LANES));
+// The batches end before the next hop, also at 48 kHz (a hop of 256 input
+// frames), so each decision sees a complete analysis.
+const _: () = assert!((MAX_LAG + 1).div_ceil(LANES) * LANES < HOP as usize * 4);
 /// The anti-alias low-pass corner, in Hz.
 const LOW_PASS_HZ: f32 = 2_000.0;
 /// `1 / Q` of the two sections of a fourth-order Butterworth low-pass.
@@ -136,9 +144,17 @@ pub fn scale_step(scale: &[i32], root: i32, note: i32, steps: i32) -> i32 {
 ///
 /// It low-passes the input and keeps every 4th (48 kHz) or 8th (96 kHz)
 /// frame. Every 64 analysis samples (a hop) it takes a snapshot of the
-/// last 365 and starts an analysis. The analysis computes one lag of the
-/// difference function per input frame, so its cost is the same on every
-/// frame, and decides at the next hop. The estimate stays until then.
+/// last 365 and starts an analysis, and decides at the next hop. The
+/// estimate stays until then.
+///
+/// The spec computes one lag of the difference function per input frame.
+/// Here a batch of [`LANES`] lags runs over [`LANES`] frames instead: on
+/// each frame every lag of the batch adds the next [`SEGMENT`] window
+/// terms. The lags are independent sums, so they vectorize, and each adds
+/// its terms in window order, so its bits are those of the spec. (A lane
+/// starts at +0; a square is never -0, so the sign of the start of a sum
+/// does not matter.) The cost is still the same on every frame of an
+/// analysis.
 #[derive(Clone, Debug)]
 pub(crate) struct PitchDetector {
     decimation: u32,
@@ -149,11 +165,16 @@ pub(crate) struct PitchDetector {
     newest: usize,
     filled: usize,
     since: u32,
-    /// The analysed samples, newest first.
-    snapshot: [f32; SPAN],
-    /// The next lag to compute, `1..=MAX_LAG + 1`; `DONE` when the
-    /// analysis is complete; 0 when none runs.
+    /// The analysed samples, newest first. The zeros after `SPAN` let the
+    /// last batch run full; its lags past `MAX_LAG + 1` are dropped.
+    snapshot: [f32; SPAN + LANES],
+    /// The first lag of the running batch, `1..=MAX_LAG + 1`; `DONE` when
+    /// the analysis is complete; 0 when none runs.
     lag: usize,
+    /// The frames of the running batch that are done, `0..LANES`.
+    segment: usize,
+    /// The partial difference sums of the lags of the running batch.
+    partial: [f32; LANES],
     /// True when the snapshot window is below the silence floor.
     silent: bool,
     difference: [f32; MAX_LAG + 2],
@@ -180,8 +201,10 @@ impl PitchDetector {
             newest: 0,
             filled: 0,
             since: 0,
-            snapshot: [0.0; SPAN],
+            snapshot: [0.0; SPAN + LANES],
             lag: 0,
+            segment: 0,
+            partial: [0.0; LANES],
             silent: true,
             difference: [0.0; MAX_LAG + 2],
             normalised: [1.0; MAX_LAG + 2],
@@ -228,14 +251,33 @@ impl PitchDetector {
                 self.start();
             }
         }
-        // One lag of the running analysis per frame.
         if (1..DONE).contains(&self.lag) {
-            let lag = self.lag;
-            let d = self.snapshot[..WINDOW]
-                .iter()
-                .zip(&self.snapshot[lag..lag + WINDOW])
-                .map(|(&a, &b)| (a - b) * (a - b))
-                .sum::<f32>();
+            self.analyse();
+        }
+        decided
+    }
+
+    /// Runs one frame of the running batch. The last frame of a batch
+    /// stores its lags in lag order, so the running sum keeps its order.
+    #[allow(clippy::cast_precision_loss, reason = "lags are small")]
+    fn analyse(&mut self) {
+        let first = self.lag;
+        let start = self.segment * SEGMENT;
+        let window = &self.snapshot[start..start + SEGMENT];
+        let lagged = &self.snapshot[start + first..start + first + SEGMENT + LANES - 1];
+        let mut partial = self.partial;
+        for (&a, lagged) in window.iter().zip(lagged.windows(LANES)) {
+            for (sum, &b) in partial.iter_mut().zip(lagged) {
+                *sum += (a - b) * (a - b);
+            }
+        }
+        self.segment += 1;
+        if self.segment < LANES {
+            self.partial = partial;
+            return;
+        }
+        let end = (first + LANES).min(DONE);
+        for (lag, d) in (first..end).zip(partial) {
             self.difference[lag] = d;
             self.sum += d;
             self.normalised[lag] = if self.sum > 0.0 {
@@ -243,9 +285,10 @@ impl PitchDetector {
             } else {
                 1.0
             };
-            self.lag += 1;
         }
-        decided
+        self.lag = end;
+        self.segment = 0;
+        self.partial = [0.0; LANES];
     }
 
     /// Takes the snapshot of a new analysis, once the history is full.
@@ -255,12 +298,14 @@ impl PitchDetector {
             self.lag = 0;
             return;
         }
-        for (age, sample) in self.snapshot.iter_mut().enumerate() {
+        for (age, sample) in self.snapshot[..SPAN].iter_mut().enumerate() {
             *sample = self.history[(self.newest + HISTORY - age) % HISTORY];
         }
         let energy = self.snapshot[..WINDOW].iter().map(|&v| v * v).sum::<f32>() / WINDOW as f32;
         self.silent = energy < SILENCE;
         self.sum = 0.0;
+        self.segment = 0;
+        self.partial = [0.0; LANES];
         self.lag = if self.silent { DONE } else { 1 };
     }
 
@@ -333,6 +378,8 @@ impl PitchDetector {
         self.since = 0;
         self.snapshot.fill(0.0);
         self.lag = 0;
+        self.segment = 0;
+        self.partial = [0.0; LANES];
         self.silent = true;
         self.difference.fill(0.0);
         self.normalised.fill(1.0);

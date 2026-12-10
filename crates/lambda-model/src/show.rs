@@ -1,5 +1,7 @@
 //! The show document and object lookup.
 
+use std::collections::HashMap;
+
 use lambda_catalogue::SampleRate;
 use minicbor::decode::{self, Decoder};
 use minicbor::encode::{self, Encoder, Write};
@@ -17,6 +19,7 @@ use crate::groups::{Dca, MuteGroup};
 use crate::id::{BusId, ChannelId, FxId, ObjectRef, SceneId, ShowId, StripRef};
 use crate::layer::Layers;
 use crate::loudness::Loudness;
+use crate::param::{ParamRef, ParamValue, StripValue, ValueSpec};
 use crate::patch::Patch;
 use crate::preamp::Preamp;
 use crate::renderer::Renderer;
@@ -343,5 +346,109 @@ impl Show {
         self.strips()
             .find(|strip| strip.inserts().contains(&Some(fx)))
             .map(Strip::strip_ref)
+    }
+
+    /// The objects of the show by ID, for many lookups in a row.
+    pub fn lookup(&self) -> Lookup<'_> {
+        // A map collects the last item of a key, so the items go in
+        // reverse: the first wins, as in a search of the list.
+        let mut owners = HashMap::new();
+        for strip in self.strips() {
+            for fx in strip.inserts().iter().flatten() {
+                owners.entry(*fx).or_insert_with(|| strip.strip_ref());
+            }
+        }
+        Lookup {
+            show: self,
+            channels: (self.channels.iter().rev()).map(|ch| (ch.id, ch)).collect(),
+            buses: (self.buses.iter().rev()).map(|bus| (bus.id, bus)).collect(),
+            fx: (self.fx.iter().rev()).map(|fx| (fx.id, fx)).collect(),
+            owners,
+        }
+    }
+}
+
+/// Finds the objects that a parameter names: [`Show`] searches its lists,
+/// [`Lookup`] its maps. Both find the same object or give the same error.
+pub(crate) trait Objects {
+    fn channel(&self, id: ChannelId) -> Result<&Channel, ModelError>;
+    fn bus(&self, id: BusId) -> Result<&Bus, ModelError>;
+    fn fx(&self, id: FxId) -> Result<&FxInstance, ModelError>;
+
+    fn strip(&self, strip: StripRef) -> Result<&dyn Strip, ModelError> {
+        match strip {
+            StripRef::Channel(id) => self.channel(id).map(|ch| ch as &dyn Strip),
+            StripRef::Bus(id) => self.bus(id).map(|bus| bus as &dyn Strip),
+        }
+    }
+}
+
+impl Objects for Show {
+    fn channel(&self, id: ChannelId) -> Result<&Channel, ModelError> {
+        Self::channel(self, id)
+    }
+
+    fn bus(&self, id: BusId) -> Result<&Bus, ModelError> {
+        Self::bus(self, id)
+    }
+
+    fn fx(&self, id: FxId) -> Result<&FxInstance, ModelError> {
+        Self::fx(self, id)
+    }
+}
+
+/// The objects of a show by ID ([`Show::lookup`]), for many lookups in a
+/// row: each lookup on [`Show`] searches a list. A parameter has the same
+/// value, values, owner and errors here as on the show.
+pub struct Lookup<'a> {
+    show: &'a Show,
+    channels: HashMap<ChannelId, &'a Channel>,
+    buses: HashMap<BusId, &'a Bus>,
+    fx: HashMap<FxId, &'a FxInstance>,
+    /// The first strip whose inserts hold each FX instance.
+    owners: HashMap<FxId, StripRef>,
+}
+
+impl Lookup<'_> {
+    /// As [`Show::param`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Show::param`].
+    pub fn param(&self, target: &ParamRef) -> Result<(ParamValue, ValueSpec), ModelError> {
+        self.show.param_in(self, target)
+    }
+
+    /// As [`Show::strip_params`], each parameter with what [`Show::param`]
+    /// gives for it.
+    pub fn strip_values(&self, strip: StripRef) -> Vec<StripValue> {
+        self.show.strip_values(self, strip)
+    }
+
+    /// As [`Show::known_value`].
+    pub fn known_value(&self, target: &ParamRef) -> Option<ParamValue> {
+        self.show.known_value_in(self, target)
+    }
+
+    /// As [`Show::owner`].
+    pub fn owner(&self, target: &ParamRef) -> Option<StripRef> {
+        match target.fx() {
+            Some(fx) => self.owners.get(&fx).copied(),
+            None => self.show.owner(target),
+        }
+    }
+}
+
+impl Objects for Lookup<'_> {
+    fn channel(&self, id: ChannelId) -> Result<&Channel, ModelError> {
+        (self.channels.get(&id).copied()).ok_or(ModelError::NotFound(ObjectRef::Channel(id)))
+    }
+
+    fn bus(&self, id: BusId) -> Result<&Bus, ModelError> {
+        (self.buses.get(&id).copied()).ok_or(ModelError::NotFound(ObjectRef::Bus(id)))
+    }
+
+    fn fx(&self, id: FxId) -> Result<&FxInstance, ModelError> {
+        (self.fx.get(&id).copied()).ok_or(ModelError::NotFound(ObjectRef::Fx(id)))
     }
 }

@@ -406,6 +406,8 @@ impl Delay {
         self.analog.clock_ms.set_target(self.target_ms() as f32);
     }
 
+    /// Reads `delay_frames`, from 1 ms to the ring length less one frame,
+    /// before the write slot of `channel`.
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -413,11 +415,9 @@ impl Delay {
         reason = "delay frames and indices are bounded by 192000; the fraction is in 0..1"
     )]
     fn read_tap(&self, channel: usize, delay_frames: f64) -> f32 {
-        let delay_frames = delay_frames.clamp(
-            self.sample_rate_hz / 1_000.0,
-            (self.buffer.len() - 1) as f64,
-        );
-        let whole = delay_frames.floor() as usize;
+        // The delay is positive, so the cast truncates, which is `floor`:
+        // SSE2 has no `floor` instruction, so this saves a libm call.
+        let whole = delay_frames as usize;
         let fraction = (delay_frames - whole as f64) as f32;
         // `write < len` and `whole < len`: one subtraction wraps the index.
         let newer = if self.write >= whole {
@@ -438,6 +438,162 @@ impl Delay {
             flush_subnormal(near)
         }
     }
+
+    /// True when a frame changes no state but the ring and the filters:
+    /// no crossfade or ramp runs and the character is Digital.
+    #[allow(
+        clippy::float_cmp,
+        reason = "a pending tap starts a fade unless it equals the current tap exactly"
+    )]
+    fn settled(&self) -> bool {
+        let taps = &self.time_frames;
+        taps.elapsed == taps.fade_frames
+            && taps.requested == taps.current
+            && self.character == Character::Digital
+            && [
+                &self.feedback,
+                &self.high_pass_pole,
+                &self.high_pass_amount,
+                &self.low_pass_pole,
+                &self.ping_pong,
+                &self.mix,
+                &self.analog.age_percent,
+                &self.analog.clock_ms,
+            ]
+            .iter()
+            .all(|smoother| smoother.is_settled())
+    }
+
+    /// Advances the controls one frame and returns them.
+    ///
+    /// Always inlined: a call returns the controls through memory, and the
+    /// frame loop reloads them as wider vectors, which stalls store
+    /// forwarding on every frame.
+    #[allow(
+        clippy::inline_always,
+        reason = "a call returns the controls through memory and stalls every frame"
+    )]
+    #[inline(always)]
+    fn tick(&mut self) -> Controls {
+        let (old_tap, new_tap, fraction) = self.time_frames.tick();
+        let feedback = self.feedback.tick().clamp(0.0, 0.95);
+        let high_pass_pole = self.high_pass_pole.tick().clamp(0.0, 1.0);
+        let high_pass_amount = self.high_pass_amount.tick().clamp(0.0, 1.0);
+        let low_pass_pole = self.low_pass_pole.tick().clamp(0.0, 1.0);
+        let ping_pong = self.ping_pong.tick().clamp(0.0, 1.0);
+        let mix = self.mix.tick().clamp(0.0, 1.0);
+        let (noise, offset) = self.analog.advance(self.character, self.sample_rate_hz);
+        Controls {
+            old_tap,
+            new_tap,
+            fraction,
+            feedback,
+            high_pass_pole,
+            high_pass_amount,
+            low_pass_pole,
+            ping_pong,
+            mix,
+            noise,
+            offset,
+        }
+    }
+
+    /// Processes a block with the controls that `next` returns for each
+    /// frame. When [`Delay::settled`], a tick changes no state and returns
+    /// the same controls on every frame, so one tick serves the whole block
+    /// and the compiler hoists the setup of the tap reads.
+    fn render(&mut self, channels: &mut [&mut [f32]], mut next: impl FnMut(&mut Self) -> Controls) {
+        // The range of a tap: 1 ms to the ring length less one frame.
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "ring lengths are at most 192001 frames"
+        )]
+        let (shortest, longest) = (
+            self.sample_rate_hz / 1_000.0,
+            (self.buffer.len() - 1) as f64,
+        );
+        for frame in 0..channels[0].len() {
+            let Controls {
+                old_tap,
+                new_tap,
+                fraction,
+                feedback,
+                high_pass_pole,
+                high_pass_amount,
+                low_pass_pole,
+                ping_pong,
+                mix,
+                noise,
+                offset,
+            } = next(self);
+            let mut wet = [0.0; 2];
+            let mut filtered = [0.0; 2];
+
+            for channel in 0..self.channels {
+                let old = self.read_tap(channel, (old_tap + offset).clamp(shortest, longest));
+                wet[channel] = if fraction > 0.0 {
+                    let new = self.read_tap(channel, (new_tap + offset).clamp(shortest, longest));
+                    flush_subnormal(old + fraction * (new - old))
+                } else {
+                    old
+                };
+                self.high_pass_state[channel] = flush_subnormal(
+                    (1.0 - high_pass_pole) * wet[channel]
+                        + high_pass_pole * self.high_pass_state[channel],
+                );
+                let high_pass = wet[channel] - high_pass_amount * self.high_pass_state[channel];
+                self.low_pass_state[channel] = flush_subnormal(
+                    (1.0 - low_pass_pole) * high_pass
+                        + low_pass_pole * self.low_pass_state[channel],
+                );
+                filtered[channel] = self.low_pass_state[channel];
+            }
+
+            for (channel, samples) in channels.iter_mut().enumerate() {
+                let cross = if self.channels == 2 {
+                    channel ^ 1
+                } else {
+                    channel
+                };
+                let return_sample =
+                    filtered[channel] + ping_pong * (filtered[cross] - filtered[channel]);
+                let dry = samples[frame];
+                let record = dry + feedback * return_sample;
+                self.buffer[self.write][channel] = flush_subnormal(match self.character {
+                    Character::Digital => record,
+                    character => self
+                        .analog
+                        .record(character, channel, record, noise[channel]),
+                });
+                samples[frame] = if mix <= 0.0 {
+                    dry
+                } else {
+                    (1.0 - mix) * dry + mix * wet[channel]
+                };
+            }
+
+            self.write += 1;
+            if self.write == self.buffer.len() {
+                self.write = 0;
+            }
+        }
+    }
+}
+
+/// The controls of one frame.
+#[derive(Clone, Copy, Debug)]
+struct Controls {
+    old_tap: f64,
+    new_tap: f64,
+    fraction: f32,
+    feedback: f32,
+    high_pass_pole: f32,
+    high_pass_amount: f32,
+    low_pass_pole: f32,
+    ping_pong: f32,
+    mix: f32,
+    noise: [f32; 2],
+    offset: f64,
 }
 
 impl Kernel for Delay {
@@ -543,65 +699,15 @@ impl Kernel for Delay {
     }
 
     fn process(&mut self, channels: &mut [&mut [f32]]) {
-        for frame in 0..channels[0].len() {
-            let (old_tap, new_tap, fraction) = self.time_frames.tick();
-            let feedback = self.feedback.tick().clamp(0.0, 0.95);
-            let high_pass_pole = self.high_pass_pole.tick().clamp(0.0, 1.0);
-            let high_pass_amount = self.high_pass_amount.tick().clamp(0.0, 1.0);
-            let low_pass_pole = self.low_pass_pole.tick().clamp(0.0, 1.0);
-            let ping_pong = self.ping_pong.tick().clamp(0.0, 1.0);
-            let mix = self.mix.tick().clamp(0.0, 1.0);
-            let (noise, offset) = self.analog.advance(self.character, self.sample_rate_hz);
-            let mut wet = [0.0; 2];
-            let mut filtered = [0.0; 2];
-
-            for channel in 0..self.channels {
-                let old = self.read_tap(channel, old_tap + offset);
-                wet[channel] = if fraction > 0.0 {
-                    let new = self.read_tap(channel, new_tap + offset);
-                    flush_subnormal(old + fraction * (new - old))
-                } else {
-                    old
-                };
-                self.high_pass_state[channel] = flush_subnormal(
-                    (1.0 - high_pass_pole) * wet[channel]
-                        + high_pass_pole * self.high_pass_state[channel],
-                );
-                let high_pass = wet[channel] - high_pass_amount * self.high_pass_state[channel];
-                self.low_pass_state[channel] = flush_subnormal(
-                    (1.0 - low_pass_pole) * high_pass
-                        + low_pass_pole * self.low_pass_state[channel],
-                );
-                filtered[channel] = self.low_pass_state[channel];
-            }
-
-            for (channel, samples) in channels.iter_mut().enumerate() {
-                let cross = if self.channels == 2 {
-                    channel ^ 1
-                } else {
-                    channel
-                };
-                let return_sample =
-                    filtered[channel] + ping_pong * (filtered[cross] - filtered[channel]);
-                let dry = samples[frame];
-                let record = dry + feedback * return_sample;
-                self.buffer[self.write][channel] = flush_subnormal(match self.character {
-                    Character::Digital => record,
-                    character => self
-                        .analog
-                        .record(character, channel, record, noise[channel]),
-                });
-                samples[frame] = if mix <= 0.0 {
-                    dry
-                } else {
-                    (1.0 - mix) * dry + mix * wet[channel]
-                };
-            }
-
-            self.write += 1;
-            if self.write == self.buffer.len() {
-                self.write = 0;
-            }
+        if self.settled() {
+            let controls = self.tick();
+            self.render(channels, |_| controls);
+        } else {
+            #[allow(
+                clippy::redundant_closure_for_method_calls,
+                reason = "the closure inlines; the method path goes through a shim"
+            )]
+            self.render(channels, |delay| delay.tick());
         }
     }
 

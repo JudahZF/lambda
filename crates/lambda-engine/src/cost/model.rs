@@ -26,9 +26,11 @@ use crate::plan::BlockFrames;
 /// table has no cost for the first and too low a cost for the others.
 /// Version 10 (28 November 2026): the vocal tuner (29), harmoniser (30),
 /// amp with cabinet (31) and preamp model ops are new; a version 9 table has
-/// no cost for them. A table of an older version does not decode, so the host
-/// measures again.
-const FORMAT_VERSION: u16 = 10;
+/// no cost for them. Version 11 (9 December 2026): the source op of a mono
+/// bus is new, and the strip, source and bus input stages and many kernels
+/// cost much less; a version 10 table prices them too high. A table of an
+/// older version does not decode, so the host measures again.
+const FORMAT_VERSION: u16 = 11;
 
 /// A stored calibration could not be read.
 #[derive(Debug, thiserror::Error)]
@@ -227,7 +229,14 @@ impl CostModel {
                 .max(stereo.div_ceil(2))
                 .saturating_mul(u64::from(channels));
         }
-        self.ops.get(&op).copied().unwrap_or(self.missing_ns)
+        let bound = match op {
+            Op::MonoSource(width) => Some(Op::Source(width)),
+            _ => None,
+        };
+        (self.ops.get(&op))
+            .or_else(|| self.ops.get(&bound?))
+            .copied()
+            .unwrap_or(self.missing_ns)
     }
 
     /// The p99 barrier cost. One worker needs no barrier.
@@ -387,6 +396,7 @@ impl StoredOp {
             Op::Talkback => (7, Width::Mono, 0),
             Op::Automix(width) => (8, width, 0),
             Op::PreampModel(width) => (9, width, 0),
+            Op::MonoSource(width) => (10, width, 0),
         };
         Some(Self {
             tag,
@@ -420,6 +430,7 @@ impl StoredOp {
             (7, 0) if width == Width::Mono => Ok(Op::Talkback),
             (8, 0) => Ok(Op::Automix(width)),
             (9, 0) => Ok(Op::PreampModel(width)),
+            (10, 0) => Ok(Op::MonoSource(width)),
             _ => Err(CalibrationError::Format("invalid op code".into())),
         }
     }
@@ -477,7 +488,7 @@ mod tests {
             FxKind::ALL.len(),
             lambda_dsp::generator::GeneratorKind::ALL.len(),
         );
-        assert_eq!((FORMAT_VERSION, kinds), (10, (31, 3)));
+        assert_eq!((FORMAT_VERSION, kinds), (11, (31, 3)));
     }
 
     #[test]
@@ -488,6 +499,7 @@ mod tests {
             ops.insert(Op::Strip(width), 123);
             ops.insert(Op::BusInput(width), 321);
             ops.insert(Op::Source(width), 456);
+            ops.insert(Op::MonoSource(width), 234);
             for kind in FxKind::KERNELS {
                 ops.insert(Op::Fx(kind, width), u64::from(u16::from(kind)) * 789);
             }
