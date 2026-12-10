@@ -71,6 +71,10 @@
 //! the bank's parameter feedback, the values that the plug-in changed
 //! itself ([`super::live`]); a window edit goes to the control thread.
 //!
+//! Some plug-ins show a written value (in the value and the text that they
+//! report) only after they played it. So a written parameter is read once
+//! more after the plug-in played two more blocks ([`live::settled`]).
+//!
 //! # Editors
 //!
 //! An editor request (`OpenNativeEditor`, `FocusNativeEditor`,
@@ -288,6 +292,10 @@ pub(super) struct Shared {
     /// Window edits that the control thread did not take, and the adopted
     /// values of started instances: the latest value of each parameter.
     pub(super) edits: BTreeMap<(FxId, PluginParamId), f32>,
+    /// The values of the control thread's last take. The engine commits
+    /// each one and sends it back as a write at once; that write is the
+    /// echo, and the control thread's handle drops it.
+    pub(super) taken: BTreeMap<(FxId, PluginParamId), f32>,
     /// States saved when a window closed, that the control thread did not
     /// take.
     pub(super) states: Vec<(FxId, Vec<u8>)>,
@@ -311,6 +319,7 @@ impl Default for Shared {
             live: HashMap::new(),
             mark: 0,
             edits: BTreeMap::new(),
+            taken: BTreeMap::new(),
             states: Vec::new(),
             #[cfg(unix)]
             owners: Vec::new(),
@@ -359,11 +368,15 @@ struct Plugin {
     entry: Option<Entry>,
     /// The restart requests of its worker slot already handled.
     restart: RestartCursor,
-    /// The feedback cursor and the echo filter of the running instance.
+    /// The feedback cursor of the running instance.
     feedback: Feedback,
     /// The parameters whose metadata to read next: all of them after a
     /// start, then each one whose value changed.
     stale: BTreeSet<PluginParamId>,
+    /// The written parameters whose metadata to read once more, after the
+    /// plug-in played the value: each with the bank's block count at the
+    /// first feedback poll after the write (`None` before that poll).
+    settle: BTreeMap<PluginParamId, Option<u64>>,
     /// The metadata read from the running instance, with the value.
     read: BTreeMap<PluginParamId, (PluginParam, f32)>,
     /// The reads that the worker refused.
@@ -419,13 +432,18 @@ impl Plugin {
     }
 
     /// A new worker runs the plug-in: its window is closed, and every
-    /// parameter is read again. A slot that is off gets every value when it
-    /// comes on.
+    /// parameter is read again. A slot that is on got every value (they are
+    /// read once more when the plug-in played them); a slot that is off
+    /// gets them when it comes on.
     fn fresh(&mut self) {
         self.feedback = Feedback::default();
         self.stale = (self.entry.iter())
             .flat_map(|entry| entry.params.iter().map(|param| param.id))
             .collect();
+        self.settle.clear();
+        if !self.off {
+            self.settle.extend(self.values.keys().map(|id| (*id, None)));
+        }
         self.read.clear();
         self.failed = FailedReads::default();
         self.complete = false;
@@ -1922,8 +1940,7 @@ impl Supervisor {
         Some((rack, segment, local))
     }
 
-    /// Writes a committed value, unless it is the echo of a window edit,
-    /// which the plug-in has already. A busy pipe keeps it for later.
+    /// Writes a committed value. A busy pipe keeps it for later.
     fn set_value(&mut self, fx: FxId, param: PluginParamId, value: f32) {
         let shared = Arc::clone(&self.shared);
         let Some((rack, segment, local)) = self.find(fx) else {
@@ -1935,13 +1952,10 @@ impl Supervisor {
             .position(|plugin| plugin.fx == fx)
             .unwrap_or(0);
         let plugin = &mut rack.plugins[index];
-        if plugin.feedback.echo(param, value) {
-            return;
-        }
-        // This value is newer than news of the parameter that the control
-        // thread did not take yet (an adopted value, a window edit). The
-        // engine would commit that news after this value and send it here
-        // as a write: the old value would come back.
+        // This value is newer than news of the parameter that came after
+        // the control thread sent it (the handle removed the news before
+        // that). The engine would commit that news after this value, and
+        // the show and the plug-in would differ.
         lock(&shared).edits.remove(&(fx, param));
         plugin.values.insert(param, value);
         plugin.stale.insert(param);
@@ -1952,6 +1966,7 @@ impl Supervisor {
             plugin.unsent.insert(param);
             return;
         }
+        plugin.settle.insert(param, None);
         let note = (segment.session.as_mut())
             .and_then(|session| write_value(session, local, param, value).err());
         if let Some(error) = note {
@@ -2405,6 +2420,7 @@ fn rack_plugins(spec: &RackSpec) -> Vec<Plugin> {
                 restart: RestartCursor::default(),
                 feedback: Feedback::default(),
                 stale: BTreeSet::new(),
+                settle: BTreeMap::new(),
                 read: BTreeMap::new(),
                 failed: FailedReads::default(),
                 complete: false,
@@ -2548,6 +2564,7 @@ fn switch_on(
             write_value(session, index, *param, *value)?;
         }
     }
+    plugin.settle.extend(values.iter().map(|id| (*id, None)));
     plugin.stale.extend(values);
     Ok(())
 }
@@ -2714,7 +2731,8 @@ fn publish(shared: &Mutex<Shared>, plugins: &[Plugin]) {
 
 /// Reads the parameter feedback of a rack every [`FEEDBACK_POLL`]: a value
 /// that a plug-in changed needs a new display text, and a window edit goes
-/// to the control thread.
+/// to the control thread. A written parameter is read again when the
+/// plug-in played it ([`live::settled`]).
 fn follow_feedback(shared: &Mutex<Shared>, rack: &mut Rack, now: Instant) {
     if now < rack.feedback_poll {
         return;
@@ -2730,6 +2748,10 @@ fn follow_feedback(shared: &Mutex<Shared>, rack: &mut Rack, now: Instant) {
         for index in segment.slots.clone() {
             let local = index - segment.slots.start;
             let plugin = &mut rack.plugins[index];
+            if !plugin.settle.is_empty() {
+                let blocks = bank.header.next_request_sequence.load(Ordering::Acquire);
+                (plugin.stale).extend(live::settled(&mut plugin.settle, blocks));
+            }
             let Some(snapshot) = bank.feedback.snapshot_changed(
                 local,
                 plugin.feedback.epoch,
@@ -2748,16 +2770,12 @@ fn follow_feedback(shared: &Mutex<Shared>, rack: &mut Rack, now: Instant) {
                 continue;
             }
             let Plugin {
-                fx,
-                feedback,
-                values,
-                read,
-                ..
+                fx, values, read, ..
             } = plugin;
             let visible =
                 |id| (read.get(&id)).is_some_and(|(param, _)| !param.read_only && !param.hidden);
             let known = |id| read.get(&id).map(|(_, value)| *value);
-            for (param, value) in feedback.window_edits(&changed, visible, values, known) {
+            for (param, value) in Feedback::window_edits(&changed, visible, values, known) {
                 edits.push(((*fx, param), value));
             }
         }
@@ -2868,7 +2886,7 @@ fn read_metadata(shared: &Mutex<Shared>, rack: &mut Rack, deadline: Instant) {
                 plugin.complete = true;
                 // Also an empty list: a new worker read what an old one could not.
                 unread.push((plugin.fx, plugin.failed.unread()));
-                let values = plugin.feedback.adopt(&plugin.read, &mut plugin.values);
+                let values = Feedback::adopt(&plugin.read, &mut plugin.values);
                 adopted.extend(
                     values
                         .into_iter()
@@ -2994,6 +3012,7 @@ fn flush(session: &mut WorkerControlSession, plugins: &mut [Plugin]) -> Result<(
         for param in std::mem::take(&mut plugin.unsent) {
             if let Some(value) = plugin.values.get(&param) {
                 write_value(session, index, param, *value)?;
+                plugin.settle.insert(param, None);
             }
         }
     }
@@ -3040,11 +3059,10 @@ mod tests {
 
     use super::*;
 
-    /// Defect: the parameters of a new instance were all read before the
-    /// operator's first value. The adopted value waited as news for the
-    /// control thread, the operator's value went to the plug-in, and then
-    /// the engine committed the news and wrote the old value back. A
-    /// committed value removes the news of its parameter.
+    /// News of a parameter can come after the control thread sent a
+    /// committed value of it and before this thread writes that value. The
+    /// engine would commit the news after the value, and the plug-in would
+    /// play a value that the show does not hold. The write removes it.
     #[test]
     fn a_committed_value_removes_the_news_that_it_replaces() {
         let dir = std::env::temp_dir().join(format!("lambda-news-{}", uuid::Uuid::now_v7()));
@@ -3138,6 +3156,7 @@ mod tests {
             restart: RestartCursor::default(),
             feedback: Feedback::default(),
             stale: BTreeSet::new(),
+            settle: BTreeMap::new(),
             read: BTreeMap::new(),
             failed: FailedReads::default(),
             complete: true,

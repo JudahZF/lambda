@@ -91,8 +91,27 @@ fn live_when(
     }
 }
 
+/// Spec (section 5.1, "Live state"): the show holds no value of `fx`, so
+/// once every parameter was read, the read values come as news, once, as
+/// the plug-in has them. They are no window edits.
+fn assert_adopted(handle: &mut Plugins, fx: FxId, live: &PluginLive) {
+    let adopted = handle.take_news().values;
+    assert!(!adopted.is_empty(), "the adopted values");
+    for (id, param, value) in &adopted {
+        let read = (live.texts.iter())
+            .find(|text| text.id == *param)
+            .expect("an adopted value was read");
+        assert_eq!(
+            (*id, value.to_bits()),
+            (fx, read.value.to_bits()),
+            "{param:?}"
+        );
+    }
+}
+
 /// Spec: a running native plug-in gives its live parameter list and its
-/// own display texts, and a new text after a value change. Its window opens
+/// own display texts, the read values that the show does not hold (once),
+/// and a new text after a value change. Its window opens
 /// on the private display, stays open (the worker's preview poll says so),
 /// comes to the front when it is open, and closes; the close saves the
 /// plug-in's state because the instance has one.
@@ -149,6 +168,7 @@ fn a_native_plugin_gives_live_texts_and_its_window_opens_and_closes() {
     }
     assert!(!live.texts.is_empty(), "display texts");
     assert!(live.texts.iter().any(|text| !text.text.is_empty()));
+    assert_adopted(&mut handle, fx.id, &live);
     let param = (params.iter())
         .find(|param| !param.read_only && !param.hidden && !param.bypass && param.steps == 0)
         .expect("a continuous parameter");

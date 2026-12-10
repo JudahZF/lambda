@@ -3425,7 +3425,12 @@ value changes (a write, a state, or a change that the plug-in reports), the
 supervisor reads that parameter again: a written value in the same pass
 (the text is there about 0.1 ms after the write), a
 change that the plug-in reports within 50 ms. With the meter frame (33 ms),
-a display text lags its value by up to about 100 ms.
+a display text lags its value by up to about 100 ms. Some plug-ins show a
+written value, in the value and the text that they report, only after they
+played it (a DPF plug-in with no window does). So the supervisor reads a
+written parameter once more, 50 to 100 ms after the last write and after
+the plug-in played two more blocks. The values that a new worker gets
+before its first block are read again in the same way.
 
 **Window edits.** The worker publishes the latest value of each parameter
 that the plug-in changes itself (an edit in its window, its output
@@ -3437,15 +3442,23 @@ slot. A new value of a writable, visible parameter that differs from the
 value that Lambda knows (the show's, else the live read's) is a window edit:
 the supervisor keeps it as the plug-in's value and gives it to the engine
 (`take_news`), which commits it as a parameter set. The engine then sends
-the set back (`set_value`); the supervisor drops that one write, because
-the plug-in has the value already (the echo filter). The filter keeps
-every edit of a parameter that is still on its way back (at most 16), so
-the echo of an older edit is not written to the plug-in while the operator
-drags the control on. A committed value
-(`set_value`) that is no echo removes the news of its parameter that the
-engine did not take yet (a window edit, an adopted value): that news is
-older, and the engine would commit it after the value and write the old
-value back. A value that Lambda
+the set back (`set_value`), before it does anything else; that write is
+the echo, and the plug-in has the value already. The echo filter is in the
+control thread's handle (`Plugins`), where a take and its echoes are in
+order: `set_value` drops a write that repeats a value of the last take,
+once. A new take forgets the last one, and a different write to the
+parameter ends its echo time, so a value that the engine did not send back
+(the show held it already, or refused it) never drops a later write of the
+operator. A newer window edit that waits for the next take stays when an
+echo is dropped, so the control does not jump back while the operator
+drags it. A committed value (`set_value`) that is no echo removes the
+news of its parameter that the engine did not take yet (a window edit, an
+adopted value): that news is older, and the engine would commit it after
+the value and write the old value back. The handle removes it when it
+sends the value, and the supervisor again when it writes the value. One
+case stays open: the operator sets a parameter to a value that a take just
+gave and the engine did not send back, and a window edit of that parameter
+came in the same meter interval. Then the window edit stays. A value that Lambda
 does not know yet is not an edit, so a worker start does not fill the show
 with defaults. Hidden and read-only parameters never become show values;
 the state that the window close saves holds them.
@@ -5022,9 +5035,13 @@ a unit file and a README; it needs the glibc version that the README names.
     wrote the old value back. That last one showed when the parameter
     reads became fast: a new instance is adopted before the operator's
     first value. A committed value now removes that news, and the echo
-    filter knows every edit that is on its way back: with only the newest,
-    the echo of an older edit of a drag was written to the plug-in, and
-    the control jumped back.
+    filter moved to the control thread's handle, where a take and its
+    echoes are in order: in the supervisor, the echo of an older edit of
+    a drag was written to the plug-in, and the control jumped back.
+    A written value is read again after the plug-in played it (section
+    8.9, "Live state"): the fast reads come before the first block of a
+    new worker, and a plug-in that shows a written value only after it
+    played it showed the old one for good.
   Not done: scans in parallel (a new bundle takes about 10 ms native and
   55 ms under Wine, a known one under 1 ms); `wineboot` at each engine
   start (it cannot be skipped: Wine runs it at the first process of a new
