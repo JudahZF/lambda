@@ -3256,8 +3256,9 @@ rack, not in the sum: 8 native racks play 18 to 25 ms after the show, 12
 Windows racks 0.22 s (Ryzen 5 9600X, the test plug-ins). A VM rack starts
 through the agent, alone.
 
-A worker that its rack no longer needs (a closed rack) is asked to stop
-(`Shutdown`). The supervisor does not wait for it: it reaps it at a later
+A worker that its rack no longer needs (a closed rack) loses its control
+pipes, and a worker ends itself when they close. The supervisor does not
+wait for it, also not when it hangs: it reaps it at a later
 pass, or kills it after 2 s (`STOP_GRACE`). A worker that nobody asked to
 stop (a replaced one, one that failed its start, a switch or a window
 request) is killed at once: the 100 ms that Superposition's `stop` gives a
@@ -3273,9 +3274,12 @@ software and loads no hardware Vulkan driver
 `VK_LOADER_DRIVERS_SELECT`). The private display has no GPU, but Mesa and
 the Vulkan loader probe the host's GPU first; with a GPU in runtime
 suspend each probe takes seconds, and the first Windows worker of an
-engine start came 5.3 to 5.8 s late on such a machine (now 65 ms). The X
-server does not get the variables: with them its GLX gives an OpenGL
-editor no picture.
+engine start came 5.3 to 5.8 s late on such a machine (now 65 ms). A
+plug-in that asks for Vulkan gets Mesa's software driver, where that is
+installed. The X server keeps off the GPU with an empty EGL vendor list
+(`__EGL_VENDOR_LIBRARY_FILENAMES`): its GLX then opens no device and
+lists Mesa's fixed software configurations, so the display is there after
+20 ms (1.6 to 3.4 s before, on such a machine, at every engine start).
 
 The host asks rtkit for a Wine worker's real-time priority only when
 `RLIMIT_RTPRIO` does not let the worker set `SCHED_FIFO` itself. With
@@ -4980,13 +4984,13 @@ a unit file and a README; it needs the glibc version that the README names.
   and Windows VST3 plug-in performance way faster"). Measured with the
   `plugin_control` example of `lambda-host` on the Ryzen 5 9600X: the test
   plug-ins and three Zam plug-ins, 64 frames at 48 kHz, no plug-in cores.
-  The worker's time for a block was 4 to 6 µs (99th percentile) before and
-  after, and 360,000 blocks at 32 frames had no miss before and after: the
-  time was in the control path and in the starts.
+  The worker's time for a block was 4 to 6 µs (99th percentile, most of
+  it the wake) and 360,000 blocks at 32 frames had no miss before and
+  after: the time was in the control path and in the starts.
   - A control request took 1 ms or more: the worker's control thread
     slept 1 ms between two looks for the answer, and an answer of the
     worker's main thread waited for the next audio block (8 ms with no
-    audio). Now each thread is woken (Superposition 2e92b7a). 200 value
+    audio). Now each thread is woken. 200 value
     writes and a state save: 200 ms, now 2 ms (4 ms under Wine). One
     state save: 4.3 ms, now 0.06 ms. The display text after a write:
     2.7 ms, now 0.08 ms. The live parameter lists of 8 racks of
@@ -5002,6 +5006,12 @@ a unit file and a README; it needs the glibc version that the README names.
     on this machine, now 65 ms: its GPU was in runtime suspend, and Wine's
     desktop process waited for it. Wine processes and workers on the
     private display render in software and do not open the GPU.
+  - The private display took 1.6 to 3.4 s to start on this machine, at
+    every engine start, for the same GPU: now 20 ms (section 8.9,
+    "Workers").
+  - The host's cost of a plug-in slot in a block, apart from the plug-in's
+    own work (Superposition's `block_cost`, in-process): one gain slot at
+    32 frames 411 ns, now 180 ns; eight 3.17 µs, now 1.26 µs.
   - Defects that ended on the way: the worker took only the rack indexes
     0 to 7, so the ninth rack of a host never started; a Wine worker ended
     at its first control request on a host with both `RLIMIT_RTPRIO` and
@@ -5011,14 +5021,16 @@ a unit file and a README; it needs the glibc version that the README names.
     adopted value) was committed after a newer value of the operator and
     wrote the old value back. That last one showed when the parameter
     reads became fast: a new instance is adopted before the operator's
-    first value. A committed value now removes that news.
-  Not done: the X server's own start opens the GPU too (1.6 to 3.4 s of
-  an engine start on this machine; with software rendering forced on the
-  server, an OpenGL editor stays blank); scans in parallel (a new bundle
-  takes about 10 ms native and 55 ms under Wine, a known one under 1 ms);
-  `wineboot` at each engine start (0.17 s); the worker's own overhead in
-  a block. The pin is the head of Superposition's branch
-  `perf/plugin-control-path` until that branch is on `main`.
+    first value. A committed value now removes that news, and the echo
+    filter knows every edit that is on its way back: with only the newest,
+    the echo of an older edit of a drag was written to the plug-in, and
+    the control jumped back.
+  Not done: scans in parallel (a new bundle takes about 10 ms native and
+  55 ms under Wine, a known one under 1 ms); `wineboot` at each engine
+  start (it cannot be skipped: Wine runs it at the first process of a new
+  `wineserver` anyway, and without the Mono and Gecko override). The pin
+  is the head of Superposition's branch `perf/plugin-control-path` until
+  that branch is on `main`.
 - Plug-ins (section 5.1): templates hold catalogue kinds only, not
   plug-ins. Plug-in states are by reference on the wire (13 November 2026,
   section 6): a state is at most 16 MiB, the snapshot stays one message of

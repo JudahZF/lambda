@@ -24,8 +24,8 @@
 //! ([`Supervisor::start_racks`]): the supervisor starts their worker
 //! processes, then a thread of each rack waits for its workers and
 //! configures them, so the workers of different racks load their plug-ins
-//! at the same time. A rack that closes asks its workers to stop and does
-//! not wait for them ([`Supervisor::retire`]).
+//! at the same time. A rack that closes ends its workers and does not wait
+//! for them ([`Supervisor::retire`]).
 //!
 //! # Replacement
 //!
@@ -156,7 +156,7 @@ pub(super) const QUARANTINE_THRESHOLD: u32 = 3;
 /// The wait before a new start after a worker that did not start.
 const START_BACKOFF: Duration = Duration::from_secs(2);
 
-/// How long a worker that was asked to stop may take to exit before the
+/// How long a worker whose control pipes closed may take to exit before the
 /// supervisor kills it. The supervisor does not wait for it meanwhile.
 const STOP_GRACE: Duration = Duration::from_secs(2);
 
@@ -652,9 +652,11 @@ pub(super) struct Supervisor {
     #[cfg(target_os = "linux")]
     prepared: bool,
     racks: Vec<Rack>,
-    /// The workers that were asked to stop and have not exited yet, each
-    /// with the time at which the supervisor kills it.
+    /// The workers of closed racks that have not exited yet, each with the
+    /// time at which the supervisor kills it.
     retiring: Vec<(u64, Instant)>,
+    /// How many racks start at the same time ([`start_batch`]).
+    start_batch: usize,
     /// Bank generations, shared with the control thread, which makes the
     /// first segment's banks.
     generations: Arc<AtomicU64>,
@@ -761,6 +763,7 @@ impl Supervisor {
             prepared: false,
             racks: Vec::new(),
             retiring: Vec::new(),
+            start_batch: start_batch(),
             generations,
             next_worker: 1,
             #[cfg(target_os = "linux")]
@@ -1373,14 +1376,14 @@ impl Supervisor {
     }
 
     /// Starts the racks that wait for their workers, at most
-    /// [`start_batch`] in one pass; the others start in the next passes.
+    /// [`Self::start_batch`] in one pass; the others start in the next passes.
     /// First it starts the worker processes of the batch. Then it
     /// configures each rack's workers on a thread of that rack, so the
     /// workers of different racks load their plug-ins at the same time: a
     /// batch starts in about the time of its slowest rack, not in the sum.
     /// A VM rack starts through the agent, alone.
     fn start_racks(&mut self, racks: &mut [Rack], now: Instant) {
-        let batch = start_batch();
+        let batch = self.start_batch;
         let mut starting: Vec<(usize, Vec<Starting>)> = Vec::new();
         for (index, rack) in racks.iter_mut().enumerate() {
             if rack.given_up
@@ -1460,6 +1463,13 @@ impl Supervisor {
                         .map(|segment| segment.banks);
                     self.note(format!("rack {}: {error}", rack.id));
                     rack.retry = Some(now + START_BACKOFF);
+                    if rack.first_banks.is_none() {
+                        // The lane's banks went with a thread that panicked:
+                        // no worker can serve this lane. The rack stays in
+                        // its fallback until it is opened again.
+                        rack.given_up = true;
+                        rack.shared.unserved.store(true, Ordering::Release);
+                    }
                 }
             }
         }
@@ -1593,13 +1603,13 @@ impl Supervisor {
         }
     }
 
-    /// Asks the workers of `segments` to stop. It does not wait for them:
-    /// [`Self::retire`] sees them exit, or kills them after [`STOP_GRACE`].
-    /// A worker also ends when its control pipes close with its session.
+    /// Stops the workers of `segments`: it closes their control pipes, and
+    /// a worker ends itself when its pipes close. It does not wait for
+    /// them, also not for one that hangs: [`Self::retire`] sees them exit,
+    /// or kills them after [`STOP_GRACE`].
     fn stop_segments(&mut self, segments: Vec<Segment>) {
         for segment in segments {
-            if let Some(mut session) = segment.session {
-                let _ = (session.client_mut()).request(ControlOperation::Shutdown, None, &[]);
+            if let Some(session) = segment.session {
                 (self.retiring).push((session.process_id(), Instant::now() + STOP_GRACE));
             }
         }
