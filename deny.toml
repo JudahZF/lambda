@@ -25,9 +25,15 @@ allow = [
     "bzip2-1.0.6",
 ]
 
-[licenses.private]
-# The workspace crates are AGPL-3.0-only or MIT. tools/check.sh checks them.
-ignore = true
+# Lambda's own AGPL crates. No other crate can have this license.
+exceptions = [
+    { crate = "lambda", allow = ["AGPL-3.0-only"] },
+    { crate = "lambda-dsp", allow = ["AGPL-3.0-only"] },
+    { crate = "lambda-engine", allow = ["AGPL-3.0-only"] },
+    { crate = "lambda-engine-bin", allow = ["AGPL-3.0-only"] },
+    { crate = "lambda-host", allow = ["AGPL-3.0-only"] },
+    { crate = "lambda-vectors", allow = ["AGPL-3.0-only"] },
+]
 
 [sources]
 unknown-registry = "deny"
