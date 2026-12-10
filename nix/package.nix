@@ -31,8 +31,8 @@ rustPlatform.buildRustPackage {
   };
   cargoLock = {
     lockFile = ../Cargo.lock;
-    # Tunnel, quanta-audio-io and quanta-aes67 are git dependencies on SSH remotes. The evaluator
-    # fetches them with your git and SSH agent, at the revisions in Cargo.lock.
+    # Tunnel, Superposition, quanta-audio-io and quanta-aes67 are git dependencies on public
+    # remotes. The evaluator fetches them at the revisions in Cargo.lock, so no hash is kept here.
     allowBuiltinFetchGit = true;
   };
   cargoBuildFlags = [

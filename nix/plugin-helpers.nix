@@ -30,7 +30,7 @@ let
   mingw = pkgsCross.mingwW64;
   vendor = rustPlatform.importCargoLock {
     lockFile = "${superposition}/Cargo.lock";
-    # Superposition's lock also holds Tunnel and quanta-audio-io (git, SSH remotes). The
+    # Superposition's lock also holds Tunnel and quanta-audio-io (git, public remotes). The
     # helpers do not use them, but the vendor step fetches every locked package.
     allowBuiltinFetchGit = true;
   };

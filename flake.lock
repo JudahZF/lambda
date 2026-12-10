@@ -67,11 +67,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1795782131,
-        "narHash": "sha256-r2lx2sZRoNH+lSgUEaJSrRZw6WaOgE+/PGUmM21qtwo=",
+        "lastModified": 1796902873,
+        "narHash": "sha256-HQm800H9dC8Wx4dvof1Aj5EBeiyAu4UHFgHrYHF3zZA=",
         "owner": "JudahZF",
         "repo": "superposition",
-        "rev": "294ebee2ce741c9f29495381bdc56a5d5604deeb",
+        "rev": "c32d4c40bc83378bb88325616f3f84b7b65446ee",
         "type": "github"
       },
       "original": {

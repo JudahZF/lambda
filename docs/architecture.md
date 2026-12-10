@@ -37,7 +37,8 @@ Other documents:
 External: `quanta-audio-io` (AUHAL on macOS, the JACK API on Linux),
 Tunnel (`tunnel-host`, `tunnel-device`, `tunnel-types`) and, on Linux,
 Superposition's plug-in crates (section 8.9). All are pinned git revisions
-on SSH remotes. Superposition is pinned at `294ebee` on its `main`; the
+on public remotes. Superposition is pinned at `c32d4c4`: revision `294ebee`
+of its `main` with its own git dependencies on public remotes. The
 flake's Superposition input, which builds the plug-in helpers, must be at
 the same revision.
 
@@ -67,7 +68,7 @@ nix develop .#android -c cargo check -p lambda-client --target aarch64-linux-and
 
 `nix flake check` builds the Linux tarball and runs the appliance VM test
 (section 9). The Nix build fetches the git dependencies at their
-`Cargo.lock` revisions with your git and SSH agent.
+`Cargo.lock` revisions from their public remotes.
 
 The workspace forbids `unsafe` code. A crate that needs FFI (only
 `quanta-audio-io`) allows it in one module, and each `unsafe` block states

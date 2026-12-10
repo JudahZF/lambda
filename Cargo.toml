@@ -41,17 +41,18 @@ ah-dt-preamp = { path = "crates/ah-dt-preamp" }
 quanta-audio-io = { git = "https://github.com/JudahZF/quanta-audio-io.git", rev = "67c96dcb599a604509c65094027cd263711830a5" }
 quanta-aes67 = { git = "https://github.com/JudahZF/quanta-aes67.git", rev = "a5e1fda7fcb371de9f7066474d0391bba76d3c77" }
 # Superposition's plug-in hosting: the rack lane, the banks, the supervisor and Wine.
-# Revision 294ebee is on Superposition `main`.
-sp-rack-lane = { git = "https://github.com/JudahZF/superposition.git", rev = "294ebee2ce741c9f29495381bdc56a5d5604deeb" }
-sp-shared-memory = { git = "https://github.com/JudahZF/superposition.git", rev = "294ebee2ce741c9f29495381bdc56a5d5604deeb" }
-sp-shared-memory-os = { git = "https://github.com/JudahZF/superposition.git", rev = "294ebee2ce741c9f29495381bdc56a5d5604deeb" }
-sp-supervisor = { git = "https://github.com/JudahZF/superposition.git", rev = "294ebee2ce741c9f29495381bdc56a5d5604deeb" }
-sp-protocol = { git = "https://github.com/JudahZF/superposition.git", rev = "294ebee2ce741c9f29495381bdc56a5d5604deeb" }
-sp-wine = { git = "https://github.com/JudahZF/superposition.git", rev = "294ebee2ce741c9f29495381bdc56a5d5604deeb" }
-sp-window-stream = { git = "https://github.com/JudahZF/superposition.git", rev = "294ebee2ce741c9f29495381bdc56a5d5604deeb" }
+# Revision c32d4c4 is 294ebee of Superposition `main` with its git dependencies on public
+# remotes (branch `chore/public-git-deps-for-lambda`).
+sp-rack-lane = { git = "https://github.com/JudahZF/superposition.git", rev = "c32d4c40bc83378bb88325616f3f84b7b65446ee" }
+sp-shared-memory = { git = "https://github.com/JudahZF/superposition.git", rev = "c32d4c40bc83378bb88325616f3f84b7b65446ee" }
+sp-shared-memory-os = { git = "https://github.com/JudahZF/superposition.git", rev = "c32d4c40bc83378bb88325616f3f84b7b65446ee" }
+sp-supervisor = { git = "https://github.com/JudahZF/superposition.git", rev = "c32d4c40bc83378bb88325616f3f84b7b65446ee" }
+sp-protocol = { git = "https://github.com/JudahZF/superposition.git", rev = "c32d4c40bc83378bb88325616f3f84b7b65446ee" }
+sp-wine = { git = "https://github.com/JudahZF/superposition.git", rev = "c32d4c40bc83378bb88325616f3f84b7b65446ee" }
+sp-window-stream = { git = "https://github.com/JudahZF/superposition.git", rev = "c32d4c40bc83378bb88325616f3f84b7b65446ee" }
 # The Windows plug-in VM.
-sp-ivshmem = { git = "https://github.com/JudahZF/superposition.git", rev = "294ebee2ce741c9f29495381bdc56a5d5604deeb" }
-sp-vm-agent = { git = "https://github.com/JudahZF/superposition.git", rev = "294ebee2ce741c9f29495381bdc56a5d5604deeb" }
+sp-ivshmem = { git = "https://github.com/JudahZF/superposition.git", rev = "c32d4c40bc83378bb88325616f3f84b7b65446ee" }
+sp-vm-agent = { git = "https://github.com/JudahZF/superposition.git", rev = "c32d4c40bc83378bb88325616f3f84b7b65446ee" }
 # Tunnel. Revision 4ee4078 is on Tunnel `main`: protected flows and the cycle-size fix.
 tunnel-types = { git = "https://github.com/JudahZF/tunnel.git", rev = "4ee40787f9535d84e6e02f7604dd79bb8fbe4d04" }
 tunnel-host = { git = "https://github.com/JudahZF/tunnel.git", rev = "4ee40787f9535d84e6e02f7604dd79bb8fbe4d04" }
