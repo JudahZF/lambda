@@ -37,10 +37,9 @@ Other documents:
 External: `quanta-audio-io` (AUHAL on macOS, the JACK API on Linux),
 Tunnel (`tunnel-host`, `tunnel-device`, `tunnel-types`) and, on Linux,
 Superposition's plug-in crates (section 8.9). All are pinned git revisions
-on public remotes. Superposition is pinned at `c32d4c4`: revision `294ebee`
-of its `main` with its own git dependencies on public remotes. The
-flake's Superposition input, which builds the plug-in helpers, must be at
-the same revision.
+on public remotes. Superposition is pinned at `711c4a5`, a revision of its
+`main`. The flake's Superposition input, which builds the plug-in helpers,
+must be at the same revision.
 
 ## 2. Build
 
@@ -5045,9 +5044,7 @@ a unit file and a README; it needs the glibc version that the README names.
   Not done: scans in parallel (a new bundle takes about 10 ms native and
   55 ms under Wine, a known one under 1 ms); `wineboot` at each engine
   start (it cannot be skipped: Wine runs it at the first process of a new
-  `wineserver` anyway, and without the Mono and Gecko override). The pin
-  is the head of Superposition's branch `perf/plugin-control-path` until
-  that branch is on `main`.
+  `wineserver` anyway, and without the Mono and Gecko override).
 - Plug-ins (section 5.1): templates hold catalogue kinds only, not
   plug-ins. Plug-in states are by reference on the wire (13 November 2026,
   section 6): a state is at most 16 MiB, the snapshot stays one message of

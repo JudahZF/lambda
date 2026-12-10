@@ -5410,7 +5410,7 @@ dependencies = [
 [[package]]
 name = "sp-ivshmem"
 version = "0.1.0"
-source = "git+https://github.com/JudahZF/superposition.git?rev=c32d4c40bc83378bb88325616f3f84b7b65446ee#c32d4c40bc83378bb88325616f3f84b7b65446ee"
+source = "git+https://github.com/JudahZF/superposition.git?rev=711c4a59bcccfcac0d117f173abecc7c8e358a9e#711c4a59bcccfcac0d117f173abecc7c8e358a9e"
 dependencies = [
  "rustix",
 ]
@@ -5418,7 +5418,7 @@ dependencies = [
 [[package]]
 name = "sp-model"
 version = "0.1.0"
-source = "git+https://github.com/JudahZF/superposition.git?rev=c32d4c40bc83378bb88325616f3f84b7b65446ee#c32d4c40bc83378bb88325616f3f84b7b65446ee"
+source = "git+https://github.com/JudahZF/superposition.git?rev=711c4a59bcccfcac0d117f173abecc7c8e358a9e#711c4a59bcccfcac0d117f173abecc7c8e358a9e"
 dependencies = [
  "serde",
  "thiserror 2.0.18",
@@ -5427,12 +5427,12 @@ dependencies = [
 [[package]]
 name = "sp-protocol"
 version = "0.1.0"
-source = "git+https://github.com/JudahZF/superposition.git?rev=c32d4c40bc83378bb88325616f3f84b7b65446ee#c32d4c40bc83378bb88325616f3f84b7b65446ee"
+source = "git+https://github.com/JudahZF/superposition.git?rev=711c4a59bcccfcac0d117f173abecc7c8e358a9e#711c4a59bcccfcac0d117f173abecc7c8e358a9e"
 
 [[package]]
 name = "sp-rack-lane"
 version = "0.1.0"
-source = "git+https://github.com/JudahZF/superposition.git?rev=c32d4c40bc83378bb88325616f3f84b7b65446ee#c32d4c40bc83378bb88325616f3f84b7b65446ee"
+source = "git+https://github.com/JudahZF/superposition.git?rev=711c4a59bcccfcac0d117f173abecc7c8e358a9e#711c4a59bcccfcac0d117f173abecc7c8e358a9e"
 dependencies = [
  "sp-shared-memory",
  "sp-shared-memory-os",
@@ -5441,7 +5441,7 @@ dependencies = [
 [[package]]
 name = "sp-shared-memory"
 version = "0.1.0"
-source = "git+https://github.com/JudahZF/superposition.git?rev=c32d4c40bc83378bb88325616f3f84b7b65446ee#c32d4c40bc83378bb88325616f3f84b7b65446ee"
+source = "git+https://github.com/JudahZF/superposition.git?rev=711c4a59bcccfcac0d117f173abecc7c8e358a9e#711c4a59bcccfcac0d117f173abecc7c8e358a9e"
 dependencies = [
  "sp-protocol",
 ]
@@ -5449,7 +5449,7 @@ dependencies = [
 [[package]]
 name = "sp-shared-memory-os"
 version = "0.1.0"
-source = "git+https://github.com/JudahZF/superposition.git?rev=c32d4c40bc83378bb88325616f3f84b7b65446ee#c32d4c40bc83378bb88325616f3f84b7b65446ee"
+source = "git+https://github.com/JudahZF/superposition.git?rev=711c4a59bcccfcac0d117f173abecc7c8e358a9e#711c4a59bcccfcac0d117f173abecc7c8e358a9e"
 dependencies = [
  "cc",
  "libc",
@@ -5461,7 +5461,7 @@ dependencies = [
 [[package]]
 name = "sp-supervisor"
 version = "0.1.0"
-source = "git+https://github.com/JudahZF/superposition.git?rev=c32d4c40bc83378bb88325616f3f84b7b65446ee#c32d4c40bc83378bb88325616f3f84b7b65446ee"
+source = "git+https://github.com/JudahZF/superposition.git?rev=711c4a59bcccfcac0d117f173abecc7c8e358a9e#711c4a59bcccfcac0d117f173abecc7c8e358a9e"
 dependencies = [
  "rustix",
  "serde",
@@ -5477,7 +5477,7 @@ dependencies = [
 [[package]]
 name = "sp-vm-agent"
 version = "0.1.0"
-source = "git+https://github.com/JudahZF/superposition.git?rev=c32d4c40bc83378bb88325616f3f84b7b65446ee#c32d4c40bc83378bb88325616f3f84b7b65446ee"
+source = "git+https://github.com/JudahZF/superposition.git?rev=711c4a59bcccfcac0d117f173abecc7c8e358a9e#711c4a59bcccfcac0d117f173abecc7c8e358a9e"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -5489,7 +5489,7 @@ dependencies = [
 [[package]]
 name = "sp-window-stream"
 version = "0.1.0"
-source = "git+https://github.com/JudahZF/superposition.git?rev=c32d4c40bc83378bb88325616f3f84b7b65446ee#c32d4c40bc83378bb88325616f3f84b7b65446ee"
+source = "git+https://github.com/JudahZF/superposition.git?rev=711c4a59bcccfcac0d117f173abecc7c8e358a9e#711c4a59bcccfcac0d117f173abecc7c8e358a9e"
 dependencies = [
  "thiserror 2.0.18",
  "zstd",
@@ -5498,7 +5498,7 @@ dependencies = [
 [[package]]
 name = "sp-wine"
 version = "0.1.0"
-source = "git+https://github.com/JudahZF/superposition.git?rev=c32d4c40bc83378bb88325616f3f84b7b65446ee#c32d4c40bc83378bb88325616f3f84b7b65446ee"
+source = "git+https://github.com/JudahZF/superposition.git?rev=711c4a59bcccfcac0d117f173abecc7c8e358a9e#711c4a59bcccfcac0d117f173abecc7c8e358a9e"
 dependencies = [
  "thiserror 2.0.18",
 ]
