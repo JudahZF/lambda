@@ -27,7 +27,7 @@ Only for development. The host starts the backend when both are true:
 
 - Tunnel product channel (`tunnel/spec/07-product-channel.md`),
   namespace **6** (`phonon`), as the proposal asks. The registry in 07
-  section 10.1 does not list it yet. The pinned Tunnel (revision 473102d)
+  section 10.1 does not list it yet. The pinned Tunnel (revision 780f85e)
   accepts it: a product port refuses only namespace 0, so the tests use the
   real simulated product channel of `tunnel-device`, not a fake.
 - Lane 0, one lane in each direction between the controller's
