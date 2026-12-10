@@ -20,6 +20,13 @@
 //! segment's bank (`ControlOperation::Rechain`). Workers start last to
 //! first, so a worker links onward before anything links to it.
 //!
+//! Racks that wait for their workers start together
+//! ([`Supervisor::start_racks`]): the supervisor starts their worker
+//! processes, then a thread of each rack waits for its workers and
+//! configures them, so the workers of different racks load their plug-ins
+//! at the same time. A rack that closes ends its workers and does not wait
+//! for them ([`Supervisor::retire`]).
+//!
 //! # Replacement
 //!
 //! A miss or a fault closes the lane's gate, and the lane asks for a quiet
@@ -63,6 +70,10 @@
 //! knows every value that a scene stores. Every [`FEEDBACK_POLL`] it reads
 //! the bank's parameter feedback, the values that the plug-in changed
 //! itself ([`super::live`]); a window edit goes to the control thread.
+//!
+//! Some plug-ins show a written value (in the value and the text that they
+//! report) only after they played it. So a written parameter is read once
+//! more after the plug-in played two more blocks ([`live::settled`]).
 //!
 //! # Editors
 //!
@@ -112,7 +123,8 @@ use sp_shared_memory_os::{
 use sp_supervisor::{DisplayEnvironment, discover_windows_vst3_bundles};
 use sp_supervisor::{
     HelperKind, HelperLaunch, HelperStatus, PersistentQuarantine, PluginCatalog, PluginFailureKind,
-    ProcessSupervisor, Scanner, WorkerControlLaunch, WorkerControlSession, discover_vst3_bundles,
+    ProcessSupervisor, Scanner, WorkerControlLaunch, WorkerControlSession, WorkerPipes,
+    discover_vst3_bundles,
 };
 #[cfg(target_os = "linux")]
 use sp_wine::WineEnvironment;
@@ -148,6 +160,10 @@ pub(super) const QUARANTINE_THRESHOLD: u32 = 3;
 /// The wait before a new start after a worker that did not start.
 const START_BACKOFF: Duration = Duration::from_secs(2);
 
+/// How long a worker whose control pipes closed may take to exit before the
+/// supervisor kills it. The supervisor does not wait for it meanwhile.
+const STOP_GRACE: Duration = Duration::from_secs(2);
+
 /// The most racks that run at one time (the control protocol's rack index).
 const WIRE_RACKS: u8 = 64;
 
@@ -155,14 +171,13 @@ const WIRE_RACKS: u8 = 64;
 /// its new latency.
 const LATENCY_CHANGED: u32 = 1 << 3;
 
-/// The most time that one pass spends on parameter metadata reads.
+/// The most time that one pass spends on parameter metadata reads. A read
+/// takes tens of microseconds, so a pass reads tens of parameters.
 const METADATA_BUDGET: Duration = Duration::from_millis(1);
 
 /// The most time that one pass spends on parameter metadata reads while an
-/// editor waits to open for them. One read takes about 1.2 ms (M4 Pro, a
-/// rack at 64 frames and 96 kHz): with [`METADATA_BUDGET`] a pass reads one
-/// parameter, so a plug-in with 1,000 parameters could open its editor only
-/// about 3.5 s after its worker starts; with this, about 1.3 s.
+/// editor waits to open for them: a plug-in whose reads are slow (each one
+/// calls into the plug-in) does not hold its editor for many passes.
 const OPEN_METADATA_BUDGET: Duration = Duration::from_millis(25);
 
 /// How often the supervisor reads the parameter feedback of a rack.
@@ -277,6 +292,10 @@ pub(super) struct Shared {
     /// Window edits that the control thread did not take, and the adopted
     /// values of started instances: the latest value of each parameter.
     pub(super) edits: BTreeMap<(FxId, PluginParamId), f32>,
+    /// The values of the control thread's last take. The engine commits
+    /// each one and sends it back as a write at once; that write is the
+    /// echo, and the control thread's handle drops it.
+    pub(super) taken: BTreeMap<(FxId, PluginParamId), f32>,
     /// States saved when a window closed, that the control thread did not
     /// take.
     pub(super) states: Vec<(FxId, Vec<u8>)>,
@@ -300,6 +319,7 @@ impl Default for Shared {
             live: HashMap::new(),
             mark: 0,
             edits: BTreeMap::new(),
+            taken: BTreeMap::new(),
             states: Vec::new(),
             #[cfg(unix)]
             owners: Vec::new(),
@@ -348,11 +368,15 @@ struct Plugin {
     entry: Option<Entry>,
     /// The restart requests of its worker slot already handled.
     restart: RestartCursor,
-    /// The feedback cursor and the echo filter of the running instance.
+    /// The feedback cursor of the running instance.
     feedback: Feedback,
     /// The parameters whose metadata to read next: all of them after a
     /// start, then each one whose value changed.
     stale: BTreeSet<PluginParamId>,
+    /// The written parameters whose metadata to read once more, after the
+    /// plug-in played the value: each with the bank's block count at the
+    /// first feedback poll after the write (`None` before that poll).
+    settle: BTreeMap<PluginParamId, Option<u64>>,
     /// The metadata read from the running instance, with the value.
     read: BTreeMap<PluginParamId, (PluginParam, f32)>,
     /// The reads that the worker refused.
@@ -408,13 +432,18 @@ impl Plugin {
     }
 
     /// A new worker runs the plug-in: its window is closed, and every
-    /// parameter is read again. A slot that is off gets every value when it
-    /// comes on.
+    /// parameter is read again. A slot that is on got every value (they are
+    /// read once more when the plug-in played them); a slot that is off
+    /// gets them when it comes on.
     fn fresh(&mut self) {
         self.feedback = Feedback::default();
         self.stale = (self.entry.iter())
             .flat_map(|entry| entry.params.iter().map(|param| param.id))
             .collect();
+        self.settle.clear();
+        if !self.off {
+            self.settle.extend(self.values.keys().map(|id| (*id, None)));
+        }
         self.read.clear();
         self.failed = FailedReads::default();
         self.complete = false;
@@ -471,9 +500,128 @@ struct Segment {
 }
 
 impl Segment {
+    /// A segment with no worker yet, on its first bank.
+    fn new(slots: Range<usize>, platform: PluginPlatform, banks: [SharedMemoryRegion; 2]) -> Self {
+        Self {
+            slots,
+            platform,
+            banks,
+            active: 0,
+            session: None,
+            failures_seen: [0; 2],
+            request: None,
+            blameless: false,
+        }
+    }
+
     fn bank_name(&self) -> String {
         self.banks[self.active].name().to_owned()
     }
+}
+
+/// Kills a worker and reaps it at once. `ProcessSupervisor::stop` alone
+/// first gives the child its shutdown timeout (100 ms) to exit; a worker
+/// that nobody asked to stop (one that hangs, or that failed its start)
+/// only spends that time, and its rack waits that long for the new worker.
+/// After `request_stop` (a kill), `stop` only reaps.
+fn kill(processes: &mut ProcessSupervisor, process: u64) {
+    let _ = processes.request_stop(process);
+    let _ = processes.stop(process);
+}
+
+/// How many racks start at the same time: half of the CPUs, at least one
+/// and at most 8. Workers that load plug-ins take CPU time from the racks
+/// that already play, so a show with more racks starts in batches.
+fn start_batch() -> usize {
+    std::thread::available_parallelism().map_or(1, |cpus| (cpus.get() / 2).clamp(1, 8))
+}
+
+/// The slots and the platform of one segment of a rack that starts.
+type Plan = (Range<usize>, PluginPlatform);
+
+/// A worker process that started and has not answered yet.
+struct Spawned {
+    process: u64,
+    pipes: WorkerPipes,
+    launch: WorkerControlLaunch,
+}
+
+/// A segment of a rack that starts, with its worker process.
+struct Starting {
+    segment: Segment,
+    spawned: Spawned,
+}
+
+/// What [`attach_rack`] made of a rack's worker processes.
+struct Attached {
+    /// The segments, last to first. After a failure, some have no session.
+    segments: Vec<Segment>,
+    /// Every worker process of the rack, to stop after a failure.
+    processes: Vec<u64>,
+    result: Result<(), String>,
+}
+
+/// Waits for each worker of a rack that starts, last to first, configures
+/// it and links it to the segment after it, so a worker links onward before
+/// anything links to it. It needs no supervisor state, so each rack has its
+/// own thread ([`Supervisor::start_racks`]).
+fn attach_rack(starting: Vec<Starting>, plugins: &[Plugin], cores: &[usize]) -> Attached {
+    let processes = (starting.iter())
+        .map(|starting| starting.spawned.process)
+        .collect();
+    let mut segments: Vec<Segment> = Vec::with_capacity(starting.len());
+    let mut result = Ok(());
+    for Starting {
+        mut segment,
+        spawned,
+    } in starting
+    {
+        if result.is_ok() {
+            let next = (segments.last())
+                .map(|next| (next.bank_name(), next.slots.start - segment.slots.start));
+            match attach(spawned, &plugins[segment.slots.clone()], next, cores) {
+                Ok(session) => segment.session = Some(session),
+                Err(error) => result = Err(error),
+            }
+        }
+        segments.push(segment);
+    }
+    Attached {
+        segments,
+        processes,
+        result,
+    }
+}
+
+/// Waits for a worker that started, pins it to the plug-in cores, loads its
+/// plug-ins with their states and values, and links it to `next` (the next
+/// segment's bank and its first slot, counted from this segment's first).
+/// After an error the caller stops the process.
+fn attach(
+    spawned: Spawned,
+    plugins: &[Plugin],
+    next: Option<(String, usize)>,
+    cores: &[usize],
+) -> Result<WorkerControlSession, String> {
+    let Spawned {
+        process,
+        pipes,
+        launch,
+    } = spawned;
+    let mut session = WorkerControlSession::attach(process, pipes, &launch)
+        .map_err(|error| format!("the worker did not start: {error}"))?;
+    #[cfg(target_os = "linux")]
+    pin(process, cores);
+    configure(&mut session, plugins)?;
+    if let Some((name, first_slot)) = next {
+        rechain(&mut session, &name, first_slot)?;
+    }
+    // Activation may start more worker threads.
+    #[cfg(target_os = "linux")]
+    pin(process, cores);
+    #[cfg(not(target_os = "linux"))]
+    let _ = cores;
+    Ok(session)
 }
 
 /// A running rack.
@@ -522,6 +670,11 @@ pub(super) struct Supervisor {
     #[cfg(target_os = "linux")]
     prepared: bool,
     racks: Vec<Rack>,
+    /// The workers of closed racks that have not exited yet, each with the
+    /// time at which the supervisor kills it.
+    retiring: Vec<(u64, Instant)>,
+    /// How many racks start at the same time ([`start_batch`]).
+    start_batch: usize,
     /// Bank generations, shared with the control thread, which makes the
     /// first segment's banks.
     generations: Arc<AtomicU64>,
@@ -627,6 +780,8 @@ impl Supervisor {
             #[cfg(target_os = "linux")]
             prepared: false,
             racks: Vec::new(),
+            retiring: Vec::new(),
+            start_batch: start_batch(),
             generations,
             next_worker: 1,
             #[cfg(target_os = "linux")]
@@ -662,6 +817,12 @@ impl Supervisor {
         }
         for rack in std::mem::take(&mut self.racks) {
             self.stop_rack(rack);
+        }
+        // No worker outlives the supervisor: each gets its time to exit.
+        while !self.retiring.is_empty() {
+            let _ = self.processes.reap();
+            self.retire(Instant::now());
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -871,6 +1032,7 @@ impl Supervisor {
     fn service(&mut self) {
         let _ = self.processes.reap();
         let now = Instant::now();
+        self.retire(now);
         // An editor that the stream cannot picture shows on the engine's
         // screen, as without a stream.
         #[cfg(unix)]
@@ -890,6 +1052,7 @@ impl Supervisor {
         #[cfg(target_os = "linux")]
         self.service_vm(now);
         let mut racks = std::mem::take(&mut self.racks);
+        self.start_racks(&mut racks, now);
         for rack in &mut racks {
             self.service_rack(rack, now);
         }
@@ -923,13 +1086,8 @@ impl Supervisor {
         {
             return;
         }
+        // A rack without workers waits for `start_racks`.
         if rack.segments.is_empty() {
-            if rack.retry.is_none_or(|retry| now >= retry)
-                && let Err(error) = self.start_rack(rack)
-            {
-                self.note(format!("rack {}: {error}", rack.id));
-                rack.retry = Some(now + START_BACKOFF);
-            }
             return;
         }
         if rack.vm.is_none()
@@ -1043,7 +1201,7 @@ impl Supervisor {
                     if is_vm {
                         stop_vm = true;
                     } else {
-                        let _ = self.processes.stop(session.process_id());
+                        kill(&mut self.processes, session.process_id());
                     }
                     segment.session = None;
                     if position == 0 {
@@ -1165,7 +1323,7 @@ impl Supervisor {
                         ));
                         segment.blameless = true;
                         if rack.vm.is_none() {
-                            let _ = self.processes.stop(session.process_id());
+                            kill(&mut self.processes, session.process_id());
                         }
                         // A later worker's link failure replaces it.
                         if position == 0 {
@@ -1235,8 +1393,113 @@ impl Supervisor {
         self.generations.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Starts every segment of a new rack, last to first, and links them.
-    fn start_rack(&mut self, rack: &mut Rack) -> Result<(), String> {
+    /// Starts the racks that wait for their workers, at most
+    /// [`Self::start_batch`] in one pass; the others start in the next passes.
+    /// First it starts the worker processes of the batch. Then it
+    /// configures each rack's workers on a thread of that rack, so the
+    /// workers of different racks load their plug-ins at the same time: a
+    /// batch starts in about the time of its slowest rack, not in the sum.
+    /// A VM rack starts through the agent, alone.
+    fn start_racks(&mut self, racks: &mut [Rack], now: Instant) {
+        let batch = self.start_batch;
+        let mut starting: Vec<(usize, Vec<Starting>)> = Vec::new();
+        for (index, rack) in racks.iter_mut().enumerate() {
+            if rack.given_up
+                || !rack.segments.is_empty()
+                || rack.retry.is_some_and(|retry| now < retry)
+            {
+                continue;
+            }
+            if starting.len() == batch {
+                break;
+            }
+            #[cfg(target_os = "linux")]
+            if rack.vm.is_some() {
+                // A VM rack waits for a program that an install runs in the VM
+                // (decision 14.3), and for a VM that is not ready.
+                if (self.vm.as_ref()).is_some_and(|vm| vm.running == 0 && vm.ready(now))
+                    && let Err(error) = self.start_vm_rack(rack)
+                {
+                    self.note(format!("rack {}: {error}", rack.id));
+                    rack.retry = Some(now + START_BACKOFF);
+                }
+                continue;
+            }
+            match self.spawn_rack(rack) {
+                Ok(segments) => starting.push((index, segments)),
+                Err(error) => {
+                    self.note(format!("rack {}: {error}", rack.id));
+                    rack.retry = Some(now + START_BACKOFF);
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        let cores: &[usize] = &self.config.cores;
+        #[cfg(not(target_os = "linux"))]
+        let cores: &[usize] = &[];
+        let shared: &[Rack] = racks;
+        let attached: Vec<(usize, Attached)> = match <[_; 1]>::try_from(starting) {
+            // One rack needs no thread.
+            Ok([(index, segments)]) => {
+                vec![(index, attach_rack(segments, &shared[index].plugins, cores))]
+            }
+            Err(starting) => std::thread::scope(|scope| {
+                let threads: Vec<_> = (starting.into_iter())
+                    .map(|(index, segments)| {
+                        let plugins = &shared[index].plugins;
+                        let processes: Vec<u64> = (segments.iter())
+                            .map(|starting| starting.spawned.process)
+                            .collect();
+                        let thread = scope.spawn(move || attach_rack(segments, plugins, cores));
+                        (index, processes, thread)
+                    })
+                    .collect();
+                (threads.into_iter())
+                    .map(|(index, processes, thread)| {
+                        // A thread that panicked took the rack's banks with it.
+                        let attached = thread.join().unwrap_or_else(|_| Attached {
+                            segments: Vec::new(),
+                            processes,
+                            result: Err("the start of its workers failed".to_owned()),
+                        });
+                        (index, attached)
+                    })
+                    .collect()
+            }),
+        };
+        for (index, attached) in attached {
+            let rack = &mut racks[index];
+            match attached.result {
+                Ok(()) => self.install(rack, attached.segments),
+                Err(error) => {
+                    for process in attached.processes {
+                        kill(&mut self.processes, process);
+                    }
+                    // The next try uses the first segment's banks again.
+                    rack.first_banks = (attached.segments.into_iter())
+                        .find(|segment| segment.slots.start == 0)
+                        .map(|segment| segment.banks);
+                    self.note(format!("rack {}: {error}", rack.id));
+                    rack.retry = Some(now + START_BACKOFF);
+                    if rack.first_banks.is_none() {
+                        // The lane's banks went with a thread that panicked:
+                        // no worker can serve this lane. The rack stays in
+                        // its fallback until it is opened again.
+                        rack.given_up = true;
+                        rack.shared.unserved.store(true, Ordering::Release);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Finds the rack's plug-ins in the catalogue, splits the rack into
+    /// segments (runs of one platform) and takes its first banks. The
+    /// workers start with the slots that the engine wants now.
+    fn plan_rack(
+        &mut self,
+        rack: &mut Rack,
+    ) -> Result<(Vec<Plan>, [SharedMemoryRegion; 2]), String> {
         #[cfg(target_os = "linux")]
         let entries = match (&self.vm, &rack.vm) {
             (Some(vm), Some(_)) => vm.entries().to_vec(),
@@ -1258,7 +1521,7 @@ impl Supervisor {
                 "waiting for the plug-in scan".to_owned()
             });
         }
-        let mut plans: Vec<(Range<usize>, PluginPlatform)> = Vec::new();
+        let mut plans: Vec<Plan> = Vec::new();
         for (index, plugin) in rack.plugins.iter().enumerate() {
             match plans.last_mut() {
                 Some((slots, platform)) if *platform == plugin.reference.platform => {
@@ -1270,12 +1533,19 @@ impl Supervisor {
         let Some(first_banks) = rack.first_banks.take() else {
             return Err("the rack has no banks".to_owned());
         };
-        // The workers start with the slots that the engine wants now.
         rack.applied = rack.shared.wanted.load(Ordering::Acquire);
         for (index, plugin) in rack.plugins.iter_mut().enumerate() {
             plugin.off = rack.applied & (1 << index) != 0;
         }
-        let mut segments: Vec<Segment> = Vec::with_capacity(plans.len());
+        Ok((plans, first_banks))
+    }
+
+    /// Makes the banks of every segment of a new rack and starts its worker
+    /// processes, last to first. No worker has answered yet
+    /// ([`attach_rack`]).
+    fn spawn_rack(&mut self, rack: &mut Rack) -> Result<Vec<Starting>, String> {
+        let (plans, first_banks) = self.plan_rack(rack)?;
+        let mut starting: Vec<Starting> = Vec::with_capacity(plans.len());
         let mut first_banks = Some(first_banks);
         for (position, (slots, platform)) in plans.into_iter().enumerate().rev() {
             let banks = if position == 0 {
@@ -1287,38 +1557,57 @@ impl Supervisor {
                     .and_then(|a| Ok([a, SharedMemoryRegion::create(second)?]))
                     .ok()
             };
-            let Some(banks) = banks else {
-                self.stop_segments(segments);
-                rack.first_banks = first_banks;
-                return Err("cannot create a rack bank".to_owned());
-            };
-            let mut segment = Segment {
-                slots,
-                platform,
-                banks,
-                active: 0,
-                session: None,
-                failures_seen: [0; 2],
-                request: None,
-                blameless: false,
-            };
-            let next = segments
-                .last()
-                .map(|next: &Segment| (next.bank_name(), next.slots.start));
-            match self.launch(rack, &segment, 0, next) {
-                Ok(session) => segment.session = Some(session),
-                Err(error) => {
-                    self.stop_segments(segments);
-                    if position == 0 {
-                        rack.first_banks = Some(segment.banks);
-                    } else {
-                        rack.first_banks = first_banks;
+            let spawned = banks
+                .ok_or_else(|| "cannot create a rack bank".to_owned())
+                .and_then(|banks| {
+                    let segment = Segment::new(slots, platform, banks);
+                    match self.spawn(rack, &segment, 0) {
+                        Ok(spawned) => Ok(Starting { segment, spawned }),
+                        Err(error) => {
+                            if position == 0 {
+                                first_banks = Some(segment.banks);
+                            }
+                            Err(error)
+                        }
                     }
+                });
+            match spawned {
+                Ok(spawned) => starting.push(spawned),
+                Err(error) => {
+                    for Starting { spawned, .. } in starting {
+                        kill(&mut self.processes, spawned.process);
+                    }
+                    rack.first_banks = first_banks;
                     return Err(error);
                 }
             }
-            segments.push(segment);
         }
+        Ok(starting)
+    }
+
+    /// Starts the one worker of a VM rack through the agent.
+    #[cfg(target_os = "linux")]
+    fn start_vm_rack(&mut self, rack: &mut Rack) -> Result<(), String> {
+        let (mut plans, banks) = self.plan_rack(rack)?;
+        let (Some((slots, platform)), true) = (plans.pop(), plans.is_empty()) else {
+            rack.first_banks = Some(banks);
+            return Err("a VM rack has one segment".to_owned());
+        };
+        let mut segment = Segment::new(slots, platform, banks);
+        match self.launch(rack, &segment, 0, None) {
+            Ok(session) => segment.session = Some(session),
+            Err(error) => {
+                rack.first_banks = Some(segment.banks);
+                return Err(error);
+            }
+        }
+        self.install(rack, vec![segment]);
+        Ok(())
+    }
+
+    /// Gives a new rack its running segments, last to first as they
+    /// started, and tells the lane that it has a worker.
+    fn install(&mut self, rack: &mut Rack, mut segments: Vec<Segment>) {
         segments.reverse();
         rack.segments = segments;
         rack.shared.exited.store(false, Ordering::Release);
@@ -1330,15 +1619,34 @@ impl Supervisor {
         {
             self.owners_changed = true;
         }
-        Ok(())
     }
 
+    /// Stops the workers of `segments`: it closes their control pipes, and
+    /// a worker ends itself when its pipes close. It does not wait for
+    /// them, also not for one that hangs: [`Self::retire`] sees them exit,
+    /// or kills them after [`STOP_GRACE`].
     fn stop_segments(&mut self, segments: Vec<Segment>) {
         for segment in segments {
             if let Some(session) = segment.session {
-                let _ = session.shutdown(&mut self.processes);
+                (self.retiring).push((session.process_id(), Instant::now() + STOP_GRACE));
             }
         }
+    }
+
+    /// Forgets the stopping workers that exited (`reap` saw them) and kills
+    /// those that are still there at their limit.
+    fn retire(&mut self, now: Instant) {
+        let processes = &mut self.processes;
+        self.retiring.retain(|&(process, limit)| {
+            if processes.is_reaped(process) {
+                return false;
+            }
+            if now < limit {
+                return true;
+            }
+            kill(processes, process);
+            false
+        });
     }
 
     fn stop_rack(&mut self, rack: Rack) {
@@ -1361,7 +1669,7 @@ impl Supervisor {
                 #[cfg(target_os = "linux")]
                 self.stop_vm_worker(rack)?;
             } else {
-                let _ = self.processes.stop(session.process_id());
+                kill(&mut self.processes, session.process_id());
             }
         }
         rack.segments[0].request = None;
@@ -1404,7 +1712,7 @@ impl Supervisor {
             .map(WorkerControlSession::process_id);
         let exited = pid.is_some_and(|pid| self.processes.status(pid) == HelperStatus::Failed);
         if let Some(session) = rack.segments[index].session.take() {
-            let _ = self.processes.stop(session.process_id());
+            kill(&mut self.processes, session.process_id());
         }
         rack.segments[index].request = None;
         self.record_failure(rack, index, exited);
@@ -1501,20 +1809,52 @@ impl Supervisor {
         next: Option<(String, usize)>,
     ) -> Result<WorkerControlSession, String> {
         let plugins = &rack.plugins[segment.slots.clone()];
-        let entries: Vec<&Entry> = plugins
-            .iter()
-            .filter_map(|plugin| plugin.entry.as_ref())
-            .collect();
-        let [first, ..] = entries.as_slice() else {
-            return Err("a segment without plug-ins".to_owned());
-        };
-        if let Some(quarantine) = self.scanner.as_ref().and_then(Scanner::quarantine) {
-            for entry in &entries {
-                quarantine
-                    .ensure_launch_permitted(&entry.fingerprint)
-                    .map_err(|error| format!("{} is quarantined: {error}", entry.plugin.name))?;
-            }
+        #[cfg(target_os = "linux")]
+        if let Some(VmRack { port, .. }) = rack.vm {
+            self.permitted(plugins)?;
+            let (arguments, target) = self.worker(rack, segment, bank, plugins)?;
+            let vm = self.vm.as_mut().ok_or("the host has no VM")?;
+            let mut session = vm.launch(port, &arguments, target)?;
+            configure(&mut session, plugins)?;
+            return Ok(session);
         }
+        let spawned = self.spawn(rack, segment, bank)?;
+        let process = spawned.process;
+        #[cfg(target_os = "linux")]
+        let cores: &[usize] = &self.config.cores;
+        #[cfg(not(target_os = "linux"))]
+        let cores: &[usize] = &[];
+        let next = next.map(|(name, start)| (name, start - segment.slots.start));
+        attach(spawned, plugins, next, cores).inspect_err(|_| {
+            kill(&mut self.processes, process);
+        })
+    }
+
+    /// Refuses a segment with a quarantined plug-in.
+    fn permitted(&self, plugins: &[Plugin]) -> Result<(), String> {
+        let Some(quarantine) = self.scanner.as_ref().and_then(Scanner::quarantine) else {
+            return Ok(());
+        };
+        for entry in plugins.iter().filter_map(|plugin| plugin.entry.as_ref()) {
+            quarantine
+                .ensure_launch_permitted(&entry.fingerprint)
+                .map_err(|error| format!("{} is quarantined: {error}", entry.plugin.name))?;
+        }
+        Ok(())
+    }
+
+    /// The arguments and the control target of a new worker of `segment` on
+    /// bank `bank`. The worker loads the segment's first plug-in at its
+    /// start.
+    fn worker(
+        &mut self,
+        rack: &Rack,
+        segment: &Segment,
+        bank: usize,
+        plugins: &[Plugin],
+    ) -> Result<(Vec<String>, ControlTarget), String> {
+        let first = (plugins.first().and_then(|plugin| plugin.entry.as_ref()))
+            .ok_or("a segment without plug-ins")?;
         let generation = segment.banks[bank].generation();
         let wire = |error: sp_protocol::control::ControlProtocolError| error.to_string();
         let target = ControlTarget::new(
@@ -1531,13 +1871,15 @@ impl Supervisor {
             &first.bundle_argument(),
             &first.plugin.class_id,
         );
-        #[cfg(target_os = "linux")]
-        if let Some(VmRack { port, .. }) = rack.vm {
-            let vm = self.vm.as_mut().ok_or("the host has no VM")?;
-            let mut session = vm.launch(port, &arguments, target)?;
-            configure(&mut session, plugins)?;
-            return Ok(session);
-        }
+        Ok((arguments, target))
+    }
+
+    /// Starts the worker process of `segment` on bank `bank`, on this
+    /// system or under Wine. It does not wait for the worker ([`attach`]).
+    fn spawn(&mut self, rack: &Rack, segment: &Segment, bank: usize) -> Result<Spawned, String> {
+        let plugins = &rack.plugins[segment.slots.clone()];
+        self.permitted(plugins)?;
+        let (arguments, target) = self.worker(rack, segment, bank, plugins)?;
         let launch = match segment.platform {
             PluginPlatform::Native => HelperLaunch::native(
                 HelperKind::PluginWorker,
@@ -1564,33 +1906,19 @@ impl Supervisor {
             #[cfg(not(target_os = "linux"))]
             PluginPlatform::Windows => return Err("Windows plug-ins run on Linux only".to_owned()),
         };
-        let mut session = WorkerControlSession::launch(
-            &mut self.processes,
-            &WorkerControlLaunch {
-                launch,
-                target,
-                timeout: CONTROL_TIMEOUT,
-            },
-        )
-        .map_err(|error| format!("the worker did not start: {error}"))?;
-        #[cfg(target_os = "linux")]
-        pin(session.process_id(), &self.config.cores);
-        let configured = configure(&mut session, plugins).and_then(|()| match next {
-            Some((name, start)) => rechain(&mut session, &name, start - segment.slots.start),
-            None => Ok(()),
-        });
-        match configured {
-            Ok(()) => {
-                // Activation may start more worker threads.
-                #[cfg(target_os = "linux")]
-                pin(session.process_id(), &self.config.cores);
-                Ok(session)
-            }
-            Err(error) => {
-                let _ = self.processes.stop(session.process_id());
-                Err(error)
-            }
-        }
+        let launch = WorkerControlLaunch {
+            launch,
+            target,
+            timeout: CONTROL_TIMEOUT,
+        };
+        let (process, pipes) = (self.processes)
+            .launch_with_pipes(&launch.launch)
+            .map_err(|error| format!("the worker did not start: {error}"))?;
+        Ok(Spawned {
+            process,
+            pipes,
+            launch,
+        })
     }
 
     /// The rack, segment and local slot of `fx`.
@@ -1612,9 +1940,9 @@ impl Supervisor {
         Some((rack, segment, local))
     }
 
-    /// Writes a committed value, unless it is the echo of a window edit,
-    /// which the plug-in has already. A busy pipe keeps it for later.
+    /// Writes a committed value. A busy pipe keeps it for later.
     fn set_value(&mut self, fx: FxId, param: PluginParamId, value: f32) {
+        let shared = Arc::clone(&self.shared);
         let Some((rack, segment, local)) = self.find(fx) else {
             return;
         };
@@ -1624,9 +1952,11 @@ impl Supervisor {
             .position(|plugin| plugin.fx == fx)
             .unwrap_or(0);
         let plugin = &mut rack.plugins[index];
-        if plugin.feedback.echo(param, value) {
-            return;
-        }
+        // This value is newer than news of the parameter that came after
+        // the control thread sent it (the handle removed the news before
+        // that). The engine would commit that news after this value, and
+        // the show and the plug-in would differ.
+        lock(&shared).edits.remove(&(fx, param));
         plugin.values.insert(param, value);
         plugin.stale.insert(param);
         let Some(segment) = rack.segments.get_mut(segment) else {
@@ -1636,6 +1966,7 @@ impl Supervisor {
             plugin.unsent.insert(param);
             return;
         }
+        plugin.settle.insert(param, None);
         let note = (segment.session.as_mut())
             .and_then(|session| write_value(session, local, param, value).err());
         if let Some(error) = note {
@@ -1826,8 +2157,8 @@ pub(super) fn request(
         Ok(())
     } else {
         Err(format!(
-            "the worker refused {operation:?}: {:?}",
-            response.status()
+            "the worker refused {operation:?}: {}",
+            refusal(&response)
         ))
     }
 }
@@ -2089,6 +2420,7 @@ fn rack_plugins(spec: &RackSpec) -> Vec<Plugin> {
                 restart: RestartCursor::default(),
                 feedback: Feedback::default(),
                 stale: BTreeSet::new(),
+                settle: BTreeMap::new(),
                 read: BTreeMap::new(),
                 failed: FailedReads::default(),
                 complete: false,
@@ -2232,6 +2564,7 @@ fn switch_on(
             write_value(session, index, *param, *value)?;
         }
     }
+    plugin.settle.extend(values.iter().map(|id| (*id, None)));
     plugin.stale.extend(values);
     Ok(())
 }
@@ -2398,7 +2731,8 @@ fn publish(shared: &Mutex<Shared>, plugins: &[Plugin]) {
 
 /// Reads the parameter feedback of a rack every [`FEEDBACK_POLL`]: a value
 /// that a plug-in changed needs a new display text, and a window edit goes
-/// to the control thread.
+/// to the control thread. A written parameter is read again when the
+/// plug-in played it ([`live::settled`]).
 fn follow_feedback(shared: &Mutex<Shared>, rack: &mut Rack, now: Instant) {
     if now < rack.feedback_poll {
         return;
@@ -2414,6 +2748,10 @@ fn follow_feedback(shared: &Mutex<Shared>, rack: &mut Rack, now: Instant) {
         for index in segment.slots.clone() {
             let local = index - segment.slots.start;
             let plugin = &mut rack.plugins[index];
+            if !plugin.settle.is_empty() {
+                let blocks = bank.header.next_request_sequence.load(Ordering::Acquire);
+                (plugin.stale).extend(live::settled(&mut plugin.settle, blocks));
+            }
             let Some(snapshot) = bank.feedback.snapshot_changed(
                 local,
                 plugin.feedback.epoch,
@@ -2432,16 +2770,12 @@ fn follow_feedback(shared: &Mutex<Shared>, rack: &mut Rack, now: Instant) {
                 continue;
             }
             let Plugin {
-                fx,
-                feedback,
-                values,
-                read,
-                ..
+                fx, values, read, ..
             } = plugin;
             let visible =
                 |id| (read.get(&id)).is_some_and(|(param, _)| !param.read_only && !param.hidden);
             let known = |id| read.get(&id).map(|(_, value)| *value);
-            for (param, value) in feedback.window_edits(&changed, visible, values, known) {
+            for (param, value) in Feedback::window_edits(&changed, visible, values, known) {
                 edits.push(((*fx, param), value));
             }
         }
@@ -2552,7 +2886,7 @@ fn read_metadata(shared: &Mutex<Shared>, rack: &mut Rack, deadline: Instant) {
                 plugin.complete = true;
                 // Also an empty list: a new worker read what an old one could not.
                 unread.push((plugin.fx, plugin.failed.unread()));
-                let values = plugin.feedback.adopt(&plugin.read, &mut plugin.values);
+                let values = Feedback::adopt(&plugin.read, &mut plugin.values);
                 adopted.extend(
                     values
                         .into_iter()
@@ -2678,6 +3012,7 @@ fn flush(session: &mut WorkerControlSession, plugins: &mut [Plugin]) -> Result<(
         for param in std::mem::take(&mut plugin.unsent) {
             if let Some(value) = plugin.values.get(&param) {
                 write_value(session, index, param, *value)?;
+                plugin.settle.insert(param, None);
             }
         }
     }
@@ -2718,7 +3053,75 @@ pub fn helper_dir() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    use lambda_engine::plan::BlockFrames;
+    use lambda_engine::rack::{RackRuntime, RuntimeKind};
+    use lambda_model::{ChannelId, FxInstance, PluginRef, SampleRate, StripRef, Width};
+
     use super::*;
+
+    /// News of a parameter can come after the control thread sent a
+    /// committed value of it and before this thread writes that value. The
+    /// engine would commit the news after the value, and the plug-in would
+    /// play a value that the show does not hold. The write removes it.
+    #[test]
+    fn a_committed_value_removes_the_news_that_it_replaces() {
+        let dir = std::env::temp_dir().join(format!("lambda-news-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let mut supervisor = Supervisor::new(
+            SupervisorConfig {
+                helpers: dir.clone(),
+                folders: Some(Vec::new()),
+                dir: dir.clone(),
+                #[cfg(target_os = "linux")]
+                cores: Vec::new(),
+                #[cfg(target_os = "linux")]
+                vm: None,
+                window_cap: None,
+            },
+            Arc::clone(&shared),
+            Arc::new(AtomicU64::new(1)),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            None,
+        );
+        let fx = FxId::generate();
+        let plugin = PluginRef {
+            class_id: "0123456789ABCDEF0123456789ABCDEF".into(),
+            name: "Gain".into(),
+            ..PluginRef::default()
+        };
+        supervisor.open(OpenRack {
+            id: 1,
+            spec: RackSpec {
+                strip: StripRef::Channel(ChannelId::generate()),
+                width: Width::Mono,
+                rate: SampleRate::try_from(48_000).unwrap(),
+                block: BlockFrames::new(64).unwrap(),
+                window: Duration::from_millis(1),
+                plugins: vec![FxInstance::plugin(fx, Width::Mono, plugin)],
+                runtime: RackRuntime {
+                    kind: RuntimeKind::Linux,
+                    epoch: 0,
+                },
+            },
+            banks: [
+                SharedMemoryRegion::create(1).unwrap(),
+                SharedMemoryRegion::create(2).unwrap(),
+            ],
+            recovery: Arc::new(RackRecoverySignal::new()),
+            shared: Arc::new(LaneShared::new(0)),
+        });
+        let (gain, other) = (PluginParamId(7), PluginParamId(8));
+        lock(&shared)
+            .edits
+            .extend([((fx, gain), 0.5), ((fx, other), 0.5)]);
+
+        supervisor.set_value(fx, gain, 0.25);
+
+        let news: Vec<_> = lock(&shared).edits.keys().copied().collect();
+        assert_eq!(news, [(fx, other)], "the news of another parameter stays");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     /// Finding K3: a refused read is tried again until [`READ_TRIES`]
     /// refusals, then the parameter is unread, so adoption does not end
@@ -2753,6 +3156,7 @@ mod tests {
             restart: RestartCursor::default(),
             feedback: Feedback::default(),
             stale: BTreeSet::new(),
+            settle: BTreeMap::new(),
             read: BTreeMap::new(),
             failed: FailedReads::default(),
             complete: true,

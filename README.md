@@ -313,6 +313,16 @@ LAMBDA_PLUGIN_HELPERS=$PWD/result-helpers/libexec/lambda \
     nix develop -c cargo run --release -p lambda-engine-bin -- serve
 ```
 
+To measure what an operator waits for when plug-ins load and change (the
+scan, the load of N racks, the live parameter list, value writes, a state
+save, the editor window), run the `plugin_control` example of
+`lambda-host` on a folder of plug-ins; its head comment has the options:
+
+```sh
+nix develop .#plugins -c cargo run --release -p lambda-host \
+    --example plugin_control -- $LAMBDA_TEST_VST3 --racks 8
+```
+
 To check plug-ins before a show, run `lambda-engine plugins check DIR` on
 the folder that holds them, with the engine's helpers
 (`LAMBDA_PLUGIN_HELPERS`, as for `serve`). It scans only `DIR` into a

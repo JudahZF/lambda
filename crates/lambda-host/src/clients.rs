@@ -37,6 +37,36 @@ pub enum Inbound {
     Detached(ClientId),
 }
 
+/// What the inbox's channel carries: a client event, or a wake-up of the
+/// control loop ([`Waker`]), which the inbox never returns.
+#[derive(Debug)]
+enum Envelope {
+    Event(Inbound),
+    Wake,
+}
+
+impl Envelope {
+    fn event(self) -> Option<Inbound> {
+        match self {
+            Self::Event(event) => Some(event),
+            Self::Wake => None,
+        }
+    }
+}
+
+/// Wakes the control loop from its idle wait ([`Inbox::wait`]), so work
+/// that another thread finished for it goes out at once, not at the next
+/// tick. A loop that has stopped ignores it.
+#[derive(Clone, Debug)]
+pub struct Waker(Sender<Envelope>);
+
+impl Waker {
+    /// Ends the control loop's idle wait now.
+    pub fn wake(&self) {
+        let _ = self.0.send(Envelope::Wake);
+    }
+}
+
 #[derive(Debug)]
 enum Queue {
     Unbounded(Sender<EngineMessage>),
@@ -77,7 +107,7 @@ impl Outbox {
 #[derive(Clone, Debug)]
 pub struct Hub {
     next: Arc<AtomicU64>,
-    inbound: Sender<Inbound>,
+    inbound: Sender<Envelope>,
     attach: Sender<(ClientId, Outbox)>,
     registry: Registry,
 }
@@ -89,6 +119,11 @@ impl Hub {
         if let Ok(mut registry) = self.registry.lock() {
             *registry = Arc::downgrade(state);
         }
+    }
+
+    /// A waker of the control loop that owns this hub's inbox.
+    pub fn waker(&self) -> Waker {
+        Waker(self.inbound.clone())
     }
 
     /// Attaches a new client. The control loop learns of it at its next
@@ -130,7 +165,7 @@ impl Hub {
 #[derive(Debug)]
 pub struct ClientHandle {
     id: ClientId,
-    inbound: Sender<Inbound>,
+    inbound: Sender<Envelope>,
     from_engine: Receiver<EngineMessage>,
     connected: Arc<AtomicBool>,
     wake: Arc<Notify>,
@@ -152,7 +187,7 @@ impl ClientHandle {
             return Err(Disconnected);
         }
         self.inbound
-            .send(Inbound::Message(self.id, message))
+            .send(Envelope::Event(Inbound::Message(self.id, message)))
             .map_err(|_| Disconnected)
     }
 
@@ -202,14 +237,14 @@ impl ClientHandle {
 
 impl Drop for ClientHandle {
     fn drop(&mut self) {
-        let _ = self.inbound.send(Inbound::Detached(self.id));
+        let _ = (self.inbound).send(Envelope::Event(Inbound::Detached(self.id)));
     }
 }
 
 /// The control loop's end of the hub.
 #[derive(Debug)]
 pub struct Inbox {
-    inbound: Receiver<Inbound>,
+    inbound: Receiver<Envelope>,
     attach: Receiver<(ClientId, Outbox)>,
     clients: HashMap<ClientId, Outbox>,
     detached: Vec<Inbound>,
@@ -254,7 +289,7 @@ impl Inbox {
     pub fn drain(&mut self) -> Vec<Inbound> {
         self.register();
         let mut events = std::mem::take(&mut self.detached);
-        events.extend(self.inbound.try_iter());
+        events.extend(self.inbound.try_iter().filter_map(Envelope::event));
         for event in &events {
             if let Inbound::Detached(id) = event {
                 self.clients.remove(id);
@@ -263,11 +298,11 @@ impl Inbox {
         events
     }
 
-    /// Waits up to `timeout` for one event, then takes every other waiting
-    /// event. Use it as the control loop's idle wait.
+    /// Waits up to `timeout` for one event or a wake-up, then takes every
+    /// other waiting event. Use it as the control loop's idle wait.
     pub fn wait(&mut self, timeout: Duration) -> Vec<Inbound> {
-        match self.inbound.recv_timeout(timeout) {
-            Ok(first) => {
+        match self.inbound.recv_timeout(timeout).map(Envelope::event) {
+            Ok(Some(first)) => {
                 self.register();
                 if let Inbound::Detached(id) = &first {
                     self.clients.remove(id);
@@ -276,7 +311,7 @@ impl Inbox {
                 events.extend(self.drain());
                 events
             }
-            Err(_) => self.drain(),
+            Ok(None) | Err(_) => self.drain(),
         }
     }
 
@@ -354,6 +389,17 @@ mod tests {
         ]);
         assert_eq!(stays.try_recv(), Ok(Some(message)));
     }
+
+    /// A wake-up ends the idle wait at once and is no event.
+    #[test]
+    fn a_wake_ends_the_wait_with_no_event() {
+        let (hub, mut inbox) = Inbox::new();
+        hub.waker().wake();
+        let start = std::time::Instant::now();
+        assert!(inbox.wait(Duration::from_secs(5)).is_empty());
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
     #[test]
     fn a_full_remote_queue_detaches_without_blocking_other_clients() {
         let (hub, mut inbox) = Inbox::new();

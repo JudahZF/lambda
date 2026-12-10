@@ -571,7 +571,20 @@ impl RackHost for Plugins {
         }
     }
 
+    /// Sends a committed value to the plug-in, unless it is the echo of
+    /// the last take: the engine commits each value of a take and sends it
+    /// back before it does anything else, and the plug-in has that value
+    /// already. Any other value is newer than the news of its parameter
+    /// that waits for the next take, so that news goes.
     fn set_value(&mut self, fx: FxId, param: PluginParamId, value: f32) {
+        {
+            let mut shared = lock(&self.shared);
+            let taken = shared.taken.remove(&(fx, param));
+            if taken.is_some_and(|taken| taken.to_bits() == value.to_bits()) {
+                return;
+            }
+            shared.edits.remove(&(fx, param));
+        }
         let _ = self.commands.send(Command::Value(fx, param, value));
     }
 
@@ -613,10 +626,16 @@ impl RackHost for Plugins {
         Some((live, shared.mark))
     }
 
+    /// The news, and the start of its echoes: `set_value` drops the write
+    /// that repeats a value of this take. A new take forgets the last one,
+    /// so a value that the engine did not send back (the show held it
+    /// already, or refused it) is not an echo later.
     fn take_news(&mut self) -> PluginNews {
         let mut shared = lock(&self.shared);
+        let values = std::mem::take(&mut shared.edits);
+        shared.taken.clone_from(&values);
         PluginNews {
-            values: (std::mem::take(&mut shared.edits).into_iter())
+            values: (values.into_iter())
                 .map(|((fx, param), value)| (fx, param, value))
                 .collect(),
             states: std::mem::take(&mut shared.states),
@@ -776,13 +795,10 @@ mod tests {
 
     use super::*;
 
-    /// Defect: the retry of a refused host-started recompile got the answers of the
-    /// first try, so it was refused again. The first try promotes, the retry holds, and
-    /// an operator's edit that leaves a rack "not admitted" asks for one more recompile.
-    #[test]
-    fn a_refused_recompile_runs_again_as_a_hold_and_a_waiting_promotion_asks_again() {
-        let (commands, _supervisor) = mpsc::channel();
-        let mut plugins = Plugins {
+    /// A handle with no supervisor thread, and the commands that it sends.
+    fn handle() -> (Plugins, mpsc::Receiver<Command>) {
+        let (commands, supervisor) = mpsc::channel();
+        let plugins = Plugins {
             commands,
             shared: Arc::default(),
             #[cfg(target_os = "linux")]
@@ -797,6 +813,93 @@ mod tests {
             #[cfg(unix)]
             stream: None,
         };
+        (plugins, supervisor)
+    }
+
+    /// The values that the handle sent to the supervisor.
+    fn sent(supervisor: &mpsc::Receiver<Command>) -> Vec<(PluginParamId, f32)> {
+        (supervisor.try_iter())
+            .filter_map(|command| match command {
+                Command::Value(_, param, value) => Some((param, value)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Spec (architecture 8.9, "Window edits"): the engine commits a window
+    /// edit and sends it back; that echo does not go to the plug-in, which
+    /// has the value. Only the echo: the same value later is the operator's
+    /// and goes out.
+    ///
+    /// Defect: the echo of an older edit went to the plug-in while a newer
+    /// edit of the same parameter waited, and removed it: the window jumped
+    /// back.
+    #[test]
+    fn the_echo_of_a_taken_edit_is_dropped_once_and_newer_news_stays() {
+        let (mut plugins, supervisor) = handle();
+        let (fx, gain) = (FxId::generate(), PluginParamId(7));
+        lock(&plugins.shared).edits.insert((fx, gain), 0.5);
+        assert_eq!(plugins.take_news().values, [(fx, gain, 0.5)]);
+        // The window moves on before the engine sends the first edit back.
+        lock(&plugins.shared).edits.insert((fx, gain), 0.75);
+
+        plugins.set_value(fx, gain, 0.5);
+        assert_eq!(sent(&supervisor), [], "the echo");
+        assert_eq!(plugins.take_news().values, [(fx, gain, 0.75)]);
+        plugins.set_value(fx, gain, 0.75);
+        assert_eq!(sent(&supervisor), [], "the echo of the newer edit");
+
+        plugins.set_value(fx, gain, 0.75);
+        assert_eq!(sent(&supervisor), [(gain, 0.75)], "the operator's value");
+    }
+
+    /// Defect: the parameters of a new instance were all read before the
+    /// operator's first value. The adopted value waited as news, the
+    /// operator's value went to the plug-in, and then the engine committed
+    /// the news and the old value came back. A committed value removes the
+    /// news of its parameter that waits for the next take.
+    #[test]
+    fn a_committed_value_removes_the_news_that_waits() {
+        let (mut plugins, supervisor) = handle();
+        let (fx, gain, other) = (FxId::generate(), PluginParamId(7), PluginParamId(8));
+        (lock(&plugins.shared).edits).extend([((fx, gain), 0.5), ((fx, other), 0.5)]);
+
+        plugins.set_value(fx, gain, 0.25);
+
+        assert_eq!(sent(&supervisor), [(gain, 0.25)]);
+        assert_eq!(plugins.take_news().values, [(fx, other, 0.5)]);
+    }
+
+    /// Defect: the filter kept a value until its echo came. The engine
+    /// sends no echo for news that the show holds already (or refuses), so
+    /// that value stayed and later dropped a real write of the operator.
+    /// A value of a take is an echo only until the next take, and a
+    /// different write to its parameter ends it.
+    #[test]
+    fn news_with_no_echo_does_not_drop_a_later_value() {
+        let (mut plugins, supervisor) = handle();
+        let (fx, gain, other) = (FxId::generate(), PluginParamId(7), PluginParamId(8));
+        (lock(&plugins.shared).edits).extend([((fx, gain), 0.5), ((fx, other), 0.5)]);
+        // The show holds both values: the engine sends nothing back.
+        assert_eq!(plugins.take_news().values.len(), 2);
+
+        // The operator moves the parameter away and back.
+        plugins.set_value(fx, gain, 0.25);
+        plugins.set_value(fx, gain, 0.5);
+        assert_eq!(sent(&supervisor), [(gain, 0.25), (gain, 0.5)]);
+
+        // The next take ends the echo time of the other value.
+        assert!(plugins.take_news().values.is_empty());
+        plugins.set_value(fx, other, 0.5);
+        assert_eq!(sent(&supervisor), [(other, 0.5)]);
+    }
+
+    /// Defect: the retry of a refused host-started recompile got the answers of the
+    /// first try, so it was refused again. The first try promotes, the retry holds, and
+    /// an operator's edit that leaves a rack "not admitted" asks for one more recompile.
+    #[test]
+    fn a_refused_recompile_runs_again_as_a_hold_and_a_waiting_promotion_asks_again() {
+        let (mut plugins, _supervisor) = handle();
         let waiting = [(
             RackKey {
                 strip: StripRef::Channel(ChannelId::generate()),

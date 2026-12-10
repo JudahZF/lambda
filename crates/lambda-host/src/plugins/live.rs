@@ -18,7 +18,11 @@
 //!   show knows the real value of each parameter that a scene can store,
 //!   and a recall, a ramp or an undo never starts from a guess.
 //! - **Echo.** The engine commits a window edit and sends it back
-//!   (`RackHost::set_value`). [`Feedback::echo`] says to drop that write.
+//!   (`RackHost::set_value`). The control thread's handle drops that write
+//!   ([`super::Plugins`], `set_value`): the plug-in has the value already.
+//! - **Settle.** Some plug-ins show a written value only after they
+//!   played it, so a written parameter is read once more after two blocks
+//!   ([`settled`]).
 //! - **Metadata.** [`param`] maps the worker's `ParameterMetadata`.
 
 use std::collections::BTreeMap;
@@ -33,7 +37,7 @@ const LIST: u32 = 1 << 3;
 const HIDDEN: u32 = 1 << 4;
 const BYPASS: u32 = 1 << 16;
 
-/// The feedback cursor of one plug-in instance and its echo filter.
+/// The feedback cursor of one plug-in instance.
 #[derive(Debug, Default)]
 pub(super) struct Feedback {
     /// The instance epoch and the revision of the last snapshot.
@@ -41,8 +45,6 @@ pub(super) struct Feedback {
     pub(super) revision: u64,
     /// The last value seen of each parameter in this epoch, as `f64` bits.
     seen: BTreeMap<u32, u64>,
-    /// Window edits that the engine sends back, as `f32` bits.
-    echo: BTreeMap<PluginParamId, u32>,
 }
 
 impl Feedback {
@@ -74,9 +76,8 @@ impl Feedback {
     /// The window edits among `changed`: parameters that `visible` knows
     /// as neither read-only nor hidden, whose value differs from the one in
     /// `values` (the show's), else from `known` (the live read). Each edit
-    /// goes into `values` and into the echo filter.
+    /// goes into `values`.
     pub(super) fn window_edits(
-        &mut self,
         changed: &[(PluginParamId, f64)],
         visible: impl Fn(PluginParamId) -> bool,
         values: &mut BTreeMap<PluginParamId, f32>,
@@ -90,7 +91,6 @@ impl Feedback {
             let before = values.get(&id).copied().or_else(|| known(id));
             if writable && before.is_some_and(|before| before.to_bits() != value.to_bits()) {
                 values.insert(id, value);
-                self.echo.insert(id, value.to_bits());
                 edits.push((id, value));
             }
         }
@@ -99,10 +99,8 @@ impl Feedback {
 
     /// The values of an instance whose parameters were all read (`read`),
     /// for its writable, visible parameters that `values` (the show's) does
-    /// not hold. Each goes into `values` and into the echo filter, as a
-    /// window edit does: the engine commits it and does not send it back.
+    /// not hold. Each goes into `values`, as a window edit does.
     pub(super) fn adopt(
-        &mut self,
         read: &BTreeMap<PluginParamId, (PluginParam, f32)>,
         values: &mut BTreeMap<PluginParamId, f32>,
     ) -> Vec<(PluginParamId, f32)> {
@@ -110,21 +108,35 @@ impl Feedback {
         for (id, (param, value)) in read {
             if !param.read_only && !param.hidden && !values.contains_key(id) {
                 values.insert(*id, *value);
-                self.echo.insert(*id, value.to_bits());
                 adopted.push((*id, *value));
             }
         }
         adopted
     }
+}
 
-    /// True if a write of `value` to `param` is the engine's echo of a
-    /// window edit, which the plug-in has already. Any write ends the echo
-    /// of that parameter.
-    pub(super) fn echo(&mut self, param: PluginParamId, value: f32) -> bool {
-        self.echo
-            .remove(&param)
-            .is_some_and(|bits| bits == value.to_bits())
-    }
+/// The written parameters to read again at this feedback poll, when the
+/// bank counts `blocks` blocks. A parameter gets the count of the first
+/// poll after its write (`None` before that poll), and is due after two
+/// more blocks: the first of them can be older than the write. A new write
+/// starts again.
+pub(super) fn settled(
+    settle: &mut BTreeMap<PluginParamId, Option<u64>>,
+    blocks: u64,
+) -> Vec<PluginParamId> {
+    let mut due = Vec::new();
+    settle.retain(|id, since| match *since {
+        Some(since) if blocks >= since + 2 => {
+            due.push(*id);
+            false
+        }
+        Some(_) => true,
+        None => {
+            *since = Some(blocks);
+            true
+        }
+    });
+    due
 }
 
 /// The parameter, its value and its display text, from the worker's
@@ -163,26 +175,35 @@ mod tests {
     }
 
     /// Spec: a value changed in the window is one edit; the snapshot that
-    /// repeats it later is not, and the engine's write of it back is
-    /// dropped once. Another write goes to the plug-in.
+    /// repeats it later is not.
     #[test]
-    fn a_window_edit_comes_once_and_does_not_echo() {
+    fn a_window_edit_comes_once() {
         let mut feedback = Feedback::default();
         let mut values = BTreeMap::from([(PluginParamId(1), 0.5_f32)]);
         let changed = feedback.accept(2, 1, &[(1, 0.75)]);
-        let edits = feedback.window_edits(&changed, visible, &mut values, |_| None);
+        let edits = Feedback::window_edits(&changed, visible, &mut values, |_| None);
         assert_eq!(edits, [(PluginParamId(1), 0.75)]);
         assert_eq!(values[&PluginParamId(1)].to_bits(), 0.75_f32.to_bits());
         let again = feedback.accept(2, 2, &[(1, 0.75), (2, 0.5)]);
         assert_eq!(again, [(PluginParamId(2), 0.5)]);
-        assert!(feedback.echo(PluginParamId(1), 0.75), "the echo is dropped");
-        assert!(!feedback.echo(PluginParamId(1), 0.75), "only once");
-        let changed = feedback.accept(2, 3, &[(1, 0.25)]);
-        feedback.window_edits(&changed, visible, &mut values, |_| None);
-        assert!(
-            !feedback.echo(PluginParamId(1), 0.5),
-            "an operator write goes"
-        );
+    }
+
+    /// Defect: a plug-in that shows a written value only after it played it
+    /// (a DPF plug-in with no window) showed the old value for good: the
+    /// read came before the next block. A written parameter is read again
+    /// after two more blocks, and a write in that time starts again.
+    #[test]
+    fn a_written_parameter_is_read_again_after_two_more_blocks() {
+        let (gain, mix) = (PluginParamId(1), PluginParamId(2));
+        let mut settle = BTreeMap::from([(gain, None)]);
+        assert_eq!(settled(&mut settle, 10), [], "the first poll counts");
+        assert_eq!(settled(&mut settle, 11), [], "one block can be older");
+        settle.insert(mix, None);
+        assert_eq!(settled(&mut settle, 12), [gain]);
+        settle.insert(mix, None);
+        assert_eq!(settled(&mut settle, 20), [], "a new write starts again");
+        assert_eq!(settled(&mut settle, 22), [mix]);
+        assert!(settle.is_empty());
     }
 
     /// Spec: a value that Lambda does not know yet, or that equals the
@@ -196,11 +217,11 @@ mod tests {
         let changed = feedback.accept(2, 1, &[(1, 0.3), (2, 0.5), (3, 0.9), (4, 0.1)]);
         assert_eq!(changed.len(), 4);
         assert!(
-            (feedback.window_edits(&changed, visible, &mut values, known)).is_empty(),
+            (Feedback::window_edits(&changed, visible, &mut values, known)).is_empty(),
             "unknown or unchanged"
         );
         let changed = feedback.accept(2, 2, &[(2, 0.6), (3, 0.8), (4, 0.2)]);
-        let edits = feedback.window_edits(&changed, visible, &mut values, known);
+        let edits = Feedback::window_edits(&changed, visible, &mut values, known);
         assert_eq!(edits, [(PluginParamId(2), 0.6)]);
         assert_eq!(values.len(), 1);
     }
@@ -208,7 +229,7 @@ mod tests {
     /// Spec: a started instance gives the show the real value of each
     /// writable, visible parameter that the show does not hold, so a
     /// scene, a ramp or an undo never starts from a guess. A value that the
-    /// show holds stays, and the engine's write back is dropped.
+    /// show holds stays.
     #[test]
     fn a_started_instance_gives_the_show_its_unknown_values() {
         let param = |id: u32, read_only: bool, hidden: bool| PluginParam {
@@ -228,12 +249,10 @@ mod tests {
             (PluginParamId(3), (param(3, true, false), 0.5)),
             (PluginParamId(4), (param(4, false, true), 0.5)),
         ]);
-        let mut feedback = Feedback::default();
         let mut values = BTreeMap::from([(PluginParamId(1), 0.5_f32)]);
-        let adopted = feedback.adopt(&read, &mut values);
+        let adopted = Feedback::adopt(&read, &mut values);
         assert_eq!(adopted, [(PluginParamId(2), 0.75)]);
         assert_eq!(values[&PluginParamId(1)].to_bits(), 0.5_f32.to_bits());
-        assert!(feedback.echo(PluginParamId(2), 0.75), "no write back");
     }
 
     /// Spec: a new instance (epoch) reports every value again.

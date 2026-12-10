@@ -91,8 +91,27 @@ fn live_when(
     }
 }
 
+/// Spec (section 5.1, "Live state"): the show holds no value of `fx`, so
+/// once every parameter was read, the read values come as news, once, as
+/// the plug-in has them. They are no window edits.
+fn assert_adopted(handle: &mut Plugins, fx: FxId, live: &PluginLive) {
+    let adopted = handle.take_news().values;
+    assert!(!adopted.is_empty(), "the adopted values");
+    for (id, param, value) in &adopted {
+        let read = (live.texts.iter())
+            .find(|text| text.id == *param)
+            .expect("an adopted value was read");
+        assert_eq!(
+            (*id, value.to_bits()),
+            (fx, read.value.to_bits()),
+            "{param:?}"
+        );
+    }
+}
+
 /// Spec: a running native plug-in gives its live parameter list and its
-/// own display texts, and a new text after a value change. Its window opens
+/// own display texts, the read values that the show does not hold (once),
+/// and a new text after a value change. Its window opens
 /// on the private display, stays open (the worker's preview poll says so),
 /// comes to the front when it is open, and closes; the close saves the
 /// plug-in's state because the instance has one.
@@ -149,6 +168,7 @@ fn a_native_plugin_gives_live_texts_and_its_window_opens_and_closes() {
     }
     assert!(!live.texts.is_empty(), "display texts");
     assert!(live.texts.iter().any(|text| !text.text.is_empty()));
+    assert_adopted(&mut handle, fx.id, &live);
     let param = (params.iter())
         .find(|param| !param.read_only && !param.hidden && !param.bypass && param.steps == 0)
         .expect("a continuous parameter");
@@ -443,13 +463,14 @@ fn editor_host(server: &str) -> (Host, (DataRoot, Jackd), Client, FxId) {
 }
 
 /// Drags up from points of a grid over the editor window until a knob
-/// turns: the window edit that the show commits. The rows near the middle
-/// come first: `ZamComp`'s knobs are there.
+/// turns: where the drag started, and the window edit that the show
+/// commits. The rows near the middle come first: `ZamComp`'s knobs are
+/// there.
 fn turn_a_knob(
     client: &mut Client,
     id: FxId,
     editor: lambda_protocol::PictureWindow,
-) -> Option<(PluginParamId, f32)> {
+) -> Option<((i16, i16), (PluginParamId, f32))> {
     let (width, height) = (
         i16::try_from(editor.width).unwrap(),
         i16::try_from(editor.height).unwrap(),
@@ -487,7 +508,7 @@ fn turn_a_knob(
             );
             if let Some(found) = client.window_edit(id, Duration::from_secs(1)) {
                 eprintln!("a drag at ({x}, {y}) set {found:?}");
-                return Some(found);
+                return Some(((x, y), found));
             }
         }
     }
@@ -552,7 +573,7 @@ fn a_streamed_editor_shows_its_picture_and_takes_a_drag() {
             assert_eq!(area, usize::from(editor.width) * usize::from(editor.height));
             eprintln!("full picture, drawn: {bytes} bytes of pixels");
 
-            let (param, _) =
+            let (_, (param, _)) =
                 turn_a_knob(&mut client, id, editor).expect("a drag on the window turns a knob");
             client.live(id, "the touched parameter", |live| {
                 live.touched == Some(param)
@@ -577,6 +598,186 @@ fn a_streamed_editor_shows_its_picture_and_takes_a_drag() {
             });
             let later = client.picture(id, false, Duration::from_secs(2));
             assert!(later.is_none(), "a picture after the close: {later:?}");
+            drop(host);
+        },
+    );
+}
+
+/// A client's view of the editor while it keeps one picture request in
+/// flight, as a UI does: the window's RGB pixels and the request.
+struct Viewing {
+    fx: FxId,
+    asked: RequestId,
+    rgb: Vec<u8>,
+}
+
+impl Viewing {
+    fn new(client: &mut Client, fx: FxId, editor: lambda_protocol::PictureWindow) -> Self {
+        let asked = client.send(Request::Plugin(PluginRequest::Picture { fx, full: true }));
+        Self {
+            fx,
+            asked,
+            rgb: vec![0; usize::from(editor.width) * usize::from(editor.height) * 3],
+        }
+    }
+
+    /// Waits until `deadline` for the answer to the request in flight. A
+    /// picture is painted, and the next request goes at once. Returns when
+    /// it came.
+    fn next(&mut self, client: &mut Client, deadline: Instant) -> Option<Instant> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let response = client.answer(self.asked, left)?;
+        let came = Instant::now();
+        let Response::Picture(picture) = response else {
+            panic!("not a picture: {response:?}");
+        };
+        paint(&mut self.rgb, &picture);
+        self.asked = client.send(Request::Plugin(PluginRequest::Picture {
+            fx: self.fx,
+            full: false,
+        }));
+        Some(came)
+    }
+
+    /// Paints every picture until none came for `quiet`.
+    fn settle(&mut self, client: &mut Client, quiet: Duration) {
+        while self.next(client, Instant::now() + quiet).is_some() {}
+    }
+}
+
+/// The median, 95th percentile and largest of `samples`, in milliseconds.
+fn spread(samples: &mut [Duration]) -> (f64, f64, f64) {
+    samples.sort();
+    let at = |percent: usize| samples[(samples.len() - 1) * percent / 100].as_secs_f64() * 1000.0;
+    (at(50), at(95), at(100))
+}
+
+/// Measures the latency of a streamed editor: from a drag step that the
+/// client sends on a knob of `ZamComp` to the first picture at the client
+/// that holds the knob's new look. The client keeps one picture request in
+/// flight and asks again at once, as a UI does. The new look is the one that
+/// the window settles at. Two cases: a step after the stream was quiet, and
+/// a step soon (0 to 25 ms) after the first picture of a step before, as in
+/// a drag.
+#[test]
+#[allow(clippy::too_many_lines, reason = "one measurement, step by step")]
+#[ignore = "a measurement: requires jackd, the plug-in helpers with the window streamer, the test plug-ins and Xvfb (nix develop .#plugins)"]
+fn a_streamed_editor_shows_a_drag_soon() {
+    const SAMPLES: usize = 60;
+    let vars = [(
+        "LAMBDA_PLUGIN_HELPERS",
+        var("LAMBDA_PLUGIN_HELPERS").into_os_string(),
+    )];
+    in_private_jack_with(
+        "a_streamed_editor_shows_a_drag_soon",
+        "editor-latency",
+        &vars,
+        |server| {
+            let (host, _keep, mut client, id) = editor_host(server);
+            assert_eq!(
+                client.request(Request::Plugin(PluginRequest::OpenEditor(id))),
+                Response::Done
+            );
+            let editor = client.picture(id, true, EVENT).expect("a picture").windows[0];
+            let ((x, y), _) =
+                turn_a_knob(&mut client, id, editor).expect("a drag on the window turns a knob");
+            let mut view = Viewing::new(&mut client, id, editor);
+            view.settle(&mut client, Duration::from_millis(500));
+            assert!(drawn(&view.rgb), "the picture stays blank");
+
+            // Hold the knob, again whenever a step changes nothing.
+            let act = |client: &mut Client, input| {
+                client.send(Request::Plugin(PluginRequest::Input(id, input)));
+            };
+            let hold = |client: &mut Client| {
+                for pressed in [false, true] {
+                    act(client, EditorInput::Move { x, y });
+                    let button = EditorButton::Left;
+                    act(
+                        client,
+                        EditorInput::Button {
+                            x,
+                            y,
+                            button,
+                            pressed,
+                        },
+                    );
+                }
+            };
+            hold(&mut client);
+            let mut unchanged = 0;
+            let heights = [y - 12, y + 12];
+
+            // A cheap generator of the waits, so runs differ in phase.
+            let mut seed = u64::from(std::process::id()) | 1;
+            let mut random = |below: u64| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed % below
+            };
+            let quiet = Duration::from_millis(120);
+            let mut after_quiet = Vec::new();
+            let mut dragged = Vec::new();
+            let mut sample = 0;
+            while dragged.len() < SAMPLES {
+                sample += 1;
+                let in_drag = after_quiet.len() >= SAMPLES;
+                let target = sample % 2;
+                view.settle(&mut client, quiet + Duration::from_millis(random(50)));
+                if in_drag {
+                    // A step to the middle first; the measured step goes
+                    // soon after its first picture.
+                    act(&mut client, EditorInput::Move { x, y });
+                    let came = view
+                        .next(&mut client, Instant::now() + EVENT)
+                        .expect("a picture of the first step");
+                    let at = came + Duration::from_micros(random(25_000));
+                    thread::sleep(at.saturating_duration_since(Instant::now()));
+                }
+                let before = view.rgb.clone();
+                let sent = Instant::now();
+                act(
+                    &mut client,
+                    EditorInput::Move {
+                        x,
+                        y: heights[target],
+                    },
+                );
+                // Every picture until the window is quiet: the step shows
+                // in the first one that has the last look.
+                let mut pictures = Vec::new();
+                while let Some(came) = view.next(&mut client, Instant::now() + quiet) {
+                    pictures.push((came, view.rgb.clone()));
+                }
+                if view.rgb == before {
+                    unchanged += 1;
+                    assert!(unchanged < 10, "the steps change nothing");
+                    hold(&mut client);
+                    continue;
+                }
+                unchanged = 0;
+                let (came, _) = (pictures.iter())
+                    .find(|(_, rgb)| *rgb == view.rgb)
+                    .expect("the last picture has the last look");
+                (if in_drag {
+                    &mut dragged
+                } else {
+                    &mut after_quiet
+                })
+                .push(*came - sent);
+            }
+            for (name, samples) in [
+                ("after quiet", &mut after_quiet),
+                ("in a drag", &mut dragged),
+            ] {
+                let (median, p95, max) = spread(samples);
+                eprintln!(
+                    "latency {name}: {} samples, median {median:.1} ms, 95th percentile \
+                     {p95:.1} ms, largest {max:.1} ms",
+                    samples.len()
+                );
+            }
             drop(host);
         },
     );

@@ -475,6 +475,11 @@ impl Host {
         let clock = context.open_clock(&show);
         let session = Session::start(&mut context, show, clock, 0)?;
         let (hub, inbox) = Inbox::new();
+        // The window stream's answers go out as soon as they are ready.
+        #[cfg(unix)]
+        if let Some(stream) = (plugins.as_ref()).and_then(crate::plugins::Plugins::stream) {
+            stream.wake_with(hub.waker());
+        }
         let (learn_tx, learn) = mpsc::sync_channel(LEARN_CAPACITY);
         let mut inputs = Inputs::start(hub.clone(), &settings, learn_tx);
         inputs.follow(session.control.show().osc);

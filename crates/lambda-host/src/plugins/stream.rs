@@ -17,7 +17,9 @@
 //!   write side and every window's pixels; a reader thread per session
 //!   decodes its messages. Neither is a real-time thread, and the supervisor
 //!   and the control thread never wait for them: the control thread sends
-//!   [`Event`]s and takes the answers ([`StreamHandle::take`]).
+//!   [`Event`]s and takes the answers ([`StreamHandle::take`]). The relay
+//!   wakes the control thread when answers wait ([`StreamHandle::wake_with`]),
+//!   so they go out at once, not at its next tick.
 //! - **Windows.** A normal window belongs to the plug-in instance whose
 //!   worker (`_NET_WM_PID`) and slot (`_SUPERPOSITION_SLOT`) it carries
 //!   ([`Owner`]); without a matching worker, the rack index and the slot
@@ -28,7 +30,7 @@
 //!   pop-ups at their place relative to it.
 //! - **Pictures.** A client asks for one picture at a time
 //!   (`PluginRequest::Picture`). The relay answers when something changed,
-//!   at most every [`PICTURE_INTERVAL`], with the tiles that the client has
+//!   at most every [`EDITOR_INTERVAL`], with the tiles that the client has
 //!   not seen ([`super::picture`]).
 //! - **Control.** The client that opened the editor last holds it
 //!   ([`Event::Hold`]): only its input reaches the window. A client that
@@ -64,6 +66,7 @@ use sp_window_stream::{
 
 use super::picture::{Layer, Poll, Screen, Viewer, Watch};
 use super::supervisor::{Shared, lock};
+use crate::clients::Waker;
 
 #[cfg(target_os = "linux")]
 /// The streamer's file name in the helper directory.
@@ -90,6 +93,14 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(1);
 /// The capture rate that the streamer may reach. Above the client rate,
 /// so a client's picture is at most one capture old.
 const MAX_FPS: &str = "60";
+
+/// The least time between two pictures of an editor for one client: 100 a
+/// second. It is shorter than the 1/60 s between the streamer's captures of
+/// one window on Linux (`--max-fps 60`), so a window that changes all the time is never
+/// held back, and a change that comes soon after a picture waits at most
+/// this long. It still bounds the encoding when an editor and its pop-ups
+/// change at once.
+pub(super) const EDITOR_INTERVAL: Duration = Duration::from_millis(10);
 
 /// An answer for the control thread to send: the client, its request and
 /// the response.
@@ -135,11 +146,46 @@ enum Event {
     Quit,
 }
 
+/// The answers that wait for the control thread, and its waker.
+#[derive(Debug, Default)]
+struct Ready {
+    answers: Vec<Answer>,
+    waker: Option<Waker>,
+}
+
+/// The relay's answers, shared with the control thread's handle.
+#[derive(Clone, Debug, Default)]
+struct Answers(Arc<Mutex<Ready>>);
+
+impl Answers {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Ready> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Adds `answers`. The first that waits wakes the control thread; later
+    /// ones go with it.
+    fn push(&self, answers: impl IntoIterator<Item = Answer>) {
+        let mut ready = self.lock();
+        let idle = ready.answers.is_empty();
+        ready.answers.extend(answers);
+        if idle
+            && !ready.answers.is_empty()
+            && let Some(waker) = &ready.waker
+        {
+            waker.wake();
+        }
+    }
+
+    fn take(&self) -> Vec<Answer> {
+        std::mem::take(&mut self.lock().answers)
+    }
+}
+
 /// The control thread's side of the relay.
 #[derive(Clone, Debug)]
 pub struct StreamHandle {
     events: Sender<Event>,
-    answers: Arc<Mutex<Vec<Answer>>>,
+    answers: Answers,
 }
 
 impl StreamHandle {
@@ -172,11 +218,17 @@ impl StreamHandle {
 
     /// The answers that are ready, oldest first.
     pub fn take(&self) -> Vec<Answer> {
-        std::mem::take(&mut *self.answers.lock().unwrap_or_else(PoisonError::into_inner))
+        self.answers.take()
+    }
+
+    /// From now on, answers that wait wake the control thread with
+    /// `waker`.
+    pub fn wake_with(&self, waker: Waker) {
+        self.answers.lock().waker = Some(waker);
     }
 
     fn answer(&self, answer: Answer) {
-        (self.answers.lock().unwrap_or_else(PoisonError::into_inner)).push(answer);
+        self.answers.push([answer]);
     }
 }
 
@@ -433,7 +485,7 @@ struct Relay {
     /// show on the engine's screen.
     unpictured: HashSet<u32>,
     shared: Arc<Mutex<Shared>>,
-    answers: Arc<Mutex<Vec<Answer>>>,
+    answers: Answers,
 }
 
 impl Relay {
@@ -450,7 +502,7 @@ impl Relay {
             drawn: HashSet::new(),
             unpictured: HashSet::new(),
             shared,
-            answers: Arc::new(Mutex::new(Vec::new())),
+            answers: Answers::default(),
         }
     }
 
@@ -458,7 +510,7 @@ impl Relay {
     fn stream_handle(&self, events: Sender<Event>) -> StreamHandle {
         StreamHandle {
             events,
-            answers: Arc::clone(&self.answers),
+            answers: self.answers.clone(),
         }
     }
 
@@ -488,7 +540,7 @@ impl Relay {
     }
 
     fn answer(&self, client: ClientId, id: RequestId, response: Response) {
-        (self.answers.lock().unwrap_or_else(PoisonError::into_inner)).push((client, id, response));
+        self.answers.push([(client, id, response)]);
     }
 
     fn handle(&mut self, event: Event) {
@@ -545,12 +597,14 @@ impl Relay {
                     "the window streamer went: {error}; editors do not show"
                 ));
                 self.lost = Some(error);
-                for (client, watch) in &mut self.viewers {
-                    if let Some(id) = watch.answered() {
-                        let answer = (*client, id, Response::Failed(Failure::Unsupported));
-                        (self.answers.lock().unwrap_or_else(PoisonError::into_inner)).push(answer);
-                    }
-                }
+                self.answers
+                    .push((self.viewers.iter_mut()).filter_map(|(client, watch)| {
+                        Some((
+                            *client,
+                            watch.answered()?,
+                            Response::Failed(Failure::Unsupported),
+                        ))
+                    }));
             }
             Event::Joined(link, writer) => {
                 let frames = match WindowStreamClient::new() {
@@ -636,7 +690,8 @@ impl Relay {
         }
         match request {
             PluginRequest::Picture { fx, full } => {
-                let watch = (self.viewers.entry(client)).or_insert_with(|| Watch::new(Some(fx)));
+                let watch = (self.viewers.entry(client))
+                    .or_insert_with(|| Watch::new(Some(fx)).every(EDITOR_INTERVAL));
                 if watch.viewer.fx != Some(fx) {
                     watch.viewer = Viewer::new(Some(fx));
                 }
@@ -810,7 +865,7 @@ impl Relay {
                 }
             }
         }
-        (self.answers.lock().unwrap_or_else(PoisonError::into_inner)).extend(answers);
+        self.answers.push(answers);
         next
     }
 }
@@ -895,7 +950,6 @@ pub(super) fn streamer(helpers: &Path) -> Option<PathBuf> {
 mod tests {
     use sp_window_stream::{FrameUpdate, Rect, TileEncoder};
 
-    use super::super::picture::PICTURE_INTERVAL;
     use super::*;
 
     const FX: FxId = FxId(uuid::Uuid::from_u128(1));
@@ -976,7 +1030,7 @@ mod tests {
     }
 
     fn answers(relay: &Relay) -> Vec<Answer> {
-        std::mem::take(&mut *relay.answers.lock().expect("answers"))
+        relay.answers.take()
     }
 
     /// Spec: only the client that opened the editor last may send input;
@@ -1019,6 +1073,22 @@ mod tests {
         );
     }
 
+    /// Spec: an answer wakes the control thread from its idle wait, so it
+    /// goes out at once, not at the next tick.
+    #[test]
+    fn an_answer_wakes_the_control_thread() {
+        let (mut relay, _streamer) = relay();
+        let (hub, mut inbox) = crate::clients::Inbox::new();
+        relay
+            .stream_handle(mpsc::channel().0)
+            .wake_with(hub.waker());
+        input(&mut relay, A, 1);
+        let start = Instant::now();
+        assert!(inbox.wait(Duration::from_secs(5)).is_empty());
+        assert!(start.elapsed() < Duration::from_secs(1), "woken");
+        assert_eq!(answers(&relay).len(), 1);
+    }
+
     /// Spec: a picture request waits until the window has something new for
     /// the client, at most one picture each interval; a new request answers
     /// the waiting one with Done, and a stop ends it.
@@ -1052,15 +1122,15 @@ mod tests {
             .sum();
         assert_eq!(pixels, 64 * 32, "the whole window");
         ask(&mut relay, 2, FX);
-        assert_eq!(relay.serve(now + PICTURE_INTERVAL), None);
+        assert_eq!(relay.serve(now + EDITOR_INTERVAL), None);
         assert!(answers(&relay).is_empty(), "nothing changed");
         relay.handle(Event::Hold(B, FX));
         let wait = relay.serve(now + Duration::from_millis(1));
         assert!(
-            wait.is_some_and(|wait| wait <= PICTURE_INTERVAL),
+            wait.is_some_and(|wait| wait <= EDITOR_INTERVAL),
             "not before the interval"
         );
-        relay.serve(now + PICTURE_INTERVAL);
+        relay.serve(now + EDITOR_INTERVAL);
         let second = answers(&relay);
         let [(A, RequestId(2), Response::Picture(picture))] = second.as_slice() else {
             panic!("the control change");

@@ -37,10 +37,9 @@ Other documents:
 External: `quanta-audio-io` (AUHAL on macOS, the JACK API on Linux),
 Tunnel (`tunnel-host`, `tunnel-device`, `tunnel-types`) and, on Linux,
 Superposition's plug-in crates (section 8.9). All are pinned git revisions
-on public remotes. Superposition is pinned at `c32d4c4`: revision `294ebee`
-of its `main` with its own git dependencies on public remotes. The
-flake's Superposition input, which builds the plug-in helpers, must be at
-the same revision.
+on public remotes. Superposition is pinned at `711c4a5`, a revision of its
+`main`. The flake's Superposition input, which builds the plug-in helpers,
+must be at the same revision.
 
 ## 2. Build
 
@@ -3202,7 +3201,8 @@ supervisor thread (`lambda-plugins`); it does not wait for a worker. Every
 other call is a command on a channel, except `catalog`, `params`, `live`
 and `take_news`, which read the supervisor's shared state under its lock.
 Only `save_state` waits for an answer (5 s at most). The supervisor thread scans first, then serves
-commands and checks its racks every 2 ms. Bank creation and bank reset run
+commands and checks its racks every 2 ms. While racks start, a thread of
+each rack of the batch waits for that rack's workers ("Workers"). Bank creation and bank reset run
 only on the control and the supervisor threads, never on a DSP thread.
 
 **Scanning.** At start the supervisor scans the native VST3 folders and,
@@ -3243,6 +3243,49 @@ macOS the system places it. Its plug-ins
 are loaded with `RebuildRack`, then each state and value is restored. A
 rack whose plug-ins are not in the catalogue (yet) waits and is tried again
 every 2 s; the engine plays its fallback.
+
+Racks that wait for their workers start together, at most half of the CPUs
+(1 to 8, `start_batch`) in one pass; the others start in the next passes,
+so the workers that load take no more CPU time than that from the racks
+that play. The supervisor first starts the worker processes of the batch.
+Then a thread of each rack waits for its workers, last to first, and
+configures and links them, so the workers of different racks load their
+plug-ins at the same time. A batch starts in about the time of its slowest
+rack, not in the sum: 8 native racks play 18 to 25 ms after the show, 12
+Windows racks 0.22 s (Ryzen 5 9600X, the test plug-ins). A VM rack starts
+through the agent, alone.
+
+A worker that its rack no longer needs (a closed rack) loses its control
+pipes, and a worker ends itself when they close. The supervisor does not
+wait for it, also not when it hangs: it reaps it at a later
+pass, or kills it after 2 s (`STOP_GRACE`). A worker that nobody asked to
+stop (a replaced one, one that failed its start, a switch or a window
+request) is killed at once: the 100 ms that Superposition's `stop` gives a
+child to exit would only delay the replacement. The worker takes every
+rack index of the control protocol (0 to 63), so the worker ABI limit of
+64 racks is the real one. A worker refuses a request that needs its main
+thread, while an editor holds that thread, only when audio blocks run: a
+worker that starts on a loaded machine waits for the thread.
+
+Every Wine process, and every worker on the private display, renders in
+software and loads no hardware Vulkan driver
+(`sp_wine::SOFTWARE_RENDERING`: `LIBGL_ALWAYS_SOFTWARE`,
+`VK_LOADER_DRIVERS_SELECT`). The private display has no GPU, but Mesa and
+the Vulkan loader probe the host's GPU first; with a GPU in runtime
+suspend each probe takes seconds, and the first Windows worker of an
+engine start came 5.3 to 5.8 s late on such a machine (now 65 ms). A
+plug-in that asks for Vulkan gets Mesa's software driver, where that is
+installed. The X server keeps off the GPU with an empty EGL vendor list
+(`__EGL_VENDOR_LIBRARY_FILENAMES`): its GLX then opens no device and
+lists Mesa's fixed software configurations, so the display is there after
+20 ms (1.6 to 3.4 s before, on such a machine, at every engine start).
+
+The host asks rtkit for a Wine worker's real-time priority only when
+`RLIMIT_RTPRIO` does not let the worker set `SCHED_FIFO` itself. With
+both, rtkit replaced the worker's `SCHED_FIFO` by its own lower
+`SCHED_RR` with reset-on-fork, and the worker's next change of its
+scheduling failed (`EPERM`) and ended the worker: Windows racks lost
+their workers at the first control request.
 
 **Lane mapping** (`plugins::lane`, the engine's `RackLane` over
 `sp_rack_lane::RackLane`; the lane's fader is not used, the engine keeps
@@ -3295,7 +3338,7 @@ rack report and the measured cost (section 5.1, "Report" and "Plug-in
 cost").
 
 **Replacement.** A miss or a fault closes the lane's gate, and the lane asks
-for a quiet bank. When it is quiet, the supervisor stops the first
+for a quiet bank. When it is quiet, the supervisor kills the first
 segment's worker, resets the other bank, starts a new worker there with the
 plug-ins' last states and values, links it to the next segment, counts it
 for `fresh_worker`, and hands the bank to the lane. When the lane has
@@ -3357,8 +3400,7 @@ one did: the restore above) and the values that changed while it was off
 active slot (the rule of the values above). Then it writes
 `LaneShared::running`. A request whose mask equals what the slots run (a
 switch reversed before its answer) changes no slot and is answered at
-once. The engine publishes no block meanwhile, so each
-command waits for the worker's idle poll (8 ms at most) and a stalled
+once. The engine publishes no block meanwhile, so a stalled
 `setActive` is no miss; a switch that takes longer than the engine's
 switch wait (250 ms) plays the rack's fallback until it is done. A worker whose pipe runs an editor request waits
 for the next pass. A slot that goes off asks its open window to close. A
@@ -3370,16 +3412,24 @@ value and the state for the activation and send nothing.
 reads each parameter's live metadata from the running instance
 (`ParameterMetadata`): the flags that the scan does not have (hidden, list,
 bypass, read-only), the value and the plug-in's display text of it (without
-the unit). One read takes about 1.2 ms (M4 Pro, 64 frames at 96 kHz). It
-spends at most 1 ms per pass on these reads (`METADATA_BUDGET`), so it
+the unit). A control request takes tens of microseconds: each thread of
+the worker that a request passes is woken for it, and none polls. One
+value write takes about 10 µs, and the 39 parameters of ZaMultiCompX2 are
+read 6 ms after its rack opens (Ryzen 5 9600X, 64 frames at 48 kHz). The
+supervisor spends at most 1 ms per pass on these reads (`METADATA_BUDGET`), so it
 never holds the thread, and 25 ms (`OPEN_METADATA_BUDGET`) while an editor
-waits to open for them: a plug-in with 1,000 parameters takes about 3.5 s,
-or about 1.3 s when its editor waits. When every parameter was
+waits to open for them. When every parameter was
 read, `RackHost::params` gives the live list instead of the scan's. After a
 value changes (a write, a state, or a change that the plug-in reports), the
-supervisor reads that parameter again: a written value at the next pass, a
+supervisor reads that parameter again: a written value in the same pass
+(the text is there about 0.1 ms after the write), a
 change that the plug-in reports within 50 ms. With the meter frame (33 ms),
-a display text lags its value by up to about 100 ms.
+a display text lags its value by up to about 100 ms. Some plug-ins show a
+written value, in the value and the text that they report, only after they
+played it (a DPF plug-in with no window does). So the supervisor reads a
+written parameter once more, 50 to 100 ms after the last write and after
+the plug-in played two more blocks. The values that a new worker gets
+before its first block are read again in the same way.
 
 **Window edits.** The worker publishes the latest value of each parameter
 that the plug-in changes itself (an edit in its window, its output
@@ -3391,8 +3441,23 @@ slot. A new value of a writable, visible parameter that differs from the
 value that Lambda knows (the show's, else the live read's) is a window edit:
 the supervisor keeps it as the plug-in's value and gives it to the engine
 (`take_news`), which commits it as a parameter set. The engine then sends
-the set back (`set_value`); the supervisor drops that one write, because
-the plug-in has the value already (the echo filter). A value that Lambda
+the set back (`set_value`), before it does anything else; that write is
+the echo, and the plug-in has the value already. The echo filter is in the
+control thread's handle (`Plugins`), where a take and its echoes are in
+order: `set_value` drops a write that repeats a value of the last take,
+once. A new take forgets the last one, and a different write to the
+parameter ends its echo time, so a value that the engine did not send back
+(the show held it already, or refused it) never drops a later write of the
+operator. A newer window edit that waits for the next take stays when an
+echo is dropped, so the control does not jump back while the operator
+drags it. A committed value (`set_value`) that is no echo removes the
+news of its parameter that the engine did not take yet (a window edit, an
+adopted value): that news is older, and the engine would commit it after
+the value and write the old value back. The handle removes it when it
+sends the value, and the supervisor again when it writes the value. One
+case stays open: the operator sets a parameter to a value that a take just
+gave and the engine did not send back, and a window edit of that parameter
+came in the same meter interval. Then the window edit stays. A value that Lambda
 does not know yet is not an edit, so a worker start does not fill the show
 with defaults. Hidden and read-only parameters never become show values;
 the state that the window close saves holds them.
@@ -3498,8 +3563,10 @@ pictures differs.
   (`lambda-editors-read`) per session reads it. The control loop gives the
   relay the clients' `Picture`, `StopPicture` and `Input` requests and the
   `OpenEditor` requests (for the holder), and sends the answers that the
-  relay made at each pass; it never waits for the relay. No real-time
-  thread touches any of it.
+  relay made at each pass; it never waits for the relay. The relay wakes
+  the control loop when an answer waits (`StreamHandle::wake_with`, a
+  `clients::Waker` on the loop's inbox), so the answer goes out at once,
+  not at the next 5 ms tick. No real-time thread touches any of it.
 - *Windows.* A normal window belongs to the instance whose worker
   (`_NET_WM_PID`) and zero-based slot (`_SUPERPOSITION_SLOT`) it carries
   (`Shared::owners`, which the supervisor updates when a worker starts or
@@ -3517,14 +3584,20 @@ pictures differs.
   a window that is new to it, a new size, or `full` give every tile. A run
   of changed tiles in one tile row (at most 16) is one rectangle of RGB
   rows, raw DEFLATE at level 1 (`miniz_oxide`: pure Rust, so every UI
-  target, the web client included, decodes it). Bounds: one picture per
-  client every 25 ms at most (40 a second, so a page that asks again at
-  once gets at least the 30 it needs); at most 768 KiB of pixel data per picture
+  target, the web client included, decodes it). Bounds: one picture of an
+  editor per client every 10 ms at most (100 a second: less than the
+  streamer's 1/60 s between captures of one window, so a window that
+  changes all the time is never held back, and a change soon after a
+  picture waits at most 10 ms; the VM screen keeps 25 ms); at most 768 KiB
+  of pixel data per picture
   (the rest is owed to the next one); one picture request per client in
   flight, so a slow client gets the latest pixels once, never a queue, and
   the hub's backlog of 128 messages never fills with pictures. A window
   shows once its first pixels came. ZamComp (800 × 107): about 40 KB for
   the whole window, 5.4 to 7.4 KB for one turned knob (two tile rectangles).
+  A drag step on its knob shows at the client about 10 ms after the input
+  (95th percentile 17 ms), nearly all of it before the streamer gets the
+  window's damage: the worker's editor draws the step at its own pace.
 - *Control.* The client that sent `OpenEditor` last holds the editor; only
   its input reaches the window (`Failed(NotInControl)` for another), and
   `Picture::control` tells each client. A client that goes holds nothing.
@@ -4896,6 +4969,20 @@ a unit file and a README; it needs the glibc version that the README names.
   is not ordered in; and fewer codec steps for an in-process client
   (zstd, then DEFLATE), which cost about 1 ms each for such a window and
   would need a protocol change.
+- Streamed editors without waits in Lambda (10 December 2026, section 8.9,
+  "Streamed editors"). Measured on Linux with ZamComp
+  (`plugins_editor::a_streamed_editor_shows_a_drag_soon`, 60 drag steps
+  each, from the input to the first picture at the client with the
+  step's look): 12 ms median, 21 ms 95th percentile after a quiet
+  window; 16 ms and 23 ms for a step soon after a picture. Two waits were
+  Lambda's: the answer waited up to 5 ms for the control loop's tick,
+  and a step soon after a picture waited up to 25 ms for the relay's
+  bound. Now the relay wakes the control loop, and the bound is 10 ms:
+  10 ms and 17 ms after quiet, 12 ms and 17 ms in a drag. The rest is the
+  worker's editor drawing the step (0 to 17 ms) and the streamer's capture;
+  zstd decoding (about 0.04 ms) and the DEFLATE encoding of a knob's
+  tiles (about 0.1 ms) were never the cost. The streamer already captures
+  on damage, at once after a quiet window, so it was not changed.
 - An editor fault is not the plug-in's (26 November 2026, the first Mac
   report). Its worker answers the supervisor's parameter reads on the
   window's thread, not by stopping its audio, and refuses other work that
@@ -4904,6 +4991,60 @@ a unit file and a README; it needs the glibc version that the README names.
   counted toward its quarantine; the window closes with the worker, and
   the plug-in's page says so. The other choice, counting it, quarantined
   FETish after three replacements that its open editor caused.
+- Rack starts and the plug-in control path (10 December 2026, section
+  8.9, "Workers", "Live state" and "Window edits"; the owner: "make native
+  and Windows VST3 plug-in performance way faster"). Measured with the
+  `plugin_control` example of `lambda-host` on the Ryzen 5 9600X: the test
+  plug-ins and three Zam plug-ins, 64 frames at 48 kHz, no plug-in cores.
+  The worker's time for a block was 4 to 6 µs (99th percentile, most of
+  it the wake) and 360,000 blocks at 32 frames had no miss before and
+  after: the time was in the control path and in the starts.
+  - A control request took 1 ms or more: the worker's control thread
+    slept 1 ms between two looks for the answer, and an answer of the
+    worker's main thread waited for the next audio block (8 ms with no
+    audio). Now each thread is woken. 200 value
+    writes and a state save: 200 ms, now 2 ms (4 ms under Wine). One
+    state save: 4.3 ms, now 0.06 ms. The display text after a write:
+    2.7 ms, now 0.08 ms. The live parameter lists of 8 racks of
+    ZaMultiCompX2 (39 parameters each): 1.1 s after the show, now 26 ms.
+  - Racks started one after the other, and a rack that closed held the
+    supervisor until its worker had exited. Racks start together now, in
+    batches, and a stop does not wait. 8 native racks played 64 to 154 ms
+    after the show, now 18 to 25 ms (32 ms with the old helpers); 4
+    Windows racks 275 ms, now 123 ms; 12 Windows racks play after 0.22 s.
+    A replaced worker is killed at once, so its rack has the new worker
+    100 ms sooner (by the code, not measured).
+  - The first Windows worker of an engine start came 5.3 to 5.8 s late
+    on this machine, now 65 ms: its GPU was in runtime suspend, and Wine's
+    desktop process waited for it. Wine processes and workers on the
+    private display render in software and do not open the GPU.
+  - The private display took 1.6 to 3.4 s to start on this machine, at
+    every engine start, for the same GPU: now 20 ms (section 8.9,
+    "Workers").
+  - The host's cost of a plug-in slot in a block, apart from the plug-in's
+    own work (Superposition's `block_cost`, in-process): one gain slot at
+    32 frames 411 ns, now 180 ns; eight 3.17 µs, now 1.26 µs.
+  - Defects that ended on the way: the worker took only the rack indexes
+    0 to 7, so the ninth rack of a host never started; a Wine worker ended
+    at its first control request on a host with both `RLIMIT_RTPRIO` and
+    rtkit (section 8.9, "Workers"), so Windows plug-ins were quarantined
+    as hanging; a worker that started on a loaded machine refused its
+    first request; and news that the control thread had not taken (an
+    adopted value) was committed after a newer value of the operator and
+    wrote the old value back. That last one showed when the parameter
+    reads became fast: a new instance is adopted before the operator's
+    first value. A committed value now removes that news, and the echo
+    filter moved to the control thread's handle, where a take and its
+    echoes are in order: in the supervisor, the echo of an older edit of
+    a drag was written to the plug-in, and the control jumped back.
+    A written value is read again after the plug-in played it (section
+    8.9, "Live state"): the fast reads come before the first block of a
+    new worker, and a plug-in that shows a written value only after it
+    played it showed the old one for good.
+  Not done: scans in parallel (a new bundle takes about 10 ms native and
+  55 ms under Wine, a known one under 1 ms); `wineboot` at each engine
+  start (it cannot be skipped: Wine runs it at the first process of a new
+  `wineserver` anyway, and without the Mono and Gecko override).
 - Plug-ins (section 5.1): templates hold catalogue kinds only, not
   plug-ins. Plug-in states are by reference on the wire (13 November 2026,
   section 6): a state is at most 16 MiB, the snapshot stays one message of
