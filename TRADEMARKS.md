@@ -22,4 +22,4 @@ If you distribute a modified version of Lambda under the AGPLv3, give it a disti
 
 ## Questions and permission requests
 
-For branding or trademark permission requests, contact Judah Fuller at **licensing@quanta.audio**.
+For branding or trademark permission requests, contact Judah Fuller at **judah@judahfuller.com**.

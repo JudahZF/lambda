@@ -38,8 +38,8 @@ lambda-client = { path = "crates/lambda-client" }
 lambda-preamp-driver = { path = "crates/lambda-preamp-driver" }
 ah-dt-preamp = { path = "crates/ah-dt-preamp" }
 
-quanta-audio-io = { git = "ssh://git@origin.cursor.com/judahzf/quanta-audio-io.git", rev = "67c96dcb599a604509c65094027cd263711830a5" }
-quanta-aes67 = { git = "ssh://git@origin.cursor.com/judahzf/quanta-aes67.git", rev = "a5e1fda7fcb371de9f7066474d0391bba76d3c77" }
+quanta-audio-io = { git = "https://github.com/JudahZF/quanta-audio-io.git", rev = "67c96dcb599a604509c65094027cd263711830a5" }
+quanta-aes67 = { git = "https://github.com/JudahZF/quanta-aes67.git", rev = "a5e1fda7fcb371de9f7066474d0391bba76d3c77" }
 # Superposition's plug-in hosting: the rack lane, the banks, the supervisor and Wine.
 # Revision 294ebee is on Superposition `main`.
 sp-rack-lane = { git = "https://github.com/JudahZF/superposition.git", rev = "294ebee2ce741c9f29495381bdc56a5d5604deeb" }
@@ -53,12 +53,12 @@ sp-window-stream = { git = "https://github.com/JudahZF/superposition.git", rev =
 sp-ivshmem = { git = "https://github.com/JudahZF/superposition.git", rev = "294ebee2ce741c9f29495381bdc56a5d5604deeb" }
 sp-vm-agent = { git = "https://github.com/JudahZF/superposition.git", rev = "294ebee2ce741c9f29495381bdc56a5d5604deeb" }
 # Tunnel. Revision 473102d is on Tunnel `main`: protected flows and the cycle-size fix.
-tunnel-types = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "473102d3a36e6f325aaca8cd69c78fef7b8b22f2" }
-tunnel-host = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "473102d3a36e6f325aaca8cd69c78fef7b8b22f2" }
-tunnel-device = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "473102d3a36e6f325aaca8cd69c78fef7b8b22f2" }
-tunnel-ptp = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "473102d3a36e6f325aaca8cd69c78fef7b8b22f2" }
-tunnel-os = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "473102d3a36e6f325aaca8cd69c78fef7b8b22f2" }
-tunnel-product = { git = "ssh://git@origin.cursor.com/judahzf/tunnel.git", rev = "473102d3a36e6f325aaca8cd69c78fef7b8b22f2" }
+tunnel-types = { git = "https://github.com/JudahZF/tunnel.git", rev = "473102d3a36e6f325aaca8cd69c78fef7b8b22f2" }
+tunnel-host = { git = "https://github.com/JudahZF/tunnel.git", rev = "473102d3a36e6f325aaca8cd69c78fef7b8b22f2" }
+tunnel-device = { git = "https://github.com/JudahZF/tunnel.git", rev = "473102d3a36e6f325aaca8cd69c78fef7b8b22f2" }
+tunnel-ptp = { git = "https://github.com/JudahZF/tunnel.git", rev = "473102d3a36e6f325aaca8cd69c78fef7b8b22f2" }
+tunnel-os = { git = "https://github.com/JudahZF/tunnel.git", rev = "473102d3a36e6f325aaca8cd69c78fef7b8b22f2" }
+tunnel-product = { git = "https://github.com/JudahZF/tunnel.git", rev = "473102d3a36e6f325aaca8cd69c78fef7b8b22f2" }
 
 # Shared external crates. A crate that needs another dependency declares it
 # in its own Cargo.toml.

@@ -49,6 +49,6 @@ A commercial license from Judah Fuller is required if you want to use the AGPLv3
 
 ## Commercial licensing inquiries
 
-To discuss a commercial license, OEM integration, or support agreement, contact Judah Fuller at **licensing@quanta.audio** (or via GitHub).
+To discuss a commercial license, OEM integration, or support agreement, contact Judah Fuller at **judah@judahfuller.com** (or via GitHub).
 
 Please include a brief description of your product or deployment, which parts of Lambda you plan to use, and your timeline.

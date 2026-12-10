@@ -38,4 +38,4 @@ By submitting a pull request, patch, or other contribution to this repository, y
 3. **You have the right to grant this license.** Your contribution is your original work (or work you are legally authorized to submit under these terms), and if your employer or another party has rights to your work, you have obtained their permission to contribute it.
 4. **No warranty.** Unless required by law or agreed in writing, you provide your contribution on an "as is" basis, without warranties or conditions of any kind.
 
-If you cannot agree to these terms, please do not submit a pull request. For questions about licensing or contributions, contact **licensing@quanta.audio**.
+If you cannot agree to these terms, please do not submit a pull request. For questions about licensing or contributions, contact **judah@judahfuller.com**.
