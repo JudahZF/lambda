@@ -19,9 +19,12 @@
 //!   and a recall, a ramp or an undo never starts from a guess.
 //! - **Echo.** The engine commits a window edit and sends it back
 //!   (`RackHost::set_value`). [`Feedback::echo`] says to drop that write.
+//!   It knows every edit of a parameter that is still on its way back, so
+//!   the echo of an older edit is not taken for a value of the operator
+//!   while the operator drags the control in the window.
 //! - **Metadata.** [`param`] maps the worker's `ParameterMetadata`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use lambda_model::PluginParamId;
 use lambda_protocol::PluginParam;
@@ -41,9 +44,16 @@ pub(super) struct Feedback {
     pub(super) revision: u64,
     /// The last value seen of each parameter in this epoch, as `f64` bits.
     seen: BTreeMap<u32, u64>,
-    /// Window edits that the engine sends back, as `f32` bits.
-    echo: BTreeMap<PluginParamId, u32>,
+    /// The window edits of each parameter that the engine has not sent back
+    /// yet, oldest first, as `f32` bits. At most [`ECHOES`] of a parameter.
+    echo: BTreeMap<PluginParamId, VecDeque<u32>>,
 }
+
+/// The most window edits of one parameter that wait for their echo. The
+/// engine takes the news about 30 times a second and the supervisor reads
+/// the feedback 20 times a second, so more than a few wait only when the
+/// engine does not commit them; the oldest then go.
+const ECHOES: usize = 16;
 
 impl Feedback {
     /// Takes a snapshot of the instance's feedback: the parameters whose
@@ -90,7 +100,7 @@ impl Feedback {
             let before = values.get(&id).copied().or_else(|| known(id));
             if writable && before.is_some_and(|before| before.to_bits() != value.to_bits()) {
                 values.insert(id, value);
-                self.echo.insert(id, value.to_bits());
+                self.expect_echo(id, value);
                 edits.push((id, value));
             }
         }
@@ -110,7 +120,7 @@ impl Feedback {
         for (id, (param, value)) in read {
             if !param.read_only && !param.hidden && !values.contains_key(id) {
                 values.insert(*id, *value);
-                self.echo.insert(*id, value.to_bits());
+                self.expect_echo(*id, *value);
                 adopted.push((*id, *value));
             }
         }
@@ -118,12 +128,34 @@ impl Feedback {
     }
 
     /// True if a write of `value` to `param` is the engine's echo of a
-    /// window edit, which the plug-in has already. Any write ends the echo
-    /// of that parameter.
+    /// window edit, which the plug-in has already. The echo also ends the
+    /// wait for every older edit of the parameter: the engine takes only
+    /// the latest value of each, so their echoes do not come. A write that
+    /// is no echo is a value of the operator and ends every wait of the
+    /// parameter.
     pub(super) fn echo(&mut self, param: PluginParamId, value: f32) -> bool {
-        self.echo
-            .remove(&param)
-            .is_some_and(|bits| bits == value.to_bits())
+        let Some(waiting) = self.echo.get_mut(&param) else {
+            return false;
+        };
+        let echo = waiting.iter().position(|bits| *bits == value.to_bits());
+        match echo {
+            Some(index) if index + 1 < waiting.len() => {
+                waiting.drain(..=index);
+            }
+            _ => {
+                self.echo.remove(&param);
+            }
+        }
+        echo.is_some()
+    }
+
+    /// Keeps a window edit that goes to the engine, for [`Self::echo`].
+    fn expect_echo(&mut self, param: PluginParamId, value: f32) {
+        let waiting = self.echo.entry(param).or_default();
+        if waiting.len() == ECHOES {
+            waiting.pop_front();
+        }
+        waiting.push_back(value.to_bits());
     }
 }
 
@@ -182,6 +214,36 @@ mod tests {
         assert!(
             !feedback.echo(PluginParamId(1), 0.5),
             "an operator write goes"
+        );
+    }
+
+    /// Defect: the filter kept only the newest edit of a parameter. While
+    /// the operator dragged a control in the window, the echo of an older
+    /// edit came after a newer edit, was taken for a value of the operator
+    /// and was written to the plug-in: the control jumped back. Each edit
+    /// that is on its way back is an echo; a value of the operator ends
+    /// them all.
+    #[test]
+    fn the_echo_of_an_older_edit_is_still_an_echo() {
+        let mut feedback = Feedback::default();
+        let mut values = BTreeMap::from([(PluginParamId(1), 0.4_f32)]);
+        for (revision, value) in [(1, 0.5), (2, 0.6), (3, 0.7)] {
+            let changed = feedback.accept(2, revision, &[(1, value)]);
+            feedback.window_edits(&changed, visible, &mut values, |_| None);
+        }
+        assert!(feedback.echo(PluginParamId(1), 0.5), "the oldest edit");
+        assert!(feedback.echo(PluginParamId(1), 0.7), "the newest edit");
+        assert!(
+            !feedback.echo(PluginParamId(1), 0.6),
+            "the engine took 0.7, so 0.6 does not come back: this is the operator"
+        );
+
+        let changed = feedback.accept(2, 4, &[(1, 0.8)]);
+        feedback.window_edits(&changed, visible, &mut values, |_| None);
+        assert!(!feedback.echo(PluginParamId(1), 0.3), "the operator");
+        assert!(
+            !feedback.echo(PluginParamId(1), 0.8),
+            "the engine committed 0.8 after the operator's value, so it is written"
         );
     }
 

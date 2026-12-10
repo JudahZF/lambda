@@ -3434,7 +3434,10 @@ value that Lambda knows (the show's, else the live read's) is a window edit:
 the supervisor keeps it as the plug-in's value and gives it to the engine
 (`take_news`), which commits it as a parameter set. The engine then sends
 the set back (`set_value`); the supervisor drops that one write, because
-the plug-in has the value already (the echo filter). A committed value
+the plug-in has the value already (the echo filter). The filter keeps
+every edit of a parameter that is still on its way back (at most 16), so
+the echo of an older edit is not written to the plug-in while the operator
+drags the control on. A committed value
 (`set_value`) that is no echo removes the news of its parameter that the
 engine did not take yet (a window edit, an adopted value): that news is
 older, and the engine would commit it after the value and write the old
