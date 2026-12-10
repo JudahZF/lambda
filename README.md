@@ -459,6 +459,27 @@ repository; do not keep another capacity table in Lambda. The PC engine
 has no fixed capacity: it admits each show against the active device, its
 measured DSP cost and structural limits.
 
+## Commercial license and support
+
+Lambda is free under the AGPLv3, also for paid shows and installations. These
+are available for a fee, by agreement:
+
+- **Commercial license**: use Lambda in a closed-source product, appliance or
+  service without the conditions of the AGPLv3.
+  [COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md) says when you need one.
+- **Turnkey appliance**: Lambda set up as an appliance on your hardware. The
+  [appliance module and tarball](#linux-appliance-and-tarball) themselves are
+  free under the AGPLv3.
+- **Support and engineering**: a support agreement, or custom engineering
+  work on Lambda.
+
+There is no price list. Write to **judah@judahfuller.com** with your product
+or installation, the parts of Lambda that you plan to use, and your timeline.
+
+For bugs and questions, open an
+[issue](https://github.com/JudahZF/lambda/issues). Issues have no guaranteed
+response time.
+
 ## License
 
 - **Core engine, host, desktop app, headless engine, web UI, and NixOS
