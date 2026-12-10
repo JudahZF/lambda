@@ -2356,7 +2356,7 @@ outputs", of 128 channels each; their IDs are kept in `tunnel/endpoints`.
   commands of `Device::take_protect_switches` and sends `ProtectSelect`
   through a control client that acts as the device, made at the first need
   after adoption. A standalone engine never withholds.
-- Dependency: Lambda pins Tunnel `780f85e` on its `main`: the
+- Dependency: Lambda pins Tunnel `4ee4078` on its `main`: the
   protected-flow API, and the host cycle size changed at T of its commit
   (before, a cycle change switched every receiver).
 

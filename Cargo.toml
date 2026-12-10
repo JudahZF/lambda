@@ -52,13 +52,13 @@ sp-window-stream = { git = "https://github.com/JudahZF/superposition.git", rev =
 # The Windows plug-in VM.
 sp-ivshmem = { git = "https://github.com/JudahZF/superposition.git", rev = "294ebee2ce741c9f29495381bdc56a5d5604deeb" }
 sp-vm-agent = { git = "https://github.com/JudahZF/superposition.git", rev = "294ebee2ce741c9f29495381bdc56a5d5604deeb" }
-# Tunnel. Revision 780f85e is on Tunnel `main`: protected flows and the cycle-size fix.
-tunnel-types = { git = "https://github.com/JudahZF/tunnel.git", rev = "780f85e8a0c23723c040c2b0914f86e585a05c4d" }
-tunnel-host = { git = "https://github.com/JudahZF/tunnel.git", rev = "780f85e8a0c23723c040c2b0914f86e585a05c4d" }
-tunnel-device = { git = "https://github.com/JudahZF/tunnel.git", rev = "780f85e8a0c23723c040c2b0914f86e585a05c4d" }
-tunnel-ptp = { git = "https://github.com/JudahZF/tunnel.git", rev = "780f85e8a0c23723c040c2b0914f86e585a05c4d" }
-tunnel-os = { git = "https://github.com/JudahZF/tunnel.git", rev = "780f85e8a0c23723c040c2b0914f86e585a05c4d" }
-tunnel-product = { git = "https://github.com/JudahZF/tunnel.git", rev = "780f85e8a0c23723c040c2b0914f86e585a05c4d" }
+# Tunnel. Revision 4ee4078 is on Tunnel `main`: protected flows and the cycle-size fix.
+tunnel-types = { git = "https://github.com/JudahZF/tunnel.git", rev = "4ee40787f9535d84e6e02f7604dd79bb8fbe4d04" }
+tunnel-host = { git = "https://github.com/JudahZF/tunnel.git", rev = "4ee40787f9535d84e6e02f7604dd79bb8fbe4d04" }
+tunnel-device = { git = "https://github.com/JudahZF/tunnel.git", rev = "4ee40787f9535d84e6e02f7604dd79bb8fbe4d04" }
+tunnel-ptp = { git = "https://github.com/JudahZF/tunnel.git", rev = "4ee40787f9535d84e6e02f7604dd79bb8fbe4d04" }
+tunnel-os = { git = "https://github.com/JudahZF/tunnel.git", rev = "4ee40787f9535d84e6e02f7604dd79bb8fbe4d04" }
+tunnel-product = { git = "https://github.com/JudahZF/tunnel.git", rev = "4ee40787f9535d84e6e02f7604dd79bb8fbe4d04" }
 
 # Shared external crates. A crate that needs another dependency declares it
 # in its own Cargo.toml.
