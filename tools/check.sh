@@ -25,6 +25,10 @@ if cargo metadata --format-version 1 --no-deps | grep -q '"license":null'; then
     exit 1
 fi
 
+# A third-party crate has a license that a closed product can link, and comes from crates.io or
+# one of Quanta's public repositories (deny.toml).
+cargo deny check licenses sources
+
 # The MIT crates link no AGPL crate. So a client reaches an engine only through the protocol,
 # and the show model gets the FX catalogue from lambda-catalogue, not from the kernels.
 for crate in lambda-catalogue lambda-model lambda-protocol lambda-client lambda-preamp-driver \

@@ -163,6 +163,7 @@
                   ];
                 })
                 pkgs.pkg-config
+                pkgs.cargo-deny
                 pkgs.nodejs_22
                 pkgs.pnpm
               ]

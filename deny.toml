@@ -1,0 +1,42 @@
+# Rules for third-party crates. tools/check.sh runs `cargo deny check licenses sources`.
+#
+# Lambda is also sold under a commercial license (COMMERCIAL_LICENSE.md). So a third-party crate
+# must have a license that lets a closed product link it: no GPL, AGPL or LGPL.
+
+[graph]
+all-features = true
+
+[licenses]
+version = 2
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BlueOak-1.0.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    # File-level copyleft: a change to a file of such a crate is published. Lambda uses these
+    # crates unmodified, so they put no condition on Lambda's own code.
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Zlib",
+    "bzip2-1.0.6",
+]
+
+[licenses.private]
+# The workspace crates are AGPL-3.0-only or MIT. tools/check.sh checks them.
+ignore = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# Quanta's own crates. All are public.
+allow-git = [
+    "https://github.com/JudahZF/quanta-aes67.git",
+    "https://github.com/JudahZF/quanta-audio-io.git",
+    "https://github.com/JudahZF/superposition.git",
+    "https://github.com/JudahZF/tunnel.git",
+]

@@ -25,7 +25,7 @@ You can pass `cargo test` filters to run a subset while iterating, for example:
 nix develop -c tools/check.sh -p lambda-host
 ```
 
-`tools/check.sh` checks formatting (`cargo fmt`), `clippy` (including `-D clippy::unwrap_used -D clippy::expect_used` outside tests), the test suite, generated DSP test vectors, client/engine crate boundaries, the web UI build and tests, and the Superposition revision pin.
+`tools/check.sh` checks formatting (`cargo fmt`), `clippy` (including `-D clippy::unwrap_used -D clippy::expect_used` outside tests), the test suite, generated DSP test vectors, the licenses and sources of third-party crates (`deny.toml`), client/engine crate boundaries, the web UI build and tests, and the Superposition revision pin.
 
 ## Contributor License Agreement
 
