@@ -38,7 +38,7 @@ remote=0
 while read -r url revision; do
     remote=$((remote + 1))
     git -C "$mirror" remote add "pin$remote" "$url"
-    git -C "$mirror" fetch --quiet --filter=tree:0 "pin$remote" main
+    git -C "$mirror" fetch --quiet --filter=tree:0 "pin$remote" refs/heads/main
     if ! GIT_NO_LAZY_FETCH=1 git -C "$mirror" merge-base --is-ancestor "$revision" FETCH_HEAD \
         2>/dev/null; then
         echo "error: Cargo.lock pins $url at $revision, which is not on its main." >&2
