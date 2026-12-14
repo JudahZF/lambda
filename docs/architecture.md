@@ -37,9 +37,12 @@ Other documents:
 External: `quanta-audio-io` (AUHAL on macOS, the JACK API on Linux),
 Tunnel (`tunnel-host`, `tunnel-device`, `tunnel-types`) and, on Linux,
 Superposition's plug-in crates (section 8.9). All are pinned git revisions
-on public remotes. Superposition is pinned at `711c4a5`, a revision of its
-`main`. The flake's Superposition input, which builds the plug-in helpers,
-must be at the same revision.
+on public remotes, and each revision is on the `main` of its repository
+(`tools/check.sh` checks Cargo.lock). A revision on another branch, or on a
+history that is rewritten later, disappears. So a change to one of these
+repositories is merged to its `main` before Lambda pins it. Superposition is
+pinned at `711c4a5`. The flake's Superposition input, which builds the
+plug-in helpers, must be at the same revision.
 
 ## 2. Build
 
