@@ -1,0 +1,30 @@
+# Runs tools/check.sh, which holds every rule that a tool can check (AGENTS.md), on each pull
+# request and on main. So a format, lint or test failure stops the pull request, and does not
+# land on main to be fixed by a later commit.
+name: Check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: tools/check.sh
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      # With debug info the target directory is about 25 GB, more than the runner's free disk.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: nix develop -c tools/check.sh
