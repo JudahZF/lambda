@@ -764,7 +764,7 @@ mod tests {
             payload_type: 97,
             encoding: Encoding::L24,
             rate: 48_000,
-            channels: 2,
+            channels: NonZeroU16::new(2).unwrap(),
             packet_time: PacketTime::Ms1,
             reference: None,
             media_clock_offset: 0,
@@ -785,7 +785,8 @@ mod tests {
         let sink = local_socket();
         let tx_socket = local_socket();
         tx_socket.connect(sink.local_addr().unwrap()).unwrap();
-        let mut packetiser = Packetiser::new(2, PacketTime::Ms1, 98, 1, 0);
+        let mut packetiser =
+            Packetiser::new(NonZeroU16::new(2).unwrap(), PacketTime::Ms1, 98, 1, 0);
         packetiser.start(Aes67Rate::Hz48000).unwrap();
         let send = TxStream {
             id: StreamId::generate(),

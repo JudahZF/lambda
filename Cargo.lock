@@ -1291,7 +1291,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 2.0.117",
+ "syn 3.0.6",
 ]
 
 [[package]]
@@ -4459,7 +4459,7 @@ dependencies = [
 [[package]]
 name = "quanta-aes67"
 version = "0.1.0"
-source = "git+https://github.com/JudahZF/quanta-aes67.git?rev=a5e1fda7fcb371de9f7066474d0391bba76d3c77#a5e1fda7fcb371de9f7066474d0391bba76d3c77"
+source = "git+https://github.com/JudahZF/quanta-aes67.git?rev=37465ea9fa226a0410afab7aa0d44563aa66b0bd#37465ea9fa226a0410afab7aa0d44563aa66b0bd"
 dependencies = [
  "thiserror 2.0.18",
 ]

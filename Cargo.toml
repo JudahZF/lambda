@@ -39,7 +39,7 @@ lambda-preamp-driver = { path = "crates/lambda-preamp-driver" }
 ah-dt-preamp = { path = "crates/ah-dt-preamp" }
 
 quanta-audio-io = { git = "https://github.com/JudahZF/quanta-audio-io.git", rev = "67c96dcb599a604509c65094027cd263711830a5" }
-quanta-aes67 = { git = "https://github.com/JudahZF/quanta-aes67.git", rev = "a5e1fda7fcb371de9f7066474d0391bba76d3c77" }
+quanta-aes67 = { git = "https://github.com/JudahZF/quanta-aes67.git", rev = "37465ea9fa226a0410afab7aa0d44563aa66b0bd" }
 # Superposition's plug-in hosting: the rack lane, the banks, the supervisor and Wine.
 # Revision 711c4a5 is on Superposition `main`: the plug-in control path, the rack starts and
 # software rendering under Wine.
