@@ -310,7 +310,7 @@ impl Aes67Io {
             id,
             rate: spec.rate,
             input: usize::from(spec.input),
-            channels: usize::from(spec.description.channels),
+            channels: usize::from(spec.description.channels.get()),
             socket,
             receiver: Receiver::new(&spec.description, spec.latency, MAX_BLOCK),
             counters: Arc::clone(&counters),
@@ -348,10 +348,10 @@ impl Aes67Io {
             id,
             rate: spec.rate,
             output: usize::from(spec.output),
-            channels: usize::from(spec.channels),
+            channels: usize::from(spec.channels.get()),
             socket: socket.into(),
             packetiser,
-            frames: vec![0; usize::from(spec.channels) * MAX_BLOCK].into_boxed_slice(),
+            frames: vec![0; usize::from(spec.channels.get()) * MAX_BLOCK].into_boxed_slice(),
         };
         self.block
             .send(Command::Send(Box::new(stream)))
@@ -460,7 +460,7 @@ fn found_stream(origin: Ipv4Addr, description: &StreamDescription) -> FoundStrea
         source: origin,
         group: *description.destination.ip(),
         port: description.destination.port(),
-        channels: description.channels,
+        channels: description.channels.get(),
         rate_hz: description.rate,
         encoding: match description.encoding {
             Encoding::L16 => StreamEncoding::L16,

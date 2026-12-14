@@ -32,7 +32,7 @@ use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
-use std::num::NonZeroU8;
+use std::num::{NonZeroU8, NonZeroU16};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::AtomicBool;
@@ -448,7 +448,7 @@ fn gst_description(grandmaster: ClockIdentity) -> StreamDescription {
         payload_type: GST_PAYLOAD_TYPE,
         encoding: Encoding::L24,
         rate: HZ,
-        channels: CHANNELS,
+        channels: NonZeroU16::new(CHANNELS).unwrap(),
         packet_time: Ptime::Ms1,
         reference: Some(PtpReference {
             grandmaster: Some(quanta_aes67::sdp::ClockIdentity(grandmaster.0)),
@@ -735,7 +735,7 @@ fn passthrough(grandmaster: Grandmaster) -> Run {
         (
             group.port(),
             announced.rate,
-            announced.channels,
+            announced.channels.get(),
             announced.encoding,
             announced.packet_time,
             announced.media_clock_offset,

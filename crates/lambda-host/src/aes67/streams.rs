@@ -4,6 +4,7 @@
 
 use std::collections::HashSet;
 use std::net::Ipv4Addr;
+use std::num::NonZeroU16;
 
 use lambda_model::{
     AES67_CHANNELS, Aes67, Aes67Send, AlignmentGroupId, MulticastGroup, OutputSource, PacketTime,
@@ -38,7 +39,7 @@ pub(super) struct ReceiveSpec {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SendSpec {
     pub session: String,
-    pub channels: u16,
+    pub channels: NonZeroU16,
     /// The first AES67 output.
     pub output: u16,
     pub packet_time: PacketTime,
@@ -130,7 +131,7 @@ pub(super) fn plan(show: &Show, network: &Network<'_>) -> Vec<(StreamId, Want)> 
             }
             let spec = SendSpec {
                 session: send.session.clone(),
-                channels: u16::from(send.channels.get()),
+                channels: NonZeroU16::from(send.channels),
                 output: send.output.0,
                 packet_time: send.packet_time,
                 group,
@@ -167,7 +168,7 @@ fn check_receive(
             network.domain.get()
         ));
     }
-    let end = u32::from(input) + u32::from(description.channels);
+    let end = u32::from(input) + u32::from(description.channels.get());
     if end > u32::from(AES67_CHANNELS) {
         return Some(format!(
             "the stream has {} channels: from input {} they pass the last AES67 input, {}",
@@ -289,7 +290,7 @@ mod tests {
                 payload_type: 97,
                 encoding: Encoding::L24,
                 rate: 48_000,
-                channels,
+                channels: NonZeroU16::new(channels).unwrap(),
                 packet_time: Ptime::Ms1,
                 reference: Some(PtpReference {
                     grandmaster: None,
