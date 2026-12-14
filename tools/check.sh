@@ -29,6 +29,25 @@ fi
 # one of Quanta's public repositories (deny.toml).
 cargo deny check licenses sources
 
+# Every git crate in Cargo.lock is pinned at a revision of its repository's `main`. A revision on
+# another branch, or on a history that is rewritten later, disappears and the build breaks.
+mirror=$(mktemp -d)
+trap 'rm -rf "$mirror"' EXIT
+git -C "$mirror" init --quiet --bare
+remote=0
+while read -r url revision; do
+    remote=$((remote + 1))
+    git -C "$mirror" remote add "pin$remote" "$url"
+    git -C "$mirror" fetch --quiet --filter=tree:0 "pin$remote" refs/heads/main
+    if ! GIT_NO_LAZY_FETCH=1 git -C "$mirror" merge-base --is-ancestor "$revision" FETCH_HEAD \
+        2>/dev/null; then
+        echo "error: Cargo.lock pins $url at $revision, which is not on its main." >&2
+        echo "Merge the change to its main first, then pin the merged revision" \
+            "(docs/architecture.md, section 1)." >&2
+        exit 1
+    fi
+done < <(sed -n 's|^source = "git+\([^?#]*\).*#\([0-9a-f]*\)"$|\1 \2|p' Cargo.lock | sort -u)
+
 # The MIT crates link no AGPL crate. So a client reaches an engine only through the protocol,
 # and the show model gets the FX catalogue from lambda-catalogue, not from the kernels.
 for crate in lambda-catalogue lambda-model lambda-protocol lambda-client lambda-preamp-driver \
