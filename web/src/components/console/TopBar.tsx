@@ -1,7 +1,7 @@
 import { Lock, Monitor, SlidersHorizontal } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { StatusPill } from "@/components/ui/primitives";
-import { lambdaStore, useScreen, useShowState } from "@/engine/store";
+import { isDemo, lambdaStore, useScreen, useShowState } from "@/engine/store";
 import type { ScreenId } from "@/engine/types";
 import { STRIP_COLORS } from "@/lib/tokens";
 import { cn } from "@/lib/utils";
@@ -26,6 +26,7 @@ function formatRecTime(sec: number): string {
 
 export function TopBar() {
   const screen = useScreen();
+  const demo = useShowState(isDemo);
   const engine = useShowState((s) => s.engine);
   const safety = useShowState((s) => s.safety);
   const activeMixBusId = useShowState((s) => s.activeMixBusId);
@@ -38,10 +39,15 @@ export function TopBar() {
   const mixBus = activeMixBusId ? strips.find((st) => st.id === activeMixBusId) : null;
   const spillDca = activeDcaSpillId ? dcas.find((d) => d.id === activeDcaSpillId) : null;
 
+  const alerts = [
+    safety.recording, safety.sipCue, safety.generatorOn, safety.talkbackOn,
+    safety.soundcheckOn, mixBus, spillDca,
+  ].filter(Boolean).length;
+
   return (
     <header
       data-testid="lambda-topbar"
-      className="h-[4rem] shrink-0 border-b border-hairline bg-surface px-3 flex items-center gap-2.5 overflow-hidden"
+      className="@container min-h-[4rem] py-[3px] shrink-0 border-b border-hairline bg-surface px-3 flex flex-wrap items-center gap-x-2.5 gap-y-1"
     >
       {/* Wordmark + Engine status */}
       <div className="flex items-center gap-2.5 shrink-0 pr-2 border-r border-hairline">
@@ -66,62 +72,69 @@ export function TopBar() {
               engine.connection === "connected"
                 ? engine.mode === "demo"
                   ? "Ready · Demo"
-                  : "Ready"
+                  : "Connected"
                 : engine.connection === "connecting"
                   ? "Connecting"
                   : "Offline"
             }
           />
-          <span className="font-mono text-[0.75rem] text-ink-dim tabular-nums">
+          {demo && <span className="font-mono text-[0.75rem] text-ink-dim tabular-nums">
             {engine.sampleRateHz / 1000}k · {engine.blockFrames} · {engine.latencyMs.toFixed(1)} ms · {engine.dspLoadPct}%
-          </span>
+          </span>}
         </div>
       </div>
 
       {/* Priority 1: Safety states (never clipped) */}
-      <div className="flex items-center gap-1.5 shrink-0" data-testid="safety-states">
-        {safety.recording && (
-          <div className="h-[3rem] px-2.5 rounded-[6px] bg-fault-tint border border-fault flex items-center gap-2">
+      <div
+        data-testid="safety-states"
+        className={cn(
+          "order-last w-full flex flex-wrap items-center gap-1.5 shrink-0 empty:hidden",
+          alerts <= 2 && "@min-[118rem]:order-none @min-[118rem]:w-auto",
+          alerts === 1 && "@min-[104rem]:order-none @min-[104rem]:w-auto"
+        )}
+      >
+        {demo && safety.recording && (
+          <div className="h-[3.5rem] px-2.5 rounded-[6px] bg-fault-tint border border-fault flex items-center gap-2">
             <span className="w-2.5 h-2.5 rounded-full bg-fault shrink-0" />
             <span className="font-mono text-[0.875rem] text-fault font-semibold tabular-nums">
               Rec {formatRecTime(safety.recordingSeconds)}
             </span>
             <Button
-              size="compact"
+              size="row"
               variant="fault"
-              onClick={() => lambdaStore.toggleRecording()}
+              onClick={() => lambdaStore.setOverlay({ kind: "recording", action: "stop" })}
             >
               Stop
             </Button>
           </div>
         )}
         {safety.sipCue && (
-          <div className="h-[3rem] px-2.5 rounded-[6px] bg-fault-tint border border-fault flex items-center gap-2">
+          <div className="h-[3.5rem] px-2.5 rounded-[6px] bg-fault-tint border border-fault flex items-center gap-2">
             <span className="text-[0.875rem] text-fault font-semibold whitespace-nowrap">
               SIP Cue {safety.sipCue}
             </span>
-            <Button size="compact" variant="fault" onClick={() => lambdaStore.disarmSip()}>
+            <Button size="row" variant="fault" onClick={() => lambdaStore.disarmSip()}>
               Disarm
             </Button>
           </div>
         )}
         {safety.generatorOn && (
-          <div className="h-[3rem] px-2.5 rounded-[6px] bg-warn-tint border border-warn flex items-center gap-2">
+          <div className="h-[3.5rem] px-2.5 rounded-[6px] bg-warn-tint border border-warn flex items-center gap-2">
             <span className="text-[0.875rem] text-warn font-semibold whitespace-nowrap">
               Generator on
             </span>
-            <Button size="compact" variant="warn" onClick={() => lambdaStore.toggleGenerator()}>
+            <Button size="row" variant="warn" onClick={() => lambdaStore.toggleGenerator()}>
               Turn off
             </Button>
           </div>
         )}
         {safety.talkbackOn && (
-          <div className="h-[3rem] px-2.5 rounded-[6px] bg-warn-tint border border-warn flex items-center gap-2">
+          <div className="h-[3.5rem] px-2.5 rounded-[6px] bg-warn-tint border border-warn flex items-center gap-2">
             <span className="text-[0.875rem] text-warn font-semibold whitespace-nowrap">
               Talkback {safety.talkbackLatched ? "latched" : "on"}
             </span>
             <Button
-              size="compact"
+              size="row"
               variant="warn"
               onClick={() => lambdaStore.setTalkback(false, false)}
             >
@@ -130,11 +143,11 @@ export function TopBar() {
           </div>
         )}
         {safety.soundcheckOn && (
-          <div className="h-[3rem] px-2.5 rounded-[6px] bg-warn-tint border border-warn flex items-center gap-2">
+          <div className="h-[3.5rem] px-2.5 rounded-[6px] bg-warn-tint border border-warn flex items-center gap-2">
             <span className="text-[0.875rem] text-warn font-semibold whitespace-nowrap">
               Soundcheck
             </span>
-            <Button size="compact" variant="warn" onClick={() => lambdaStore.toggleSoundcheck()}>
+            <Button size="row" variant="warn" onClick={() => lambdaStore.toggleSoundcheck()}>
               Return to live
             </Button>
           </div>
@@ -147,7 +160,7 @@ export function TopBar() {
               backgroundColor: STRIP_COLORS[mixBus.color]?.tint ?? "#111C2D",
               borderColor: STRIP_COLORS[mixBus.color]?.bar ?? "#346BF1",
             }}
-            className="h-[3rem] px-2.5 rounded-[6px] border-2 flex items-center gap-2"
+            className="h-[3.5rem] px-2.5 rounded-[6px] border-2 flex items-center gap-2"
           >
             <span
               style={{ backgroundColor: STRIP_COLORS[mixBus.color]?.bar ?? "#346BF1" }}
@@ -157,7 +170,7 @@ export function TopBar() {
               Mix · {mixBus.name}
             </span>
             <Button
-              size="compact"
+              size="row"
               variant="default"
               onClick={() => lambdaStore.setMixBus(null)}
             >
@@ -173,7 +186,7 @@ export function TopBar() {
               backgroundColor: STRIP_COLORS[spillDca.color]?.tint ?? "#111C2D",
               borderColor: STRIP_COLORS[spillDca.color]?.bar ?? "#346BF1",
             }}
-            className="h-[3rem] px-2.5 rounded-[6px] border-2 flex items-center gap-2"
+            className="h-[3.5rem] px-2.5 rounded-[6px] border-2 flex items-center gap-2"
           >
             <span
               style={{ backgroundColor: STRIP_COLORS[spillDca.color]?.bar ?? "#346BF1" }}
@@ -183,7 +196,7 @@ export function TopBar() {
               Spill · {spillDca.name}
             </span>
             <Button
-              size="compact"
+              size="row"
               variant="default"
               onClick={() => lambdaStore.setDcaSpill(null)}
             >
@@ -235,7 +248,7 @@ export function TopBar() {
           size="row"
           variant={activeVerb === "paste" ? "primary" : "outline"}
           disabled={!clipboard}
-          disabledReason="Copy a strip or insert first"
+          disabledReason="Copy strip processing first"
           onDisabledPress={(r) => lambdaStore.showHint(r)}
           onClick={() => lambdaStore.setVerb("paste")}
           data-live-control="true"
@@ -277,12 +290,13 @@ export function TopBar() {
 
 /** Optional fault banner + pending scale revert prompt under the top bar. */
 export function SystemBanners() {
+  const editLayers = useShowState((s) => s.editLayers);
   const faultBanner = useShowState((s) => s.engine.faultBanner);
   const pendingScale = useShowState((s) => s.pendingScaleRevert);
   const hintToast = useShowState((s) => s.hintToast);
   const activeVerb = useShowState((s) => s.activeVerb);
 
-  if (!faultBanner && !pendingScale && !hintToast && !activeVerb) return null;
+  if (!faultBanner && !pendingScale && !hintToast && !activeVerb && !editLayers) return null;
 
   return (
     <div className="shrink-0 flex flex-col">
@@ -316,13 +330,19 @@ export function SystemBanners() {
         </div>
       )}
 
+      {editLayers && (
+        <div className="h-[3.5rem] px-4 bg-info-tint border-b border-info flex items-center text-[0.875rem]">
+          Tap a name tile or an empty column to assign a strip. Press Esc to finish.
+        </div>
+      )}
+
       {activeVerb && (
-        <div className="h-[2.75rem] px-4 bg-info-tint border-b border-info flex items-center justify-between">
+        <div className="h-[3.5rem] px-4 bg-info-tint border-b border-info flex items-center justify-between">
           <span className="inline-flex items-center gap-2 text-[0.875rem] text-ink">
             <SlidersHorizontal className="w-4 h-4 text-info" />
-            Tap any strip to <strong className="text-info">{activeVerb}</strong> it, or press Esc to cancel.
+            Tap a name tile to <strong className="text-info">{activeVerb}</strong> processing. Press Esc to cancel.
           </span>
-          <Button size="compact" variant="outline" onClick={() => lambdaStore.setVerb(null)}>
+          <Button size="row" variant="outline" onClick={() => lambdaStore.setVerb(null)}>
             Cancel
           </Button>
         </div>

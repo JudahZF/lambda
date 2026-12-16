@@ -139,7 +139,7 @@ export function HoldButton({
         className={cn(
           "relative overflow-hidden h-[3rem] min-w-[5.5rem] px-3 rounded-[6px] border font-medium text-[0.9375rem] select-none touch-none cursor-pointer console-keycap",
           active
-            ? "bg-fault text-base font-semibold border-fault"
+            ? "bg-fault text-background font-semibold border-fault"
             : "bg-hover-fill text-ink border-hairline",
           disabled && "opacity-40 cursor-default",
           className

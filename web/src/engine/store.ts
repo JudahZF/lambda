@@ -7,12 +7,43 @@ import type {
   CueId,
   EqBand,
   FxKind,
+  FxInstance,
   ScreenId,
   ShowState,
+  PreampState,
   SoloKeyMode,
   Strip,
 } from "@/engine/types";
-import type { DisplayScale } from "@/lib/tokens";
+import { DISPLAY_SCALES, scaleFits, type DisplayScale } from "@/lib/tokens";
+import { copyProcessing, defaultProcessing, pasteProcessing, resetProcessing } from "./processing";
+
+/** A return path to the source would close a bus feedback loop. */
+export function canSendToBus(strips: Strip[], source: Strip, busId: string): boolean {
+  const bus = strips.find((strip) => strip.id === busId);
+  if (!source.canSend || source.id === busId || bus?.kind !== "bus") return false;
+  if (source.kind === "channel") return true;
+  const visited = new Set<string>();
+  const pending = [bus];
+  while (pending.length) {
+    const current = pending.pop();
+    if (!current || visited.has(current.id)) continue;
+    visited.add(current.id);
+    for (const send of current.sends) {
+      if (send.busId === source.id) return false;
+      const next = strips.find((strip) => strip.id === send.busId);
+      if (next) pending.push(next);
+    }
+  }
+  return true;
+}
+
+export function isDemo(s: ShowState): boolean {
+  return s.engine.mode === "demo" && s.engine.connection === "connected";
+}
+
+export function canEditPreamp(s: ShowState, preamp?: PreampState): boolean {
+  return isDemo(s) && !!preamp?.online && !preamp.readOnly;
+}
 
 type Listener = () => void;
 
@@ -152,7 +183,8 @@ class LambdaStore {
 
   setScreen(screen: ScreenId): void {
     this.screen = screen;
-    this.emitAll();
+    if (this.state.editLayers) this.toggleEditLayers();
+    else this.emitAll();
   }
 
   selectStrip(stripId: string, multi = false): void {
@@ -195,8 +227,29 @@ class LambdaStore {
     }));
   }
 
+  setLayerSlot(stripId: string | null): void {
+    const { overlay } = this.state;
+    if (overlay.kind !== "layer-slot") return;
+    const { layerId, column } = overlay;
+    this.update((s) => ({
+      ...s,
+      overlay: { kind: "none" },
+      layers: s.layers.map((layer) => {
+        if (layer.id !== layerId) return layer;
+        const stripIds = layer.stripIds.slice();
+        while (stripIds.length <= column) stripIds.push(null);
+        // When this strip is already on the layer, swap its two positions.
+        const old = stripId ? stripIds.indexOf(stripId) : -1;
+        if (old !== -1) stripIds[old] = stripIds[column];
+        stripIds[column] = stripId;
+        return { ...layer, stripIds };
+      }),
+    }));
+  }
+
   toggleEditLayers(): void {
-    this.update((s) => ({ ...s, editLayers: !s.editLayers }));
+    if (this.state.activeDcaSpillId) this.setDcaSpill(null);
+    this.update((s) => ({ ...s, activeVerb: null, editLayers: !s.editLayers }));
   }
 
   /** Zero-React-commit live fader drag preview + wire coalescer. */
@@ -250,6 +303,7 @@ class LambdaStore {
   }
 
   setSendLevelDb(stripId: string, busId: string, db: number): void {
+    this.liveFaders.delete(`${stripId}:send:${busId}`);
     const clamped = !Number.isFinite(db) || db <= -90 ? -Infinity : Math.max(-90, Math.min(10, db));
     this.update(
       (s) => ({
@@ -268,23 +322,26 @@ class LambdaStore {
   }
 
   addSendToBus(stripId: string, busId: string): void {
+    const source = this.getStrip(stripId);
+    const bus = this.getStrip(busId);
+    if (!source || !bus || !canSendToBus(this.state.strips, source, busId)) return;
+    if (source.sends.some((send) => send.busId === busId)) return;
     this.update(
       (s) => ({
         ...s,
         revision: s.revision + 1,
         strips: s.strips.map((st) => {
-          if (st.id !== stripId || st.sends.some((x) => x.busId === busId)) return st;
-          const bus = s.strips.find((b) => b.id === busId);
+          if (st.id !== stripId) return st;
           return {
             ...st,
             sends: [
               ...st.sends,
               {
                 busId,
-                levelDb: -12,
+                levelDb: -Infinity,
                 pan: 0,
-                on: true,
-                tap: bus?.busKind === "aux" ? "pre" : "post",
+                on: false,
+                tap: bus.busKind === "aux" ? "pre" : "post",
               },
             ],
           };
@@ -391,6 +448,7 @@ class LambdaStore {
   }
 
   setCueLevelDb(db: number): void {
+    this.liveFaders.delete("cue");
     const clamped = !Number.isFinite(db) || db <= -90 ? -Infinity : Math.max(-90, Math.min(10, db));
     this.update((s) =>
       s.cueBus === "A"
@@ -408,14 +466,12 @@ class LambdaStore {
   }
 
   updateCueSetting(patch: Partial<ShowState["cueA"]>): void {
+    const { cueBus, cueA, cueB } = this.state;
+    if (patch.sipArmed && (cueBus === "A" ? cueB : cueA).sipArmed) {
+      this.showHint(`Cue ${cueBus === "A" ? "B" : "A"} holds solo in place. Disarm it there first.`);
+      return;
+    }
     this.update((s) => {
-      if (patch.sipArmed !== undefined) {
-        const other = s.cueBus === "A" ? s.cueB : s.cueA;
-        if (patch.sipArmed && other.sipArmed) {
-          this.showHint(`Cue ${s.cueBus === "A" ? "B" : "A"} holds solo in place: disarm it there first.`);
-          return s;
-        }
-      }
       const nextCue =
         s.cueBus === "A" ? { ...s.cueA, ...patch } : { ...s.cueB, ...patch };
       const sipCue =
@@ -443,6 +499,7 @@ class LambdaStore {
   }
 
   setMixBus(busId: string | null): void {
+    if (busId && this.state.activeMixBusId !== busId) this.screen = "mixer";
     this.update((s) => ({
       ...s,
       activeMixBusId: s.activeMixBusId === busId ? null : busId,
@@ -463,6 +520,7 @@ class LambdaStore {
         ...s,
         preSpillLayerIndex: s.activeDcaSpillId ? s.preSpillLayerIndex : s.activeLayerIndex,
         activeDcaSpillId: dcaId,
+        editLayers: false,
         page: 0,
       };
     });
@@ -487,7 +545,9 @@ class LambdaStore {
             next[slotIndex] = {
               ...fx,
               bypassed: !fx.bypassed,
-              state: !fx.bypassed ? "bypassed" : "ready",
+              state: fx.state === "ready" || fx.state === "bypassed"
+                ? fx.bypassed ? "ready" : "bypassed"
+                : fx.state,
             };
           }
           return { ...st, inserts: next };
@@ -538,6 +598,22 @@ class LambdaStore {
     );
   }
 
+  updateTimeEffect(
+    stripId: string,
+    slotIndex: number,
+    patch: Partial<Pick<FxInstance, "mixPct" | "delayMs" | "decaySec">>
+  ): void {
+    const strip = this.getStrip(stripId);
+    const fx = strip?.inserts[slotIndex];
+    if (!strip || !fx || (fx.kind !== "delay" && fx.kind !== "reverb")) return;
+    const inserts = strip.inserts.slice();
+    inserts[slotIndex] = { ...fx, ...patch };
+    this.update((s) => ({
+      ...s,
+      strips: s.strips.map((st) => st.id === stripId ? { ...strip, inserts } : st),
+    }), stripId);
+  }
+
   addInsert(stripId: string, slotIndex: number, kind: FxKind, name: string): void {
     this.update(
       (s) => ({
@@ -548,7 +624,7 @@ class LambdaStore {
           if (st.id !== stripId) return st;
           const next = [...st.inserts];
           next[slotIndex] = {
-            id: `${stripId}-${kind}-${Date.now()}`,
+            id: crypto.randomUUID(),
             kind,
             name,
             state: "ready",
@@ -556,24 +632,7 @@ class LambdaStore {
             disabled: false,
             uncompensated: false,
             latencySamples: kind === "plugin" ? 64 : 0,
-            eqBands:
-              kind === "peq"
-                ? [
-                    { enabled: true, shape: "hpf", freqHz: 80, gainDb: 0, q: 0.7 },
-                    { enabled: true, shape: "low-shelf", freqHz: 120, gainDb: 0, q: 0.7 },
-                    { enabled: true, shape: "bell", freqHz: 320, gainDb: 0, q: 1.4 },
-                    { enabled: true, shape: "bell", freqHz: 1000, gainDb: 0, q: 1.4 },
-                    { enabled: true, shape: "bell", freqHz: 3200, gainDb: 0, q: 1.4 },
-                    { enabled: true, shape: "bell", freqHz: 6000, gainDb: 0, q: 1.4 },
-                    { enabled: true, shape: "high-shelf", freqHz: 10000, gainDb: 0, q: 0.7 },
-                    { enabled: false, shape: "lpf", freqHz: 18000, gainDb: 0, q: 0.7 },
-                  ]
-                : undefined,
-            dynamics:
-              kind === "comp" || kind === "gate" || kind === "limiter"
-                ? { thresholdDb: -18, ratio: 3.5, attackMs: 8, releaseMs: 100, makeupDb: 0, kneeDb: 3, mixPct: 100 }
-                : undefined,
-            mixPct: kind === "reverb" || kind === "delay" ? 30 : undefined,
+            ...defaultProcessing(kind),
           };
           return { ...st, inserts: next };
         }),
@@ -582,7 +641,12 @@ class LambdaStore {
     );
   }
 
-  removeInsert(stripId: string, slotIndex: number): void {
+  confirmRemoveInsert(): void {
+    const { overlay } = this.state;
+    if (overlay.kind !== "remove-insert") return;
+    const { stripId, slotIndex, fxId } = overlay;
+    this.setOverlay({ kind: "none" });
+    if (this.getStrip(stripId)?.inserts[slotIndex]?.id !== fxId) return;
     this.update(
       (s) => ({
         ...s,
@@ -597,7 +661,15 @@ class LambdaStore {
     );
   }
 
-  updatePreamp(stripId: string, patch: Partial<NonNullable<Strip["preamp"]>>): void {
+  updatePreamp(stripId: string, patch: Partial<Pick<PreampState, "showGainDb" | "pad" | "hpfOn">>): void {
+    const p = this.getStrip(stripId)?.preamp;
+    if (!p || !canEditPreamp(this.state, p)) return;
+    const gain = patch.showGainDb;
+    if (gain !== undefined) {
+      const steps = (gain - p.minGainDb) / p.stepDb;
+      if (!Number.isFinite(steps) || gain < p.minGainDb || gain > p.maxGainDb ||
+          Math.abs(steps - Math.round(steps)) > 1e-6) return;
+    }
     this.update(
       (s) => ({
         ...s,
@@ -608,7 +680,6 @@ class LambdaStore {
                 preamp: {
                   ...st.preamp,
                   ...patch,
-                  // In demo mode confirm device value shortly after
                   deviceGainDb: patch.showGainDb ?? st.preamp.deviceGainDb,
                 },
               }
@@ -620,6 +691,7 @@ class LambdaStore {
   }
 
   applyPhantom48v(stripId: string, targetOn?: boolean): void {
+    if (!canEditPreamp(this.state, this.getStrip(stripId)?.preamp)) return;
     this.update(
       (s) => ({
         ...s,
@@ -642,6 +714,7 @@ class LambdaStore {
   }
 
   keepDevicePhantom48v(stripId: string): void {
+    if (!canEditPreamp(this.state, this.getStrip(stripId)?.preamp)) return;
     this.update(
       (s) => ({
         ...s,
@@ -681,11 +754,15 @@ class LambdaStore {
   }
 
   goScene(): void {
-    if (this.state.goPending) return;
+    if (!isDemo(this.state) || this.state.goPending) return;
     const targetId = this.state.nextSceneId;
     const prevId = this.state.currentSceneId;
     this.update((s) => ({ ...s, goPending: true }));
     window.setTimeout(() => {
+      if (!isDemo(this.state)) {
+        this.update((s) => ({ ...s, goPending: false }));
+        return;
+      }
       this.lastUndoSceneId = prevId;
       this.update((s) => {
         const idx = s.scenes.findIndex((sc) => sc.id === targetId);
@@ -693,7 +770,7 @@ class LambdaStore {
         return {
           ...s,
           currentSceneId: targetId,
-          nextSceneId: after,
+          nextSceneId: s.nextSceneId === targetId ? after : s.nextSceneId,
           canUndoRecall: true,
           goPending: false,
         };
@@ -702,7 +779,7 @@ class LambdaStore {
   }
 
   undoRecall(): void {
-    if (!this.state.canUndoRecall || !this.lastUndoSceneId) return;
+    if (!isDemo(this.state) || this.state.goPending || !this.state.canUndoRecall || !this.lastUndoSceneId) return;
     const prev = this.lastUndoSceneId;
     this.lastUndoSceneId = null;
     this.update((s) => ({
@@ -727,37 +804,44 @@ class LambdaStore {
   }
 
   toggleSoundcheck(): void {
+    if (!isDemo(this.state)) return;
     this.update((s) => ({
       ...s,
       safety: { ...s.safety, soundcheckOn: !s.safety.soundcheckOn },
     }));
   }
 
-  toggleRecording(): void {
-    const starting = !this.state.safety.recording;
+  confirmRecording(): void {
+    const { overlay, safety, recorderTracks } = this.state;
+    if (overlay.kind !== "recording") return;
+    const starting = overlay.action === "start";
+    this.setOverlay({ kind: "none" });
+    if (!isDemo(this.state) || starting === safety.recording) return;
+    if (starting && !recorderTracks.some((track) => track.armed)) return;
+
     if (starting) {
-      if (this.recordingTimer === null) {
-        this.recordingTimer = window.setInterval(() => {
-          this.update((s) => ({
-            ...s,
-            safety: { ...s.safety, recordingSeconds: s.safety.recordingSeconds + 1 },
-          }));
-        }, 1000);
-      }
+      const startedAt = performance.now();
+      this.recordingTimer = window.setInterval(() => {
+        if (!isDemo(this.state)) {
+          this.stopDemoRecording();
+          return;
+        }
+        const recordingSeconds = Math.floor((performance.now() - startedAt) / 1000);
+        this.update((s) => ({ ...s, safety: { ...s.safety, recordingSeconds } }));
+      }, 1000);
       this.update((s) => ({
         ...s,
         safety: { ...s.safety, recording: true, recordingSeconds: 0 },
       }));
     } else {
-      if (this.recordingTimer !== null) {
-        clearInterval(this.recordingTimer);
-        this.recordingTimer = null;
-      }
-      this.update((s) => ({
-        ...s,
-        safety: { ...s.safety, recording: false },
-      }));
+      this.stopDemoRecording();
     }
+  }
+
+  private stopDemoRecording(): void {
+    if (this.recordingTimer !== null) clearInterval(this.recordingTimer);
+    this.recordingTimer = null;
+    this.update((s) => ({ ...s, safety: { ...s.safety, recording: false } }));
   }
 
   setOverlay(overlay: ActiveOverlay): void {
@@ -771,6 +855,10 @@ class LambdaStore {
     }
     if (this.state.overlay.kind !== "none") {
       this.update((s) => ({ ...s, overlay: { kind: "none" } }));
+      return;
+    }
+    if (this.state.editLayers) {
+      this.toggleEditLayers();
       return;
     }
     if (this.state.activeVerb) {
@@ -787,7 +875,7 @@ class LambdaStore {
   }
 
   setVerb(verb: "copy" | "paste" | "reset" | null): void {
-    this.update((s) => ({ ...s, activeVerb: s.activeVerb === verb ? null : verb }));
+    this.update((s) => ({ ...s, editLayers: false, activeVerb: s.activeVerb === verb ? null : verb }));
   }
 
   applyVerbOnStrip(stripId: string): boolean {
@@ -799,55 +887,47 @@ class LambdaStore {
       this.update((s) => ({
         ...s,
         activeVerb: null,
-        clipboard: {
-          sourceName: strip.name,
-          kind: "strip",
-          data: { trimDb: strip.trimDb, polarity: strip.polarity, inserts: structuredClone(strip.inserts) },
-        },
+        clipboard: { sourceName: strip.name, data: copyProcessing(strip) },
       }));
       this.showHint(`Copied ${strip.name}`);
       return true;
     }
-    if (verb === "paste" && this.state.clipboard?.kind === "strip") {
-      const payload = this.state.clipboard.data as { trimDb: number; polarity: boolean; inserts: Strip["inserts"] };
-      this.update(
-        (s) => ({
-          ...s,
-          activeVerb: null,
-          strips: s.strips.map((st) =>
-            st.id === stripId
-              ? { ...st, trimDb: payload.trimDb, polarity: payload.polarity, inserts: structuredClone(payload.inserts) }
-              : st
-          ),
-        }),
-        stripId
-      );
-      this.showHint(`Pasted ${this.state.clipboard.sourceName} onto ${strip.name}`);
-      return true;
+
+    const clipboard = this.state.clipboard;
+    if (verb === "paste" && !clipboard) return false;
+    const paste = verb === "paste" && clipboard;
+    const result = paste ? pasteProcessing(strip, paste.data) : resetProcessing(strip);
+    this.update(
+      (s) => ({
+        ...s,
+        revision: s.revision + 1,
+        strips: s.strips.map((st) => st.id === stripId ? result : st),
+      }),
+      stripId
+    );
+    this.showHint(paste
+      ? `Pasted ${paste.sourceName} onto ${strip.name}`
+      : `Reset processing on ${strip.name}`);
+    return true;
+  }
+
+  restoreDisplayScale(): void {
+    let saved = 1;
+    try {
+      const value = localStorage.getItem("lambda-display-scale")?.trim();
+      if (value) saved = value.endsWith("%") ? Number(value.slice(0, -1)) / 100 : Number(value);
+    } catch {
+      // Browser storage can be disabled.
     }
-    if (verb === "reset") {
-      this.update(
-        (s) => ({
-          ...s,
-          activeVerb: null,
-          strips: s.strips.map((st) =>
-            st.id === stripId ? { ...st, faderDb: 0, pan: 0, trimDb: 0, polarity: false, mute: false } : st
-          ),
-        }),
-        stripId
-      );
-      this.showHint(`Reset ${strip.name}`);
-      return true;
-    }
-    return false;
+    const scale = DISPLAY_SCALES.find((sc) => sc === saved && scaleFits(sc, window.innerWidth)) ?? 1;
+    if (this.scaleRevertTimer !== null) clearInterval(this.scaleRevertTimer);
+    this.scaleRevertTimer = null;
+    this.update((s) => ({ ...s, displayScale: scale, pendingScaleRevert: null }));
   }
 
   setDisplayScale(scale: DisplayScale): void {
-    const previous = this.state.displayScale;
-    if (scale === previous) return;
-    if (typeof document !== "undefined") {
-      document.documentElement.style.setProperty("--ui-scale", String(scale));
-    }
+    if (scale === this.state.displayScale || !scaleFits(scale, window.innerWidth)) return;
+    const previous = this.state.pendingScaleRevert?.previous ?? this.state.displayScale;
     if (this.scaleRevertTimer !== null) clearInterval(this.scaleRevertTimer);
     this.update((s) => ({
       ...s,
@@ -887,10 +967,9 @@ class LambdaStore {
       this.scaleRevertTimer = null;
     }
     const prev = this.state.pendingScaleRevert?.previous ?? 1.0;
-    if (typeof document !== "undefined") {
-      document.documentElement.style.setProperty("--ui-scale", String(prev));
-    }
-    this.update((s) => ({ ...s, displayScale: prev, pendingScaleRevert: null }));
+    this.update((s) => ({
+      ...s, displayScale: scaleFits(prev, window.innerWidth) ? prev : 1, pendingScaleRevert: null,
+    }));
   }
 
   setScreenLocked(locked: boolean): void {
@@ -935,6 +1014,7 @@ class LambdaStore {
   }
 
   toggleRecorderArm(trackId: number): void {
+    if (!isDemo(this.state) || this.state.safety.recording) return;
     this.update((s) => ({
       ...s,
       recorderTracks: s.recorderTracks.map((t) =>

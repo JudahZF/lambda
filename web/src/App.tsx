@@ -3,28 +3,19 @@ import { NameBar, SoftKeyBar } from "@/components/console/BottomBars";
 import { ActiveOverlays } from "@/components/console/Overlays";
 import { SystemBanners, TopBar } from "@/components/console/TopBar";
 import { lambdaStore, useScreen, useShowState } from "@/engine/store";
+import { scaleFits } from "@/lib/tokens";
 import { MixerScreen } from "@/screens/MixerScreen";
 import { StripScreen } from "@/screens/StripScreen";
-
-// Secondary screens are code-split AND prefetched during browser idle after first paint
-const loadMeters = () => import("@/screens/MetersScreen");
-const loadPatch = () => import("@/screens/PatchScreen");
-const loadScenes = () => import("@/screens/ScenesScreen");
-const loadRecorder = () => import("@/screens/RecorderScreen");
-const loadSetup = () => import("@/screens/SetupScreen");
-const loadNetConnect = () => import("@/screens/NetworkConnectScreens");
-
-const MetersScreen = React.lazy(loadMeters);
-const PatchScreen = React.lazy(loadPatch);
-const ScenesScreen = React.lazy(loadScenes);
-const RecorderScreen = React.lazy(loadRecorder);
-const SetupScreen = React.lazy(loadSetup);
-const NetworkScreen = React.lazy(() => loadNetConnect().then((m) => ({ default: m.NetworkScreen })));
-const ConnectScreen = React.lazy(() => loadNetConnect().then((m) => ({ default: m.ConnectScreen })));
+import MetersScreen from "@/screens/MetersScreen";
+import PatchScreen from "@/screens/PatchScreen";
+import RecorderScreen from "@/screens/RecorderScreen";
+import ScenesScreen from "@/screens/ScenesScreen";
+import SetupScreen from "@/screens/SetupScreen";
+import { ConnectScreen, NetworkScreen } from "@/screens/NetworkConnectScreens";
 
 export function App() {
   const screen = useScreen();
-  const pendingScale = useShowState((s) => s.pendingScaleRevert);
+  const scale = useShowState((s) => s.displayScale);
   const screenLocked = useShowState((s) => s.screenLocked);
   const contentRef = React.useRef<HTMLDivElement>(null);
   const shellRef = React.useRef<HTMLDivElement>(null);
@@ -37,7 +28,7 @@ export function App() {
       if (screenLocked) el.setAttribute("inert", "");
       else el.removeAttribute("inert");
     }
-    if (screenLocked && document.activeElement instanceof HTMLElement) {
+    if (screenLocked && document.activeElement instanceof HTMLElement && el?.contains(document.activeElement)) {
       document.activeElement.blur();
     }
   }, [screenLocked]);
@@ -47,27 +38,19 @@ export function App() {
     contentH: 868,
   }));
 
-  // Prefetch all secondary chunks once browser is idle so a live show never stalls on Wi-Fi
-  React.useEffect(() => {
-    const prefetch = () => {
-      void loadMeters();
-      void loadPatch();
-      void loadScenes();
-      void loadRecorder();
-      void loadSetup();
-      void loadNetConnect();
-    };
-    const win = window as Window & {
-      requestIdleCallback?: (cb: () => void) => number;
-      cancelIdleCallback?: (id: number) => void;
-    };
-    if (win.requestIdleCallback) {
-      const id = win.requestIdleCallback(prefetch);
-      return () => win.cancelIdleCallback?.(id);
-    }
-    const t = globalThis.setTimeout(prefetch, 600);
-    return () => globalThis.clearTimeout(t);
+  React.useLayoutEffect(() => {
+    lambdaStore.restoreDisplayScale();
   }, []);
+
+  React.useLayoutEffect(() => {
+    if (!scaleFits(scale, dims.w)) {
+      lambdaStore.revertDisplayScale();
+      return;
+    }
+    const root = document.documentElement;
+    root.style.setProperty("--ui-scale", String(scale));
+    return () => { root.style.removeProperty("--ui-scale"); };
+  }, [scale, dims.w]);
 
   // Track window and content dimensions via ResizeObserver (never inside rAF)
   React.useEffect(() => {
@@ -106,16 +89,18 @@ export function App() {
   React.useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       // Block all console shortcuts while the surface is locked
-      if (lambdaStore.getState().screenLocked) return;
+      const { screenLocked, overlay, touchKeyboardTarget, pendingScaleRevert } = lambdaStore.getState();
+      if (screenLocked || e.defaultPrevented) return;
       if (e.key === "Escape") {
-        if (pendingScale) {
+        e.preventDefault();
+        if (pendingScaleRevert && overlay.kind === "none" && !touchKeyboardTarget) {
           lambdaStore.revertDisplayScale();
           return;
         }
         lambdaStore.closeTopmostOverlay();
         return;
       }
-      if (e.repeat) return;
+      if (overlay.kind !== "none" || touchKeyboardTarget || e.repeat) return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       const target = e.target as HTMLElement | null;
       if (
@@ -137,9 +122,9 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [pendingScale]);
+  }, []);
 
-  const showSoftKeys = dims.h >= 900;
+  const showSoftKeys = dims.h / scale >= 900;
 
   return (
     <div className="h-screen w-screen overflow-hidden flex flex-col bg-base text-ink">
@@ -150,7 +135,7 @@ export function App() {
         <main ref={contentRef} className="flex-1 min-h-0 flex flex-col overflow-hidden">
           {screen === "mixer" && <MixerScreen containerWidth={dims.w} />}
           {screen === "strip" && (
-            <StripScreen containerWidth={dims.w} contentHeight={dims.contentH} />
+            <StripScreen containerWidth={dims.w / scale} contentHeight={dims.contentH / scale} />
           )}
           <React.Suspense
             fallback={

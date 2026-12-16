@@ -198,8 +198,7 @@ export function createDemoShow(): ShowState {
               uncompensated: false,
               latencySamples: 0,
               mixPct: 100,
-              decaySec: 2.4,
-              delayMs: 375,
+              ...(b.id === "bus-fx1" ? { decaySec: 2.4 } : { delayMs: 375 }),
             },
             null,
             null,
@@ -379,7 +378,7 @@ export function createDemoShow(): ShowState {
       { id: "sk-2", label: "Mute FX", action: "mute-group", targetId: "mg-3" },
       { id: "sk-3", label: "Spill Drums", action: "dca-spill", targetId: "dca-1" },
       { id: "sk-4", label: "Spill Vocals", action: "dca-spill", targetId: "dca-3" },
-      { id: "sk-5", label: "Tap Delay", action: "tap-tempo" },
+      { id: "sk-5", label: "Tap Delay", action: "tap-tempo", targetId: "bus-fx2" },
       { id: "sk-6", label: "Clear Solo", action: "clear-solo" },
     ],
     patchInputs: (() => {

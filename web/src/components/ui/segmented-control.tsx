@@ -27,7 +27,7 @@ export function SegmentedControlItem({
   return (
     <UiSegmentedControlItem
       className={cn(
-        "flex-1 inline-flex items-center justify-center min-h-[2.75rem] px-2.5 rounded-[4px] text-[0.875rem] font-medium text-ink-dim cursor-pointer select-none",
+        "flex-auto inline-flex items-center justify-center min-h-12 min-w-12 px-2.5 rounded-[4px] text-[0.875rem] font-medium text-ink-dim cursor-pointer select-none",
         "hover:bg-hover-fill hover:text-ink",
         "data-checked:bg-accent data-checked:text-accent-ink data-checked:font-semibold",
         "data-disabled:opacity-40 data-disabled:cursor-default",

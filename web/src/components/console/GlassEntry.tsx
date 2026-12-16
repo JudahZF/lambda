@@ -1,16 +1,11 @@
 import * as React from "react";
 import { Button } from "@/components/ui/button";
-import { parseTypedValue } from "@/lib/tokens";
+import type { ActiveOverlay } from "@/engine/types";
+import { formatPan, parseTypedValue } from "@/lib/tokens";
 
-export interface NumberPadProps {
-  title: string;
-  unit: "dB" | "Hz" | "ms" | "pan" | "%" | "Q";
-  min: number;
-  max: number;
-  current: number;
-  onCommit: (value: number) => void;
+type NumberPadProps = Omit<Extract<ActiveOverlay, { kind: "numpad" }>, "kind"> & {
   onClose: () => void;
-}
+};
 
 /**
  * Touch-first Number Pad (ui-design.md §3.3):
@@ -23,34 +18,57 @@ export function NumberPad({
   min,
   max,
   current,
+  allowOff = false,
+  step,
   onCommit,
   onClose,
 }: NumberPadProps) {
+  const pan = unit === "pan";
+  const canMute = unit === "dB" && allowOff;
   const [draft, setDraft] = React.useState(
-    Number.isFinite(current) ? String(Math.round(current * 10) / 10) : ""
+    pan ? formatPan(current) : Number.isFinite(current) ? String(current) : canMute ? "-∞" : ""
   );
   const [error, setError] = React.useState<string | null>(null);
+  const replace = React.useRef(true);
+
+  const edit = (value: string) => {
+    setError(null);
+    replace.current = false;
+    setDraft(value);
+  };
 
   const append = (ch: string) => {
-    setError(null);
-    setDraft((prev) => prev + ch);
+    const text = replace.current ? "" : draft;
+    if (pan && (ch === "L" || ch === "R")) {
+      edit(ch + text.replace(/[LRC]/gi, ""));
+    } else if (ch === "C" || ch === "-∞") {
+      edit(ch);
+      replace.current = true;
+    } else {
+      edit(text + ch);
+    }
   };
 
   const commit = () => {
-    const parsed = parseTypedValue(draft, unit);
-    if (parsed === null) {
-      setError("Cannot read");
+    const value = parseTypedValue(draft, unit);
+    if (value === null || (!Number.isFinite(value) && !(canMute && value === -Infinity))) {
+      setError(pan ? "Choose L or R and enter 0 to 100, or choose C" : "Enter a valid value");
       return;
     }
-    if (Number.isFinite(parsed) && (parsed < min || parsed > max)) {
+    if (Number.isFinite(value) && (value < min || value > max)) {
       setError(`Range ${min} to ${max} ${unit}`);
       return;
     }
-    onCommit(parsed);
+    if (step && Math.abs((value - min) / step - Math.round((value - min) / step)) > 1e-6) {
+      setError(`Use steps of ${step} ${unit}`);
+      return;
+    }
+    onCommit(value);
     onClose();
   };
 
-  const keys = ["7", "8", "9", "4", "5", "6", "1", "2", "3", "-", "0", "."];
+  const keys = ["7", "8", "9", "4", "5", "6", "1", "2", "3",
+    ...(pan ? ["L", "0", "R"] : ["-", "0", "."])];
 
   return (
     <div
@@ -66,13 +84,23 @@ export function NumberPad({
         </div>
 
         <div className="rounded-[6px] console-well px-3 py-2 flex items-center justify-between min-h-[3.5rem]">
-          <span className="font-mono text-[1.75rem] text-ink tabular-nums">
-            {draft || "—"}
-          </span>
+          <input
+            aria-label={title}
+            autoFocus
+            inputMode="none"
+            autoComplete="off"
+            className="min-w-0 flex-1 font-mono text-[1.5rem] text-ink tabular-nums"
+            value={draft}
+            onFocus={(e) => e.target.select()}
+            onChange={(e) => edit(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.repeat) commit();
+            }}
+          />
           <span className="font-mono text-[0.875rem] text-ink-dim">{unit}</span>
         </div>
 
-        {error && <p className="text-[0.875rem] text-fault">{error}</p>}
+        {error && <p role="alert" className="text-[0.875rem] text-fault">{error}</p>}
 
         <div className="grid grid-cols-3 gap-2">
           {keys.map((k) => (
@@ -87,22 +115,15 @@ export function NumberPad({
           ))}
         </div>
 
-        <div className="grid grid-cols-3 gap-2">
-          <Button size="control" variant="outline" onClick={() => setDraft((d) => d.slice(0, -1))}>
-            Back
-          </Button>
-          {unit === "dB" ? (
-            <Button size="control" variant="outline" onClick={() => { onCommit(-Infinity); onClose(); }}>
-              −∞
-            </Button>
-          ) : (
-            <Button size="control" variant="outline" onClick={() => setDraft("")}>
-              Clear
-            </Button>
-          )}
-          <Button size="control" variant="primary" onClick={commit}>
-            Apply
-          </Button>
+        <div className="flex gap-2 [&>button]:flex-1">
+          <Button size="control" variant="outline" onClick={() => edit(draft.slice(0, -1))}>Back</Button>
+          <Button size="control" variant="outline" onClick={() => edit("")}>Clear</Button>
+          {canMute && <Button size="control" variant="outline" onClick={() => append("-∞")}>−∞</Button>}
+          {pan && <Button size="control" variant="outline" onClick={() => append("C")}>C</Button>}
+        </div>
+        <div className="grid grid-cols-2 gap-2">
+          <Button size="control" variant="outline" onClick={onClose}>Cancel</Button>
+          <Button size="control" variant="primary" onClick={commit}>Apply</Button>
         </div>
       </div>
     </div>

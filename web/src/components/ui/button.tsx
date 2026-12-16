@@ -15,15 +15,15 @@ export const buttonVariants = cva(
         ghost:
           "bg-transparent text-ink-dim hover:bg-hover-fill hover:text-ink border border-transparent",
         warn:
-          "bg-warn text-base font-semibold border border-warn console-keycap",
+          "bg-warn text-background font-semibold border border-warn console-keycap",
         warnTint:
           "bg-warn-tint text-warn border border-warn",
         fault:
-          "bg-fault text-base font-semibold border border-fault console-keycap",
+          "bg-fault text-background font-semibold border border-fault console-keycap",
         faultTint:
           "bg-fault-tint text-fault border border-fault",
         info:
-          "bg-info text-base font-semibold border border-info console-keycap",
+          "bg-info text-background font-semibold border border-info console-keycap",
         infoTint:
           "bg-info-tint text-info border border-info",
         outline:

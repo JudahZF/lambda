@@ -2,17 +2,16 @@ import * as React from "react";
 import { ChevronLeft, ChevronRight, Plus, Trash2 } from "lucide-react";
 import { DynamicsCanvas } from "@/components/console/DynamicsCanvas";
 import { EqCanvas } from "@/components/console/EqCanvas";
-import { Fader } from "@/components/console/Fader";
+import { StripFader, useMixDestination } from "@/components/console/StripFader";
 import { HoldButton } from "@/components/console/HoldButton";
 import { MeterBar } from "@/components/console/MeterBar";
 import { MiniEqSvg } from "@/components/console/MiniEqSvg";
-import { PluginStreamCanvas } from "@/components/console/PluginStreamCanvas";
 import { RelativeTrack } from "@/components/console/RelativeTrack";
 import { Button } from "@/components/ui/button";
 import { Card, StatusPill } from "@/components/ui/primitives";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { Toggle } from "@/components/ui/toggle";
-import { lambdaStore, useShowState, useStrip } from "@/engine/store";
+import { canEditPreamp, lambdaStore, useShowState, useStrip } from "@/engine/store";
 import { EQ_BAND_COLORS, LAYOUT, STRIP_COLORS } from "@/lib/tokens";
 import { cn } from "@/lib/utils";
 
@@ -22,7 +21,7 @@ import { cn } from "@/lib/utils";
  *   Avantis top ribbon (80 px) when content height >= 900 px.
  * - Mix Column (150 px) + Pinned Main Column (132 px, visible at >= 1440 px).
  * - Displays Input/Preamp (48V HoldButton + RelativeTrack), 8-Band PEQ + RTA Canvas + all-band grid,
- *   Dynamics Transfer/GR Canvas, or whole-pixel Streamed Plug-in Editor.
+ *   Dynamics Transfer/GR Canvas, or the stored insert details.
  */
 export function StripScreen({
   containerWidth,
@@ -41,10 +40,11 @@ export function StripScreen({
   useShowState((s) => s.dcas);
 
   const strip = useStrip(selectedStripId) ?? strips[0];
+  const mixBus = useMixDestination(strip);
   const mainStrip = strips.find((st) => st.busKind === "main");
   const [activeBlock, setActiveBlock] = React.useState<"input" | number>(selectedInsertIndex);
   const [selectedEqBand, setSelectedEqBand] = React.useState(2);
-  const [pluginOpen, setPluginOpen] = React.useState(false);
+  const preampEnabled = useShowState((s) => canEditPreamp(s, strip?.preamp));
 
   React.useEffect(() => {
     setActiveBlock(selectedInsertIndex);
@@ -100,19 +100,9 @@ export function StripScreen({
         return (
           <div
             key={i}
-            onClick={() => {
-              if (fx) {
-                setActiveBlock(i);
-                lambdaStore.selectInsert(i);
-              } else {
-                lambdaStore.setOverlay({ kind: "fx-picker", stripId: strip.id, slotIndex: i });
-              }
-            }}
-            role="button"
-            tabIndex={0}
             className={cn(
-              "rounded-[6px] border p-1.5 text-left flex flex-col justify-between cursor-pointer shrink-0",
-              isRibbonTop ? "w-[8.5rem]" : fx ? "w-full min-h-[4.75rem]" : "w-full h-[3rem]",
+              "relative rounded-[6px] border flex shrink-0",
+              isRibbonTop ? "w-[8.5rem]" : fx ? "w-full min-h-[4.75rem]" : "w-full min-h-12",
               isSel
                 ? "border-2 border-accent bg-info-tint/30"
                 : fx
@@ -120,37 +110,49 @@ export function StripScreen({
                   : "border-dashed border-hairline bg-base/40 hover:bg-hover-fill"
             )}
           >
-            <div className="flex items-center justify-between gap-1">
+            <button
+              type="button"
+              aria-pressed={isSel}
+              className="flex-1 min-w-0 min-h-12 flex flex-col justify-between text-left p-1.5 cursor-pointer"
+              onClick={() => {
+                if (fx) {
+                  setActiveBlock(i);
+                  lambdaStore.selectInsert(i);
+                } else {
+                  lambdaStore.setOverlay({ kind: "fx-picker", stripId: strip.id, slotIndex: i });
+                }
+              }}
+            >
               <span className="font-mono text-[0.6875rem] text-ink-dim">Ins {i + 1}</span>
-              {fx && (
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    lambdaStore.toggleInsertBypass(strip.id, i);
-                  }}
-                  className={cn(
-                    "px-1.5 py-0.5 rounded-[4px] text-[0.6875rem] font-semibold cursor-pointer",
-                    fx.bypassed ? "bg-segment-off text-ink-dim" : "bg-success/20 text-success"
+              {fx ? (
+                <>
+                  {fx.eqBands && (
+                    <MiniEqSvg bands={fx.eqBands} bypassed={fx.bypassed} className="w-[calc(100%-2.75rem)] h-[22px]" />
                   )}
-                >
-                  {fx.bypassed ? "BYP" : "IN"}
-                </button>
+                  <span className="w-full text-[0.8125rem] font-semibold text-ink truncate">{fx.name}</span>
+                </>
+              ) : (
+                <span className="text-[0.75rem] text-ink-dim flex items-center gap-1">
+                  {firstEmpty && <Plus className="w-3.5 h-3.5" />}
+                  {firstEmpty ? "Add FX" : "Empty"}
+                </span>
               )}
-            </div>
-
-            {fx ? (
-              <>
-                {fx.eqBands && (
-                  <MiniEqSvg bands={fx.eqBands} bypassed={fx.bypassed} className="w-full h-[22px]" />
-                )}
-                <span className="text-[0.8125rem] font-semibold text-ink truncate">{fx.name}</span>
-              </>
-            ) : (
-              <span className="text-[0.75rem] text-ink-faint flex items-center gap-1">
-                {firstEmpty && <Plus className="w-3.5 h-3.5" />}
-                {firstEmpty ? "Add FX" : "Empty"}
-              </span>
+            </button>
+            {fx && (
+              <button
+                type="button"
+                aria-label={`Bypass insert ${i + 1} · ${fx.name}`}
+                aria-pressed={fx.bypassed}
+                onClick={() => lambdaStore.toggleInsertBypass(strip.id, i)}
+                className="absolute top-0 right-0 w-12 h-12 flex justify-center items-center cursor-pointer"
+              >
+                <span className={cn(
+                  "px-1.5 py-1 rounded-[4px] text-[0.75rem] font-semibold",
+                  fx.bypassed ? "bg-segment-off text-ink-dim" : "bg-success/20 text-success"
+                )}>
+                  {fx.bypassed ? "BYP" : "IN"}
+                </span>
+              </button>
             )}
           </div>
         );
@@ -225,7 +227,7 @@ export function StripScreen({
           {/* Active Processor Stage */}
           <div className="flex-1 min-w-0 min-h-0 p-3 flex flex-col gap-3 overflow-hidden">
             {activeBlock === "input" ? (
-              <div className="flex-1 min-h-0 grid grid-cols-2 gap-3 overflow-auto">
+              <div key={strip.id} className="flex-1 min-h-0 grid grid-cols-2 gap-3 overflow-auto">
                 <Card className="flex flex-col gap-4">
                   <div className="flex items-center justify-between">
                     <h2 className="text-[1.0625rem] font-semibold text-ink">Preamp & Source</h2>
@@ -245,8 +247,8 @@ export function StripScreen({
                     <>
                       <div className="flex items-center justify-between">
                         <StatusPill
-                          tone={strip.preamp.online ? "success" : "warn"}
-                          label={`${strip.preamp.driverTitle} · ${strip.preamp.targetName}`}
+                          tone={preampEnabled ? "success" : "warn"}
+                          label={`${strip.preamp.driverTitle} · ${strip.preamp.targetName} · ${preampEnabled ? "Demo" : "Read-only"}`}
                         />
                       </div>
                       {strip.preamp.showPhantom48v !== strip.preamp.devicePhantom48v && (
@@ -255,8 +257,9 @@ export function StripScreen({
                             48 V differs from device. Hold 48V to apply.
                           </span>
                           <Button
-                            size="compact"
+                            size="row"
                             variant="outline"
+                            disabled={!preampEnabled}
                             onClick={() => lambdaStore.keepDevicePhantom48v(strip.id)}
                           >
                             Keep device
@@ -264,6 +267,7 @@ export function StripScreen({
                         </div>
                       )}
                       <RelativeTrack
+                        disabled={!preampEnabled}
                         label="Preamp gain"
                         showValue={strip.preamp.showGainDb}
                         deviceValue={strip.preamp.deviceGainDb}
@@ -277,6 +281,7 @@ export function StripScreen({
                         <Toggle
                           size="row"
                           tone="warn"
+                          disabled={!preampEnabled}
                           pressed={strip.preamp.pad}
                           onPressedChange={(pad) => lambdaStore.updatePreamp(strip.id, { pad })}
                         >
@@ -284,12 +289,14 @@ export function StripScreen({
                         </Toggle>
                         <HoldButton
                           label={strip.preamp.devicePhantom48v ? "48V on" : "48V"}
+                          disabled={!preampEnabled}
                           active={strip.preamp.devicePhantom48v}
                           onTrigger={() => lambdaStore.applyPhantom48v(strip.id)}
                         />
                         <Toggle
                           size="row"
                           tone="info"
+                          disabled={!preampEnabled}
                           pressed={strip.preamp.hpfOn}
                           onPressedChange={(hpfOn) => lambdaStore.updatePreamp(strip.id, { hpfOn })}
                         >
@@ -351,14 +358,14 @@ export function StripScreen({
                 </Card>
               </div>
             ) : activeFx ? (
-              <div className="flex-1 min-h-0 flex flex-col gap-2.5 overflow-hidden">
+              <div key={activeFx.id} className="flex-1 min-h-0 flex flex-col gap-2.5 overflow-auto">
                 {/* Active FX Toolbar */}
                 <div className="flex items-center justify-between gap-2 shrink-0">
                   <div className="flex items-center gap-2.5">
                     <h2 className="text-[1.0625rem] font-semibold text-ink">{activeFx.name}</h2>
                     <StatusPill
-                      tone={activeFx.bypassed ? "dim" : "success"}
-                      label={activeFx.bypassed ? "Bypassed" : "Ready"}
+                      tone={activeFx.state === "ready" && !activeFx.bypassed ? "success" : "dim"}
+                      label={activeFx.bypassed ? "Bypassed" : activeFx.state === "ready" ? "Ready" : activeFx.state}
                     />
                     {activeFx.latencySamples > 0 && (
                       <span className="font-mono text-[0.75rem] text-ink-dim">
@@ -372,7 +379,7 @@ export function StripScreen({
                       tone="info"
                       pressed={activeFx.bypassed}
                       onPressedChange={() =>
-                        lambdaStore.toggleInsertBypass(strip.id, activeBlock as number)
+                        lambdaStore.toggleInsertBypass(strip.id, activeBlock)
                       }
                     >
                       {activeFx.bypassed ? "Bypassed" : "Bypass"}
@@ -380,7 +387,9 @@ export function StripScreen({
                     <Button
                       size="row"
                       variant="outline"
-                      onClick={() => lambdaStore.removeInsert(strip.id, activeBlock as number)}
+                      onClick={() => lambdaStore.setOverlay({
+                        kind: "remove-insert", stripId: strip.id, slotIndex: activeBlock, fxId: activeFx.id,
+                      })}
                     >
                       <Trash2 className="w-4 h-4" />
                       <span>Remove</span>
@@ -390,7 +399,7 @@ export function StripScreen({
 
                 {/* EQ View: Display on top + all-8-band controls underneath */}
                 {activeFx.eqBands && (
-                  <div className="flex-1 min-h-0 flex flex-col gap-2.5 overflow-hidden">
+                  <div className="flex-1 min-h-0 flex flex-col gap-2.5 overflow-auto">
                     <div className="flex-1 min-h-[200px]">
                       <EqCanvas
                         bands={activeFx.eqBands}
@@ -398,7 +407,7 @@ export function StripScreen({
                         bypassed={activeFx.bypassed}
                         onSelectBand={setSelectedEqBand}
                         onChangeBand={(idx, patch) =>
-                          lambdaStore.updateEqBand(strip.id, activeBlock as number, idx, patch)
+                          lambdaStore.updateEqBand(strip.id, activeBlock, idx, patch)
                         }
                       />
                     </div>
@@ -410,11 +419,11 @@ export function StripScreen({
                       const stepFreq = (dir: -1 | 1) => {
                         const factor = dir > 0 ? 1.06 : 1 / 1.06;
                         const next = Math.max(20, Math.min(20000, Math.round(sb.freqHz * factor)));
-                        lambdaStore.updateEqBand(strip.id, activeBlock as number, selectedEqBand, { freqHz: next });
+                        lambdaStore.updateEqBand(strip.id, activeBlock, selectedEqBand, { freqHz: next });
                       };
                       const stepGain = (delta: number) => {
                         const next = Math.max(-18, Math.min(18, Math.round((sb.gainDb + delta) * 10) / 10));
-                        lambdaStore.updateEqBand(strip.id, activeBlock as number, selectedEqBand, { gainDb: next });
+                        lambdaStore.updateEqBand(strip.id, activeBlock, selectedEqBand, { gainDb: next });
                       };
                       return (
                         <div className="grid grid-cols-3 gap-2 shrink-0 rounded-[8px] border border-hairline bg-surface p-2">
@@ -426,7 +435,7 @@ export function StripScreen({
                                 variant="outline"
                                 onClick={() => stepFreq(-1)}
                                 aria-label="Decrease frequency"
-                                className="h-[2.75rem] min-w-[2.75rem] px-0"
+                                className="h-12 min-w-12 px-0"
                               >
                                 −
                               </Button>
@@ -441,10 +450,10 @@ export function StripScreen({
                                     max: 20000,
                                     current: sb.freqHz,
                                     onCommit: (v) =>
-                                      lambdaStore.updateEqBand(strip.id, activeBlock as number, selectedEqBand, { freqHz: v }),
+                                      lambdaStore.updateEqBand(strip.id, activeBlock, selectedEqBand, { freqHz: v }),
                                   })
                                 }
-                                className="h-[2.75rem] px-2 rounded-[4px] bg-hover-fill font-mono text-[0.875rem] text-ink tabular-nums cursor-pointer"
+                                className="h-12 min-w-12 px-2 rounded-[4px] bg-hover-fill font-mono text-[0.875rem] text-ink tabular-nums cursor-pointer"
                               >
                                 {sb.freqHz >= 1000 ? `${(sb.freqHz / 1000).toFixed(2)} kHz` : `${sb.freqHz} Hz`}
                               </button>
@@ -453,7 +462,7 @@ export function StripScreen({
                                 variant="outline"
                                 onClick={() => stepFreq(1)}
                                 aria-label="Increase frequency"
-                                className="h-[2.75rem] min-w-[2.75rem] px-0"
+                                className="h-12 min-w-12 px-0"
                               >
                                 +
                               </Button>
@@ -469,7 +478,7 @@ export function StripScreen({
                                 disabled={gainDisabled}
                                 onClick={() => stepGain(-0.5)}
                                 aria-label="Decrease gain"
-                                className="h-[2.75rem] min-w-[2.75rem] px-0"
+                                className="h-12 min-w-12 px-0"
                               >
                                 −
                               </Button>
@@ -485,10 +494,10 @@ export function StripScreen({
                                     max: 18,
                                     current: sb.gainDb,
                                     onCommit: (v) =>
-                                      lambdaStore.updateEqBand(strip.id, activeBlock as number, selectedEqBand, { gainDb: v }),
+                                      lambdaStore.updateEqBand(strip.id, activeBlock, selectedEqBand, { gainDb: v }),
                                   })
                                 }
-                                className="h-[2.75rem] px-2 rounded-[4px] bg-hover-fill font-mono text-[0.875rem] text-ink tabular-nums cursor-pointer disabled:opacity-40"
+                                className="h-12 min-w-12 px-2 rounded-[4px] bg-hover-fill font-mono text-[0.875rem] text-ink tabular-nums cursor-pointer disabled:opacity-40"
                               >
                                 {sb.gainDb >= 0 ? "+" : ""}{sb.gainDb.toFixed(1)} dB
                               </button>
@@ -498,7 +507,7 @@ export function StripScreen({
                                 disabled={gainDisabled}
                                 onClick={() => stepGain(0.5)}
                                 aria-label="Increase gain"
-                                className="h-[2.75rem] min-w-[2.75rem] px-0"
+                                className="h-12 min-w-12 px-0"
                               >
                                 +
                               </Button>
@@ -512,12 +521,12 @@ export function StripScreen({
                                 size="row"
                                 variant="outline"
                                 onClick={() =>
-                                  lambdaStore.updateEqBand(strip.id, activeBlock as number, selectedEqBand, {
-                                    q: Math.max(0.3, Math.round((sb.q - 0.2) * 10) / 10),
+                                  lambdaStore.updateEqBand(strip.id, activeBlock, selectedEqBand, {
+                                    q: Math.max(0.1, Math.round((sb.q - 0.2) * 10) / 10),
                                   })
                                 }
                                 aria-label="Decrease Q"
-                                className="h-[2.75rem] min-w-[2.75rem] px-0"
+                                className="h-12 min-w-12 px-0"
                               >
                                 −
                               </Button>
@@ -528,16 +537,16 @@ export function StripScreen({
                                     kind: "numpad",
                                     title: `Band ${selectedEqBand + 1} Q`,
                                     unit: "Q",
-                                    min: 0.3,
-                                    max: 12,
+                                    min: 0.1,
+                                    max: 10,
                                     current: sb.q,
                                     onCommit: (v) =>
-                                      lambdaStore.updateEqBand(strip.id, activeBlock as number, selectedEqBand, {
+                                      lambdaStore.updateEqBand(strip.id, activeBlock, selectedEqBand, {
                                         q: Math.round(v * 10) / 10,
                                       }),
                                   })
                                 }
-                                className="h-[2.75rem] px-2 rounded-[4px] bg-hover-fill font-mono text-[0.875rem] text-ink tabular-nums cursor-pointer"
+                                className="h-12 min-w-12 px-2 rounded-[4px] bg-hover-fill font-mono text-[0.875rem] text-ink tabular-nums cursor-pointer"
                               >
                                 {sb.q.toFixed(1)}
                               </button>
@@ -545,12 +554,12 @@ export function StripScreen({
                                 size="row"
                                 variant="outline"
                                 onClick={() =>
-                                  lambdaStore.updateEqBand(strip.id, activeBlock as number, selectedEqBand, {
-                                    q: Math.min(12, Math.round((sb.q + 0.2) * 10) / 10),
+                                  lambdaStore.updateEqBand(strip.id, activeBlock, selectedEqBand, {
+                                    q: Math.min(10, Math.round((sb.q + 0.2) * 10) / 10),
                                   })
                                 }
                                 aria-label="Increase Q"
-                                className="h-[2.75rem] min-w-[2.75rem] px-0"
+                                className="h-12 min-w-12 px-0"
                               >
                                 +
                               </Button>
@@ -566,45 +575,43 @@ export function StripScreen({
                         return (
                           <div
                             key={idx}
-                            onClick={() => setSelectedEqBand(idx)}
                             className={cn(
-                              "rounded-[6px] border p-2 flex flex-col gap-1 cursor-pointer bg-surface",
-                              isSel ? "border-2 border-accent bg-info-tint/20" : "border-hairline"
+                              "relative rounded-[6px] border bg-surface",
+                              isSel ? "border-accent ring-1 ring-inset ring-accent bg-info-tint/20" : "border-hairline"
                             )}
                           >
-                            <div className="flex items-center justify-between">
-                              <span
-                                style={{ color: bc }}
-                                className="font-mono text-[0.75rem] font-semibold"
-                              >
+                            <button
+                              type="button"
+                              aria-pressed={isSel}
+                              onClick={() => setSelectedEqBand(idx)}
+                              className="w-full p-2 flex flex-col gap-1 cursor-pointer text-left font-mono tabular-nums"
+                            >
+                              <span style={{ color: bc }} className="text-[0.75rem] font-semibold">
                                 B{idx + 1}
                               </span>
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  lambdaStore.updateEqBand(strip.id, activeBlock as number, idx, {
-                                    enabled: !b.enabled,
-                                  });
-                                }}
-                                className={cn(
-                                  "px-1.5 py-0.5 rounded-[3px] text-[0.6875rem] cursor-pointer",
-                                  b.enabled ? "bg-accent text-accent-ink" : "bg-segment-off text-ink-dim"
-                                )}
-                              >
+                              <span className="text-[0.8125rem] text-ink">
+                                {b.freqHz >= 1000 ? `${(b.freqHz / 1000).toFixed(2)}k` : `${b.freqHz} Hz`}
+                              </span>
+                              <span className="text-[0.8125rem] text-ink-dim">
+                                {b.shape === "hpf" || b.shape === "lpf"
+                                  ? b.shape.toUpperCase()
+                                  : `${b.gainDb >= 0 ? "+" : ""}${b.gainDb.toFixed(1)} dB · Q${b.q.toFixed(1)}`}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={`Enable band ${idx + 1}`}
+                              aria-pressed={b.enabled}
+                              onClick={() => lambdaStore.updateEqBand(strip.id, activeBlock, idx, { enabled: !b.enabled })}
+                              className="absolute top-0 right-0 w-12 h-12 flex justify-center items-center cursor-pointer"
+                            >
+                              <span className={cn(
+                                "px-1.5 py-1 rounded-[3px] text-[0.75rem]",
+                                b.enabled ? "bg-accent text-accent-ink" : "bg-segment-off text-ink-dim"
+                              )}>
                                 {b.enabled ? "On" : "Off"}
-                              </button>
-                            </div>
-                            <span className="font-mono text-[0.8125rem] text-ink tabular-nums">
-                              {b.freqHz >= 1000
-                                ? `${(b.freqHz / 1000).toFixed(2)}k`
-                                : `${b.freqHz} Hz`}
-                            </span>
-                            <span className="font-mono text-[0.8125rem] text-ink-dim tabular-nums">
-                              {b.shape === "hpf" || b.shape === "lpf"
-                                ? b.shape.toUpperCase()
-                                : `${b.gainDb >= 0 ? "+" : ""}${b.gainDb.toFixed(1)} dB · Q${b.q.toFixed(1)}`}
-                            </span>
+                              </span>
+                            </button>
                           </div>
                         );
                       })}
@@ -638,7 +645,7 @@ export function StripScreen({
                         step={0.5}
                         unit="dB"
                         onChange={(v) =>
-                          lambdaStore.updateDynamics(strip.id, activeBlock as number, {
+                          lambdaStore.updateDynamics(strip.id, activeBlock, {
                             thresholdDb: v,
                           })
                         }
@@ -652,7 +659,7 @@ export function StripScreen({
                         step={0.5}
                         unit=":1"
                         onChange={(v) =>
-                          lambdaStore.updateDynamics(strip.id, activeBlock as number, { ratio: v })
+                          lambdaStore.updateDynamics(strip.id, activeBlock, { ratio: v })
                         }
                       />
                       <RelativeTrack
@@ -664,7 +671,7 @@ export function StripScreen({
                         step={0.5}
                         unit="ms"
                         onChange={(v) =>
-                          lambdaStore.updateDynamics(strip.id, activeBlock as number, {
+                          lambdaStore.updateDynamics(strip.id, activeBlock, {
                             attackMs: v,
                           })
                         }
@@ -678,7 +685,7 @@ export function StripScreen({
                         step={5}
                         unit="ms"
                         onChange={(v) =>
-                          lambdaStore.updateDynamics(strip.id, activeBlock as number, {
+                          lambdaStore.updateDynamics(strip.id, activeBlock, {
                             releaseMs: v,
                           })
                         }
@@ -687,14 +694,36 @@ export function StripScreen({
                   </div>
                 )}
 
-                {/* Streamed VST3 Plug-in View */}
-                {activeFx.kind === "plugin" && (
-                  <PluginStreamCanvas
-                    pluginName={activeFx.name}
-                    vendor={activeFx.vendor ?? "VST3"}
-                    editorOpen={pluginOpen}
-                    onToggleEditor={() => setPluginOpen((o) => !o)}
-                  />
+                {activeFx.kind === "delay" || activeFx.kind === "reverb" ? (
+                  <Card className="max-w-[40rem] flex flex-col gap-4">
+                    {activeFx.kind === "delay" && activeFx.delayMs !== undefined && (
+                      <RelativeTrack
+                        label="Delay time" unit="ms" min={1} max={2000} step={1}
+                        showValue={activeFx.delayMs} deviceValue={activeFx.delayMs}
+                        onChange={(delayMs) => lambdaStore.updateTimeEffect(strip.id, activeBlock, { delayMs })}
+                      />
+                    )}
+                    {activeFx.kind === "reverb" && activeFx.decaySec !== undefined && (
+                      <RelativeTrack
+                        label="Decay" unit="ms" min={200} max={10000} step={10}
+                        showValue={activeFx.decaySec * 1000} deviceValue={activeFx.decaySec * 1000}
+                        onChange={(ms) => lambdaStore.updateTimeEffect(strip.id, activeBlock, { decaySec: ms / 1000 })}
+                      />
+                    )}
+                    {activeFx.mixPct !== undefined && (
+                      <RelativeTrack
+                        label="Mix" unit="%" min={0} max={100} step={1}
+                        showValue={activeFx.mixPct} deviceValue={activeFx.mixPct}
+                        onChange={(mixPct) => lambdaStore.updateTimeEffect(strip.id, activeBlock, { mixPct })}
+                      />
+                    )}
+                  </Card>
+                ) : !activeFx.eqBands && !activeFx.dynamics && (
+                  <p className="text-ink-dim">
+                    {activeFx.kind === "plugin"
+                      ? "This console has no plug-in editor connection."
+                      : "This console has no parameter editor for this effect."}
+                  </p>
                 )}
               </div>
             ) : (
@@ -720,7 +749,14 @@ export function StripScreen({
 
         {/* Right Mix Column (150 px) */}
         <aside className="w-[9.375rem] shrink-0 border-l border-hairline bg-surface p-2 flex flex-col gap-1.5 overflow-hidden">
-          <span className="text-[0.8125rem] font-semibold text-ink-dim">Strip mix</span>
+          <span
+            className="text-[0.8125rem] font-semibold text-ink-dim"
+            style={{ color: mixBus && STRIP_COLORS[mixBus.color]?.bar }}
+          >
+            {mixBus
+              ? `${strip.sends.some((send) => send.busId === mixBus.id) ? "Send" : "No send"} → ${mixBus.name}`
+              : strip.name}
+          </span>
           <Toggle
             size="control"
             tone={sipActive ? "fault" : "info"}
@@ -747,15 +783,7 @@ export function StripScreen({
             {muteInfo.ownMute ? "Mute" : muteInfo.causedBy ? `Muted · ${muteInfo.causedBy}` : "Mute"}
           </Toggle>
           <div className="flex-1 min-h-0 flex items-stretch justify-center gap-1 pt-1">
-            <Fader
-              stripId={strip.id}
-              valueDb={strip.faderDb}
-              muted={muteInfo.muted}
-              showScale
-              onDragLive={(db) => lambdaStore.setFaderLive(strip.id, db)}
-              onCommit={(db) => lambdaStore.setFaderDb(strip.id, db)}
-              className="flex-1"
-            />
+            <StripFader strip={strip} bus={mixBus} muted={muteInfo.muted} showScale />
             <MeterBar stripId={strip.id} stereo={strip.width === "stereo"} showGr />
           </div>
         </aside>
@@ -763,7 +791,7 @@ export function StripScreen({
         {/* Pinned Main Column (>= 1440 px, contract ui-design.md §5) */}
         {showPinnedMain && mainStrip && (
           <aside
-            style={{ width: LAYOUT.PINNED_COLUMN + 12 }}
+            style={{ width: `${(LAYOUT.PINNED_COLUMN + 12) / 16}rem` }}
             className="shrink-0 border-l border-hairline bg-surface px-2.5 py-2 flex flex-col gap-1.5 overflow-hidden"
           >
             <span className="text-[0.8125rem] font-semibold text-ink truncate">
@@ -790,15 +818,7 @@ export function StripScreen({
               Mute
             </Toggle>
             <div className="flex-1 min-h-0 flex items-stretch justify-center gap-1.5 pt-1">
-              <Fader
-                stripId={mainStrip.id}
-                valueDb={mainStrip.faderDb}
-                muted={mainStrip.mute}
-                showScale={false}
-                onDragLive={(db) => lambdaStore.setFaderLive(mainStrip.id, db)}
-                onCommit={(db) => lambdaStore.setFaderDb(mainStrip.id, db)}
-                className="flex-1"
-              />
+              <StripFader strip={mainStrip} muted={mainStrip.mute} showScale={false} />
               <MeterBar stripId={mainStrip.id} stereo showScale={false} className="pr-0.5" />
             </div>
           </aside>
