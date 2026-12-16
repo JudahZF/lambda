@@ -109,8 +109,9 @@ enum Started {
 
 impl EngineControl {
     /// Handles a request as [`Self::handle`] does, except a show request
-    /// that reads or writes a whole show: its job goes to the storage
-    /// thread, and this returns `None`. The answer comes later: a response
+    /// that reads or writes a whole show, a scene capture and a preset
+    /// request (`preset_jobs`): its job goes to the storage thread, and
+    /// this returns `None`. The answer comes later: a response
     /// to `id`, for the client of `from`, in the `out` of a
     /// [`Self::tick`].
     pub fn handle_request(
@@ -132,6 +133,9 @@ impl EngineControl {
             ) if self.store.is_some() => self.show_job(from, Some(id), request, now, out),
             Request::Scene(SceneRequest::Capture(capture)) if self.autosave.is_some() => {
                 self.start_capture(from, id, capture, now, out)
+            }
+            Request::Preset(request) if self.autosave.is_some() => {
+                self.preset_request(from, Some(id), request, now)
             }
             request => Some(self.handle(from, request, now, out)),
         }
@@ -245,7 +249,11 @@ impl EngineControl {
             .map_or_else(Vec::new, crate::store::Autosave::finished);
         for (ticket, result) in finished {
             let Some(waiting) = self.jobs.running.remove(&ticket) else {
-                self.finish_capture(ticket, result, now, out);
+                if self.preset_jobs.contains_key(&ticket) {
+                    self.finish_preset_job(ticket, result, out);
+                } else {
+                    self.finish_capture(ticket, result, now, out);
+                }
                 continue;
             };
             let askers = waiting.askers.clone();
@@ -549,6 +557,74 @@ mod tests {
             "a control step took {best:?}"
         );
         assert_eq!(test.store.load(id).unwrap().scenes.len(), 500);
+    }
+
+    /// Review finding: a preset list read and decoded every preset file on
+    /// the control thread. Now preset requests with a request ID run on
+    /// the storage thread and answer in a later tick, in the order sent:
+    /// a list sees the save before it, and an export comes whole.
+    #[test]
+    fn preset_requests_answer_from_the_storage_thread_in_order() {
+        use lambda_model::{FxKind, ParamValues, Preset, PresetBody, PresetFx, PresetId};
+        use lambda_protocol::{PresetFilter, PresetRequest};
+
+        let test = TestStore::new();
+        let mut engine = engine(&test, show("Show"), Duration::ZERO);
+        let mine = Preset {
+            id: PresetId::generate(),
+            name: "Vocal comp".into(),
+            factory: false,
+            body: PresetBody::Fx(PresetFx {
+                kind: FxKind::Compressor,
+                params: ParamValues::defaults(FxKind::Compressor),
+                bypass: false,
+                plugin: None,
+                disabled: false,
+                uncompensated: false,
+            }),
+        };
+        let requests = [
+            PresetRequest::Save(Box::new(mine.clone())),
+            PresetRequest::List {
+                filter: PresetFilter::Strip,
+                offset: 0,
+            },
+            PresetRequest::List {
+                filter: PresetFilter::Kind(FxKind::Compressor),
+                offset: 0,
+            },
+            PresetRequest::Get(mine.id),
+            PresetRequest::Export {
+                preset: Some(mine.id),
+                offset: 0,
+            },
+        ];
+        let now = std::time::Instant::now();
+        for (number, request) in (1..).zip(requests) {
+            let asked = engine.control.handle_request(
+                Origin::Client(DESK),
+                RequestId(number),
+                Request::Preset(request),
+                now,
+                &mut Vec::new(),
+            );
+            assert_eq!(asked, None, "the answer comes later");
+        }
+        let (answers, _) = tick_until(&mut engine, 5);
+        let numbers: Vec<u32> = answers.iter().map(|(id, _)| id.0).collect();
+        assert_eq!(numbers, [1, 2, 3, 4, 5]);
+        assert_eq!(answers[0].1, Response::Done);
+        assert!(matches!(&answers[1].1, Response::PresetList(page) if page.total == 0));
+        assert!(matches!(
+            &answers[2].1,
+            Response::PresetList(page) if page.entries.iter().any(|entry| entry.id == mine.id)
+        ));
+        assert_eq!(answers[3].1, Response::Preset(Box::new(mine.clone())));
+        let Response::PresetChunk(chunk) = &answers[4].1 else {
+            panic!("no export: {:?}", answers[4].1);
+        };
+        assert_eq!(chunk.total, chunk.data.len() as u64);
+        assert_eq!(lambda_model::PresetFile::load(&chunk.data).unwrap(), [mine]);
     }
 
     /// Review finding D4: Saves that come while one runs wait, and one more

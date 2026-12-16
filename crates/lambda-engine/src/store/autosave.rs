@@ -12,7 +12,8 @@
 //! the library, a show load, an upload's check, the autosave list), so a
 //! large show never stalls the control loop: the control thread hands a
 //! job over, and takes its result in a later tick ([`Autosave::finished`]).
-//! Jobs run in order, before a waiting autosave.
+//! The preset requests that read or write files run here too
+//! ([`Job::Preset`]). Jobs run in order, before a waiting autosave.
 
 use std::collections::{HashSet, VecDeque};
 use std::io;
@@ -26,6 +27,7 @@ use lambda_model::{Capture, ModelError, Scene, SceneData, Show, ShowId, StateHas
 use lambda_protocol::AutosaveEntry;
 
 use super::library::load_document;
+use super::presets::{PresetJob, PresetResult};
 use super::{ShowStore, StoreError};
 
 /// The maximum debounce time from the first unsaved commit to the autosave.
@@ -70,6 +72,8 @@ pub enum Job {
     /// ([`lambda_model::Capture::run`]): the scenes, and their bodies and
     /// tables. It needs no store.
     Capture(Box<(Capture, Vec<Scene>, SceneData)>),
+    /// Reads or writes the preset store ([`ShowStore::presets`]).
+    Preset(PresetJob),
 }
 
 /// What a [`Job`] gave.
@@ -84,6 +88,8 @@ pub enum JobResult {
     /// A capture ended: the new heads, and every body and table, old and
     /// new.
     Captured(Result<Box<(Vec<Scene>, SceneData)>, ModelError>),
+    /// A preset job ended.
+    Preset(PresetResult),
 }
 
 impl Job {
@@ -102,6 +108,7 @@ impl Job {
                 let heads = capture.run(&scenes, &mut data);
                 JobResult::Captured(heads.map(|heads| Box::new((heads, data))))
             }
+            Self::Preset(job) => JobResult::Preset(job.run(&store.presets())),
         }
     }
 }

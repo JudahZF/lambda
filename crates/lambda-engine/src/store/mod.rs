@@ -33,5 +33,5 @@ pub(crate) mod test_support;
 
 pub use autosave::{AUTOSAVE_DELAY, Autosave, GENERATION_INTERVAL, Job, JobResult, Ticket};
 pub use library::{GENERATIONS, Recovery, ShowStore, StoreError, Upload};
-pub use presets::PresetStore;
+pub use presets::{PresetJob, PresetResult, PresetStore};
 pub use states::{RECENT_STATE_BYTES, States};

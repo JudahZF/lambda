@@ -806,7 +806,9 @@ call. They match Tunnel `docs/architecture.md` section 10.
   table without that op prices it as `Op::Source`. The calibration runs
   each delay ring of a workload once before it measures: the first write
   to a page of new memory is a page fault, not the cost of the delay. The
-  table format is 11.
+  graphic EQ is measured with both identical gains and independent boosts
+  and cuts across its bands. The latter cannot share amplitude calculations
+  during a scene recall. Admission uses the higher p99. The table format is 12.
 
 ### 5.1 Plug-in racks
 
@@ -2004,6 +2006,17 @@ are atomics in the plan; the control thread reads them about every 33 ms
     is not a valid preset under its own ID is left out of the list, as in
     the show library. An engine with no store lists and reads the factory
     presets only, and a save fails with `Storage`.
+  - Preset requests do their file work on the storage thread
+    (`Job::Preset`), in order with the other storage jobs, and answer in
+    a later tick. A request with no request ID runs at once. The control
+    thread only attaches a save's states and detaches a read's, and keeps
+    an export for its next chunks. A list decodes only a preset file that
+    is new or whose length or modified time changed since the last list.
+    All clones of the store share the cached entries (ID, name, kind).
+    Each write updates the entry at once. If the file system gives no
+    modified time, each list reads the file. If another program changes
+    a file but keeps its length and modified time, the list shows the
+    previous entry until one of those changes.
   - **Preset files** (`PresetFile`, CDDL `preset-file`, format 1): the
     export of one user preset or of every one, in document form, so a
     plug-in preset moves with its state. `PresetRequest::Export` builds
@@ -5059,10 +5072,12 @@ a unit file and a README; it needs the glibc version that the README names.
   design (25 November 2026, section 6, "Scenes by reference"), and their
   bodies are written once by hash beside the running show's file. Not
   done: plug-in states are still written whole at each autosave (the same
-  store beside the file would write each once); a preset list reads each
-  preset file whole. A show list reads only the start of each file
-  (14 November 2026). On Linux the host runs racks through the plug-in
-  supervisor (section 8.9) and gives them to each session.
+  store beside the file would write each once). A show list reads only the
+  start of each file (14 November 2026). A preset list runs on the storage
+  thread and decodes only new or changed files (16 December 2026, section
+  6). A changed file is still read whole once. On Linux the host runs
+  racks through the plug-in supervisor (section 8.9) and gives them to
+  each session.
 - Large show documents on the control thread (14 November 2026). Still on
   the control thread, and so a stall of control (not of audio: the I/O
   callback and the DSP workers do not wait for it): a show load (read,

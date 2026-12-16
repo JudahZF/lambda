@@ -109,15 +109,13 @@ fn measure_table(
             let mut workload = FxWorkload {
                 fx,
                 width,
+                independent_bands: false,
                 choices: vec![0; kind.params().len()],
                 signal: signal(block),
                 audio: Audio::new(block),
             };
             workload.fill(rate);
-            ops.insert(
-                Op::Fx(kind, width),
-                measure_fx(&mut workload, warmup, samples),
-            );
+            ops.insert(Op::Fx(kind, width), workload.costliest(warmup, samples));
         }
     }
     ops.insert(
@@ -276,6 +274,7 @@ impl Audio {
 struct FxWorkload {
     fx: Fx,
     width: Width,
+    independent_bands: bool,
     /// The value of each choice parameter, by its place in the parameter
     /// list. Other entries are not used.
     choices: Vec<u16>,
@@ -284,6 +283,18 @@ struct FxWorkload {
 }
 
 impl FxWorkload {
+    fn costliest(&mut self, warmup: usize, samples: usize) -> u64 {
+        let cost = measure_fx(self, warmup, samples);
+        if self.fx.kind() != FxKind::GraphicEq {
+            return cost;
+        }
+        // Equal gains share one amplitude calculation. A scene can
+        // move every band independently, in any curve mode.
+        self.independent_bands = true;
+        self.choices.fill(0);
+        cost.max(measure_fx(self, warmup, samples))
+    }
+
     /// Runs the kernel over 2.5 s of signal, longer than its longest delay
     /// line, before any block is timed. The first write to a page of new
     /// memory costs a page fault, which is not the cost of the kernel, and
@@ -304,6 +315,16 @@ impl Workload for FxWorkload {
         for (param, &choice) in self.fx.kind().params().iter().zip(&self.choices) {
             let value = match param.kind {
                 ParamKind::Choice(_) => f32::from(choice),
+                ParamKind::Continuous if moving && self.independent_bands && param.id.0 <= 31 => {
+                    // Band IDs 1..=31 span 0.375 to 11.625 dB. Alternate
+                    // boosts and cuts on adjacent bands and on each block.
+                    let magnitude = f32::from(param.id.0) * 0.375;
+                    if index.is_multiple_of(2) == param.id.0.is_multiple_of(2) {
+                        magnitude
+                    } else {
+                        -magnitude
+                    }
+                }
                 ParamKind::Continuous
                     if moving && index.is_multiple_of(2) && param.key != "mix_percent" =>
                 {

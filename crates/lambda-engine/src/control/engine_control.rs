@@ -16,10 +16,9 @@ use lambda_protocol::{
     Accepted, Aes67Support, Aes67Telemetry, Backend, Budget, Capabilities, Chunk, ClientHello,
     Delta, DspTime, EngineHello, EngineId, EngineKind, EngineMessage, Failure, FxMeters, FxSupport,
     GONIOMETER_PAIRS, Limit, LoudnessSupport, MAX_CHUNK, MAX_MESSAGE_BYTES, MeterFrame,
-    MeterSupport, PROTOCOL_VERSION, PluginRequest, PresetRequest, RackReport, Reason, Refusal,
-    RefusalReason, Rejected, Request, Response, Revision, RunId, SPECTRUM_BANDS, ShowRequest,
-    Spectrum, SpectrumTap, StateMode, StateRefusal, Subscribe, Subscribed, TapLimit, Telemetry,
-    Transaction,
+    MeterSupport, PROTOCOL_VERSION, PluginRequest, RackReport, Reason, Refusal, RefusalReason,
+    Rejected, Request, Response, Revision, RunId, SPECTRUM_BANDS, ShowRequest, Spectrum,
+    SpectrumTap, StateMode, StateRefusal, Subscribe, Subscribed, TapLimit, Telemetry, Transaction,
 };
 
 use self::scenes::RecallEnd;
@@ -299,6 +298,8 @@ pub struct EngineControl {
     store: Option<ShowStore>,
     /// The presets of the store, or the factory presets alone.
     presets: PresetStore,
+    /// The preset requests whose jobs run on the storage thread.
+    preset_jobs: preset_jobs::PresetJobs,
     autosave: Option<Autosave>,
     /// The show requests whose jobs run on the storage thread.
     jobs: show_jobs::ShowJobs,
@@ -437,6 +438,7 @@ impl EngineControl {
                 .as_ref()
                 .map(ShowStore::presets)
                 .unwrap_or_default(),
+            preset_jobs: HashMap::new(),
             undo: None,
             store: config.store,
             autosave,
@@ -776,7 +778,9 @@ impl EngineControl {
             Request::HandOver | Request::Peer(_) => Response::Failed(Failure::NotProtected),
             // The host answers these; an engine alone has no host.
             Request::Host(_) => Response::Failed(Failure::Unsupported),
-            Request::Preset(request) => self.preset_request(from, request, now),
+            Request::Preset(request) => self
+                .preset_request(from, None, request, now)
+                .unwrap_or(Response::Failed(Failure::Storage)),
             Request::ClearSolo => {
                 let sets = self.show.clear_solo(self.cue_of(from));
                 if sets.is_empty() {
@@ -1779,10 +1783,17 @@ impl EngineControl {
             .collect();
         let replan = !retaps.is_empty() && self.restart().is_none();
         let previous_capabilities = replan.then(|| self.capabilities());
-        // A solo, a cue switch or talkback can change the acting mutes (solo
-        // in place), the acting solos (input priority) and the cue dims.
-        let monitoring = (sets.iter())
-            .any(|set| set.target.cue().is_some() || matches!(set.target, ParamRef::Talkback(_)));
+        // Only solo and its priority rules can affect other strips here.
+        // dsp_targets handles dim and talkback directly for both cue buses.
+        let monitoring = sets.iter().any(|set| {
+            matches!(
+                set.target,
+                ParamRef::Solo(_)
+                    | ParamRef::SoloB(_)
+                    | ParamRef::Cue(CueParam::SoloInPlace | CueParam::InputPriority)
+                    | ParamRef::CueB(CueParam::SoloInPlace | CueParam::InputPriority)
+            )
+        });
         let before = monitoring.then(|| self.show.clone());
         if replan {
             let mut candidate = self.show.clone();
@@ -2393,79 +2404,6 @@ impl EngineControl {
         }
     }
 
-    /// Answers a preset request from the preset store. It never changes the
-    /// running show. With no store, the factory presets list and read, and
-    /// a save fails as a show save does. A preset file holds its plug-in
-    /// states' bytes; in messages they are by reference, and the bytes are
-    /// in the state store (a read puts them there, a save takes them). An
-    /// export and an import move preset files, which hold the bytes.
-    fn preset_request(&mut self, from: Origin, request: PresetRequest, now: Instant) -> Response {
-        let failed = |error: StoreError| Response::Failed(error.failure());
-        let done = |result: Result<(), StoreError>| result.map_or_else(failed, |()| Response::Done);
-        match request {
-            PresetRequest::List { filter, offset } => self
-                .presets
-                .list(filter, offset)
-                .map_or_else(failed, Response::PresetList),
-            PresetRequest::Get(id) => match self.presets.get(id) {
-                Ok(mut preset) => {
-                    for state in preset.states_mut() {
-                        if let Some(bytes) = state.detach() {
-                            self.states.put(bytes);
-                        }
-                    }
-                    Response::Preset(Box::new(preset))
-                }
-                Err(error) => failed(error),
-            },
-            PresetRequest::Save(mut preset) => {
-                for state in preset.states_mut() {
-                    if state.bytes().is_some() {
-                        return Response::Failed(Failure::Unsupported);
-                    }
-                    if !self.states.attach(state) {
-                        return Response::Failed(Failure::StateNotFound);
-                    }
-                }
-                done(self.presets.save(&preset))
-            }
-            PresetRequest::Rename { preset, name } => done(self.presets.rename(preset, &name)),
-            PresetRequest::Delete(id) => done(self.presets.delete(id)),
-            PresetRequest::Export { preset, offset } => {
-                let export = match from {
-                    Origin::Client(client) => &mut self.clients.entry(client).or_default().export,
-                    Origin::Local => &mut self.local_export,
-                };
-                if offset == 0 || export.as_ref().is_none_or(|(scope, _)| *scope != preset) {
-                    *export = None;
-                    match self.presets.export(preset) {
-                        Ok(bytes) => *export = Some((preset, bytes)),
-                        Err(error) => return failed(error),
-                    }
-                }
-                let Some((_, bytes)) = export.as_ref() else {
-                    return Response::Failed(Failure::Storage);
-                };
-                let chunk = chunk_of(bytes, offset)
-                    .map_or(Response::Failed(Failure::ChunkOrder), Response::PresetChunk);
-                // The last chunk ends the export and frees its bytes.
-                let more = usize::try_from(offset)
-                    .is_ok_and(|start| start.saturating_add(MAX_CHUNK) < bytes.len());
-                if !more {
-                    *export = None;
-                }
-                chunk
-            }
-            PresetRequest::Import(chunk) => {
-                match self.upload(from, UploadKind::Presets, chunk, now) {
-                    Ok(Some(bytes)) => done(self.presets.import(&bytes).map(|_| ())),
-                    Ok(None) => Response::Done,
-                    Err(failure) => Response::Failed(failure),
-                }
-            }
-        }
-    }
-
     /// Makes a new show from `starter` for the current I/O channels, with
     /// the running show's rate and clock, and installs it as a load does.
     fn new_show(
@@ -2714,7 +2652,7 @@ impl EngineControl {
             let client = &self.clients[&to];
             let frame = MeterFrame {
                 strips: (strips.iter())
-                    .filter(|meter| client.meters.contains(&meter.strip))
+                    .filter(|meter| client.meters.binary_search(&meter.strip).is_ok())
                     .cloned()
                     .collect(),
                 cue: if client.cue {
@@ -3050,6 +2988,8 @@ fn touched_objects(edits: &[Edit], before: &Show) -> Vec<ObjectRef> {
 
 #[path = "input_gains.rs"]
 mod input_gains;
+#[path = "preset_jobs.rs"]
+mod preset_jobs;
 #[path = "scene_jobs.rs"]
 mod scene_jobs;
 pub use scene_jobs::QueuedSend;
