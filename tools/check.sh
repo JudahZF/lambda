@@ -53,7 +53,7 @@ done < <(sed -n 's|^source = "git+\([^?#]*\).*#\([0-9a-f]*\)"$|\1 \2|p' Cargo.lo
 for crate in lambda-catalogue lambda-model lambda-protocol lambda-client lambda-preamp-driver \
     ah-dt-preamp ah-dt-driver preamp-driver-example; do
     if cargo tree -p "$crate" --edges normal --prefix none |
-        grep -E '^(lambda|lambda-dsp|lambda-engine|lambda-engine-bin|lambda-host|lambda-vectors) v'; then
+        grep -E '^(lambda|lambda-console|lambda-dsp|lambda-engine|lambda-engine-bin|lambda-host|lambda-vectors) v'; then
         echo "error: $crate (MIT) depends on an AGPL crate" >&2
         exit 1
     fi

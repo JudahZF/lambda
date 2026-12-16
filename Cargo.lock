@@ -3146,6 +3146,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "lambda-console"
+version = "0.1.0"
+dependencies = [
+ "lambda-engine",
+ "lambda-model",
+ "lambda-protocol",
+ "serde_json",
+ "uuid",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "lambda-dsp"
 version = "0.1.0"
 dependencies = [

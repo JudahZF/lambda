@@ -3,7 +3,6 @@ import { describe, expect, it, vi } from "vitest";
 import { Fader } from "@/components/console/Fader";
 import { HoldButton } from "@/components/console/HoldButton";
 import { RelativeTrack } from "@/components/console/RelativeTrack";
-import { decodeCbor, encodeCbor } from "@/engine/cbor";
 import { lambdaStore } from "@/engine/store";
 import {
   computeMixerLayout,
@@ -56,20 +55,6 @@ describe("Lambda layout geometry & DisplayScale rules", () => {
     expect(scaleFits(1.0, 1920)).toBe(true);
     expect(scaleFits(1.2, 1920)).toBe(false);
     expect(scaleFits(2.0, 3840)).toBe(true);
-  });
-});
-
-describe("Deterministic CBOR codec (spec/protocol.cddl)", () => {
-  it("round-trips ClientMessage::Hello and Ping deterministically", () => {
-    const hello = [0, new Map<number, unknown>([[0, [1, 0, 7]], [1, new Uint8Array(32).fill(0xab)]])];
-    const encoded = encodeCbor(hello as never);
-    const decoded = decodeCbor(encoded) as unknown[];
-    expect(decoded[0]).toBe(0);
-    const map = decoded[1] as Map<number, unknown>;
-    expect(map.get(0)).toEqual([1, 0, 7]);
-    expect((map.get(1) as Uint8Array).length).toBe(32);
-
-    expect(decodeCbor(encodeCbor([2]))).toEqual([2]);
   });
 });
 

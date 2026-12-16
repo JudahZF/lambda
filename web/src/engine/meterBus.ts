@@ -23,7 +23,7 @@ export interface StripMeterSample {
 type MeterDrawFn = (dtSec: number, nowMs: number) => void;
 type RemoteFaderFn = (db: number) => void;
 
-const MAX_STRIPS = 128;
+const INITIAL_SLOTS = 128;
 const RTA_BINS = 64;
 const PEAK_HOLD_MS = 1500;
 const FALL_DB_PER_SEC = 20;
@@ -33,16 +33,16 @@ class MeterBus {
   private nextSlot = 0;
 
   // Pre-allocated typed arrays (zero GC churn at 60/120 Hz)
-  private targetL = new Float32Array(MAX_STRIPS).fill(-90);
-  private targetR = new Float32Array(MAX_STRIPS).fill(-90);
-  private dispL = new Float32Array(MAX_STRIPS).fill(-90);
-  private dispR = new Float32Array(MAX_STRIPS).fill(-90);
-  private holdL = new Float32Array(MAX_STRIPS).fill(-90);
-  private holdR = new Float32Array(MAX_STRIPS).fill(-90);
-  private holdUntilL = new Float64Array(MAX_STRIPS);
-  private holdUntilR = new Float64Array(MAX_STRIPS);
-  private grDb = new Float32Array(MAX_STRIPS);
-  private clipped = new Uint8Array(MAX_STRIPS);
+  private targetL = new Float32Array(INITIAL_SLOTS).fill(-90);
+  private targetR = new Float32Array(INITIAL_SLOTS).fill(-90);
+  private dispL = new Float32Array(INITIAL_SLOTS).fill(-90);
+  private dispR = new Float32Array(INITIAL_SLOTS).fill(-90);
+  private holdL = new Float32Array(INITIAL_SLOTS).fill(-90);
+  private holdR = new Float32Array(INITIAL_SLOTS).fill(-90);
+  private holdUntilL = new Float64Array(INITIAL_SLOTS);
+  private holdUntilR = new Float64Array(INITIAL_SLOTS);
+  private grDb = new Float32Array(INITIAL_SLOTS);
+  private clipped = new Uint8Array(INITIAL_SLOTS);
 
   // Real-time 64-band RTA spectrum (dBFS)
   readonly rtaBins = new Float32Array(RTA_BINS).fill(-72);
@@ -80,10 +80,38 @@ class MeterBus {
     }
   }
 
+  reset(): void {
+    this.idToSlot.clear();
+    this.nextSlot = 0;
+    this.dirty = true;
+    this.ensureLoop();
+  }
+
   slotOf(id: string): number {
     let slot = this.idToSlot.get(id);
     if (slot === undefined) {
-      slot = this.nextSlot < MAX_STRIPS ? this.nextSlot++ : MAX_STRIPS - 1;
+      slot = this.nextSlot++;
+      if (slot === this.targetL.length) {
+        const size = slot * 2;
+        for (const key of ["targetL", "targetR", "dispL", "dispR", "holdL", "holdR", "grDb"] as const) {
+          const data = new Float32Array(size);
+          data.set(this[key]);
+          this[key] = data;
+        }
+        for (const key of ["holdUntilL", "holdUntilR"] as const) {
+          const data = new Float64Array(size);
+          data.set(this[key]);
+          this[key] = data;
+        }
+        const clips = new Uint8Array(size);
+        clips.set(this.clipped);
+        this.clipped = clips;
+      }
+      this.targetL[slot] = this.targetR[slot] = -90;
+      this.dispL[slot] = this.dispR[slot] = -90;
+      this.holdL[slot] = this.holdR[slot] = -90;
+      this.holdUntilL[slot] = this.holdUntilR[slot] = 0;
+      this.clipped[slot] = this.grDb[slot] = 0;
       this.idToSlot.set(id, slot);
     }
     return slot;

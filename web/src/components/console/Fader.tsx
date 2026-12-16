@@ -14,6 +14,7 @@ const SCALE_MARKS = [
 
 export interface FaderProps {
   stripId: string;
+  label?: string;
   valueDb: number;
   disabled?: boolean;
   inert?: boolean;
@@ -37,6 +38,7 @@ export interface FaderProps {
  */
 export const Fader = React.memo(function Fader({
   stripId,
+  label,
   valueDb,
   disabled = false,
   inert = false,
@@ -235,7 +237,7 @@ export const Fader = React.memo(function Fader({
           ref={trackRef}
           role="slider"
           tabIndex={disabled || inert ? -1 : 0}
-          aria-label={`Fader ${stripId}`}
+          aria-label={`Fader ${label ?? stripId}`}
           aria-valuemin={-90}
           aria-valuemax={10}
           aria-valuenow={Number.isFinite(valueDb) ? Math.round(valueDb * 10) / 10 : -90}
@@ -305,7 +307,7 @@ export const Fader = React.memo(function Fader({
       <button
         ref={readoutRef}
         type="button"
-        disabled={disabled || inert}
+        disabled={disabled || inert || !onReadoutTap}
         onClick={onReadoutTap}
         className={cn(
           "mt-1 h-12 min-h-12 min-w-12 px-1.5 rounded-[4px] font-mono text-[13px] leading-none tabular-nums text-center cursor-pointer",
@@ -313,7 +315,7 @@ export const Fader = React.memo(function Fader({
           muted ? "text-ink-dim" : "text-ink",
           (disabled || inert) && "text-ink-faint cursor-default"
         )}
-        title="Tap to enter level"
+        title={onReadoutTap ? "Tap to enter level" : undefined}
       >
         {inert ? "—" : formatDb(valueDb)}
       </button>

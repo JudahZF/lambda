@@ -22,8 +22,13 @@ Superposition's (`../superposition/docs/ui-design.md`), after T3 Code's
 dark theme. The layout of the strip page follows the processing view of a
 console such as the A&H Avantis.
 
-The code is in `crates/lambda-ui/src/`: `theme/` (tokens, fonts, painted
-primitives), `app.rs` (top bar, banners, name bar), and `screens/`.
+The current 1920 × 1080 live console is in `web/src/screens/Console.tsx`.
+It shows up to 12 strips per bank and pins the first main bus on the right.
+The strips have faders, mutes and post-fader meters.
+Audio status, link state and access are separate. Offline uses the same
+strips without meters. Demo is a separate simulated surface in
+`web/src/App.tsx`. The rest of this document describes the target design.
+Only the controls listed in architecture section 9 currently reach an engine.
 
 ## 1. Decisions
 

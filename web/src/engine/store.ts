@@ -1,6 +1,5 @@
 import { useCallback, useSyncExternalStore } from "react";
 import { createDemoShow } from "@/engine/demoShow";
-import { WebEngineLink } from "@/engine/link";
 import { meterBus } from "@/engine/meterBus";
 import type {
   ActiveOverlay,
@@ -53,7 +52,6 @@ class LambdaStore {
   private listeners = new Set<Listener>();
   private stripListeners = new Map<string, Set<Listener>>();
   private liveFaders = new Map<string, number>();
-  private liveLink: WebEngineLink | null = null;
   private hintTimer: number | null = null;
   private scaleRevertTimer: number | null = null;
   private recordingTimer: number | null = null;
@@ -61,10 +59,9 @@ class LambdaStore {
 
   constructor() {
     this.state = createDemoShow();
-    this.startMeters();
   }
 
-  private startMeters(): void {
+  startDemoMeters(): void {
     if (typeof window === "undefined") return;
     const ids = [...this.state.strips.map((s) => s.id), "cue"];
     meterBus.startDemoSimulation(
@@ -252,46 +249,15 @@ class LambdaStore {
     this.update((s) => ({ ...s, activeVerb: null, editLayers: !s.editLayers }));
   }
 
-  /** Zero-React-commit live fader drag preview + wire coalescer. */
+  /** Zero-React-commit demo fader drag preview. */
   setFaderLive(key: string, db: number): void {
     const clamped = !Number.isFinite(db) || db <= -90 ? -Infinity : Math.max(-90, Math.min(10, db));
     this.liveFaders.set(key, clamped);
-    this.liveLink?.queueCoalescedParam(key, [key, clamped]);
-  }
-
-  /** Connect to a live Lambda engine over wss:// WebSocket + deterministic CBOR. */
-  connectLiveEngine(address: string): void {
-    this.liveLink?.disconnect();
-    const clean = address.trim();
-    if (!clean) return;
-    this.update((s) => ({
-      ...s,
-      engine: { ...s.engine, address: clean, connection: "connecting" },
-    }));
-    const link = new WebEngineLink(clean, {
-      onStatus: (status, err) => {
-        this.update((s) => ({
-          ...s,
-          engine: {
-            ...s.engine,
-            mode: status === "connected" ? "live" : s.engine.mode,
-            connection: status,
-            faultBanner: err ?? null,
-          },
-        }));
-      },
-      onMessage: () => {
-        // Live CBOR messages advance revision/meters when attached to a live host
-      },
-    });
-    this.liveLink = link;
-    link.connect();
   }
 
   setFaderDb(stripId: string, db: number): void {
     const clamped = !Number.isFinite(db) || db <= -90 ? -Infinity : Math.max(-90, Math.min(10, db));
     this.liveFaders.delete(stripId);
-    this.liveLink?.flushCoalescedParams();
     this.update(
       (s) => ({
         ...s,
