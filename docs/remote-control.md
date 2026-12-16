@@ -1673,9 +1673,19 @@ on the control port, so the page and its WebSocket have one origin.
   requests.
 - Each response has `Content-Security-Policy: default-src 'self';
   script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline';
-  img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'`,
-  `X-Content-Type-Options: nosniff` and `Cache-Control: no-cache`. The page
-  can connect only to its own engine.
+  img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'`
+  and `X-Content-Type-Options: nosniff`. The page can connect only to its
+  own engine.
+- The 64 MiB limit includes precompressed Brotli variants. The host
+  serves each `.br` file only through its original URL when the client
+  accepts Brotli. If the client excludes every available encoding it
+  gets HTTP 406.
+- Responses vary by `Accept-Encoding`. The server sets an `ETag` for each
+  representation and answers a matching `If-None-Match` with HTTP 304.
+  JavaScript, CSS, WebAssembly and WOFF2 files in `assets/` with a Vite
+  fingerprint (a dash and 16 hex digits before the extension) are immutable
+  for one year. Other files, including `index.html`, use
+  `Cache-Control: no-cache` so the next visit checks for an update.
 
 The client pairs and connects as described above, on `wss://` to the page's
 host and port, with the client name "Lambda web". Differences from the
