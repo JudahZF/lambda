@@ -5,7 +5,7 @@
 
 @font-face {
   font-family: "Inter";
-  src: url("/fonts/Inter-Regular.ttf") format("truetype");
+  src: url("./fonts/Inter-Regular.woff2") format("woff2");
   font-weight: 400;
   font-style: normal;
   font-display: swap;
@@ -13,7 +13,7 @@
 
 @font-face {
   font-family: "Inter";
-  src: url("/fonts/Inter-SemiBold.ttf") format("truetype");
+  src: url("./fonts/Inter-SemiBold.woff2") format("woff2");
   font-weight: 600;
   font-style: normal;
   font-display: swap;
@@ -21,7 +21,7 @@
 
 @font-face {
   font-family: "IBM Plex Mono";
-  src: url("/fonts/IBMPlexMono-Regular.ttf") format("truetype");
+  src: url("./fonts/IBMPlexMono-Regular.woff2") format("woff2");
   font-weight: 400;
   font-style: normal;
   font-display: swap;
@@ -148,12 +148,6 @@ body,
 :focus-visible {
   outline: 2px solid var(--color-accent);
   outline-offset: 1px;
-}
-
-/* Pixel-crisp streamed plug-in editor canvas */
-.pixelated-canvas {
-  image-rendering: pixelated;
-  image-rendering: crisp-edges;
 }
 
 /* Scrollbar styling for secondary lists & patch tables */

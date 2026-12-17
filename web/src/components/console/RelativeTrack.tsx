@@ -1,5 +1,6 @@
 import * as React from "react";
 import { Button } from "@/components/ui/button";
+import { lambdaStore } from "@/engine/store";
 import { cn } from "@/lib/utils";
 
 export interface RelativeTrackProps {
@@ -9,11 +10,11 @@ export interface RelativeTrackProps {
   min: number;
   max: number;
   step: number;
-  unit: string;
+  unit: "dB" | "ms" | ":1" | "%";
   disabled?: boolean;
   disabledReason?: string;
   onChange: (value: number) => void;
-  onReadoutTap?: () => void;
+  readoutTitle?: string;
 }
 
 /**
@@ -34,7 +35,7 @@ export function RelativeTrack({
   disabled = false,
   disabledReason,
   onChange,
-  onReadoutTap,
+  readoutTitle,
 }: RelativeTrackProps) {
   const trackRef = React.useRef<HTMLDivElement>(null);
   const dragRef = React.useRef<{
@@ -47,6 +48,11 @@ export function RelativeTrack({
     moved: boolean;
   } | null>(null);
   const [draggingVal, setDraggingVal] = React.useState<number | null>(null);
+
+  const openPad = () => lambdaStore.setOverlay({
+    kind: "numpad", title: readoutTitle ?? label, min, max, step, unit,
+    current: showValue, onCommit: onChange,
+  });
 
   const snap = (v: number) => {
     const clamped = Math.max(min, Math.min(max, v));
@@ -148,6 +154,7 @@ export function RelativeTrack({
           role="slider"
           tabIndex={disabled ? -1 : 0}
           aria-label={label}
+          aria-disabled={disabled}
           aria-valuemin={min}
           aria-valuemax={max}
           aria-valuenow={activeVal}
@@ -158,7 +165,10 @@ export function RelativeTrack({
           onLostPointerCapture={handlePointerCancel}
           onKeyDown={(e) => {
             if (disabled) return;
-            if (e.key === "ArrowLeft" || e.key === "ArrowDown") {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              openPad();
+            } else if (e.key === "ArrowLeft" || e.key === "ArrowDown") {
               e.preventDefault();
               onChange(snap(showValue - step));
             } else if (e.key === "ArrowRight" || e.key === "ArrowUp") {
@@ -204,7 +214,7 @@ export function RelativeTrack({
         <button
           type="button"
           disabled={disabled}
-          onClick={onReadoutTap}
+          onClick={openPad}
           className="h-[3rem] min-w-[5.25rem] px-2 rounded-[6px] border border-hairline bg-base font-mono text-[0.875rem] text-ink tabular-nums hover:bg-hover-fill cursor-pointer"
         >
           {deviceValue.toFixed(1)} {unit}

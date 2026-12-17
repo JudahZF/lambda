@@ -1,7 +1,7 @@
 import { Lock } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/primitives";
-import { lambdaStore, useShowState } from "@/engine/store";
+import { isDemo, lambdaStore, useShowState } from "@/engine/store";
 import { cn } from "@/lib/utils";
 
 const ALL_GROUPS = ["Input", "Inserts", "Fader", "Mute", "Sends", "Groups"] as const;
@@ -15,6 +15,7 @@ export default function ScenesScreen() {
   const currentSceneId = useShowState((s) => s.currentSceneId);
   const nextSceneId = useShowState((s) => s.nextSceneId);
   const canUndoRecall = useShowState((s) => s.canUndoRecall);
+  const demo = useShowState(isDemo);
   const goPending = useShowState((s) => s.goPending);
 
   const selectedScene = scenes.find((sc) => sc.id === nextSceneId) ?? scenes[0];
@@ -24,17 +25,17 @@ export default function ScenesScreen() {
       {/* Cue List (Left) */}
       <Card className="col-span-7 flex flex-col min-h-0 gap-3">
         <div className="flex items-center justify-between shrink-0">
-          <h1 className="text-[1.125rem] font-semibold text-ink">Scenes & Cue List</h1>
+          <h1 className="text-[1.125rem] font-semibold text-ink">{demo ? "Demo scenes & cue list" : "Scene recall unavailable"}</h1>
           <div className="flex items-center gap-2">
-            {canUndoRecall && (
-              <Button size="row" variant="outline" onClick={() => lambdaStore.undoRecall()}>
+            {demo && canUndoRecall && (
+              <Button size="row" variant="outline" disabled={goPending} onClick={() => lambdaStore.undoRecall()}>
                 Undo recall
               </Button>
             )}
             <Button
               size="control"
               variant="primary"
-              disabled={goPending}
+              disabled={!demo || goPending || !selectedScene}
               onClick={() => lambdaStore.goScene()}
             >
               Go · {selectedScene?.name}
@@ -107,7 +108,7 @@ export default function ScenesScreen() {
                 Stored vs. Recall scope
               </h3>
               <p className="text-[0.8125rem] text-ink-dim">
-                Groups marked Recall will change on Go; Stored-only groups are held by recall safes.
+                The demo advances the cue list. Audio settings stay unchanged.
               </p>
               <div className="grid grid-cols-2 gap-2 mt-1">
                 {ALL_GROUPS.map((g) => {

@@ -145,8 +145,8 @@ impl MuteGains {
 /// The input stage of a strip: trim, polarity, and a delay per side. A
 /// polarity change crossfades over 5 ms (`spec/dsp/base.md`, "Engine
 /// switches"), so the sign passes through zero and does not step. A
-/// channel's delay is its alignment, before the inserts (up to 10 ms); a
-/// bus's delay is after the inserts (up to 680 ms). Both are the
+/// channel's delay is its alignment, before the inserts (up to 340 ms).
+/// A bus's delay is after the inserts (up to 680 ms). Both are the
 /// operator's offset, not compensated.
 #[derive(Debug)]
 pub(super) struct InputStage {

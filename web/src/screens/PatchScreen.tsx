@@ -15,8 +15,25 @@ export default function PatchScreen() {
   const patchOutputs = useShowState((s) => s.patchOutputs);
 
   const [tab, setTab] = React.useState<"inputs" | "outputs" | "aes67">("inputs");
-  const [pending, setPending] = React.useState<{ inputCh: number; stripId: string } | null>(null);
-  const [confirmReplace, setConfirmReplace] = React.useState(false);
+  const [pending, setPending] = React.useState<{
+    inputCh: number;
+    stripId: string;
+    confirmReplace: boolean;
+  } | null>(null);
+  const confirmReplace = pending?.confirmReplace;
+
+  React.useEffect(() => {
+    if (!pending) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      const { screenLocked, overlay, touchKeyboardTarget, pendingScaleRevert } = lambdaStore.getState();
+      if (screenLocked || overlay.kind !== "none" || touchKeyboardTarget || pendingScaleRevert) return;
+      event.preventDefault();
+      setPending(null);
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [pending]);
 
   const channels = strips.filter((s) => s.kind === "channel");
   const inputs = Array.from({ length: 24 }, (_, i) => i + 1);
@@ -52,24 +69,27 @@ export default function PatchScreen() {
   const handleApplyPending = () => {
     if (!pending || !pendingChannel) return;
     if ((replacesOwnExisting || sharedWithChannel !== null) && !confirmReplace) {
-      setConfirmReplace(true);
+      setPending({ ...pending, confirmReplace: true });
       return;
     }
     lambdaStore.applyPatchInput(pending.inputCh, pending.stripId, "A");
     setPending(null);
-    setConfirmReplace(false);
     lambdaStore.showHint(`Patched ${pendingLabel} to ${pendingChannel.name}`);
   };
 
   return (
     <div data-testid="patch-screen" className="flex-1 min-h-0 p-3 flex flex-col gap-3 overflow-hidden">
-      <div className="flex items-center justify-between gap-3 shrink-0">
+      <div className="flex flex-wrap items-center justify-between gap-3 shrink-0">
         <div className="flex items-center gap-3">
           <h1 className="text-[1.125rem] font-semibold text-ink">Patch & Routing</h1>
           <SegmentedControl
             aria-label="Patch section"
             value={tab}
-            onValueChange={(v) => setTab(v as typeof tab)}
+            onValueChange={(v) => {
+              if (v !== "inputs" && v !== "outputs" && v !== "aes67") return;
+              setPending(null);
+              setTab(v);
+            }}
           >
             <SegmentedControlItem value="inputs">Inputs (Matrix)</SegmentedControlItem>
             <SegmentedControlItem value="outputs">Outputs & Alignment</SegmentedControlItem>
@@ -90,7 +110,7 @@ export default function PatchScreen() {
                 </span>
               )}
             </span>
-            <Button size="row" variant="outline" onClick={() => { setPending(null); setConfirmReplace(false); }}>
+            <Button size="row" variant="outline" onClick={() => setPending(null)}>
               Cancel
             </Button>
             <Button
@@ -105,11 +125,11 @@ export default function PatchScreen() {
       </div>
 
       {tab === "inputs" && (
-        <Card className="flex-1 min-h-0 overflow-auto p-3">
+        <Card className="flex-1 min-h-0 overflow-auto scroll-pt-10 scroll-pl-40 p-0 pr-3 pb-3">
           <table className="w-full border-collapse text-left">
-            <thead>
+            <thead className="sticky top-0 z-10 bg-surface">
               <tr className="border-b border-hairline">
-                <th className="py-2 pr-3 font-mono text-[0.75rem] text-ink-dim w-40">Channel</th>
+                <th className="sticky left-0 bg-surface py-2 px-3 font-mono text-[0.75rem] text-ink-dim w-40">Channel</th>
                 {inputs.map((inp) => (
                   <th key={inp} className="py-2 text-center font-mono text-[0.75rem] text-ink-dim">
                     {inp}
@@ -123,13 +143,13 @@ export default function PatchScreen() {
                 const isStereo = ch.width === "stereo";
                 return (
                   <tr key={ch.id} className="border-b border-hairline/60">
-                    <td className="py-1 pr-3 text-[0.875rem] font-medium text-ink whitespace-nowrap">
+                    <th scope="row" className="sticky left-0 bg-surface py-1 px-3 text-[0.875rem] font-medium text-ink whitespace-nowrap">
                       <span className="font-mono text-ink-dim mr-2">{String(ch.index).padStart(2, "0")}</span>
                       {ch.name}
                       {isStereo && (
                         <span className="ml-1.5 font-mono text-[0.6875rem] text-ink-dim">ST</span>
                       )}
-                    </td>
+                    </th>
                     {inputs.map((inp) => {
                       const activeL = current?.inputCh === inp;
                       const activeR = isStereo && current !== undefined && current.inputCh + 1 === inp;
@@ -142,15 +162,12 @@ export default function PatchScreen() {
                         <td key={inp} className="p-0.5 text-center">
                           <button
                             type="button"
-                            onClick={() => {
-                              setConfirmReplace(false);
-                              setPending({ inputCh: targetInput, stripId: ch.id });
-                            }}
+                            onClick={() => setPending({ inputCh: targetInput, stripId: ch.id, confirmReplace: false })}
                             aria-label={`Patch ${isStereo ? `In ${targetInput}–${targetInput + 1}` : `In ${inp}`} to ${ch.name}`}
                             className={cn(
-                              "w-full h-[2.5rem] min-w-[2.25rem] rounded-[4px] border font-mono text-[0.75rem] cursor-pointer",
+                              "w-full h-10 min-w-10 rounded-[4px] border font-mono text-[0.75rem] cursor-pointer",
                               staged
-                                ? "bg-warn text-base border-warn font-semibold"
+                                ? "bg-warn text-background border-warn font-semibold"
                                 : active
                                   ? "bg-accent text-accent-ink border-accent font-semibold"
                                   : "bg-base border-hairline text-ink-faint hover:bg-hover-fill hover:text-ink"

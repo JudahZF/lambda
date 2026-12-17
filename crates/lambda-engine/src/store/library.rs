@@ -131,6 +131,8 @@ impl StoreError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShowStore {
     dir: PathBuf,
+    /// The preset store of `presets/`: every clone shares its list cache.
+    presets: PresetStore,
     /// A slow disk, for tests: each library write waits this long first.
     #[cfg(test)]
     pub(crate) slow: Option<std::time::Duration>,
@@ -148,15 +150,17 @@ impl ShowStore {
         fs::create_dir_all(dir.join("presets"))?;
         fs::create_dir_all(dir.join("scenes"))?;
         Ok(Self {
+            presets: PresetStore::at(dir.join("presets")),
             dir,
             #[cfg(test)]
             slow: None,
         })
     }
 
-    /// The preset store of this directory: `presets/`.
+    /// The preset store of this directory: `presets/`. Every store of one
+    /// [`ShowStore`] and its clones shares one list cache.
     pub fn presets(&self) -> PresetStore {
-        PresetStore::at(self.dir.join("presets"))
+        self.presets.clone()
     }
 
     /// The running show of the last run, or `None` if there is none.

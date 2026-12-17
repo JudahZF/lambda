@@ -84,10 +84,10 @@ export const Fader = React.memo(function Fader({
     if (fillRef.current) {
       fillRef.current.style.transform = `scaleY(${pos.toFixed(4)})`;
     }
-    if (readoutRef.current) {
+    if (readoutRef.current && !inert) {
       readoutRef.current.textContent = formatDb(db);
     }
-  }, []);
+  }, [inert]);
 
   React.useEffect(() => {
     const el = trackRef.current;
@@ -131,7 +131,7 @@ export const Fader = React.memo(function Fader({
   }, [stripId, applyVisual]);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (disabled || inert) return;
+    if (disabled || inert || dragRef.current) return;
     if (e.button !== 0 && e.pointerType === "mouse") return;
     const track = trackRef.current;
     if (!track) return;
@@ -191,7 +191,10 @@ export const Fader = React.memo(function Fader({
     if (disabled || inert) return;
     const step = e.shiftKey ? 0.1 : 1.0;
     const base = Number.isFinite(valueDb) ? valueDb : -60;
-    if (e.key === "ArrowUp") {
+    if (e.key === "Enter" && onReadoutTap) {
+      e.preventDefault();
+      onReadoutTap();
+    } else if (e.key === "ArrowUp") {
       e.preventDefault();
       onCommit(Math.min(10, base + step));
     } else if (e.key === "ArrowDown") {
@@ -305,7 +308,7 @@ export const Fader = React.memo(function Fader({
         disabled={disabled || inert}
         onClick={onReadoutTap}
         className={cn(
-          "mt-1 h-7 min-w-[48px] px-1.5 rounded-[4px] font-mono text-[13px] leading-none tabular-nums text-center cursor-pointer",
+          "mt-1 h-12 min-h-12 min-w-12 px-1.5 rounded-[4px] font-mono text-[13px] leading-none tabular-nums text-center cursor-pointer",
           "hover:bg-hover-fill hover:text-ink",
           muted ? "text-ink-dim" : "text-ink",
           (disabled || inert) && "text-ink-faint cursor-default"

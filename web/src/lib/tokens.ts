@@ -140,7 +140,7 @@ export function formatPan(pan: number): string {
 /** Parse typed console values strictly ("read as meant or not at all", ui-design.md §2.2). */
 export function parseTypedValue(
   raw: string,
-  unit: "dB" | "Hz" | "ms" | "pan" | "%" | "Q"
+  unit: "dB" | "Hz" | "ms" | "pan" | "%" | "Q" | ":1"
 ): number | null {
   const s = raw.trim();
   if (!s || s.includes(",")) return null;
@@ -177,6 +177,7 @@ export function parseTypedValue(
   const unitPattern =
     unit === "dB" ? /^([+-]?\d+(?:\.\d+)?)\s*(db)?$/i :
     unit === "ms" ? /^([+-]?\d+(?:\.\d+)?)\s*(ms)?$/i :
+    unit === ":1" ? /^(\d+(?:\.\d+)?)\s*(:1)?$/ :
     unit === "Q" ? /^([+-]?\d+(?:\.\d+)?)\s*(q)?$/i :
     /^([+-]?\d+(?:\.\d+)?)\s*(%)?$/i;
   const m = unitPattern.exec(s);

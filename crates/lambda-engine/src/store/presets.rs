@@ -1,9 +1,19 @@
 //! The preset store: user presets in files, factory presets from the
 //! program.
+//!
+//! A list does not decode a file that it decoded before: the store keeps
+//! each file's entry with the file's length and modified time, and a file
+//! whose length or time changed is read again. A write of this store
+//! (save, rename, import, delete) updates its own entries at once. The
+//! cache is shared by every clone of the store, so the control thread and
+//! the storage thread see the same entries.
 
-use std::fs::{self, File};
+use std::collections::HashMap;
+use std::fs::{self, File, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::SystemTime;
 
 use lambda_model::{Preset, PresetFile, PresetId, cbor, factory_preset, factory_presets};
 use lambda_protocol::{
@@ -17,30 +27,142 @@ use super::library::write_atomic;
 /// `<preset-id>.preset`, each one preset document with `factory` absent.
 /// Factory presets come from the program and are read-only. A store with
 /// no directory ([`PresetStore::default`]) has the factory presets only.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct PresetStore {
     dir: Option<PathBuf>,
+    /// The list entry of each file that a list read, by path.
+    entries: Arc<Mutex<HashMap<PathBuf, Cached>>>,
+}
+
+/// Two stores are the same if they keep the same directory.
+impl PartialEq for PresetStore {
+    fn eq(&self, other: &Self) -> bool {
+        self.dir == other.dir
+    }
+}
+
+impl Eq for PresetStore {}
+
+/// What a list knows of one file: its stamp when it was read, and its
+/// entry, or `None` if it is not a valid user preset under its own ID.
+#[derive(Clone, Debug)]
+struct Cached {
+    stamp: Stamp,
+    entry: Option<PresetEntry>,
+}
+
+/// When the file system gives no modified time, each list reads the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl Stamp {
+    fn of(metadata: &Metadata) -> Self {
+        Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        }
+    }
+}
+
+/// The list entries of the factory presets, in program order, made once.
+fn factory_entries() -> &'static [PresetEntry] {
+    static ENTRIES: OnceLock<Vec<PresetEntry>> = OnceLock::new();
+    ENTRIES.get_or_init(|| {
+        factory_presets()
+            .map(|preset| PresetEntry::of(&preset))
+            .collect()
+    })
+}
+
+/// Preset store work that the control thread gives to the storage thread
+/// ([`super::Job::Preset`]), or runs itself where no storage thread runs.
+#[derive(Debug)]
+pub enum PresetJob {
+    /// [`PresetStore::list`].
+    List {
+        /// Which presets.
+        filter: PresetFilter,
+        /// The first entry of the page.
+        offset: u32,
+    },
+    /// [`PresetStore::get`].
+    Get(PresetId),
+    /// [`PresetStore::save`]: the preset with its states' bytes.
+    Save(Box<Preset>),
+    /// [`PresetStore::rename`].
+    Rename {
+        /// The preset.
+        id: PresetId,
+        /// The new name.
+        name: String,
+    },
+    /// [`PresetStore::delete`].
+    Delete(PresetId),
+    /// [`PresetStore::export`].
+    Export(Option<PresetId>),
+    /// [`PresetStore::import`] of a whole uploaded file.
+    Import(Vec<u8>),
+}
+
+/// What a [`PresetJob`] gave.
+#[derive(Debug)]
+pub enum PresetResult {
+    /// A page of the list.
+    List(Result<PresetPage, StoreError>),
+    /// A preset, with its states' bytes.
+    Get(Result<Box<Preset>, StoreError>),
+    /// A save, rename, delete or import ended.
+    Done(Result<(), StoreError>),
+    /// A preset file.
+    Export(Result<Vec<u8>, StoreError>),
+}
+
+impl PresetJob {
+    /// Runs the job on `presets`.
+    pub fn run(self, presets: &PresetStore) -> PresetResult {
+        match self {
+            Self::List { filter, offset } => PresetResult::List(presets.list(filter, offset)),
+            Self::Get(id) => PresetResult::Get(presets.get(id).map(Box::new)),
+            Self::Save(preset) => PresetResult::Done(presets.save(&preset)),
+            Self::Rename { id, name } => PresetResult::Done(presets.rename(id, &name)),
+            Self::Delete(id) => PresetResult::Done(presets.delete(id)),
+            Self::Export(id) => PresetResult::Export(presets.export(id)),
+            Self::Import(bytes) => PresetResult::Done(presets.import(&bytes).map(|_| ())),
+        }
+    }
 }
 
 impl PresetStore {
     /// The store of the directory `dir`, which exists.
     pub(super) fn at(dir: PathBuf) -> Self {
-        Self { dir: Some(dir) }
+        Self {
+            dir: Some(dir),
+            entries: Arc::default(),
+        }
+    }
+
+    fn cache(&self) -> MutexGuard<'_, HashMap<PathBuf, Cached>> {
+        // The cache holds no invariant that a panic can break.
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// One page of the presets that match `filter`, from `offset`.
     /// Factory presets come first, in program order, then user presets by
     /// name, then ID. A file that is not a valid preset under its own ID
-    /// is left out, as in the show library; so are temporary files.
+    /// is left out, as in the show library; so are temporary files. Only a
+    /// file that is new or changed since the last list is read.
     ///
     /// # Errors
     ///
-    /// [`StoreError::Io`] if the directory or a file cannot be read.
+    /// [`StoreError::Io`] if the directory cannot be read.
     pub fn list(&self, filter: PresetFilter, offset: u32) -> Result<PresetPage, StoreError> {
-        let user = self.user()?;
-        let all: Vec<PresetEntry> = factory_presets()
-            .chain(user)
-            .map(|preset| PresetEntry::of(&preset))
+        let user = self.user_entries()?;
+        let all: Vec<&PresetEntry> = factory_entries()
+            .iter()
+            .chain(&user)
             .filter(|entry| filter.matches(entry.kind))
             .collect();
         Ok(PresetPage {
@@ -50,36 +172,92 @@ impl PresetStore {
                 .into_iter()
                 .skip(usize::try_from(offset).unwrap_or(usize::MAX))
                 .take(MAX_PRESET_PAGE)
+                .cloned()
                 .collect(),
         })
     }
 
-    /// The user presets by name, then ID. A file that is not a valid
-    /// preset under its own ID is left out, as in the show library; so are
-    /// temporary files.
+    /// The paths of the user preset files: regular files named
+    /// `*.preset`, with their metadata.
+    fn files(dir: &Path) -> Result<Vec<(PathBuf, Metadata)>, StoreError> {
+        let mut files = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path
+                .extension()
+                .is_none_or(|extension| extension != "preset")
+            {
+                continue;
+            }
+            let metadata = entry.metadata()?;
+            if metadata.is_file() {
+                files.push((path, metadata));
+            }
+        }
+        Ok(files)
+    }
+
+    /// The entries of the user presets by name, then ID, from the cache
+    /// where a file did not change. The cache forgets files that are gone.
+    fn user_entries(&self) -> Result<Vec<PresetEntry>, StoreError> {
+        let Some(dir) = &self.dir else {
+            return Ok(Vec::new());
+        };
+        let files = Self::files(dir)?;
+        let mut cache = self.cache();
+        let mut next = HashMap::with_capacity(files.len());
+        for (path, metadata) in files {
+            let stamp = Stamp::of(&metadata);
+            let cached = match cache.remove(&path) {
+                Some(cached) if stamp.modified.is_some() && cached.stamp == stamp => cached,
+                _ => Cached {
+                    stamp,
+                    entry: user_preset(dir, &path).map(|preset| PresetEntry::of(&preset)),
+                },
+            };
+            next.insert(path, cached);
+        }
+        let mut user: Vec<PresetEntry> = next
+            .values()
+            .filter_map(|cached| cached.entry.clone())
+            .collect();
+        *cache = next;
+        user.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+        Ok(user)
+    }
+
+    /// The user presets by name, then ID, read whole. A file that is not
+    /// a valid preset under its own ID is left out, as in the show
+    /// library; so are temporary files.
     fn user(&self) -> Result<Vec<Preset>, StoreError> {
         let mut user = Vec::new();
         if let Some(dir) = &self.dir {
-            for entry in fs::read_dir(dir)? {
-                let entry = entry?;
-                let path = entry.path();
-                if path
-                    .extension()
-                    .is_none_or(|extension| extension != "preset")
-                    || !entry.file_type()?.is_file()
-                {
-                    continue;
-                }
-                if let Ok(preset) = read(&path)
-                    && path == file(dir, preset.id)
-                    && !preset.id.is_factory()
-                {
-                    user.push(preset);
-                }
+            for (path, _) in Self::files(dir)? {
+                user.extend(user_preset(dir, &path));
             }
         }
         user.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
         Ok(user)
+    }
+
+    /// Notes the entry of `preset`, just written to `path`, so that the
+    /// next list does not read the file again. If the file's stamp cannot
+    /// be read, the next list reads it.
+    fn remember(&self, path: &Path, preset: &Preset) {
+        let mut cache = self.cache();
+        match fs::metadata(path) {
+            Ok(metadata) => {
+                let cached = Cached {
+                    stamp: Stamp::of(&metadata),
+                    entry: Some(PresetEntry::of(preset)),
+                };
+                cache.insert(path.to_path_buf(), cached);
+            }
+            Err(_) => {
+                cache.remove(path);
+            }
+        }
     }
 
     /// The preset with `id`, factory or user.
@@ -124,7 +302,9 @@ impl PresetStore {
         }
         preset.validate()?;
         let dir = self.dir.as_ref().ok_or(StoreError::NoStore)?;
-        write_atomic(dir, &file(dir, preset.id), &cbor::encode(preset))?;
+        let path = file(dir, preset.id);
+        write_atomic(dir, &path, &cbor::encode(preset))?;
+        self.remember(&path, preset);
         Ok(())
     }
 
@@ -191,7 +371,10 @@ impl PresetStore {
         }
         let dir = self.dir.as_ref().ok_or(StoreError::PresetNotFound(id))?;
         let directory = File::open(dir)?;
-        fs::remove_file(file(dir, id)).map_err(|error| match error.kind() {
+        let path = file(dir, id);
+        let removed = fs::remove_file(&path);
+        self.cache().remove(&path);
+        removed.map_err(|error| match error.kind() {
             io::ErrorKind::NotFound => StoreError::PresetNotFound(id),
             _ => StoreError::Io(error),
         })?;
@@ -202,6 +385,14 @@ impl PresetStore {
 
 fn file(dir: &Path, id: PresetId) -> PathBuf {
     dir.join(format!("{id}.preset"))
+}
+
+/// The user preset in `path`, or `None` if it is not a valid user preset
+/// under its own ID.
+fn user_preset(dir: &Path, path: &Path) -> Option<Preset> {
+    read(path)
+        .ok()
+        .filter(|preset| path == file(dir, preset.id) && !preset.id.is_factory())
 }
 
 /// Reads and validates one preset file.
@@ -423,6 +614,53 @@ mod tests {
             presets.get(invalid.id),
             Err(StoreError::Preset(_))
         ));
+    }
+
+    /// Review finding: every list page read and decoded every preset
+    /// file. Now a list reads only a file that is new or whose length or
+    /// modified time changed; a file that another program changes, adds or
+    /// removes is seen at the next list, and a store write is seen at once
+    /// by every clone of the store.
+    #[test]
+    fn a_list_reads_only_new_or_changed_files() {
+        let test = TestStore::new();
+        let presets = test.store.presets();
+        let dir = test.directory.join("presets");
+        let kept = preset("Kept", fx(FxKind::Gate));
+        presets.save(&kept).unwrap();
+        assert_eq!(user(&presets.list(PresetFilter::All, 0).unwrap()), ["Kept"]);
+        // Same length and time, other bytes: the list keeps its entry, so
+        // it did not read the file.
+        let path = file(&dir, kept.id);
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        let length = fs::read(&path).unwrap().len();
+        fs::write(&path, vec![0xff; length]).unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert_eq!(user(&presets.list(PresetFilter::All, 0).unwrap()), ["Kept"]);
+        // Another length: read again, and left out as broken.
+        fs::write(&path, [0xff]).unwrap();
+        assert!(user(&presets.list(PresetFilter::All, 0).unwrap()).is_empty());
+        // A file that another program adds, and one that it removes.
+        let added = preset("Added", fx(FxKind::Delay));
+        fs::write(file(&dir, added.id), cbor::encode(&added)).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(
+            user(&presets.list(PresetFilter::All, 0).unwrap()),
+            ["Added"]
+        );
+        // A write through another clone of the store.
+        test.store.presets().rename(added.id, "Renamed").unwrap();
+        assert_eq!(
+            user(&presets.list(PresetFilter::All, 0).unwrap()),
+            ["Renamed"]
+        );
+        test.store.presets().delete(added.id).unwrap();
+        assert!(user(&presets.list(PresetFilter::All, 0).unwrap()).is_empty());
     }
 
     /// A save that stops before its rename leaves the old preset: the

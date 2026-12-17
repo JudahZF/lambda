@@ -36,7 +36,6 @@ export const MeterBar = React.memo(function MeterBar({
   className,
 }: MeterBarProps) {
   const trackWrapRef = React.useRef<HTMLDivElement>(null);
-  const trackHRef = React.useRef(200);
   const barLRef = React.useRef<HTMLDivElement>(null);
   const barRRef = React.useRef<HTMLDivElement>(null);
   const hotLRef = React.useRef<HTMLDivElement>(null);
@@ -46,80 +45,66 @@ export const MeterBar = React.memo(function MeterBar({
   const grRef = React.useRef<HTMLDivElement>(null);
   const clipRef = React.useRef<HTMLButtonElement>(null);
 
-  React.useEffect(() => {
-    const el = trackWrapRef.current;
-    if (!el) return;
-    const measure = () => {
-      trackHRef.current = Math.max(40, el.clientHeight);
-    };
-    measure();
-    const ro = new ResizeObserver(measure);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
-
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
+    const track = trackWrapRef.current;
+    if (!track) return;
+    let height = track.clientHeight;
+    let initial = true;
     const sample: StripMeterSample = {
-      peakL: -90,
-      peakR: -90,
-      holdL: -90,
-      holdR: -90,
-      grDb: 0,
-      clipped: false,
+      peakL: NaN, peakR: NaN, holdL: NaN, holdR: NaN, grDb: NaN, clipped: false,
     };
-    const faultNorm = meterDbToNorm(LAYOUT.METER_FAULT_DB);
-
-    return meterBus.subscribe(() => {
+    const fault = meterDbToNorm(LAYOUT.METER_FAULT_DB);
+    const drawPeak = (bar: HTMLElement | null, hot: HTMLElement | null, db: number, old: number) => {
+      const peak = meterDbToNorm(db);
+      if (bar && (initial || peak < fault || old < LAYOUT.METER_FAULT_DB)) {
+        bar.style.transform = `scaleY(${Math.min(peak, fault).toFixed(4)})`;
+      }
+      if (hot && (initial || peak > fault || old > LAYOUT.METER_FAULT_DB)) {
+        const over = Math.max(0, peak - fault) / (1 - fault);
+        hot.style.transform = `scaleY(${over.toFixed(4)})`;
+      }
+    };
+    const drawHold = (el: HTMLElement | null, db: number) => {
+      if (!el) return;
+      const norm = meterDbToNorm(db);
+      el.style.opacity = norm > 0.02 ? "1" : "0";
+      el.style.transform = `translate3d(0, ${((1 - norm) * (height - 2)).toFixed(2)}px, 0)`;
+    };
+    const draw = () => {
+      const { peakL, peakR, holdL, holdR, grDb, clipped } = sample;
       meterBus.read(stripId, sample);
-      const h = trackHRef.current;
-      const normL = meterDbToNorm(sample.peakL);
-      const normR = stereo ? meterDbToNorm(sample.peakR) : normL;
-
-      if (barLRef.current) {
-        barLRef.current.style.transform = `scaleY(${Math.min(normL, faultNorm).toFixed(4)})`;
+      if (peakL !== sample.peakL) drawPeak(barLRef.current, hotLRef.current, sample.peakL, peakL);
+      if (holdL !== sample.holdL) drawHold(holdLRef.current, sample.holdL);
+      if (stereo && peakR !== sample.peakR) drawPeak(barRRef.current, hotRRef.current, sample.peakR, peakR);
+      if (stereo && holdR !== sample.holdR) drawHold(holdRRef.current, sample.holdR);
+      if (grRef.current && grDb !== sample.grDb) {
+        grRef.current.style.transform = `scaleY(${Math.min(1, sample.grDb / 24).toFixed(4)})`;
       }
-      if (hotLRef.current) {
-        const hot = Math.max(0, normL - faultNorm);
-        hotLRef.current.style.transform = `scaleY(${(hot / (1 - faultNorm)).toFixed(4)})`;
+      if (clipRef.current && (initial || clipped !== sample.clipped)) {
+        clipRef.current.dataset.clipped = String(sample.clipped);
       }
-      if (holdLRef.current) {
-        const hNorm = meterDbToNorm(sample.holdL);
-        holdLRef.current.style.opacity = hNorm > 0.02 ? "1" : "0";
-        holdLRef.current.style.transform = `translate3d(0, ${((1 - hNorm) * (h - 2)).toFixed(2)}px, 0)`;
-      }
-
-      if (stereo) {
-        if (barRRef.current) {
-          barRRef.current.style.transform = `scaleY(${Math.min(normR, faultNorm).toFixed(4)})`;
-        }
-        if (hotRRef.current) {
-          const hot = Math.max(0, normR - faultNorm);
-          hotRRef.current.style.transform = `scaleY(${(hot / (1 - faultNorm)).toFixed(4)})`;
-        }
-        if (holdRRef.current) {
-          const hNorm = meterDbToNorm(sample.holdR);
-          holdRRef.current.style.opacity = hNorm > 0.02 ? "1" : "0";
-          holdRRef.current.style.transform = `translate3d(0, ${((1 - hNorm) * (h - 2)).toFixed(2)}px, 0)`;
-        }
-      }
-
-      if (showGr && grRef.current) {
-        const grNorm = Math.min(1, sample.grDb / 24);
-        grRef.current.style.transform = `scaleY(${grNorm.toFixed(4)})`;
-      }
-
-      if (clipRef.current) {
-        clipRef.current.dataset.clipped = sample.clipped ? "true" : "false";
-      }
+      initial = false;
+    };
+    draw();
+    const unsubscribe = meterBus.subscribe(draw);
+    const resize = new ResizeObserver(([entry]) => {
+      height = entry.contentRect.height;
+      drawHold(holdLRef.current, sample.holdL);
+      if (stereo) drawHold(holdRRef.current, sample.holdR);
     });
-  }, [stripId, stereo, showGr]);
+    resize.observe(track);
+    return () => {
+      resize.disconnect();
+      unsubscribe();
+    };
+  }, [stripId, stereo, showGr, showClipLatch]);
 
   const faultBottomPct = meterDbToNorm(LAYOUT.METER_FAULT_DB) * 100;
 
   return (
     <div className={cn("flex flex-col items-center h-full min-h-0 select-none", className)}>
       {showClipLatch && (
-        <div className="mb-1 flex items-center justify-center gap-[3px] w-full h-6 shrink-0">
+        <div className="mb-1 w-full h-12 shrink-0">
           <button
             ref={clipRef}
             type="button"
@@ -134,14 +119,14 @@ export const MeterBar = React.memo(function MeterBar({
               }
             }}
             title="Clip latch (-0.1 dBFS). Click to clear."
-            className="group h-6 flex-1 min-w-[24px] flex items-center cursor-pointer bg-transparent border-0 p-0"
+            className="group h-full w-full min-w-12 flex items-center justify-center gap-1 cursor-pointer bg-transparent border-0 p-0"
             aria-label={`Clear clip latch for ${stripId}`}
           >
-            <span className="block w-full h-2 rounded-[2px] bg-segment-off group-data-[clipped=true]:bg-fault" />
+            <span className="block w-6 h-2 rounded-[2px] bg-segment-off group-data-[clipped=true]:bg-fault" />
+            {showGr && (
+              <span className="font-mono text-[10px] leading-none text-ink-dim">GR</span>
+            )}
           </button>
-          {showGr && (
-            <span className="font-mono text-[9.5px] leading-none text-ink-dim shrink-0">GR</span>
-          )}
         </div>
       )}
 
@@ -246,9 +231,9 @@ export function MeterScaleRail({
         className
       )}
     >
-      {/* Top spacer: 2px color bar + 4px margin + 24px clip latch + 4px margin */}
+      {/* Top spacer: 2px color bar + 4px margin + 48px clip latch + 4px margin */}
       <div className="h-[2px] mb-1 shrink-0" />
-      <div className="h-6 mb-1 shrink-0" />
+      <div className="h-12 mb-1 shrink-0" />
 
       {/* Tick rail matches the exact flex-1 meter track height */}
       <div className="relative flex-1 min-h-0">

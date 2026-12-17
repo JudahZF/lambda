@@ -11,11 +11,11 @@ const toggleVariants = cva(
         neutral:
           "bg-hover-fill border-hairline text-ink data-pressed:bg-segment-off data-pressed:border-ink-dim",
         warn:
-          "bg-hover-fill border-hairline text-ink data-pressed:bg-warn data-pressed:border-warn data-pressed:text-base data-pressed:font-semibold",
+          "bg-hover-fill border-hairline text-ink data-pressed:bg-warn data-pressed:border-warn data-pressed:text-background data-pressed:font-semibold",
         info:
-          "bg-hover-fill border-hairline text-ink data-pressed:bg-info data-pressed:border-info data-pressed:text-base data-pressed:font-semibold",
+          "bg-hover-fill border-hairline text-ink data-pressed:bg-info data-pressed:border-info data-pressed:text-background data-pressed:font-semibold",
         fault:
-          "bg-hover-fill border-hairline text-ink data-pressed:bg-fault data-pressed:border-fault data-pressed:text-base data-pressed:font-semibold",
+          "bg-hover-fill border-hairline text-ink data-pressed:bg-fault data-pressed:border-fault data-pressed:text-background data-pressed:font-semibold",
         accent:
           "bg-hover-fill border-hairline text-ink data-pressed:bg-accent data-pressed:border-accent data-pressed:text-accent-ink data-pressed:font-semibold",
       },

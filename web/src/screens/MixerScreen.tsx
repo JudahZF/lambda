@@ -6,8 +6,10 @@ import { MiniEqSvg } from "@/components/console/MiniEqSvg";
 import { Button } from "@/components/ui/button";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { Toggle } from "@/components/ui/toggle";
-import { lambdaStore, useShowState, useStrip } from "@/engine/store";
-import { computeMixerLayout, formatPan, LAYOUT, STRIP_COLORS } from "@/lib/tokens";
+import { canSendToBus, lambdaStore, useShowState, useStrip } from "@/engine/store";
+import { useMixerBank } from "@/components/console/useMixerBank";
+import { StripFader, useMixDestination } from "@/components/console/StripFader";
+import { formatPan, LAYOUT, STRIP_COLORS } from "@/lib/tokens";
 import { cn } from "@/lib/utils";
 
 /** Individual channel or bus column subscribed cleanly to its own strip slice. */
@@ -31,15 +33,12 @@ const MixerColumn = React.memo(function MixerColumn({
         )
       : false
   );
-  const mixBus = useShowState((s) =>
-    !pinned && s.activeMixBusId
-      ? s.strips.find((b) => b.id === s.activeMixBusId) ?? null
-      : null
-  );
+  const mixBus = useMixDestination(strip);
   // Subscribe to mute group / DCA state changes for effective mute badge
   useShowState((s) => s.muteGroups);
   useShowState((s) => s.dcas);
 
+  const cannotSend = useShowState((s) => !!strip && !!mixBus && !canSendToBus(s.strips, strip, mixBus.id));
   if (!strip) return null;
 
   const isSelected = selectedStripId === strip.id;
@@ -52,9 +51,8 @@ const MixerColumn = React.memo(function MixerColumn({
   // Mix-on-Faders mode resolution (contract ui-design.md §4.1)
   const mixBusColor = mixBus ? (STRIP_COLORS[mixBus.color] ?? STRIP_COLORS.blue) : null;
   const send = mixBus ? strip.sends.find((snd) => snd.busId === mixBus.id) : null;
-  const inMixMode = Boolean(mixBus && strip.id !== mixBus.id);
-  const cannotSend = inMixMode && !strip.canSend;
-  const noSendYet = inMixMode && strip.canSend && !send;
+  const inMixMode = !!mixBus;
+  const noSendYet = inMixMode && !cannotSend && !send;
 
   // Compact processing summary (EQ curve + up to 2 insert tiles + "+N")
   const eqInsert = strip.inserts.find((fx) => fx && (fx.kind === "peq" || fx.kind === "geq"));
@@ -63,7 +61,6 @@ const MixerColumn = React.memo(function MixerColumn({
   const extraCount = Math.max(0, otherInserts.length - 2);
 
   const handleSelect = () => {
-    if (lambdaStore.applyVerbOnStrip(strip.id)) return;
     lambdaStore.selectStrip(strip.id);
   };
 
@@ -71,7 +68,7 @@ const MixerColumn = React.memo(function MixerColumn({
     <div
       data-testid={`strip-col-${strip.id}`}
       style={{
-        width: pinned ? LAYOUT.PINNED_COLUMN : undefined,
+        width: pinned ? `${LAYOUT.PINNED_COLUMN / 16}rem` : undefined,
         borderColor: inMixMode && send ? mixBusColor?.bar : undefined,
       }}
       onClick={handleSelect}
@@ -108,7 +105,7 @@ const MixerColumn = React.memo(function MixerColumn({
               lambdaStore.selectStrip(strip.id);
               lambdaStore.setOverlay({ kind: "preamp", stripId: strip.id });
             }}
-            className="h-8 w-full px-1.5 mb-1 rounded-[4px] bg-base border border-hairline hover:bg-hover-fill flex items-center justify-between text-left cursor-pointer shrink-0"
+            className="h-12 w-full px-1.5 mb-1 rounded-[4px] bg-base border border-hairline hover:bg-hover-fill flex items-center justify-between text-left cursor-pointer shrink-0"
             title="Tap to adjust preamp and input"
           >
             <span className="font-mono text-[0.75rem] text-ink-dim truncate">
@@ -188,7 +185,7 @@ const MixerColumn = React.memo(function MixerColumn({
                 tone="accent"
                 pressed={send.on}
                 onPressedChange={() => mixBus && lambdaStore.toggleSendOn(strip.id, mixBus.id)}
-                className="flex-1"
+                className="flex-1 px-0 text-[0.8125rem]"
                 data-live-control="true"
               >
                 {send.on ? "Send on" : "Send off"}
@@ -201,7 +198,7 @@ const MixerColumn = React.memo(function MixerColumn({
                     lambdaStore.setSendTap(strip.id, mixBus.id, send.tap === "pre" ? "post" : "pre");
                   }
                 }}
-                className="h-[3rem] px-2 rounded-[6px] border border-hairline bg-info-tint text-info font-mono text-[0.75rem] uppercase cursor-pointer"
+                className="h-12 min-w-12 px-1 rounded-[6px] border border-hairline bg-info-tint text-info font-mono text-[0.75rem] uppercase cursor-pointer"
               >
                 {send.tap}
               </button>
@@ -263,7 +260,7 @@ const MixerColumn = React.memo(function MixerColumn({
               onCommit: (v) => lambdaStore.setPan(strip.id, v),
             });
           }}
-          className="h-6 mb-1 w-full rounded-[4px] bg-base border border-hairline flex items-center justify-between px-1.5 font-mono text-[0.75rem] text-ink-dim hover:text-ink cursor-pointer shrink-0"
+          className="h-12 mb-1 w-full rounded-[4px] bg-base border border-hairline flex items-center justify-between px-1.5 font-mono text-[0.75rem] text-ink-dim hover:text-ink cursor-pointer shrink-0"
         >
           <span>Pan</span>
           <span className="text-ink tabular-nums">{formatPan(strip.pan)}</span>
@@ -275,43 +272,7 @@ const MixerColumn = React.memo(function MixerColumn({
         data-fader-zone="true"
         className="flex-1 min-h-0 flex items-stretch justify-center gap-1 pt-1"
       >
-        <Fader
-          stripId={inMixMode && mixBus ? `${strip.id}:send:${mixBus.id}` : strip.id}
-          valueDb={inMixMode ? (send ? send.levelDb : -Infinity) : strip.faderDb}
-          inert={cannotSend || noSendYet}
-          muted={inMixMode ? !send?.on : muteInfo.muted}
-          accentColor={inMixMode && mixBusColor ? mixBusColor.bar : undefined}
-          showScale={pinned}
-          onDragLive={(db) => {
-            const key = inMixMode && mixBus ? `${strip.id}:send:${mixBus.id}` : strip.id;
-            lambdaStore.setFaderLive(key, db);
-          }}
-          onCommit={(db) => {
-            if (inMixMode && mixBus && send) {
-              lambdaStore.setSendLevelDb(strip.id, mixBus.id, db);
-            } else if (!inMixMode) {
-              lambdaStore.setFaderDb(strip.id, db);
-            }
-          }}
-          onReadoutTap={() =>
-            lambdaStore.setOverlay({
-              kind: "numpad",
-              title: inMixMode && mixBus ? `${strip.name} → ${mixBus.name}` : `${strip.name} fader`,
-              unit: "dB",
-              min: -90,
-              max: 10,
-              current: inMixMode && send ? send.levelDb : strip.faderDb,
-              onCommit: (v) => {
-                if (inMixMode && mixBus && send) {
-                  lambdaStore.setSendLevelDb(strip.id, mixBus.id, v);
-                } else {
-                  lambdaStore.setFaderDb(strip.id, v);
-                }
-              },
-            })
-          }
-          className="flex-1"
-        />
+        <StripFader strip={strip} bus={mixBus} muted={muteInfo.muted} showScale={pinned} />
         <MeterBar
           stripId={strip.id}
           stereo={strip.width === "stereo"}
@@ -433,7 +394,7 @@ function CueColumn() {
 
   return (
     <div
-      style={{ width: LAYOUT.PINNED_COLUMN }}
+      style={{ width: `${LAYOUT.PINNED_COLUMN / 16}rem` }}
       className="relative shrink-0 h-full min-h-0 flex flex-col bg-surface px-1.5 pt-1.5 pb-1.5 overflow-hidden"
     >
       <div className="absolute inset-x-0 top-0 h-[3px] bg-info" />
@@ -509,7 +470,7 @@ function CueColumn() {
           className={cn(
             "h-[3rem] rounded-[6px] border font-medium text-[0.875rem] cursor-pointer console-keycap touch-none",
             safety.talkbackOn
-              ? "bg-warn text-base font-semibold border-warn"
+              ? "bg-warn text-background font-semibold border-warn"
               : "bg-hover-fill text-ink border-hairline"
           )}
         >
@@ -544,6 +505,7 @@ function CueColumn() {
             lambdaStore.setOverlay({
               kind: "numpad",
               title: `Cue ${cueBus} level`,
+              allowOff: true,
               unit: "dB",
               min: -90,
               max: 10,
@@ -560,42 +522,15 @@ function CueColumn() {
 }
 
 export function MixerScreen({ containerWidth }: { containerWidth: number }) {
-  const layers = useShowState((s) => s.layers);
-  const activeLayerIndex = useShowState((s) => s.activeLayerIndex);
-  const layerSize = useShowState((s) => s.layerSize);
-  const page = useShowState((s) => s.page);
+  const { layers, activeLayerIndex, layerSize, activeDcaSpillId, count, totalPages, page, start, end, visibleIds } =
+    useMixerBank(containerWidth);
   const editLayers = useShowState((s) => s.editLayers);
-  const strips = useShowState((s) => s.strips);
-  const dcas = useShowState((s) => s.dcas);
-  const activeDcaSpillId = useShowState((s) => s.activeDcaSpillId);
-
-  const layout = computeMixerLayout({
-    availableWidth: containerWidth,
-    layerSize,
-    pinnedCount: 2,
-  });
-
-  let allIds: (string | null)[];
-  if (activeDcaSpillId) {
-    const dca = dcas.find((d) => d.id === activeDcaSpillId);
-    const members = dca?.memberIds ?? [];
-    allIds = Array.from({ length: Math.max(layerSize, members.length) }, (_, i) => members[i] ?? null);
-  } else {
-    const layer = layers[activeLayerIndex];
-    allIds = Array.from({ length: layerSize }, (_, i) => layer?.stripIds[i] ?? null);
-  }
-
-  const totalPages = Math.max(1, Math.ceil(allIds.length / layout.columnsPerPage));
-  const clampedPage = Math.min(page, totalPages - 1);
-  const start = clampedPage * layout.columnsPerPage;
-  const visibleIds = allIds.slice(start, start + layout.columnsPerPage);
-  const mainStrip = strips.find((st) => st.busKind === "main") ?? strips[0];
-
+  const mainStrip = useShowState((s) => s.strips.find((st) => st.busKind === "main"));
   return (
     <div data-testid="mixer-screen" className="flex-1 min-h-0 flex items-stretch overflow-hidden">
       {/* Left Layer Rail (96 px) */}
       <aside
-        style={{ width: LAYOUT.LAYER_RAIL }}
+        style={{ width: `${LAYOUT.LAYER_RAIL / 16}rem` }}
         className="shrink-0 border-r border-hairline bg-surface p-1.5 flex flex-col justify-between gap-2"
       >
         <div className="flex flex-col gap-1.5">
@@ -620,26 +555,26 @@ export function MixerScreen({ containerWidth }: { containerWidth: number }) {
           {totalPages > 1 && (
             <div className="flex flex-col gap-1">
               <span className="font-mono text-[0.75rem] text-ink-dim text-center tabular-nums">
-                {start + 1}–{Math.min(allIds.length, start + layout.columnsPerPage)} of {allIds.length}
+                {start + 1}–{end} of {count}
               </span>
-              <div className="grid grid-cols-2 gap-1">
+              <div className="grid grid-cols-2 -mx-1">
                 <Button
                   size="row"
                   variant="outline"
-                  disabled={clampedPage === 0}
-                  onClick={() => lambdaStore.setPage(clampedPage - 1)}
+                  disabled={page === 0}
+                  onClick={() => lambdaStore.setPage(page - 1)}
                   aria-label="Previous page"
-                  className="px-0 min-w-0"
+                  className="px-0 min-w-12"
                 >
                   <ChevronLeft className="w-4 h-4" />
                 </Button>
                 <Button
                   size="row"
                   variant="outline"
-                  disabled={clampedPage >= totalPages - 1}
-                  onClick={() => lambdaStore.setPage(clampedPage + 1)}
+                  disabled={page >= totalPages - 1}
+                  onClick={() => lambdaStore.setPage(page + 1)}
                   aria-label="Next page"
-                  className="px-0 min-w-0"
+                  className="px-0 min-w-12"
                 >
                   <ChevronRight className="w-4 h-4" />
                 </Button>
@@ -651,7 +586,6 @@ export function MixerScreen({ containerWidth }: { containerWidth: number }) {
             size="row"
             variant={editLayers ? "primary" : "outline"}
             onClick={() => lambdaStore.toggleEditLayers()}
-            data-live-control="true"
             className="w-full px-1 text-[0.8125rem]"
           >
             {editLayers ? "Done" : "Edit"}
@@ -677,12 +611,17 @@ export function MixerScreen({ containerWidth }: { containerWidth: number }) {
           id ? (
             <MixerColumn key={id} stripId={id} />
           ) : (
-            <div
+            <button
+              type="button"
               key={`empty-col-${idx}`}
-              className="h-full border-r border-dashed border-hairline bg-base/40 flex flex-col items-center justify-center p-2 text-center"
+              disabled={!!activeDcaSpillId}
+              onClick={() => lambdaStore.setOverlay({
+                kind: "layer-slot", layerId: layers[activeLayerIndex].id, column: start + idx,
+              })}
+              className="h-full border-r border-dashed border-hairline bg-base/40 text-ink-dim text-[0.8125rem] enabled:hover:bg-hover-fill enabled:cursor-pointer"
             >
-              <span className="text-[0.8125rem] text-ink-faint">Empty column</span>
-            </div>
+              {activeDcaSpillId ? "Empty" : "+ Assign strip"}
+            </button>
           )
         )}
       </div>

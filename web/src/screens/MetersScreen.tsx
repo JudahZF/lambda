@@ -19,16 +19,19 @@ export default function MetersScreen() {
 
   // Imperative 12 Hz textContent updates (zero React re-renders!)
   React.useEffect(() => {
-    let lastMs = 0;
+    const write = (el: HTMLElement | null, text: string) => {
+      if (el && el.textContent !== text) el.textContent = text;
+    };
+    let lastMs = -Infinity;
     return meterBus.subscribe((_, now) => {
       if (now - lastMs < 80) return;
       lastMs = now;
       const l = meterBus.loudness;
-      if (momRef.current) momRef.current.textContent = `${l.momentaryLufs.toFixed(1)} LUFS`;
-      if (shortRef.current) shortRef.current.textContent = `${l.shortTermLufs.toFixed(1)} LUFS`;
-      if (intRef.current) intRef.current.textContent = `${l.integratedLufs.toFixed(1)} LUFS`;
-      if (tpRef.current) tpRef.current.textContent = `${l.truePeakDb.toFixed(1)} dBTP`;
-      if (corrRef.current) corrRef.current.textContent = `+${l.correlation.toFixed(2)}`;
+      write(momRef.current, `${l.momentaryLufs.toFixed(1)} LUFS`);
+      write(shortRef.current, `${l.shortTermLufs.toFixed(1)} LUFS`);
+      write(intRef.current, `${l.integratedLufs.toFixed(1)} LUFS`);
+      write(tpRef.current, `${l.truePeakDb.toFixed(1)} dBTP`);
+      write(corrRef.current, `${l.correlation >= 0 ? "+" : ""}${l.correlation.toFixed(2)}`);
     });
   }, []);
 

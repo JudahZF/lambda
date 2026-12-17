@@ -124,6 +124,10 @@ export interface Strip {
   rejectedReason?: string;
 }
 
+export type StripPreset = Pick<Strip, "kind" | "trimDb" | "polarity" | "delayMs" | "pan"> & {
+  inserts: (Omit<FxInstance, "id" | "editorOpen"> | null)[];
+};
+
 export interface DcaGroup {
   id: string;
   name: string;
@@ -233,6 +237,9 @@ export type ActiveOverlay =
   | { kind: "none" }
   | { kind: "preamp"; stripId: string }
   | { kind: "monitor" }
+  | { kind: "layer-slot"; layerId: string; column: number }
+  | { kind: "recording"; action: "start" | "stop" }
+  | { kind: "remove-insert"; stripId: string; slotIndex: number; fxId: string }
   | { kind: "screen" }
   | { kind: "fx-picker"; stripId: string; slotIndex: number }
   | { kind: "strip-settings"; stripId: string }
@@ -243,8 +250,10 @@ export type ActiveOverlay =
   | { kind: "lock-pin" }
   | {
       kind: "numpad";
+      allowOff?: boolean;
+      step?: number;
       title: string;
-      unit: "dB" | "Hz" | "ms" | "pan" | "%" | "Q";
+      unit: "dB" | "Hz" | "ms" | "pan" | "%" | "Q" | ":1";
       min: number;
       max: number;
       current: number;
@@ -288,7 +297,7 @@ export interface ShowState {
   screenLocked: boolean;
   touchKeyboardEnabled: boolean;
   touchKeyboardTarget: { label: string; value: string; onCommit: (v: string) => void } | null;
-  clipboard: { sourceName: string; kind: "strip" | "insert" | "sends"; data: unknown } | null;
+  clipboard: { sourceName: string; data: StripPreset } | null;
   activeVerb: "copy" | "paste" | "reset" | null;
   hintToast: string | null;
   overlay: ActiveOverlay;

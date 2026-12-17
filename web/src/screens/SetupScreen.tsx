@@ -1,19 +1,14 @@
 import * as React from "react";
 import { Button } from "@/components/ui/button";
 import { Card, StatusPill } from "@/components/ui/primitives";
-import { lambdaStore, useShowState } from "@/engine/store";
+import { isDemo, lambdaStore, useShowState } from "@/engine/store";
 import { DISPLAY_SCALES, scaleFits } from "@/lib/tokens";
 import { cn } from "@/lib/utils";
 
-type SetupSection = "host" | "clock" | "plugins" | "preamps" | "surface" | "remote" | "screen";
+type SetupSection = "host" | "screen";
 
 const SECTIONS: Array<{ id: SetupSection; label: string }> = [
   { id: "host", label: "Engine & Host" },
-  { id: "clock", label: "Clock & PTP" },
-  { id: "plugins", label: "Plug-ins & VM" },
-  { id: "preamps", label: "Preamps & Drivers" },
-  { id: "surface", label: "MIDI / OSC / Surface" },
-  { id: "remote", label: "Remote & Access" },
   { id: "screen", label: "Screen & Scale" },
 ];
 
@@ -21,7 +16,7 @@ export default function SetupScreen({ windowWidth }: { windowWidth: number }) {
   const [section, setSection] = React.useState<SetupSection>("host");
   const engine = useShowState((s) => s.engine);
   const displayScale = useShowState((s) => s.displayScale);
-  const [confirmRestart, setConfirmRestart] = React.useState(false);
+  const demo = useShowState(isDemo);
 
   return (
     <div data-testid="setup-screen" className="flex-1 min-h-0 flex overflow-hidden">
@@ -49,9 +44,9 @@ export default function SetupScreen({ windowWidth }: { windowWidth: number }) {
             <Card className="flex flex-col gap-3">
               <div className="flex items-center justify-between">
                 <h2 className="text-[1.125rem] font-semibold text-ink">{engine.engineName}</h2>
-                <StatusPill tone="success" label={engine.mode === "demo" ? "Demo engine" : "Running"} />
+                <StatusPill tone={demo ? "success" : "dim"} label={demo ? "Demo engine" : engine.connection} />
               </div>
-              <div className="grid grid-cols-2 gap-2 font-mono text-[0.875rem]">
+              {demo ? <div className="grid grid-cols-2 gap-2 font-mono text-[0.875rem]">
                 <div className="p-2.5 rounded-[6px] bg-base border border-hairline">
                   <div className="text-ink-dim text-[0.75rem]">Sample rate</div>
                   <div className="text-ink">{engine.sampleRateHz} Hz</div>
@@ -62,36 +57,15 @@ export default function SetupScreen({ windowWidth }: { windowWidth: number }) {
                 </div>
                 <div className="p-2.5 rounded-[6px] bg-base border border-hairline">
                   <div className="text-ink-dim text-[0.75rem]">DSP budget</div>
-                  <div className="text-ink">{engine.dspLoadPct}% ({engine.budgetBasis})</div>
+                  <div className="text-ink">{engine.dspLoadPct}% (simulated)</div>
                 </div>
                 <div className="p-2.5 rounded-[6px] bg-base border border-hairline">
                   <div className="text-ink-dim text-[0.75rem]">Control address</div>
                   <div className="text-ink truncate">{engine.address}</div>
                 </div>
-              </div>
-              <div className="pt-2 flex items-center gap-2">
-                {!confirmRestart ? (
-                  <Button size="row" variant="outline" onClick={() => setConfirmRestart(true)}>
-                    Restart engine…
-                  </Button>
-                ) : (
-                  <>
-                    <Button
-                      size="row"
-                      variant="fault"
-                      onClick={() => {
-                        setConfirmRestart(false);
-                        lambdaStore.showHint("Engine restart requested.");
-                      }}
-                    >
-                      Confirm restart (interrupts audio)
-                    </Button>
-                    <Button size="row" variant="outline" onClick={() => setConfirmRestart(false)}>
-                      Cancel
-                    </Button>
-                  </>
-                )}
-              </div>
+              </div> : (
+                <p className="text-ink-dim">{engine.address} · Engine measurements unavailable.</p>
+              )}
             </Card>
           )}
 
@@ -99,7 +73,7 @@ export default function SetupScreen({ windowWidth }: { windowWidth: number }) {
             <Card className="flex flex-col gap-3">
               <h2 className="text-[1.125rem] font-semibold text-ink">Display scale</h2>
               <p className="text-[0.875rem] text-ink-dim">
-                Scales all text and controls uniformly while keeping streamed plug-in editors at whole screen pixels.
+                Scale text and controls together. Confirm the new size within 10 seconds to keep it.
               </p>
               <div className="grid grid-cols-5 gap-2">
                 {DISPLAY_SCALES.map((sc) => {
@@ -119,17 +93,6 @@ export default function SetupScreen({ windowWidth }: { windowWidth: number }) {
                   );
                 })}
               </div>
-            </Card>
-          )}
-
-          {section !== "host" && section !== "screen" && (
-            <Card className="flex flex-col gap-2">
-              <h2 className="text-[1.125rem] font-semibold text-ink">
-                {SECTIONS.find((s) => s.id === section)?.label}
-              </h2>
-              <p className="text-[0.9375rem] text-ink-dim">
-                Configured through the Lambda Host control protocol (`spec/protocol.cddl`). Settings changes use two-step confirmation when they affect audio.
-              </p>
             </Card>
           )}
         </div>

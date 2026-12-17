@@ -1,3 +1,4 @@
+import * as React from "react";
 import { X } from "lucide-react";
 import { NumberPad, TouchKeyboard } from "@/components/console/GlassEntry";
 import { HoldButton } from "@/components/console/HoldButton";
@@ -6,41 +7,57 @@ import { Button } from "@/components/ui/button";
 import { Card, StatusPill, Switch } from "@/components/ui/primitives";
 import { Toggle } from "@/components/ui/toggle";
 import { meterBus } from "@/engine/meterBus";
-import { lambdaStore, useShowState } from "@/engine/store";
+import { canEditPreamp, isDemo, lambdaStore, useShowState } from "@/engine/store";
 import type { FxKind } from "@/engine/types";
 import { DISPLAY_SCALES, scaleFits } from "@/lib/tokens";
 
 const FX_CATALOG: Array<{ kind: FxKind; name: string; group: string }> = [
   { kind: "peq", name: "8-Band PEQ", group: "EQ" },
-  { kind: "geq", name: "31-Band Graphic EQ", group: "EQ" },
   { kind: "gate", name: "Gate / Expander", group: "Dynamics" },
   { kind: "comp", name: "Opto Comp", group: "Dynamics" },
-  { kind: "multiband", name: "4-Band Dynamics", group: "Dynamics" },
-  { kind: "deesser", name: "De-Esser", group: "Dynamics" },
   { kind: "limiter", name: "Master Limiter", group: "Dynamics" },
   { kind: "reverb", name: "Plate Reverb", group: "Time & Space" },
   { kind: "delay", name: "Tape Delay", group: "Time & Space" },
-  { kind: "chorus", name: "Stereo Chorus", group: "Modulation" },
-  { kind: "plugin", name: "Pro-Q 4 (VST3)", group: "Plug-in Rack" },
 ];
 
 export function ActiveOverlays({ windowWidth }: { windowWidth: number }) {
   const overlay = useShowState((s) => s.overlay);
+  const layers = useShowState((s) => s.layers);
   const strips = useShowState((s) => s.strips);
   const cueBus = useShowState((s) => s.cueBus);
   const cueA = useShowState((s) => s.cueA);
   const cueB = useShowState((s) => s.cueB);
   const safety = useShowState((s) => s.safety);
+  const demo = useShowState(isDemo);
   const displayScale = useShowState((s) => s.displayScale);
   const screenLocked = useShowState((s) => s.screenLocked);
   const touchKb = useShowState((s) => s.touchKeyboardTarget);
 
+  const preampEnabled = useShowState((s) => overlay.kind === "preamp" &&
+    canEditPreamp(s, s.strips.find((strip) => strip.id === overlay.stripId)?.preamp));
   const cue = cueBus === "A" ? cueA : cueB;
   const otherCue = cueBus === "A" ? cueB : cueA;
   const close = () => lambdaStore.setOverlay({ kind: "none" });
+  const dialog = React.useRef<HTMLDialogElement>(null);
+  const open = screenLocked || overlay.kind !== "none" || !!touchKb;
+
+  // A modal dialog keeps focus and pointer input out of the mixer below.
+  React.useLayoutEffect(() => {
+    const el = dialog.current;
+    if (!open || !el) return;
+    el.showModal();
+    return () => el.close();
+  }, [open, overlay.kind, screenLocked]);
+
+  if (!open) return null;
 
   return (
-    <>
+    <dialog
+      ref={dialog}
+      aria-label={screenLocked ? "Surface locked" : overlay.kind === "numpad" ? overlay.title : "Console controls"}
+      className="bg-transparent text-ink p-0 border-none backdrop:bg-transparent"
+      onCancel={(e) => e.preventDefault()}
+    >
       {/* Full-UI Lock Screen Guard */}
       {screenLocked && (
         <div className="fixed inset-0 z-[70] bg-base/95 flex items-center justify-center">
@@ -60,17 +77,40 @@ export function ActiveOverlays({ windowWidth }: { windowWidth: number }) {
         </div>
       )}
 
+      {(overlay.kind === "recording" || overlay.kind === "remove-insert") && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60">
+          <Card className="w-[28rem] flex flex-col gap-4 shadow-2xl">
+            {overlay.kind === "recording" ? (
+              <>
+                <h2 className="text-[1.125rem] font-semibold">
+                  {overlay.action === "start" ? "Start demo recording?" : "Stop demo recording?"}
+                </h2>
+                <p className="text-ink-dim">The demo simulates a take. It saves no audio.</p>
+              </>
+            ) : (
+              <h2 className="text-[1.125rem] font-semibold">
+                Remove insert {overlay.slotIndex + 1} from {strips.find((s) => s.id === overlay.stripId)?.name}?
+              </h2>
+            )}
+            <div className="flex justify-end gap-2">
+              <Button size="control" variant="outline" onClick={close}>Cancel</Button>
+              {overlay.kind === "recording" ? (
+                <Button size="control" variant="fault" disabled={!demo} onClick={() => lambdaStore.confirmRecording()}>
+                  {overlay.action === "start" ? "Confirm record" : "Confirm stop"}
+                </Button>
+              ) : (
+                <Button size="control" variant="fault" onClick={() => lambdaStore.confirmRemoveInsert()}>
+                  Confirm remove
+                </Button>
+              )}
+            </div>
+          </Card>
+        </div>
+      )}
+
       {/* Number Pad overlay */}
       {overlay.kind === "numpad" && (
-        <NumberPad
-          title={overlay.title}
-          unit={overlay.unit}
-          min={overlay.min}
-          max={overlay.max}
-          current={overlay.current}
-          onCommit={overlay.onCommit}
-          onClose={close}
-        />
+        <NumberPad {...overlay} onClose={close} />
       )}
 
       {/* Preamp Popover (tapped from mixer source row) */}
@@ -106,8 +146,8 @@ export function ActiveOverlays({ windowWidth }: { windowWidth: number }) {
                 <>
                   <div className="flex items-center justify-between">
                     <StatusPill
-                      tone={p.online ? (p.readOnly ? "dim" : "success") : "warn"}
-                      label={p.online ? (p.readOnly ? "Read-only" : "Online") : "Offline"}
+                      tone={preampEnabled ? "success" : "warn"}
+                      label={!demo ? "Control unavailable" : !p.online ? "Offline" : p.readOnly ? "Read-only" : "Demo preamp"}
                     />
                     <span className="font-mono text-[0.8125rem] text-ink-dim">
                       Show {p.showGainDb.toFixed(1)} dB · Device {p.deviceGainDb.toFixed(1)} dB
@@ -124,6 +164,7 @@ export function ActiveOverlays({ windowWidth }: { windowWidth: number }) {
                         <Button
                           size="row"
                           variant="outline"
+                          disabled={!preampEnabled}
                           onClick={() => lambdaStore.keepDevicePhantom48v(strip.id)}
                         >
                           Keep the device&apos;s 48 V
@@ -140,20 +181,10 @@ export function ActiveOverlays({ windowWidth }: { windowWidth: number }) {
                     max={p.maxGainDb}
                     step={p.stepDb}
                     unit="dB"
-                    disabled={!p.online || p.readOnly}
-                    disabledReason={p.readOnly ? "Another controller sets this preamp" : "The device does not answer"}
+                    disabled={!preampEnabled}
+                    disabledReason={!demo ? "Preamp control is unavailable" : p.readOnly ? "Another controller sets this preamp" : "The device does not answer"}
                     onChange={(val) => lambdaStore.updatePreamp(strip.id, { showGainDb: val })}
-                    onReadoutTap={() =>
-                      lambdaStore.setOverlay({
-                        kind: "numpad",
-                        title: `${strip.name} preamp gain`,
-                        unit: "dB",
-                        min: p.minGainDb,
-                        max: p.maxGainDb,
-                        current: p.showGainDb,
-                        onCommit: (v) => lambdaStore.updatePreamp(strip.id, { showGainDb: v }),
-                      })
-                    }
+                    readoutTitle={`${strip.name} preamp gain`}
                   />
 
                   <div className="flex items-center justify-between gap-3 pt-1">
@@ -162,7 +193,7 @@ export function ActiveOverlays({ windowWidth }: { windowWidth: number }) {
                         size="row"
                         tone="warn"
                         pressed={p.pad}
-                        disabled={!p.online || p.readOnly}
+                        disabled={!preampEnabled}
                         onPressedChange={(pad) => lambdaStore.updatePreamp(strip.id, { pad })}
                       >
                         {p.pad ? "Pad in" : "Pad"}
@@ -170,7 +201,7 @@ export function ActiveOverlays({ windowWidth }: { windowWidth: number }) {
                       <HoldButton
                         label={p.devicePhantom48v ? "48V on" : "48V"}
                         active={p.devicePhantom48v}
-                        disabled={!p.online || p.readOnly}
+                        disabled={!preampEnabled}
                         onTrigger={() => lambdaStore.applyPhantom48v(strip.id)}
                       />
                     </div>
@@ -178,7 +209,7 @@ export function ActiveOverlays({ windowWidth }: { windowWidth: number }) {
                       size="row"
                       tone="info"
                       pressed={p.hpfOn}
-                      disabled={!p.online || p.readOnly}
+                      disabled={!preampEnabled}
                       onPressedChange={(hpfOn) => lambdaStore.updatePreamp(strip.id, { hpfOn })}
                     >
                       HPF {p.hpfOn ? `${p.hpfHz} Hz` : "off"}
@@ -329,7 +360,7 @@ export function ActiveOverlays({ windowWidth }: { windowWidth: number }) {
                       disabled={!fits}
                       disabledReason="Needs a wider window (>= 1920 layout px)"
                       onDisabledPress={(r) => lambdaStore.showHint(r)}
-                      onClick={() => lambdaStore.setDisplayScale(sc)}
+                      onClick={() => { lambdaStore.setDisplayScale(sc); close(); }}
                     >
                       {Math.round(sc * 100)}%
                     </Button>
@@ -351,6 +382,38 @@ export function ActiveOverlays({ windowWidth }: { windowWidth: number }) {
           </Card>
         </div>
       )}
+
+      {overlay.kind === "layer-slot" && (() => {
+        const layer = layers.find((item) => item.id === overlay.layerId);
+        const current = layer?.stripIds[overlay.column];
+        return (
+          <div className="fixed inset-0 flex items-center justify-center bg-black/60">
+            <Card className="w-[38rem] max-h-[85vh] flex flex-col gap-3">
+              <h2 className="text-[1.125rem] font-semibold">
+                Layer {layer?.letter} · Column {overlay.column + 1}
+              </h2>
+              <p className="text-ink-dim">Choosing a strip already on this layer swaps the two columns.</p>
+              <div className="grid grid-cols-3 gap-2 overflow-y-auto">
+                {strips.filter((st) => st.busKind !== "main").map((st) => (
+                  <Button
+                    key={st.id}
+                    variant={current === st.id ? "primary" : "outline"}
+                    onClick={() => lambdaStore.setLayerSlot(st.id)}
+                  >
+                    {st.index} · {st.name}
+                  </Button>
+                ))}
+              </div>
+              <div className="flex justify-between">
+                <Button variant="outline" disabled={!current} onClick={() => lambdaStore.setLayerSlot(null)}>
+                  Clear column
+                </Button>
+                <Button variant="outline" onClick={close}>Cancel</Button>
+              </div>
+            </Card>
+          </div>
+        );
+      })()}
 
       {/* FX Picker */}
       {overlay.kind === "fx-picker" && (
@@ -395,6 +458,6 @@ export function ActiveOverlays({ windowWidth }: { windowWidth: number }) {
           onClose={() => lambdaStore.closeTouchKeyboard()}
         />
       )}
-    </>
+    </dialog>
   );
 }

@@ -28,9 +28,10 @@ use crate::plan::BlockFrames;
 /// amp with cabinet (31) and preamp model ops are new; a version 9 table has
 /// no cost for them. Version 11 (9 December 2026): the source op of a mono
 /// bus is new, and the strip, source and bus input stages and many kernels
-/// cost much less; a version 10 table prices them too high. A table of an
-/// older version does not decode, so the host measures again.
-const FORMAT_VERSION: u16 = 11;
+/// cost much less; a version 10 table prices them too high. Version 12
+/// also measures independent graphic EQ ramps. An older table does not
+/// decode, so the host measures again.
+const FORMAT_VERSION: u16 = 12;
 
 /// A stored calibration could not be read.
 #[derive(Debug, thiserror::Error)]
@@ -488,7 +489,7 @@ mod tests {
             FxKind::ALL.len(),
             lambda_dsp::generator::GeneratorKind::ALL.len(),
         );
-        assert_eq!((FORMAT_VERSION, kinds), (11, (31, 3)));
+        assert_eq!((FORMAT_VERSION, kinds), (12, (31, 3)));
     }
 
     #[test]
