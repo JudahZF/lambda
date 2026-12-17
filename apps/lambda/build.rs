@@ -11,6 +11,7 @@ fn main() {
         std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR must be set"),
     );
     let dist_dir = manifest_dir.join("../../web/dist");
+    println!("cargo:rerun-if-changed={}", dist_dir.display());
     if !dist_dir.exists() {
         let _ = std::fs::create_dir_all(&dist_dir);
         let _ = std::fs::write(

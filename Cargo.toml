@@ -4,6 +4,7 @@ members = [
     "crates/lambda-catalogue",
     "crates/lambda-model",
     "crates/lambda-protocol",
+    "crates/lambda-console",
     "crates/lambda-dsp",
     "crates/lambda-engine",
     "crates/lambda-host",

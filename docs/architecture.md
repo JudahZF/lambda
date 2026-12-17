@@ -29,6 +29,7 @@ Other documents:
 | `lambda-host` | `lambda-engine`, `lambda-model`, `lambda-protocol`, `lambda-dsp`, `lambda-client` (`wire`, and a backup's link to its main), `lambda-preamp-driver`, `quanta-audio-io`, `quanta-aes67`, Tunnel, Superposition (Unix: `sp-rack-lane`, `sp-shared-memory`, `sp-shared-memory-os`, `sp-supervisor`, `sp-protocol`, `sp-window-stream`; Linux also: `sp-wine`, `sp-ivshmem`, `sp-vm-agent`) | The `Host` (section 8): clock selection, engine sessions, audio backends, Tunnel device, MIDI, OSC, WebSocket server, pairing, the DNS-SD advertisement, data directory, the redundancy role, the plug-in supervisor (section 8.9), the preamp backends and the preamp driver supervisor (section 8.10). The async runtimes live here and in `lambda-client` only. |
 | `lambda-preamp-driver` | nothing in the workspace | The preamp driver protocol (section 8.10): the messages and their CBOR, the framing, the manifest, the `Driver` trait and `run` for driver authors, and a test harness that plays the host. The schema is `spec/preamp-driver.cddl`; the guide is `docs/preamp-drivers.md`. |
 | `ah-dt-preamp` | nothing in the workspace | Codecs for Allen & Heath DT expander preamps (gain, pad, +48 V), recovered from stock firmware and never tested on a real unit: direct A&H ConMon messages, and the Port B Plus Dante card path of a dLive or Avantis with a sans-IO driver. |
+| `lambda-console` | `lambda-model`, `lambda-protocol`, `wasm-bindgen` | Shared Rust show mirror, protocol codec and offline document editor for the console. |
 | `web/` | React 19, Tailwind v4, shadcn/ui, `@ui-sdk/react`, `@ui-sdk/core` | Operator web UI: dark-room console SPA built with Vite, served by `lambda-engine serve --web` and embedded in the desktop shell. Talks to an engine over the deterministic CBOR WebSocket protocol and Tauri IPC. |
 | `apps/lambda` | `tauri` 3, `tauri-runtime-cef`, `lambda-client`, `lambda-host`, `lambda-model`, `lambda-protocol`, `tunnel-types`, `tunnel-device` | Desktop app (`lambda`): Tauri 3 + Chromium (CEF) shell hosting the local engine, server, and `web/dist`, plus remote engines through `lambda-client` (section 9). |
 | `apps/lambda-engine` | `lambda-host`, `lambda-engine`, `lambda-model`, `lambda-protocol`, `quanta-audio-io`, `tunnel-types` | Headless engine (package `lambda-engine-bin`, binary `lambda-engine`) (section 9). Serves `web/dist` on the control port via `serve --web`. |
@@ -4553,33 +4554,44 @@ are **virtual devices in the patch**, not a new kind of patch entry:
 
 ## 9. Applications
 
-**Desktop (`apps/lambda`).** One process runs the `Host`, the `Server` and
-the UI. With no `--remote`, the UI uses an in-process link to the local
-host. Every remote engine goes through `lambda-client`: the Connect screen
-opens a `Connection` (a `RemoteLink` on a background thread, with a
-`FileStore` in the engine's `remote-clients/` directory), lists saved
-engines and the engines that its `Browser` discovers, and keeps "Use this
-machine" for the local engine. `RemoteUiLink` adapts the `Connection` to
-`EngineLink`. A link that was open and drops because of the network or the
-engine opens again without operator action, with a backoff of 0.5 s that
-doubles to at most 5 s; the UI then says hello and subscribes again: with
-`Since` if the engine run is the same, else with a snapshot
-(remote-control.md). Pairing, pin, address and storage errors end
-the link and show on the Connect screen. The desktop shows pairing prompts from its own server
-in a modal, with the code and a Reset pairing action. The UI shows the host
-report of the engine that it is linked to as notices ("Engine", "Audio",
-"Show", "MIDI input", "OSC input"), only while the link is connected. On
-the in-process link (`EngineLink::is_local`), an engine fault has a
-"Restart engine" action; the fault notice of a remote link has none, but
-the Setup screen has "Restart the engine" (`HostRequest::Restart`) on
-every link. The desktop
-always shows a stopped server. While the UI is linked to a remote engine,
-or its local link has no host report yet (`LambdaApp::shows_local_report`),
-it also shows the state of its own host as "Local engine", "Local audio",
-"Local show", "Local MIDI" and "Local OSC input" notices, with
-"Restart engine" on a fault. When Tunnel
-interfaces are set, it attaches the Network screen once
-`Host::tunnel_control` succeeds.
+**Console (`web/`, `lambda-console`).** React uses one session per
+surface. The Rust mirror in WebAssembly owns the show, access, run ID and
+revision. All control messages use the model's deterministic CBOR codec.
+React receives a projection with UUIDs and decimal revision strings.
+A null fader in this projection means minus infinity. No engine snapshot
+is used as a complete offline document.
+
+The console says Live after the snapshot or the last missing revision.
+Each new transport opening clears queued gestures, meters and pending
+requests. The same run can resume with `Since`. A different run or a gap
+in the history requires a snapshot. On a show change the client updates
+the meter subscription. The host report determines audio status separately
+from the control link. The client coalesces fader movement per animation
+frame, flushes at release and sends explicit mute values immediately.
+Only deltas and snapshots change the confirmed live show. Rejections give
+a notice and restore the confirmed controls.
+
+The live surface keeps the first main bus visible beside up to 12 strips
+on a 1920 × 1080 screen. It has input and bus faders, mutes, post-fader
+meters and engine show list, open and save. Offline opens and writes a
+complete show file and applies fader and mute edits locally. The simulated
+show, meter generator and remaining prototype screens belong to Demo.
+Sections describing other UI workflows are design targets.
+
+**Desktop (`apps/lambda`).** One process runs the Host, Server and Tauri
+shell. A blank address selects the in-process link with full access.
+The optional `--remote` target and manually entered addresses go through
+`lambda-client` and its certificate and token store in `remote-clients/`.
+`RemoteUiLink` adapts the connection to `EngineLink`. The console displays
+pairing requests from the local server.
+
+The IPC bridge owns a bounded queue per link. It sends length-prefixed
+CBOR frames through `link_send` and returns frames and link events through
+`link_poll` on a blocking worker. Each open has a generation. Both sides
+discard sends from an older generation. Reloading the page closes all
+links. A dropped remote connection retries after 0.5 s, doubling up to
+5 s. Credential, certificate and address errors return to Connect.
+The browser uses only its serving origin over WSS (see remote-control.md).
 
 **Headless (`apps/lambda-engine`, binary `lambda-engine`).**
 

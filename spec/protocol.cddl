@@ -301,7 +301,7 @@ transaction = {
 chunk = {
   0 => u64,                                   ; offset
   1 => u64,                                   ; total size: a show at most MAX_SHOW_BYTES =
-                                              ; 134217728, a plug-in state at most
+                                              ; 268435456, a plug-in state at most
                                               ; MAX_PLUGIN_STATE_BYTES = 16777216, a VM
                                               ; installer at most MAX_INSTALLER_BYTES =
                                               ; 2147483648

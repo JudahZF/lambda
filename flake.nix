@@ -65,7 +65,11 @@
             pluginHelpers = if x86 then plugin-helpers else null;
           };
           # The web client that the engine serves (`serve --web`).
-          lambda-web = pkgs.callPackage ./nix/web.nix { };
+          lambda-web = pkgs.callPackage ./nix/web.nix {
+            rustToolchain = pkgs.rust-bin.stable."1.95.0".default.override {
+              targets = [ "wasm32-unknown-unknown" ];
+            };
+          };
         in
         {
           inherit lambda-engine lambda-web;
@@ -160,12 +164,14 @@
                   # Type-checks the macOS backends from Linux.
                   targets = [
                     "aarch64-apple-darwin"
+                    "wasm32-unknown-unknown"
                   ];
                 })
                 pkgs.pkg-config
+                pkgs.wasm-bindgen-cli
                 pkgs.cargo-deny
                 pkgs.nodejs_22
-                pkgs.pnpm
+                pkgs.pnpm_11
               ]
               ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux (
                 [

@@ -12,7 +12,16 @@ through the control protocol.
 
 ## Run
 
-The desktop app, with its local engine:
+Build the shared console before running the desktop app. Repeat the web
+build after a change to the console or its Rust dependencies.
+
+```sh
+nix develop -c pnpm --dir web install --frozen-lockfile
+nix develop -c pnpm --dir web build
+```
+
+The desktop starts with its local engine unless you specify a remote address.
+
 
 ```sh
 nix develop -c cargo run -p lambda
@@ -145,32 +154,31 @@ nix develop -c cargo run -p lambda-engine-bin -- serve --web result-web
 ```
 
 Open `https://HOST:5190/`, accept the engine's self-signed certificate, and
-pair on the Connect screen as in the desktop: connect without a code, read
-the code at the engine (`lambda-engine pair` on a service), enter it and
-connect again. Such a code pairs a client that only views; for more, make
-the code first with `lambda-engine pair --mix BUS` (a monitor mix) or
-`pair` (full control), or in Setup, Clients, Remote clients
-([docs/remote-control.md](docs/remote-control.md), "Client access"). The
-browser keeps its token in `localStorage`. To work on the
-client on loopback only (no DNS-SD, no other interface), use the
-`web_serve` example in `lambda-host`. A dev build: `env -u RUSTFLAGS cargo
-build -p lambda-web --target wasm32-unknown-unknown --release`, then
-`wasm-bindgen --target web --out-name lambda_web` (both in the dev shell).
+pair on the Connect screen. Connect without a code to request view access,
+read the six digits at the engine and connect again with the code. On a
+headless service, first run `lambda-engine pair` for full control or
+`lambda-engine pair --mix BUS` for a monitor mix. The browser stores a
+token for this origin. The desktop uses its own token and certificate
+store. See [Client access](docs/remote-control.md).
 
-### Screenshots of the UI
+The current console has three modes.
 
-`tools/lambda-screens` renders the real operator UI to PNG files with no
-window, display server or GPU: it runs `LambdaApp` on the fake engine with a
-realistic show (40 channels, 8 mixes, DCAs, an automix group, 30 scenes, a
-recorder that records) and rasterises egui's triangles itself. It writes
-each picture (the mixer, a mix, a spill, the strip page, the meters, Patch,
-Routing, Scenes, the Recorder, Setup, every popover, pairing, Connect, the
-lock, a refused typed value and the recovery banner) for a 1080p console
-screen at a display scale of 100 % and of 85 % (`1080p-100`, `1080p-85`):
-`nix develop -c cargo run --release -p lambda-screens -- [OUT_DIR]
-[FILTER] [SIZES]` (default `target/screens`; FILTER keeps the pictures or
-variants whose name holds it; SIZES keeps the variants named in a
-comma-separated list). Do not commit the pictures.
+- **Live** waits for the current show and displays connection and audio
+  status separately. Page through inputs and buses in banks of up to 12.
+  The first main bus stays visible on the right.
+  Adjust faders and mutes where access allows. The meters show post-fader
+  peaks. Full access also allows saving the running show and opening a
+  stored show on the engine. Select a show twice to confirm replacement.
+- **Offline** opens a complete CBOR show file from the Connect screen.
+  Edit faders and mutes, then download the modified document. No edit is
+  sent to an engine.
+- **Demo** runs the simulated mixer, including screens still in development.
+  Only this mode generates simulated meter activity. Other screen descriptions
+  in this document describe the intended UI for engine features.
+
+Run `nix develop -c pnpm --dir web check` to check the web client. The
+build generates Rust bindings in `web/src/wasm/` and Vite writes the static
+bundle to `web/dist/`.
 
 ### Headless engine
 

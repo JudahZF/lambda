@@ -8,16 +8,22 @@
 
 mod cli;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use lambda::bridge::Bridge;
 use lambda::connector::{DesktopConnector, FoundEngine, SavedEngine};
 use lambda::network::{NetworkState, TunnelNetwork};
 use lambda_host::server::{PairingCode, PairingPrompt, Server, ServerConfig};
 use lambda_host::{ClockStatus, Host, HostConfig, InputStatus, Paths, Settings};
+use lambda_protocol::Access;
 use serde::Serialize;
+use tauri::Manager;
+use tauri::ipc::{InvokeBody, Request, Response};
+use tauri::webview::PageLoadEvent;
 
 #[tauri_runtime_cef::cef_entry_point]
 fn main() -> ExitCode {
@@ -108,7 +114,7 @@ struct Pairing {
     name: String,
     code: PairingCode,
     expires: Instant,
-    access: lambda_protocol::Access,
+    access: Access,
 }
 
 impl From<PairingPrompt> for Pairing {
@@ -161,6 +167,57 @@ struct DesktopState {
     remote_target: Option<String>,
     local_port: u16,
     inner: Mutex<DesktopInner>,
+    links: Mutex<Links>,
+}
+
+/// The UI's open engine links, by IPC id. A page load of the console
+/// closes them all, so a reload leaves no link behind.
+#[derive(Default)]
+struct Links {
+    last: u32,
+    open: HashMap<u32, Arc<Bridge>>,
+}
+
+/// The webview of the operator console: the one webview that may command
+/// the engines. Tauri refuses app commands from a remote origin by itself
+/// (no capability names a remote URL), so only the app's own pages reach
+/// these commands.
+const CONSOLE: &str = "main";
+/// Engine links that the UI may hold at once.
+const MAX_LINKS: usize = 4;
+/// The longest wait of one link poll.
+const POLL_WAIT: Duration = Duration::from_millis(500);
+
+fn trusted(webview: &tauri::Webview) -> Result<(), String> {
+    if webview.label() == CONSOLE {
+        Ok(())
+    } else {
+        Err("This window cannot control the engine.".into())
+    }
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, String> {
+    mutex
+        .lock()
+        .map_err(|_| "desktop state poisoned".to_owned())
+}
+
+fn bridge(state: &DesktopState, link: u32) -> Result<Arc<Bridge>, String> {
+    locked(&state.links)?
+        .open
+        .get(&link)
+        .cloned()
+        .ok_or_else(|| "The engine link is closed.".to_owned())
+}
+
+/// The UI's name for a paired client's access.
+fn access_text(access: &Access) -> String {
+    match access {
+        Access::Full => "full control".into(),
+        Access::View => "view only".into(),
+        Access::Mix(buses) if buses.len() == 1 => "the mix of 1 bus".into(),
+        Access::Mix(buses) => format!("the mix of {} buses", buses.len()),
+    }
 }
 
 impl DesktopState {
@@ -186,11 +243,12 @@ impl DesktopState {
 }
 
 #[tauri::command]
-fn desktop_status(state: tauri::State<'_, DesktopState>) -> Result<DesktopStatusDto, String> {
-    let mut inner = state
-        .inner
-        .lock()
-        .map_err(|_| "desktop state poisoned".to_owned())?;
+fn desktop_status(
+    webview: tauri::Webview,
+    state: tauri::State<'_, DesktopState>,
+) -> Result<DesktopStatusDto, String> {
+    trusted(&webview)?;
+    let mut inner = locked(&state.inner)?;
     DesktopState::poll_inner(&mut inner);
     let mut notices = Vec::new();
     if let Some(error) = &inner.error {
@@ -242,7 +300,7 @@ fn desktop_status(state: tauri::State<'_, DesktopState>) -> Result<DesktopStatus
             .expires
             .saturating_duration_since(Instant::now())
             .as_secs(),
-        access: format!("{:?}", p.access),
+        access: access_text(&p.access),
     });
     Ok(DesktopStatusDto {
         engine_name: state.host.settings().name.clone(),
@@ -255,16 +313,22 @@ fn desktop_status(state: tauri::State<'_, DesktopState>) -> Result<DesktopStatus
 }
 
 #[tauri::command]
-fn restart_local_engine(state: tauri::State<'_, DesktopState>) {
+fn restart_local_engine(
+    webview: tauri::Webview,
+    state: tauri::State<'_, DesktopState>,
+) -> Result<(), String> {
+    trusted(&webview)?;
     state.host.restart();
+    Ok(())
 }
 
 #[tauri::command]
-fn reset_pairing(state: tauri::State<'_, DesktopState>) -> Result<(), String> {
-    let mut inner = state
-        .inner
-        .lock()
-        .map_err(|_| "desktop state poisoned".to_owned())?;
+fn reset_pairing(
+    webview: tauri::Webview,
+    state: tauri::State<'_, DesktopState>,
+) -> Result<(), String> {
+    trusted(&webview)?;
+    let mut inner = locked(&state.inner)?;
     inner.pairing = None;
     inner
         .server
@@ -273,41 +337,150 @@ fn reset_pairing(state: tauri::State<'_, DesktopState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn saved_engines(state: tauri::State<'_, DesktopState>) -> Result<Vec<SavedEngine>, String> {
-    let inner = state
-        .inner
-        .lock()
-        .map_err(|_| "desktop state poisoned".to_owned())?;
-    Ok(inner.connector.saved())
+fn saved_engines(
+    webview: tauri::Webview,
+    state: tauri::State<'_, DesktopState>,
+) -> Result<Vec<SavedEngine>, String> {
+    trusted(&webview)?;
+    Ok(locked(&state.inner)?.connector.saved())
 }
 
 #[tauri::command]
-fn found_engines(state: tauri::State<'_, DesktopState>) -> Result<Vec<FoundEngine>, String> {
-    let inner = state
-        .inner
-        .lock()
-        .map_err(|_| "desktop state poisoned".to_owned())?;
-    Ok(inner.connector.found())
+fn found_engines(
+    webview: tauri::Webview,
+    state: tauri::State<'_, DesktopState>,
+) -> Result<Vec<FoundEngine>, String> {
+    trusted(&webview)?;
+    Ok(locked(&state.inner)?.connector.found())
 }
 
 #[tauri::command]
-fn forget_engine(state: tauri::State<'_, DesktopState>, address: String) -> Result<(), String> {
-    let inner = state
-        .inner
-        .lock()
-        .map_err(|_| "desktop state poisoned".to_owned())?;
-    inner.connector.forget(&address);
+fn forget_engine(
+    webview: tauri::Webview,
+    state: tauri::State<'_, DesktopState>,
+    address: String,
+) -> Result<(), String> {
+    trusted(&webview)?;
+    locked(&state.inner)?.connector.forget(&address);
     Ok(())
 }
 
 #[tauri::command]
-fn tunnel_state(state: tauri::State<'_, DesktopState>) -> Result<Option<NetworkState>, String> {
-    let mut inner = state
-        .inner
-        .lock()
-        .map_err(|_| "desktop state poisoned".to_owned())?;
+fn tunnel_state(
+    webview: tauri::Webview,
+    state: tauri::State<'_, DesktopState>,
+) -> Result<Option<NetworkState>, String> {
+    trusted(&webview)?;
+    let mut inner = locked(&state.inner)?;
     DesktopState::poll_inner(&mut inner);
     Ok(inner.network.as_mut().map(|net| net.state().clone()))
+}
+
+/// Opens an engine link for the UI and returns its id: the in-process
+/// local engine when `address` is empty, else a pinned remote engine
+/// through `lambda-client`, paired with `code` when it is not empty. The
+/// link reports its opens and closes through [`link_poll`].
+#[tauri::command(async)]
+fn link_open(
+    webview: tauri::Webview,
+    state: tauri::State<'_, DesktopState>,
+    address: String,
+    code: String,
+) -> Result<u32, String> {
+    trusted(&webview)?;
+    let mut links = locked(&state.links)?;
+    if links.open.len() >= MAX_LINKS {
+        return Err("Too many engine links are open.".into());
+    }
+    let link = {
+        let inner = locked(&state.inner)?;
+        let (address, code) = (address.trim(), code.trim());
+        if address.is_empty() {
+            inner.connector.local()
+        } else {
+            inner
+                .connector
+                .connect(address, (!code.is_empty()).then(|| code.to_owned()))
+        }
+    };
+    let bridge = Bridge::start(link)?;
+    links.last = links.last.wrapping_add(1);
+    let id = links.last;
+    links.open.insert(id, bridge);
+    Ok(id)
+}
+
+/// Sends a batch of client messages (see `lambda::bridge`) on a link. The
+/// `Lambda-Link` and `Lambda-Generation` headers name the link and the
+/// open that the UI saw. Returns how many messages the link took.
+#[tauri::command(async)]
+fn link_send(
+    webview: tauri::Webview,
+    state: tauri::State<'_, DesktopState>,
+    request: Request<'_>,
+) -> Result<usize, String> {
+    trusted(&webview)?;
+    let header = |name: &str| {
+        request
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u32>().ok())
+            .ok_or_else(|| format!("The {name} header is missing."))
+    };
+    let (link, generation) = (header("lambda-link")?, header("lambda-generation")?);
+    let bridge = bridge(&state, link)?;
+    match request.body() {
+        InvokeBody::Raw(batch) => bridge.send(generation, batch),
+        // The postMessage IPC, if the webview blocks the IPC protocol.
+        InvokeBody::Json(batch) => {
+            let batch: Vec<u8> = serde_json::from_value(batch.clone())
+                .map_err(|_| "Invalid send batch.".to_owned())?;
+            bridge.send(generation, &batch)
+        }
+    }
+}
+
+/// Waits up to [`POLL_WAIT`] for a link's events and returns them as one
+/// binary batch (see `lambda::bridge`); empty when nothing happened.
+#[tauri::command]
+async fn link_poll(
+    webview: tauri::Webview,
+    state: tauri::State<'_, DesktopState>,
+    link: u32,
+) -> Result<Response, String> {
+    trusted(&webview)?;
+    let bridge = bridge(&state, link)?;
+    tauri::async_runtime::spawn_blocking(move || bridge.poll(POLL_WAIT))
+        .await
+        .map_err(|error| error.to_string())?
+        .map(Response::new)
+}
+
+/// Closes a link. Closing a closed link does nothing.
+#[tauri::command(async)]
+fn link_close(
+    webview: tauri::Webview,
+    state: tauri::State<'_, DesktopState>,
+    link: u32,
+) -> Result<(), String> {
+    trusted(&webview)?;
+    if let Some(bridge) = locked(&state.links)?.open.remove(&link) {
+        bridge.close();
+    }
+    Ok(())
+}
+
+fn close_links(webview: &tauri::Webview) {
+    if webview.label() != CONSOLE {
+        return;
+    }
+    let state = webview.state::<DesktopState>();
+    if let Ok(mut links) = state.links.lock() {
+        for (_, bridge) in links.open.drain() {
+            bridge.close();
+        }
+    }
 }
 
 fn web_dist_dir() -> Option<PathBuf> {
@@ -373,11 +546,17 @@ fn run(options: cli::Options) -> Result<(), Box<dyn std::error::Error>> {
             network_rx,
             network: None,
         }),
+        links: Mutex::default(),
     };
 
     tauri::Builder::default()
         .runtime(tauri_runtime_cef::Cef::default())
         .manage(desktop_state)
+        .on_page_load(|webview, payload| {
+            if payload.event() == PageLoadEvent::Started {
+                close_links(webview);
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             desktop_status,
             restart_local_engine,
@@ -386,6 +565,10 @@ fn run(options: cli::Options) -> Result<(), Box<dyn std::error::Error>> {
             found_engines,
             forget_engine,
             tunnel_state,
+            link_open,
+            link_send,
+            link_poll,
+            link_close,
         ])
         .run(tauri::generate_context!())
         .map_err(|error| error.to_string().into())

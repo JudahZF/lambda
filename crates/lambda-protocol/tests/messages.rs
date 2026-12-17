@@ -4374,3 +4374,85 @@ fn a_recall_state_matches_the_schema() {
         "recall state",
     );
 }
+
+#[test]
+fn chunk_limits_agree_with_the_schema() {
+    let words = SCHEMA
+        .replace(';', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    for (name, bytes) in [
+        ("MAX_SHOW_BYTES", lambda_protocol::MAX_SHOW_BYTES),
+        ("MAX_INSTALLER_BYTES", lambda_protocol::MAX_INSTALLER_BYTES),
+        (
+            "MAX_PLUGIN_STATE_BYTES",
+            lambda_model::MAX_PLUGIN_STATE_BYTES as u64,
+        ),
+    ] {
+        assert!(
+            words.contains(&format!("{name} = {bytes},"))
+                || words.contains(&format!("{name} = {bytes} ")),
+            "{name}"
+        );
+    }
+    assert!(words.contains(&format!("bstr .size (0..{})", lambda_protocol::MAX_CHUNK)));
+}
+
+/// Feed the same fixtures to the WebAssembly build in the web test suite.
+#[test]
+#[ignore = "run by tools/console-wasm.sh --test"]
+fn export_console_fixtures() {
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web/src/wasm");
+    let save = |name: &str, bytes: &[u8]| std::fs::write(dir.join(name), bytes).unwrap();
+    save("clients.cbor", &cbor::encode(&client_messages()));
+    save("engines.cbor", &cbor::encode(&engine_messages()));
+    save("show.cbor", &cbor::encode(&example_show()));
+    let mut large = example_show();
+    for n in large.channels.len() + 1..=64 {
+        large.channels.push(lambda_model::Channel::new(
+            lambda_model::ChannelId(Uuid::from_u128(0xf000 + n as u128)),
+            format!("Input {n}"),
+            lambda_model::Width::Mono,
+        ));
+    }
+    large.validate().unwrap();
+    save("bank.cbor", &cbor::encode(&large));
+    for message in engine_messages() {
+        match &message {
+            EngineMessage::Hello(_) => save("hello.cbor", &cbor::encode(&message)),
+            EngineMessage::Host(report) if report.fault.is_some() => {
+                save("fault.cbor", &cbor::encode(&message));
+            }
+            _ => {}
+        }
+    }
+    let mut show = wire_show();
+    show.channels[0].fader_db = -6.;
+    let changed = EngineMessage::Delta(Delta {
+        revision: Revision(45),
+        change: Change::Show(Box::new(show)),
+        recall: None,
+    });
+    save("replace.cbor", &cbor::encode(&changed));
+    let snapshot = Response::Subscribed(Subscribed {
+        revision: Revision(44),
+        snapshot: Some(Box::new(wire_show())),
+        recall: None,
+    });
+    save(
+        "snapshot.cbor",
+        &cbor::encode(&EngineMessage::Response(RequestId(1), Box::new(snapshot))),
+    );
+    save(
+        "view.cbor",
+        &cbor::encode(&EngineMessage::Access(lambda_protocol::Access::View)),
+    );
+    save(
+        "stale.cbor",
+        &cbor::encode(&EngineMessage::Response(
+            RequestId(3),
+            Box::new(Response::Stale(Revision(44))),
+        )),
+    );
+}

@@ -1,3 +1,4 @@
+import { meterBus } from "@/engine/meterBus";
 import * as React from "react";
 import { NameBar, SoftKeyBar } from "@/components/console/BottomBars";
 import { ActiveOverlays } from "@/components/console/Overlays";
@@ -13,7 +14,14 @@ import ScenesScreen from "@/screens/ScenesScreen";
 import SetupScreen from "@/screens/SetupScreen";
 import { ConnectScreen, NetworkScreen } from "@/screens/NetworkConnectScreens";
 
-export function App() {
+export function DemoApp({ onExit }: { onExit: () => void }) {
+  React.useEffect(() => {
+    lambdaStore.startDemoMeters();
+    return () => {
+      meterBus.stopDemoSimulation();
+      meterBus.reset();
+    };
+  }, []);
   const screen = useScreen();
   const scale = useShowState((s) => s.displayScale);
   const screenLocked = useShowState((s) => s.screenLocked);
@@ -128,6 +136,9 @@ export function App() {
 
   return (
     <div className="h-screen w-screen overflow-hidden flex flex-col bg-base text-ink">
+      <button className="h-10 bg-warn text-base font-semibold" onClick={onExit}>
+        DEMO · Simulated audio and controls · Leave demo
+      </button>
       <div ref={shellRef} className="flex-1 min-h-0 flex flex-col overflow-hidden">
         <TopBar />
         <SystemBanners />
@@ -148,7 +159,7 @@ export function App() {
             {screen === "recorder" && <RecorderScreen />}
             {screen === "setup" && <SetupScreen windowWidth={dims.w} />}
             {screen === "network" && <NetworkScreen />}
-            {screen === "connect" && <ConnectScreen />}
+            {screen === "connect" && <ConnectScreen onExit={onExit} />}
           </React.Suspense>
         </main>
 

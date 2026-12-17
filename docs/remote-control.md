@@ -470,11 +470,10 @@ a pairing code is single-use.
 
 The server keeps no state for a closed session. After each reconnect, the
 client sends a new hello and subscribes again: with `Since` and its revision if
-the engine hello has the same run ID, else with a snapshot. The operator UI
-(`lambda-ui` `Session`) does this when the link state changes to `Connected`,
-and also when `Connection::opens` (how many times the link opened) changed
-since its last look, so a loss and a reopen between two UI frames still get
-a new hello.
+the engine hello has the same run ID, else with a snapshot. The console starts a handshake on each transport open.
+The desktop tracks `Connection::opens` so it detects a reconnect even
+between two polls. The subscription answer can precede the missed deltas.
+The console waits for its advertised revision before enabling controls.
 A reconnect does not touch audio: the engine runs on without the client.
 
 ### Engine restarts
@@ -1656,13 +1655,14 @@ buses (`MAX_MIX_BUSES`); else `HostRefused`.
 
 ## Web client
 
-`apps/lambda-web` is `lambda-ui` built for the browser. The engine serves it
+The browser and desktop use the React client in `web/` and the Rust
+`lambda-console` WebAssembly module. The engine serves the browser client
 on the control port, so the page and its WebSocket have one origin.
 
 - `ServerConfig::web` (`lambda-engine serve --web DIR`) names a directory
-  with `index.html`, `main.js` and the `wasm-bindgen` output (`nix build
+  with `index.html`, `assets/` and `fonts/` (`nix build
   .#lambda-web`). The server reads the files with a known type (`html`,
-  `js`, `wasm`, `css`, `svg`, `png`, `ico`) directly in that directory once
+  `js`, `mjs`, `wasm`, `css`, `json`, `svg`, `png`, `ico`, `ttf`, `woff2`) recursively once
   at start, at most 64 MiB together. It serves only those exact names; `/`
   is `index.html`. Any other path is 404, and a method other than GET is
   405. Without `web`, every request that is not an upgrade is 404.
@@ -1712,8 +1712,8 @@ Rust client:
 - **Errors.** The browser gives no reason for a failed WebSocket; the client
   shows "No engine answered", which also covers a certificate that the
   browser does not accept.
-- The Connect screen shows the page's engine under "On the network" and has
-  no "Use this machine".
+- The browser Connect screen shows the serving host and port. To use
+  another engine, open its URL.
 
 ## Discovery
 
