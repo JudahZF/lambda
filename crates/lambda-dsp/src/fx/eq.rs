@@ -827,9 +827,7 @@ impl<const S: usize> Band<S> {
             settles |= enabled.is_settled();
         }
         if settles {
-            // A smoother settles in the run: back to a run of one frame.
-            // This happens once per ramp end.
-            return 1;
+            return self.run_to_ramp_end(weights);
         }
         (self.frequency, self.gain, self.q, self.enabled) = (frequency, gain, q, enabled);
         if let Some(shapes) = shapes {
@@ -840,6 +838,20 @@ impl<const S: usize> Band<S> {
             self.control_countdown -= u32::try_from(plain).unwrap_or(0);
         }
         plain + 1
+    }
+
+    /// [`Self::run_plain`] of a run in which a smoother settles: the run ends
+    /// before that frame, which then starts the next one. Out of line, once
+    /// per ramp end, so that the other runs do not pay for the search.
+    #[cold]
+    #[inline(never)]
+    fn run_to_ramp_end(&mut self, weights: &mut [f64]) -> usize {
+        let ramps = [&self.frequency, &self.gain, &self.q, &self.enabled];
+        let before = (ramps.into_iter().chain(&self.shape_mix))
+            .filter_map(Smoother::frames_before_settling)
+            .min()
+            .unwrap_or(0);
+        self.run_plain(&mut weights[..=before as usize])
     }
 
     /// True when no design smoother (shape, frequency, gain, Q) moves.
