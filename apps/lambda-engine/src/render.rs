@@ -1,6 +1,7 @@
 //! Streaming WAV render through the production offline engine.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufReader, BufWriter, Read};
 use std::path::Path;
 
 use hound::{SampleFormat, WavReader, WavSpec, WavWriter};
@@ -36,10 +37,14 @@ pub(crate) fn render(args: &Render) -> Result<Rendered> {
             return Err("the output must not replace the show or input file".into());
         }
     }
-    let mut reader = WavReader::open(&args.input)
-        .map_err(|error| format!("cannot read input WAV {}: {error}", args.input.display()))?;
-    let spec = reader.spec();
-    validate_wav(spec, reader.len(), show.rate.hz())?;
+    let unreadable =
+        |error: hound::Error| format!("cannot read input WAV {}: {error}", args.input.display());
+    let file = File::open(&args.input).map_err(|error| unreadable(error.into()))?;
+    let mut file = BufReader::new(file);
+    let reader = WavReader::new(&mut file).map_err(unreadable)?;
+    let (spec, samples, frames) = (reader.spec(), reader.len(), reader.duration());
+    validate_wav(spec, samples, show.rate.hz())?;
+    let source = Source::new(file, spec, samples)?;
     let outputs = output_channels(&show)?;
     let inputs = show
         .patch
@@ -65,7 +70,6 @@ pub(crate) fn render(args: &Render) -> Result<Rendered> {
     )
     .map_err(|error| format!("cannot run the show offline: {error}"))?;
     let latency = engine.control().latency();
-    let frames = reader.duration();
     let parent = args
         .output
         .parent()
@@ -73,7 +77,9 @@ pub(crate) fn render(args: &Render) -> Result<Rendered> {
         .unwrap_or(Path::new("."));
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     let mut writer = WavWriter::new(
-        temporary.as_file_mut(),
+        // hound writes each sample on its own: without a buffer, that is one
+        // system call per sample.
+        BufWriter::new(temporary.as_file_mut()),
         WavSpec {
             channels: outputs,
             sample_rate: spec.sample_rate,
@@ -83,36 +89,14 @@ pub(crate) fn render(args: &Render) -> Result<Rendered> {
     )?;
     let mut input = Planar::new(usize::from(inputs), BLOCK.frames());
     let mut output = Planar::new(usize::from(outputs), BLOCK.frames());
-    match spec.sample_format {
-        SampleFormat::Float => process(
-            &mut engine,
-            &mut input,
-            &mut output,
-            &mut writer,
-            reader.samples::<f32>(),
-            usize::from(spec.channels),
-            frames,
-        )?,
-        SampleFormat::Int => {
-            let scale = 2.0_f64.powi(i32::from(spec.bits_per_sample) - 1);
-            #[allow(
-                clippy::cast_possible_truncation,
-                reason = "WAV integer samples are normalized to f32 audio"
-            )]
-            let samples = reader
-                .samples::<i32>()
-                .map(|sample| sample.map(|sample| (f64::from(sample) / scale) as f32));
-            process(
-                &mut engine,
-                &mut input,
-                &mut output,
-                &mut writer,
-                samples,
-                usize::from(spec.channels),
-                frames,
-            )?;
-        }
-    }
+    process(
+        &mut engine,
+        &mut input,
+        &mut output,
+        &mut writer,
+        source,
+        frames,
+    )?;
     writer.finalize()?;
     temporary.as_file().sync_all()?;
     temporary
@@ -124,6 +108,105 @@ pub(crate) fn render(args: &Render) -> Result<Rendered> {
         latency,
     })
 }
+
+/// Decodes little-endian samples of one format; full scale is 1.0.
+type Decode = fn(&[u8], &mut [f32]);
+
+/// The input samples from the end of the WAV header, read and decoded one
+/// block at a time. hound decodes each sample on its own, at several times
+/// the cost of the engine's own block copies.
+struct Source {
+    file: BufReader<File>,
+    channels: usize,
+    /// The bytes of one sample.
+    width: usize,
+    decode: Decode,
+    bytes: Vec<u8>,
+    samples: Vec<f32>,
+}
+
+impl Source {
+    /// The `samples` samples of `spec` in `file`, which is at the first one,
+    /// as hound leaves it.
+    fn new(mut file: BufReader<File>, spec: WavSpec, samples: u32) -> Result<Self> {
+        // hound does not say how many bytes hold a sample. The length of the
+        // data chunk, just before the first sample, does.
+        let mut length = [0; 4];
+        file.seek_relative(-4)?;
+        file.read_exact(&mut length)?;
+        let width = u32::from_le_bytes(length)
+            .checked_div(samples)
+            .unwrap_or(u32::from(spec.bits_per_sample.div_ceil(8)));
+        let decode: Decode = match (spec.sample_format, spec.bits_per_sample, width) {
+            (SampleFormat::Float, 32, 4) => |bytes, out| decode(bytes, out, f32::from_le_bytes),
+            // 8-bit WAV samples are unsigned.
+            (SampleFormat::Int, 8, 1) => {
+                |bytes, out| decode(bytes, out, |[a]| from_int([0, 0, 0, a ^ 0x80]))
+            }
+            (SampleFormat::Int, 16, 2) => {
+                |bytes, out| decode(bytes, out, |[a, b]| from_int([0, 0, a, b]))
+            }
+            (SampleFormat::Int, 24, 3) => {
+                |bytes, out| decode(bytes, out, |[a, b, c]| from_int([0, a, b, c]))
+            }
+            (SampleFormat::Int, 24, 4) => {
+                |bytes, out| decode(bytes, out, |[a, b, c, _]| from_int([0, a, b, c]))
+            }
+            (SampleFormat::Int, 32, 4) => |bytes, out| decode(bytes, out, from_int),
+            _ => return Err(UNSUPPORTED.into()),
+        };
+        Ok(Self {
+            file,
+            channels: usize::from(spec.channels),
+            width: usize::try_from(width)?,
+            decode,
+            bytes: Vec::new(),
+            samples: Vec::new(),
+        })
+    }
+
+    /// Reads the next `frames` frames into the first channels of `input`,
+    /// from their first frame.
+    fn read(&mut self, input: &mut Planar, frames: usize) -> Result<()> {
+        let count = frames * self.channels;
+        self.bytes.resize(count * self.width, 0);
+        self.samples.resize(count, 0.0);
+        self.file
+            .read_exact(&mut self.bytes)
+            .map_err(|error| format!("the WAV ends before its declared length: {error}"))?;
+        (self.decode)(&self.bytes, &mut self.samples);
+        if !self.samples.iter().all(|sample| sample.is_finite()) {
+            return Err("the input WAV contains a non-finite sample".into());
+        }
+        for (channel, plane) in input.iter_mut().take(self.channels).enumerate() {
+            for (to, frame) in plane
+                .iter_mut()
+                .zip(self.samples.chunks_exact(self.channels))
+            {
+                *to = frame[channel];
+            }
+        }
+        Ok(())
+    }
+}
+
+fn decode<const N: usize>(bytes: &[u8], out: &mut [f32], sample: impl Fn([u8; N]) -> f32) {
+    for (out, bytes) in out.iter_mut().zip(bytes.as_chunks().0) {
+        *out = sample(*bytes);
+    }
+}
+
+/// A sample in the high bytes of an `i32`, so that full scale is 2^31 for
+/// every width.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "WAV integer samples are normalized to f32 audio"
+)]
+fn from_int(bytes: [u8; 4]) -> f32 {
+    i32::from_le_bytes(bytes) as f32 / 2_147_483_648.0
+}
+
+const UNSUPPORTED: &str = "use a 32-bit float or 8/16/24/32-bit integer WAV";
 
 fn validate_wav(spec: WavSpec, samples: u32, rate: u32) -> Result<()> {
     if spec.sample_rate != rate {
@@ -138,7 +221,7 @@ fn validate_wav(spec: WavSpec, samples: u32, rate: u32) -> Result<()> {
     }
     match (spec.sample_format, spec.bits_per_sample) {
         (SampleFormat::Float, 32) | (SampleFormat::Int, 8 | 16 | 24 | 32) => {}
-        _ => return Err("use a 32-bit float or 8/16/24/32-bit integer WAV".into()),
+        _ => return Err(UNSUPPORTED.into()),
     }
     Ok(())
 }
@@ -171,25 +254,14 @@ fn process<W: std::io::Write + std::io::Seek>(
     input: &mut Planar,
     output: &mut Planar,
     writer: &mut WavWriter<W>,
-    mut samples: impl Iterator<Item = hound::Result<f32>>,
-    channels: usize,
+    mut source: Source,
     frames: u32,
 ) -> Result<()> {
     let mut remaining = usize::try_from(frames)?;
     while remaining != 0 {
         let count = remaining.min(BLOCK.frames());
         input.fill(0.0);
-        for frame in 0..count {
-            for channel in 0..channels {
-                let sample = samples
-                    .next()
-                    .ok_or("the WAV ends before its declared length")??;
-                if !sample.is_finite() {
-                    return Err("the input WAV contains a non-finite sample".into());
-                }
-                input.channel_mut(channel)[frame] = sample;
-            }
-        }
+        source.read(input, count)?;
         let inputs: Vec<_> = input.iter().collect();
         let mut outputs: Vec<_> = output.iter_mut().collect();
         engine.render_block(&inputs, &mut outputs);
@@ -291,6 +363,54 @@ mod tests {
                     "frame {frame}, workers {workers}"
                 );
             }
+        }
+    }
+
+    /// The block decoder gives the value of hound's sample iterator, scaled,
+    /// for each format that `render` reads, 24 bits in 4 bytes too.
+    #[test]
+    #[allow(clippy::cast_possible_truncation, reason = "the scale of the samples")]
+    fn every_integer_format_decodes_as_hound_does() {
+        let directory = tempfile::tempdir().unwrap();
+        for (bits, width) in [(8_u16, 1_u16), (16, 2), (24, 3), (24, 4), (32, 4)] {
+            let path = directory.path().join(format!("{bits}-{width}.wav"));
+            let (channels, frames) = (3, 70);
+            let samples = channels * frames;
+            // Every byte value, so both signs and both limits of each byte.
+            let data: Vec<u8> = (0..samples * width).map(|k| (k * 37 % 256) as u8).collect();
+            let mut file = b"RIFF\0\0\0\0WAVEfmt \x28\0\0\0\xFE\xFF".to_vec();
+            file.extend(channels.to_le_bytes());
+            file.extend(48_000_u32.to_le_bytes());
+            file.extend((48_000 * u32::from(channels * width)).to_le_bytes());
+            for field in [channels * width, width * 8, 22, bits, 0, 0] {
+                file.extend(field.to_le_bytes());
+            }
+            // KSDATAFORMAT_SUBTYPE_PCM
+            file.extend(b"\x01\0\0\0\0\0\x10\0\x80\0\0\xAA\0\x38\x9B\x71data");
+            file.extend(u32::try_from(data.len()).unwrap().to_le_bytes());
+            file.extend(data);
+            fs::write(&path, file).unwrap();
+
+            let scale = 2.0_f64.powi(i32::from(bits) - 1);
+            let mut reader = WavReader::open(&path).unwrap();
+            let expected: Vec<u32> = (reader.samples::<i32>())
+                .map(|sample| ((f64::from(sample.unwrap()) / scale) as f32).to_bits())
+                .collect();
+            let mut file = BufReader::new(File::open(&path).unwrap());
+            let spec = WavReader::new(&mut file).unwrap().spec();
+            let mut source = Source::new(file, spec, u32::from(samples)).unwrap();
+            let mut input = Planar::new(3, usize::from(frames));
+            source.read(&mut input, usize::from(frames)).unwrap();
+            for (channel, plane) in input.iter().enumerate() {
+                for (frame, sample) in plane.iter().enumerate() {
+                    assert_eq!(
+                        sample.to_bits(),
+                        expected[frame * 3 + channel],
+                        "{bits} bits in {width} bytes, channel {channel}, frame {frame}"
+                    );
+                }
+            }
+            assert!(source.read(&mut input, 1).is_err(), "the WAV has ended");
         }
     }
 
