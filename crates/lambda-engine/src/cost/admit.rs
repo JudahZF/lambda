@@ -155,6 +155,15 @@ fn layer_ends<'a>(
 
 /// What a block costs outside its layers: its parameter records and the wake
 /// of the helpers.
+///
+/// One wake for each block covers helpers that come late, whether the pool
+/// waits for them or not. Let every helper come within the wake `W`. If a
+/// layer starts at most `W` after its place in a schedule where every worker
+/// is there from the start, then each worker is free for it at most `W` after
+/// its time there, so the layer ends at most `W` after its place too
+/// ([`makespan`] keeps the order of free times). The first layer starts on
+/// time, and so on for each layer. A helper that comes later than `W` has no
+/// price: the reserve of the budget covers it.
 fn lead_ns(records: usize, model: &CostModel, workers: usize) -> u64 {
     (model.records_ns(records, workers)).saturating_add(model.wake_ns(workers))
 }
@@ -828,6 +837,43 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Safety of the wake price: a pool that does not wait for its helpers
+    /// runs with fewer workers until they come. Two layers of every three
+    /// tasks of up to three units, on three workers, with each helper late by
+    /// up to the wake: no block ends after the bound.
+    #[test]
+    fn one_wake_covers_every_helper_that_comes_within_it() {
+        const WAKE: u64 = 4;
+        let (_, plan, _) = setup();
+        let model = CostModel::measured(plan.rate, plan.block, HashMap::new(), vec![0])
+            .with_lead(vec![0, WAKE], vec![0]);
+        // The end of the last task: a late helper with no task holds nobody.
+        let run = |layers: &[Vec<u64>], late: [u64; 2]| {
+            let mut free = [0, late[0], late[1]];
+            layers.iter().fold(0, |start, tasks| {
+                tasks.iter().fold(start, |end, &task| {
+                    let first = free.iter_mut().min_by_key(|free| (**free).max(start));
+                    let first = first.expect("three workers");
+                    *first = (*first).max(start) + task;
+                    end.max(*first)
+                })
+            })
+        };
+        let mut worst = 0;
+        for code in 0..4_u64.pow(6) {
+            let tasks: Vec<u64> = (0..6).map(|task| code / 4_u64.pow(task) % 4).collect();
+            let layers = [tasks[..3].to_vec(), tasks[3..].to_vec()];
+            let bound = bound(&layers, 0, &model, 3);
+            for late in 0..(WAKE + 1).pow(2) {
+                let end = run(&layers, [late / (WAKE + 1), late % (WAKE + 1)]);
+                assert!(end <= bound, "{layers:?} late {late}: {end} > {bound}");
+                worst = worst.max(end - run(&layers, [0, 0]).min(end));
+            }
+        }
+        // Without the wake the bound is too low.
+        assert_eq!(worst, WAKE);
     }
 
     #[test]

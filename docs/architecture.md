@@ -793,6 +793,13 @@ call. They match Tunnel `docs/architecture.md` section 10.
      layer must stay the order of `Layout::costs`.
   3. One barrier for each layer.
 
+  The schedule of part 2 has every worker from the start. A helper that
+  comes late takes capacity away until it comes. If every helper comes
+  within one wake, no layer ends later than that wake after its place in the
+  schedule, so one wake for each block is enough, also for a pool that does
+  not wait for its helpers. The calibration measures the wake with tasks
+  that wait for each other, so that every worker must come.
+
   The bound must be at most the configured budget of a block period (70% by
   default, `BudgetPercent::DEFAULT`). The rest is for what has no price: the
   copies of the I/O blocks, bypass crossfades, cold caches in a large show,

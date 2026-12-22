@@ -1,9 +1,11 @@
 //! Calibration: measures the real primitives and kernels on this machine.
 
 use std::collections::HashMap;
-use std::hint::black_box;
+use std::hint::{self, black_box};
 use std::num::NonZeroU16;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering::{AcqRel, Acquire};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -98,7 +100,7 @@ fn measure_table(
     pool_blocks: usize,
 ) -> Result<CostModel, StartError> {
     let sampling = Sampling::new(rate, block, samples);
-    let mut pool = Pool::start(config, (), Arc::new(BarrierProgram::new(1, 1)))?;
+    let mut pool = Pool::start(config, (), Arc::new(JoinProgram::new(1, 1)))?;
     let mut leads = (1..=config.workers.get())
         .filter_map(NonZeroU16::new)
         .map(|workers| RecordWorkload::start(rate, workers, config.realtime))
@@ -206,18 +208,18 @@ fn block_period(rate: SampleRate, block: BlockFrames) -> Duration {
     Duration::from_secs(1) * u32::from(block.get()) / rate.hz()
 }
 
-/// The wake and one barrier of `active` workers. The wake is a block with
-/// one empty layer, from the lead's call until every helper has finished,
-/// after a sleep of `sleep`. A barrier is what each of [`BARRIERS`] more
-/// empty layers adds.
+/// The wake and one barrier of `active` workers ([`JoinProgram`]). The wake
+/// is a block with one layer after a sleep of `sleep`: from the lead's call
+/// until the last helper has come. A barrier is what each of [`BARRIERS`]
+/// more layers adds.
 fn measure_pool(
-    pool: &mut Pool<BarrierProgram>,
+    pool: &mut Pool<JoinProgram>,
     active: usize,
     blocks: usize,
     sleep: Duration,
 ) -> (u64, u64) {
     let mut time = |layers: usize, sleep: Duration| {
-        drop(pool.install(Arc::new(BarrierProgram::new(active, layers))));
+        drop(pool.install(Arc::new(JoinProgram::new(active, layers))));
         let mut times: Vec<u64> = (0..blocks)
             .map(|_| {
                 thread::sleep(sleep);
@@ -235,31 +237,49 @@ fn measure_pool(
     (wake, layers.saturating_sub(awake).div_ceil(barriers).max(1))
 }
 
-/// Layers with no task.
-struct BarrierProgram {
-    workers: usize,
+/// Layers with one task per worker. A task waits until every task of its
+/// layer has started, so every worker must come to every layer. A block does
+/// not have to wait for a helper that has no task, so a program with empty
+/// layers would measure no wake.
+struct JoinProgram {
     layers: Vec<usize>,
+    /// The tasks of each layer that have started, over every block.
+    started: Vec<AtomicUsize>,
 }
 
-impl BarrierProgram {
+impl JoinProgram {
     fn new(workers: usize, layers: usize) -> Self {
         Self {
-            workers,
-            layers: vec![0; layers],
+            layers: vec![workers; layers],
+            started: (0..layers).map(|_| AtomicUsize::new(0)).collect(),
         }
     }
 }
 
-impl Program for BarrierProgram {
+impl Program for JoinProgram {
     fn layers(&self) -> &[usize] {
         &self.layers
     }
 
     fn workers(&self) -> usize {
-        self.workers
+        self.layers[0]
     }
 
-    fn run(&self, _task: Task) {}
+    fn run(&self, task: Task) {
+        let workers = self.workers();
+        let started = &self.started[task.layer];
+        let block = started.fetch_add(1, AcqRel) / workers;
+        let mut spins = 0_u32;
+        while started.load(Acquire) < (block + 1) * workers {
+            // Without real-time priority a helper may need this core.
+            spins += 1;
+            if spins.is_multiple_of(1 << 12) {
+                thread::yield_now();
+            } else {
+                hint::spin_loop();
+            }
+        }
+    }
 }
 
 /// What a block costs more because the lead applied parameter records before
@@ -1172,7 +1192,9 @@ impl Workload for IoWorkload {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU16;
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    use std::thread::ThreadId;
 
     use lambda_protocol::BudgetBasis;
 
@@ -1195,6 +1217,45 @@ mod tests {
         assert_eq!(price(&mut phases), 30);
         phases[2][..2].fill(27);
         assert_eq!(price(&mut phases), 37);
+    }
+
+    /// The wake that admission adds to each block is the time until the last
+    /// helper has come. So the program that measures it must not finish
+    /// before every worker has run a task of every layer, on a pool that
+    /// waits only for tasks too.
+    #[test]
+    fn every_worker_joins_every_measured_layer() {
+        struct Seen {
+            join: JoinProgram,
+            threads: [Mutex<HashSet<ThreadId>>; 2],
+        }
+        impl Program for Seen {
+            fn layers(&self) -> &[usize] {
+                self.join.layers()
+            }
+            fn workers(&self) -> usize {
+                self.join.workers()
+            }
+            fn run(&self, task: Task) {
+                (self.threads[task.layer].lock().unwrap()).insert(thread::current().id());
+                self.join.run(task);
+            }
+        }
+        let config = PoolConfig {
+            workers: NonZeroU16::new(3).unwrap(),
+            realtime: None,
+        };
+        let seen = Arc::new(Seen {
+            join: JoinProgram::new(3, 2),
+            threads: Default::default(),
+        });
+        let mut pool = Pool::start(config, (), Arc::clone(&seen)).unwrap();
+        for _ in 0..20 {
+            pool.run_block();
+            for threads in &seen.threads {
+                assert_eq!(std::mem::take(&mut *threads.lock().unwrap()).len(), 3);
+            }
+        }
     }
 
     #[test]
