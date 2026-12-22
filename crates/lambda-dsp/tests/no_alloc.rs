@@ -8,6 +8,7 @@ use lambda_dsp::base::{
     AlignmentDelay, Base, GainStage, MAX_ALIGNMENT_MS, MAX_BUS_DELAY_MS, Mute, Pan, PeakMeter,
     Polarity, Send, StereoImage, StereoMode, balance_gains, delay_samples, pan_gains, sum_into,
 };
+use lambda_dsp::fx::batch::{batches, process_batch};
 use lambda_dsp::generator::Generator;
 use lambda_dsp::preamp_model::{self, PreampModel};
 use lambda_dsp::{
@@ -108,6 +109,27 @@ fn every_fx_control_process_and_reset_is_allocation_free() {
                 });
             }
         }
+    }
+}
+
+/// A batch of 9 instances fills the lanes once and leaves one instance over;
+/// after a parameter set, one instance runs beside the others.
+#[test]
+fn a_batch_is_allocation_free() {
+    for kind in FxKind::KERNELS.into_iter().filter(|&kind| batches(kind)) {
+        let config = KernelConfig::new(SampleRate::Hz48000, Width::Mono, 64).unwrap();
+        let mut instances: Vec<Fx> = (0..9).map(|_| Fx::new(kind, &config).unwrap()).collect();
+        let mut audio = vec![[0.25; 64]; 9];
+        for param in kind.params() {
+            assert_no_alloc(|| {
+                instances[4].set_param(param.id, param.max);
+                for _ in 0..40 {
+                    let audio = audio.iter_mut().map(|plane| [plane.as_mut_slice()]);
+                    process_batch(instances.iter_mut().zip(audio));
+                }
+            });
+        }
+        black_box(&audio);
     }
 }
 

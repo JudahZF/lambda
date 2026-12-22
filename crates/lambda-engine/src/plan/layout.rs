@@ -1,5 +1,7 @@
 //! The plan layout: the structure of a plan, without DSP state.
 
+mod batch;
+
 use std::collections::HashMap;
 use std::ops::Range;
 use std::time::Duration;
@@ -15,6 +17,8 @@ use lambda_model::{
 
 use crate::cost::{CostModel, Op, OpCount, TaskCost, WideOp};
 use crate::rack::{RackHost, RackKey, RackRuntime, RuntimeKind};
+
+pub(crate) use batch::admit_batched;
 
 use super::automix::{AutomixPlan, automix_plans};
 use super::signals::{Reads, SignalsPlan};
@@ -34,6 +38,9 @@ const SIGNAL_PARAMS: [ParamRef; 6] = [
 /// The fewest early sources of a bus that make a [`Job::Gather`]: fewer cost
 /// less than a task.
 const EARLY_SOURCES: usize = 8;
+
+/// The workers that [`spread`] fills a level for.
+const SPREAD_WORKERS: u64 = 3;
 
 /// The structure of a plan for one show: which task runs what, in which
 /// layer, and what each task costs.
@@ -366,6 +373,9 @@ impl OutputSignal {
 pub(super) enum Job {
     /// The channels with these strip indices.
     Channels(Range<usize>),
+    /// The channels with these strip indices, which have the same width and
+    /// the same kinds of inserts, side by side ([`admit_batched`]).
+    Batch(Vec<usize>),
     /// The bus with this strip index.
     Bus(usize),
     /// The first [`StripPlan::early`] sources of the bus with this strip
@@ -486,7 +496,7 @@ impl Layout {
             visit(bus, &taps, channels, &mut strips, &mut depth, &mut arrival);
         }
         let keys = key_plans(show, config, &index, &mut strips, &mut fx, &racks);
-        let level = levels(channels, &feeds, &keys, &automix);
+        let mut level = levels(channels, &feeds, &keys, &automix);
 
         let (sources, source_index) = source_plans(show, channels, &taps, &arrival, &mut strips);
         let outgoing = outgoing(&sources, &mut strips);
@@ -520,13 +530,31 @@ impl Layout {
             (&strips, &automix, cues),
         );
 
+        let model = CostModel::estimate(config.rate, config.block);
+        let all = Plans {
+            strips: &strips,
+            fx: &fx,
+            racks: &racks,
+            sources: &sources,
+            keys: &keys,
+            outputs: &outputs,
+            signals: &signals,
+            automix: &automix,
+            rate: config.rate,
+            block: u32::from(config.block.get()),
+        };
+        spread(channels, &feeds, &keys, &strips, &mut level, |bus| {
+            model.task_ns(&job_cost(&Job::Bus(bus), &all, cues))
+        });
         for bus in channels..strips.len() {
-            let early = (sources[strips[bus].sources.clone()].iter())
+            let sources = &sources[strips[bus].sources.clone()];
+            let early = (sources.iter())
                 .take_while(|source| level[source.from] + 1 < level[bus])
                 .count();
-            strips[bus].early = if early < EARLY_SOURCES { 0 } else { early };
+            // A bus that waits for no source only has a later level.
+            let gathers = (EARLY_SOURCES..sources.len()).contains(&early);
+            strips[bus].early = if gathers { early } else { 0 };
         }
-        let early: Vec<bool> = strips.iter().map(|strip| strip.early > 0).collect();
 
         let plans = Plans {
             strips: &strips,
@@ -540,7 +568,6 @@ impl Layout {
             rate: config.rate,
             block: u32::from(config.block.get()),
         };
-        let model = CostModel::estimate(config.rate, config.block);
         let weight = |job: &Job| model.task_ns(&job_cost(job, &plans, cues));
         // A plain mono channel: its strip and its input copy.
         let plain =
@@ -549,7 +576,7 @@ impl Layout {
         let layers = layers(
             channels,
             &level,
-            &early,
+            &strips,
             signals.runs(),
             cues,
             &outputs,
@@ -960,6 +987,7 @@ fn set_rack_layers(layers: &[Vec<Job>], automix: &[AutomixPlan], racks: &mut [Ra
         for job in jobs {
             let runs = |strip: usize| match job {
                 Job::Channels(range) => range.contains(&strip),
+                Job::Batch(channels) => channels.contains(&strip),
                 Job::Bus(bus) => *bus == strip,
                 Job::Automix(group) => automix[*group].members.contains(&strip),
                 Job::Signals | Job::Cue(_) | Job::Outputs(_) | Job::Gather(_) => false,
@@ -1063,6 +1091,65 @@ fn levels(
         strip_level(strip, channels, &before, &mut level);
     }
     level.into_iter().map(|level| level.unwrap_or(0)).collect()
+}
+
+/// Moves buses that can wait into a later level that one heavy bus fills
+/// almost alone (the main bus, after its FX returns), so that the other
+/// workers have work beside it. `level` holds the first level of each strip;
+/// a bus stays before every strip that reads it. A bus with a rack stays
+/// too: a later level leaves its plug-ins less time.
+///
+/// A level takes buses that weigh at most as much as its heaviest one, and
+/// at most [`SPREAD_WORKERS`] times that in total. So its longest task, the
+/// total work and with them the schedule bound of admission do not grow.
+fn spread(
+    channels: usize,
+    feeds: &[Vec<usize>],
+    keys: &[KeyPlan],
+    strips: &[StripPlan],
+    level: &mut [usize],
+    weight: impl Fn(usize) -> u64,
+) {
+    let deepest = level.iter().copied().max().unwrap_or(0);
+    let mut loads = vec![(0_u64, 0_u64); deepest + 1];
+    let mut last = vec![deepest; level.len()];
+    // The level of a channel does not move: its key strips stay before it.
+    for key in keys.iter().filter(|key| key.strip < channels) {
+        last[key.from] = last[key.from].min(level[key.strip].saturating_sub(1));
+    }
+    let mut buses: Vec<(usize, u64)> = (channels..level.len())
+        .map(|bus| (bus, weight(bus)))
+        .collect();
+    for &(bus, cost) in &buses {
+        let (total, largest) = &mut loads[level[bus]];
+        *total = total.saturating_add(cost);
+        *largest = cost.max(*largest);
+    }
+    // The readers of a bus first: their level is final when it comes.
+    buses.sort_by_key(|&(bus, _)| std::cmp::Reverse(level[bus]));
+    for (bus, cost) in buses {
+        let from = level[bus];
+        let room = |to: &usize| {
+            let (total, largest) = loads[*to];
+            let room = (largest.saturating_mul(SPREAD_WORKERS)).saturating_sub(total);
+            (cost <= largest && cost <= room).then_some(room)
+        };
+        let to = (from + 1..=last[bus])
+            .filter(|to| room(to).is_some())
+            .max_by_key(|to| room(to));
+        if let Some(to) = to
+            && strips[bus].racks.is_empty()
+        {
+            level[bus] = to;
+            loads[from].0 = loads[from].0.saturating_sub(cost);
+            loads[to].0 = loads[to].0.saturating_add(cost);
+        }
+        let sources = feeds[bus].iter().copied();
+        let keyed = (keys.iter()).filter(|key| key.strip == bus && key.from != bus);
+        for before in sources.chain(keyed.map(|key| key.from)) {
+            last[before] = last[before].min(level[bus].saturating_sub(1));
+        }
+    }
 }
 
 /// Sets the level of `strip` after the strips before it. A provisional
@@ -1280,7 +1367,7 @@ fn signal_plans(
 fn layers(
     channels: usize,
     level: &[usize],
-    early: &[bool],
+    strips: &[StripPlan],
     signals: bool,
     cues: [Option<CuePlan>; 2],
     outputs: &[OutputPlan],
@@ -1332,7 +1419,7 @@ fn layers(
         );
         jobs.extend(
             (channels..level.len())
-                .filter(|&bus| early[bus] && level[bus] == at + 1)
+                .filter(|&bus| strips[bus].early > 0 && level[bus] == at + 1)
                 .map(Job::Gather),
         );
         if !jobs.is_empty() {
@@ -1598,6 +1685,12 @@ fn job_cost(job: &Job, plans: &Plans<'_>, cues: [Option<CuePlan>; 2]) -> TaskCos
         Job::Channels(range) => {
             for strip in &strips[range.clone()] {
                 channel_ops(&mut ops, strip);
+            }
+        }
+        // A channel whose parameters all move costs the same as alone.
+        Job::Batch(channels) => {
+            for &channel in channels {
+                channel_ops(&mut ops, &strips[channel]);
             }
         }
         Job::Automix(group) => {

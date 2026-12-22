@@ -9,7 +9,7 @@ use lambda_protocol::{Backend, EngineId, Reason};
 use crate::control::EngineControl;
 use crate::cost::{self, CostModel, Policy};
 use crate::exec::{self, PoolConfig, RealTime, WorkerHooks};
-use crate::plan::{Layout, Plan, PlanConfig, PlanId};
+use crate::plan::{Layout, Plan, PlanConfig, PlanId, admit_batched};
 use crate::rack::RackConfig;
 use crate::runtime::{self, IoSide, Lead};
 use crate::store::ShowStore;
@@ -238,7 +238,7 @@ fn start_inner<H: WorkerHooks>(
         layout.ask_runtimes(&show, &mut *racks.host);
     }
     let clock = cost::clock_io(&config.backends, &show.clock, config.plan.io);
-    let admitted = cost::admit_layout(
+    let admitted = admit_batched(
         &show,
         &mut layout,
         &config.costs,

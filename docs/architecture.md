@@ -103,7 +103,8 @@ call. They match Tunnel `docs/architecture.md` section 10.
 
 1. No allocation and no free. Every buffer exists before the first block.
 2. No lock that another thread can hold, no file or log I/O, no blocking
-   system call. The only waits are for the next block and at a layer barrier.
+   system call. The only waits are for the next block and for the tasks of
+   the earlier layers.
    A plug-in rack never waits for its workers: it reads and publishes
    memory, and wakes them with a non-blocking call (section 5.1).
 3. Hand-offs between threads are wait-free single-producer single-consumer
@@ -683,23 +684,58 @@ call. They match Tunnel `docs/architecture.md` section 10.
   channels per task; a heavy channel gets its own task), sorted heaviest first
   within each layer. Then there is one
   layer per bus depth: buses fed only by channels, then buses fed by those
-  buses. A bus with 8 or more sources that are ready one layer before the
-  others (the channels of a main bus with FX returns) adds them in a task of
-  that layer (`Job::Gather`); its own task adds the others, so the source
-  order holds. A strip with a side-chain key moves to a later layer than its key
+  buses. A bus that no strip of the next layers waits for (a monitor mix)
+  moves into a later layer that one heavy bus would fill almost alone (the
+  main bus, after its FX returns), so that the other workers have work beside
+  it. A bus with 8 or more sources that are ready one layer before its others
+  (the channels of a main bus with FX returns) adds them in a task of that
+  layer (`Job::Gather`); its own task adds the others, so the source order
+  holds. A strip with a side-chain key moves to a later layer than its key
   strip ("Side-chain keys" below). The last layer holds parallel tasks: the cue bus task (only if an
   output plays the cue bus) and the output tasks (`OUTPUT_BATCH`, up to 8
   bus or direct output patch entries per task). After the pool run, the
   lead builds the output block in output patch order (`Plan::output`).
-- Workers claim tasks in a layer with one atomic counter. A barrier ends each
-  layer: a worker spins at a wait, then also yields its core
-  (`SPINS_BEFORE_YIELD`), so a pool with more workers than free cores does
-  not stall for a whole time slice. Between blocks, workers sleep until the
-  lead wakes them.
-- After each layer, the thread that completes it runs
-  `Program::layer_done` once: the last worker at the layer's barrier (after
-  it opens the barrier), or the lead after the last layer, before it builds
-  the output block. The hook must not block.
+- **Channel batches in SIMD lanes** (22 December 2026). A recursive filter or
+  an envelope cannot use SIMD along time, but the same kernel on other
+  channels can run beside it. So the channels of a layer with the same width
+  and the same kinds of inserts share tasks (`Job::Batch`, `admit_batched`) of
+  up to 8 signals: every channel runs its insert at one position before any
+  runs the next, and
+  `lambda_dsp::fx::batch::process_batch` runs equal kernels side by side, one
+  signal per lane: the EQs, the high-pass and low-pass filter, the gate, and
+  the compressor of type Peak or RMS.
+  - Each lane does the operations of the kernel in its order, so the audio
+    and the meters have the same bits in a batch and alone.
+  - The state stays in each instance. A batch reads it before the block and
+    writes it back after. So parameters, bypass, detail meters, analyser taps,
+    moves and a recompile work as for a channel alone.
+  - An instance runs alone for a block while one of its parameters moves. One
+    with a side-chain key, or whose key a cue bus plays, always does. A
+    channel with a plug-in rack or in an automix group is in no batch.
+  - Admission prices a batch as its channels alone, because the parameters of
+    all of them can move in one block. So a batch never helps a show to be
+    admitted: the worker count and the reported load are those of the show
+    with no batch.
+  - A batch makes the largest task of its layer larger. With more than one
+    worker, the layer can then take longer while everything moves. So as many
+    batches as there are workers, the lightest, have 4 signals and not 8: they
+    run at the end of the layer and let its workers end together. After it has
+    chosen the worker count, the control side admits the tasks with batches
+    again, at that count. If they do not fit the budget, it tries batches of
+    at most 4 signals, and then none.
+- Workers claim the tasks of a block with one atomic counter, in layer order.
+  A layer starts when every task of the earlier layers has finished: a worker
+  spins at that wait, then also yields its core (`SPINS_BEFORE_YIELD`), so a
+  pool with more workers than free cores does not stall for a whole time
+  slice. A block waits for its tasks and not for its helpers: a helper that
+  wakes late leaves its tasks to the others, and cannot enter a block that has
+  ended. Between blocks, helpers sleep. Each one wakes itself shortly before
+  the block that it expects from the period of the last ones, and waits awake
+  for a bounded time (`EARLY`); if no block comes, it sleeps until the lead
+  wakes it. So a wrong guess costs a wake, never a block.
+- After each layer, the thread that finishes its last task runs
+  `Program::layer_done` once, but for the last layer the lead does it, before
+  it builds the output block. The hook must not block.
 - The pool (`lambda_engine::exec`) does not know what a task does: it runs
   any `Program` (layer sizes, worker count, `run(task)`). `Pool::install`
   swaps the program between blocks and gives the old one back to be freed

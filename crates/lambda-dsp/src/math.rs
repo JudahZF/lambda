@@ -1,5 +1,7 @@
 //! Level conversion and subnormal handling.
 
+use std::hint::cold_path;
+
 /// Values with a magnitude below this flush to zero (about −400 dBFS).
 ///
 /// This is far below the Qubit fixed-point resolution, so a flush never
@@ -47,6 +49,10 @@ const LOG2: [f32; 5] = [
     0.045_149_06,
 ];
 
+/// `1.5 * 2^23`: a sum of this and a value in ±2^22 is rounded to the nearest
+/// integer, which is then the low mantissa bits.
+const ROUND_TO_INTEGER: f32 = 12_582_912.0;
+
 /// `2^x` from the exponent bits and a degree-5 polynomial. No libm call.
 ///
 /// The fraction of `x` goes through the polynomial; the integer part
@@ -59,31 +65,9 @@ const LOG2: [f32; 5] = [
 #[inline]
 pub fn fast_exp2(x: f32) -> f32 {
     let inside = (-126.0..128.0).contains(&x);
-    let y = if inside { x } else { 0.0 };
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "y is in -126..128, so the integer part fits an i32"
-    )]
-    let truncated = y as i32;
-    #[allow(
-        clippy::cast_precision_loss,
-        reason = "the integer part is in -127..=127, exact in f32"
-    )]
-    let floor = truncated - i32::from(truncated as f32 > y);
-    #[allow(
-        clippy::cast_precision_loss,
-        reason = "the integer part is in -127..=127, exact in f32"
-    )]
-    let f = y - floor as f32;
-    let [c1, c2, c3, c4, c5] = EXP2;
-    let p = 1.0 + f * (c1 + f * (c2 + f * (c3 + f * (c4 + f * c5))));
-    #[allow(
-        clippy::cast_sign_loss,
-        reason = "floor + 127 is in 1..=254, a normal biased exponent"
-    )]
-    let scale = f32::from_bits(((floor + 127) as u32) << 23);
+    let power = exp2_inside(if inside { x } else { 0.0 });
     if inside {
-        p * scale
+        power
     } else if x >= 128.0 {
         f32::INFINITY
     } else if x < -126.0 {
@@ -93,14 +77,34 @@ pub fn fast_exp2(x: f32) -> f32 {
     }
 }
 
+/// [`fast_exp2`] for `y` in `-126.0..128.0`.
+#[inline]
+fn exp2_inside(y: f32) -> f32 {
+    // The integer part, from the mantissa bits of a sum. A cast `as i32`
+    // also saturates, and that costs a vector loop more than the cast.
+    let nearest = y + ROUND_TO_INTEGER;
+    let rounded = nearest - ROUND_TO_INTEGER;
+    let above = rounded > y;
+    let f = y - (rounded - if above { 1.0 } else { 0.0 });
+    let floor = nearest
+        .to_bits()
+        .wrapping_sub(ROUND_TO_INTEGER.to_bits())
+        .wrapping_sub(u32::from(above));
+    let [c1, c2, c3, c4, c5] = EXP2;
+    let p = 1.0 + f * (c1 + f * (c2 + f * (c3 + f * (c4 + f * c5))));
+    // `floor + 127` is in 1..=254, a normal biased exponent.
+    p * f32::from_bits(floor.wrapping_add(127) << 23)
+}
+
 /// `log2(x)` from the exponent bits and a degree-5 polynomial. No libm
 /// call.
 ///
 /// The exponent bits give the integer part; the mantissa `1 + t` goes
-/// through the polynomial. `fast_log2(1.0)` is exactly 0.0 and the result
-/// does not fall as `x` rises. 0.0 gives negative infinity, infinity gives
-/// infinity, a negative `x` or NaN gives NaN. Subnormals are scaled up by
-/// `2^24` first.
+/// through the polynomial. `fast_log2(1.0)` is exactly 0.0. The result does
+/// not fall as `x` rises, but for about 1000 single values of `x` whose
+/// result is one rounding step below that of the value before them. 0.0 gives
+/// negative infinity, infinity gives infinity, a negative `x` or NaN gives
+/// NaN. Subnormals are scaled up by `2^24` first.
 #[inline]
 pub fn fast_log2(x: f32) -> f32 {
     // `f32::MIN_POSITIVE <= x < INFINITY`, the common case, needs no fix-up.
@@ -116,6 +120,14 @@ pub fn fast_log2(x: f32) -> f32 {
     } else {
         return f32::NAN;
     };
+    let (exponent, p) = log2_parts(x);
+    (exponent + offset) + p
+}
+
+/// The integer part and the polynomial part of `log2(x)` for a normal,
+/// positive `x`. No branch, so a loop vectorizes.
+#[inline]
+fn log2_parts(x: f32) -> (f32, f32) {
     let bits = x.to_bits();
     #[allow(
         clippy::cast_possible_wrap,
@@ -131,7 +143,7 @@ pub fn fast_log2(x: f32) -> f32 {
         reason = "the exponent is in -126..=127, exact in f32"
     )]
     let exponent = exponent as f32;
-    (exponent + offset) + p
+    (exponent, p)
 }
 
 /// [`db_to_gain`] for per-sample gain paths: [`fast_exp2`] of `db` in
@@ -143,12 +155,98 @@ pub fn fast_db_to_gain(db: f32) -> f32 {
     fast_exp2(db * OCTAVES_PER_DB)
 }
 
+/// [`fast_db_to_gain`] for `db` from -750 to +750: half the work, as it has
+/// no edge case there.
+#[inline]
+pub(crate) fn fast_db_to_gain_inside(db: f32) -> f32 {
+    exp2_inside(db * OCTAVES_PER_DB)
+}
+
 /// [`gain_to_db`] for per-sample level paths: [`fast_log2`] of the
 /// magnitude, in decibels. Within 1.2e-4 dB of [`gain_to_db`] from 1e-8 to
 /// 1e3. A magnitude of 1.0 is exactly 0 dB; 0.0 gives `NEG_INFINITY`.
 #[inline]
 pub fn fast_gain_to_db(gain: f32) -> f32 {
     DB_PER_OCTAVE * fast_log2(gain.abs())
+}
+
+/// The bits of [`fast_gain_to_db`] of `magnitude.max(SUBNORMAL_FLOOR)`, for a
+/// magnitude that is not negative. The floor leaves infinity as the only
+/// edge case, so a loop of this function vectorizes to little code. NaN
+/// reads as the floor.
+#[inline]
+pub(crate) fn fast_level_db(magnitude: f32) -> f32 {
+    let x = if magnitude > SUBNORMAL_FLOOR {
+        magnitude
+    } else {
+        SUBNORMAL_FLOOR
+    };
+    let (exponent, p) = log2_parts(x);
+    if x == f32::INFINITY {
+        x
+    } else {
+        DB_PER_OCTAVE * (exponent + p)
+    }
+}
+
+/// [`fast_level_db`] of a few lanes. Finite lanes, the common case, need no
+/// select after the logarithm, so they run as vectors.
+#[inline]
+pub(crate) fn fast_level_db_lanes<const N: usize>(magnitudes: [f32; N]) -> [f32; N] {
+    if magnitudes.contains(&f32::INFINITY) {
+        return magnitudes.map(fast_level_db);
+    }
+    magnitudes.map(|magnitude| {
+        let (exponent, p) = log2_parts(magnitude.max(SUBNORMAL_FLOOR));
+        DB_PER_OCTAVE * (exponent + p)
+    })
+}
+
+/// The largest [`fast_level_db`] of `magnitudes`, from one conversion.
+pub(crate) fn loudest_db(magnitudes: &[f32]) -> f32 {
+    let peak = largest(0.0, magnitudes);
+    let db = fast_level_db(peak);
+    // One of the values where the logarithm falls: a frame just below the
+    // peak can read louder.
+    if fast_level_db(peak.next_down()) > db {
+        cold_path();
+        return magnitudes
+            .iter()
+            .fold(db, |db, magnitude| db.max(fast_level_db(*magnitude)));
+    }
+    db
+}
+
+/// The largest of `values` and `least`, in lanes: one running maximum would
+/// be a dependency chain over the frames.
+pub(crate) fn largest(least: f32, values: &[f32]) -> f32 {
+    let mut lanes = [least; 8];
+    for frames in values.chunks(8) {
+        for (lane, value) in lanes.iter_mut().zip(frames) {
+            *lane = if *value > *lane { *value } else { *lane };
+        }
+    }
+    lanes.into_iter().fold(least, f32::max)
+}
+
+/// The magnitude `m` for which `x >= m` is `fast_level_db(x) >= db` for every
+/// magnitude `x`: a compare then needs no logarithm. `None` if there is no
+/// such magnitude: `db` is at one of the values where the logarithm falls.
+pub(crate) fn level_magnitude(db: f32) -> Option<f32> {
+    // Bisection over the bits: magnitudes and their bits have one order.
+    let (mut below, mut above) = (0_u32, f32::INFINITY.to_bits());
+    while below < above {
+        let middle = below + (above - below) / 2;
+        if fast_level_db(f32::from_bits(middle)) >= db {
+            above = middle;
+        } else {
+            below = middle + 1;
+        }
+    }
+    // A fall is one value wide, so it shows next to the bisected value.
+    let reaches = |bits: u32| fast_level_db(f32::from_bits(bits)) >= db;
+    let falls = (above >= 2 && reaches(above - 2)) || !reaches(above + 1);
+    (!falls).then_some(f32::from_bits(above))
 }
 
 /// Returns 0.0 if `x` is below [`SUBNORMAL_FLOOR`] in magnitude, else `x`.
@@ -204,6 +302,7 @@ mod tests {
             #[allow(clippy::cast_possible_truncation, reason = "a test grid in f32")]
             let db = db as f32;
             let gain = fast_db_to_gain(db);
+            assert!(fast_db_to_gain_inside(db) == gain, "{db} dB");
             let exact = 10.0_f64.powf(f64::from(db) / 20.0);
             let error = 20.0 * (f64::from(gain) / exact).log10();
             worst_db_gain = worst_db_gain.max(error.abs());
@@ -233,6 +332,51 @@ mod tests {
                 assert!(fast_exp2(before) <= power, "{exponent}");
             }
         }
+    }
+
+    /// The kernels compare magnitudes in place of levels, and take the level
+    /// of the loudest frame for that of every frame. Both are exact only
+    /// while a level falls at single values: the value after a fall is at
+    /// least as loud as the value before it. Every `f32` from -140 to +60 dB.
+    #[test]
+    fn a_level_falls_only_at_single_values() {
+        let (first, end) = (1e-7_f32.to_bits(), 1e3_f32.to_bits());
+        let mut highest = fast_level_db(f32::from_bits(first - 1));
+        let mut fell = false;
+        for bits in first..=end {
+            let db = fast_level_db(f32::from_bits(bits));
+            if db < highest {
+                assert!(!fell && highest - db < 1e-4, "{bits:#x}");
+                fell = true;
+            } else {
+                highest = db;
+                fell = false;
+            }
+        }
+    }
+
+    /// The magnitude of a level splits the magnitudes as the level does, on
+    /// both sides of the split, and the loudest level is that of a fold.
+    #[test]
+    fn level_shortcuts_are_exact() {
+        for step in -14_000..=6_000_i16 {
+            let db = f32::from(step) * 0.01;
+            let Some(split) = level_magnitude(db) else {
+                continue;
+            };
+            let near: [f32; 9] = std::array::from_fn(|i| {
+                f32::from_bits(split.to_bits() - 4 + u32::try_from(i).expect("a small index"))
+            });
+            for x in near {
+                assert_eq!(x >= split, fast_level_db(x) >= db, "{db} dB at {x}");
+            }
+            let fold = near.map(fast_level_db).into_iter().fold(f32::MIN, f32::max);
+            assert!(loudest_db(&near) == fold, "{db} dB");
+        }
+        assert_eq!(
+            fast_level_db_lanes([0.0, 1.0]),
+            [0.0, 1.0].map(fast_level_db)
+        );
     }
 
     #[test]

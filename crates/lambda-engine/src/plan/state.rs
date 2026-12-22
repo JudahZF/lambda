@@ -722,27 +722,18 @@ impl Insert {
         key: Option<&Planar>,
         listen: Option<&mut Planar>,
     ) {
-        // A kind with no latency keeps no dry history: while the insert
-        // plays wet, this block's dry copy is never read.
-        let wet = (self.wet.settled()).is_some_and(|share| share.to_bits() == 1.0_f32.to_bits());
+        if self.fx.is_none() {
+            return;
+        }
+        self.keep_dry(signal);
         let Self {
             fx,
             more,
             groups,
             fold: folded,
-            dry,
-            hold,
             ..
         } = self;
         let Some(fx) = fx else { return };
-        if !(wet && hold.is_empty()) {
-            for (dry, input) in dry.iter_mut().zip(signal.iter()) {
-                dry.copy_from_slice(input);
-            }
-            for (channel, hold) in dry.iter_mut().zip(hold.iter_mut()) {
-                hold.process(channel);
-            }
-        }
         let key = match (key, folded) {
             (None, Some(folded)) => {
                 fold_into(signal, folded);
@@ -802,6 +793,40 @@ impl Insert {
         {
             right.copy_from_slice(left);
         }
+        self.mix_dry(signal, listen);
+    }
+
+    /// Starts the block of an insert whose kernel runs in a batch, with no
+    /// key and no listen: the kernel, or `None` for a placeholder. The
+    /// caller runs the kernel on `signal`, then calls [`Self::mix_dry`].
+    /// Only for a mono or stereo strip.
+    pub(super) fn start_batched(&mut self, signal: &Planar) -> Option<&mut Fx> {
+        if self.fx.is_some() {
+            self.keep_dry(signal);
+        }
+        self.fx.as_deref_mut()
+    }
+
+    /// Keeps the input of the block for the dry path, delayed by the latency
+    /// of the kernel.
+    fn keep_dry(&mut self, signal: &Planar) {
+        // A kind with no latency keeps no dry history: while the insert
+        // plays wet, this block's dry copy is never read.
+        let wet = (self.wet.settled()).is_some_and(|share| share.to_bits() == 1.0_f32.to_bits());
+        if wet && self.hold.is_empty() {
+            return;
+        }
+        for (dry, input) in self.dry.iter_mut().zip(signal.iter()) {
+            dry.copy_from_slice(input);
+        }
+        for (channel, hold) in self.dry.iter_mut().zip(self.hold.iter_mut()) {
+            hold.process(channel);
+        }
+    }
+
+    /// Ends the block: `signal`, the output of the kernel, crosses to the dry
+    /// path by the wet share. `listen` is the key listen, if one runs.
+    pub(super) fn mix_dry(&mut self, signal: &mut Planar, listen: Option<[&mut [f32]; 2]>) {
         // A leaving instance fades its key listen with the wet share, so
         // that the listen ends with a fade when the instance goes.
         let leaving = self.leaving;
