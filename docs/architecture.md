@@ -679,10 +679,10 @@ call. They match Tunnel `docs/architecture.md` section 10.
   lead builds the output block in output patch order (`Plan::output`).
 - **Channel batches in SIMD lanes** (22 December 2026). A recursive filter or
   an envelope cannot use SIMD along time, but the same kernel on other
-  channels can run beside it. In a plan for one worker, the channels of a
-  layer with the same width and the same kinds of inserts share tasks
-  (`Job::Batch`, `Layout::batched`) of up to 8 signals: every channel runs its
-  insert at one position before any runs the next, and
+  channels can run beside it. So the channels of a layer with the same width
+  and the same kinds of inserts share tasks (`Job::Batch`, `admit_batched`) of
+  up to 8 signals: every channel runs its insert at one position before any
+  runs the next, and
   `lambda_dsp::fx::batch::process_batch` runs equal kernels side by side, one
   signal per lane: the EQs, the high-pass and low-pass filter, the gate, and
   the compressor of type Peak or RMS.
@@ -694,11 +694,17 @@ call. They match Tunnel `docs/architecture.md` section 10.
   - An instance runs alone for a block while one of its parameters moves. One
     with a side-chain key, or whose key a cue bus plays, always does. A
     channel with a plug-in rack or in an automix group is in no batch.
-  - A batch makes the largest task of its layer larger. The schedule bound of
-    one worker does not depend on that task, but the bound of more workers
-    does: a plan for more workers keeps the layout that admission priced.
-    Admission prices a batch as its channels alone, because the parameters of
-    all of them can move in one block.
+  - Admission prices a batch as its channels alone, because the parameters of
+    all of them can move in one block. So a batch never helps a show to be
+    admitted: the worker count and the reported load are those of the show
+    with no batch.
+  - A batch makes the largest task of its layer larger. With more than one
+    worker, the layer can then take longer while everything moves. So as many
+    batches as there are workers, the lightest, have 4 signals and not 8: they
+    run at the end of the layer and let its workers end together. After it has
+    chosen the worker count, the control side admits the tasks with batches
+    again, at that count. If they do not fit the budget, it tries batches of
+    at most 4 signals, and then none.
 - Workers claim the tasks of a block with one atomic counter, in layer order.
   A layer starts when every task of the earlier layers has finished: a worker
   spins at that wait, then also yields its core (`SPINS_BEFORE_YIELD`), so a

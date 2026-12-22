@@ -32,7 +32,7 @@ use crate::cost::{self, Admission, BUS_PROFILES, CostModel, Policy};
 use crate::engine::{EngineConfig, FxKinds};
 use crate::plan::{
     IoChannels, Layout, METER_TAPS, MeterSource, ParamRecord, ParamSlot, Plan, PlanConfig, PlanId,
-    SPECTRUM_TAPS,
+    SPECTRUM_TAPS, admit_batched,
 };
 use crate::rack::RackConfig;
 use crate::runtime::RuntimeLink;
@@ -1579,7 +1579,7 @@ impl EngineControl {
         if let Some(racks) = &mut self.racks {
             layout.ask_runtimes(&dsp_show, &mut *racks.host);
         }
-        let admission = match cost::admit_layout(
+        let admission = match admit_batched(
             candidate,
             &mut layout,
             &self.costs,

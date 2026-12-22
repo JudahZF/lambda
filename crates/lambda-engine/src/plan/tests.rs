@@ -15,7 +15,9 @@ use lambda_model::{
 
 use super::layout::Job;
 use super::*;
-use crate::cost::{Op, OpCount};
+use crate::cost::{
+    Admission, BudgetPercent, CostModel, Op, OpCount, Policy, WorkerChoice, admit_layout,
+};
 use crate::exec::{Pool, PoolConfig, Program};
 
 const FRAMES: u16 = 64;
@@ -637,42 +639,140 @@ fn mixer_show() -> (Show, u16) {
     (show, input)
 }
 
-/// One worker runs the channels with the same inserts in batches of up to
-/// 8 signals, whatever stands between them; more workers keep the layout
-/// that admission priced.
-#[test]
-fn one_worker_batches_channels_with_the_same_inserts() {
-    let (show, _) = chain_show();
-    let layout = || Layout::new(&show, plan_config(8, 2), crate::FxKinds::ALL);
-    let shared = |layout: &Layout| -> Vec<Vec<usize>> {
-        (layout.layers[0].iter())
-            .filter_map(|job| match job {
-                Job::Batch(channels) => Some(channels.clone()),
-                _ => None,
-            })
-            .collect()
+/// Admits `layout` as the control side does: with batches where they fit.
+fn admit(
+    show: &Show,
+    layout: &mut Layout,
+    model: &CostModel,
+    pool: u16,
+    workers: WorkerChoice,
+) -> Admission {
+    let policy = Policy {
+        pool: NonZeroU16::new(pool).expect("a worker"),
+        workers,
+        budget: BudgetPercent::DEFAULT,
     };
-    let batched = layout().batched(1);
-    let mut groups = shared(&batched);
-    groups.sort();
-    // Two mono channels are too few for a batch.
-    assert_eq!(groups, [vec![0, 1, 2, 3, 4, 6, 7, 8], vec![11, 12, 13]]);
-    for alone in [5, 9, 10] {
-        assert!(batched.layers[0].contains(&Job::Channels(alone..alone + 1)));
-    }
+    let io = layout.config().io;
+    admit_batched(show, layout, model, io, policy, true, None).expect("the show fits")
+}
+
+/// A plan for `workers` with batches.
+fn compile_batched(
+    id: u64,
+    show: &Show,
+    config: PlanConfig,
+    workers: u16,
+    previous: Option<&Plan>,
+) -> Plan {
+    let mut layout = Layout::new(show, config, crate::FxKinds::ALL);
+    let free = CostModel::free(config.rate, config.block);
+    let admission = admit(show, &mut layout, &free, workers, WorkerChoice::All);
+    Plan::build(PlanId(id), layout, show, admission.workers, previous, None)
+}
+
+/// The batches of the first layer, in channel order.
+fn batches(layout: &Layout) -> Vec<Vec<usize>> {
+    let mut batches: Vec<Vec<usize>> = (layout.layers[0].iter())
+        .filter_map(|job| match job {
+            Job::Batch(channels) => Some(channels.clone()),
+            _ => None,
+        })
+        .collect();
+    batches.sort();
+    batches
+}
+
+/// Channels with the same inserts share batches of up to 8 signals, whatever
+/// stands between them. More workers get smaller ones for the end of the
+/// layer. The work stays the same, and the costs follow the tasks.
+#[test]
+fn channels_with_the_same_inserts_share_batches() {
+    let (show, _) = chain_show();
+    let config = plan_config(8, 2);
+    let free = CostModel::free(config.rate, config.block);
+    let alone = Layout::new(&show, config, crate::FxKinds::ALL);
     let ops = |layout: &Layout| -> u32 {
         (layout.costs()[0].iter().flat_map(|task| &task.ops))
             .map(|op| op.count)
             .sum()
     };
-    assert_eq!(ops(&batched), ops(&layout()), "the same work");
-    assert_eq!(batched.layers[0].len(), batched.costs()[0].len());
-    assert!(shared(&layout().batched(2)).is_empty());
+    let mono = [vec![0, 1, 2, 3], vec![4, 6, 7, 8]];
+    let stereo = vec![11, 12, 13];
+    for (workers, expected) in [
+        (1, vec![mono.concat(), stereo.clone()]),
+        (2, [&mono[..], &[stereo]].concat()),
+    ] {
+        let mut layout = Layout::new(&show, config, crate::FxKinds::ALL);
+        admit(&show, &mut layout, &free, workers, WorkerChoice::All);
+        assert_eq!(batches(&layout), expected, "{workers} workers");
+        // Two mono channels are too few for a batch.
+        let mut rest: Vec<usize> = (layout.layers[0].iter())
+            .filter_map(|job| match job {
+                Job::Channels(channels) => Some(channels.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        rest.sort_unstable();
+        assert_eq!(rest, [5, 9, 10]);
+        assert_eq!(ops(&layout), ops(&alone), "the same work");
+        let tasks = |layout: &Layout| layout.costs().iter().map(Vec::len).collect::<Vec<_>>();
+        let jobs: Vec<usize> = layout.layers.iter().map(Vec::len).collect();
+        assert_eq!(tasks(&layout)[..jobs.len()], jobs);
+    }
 }
 
-/// A batch changes neither the audio nor the meters: the plan of one worker
-/// gives those of a plan with no batch, while parameters and bypasses move,
-/// an instance has a key, a cue bus plays a key, and a new plan takes over.
+/// A batch never decides admission: near the budget the show keeps its
+/// worker count and its bound, and its channels run alone.
+#[test]
+fn batches_go_where_the_budget_has_no_room_for_them() {
+    let (show, _) = chain_show();
+    let config = plan_config(8, 2);
+    let budget = config.period().as_nanos() * u128::from(BudgetPercent::DEFAULT.get()) / 100;
+    let budget = u64::try_from(budget).expect("a block period");
+    let layout = || Layout::new(&show, config, crate::FxKinds::ALL);
+    // Only strips have a price. Then 6 workers run the first layer in the
+    // time of 3 channels, and in that of 4 with batches.
+    let strips = |ns: u64| {
+        let ops = (layout().costs().iter().flatten())
+            .flat_map(|task| task.ops.iter())
+            .map(|count| match count.op {
+                Op::Strip(_) => (count.op, ns),
+                op => (op, 0),
+            })
+            .collect();
+        CostModel::measured(config.rate, config.block, ops, vec![0; 6])
+    };
+    let mut seen = [false; 2];
+    for ns in (budget / 10..budget / 3).step_by(1_000) {
+        let model = strips(ns);
+        let policy = Policy {
+            pool: NonZeroU16::new(6).expect("six workers"),
+            workers: WorkerChoice::All,
+            budget: BudgetPercent::DEFAULT,
+        };
+        let mut alone = layout();
+        let expected = admit_layout(&show, &mut alone, &model, config.io, policy, true, None);
+        let mut batched = layout();
+        let admitted = admit_batched(&show, &mut batched, &model, config.io, policy, true, None);
+        assert_eq!(admitted, expected, "a batch changes admission at {ns} ns");
+        if admitted.is_ok() {
+            let has_batches = !batches(&batched).is_empty();
+            seen[usize::from(has_batches)] = true;
+            // The layout that runs fits the budget by itself.
+            admit_layout(&show, &mut batched, &model, config.io, policy, true, None)
+                .expect("the layout that runs fits");
+        } else {
+            assert!(batches(&batched).is_empty());
+        }
+    }
+    assert_eq!(seen, [true; 2], "both sides of the limit");
+}
+
+/// A batch changes neither the audio nor the meters: plans with batches give
+/// those of a plan with none, for any worker count, while parameters and
+/// bypasses move, an instance has a key, a cue bus plays a key, and a new
+/// plan takes over.
 #[test]
 fn a_batch_has_the_audio_and_meters_of_channels_alone() {
     let (mut show, fx) = chain_show();
@@ -688,14 +788,18 @@ fn a_batch_has_the_audio_and_meters_of_channels_alone() {
         .push(OutputPatch::new(OutputSource::Cue(CueId::A), IoChannel(2)));
     let config = plan_config(8, 4);
     let every: Vec<FxId> = fx.iter().flatten().copied().collect();
-    let render = |workers: usize| {
-        let mut rig = Rig::new(compile(1, &show, config, workers, None), 1);
+    let render = |workers: Option<u16>| {
+        let compile = |id: u64, previous: Option<&Plan>| match workers {
+            Some(workers) => compile_batched(id, &show, config, workers, previous),
+            None => compile(id, &show, config, 1, previous),
+        };
+        let mut rig = Rig::new(compile(1, None), workers.unwrap_or(1));
         let mut state = 0x2545_F491_u32;
         let mut blocks = Vec::new();
         let mut meters = Vec::new();
         for block in 0..400_u16 {
             if block == 250 {
-                rig.switch(compile(2, &show, config, workers, Some(&rig.plan)));
+                rig.switch(compile(2, Some(&rig.plan)));
             }
             let [_, gate, eq, _] = fx[usize::from(block / 7) % fx.len()];
             let number = |value: u16| ParamValue::Number(f32::from(value));
@@ -735,11 +839,13 @@ fn a_batch_has_the_audio_and_meters_of_channels_alone() {
         }
         (bits(&blocks), meters)
     };
-    let (batched, batched_meters) = render(1);
-    let (alone, alone_meters) = render(2);
-    assert!(batched.iter().any(|&b| f32::from_bits(b) != 0.0));
-    assert!(batched == alone, "a batch changes the audio");
-    assert_eq!(batched_meters, alone_meters);
+    let (alone, alone_meters) = render(None);
+    assert!(alone.iter().any(|&b| f32::from_bits(b) != 0.0));
+    for workers in [1, 2, 3, 4, 6] {
+        let (batched, batched_meters) = render(Some(workers));
+        assert!(batched == alone, "{workers} workers: another audio");
+        assert_eq!(batched_meters, alone_meters, "{workers} workers");
+    }
 }
 
 /// A mixer-shaped show gives bit-identical output for 1, 2 and 8 workers.

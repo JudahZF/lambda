@@ -732,10 +732,9 @@ impl Plan {
     /// every buffer and every FX instance (`Fx::new` with the show's
     /// parameter values and bypass).
     ///
-    /// `workers` is the admitted worker count (at least 1): one worker runs
-    /// channels with the same inserts in batches ([`Layout::batched`]).
-    /// `previous` is the plan that the lead will run just before this one
-    /// (the last plan sent, not yet installed). The compiler builds the carry-over map against
+    /// `workers` is the admitted worker count (at least 1). `previous` is the
+    /// plan that the lead will run just before this one (the last plan sent,
+    /// not yet installed). The compiler builds the carry-over map against
     /// it: an FX instance carries over if its ID, kind and width are
     /// unchanged (also after `MoveFx`); strip state carries over by strip
     /// ID and width; send and compensation state by (sending strip, its
@@ -763,7 +762,6 @@ impl Plan {
         previous: Option<&Plan>,
         racks: Option<&mut dyn RackHost>,
     ) -> Self {
-        let layout = layout.batched(workers);
         let config = *layout.config();
         let rate = config.rate;
         let frames = config.block.frames();
