@@ -291,6 +291,43 @@ pub(crate) fn run_series<const N: usize>(
     }
 }
 
+/// [`run_series`] of `sections` whose coefficients move: `design(k, frame)`
+/// gives the coefficients of section `k` from that frame of the block on, or
+/// `None` where they stay.
+pub(crate) fn run_series_moving<const N: usize>(
+    sections: &mut [SeriesSection],
+    channels: &mut [&mut [f32]],
+    stage: impl Fn(f64, f64, f64) -> f64,
+    design: impl Fn(usize, usize) -> Option<Coefficients>,
+) {
+    let count = sections.len().min(N);
+    let frames = channels.iter().map(|channel| channel.len()).min();
+    let frames = frames.unwrap_or(0);
+    // The sections that run in `step`, each with its frame.
+    let running = |step: usize| {
+        let first = (step + 1).saturating_sub(frames).div_ceil(SKEW);
+        (first..count.min(step / SKEW + 1)).map(move |k| (k, step - SKEW * k))
+    };
+    match channels {
+        [left, right] => series_lanes::<N, 2>(sections, [left, right], stage, |step, lanes| {
+            for (k, frame) in running(step) {
+                if let Some(coefficients) = design(k, frame) {
+                    lanes.set_coefficients::<2>(k, 0, coefficients);
+                    lanes.set_coefficients::<2>(k, 1, coefficients);
+                }
+            }
+        }),
+        [mono, ..] => series_lanes::<N, 1>(sections, [mono], stage, |step, lanes| {
+            for (k, frame) in running(step) {
+                if let Some(coefficients) = design(k, frame) {
+                    lanes.set_coefficients::<1>(k, 0, coefficients);
+                }
+            }
+        }),
+        [] => {}
+    }
+}
+
 /// A coefficient change of one section of [`series_lanes`]: the section
 /// has `coefficients` from frame `frame` of its block on.
 #[derive(Clone, Copy, Debug)]
