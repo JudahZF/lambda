@@ -1291,8 +1291,8 @@ impl Source {
         } else if self.private && !moved && shares && self.same >= capacity {
             self.private = false;
         }
-        if moved {
-            // The samples before are those of the old tap.
+        if moved || !shares {
+            // The delay holds samples of the old tap, or of a crossfade.
             self.same = 0;
         }
     }
@@ -2150,19 +2150,18 @@ impl Compensation {
         self.stages.iter().map(AlignmentDelay::settled).sum()
     }
 
-    /// True if at most the last stage in use is in a crossfade, or due for
-    /// one: then the delay plays one crossfade between two taps of its
-    /// input ([`Compensation::process_taps`]).
+    /// True if the delay plays one crossfade, or none, between two taps of
+    /// its input ([`Compensation::process_taps`]). A chain of more stages
+    /// does so only while it is settled: a stage holds the crossfades of the
+    /// stages before it, which a tap of the input does not.
     fn plays_one_fade(&self) -> bool {
-        let mut stages = self.stages.iter().skip_while(|s| s.settled().is_some());
-        stages.next();
-        stages.all(|stage| stage.settled() == Some(0))
+        self.stages.len() == 1 || self.settled().is_some()
     }
 
     /// Fills the stages as if [`Compensation::process`] had taken the
     /// frames before of a signal. `read` is that of
-    /// [`AlignmentDelay::preload`]. Only the last stage in use may be in a
-    /// crossfade: a stage after it takes the samples of the old tap.
+    /// [`AlignmentDelay::preload`]. No stage but the last may be in a
+    /// crossfade.
     fn preload(&mut self, mut read: impl FnMut(usize, &mut [f32])) {
         let mut before = 0;
         for stage in &mut self.stages {
@@ -2500,6 +2499,10 @@ mod tests {
                         let longest = [20, 480][below(2) as usize];
                         plan.delay = base + 1 + below(longest);
                         plan.pre_delay = plan.delay + below(base + 481 - plan.delay);
+                        if below(3) < stages {
+                            // The first of two stages moves too.
+                            plan.delay = 1 + below(480);
+                        }
                         plan.pre_insert ^= below(4) == 0;
                         for source in &mut sources {
                             source.set_plan(&plan);
