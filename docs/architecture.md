@@ -680,7 +680,10 @@ call. They match Tunnel `docs/architecture.md` section 10.
   pool with more workers than free cores does not stall for a whole time
   slice. A block waits for its tasks and not for its helpers: a helper that
   wakes late leaves its tasks to the others, and cannot enter a block that has
-  ended. Between blocks, workers sleep until the lead wakes them.
+  ended. Between blocks, helpers sleep. Each one wakes itself shortly before
+  the block that it expects from the period of the last ones, and waits awake
+  for a bounded time (`EARLY`); if no block comes, it sleeps until the lead
+  wakes it. So a wrong guess costs a wake, never a block.
 - After each layer, the thread that finishes its last task runs
   `Program::layer_done` once, but for the last layer the lead does it, before
   it builds the output block. The hook must not block.

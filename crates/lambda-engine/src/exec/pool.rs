@@ -35,6 +35,11 @@ const SPINS_BEFORE_YIELD: u32 = 1 << 12;
 /// this bound only stops a helper from spinning when it does not.
 const WARM_WAIT: Duration = Duration::from_micros(250);
 
+/// How long before the expected time of a block a helper wakes, and how long
+/// after it the helper stays awake. It covers the timer, the exit from a
+/// shallow idle state and the jitter of the audio clock's callback.
+const EARLY: Duration = Duration::from_micros(30);
+
 /// Spins between two clock reads in a warm wait.
 const SPINS_PER_CLOCK_READ: u32 = 1 << 6;
 
@@ -71,6 +76,42 @@ pub enum StartError {
 
 /// A wait ended because the pool stops or a worker panicked.
 struct Aborted;
+
+/// When a helper expects the next block, from the times of the last ones.
+#[derive(Default)]
+struct Rhythm {
+    last: Option<Instant>,
+    /// The mean time between blocks, once two came.
+    gap: Option<Duration>,
+    /// True if the last gap was far from the mean.
+    odd: bool,
+    next: Option<Instant>,
+}
+
+impl Rhythm {
+    /// Takes the time of a block. One gap far from the mean, such as a
+    /// missed block, does not change it; a second one in a row replaces it.
+    fn beat(&mut self, now: Instant) {
+        if let Some(gap) = self.last.map(|last| now - last) {
+            self.gap = match self.gap {
+                Some(mean) if gap.abs_diff(mean) < mean / 4 => {
+                    self.odd = false;
+                    Some((mean * 7 + gap) / 8)
+                }
+                Some(mean) if !self.odd => {
+                    self.odd = true;
+                    Some(mean)
+                }
+                _ => {
+                    self.odd = false;
+                    Some(gap)
+                }
+            };
+        }
+        self.last = Some(now);
+        self.next = self.gap.map(|gap| now + gap);
+    }
+}
 
 /// [`Shared::inside`]: the block is over, and no helper can enter it.
 const CLOSED: u64 = 1 << (ACTIVE_BITS - 1);
@@ -300,20 +341,24 @@ impl<P: Program> Shared<P> {
     /// call includes this worker, and returns when the pool stops.
     fn serve(&self, hooks: &impl WorkerHooks, worker: usize) {
         let mut seen = 0;
+        let mut rhythm = Rhythm::default();
         loop {
             if self.stop.load(Acquire) {
                 return;
             }
             let call = self.call.load(Acquire);
             if call == seen {
-                if !self.wait_announced(seen) {
-                    thread::park();
-                }
+                self.wait_call(seen, &mut rhythm);
                 continue;
             }
             seen = call;
             let active = usize::from((call & ACTIVE_MASK) as u16);
-            if worker >= active || !self.enter(call >> ACTIVE_BITS) {
+            if worker >= active {
+                rhythm = Rhythm::default();
+                continue;
+            }
+            rhythm.beat(Instant::now());
+            if !self.enter(call >> ACTIVE_BITS) {
                 continue;
             }
             let mut ran = false;
@@ -340,26 +385,35 @@ impl<P: Program> Shared<P> {
             .is_ok()
     }
 
-    /// Waits awake for a new block call if the lead has announced one after
-    /// `seen`, for at most [`WARM_WAIT`]. Returns true if the call changed.
-    /// Returns false at once if no block is announced: then the helper
-    /// sleeps.
-    fn wait_announced(&self, seen: u64) -> bool {
-        if self.announced.load(Acquire) <= seen >> ACTIVE_BITS {
-            return false;
-        }
-        let start = Instant::now();
+    /// Waits for a block call after `seen`. The helper sleeps until shortly
+    /// before the block that `rhythm` expects, then waits awake, so that the
+    /// lead makes no system call to wake it. If the block does not come then,
+    /// or none is expected, the helper sleeps until the lead wakes it. A
+    /// block that the lead has announced keeps it awake for at most
+    /// [`WARM_WAIT`]. Can return early.
+    fn wait_call(&self, seen: u64, rhythm: &mut Rhythm) {
+        let now = Instant::now();
+        let until = if self.announced.load(Acquire) > seen >> ACTIVE_BITS {
+            now + WARM_WAIT
+        } else {
+            match rhythm.next {
+                Some(next) if now + EARLY < next => {
+                    return thread::park_timeout(next - (now + EARLY));
+                }
+                Some(next) if now < next + EARLY => next + EARLY,
+                _ => return thread::park(),
+            }
+        };
         let mut spins: u32 = 0;
-        loop {
-            if self.call.load(Acquire) != seen {
-                return true;
-            }
-            if self.stop.load(Relaxed) || self.panicked.load(Relaxed) {
-                return false;
-            }
+        while self.call.load(Acquire) == seen
+            && !self.stop.load(Relaxed)
+            && !self.panicked.load(Relaxed)
+        {
             spins = spins.wrapping_add(1);
-            if spins.is_multiple_of(SPINS_PER_CLOCK_READ) && start.elapsed() > WARM_WAIT {
-                return false;
+            if spins.is_multiple_of(SPINS_PER_CLOCK_READ) && Instant::now() > until {
+                // Late: sleep until the lead wakes this helper.
+                rhythm.next = None;
+                return thread::park();
             }
             if spins < SPINS_BEFORE_YIELD {
                 hint::spin_loop();
@@ -511,5 +565,26 @@ mod tests {
             .push(thread::spawn(move || shared.serve(&(), 1)));
         pool.run_block();
         assert_eq!(second.started.load(Relaxed), 2, "both workers ran a task");
+    }
+
+    /// A missed block does not move the expected time of the later ones; a
+    /// new block period does from its second block on.
+    #[test]
+    fn the_expected_block_follows_the_period_and_not_one_gap() {
+        let period = Duration::from_millis(1);
+        let mut now = Instant::now();
+        let mut rhythm = Rhythm::default();
+        rhythm.beat(now);
+        assert_eq!(rhythm.next, None, "one block has no period");
+        for gap in [1, 1, 2, 1] {
+            now += period * gap;
+            rhythm.beat(now);
+            assert_eq!(rhythm.next, Some(now + period));
+        }
+        for _ in 0..2 {
+            now += period / 2;
+            rhythm.beat(now);
+        }
+        assert_eq!(rhythm.next, Some(now + period / 2));
     }
 }

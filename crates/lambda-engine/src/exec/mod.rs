@@ -2,8 +2,8 @@
 //! fixed set of real-time worker threads (architecture section 5).
 //!
 //! - The thread that calls [`Pool::run_block`] is the lead worker (worker 0)
-//!   and runs tasks too. Helper threads sleep between blocks until the lead
-//!   wakes them.
+//!   and runs tasks too. Helper threads sleep between blocks. They wake
+//!   shortly before the block that they expect, or when the lead wakes them.
 //! - Workers claim the tasks of a block with one atomic counter, in run
 //!   order. A task spins until every task of the earlier layers has
 //!   finished, so it sees their results. A block waits for its tasks and not
