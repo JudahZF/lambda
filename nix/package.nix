@@ -8,6 +8,11 @@
   jack2,
   # Superposition's plug-in helpers (nix/plugin-helpers.nix), or null for no plug-ins.
   pluginHelpers ? null,
+  # Compiler flags, for example `-C target-cpu=x86-64-v3`.
+  RUSTFLAGS ? "",
+  # This package built for x86-64-v3, or null. The engine runs it in its own place on a CPU with
+  # AVX2 (apps/lambda-engine/src/cpu.rs).
+  v3 ? null,
 }:
 let
   rustPlatform = makeRustPlatform {
@@ -19,6 +24,7 @@ in
 rustPlatform.buildRustPackage {
   pname = "lambda-engine";
   inherit (manifest.workspace.package) version;
+  inherit RUSTFLAGS;
   src = lib.fileset.toSource {
     root = ../.;
     fileset = lib.fileset.unions [
@@ -51,6 +57,9 @@ rustPlatform.buildRustPackage {
   # first.
   postFixup = ''
     patchelf --add-rpath ${lib.getLib jack2}/lib $out/bin/lambda-engine
+  ''
+  + lib.optionalString (v3 != null) ''
+    install -m 0755 ${lib.getExe v3} $out/bin/lambda-engine-v3
   ''
   # The engine finds the plug-in helpers at ../libexec/lambda (lambda-host `plugins::helper_dir`).
   + lib.optionalString (pluginHelpers != null) ''
