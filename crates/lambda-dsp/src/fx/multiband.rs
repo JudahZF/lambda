@@ -1,12 +1,12 @@
 //! The dynamic EQ and multiband compressor kernels. See `spec/dsp/multiband.md`.
 
 use std::f64::consts::SQRT_2;
+use std::ops::Range;
 
-use super::Memo;
-use super::dynamics::{CurveMode, GainComputer, KeyFrame, LEVEL_FLOOR, time_step, write_listen};
+use super::dynamics::{CHUNK, CurveMode, GainComputer, KeyFrame, PeakDetector, ramp, write_listen};
 use super::eq::{Coefficients, Design, Shape, flush_state, tangent};
 use crate::curve::{Band as ResponseBand, Biquad, Response};
-use crate::math::{fast_db_to_gain, fast_gain_to_db};
+use crate::math::{fast_db_to_gain, fast_level_db, fast_level_db_lanes, largest};
 use crate::{
     Kernel, KernelConfig, MeterDesc, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother,
     db_to_gain, flush_subnormal, gain_to_db,
@@ -24,10 +24,6 @@ const MULTIBAND_BAND_PARAMS: usize = 6;
 /// The frames of the dynamic EQ control grid: a band redesigns its EQ
 /// filter on frames `0, 8, 16, …` after `new` or `reset`, at most.
 const EQ_CONTROL_FRAMES: u8 = 8;
-
-/// The frames whose crossover bands [`Multiband`] computes ahead at a
-/// time.
-const CHUNK_FRAMES: usize = 64;
 
 /// Splits a band ID `band * 16 + n` into a band index and `n`.
 fn band_id(id: ParamId) -> Option<(usize, u16)> {
@@ -93,123 +89,30 @@ impl<const N: usize> Default for LaneStates<N> {
 }
 
 impl<const N: usize> LaneStates<N> {
-    #[inline]
+    ///
+    /// A call per frame would keep the states in memory, so the tick is always
+    /// part of its loop.
+    #[allow(clippy::inline_always, reason = "the states stay in registers")]
+    #[inline(always)]
     fn tick(&mut self, input: [f64; N], c: &LaneCoefficients<N>) -> [f64; N] {
-        std::array::from_fn(|lane| {
-            let (ic1, ic2) = (self.ic1[lane], self.ic2[lane]);
-            let v3 = input[lane] - ic2;
-            let v1 = c.a1[lane] * ic1 + c.a2[lane] * v3;
-            let v2 = ic2 + c.a2[lane] * ic1 + c.a3[lane] * v3;
-            self.ic1[lane] = flush_state(2.0 * v1 - ic1);
-            self.ic2[lane] = flush_state(2.0 * v2 - ic2);
-            c.mix[0][lane] * input[lane] + c.mix[1][lane] * v1 + c.mix[2][lane] * v2
-        })
-    }
-}
-
-/// `N` independent decoupled peak detectors. A tick is
-/// [`PeakDetector::tick`] on each lane, with the same operations in the
-/// same order, so the lanes run as vectors.
-#[derive(Clone, Copy, Debug)]
-struct Detectors<const N: usize> {
-    rate: SampleRate,
-    /// The `f32` attack and release steps, widened as the tick widens them.
-    attack_step: [f64; N],
-    release_step: [f64; N],
-    peak: [f64; N],
-    envelope: [f64; N],
-}
-
-impl<const N: usize> Detectors<N> {
-    /// Detectors with the attack and the release of each lane, in ms.
-    fn new(rate: SampleRate, attack_ms: [f32; N], release_ms: [f32; N]) -> Self {
-        let step = |milliseconds| f64::from(time_step(milliseconds, rate));
-        Self {
-            rate,
-            attack_step: attack_ms.map(step),
-            release_step: release_ms.map(step),
-            peak: [0.0; N],
-            envelope: [0.0; N],
+        let (ic1, ic2) = (self.ic1, self.ic2);
+        let [mut v1, mut v2, mut output] = [[0.0; N]; 3];
+        for lane in 0..N {
+            let v3 = input[lane] - ic2[lane];
+            v1[lane] = c.a1[lane] * ic1[lane] + c.a2[lane] * v3;
+            v2[lane] = ic2[lane] + c.a2[lane] * ic1[lane] + c.a3[lane] * v3;
         }
+        for lane in 0..N {
+            self.ic1[lane] = flush_state(2.0 * v1[lane] - ic1[lane]);
+            self.ic2[lane] = flush_state(2.0 * v2[lane] - ic2[lane]);
+        }
+        for lane in 0..N {
+            output[lane] = c.mix[0][lane] * input[lane]
+                + c.mix[1][lane] * v1[lane]
+                + c.mix[2][lane] * v2[lane];
+        }
+        output
     }
-
-    fn set_attack(&mut self, lane: usize, milliseconds: f32) {
-        self.attack_step[lane] = f64::from(time_step(milliseconds, self.rate));
-    }
-
-    fn set_release(&mut self, lane: usize, milliseconds: f32) {
-        self.release_step[lane] = f64::from(time_step(milliseconds, self.rate));
-    }
-
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "the envelope is a bounded dB control value"
-    )]
-    #[inline]
-    fn tick(&mut self, targets: [f32; N], ceilings: [f64; N]) -> [f32; N] {
-        let flush = |value: f64| {
-            if value.abs() < f64::from(LEVEL_FLOOR) {
-                0.0
-            } else {
-                value
-            }
-        };
-        std::array::from_fn(|lane| {
-            let target = f64::from(targets[lane]);
-            let peak = self.peak[lane];
-            let peak = (peak + self.release_step[lane] * (target - peak)).max(target);
-            let envelope = self.envelope[lane];
-            let envelope = envelope + self.attack_step[lane] * (peak - envelope);
-            self.peak[lane] = flush(peak.min(ceilings[lane]));
-            self.envelope[lane] = flush(envelope.min(ceilings[lane]));
-            self.envelope[lane] as f32
-        })
-    }
-
-    fn reset(&mut self) {
-        self.peak = [0.0; N];
-        self.envelope = [0.0; N];
-    }
-}
-
-/// The coefficients of `fast_log2` in `math.rs`.
-const LOG2: [f32; 5] = [
-    1.441_917,
-    -0.709_096_46,
-    0.415_606_1,
-    -0.193_575_74,
-    0.045_149_06,
-];
-/// `DB_PER_OCTAVE` of `math.rs`.
-const DB_PER_OCTAVE: f32 = 6.020_6;
-
-/// [`fast_gain_to_db`] of each lane. When every magnitude is normal and
-/// finite, the common case of `fast_log2`, the lanes take that case's
-/// operations without a branch, so they run as vectors. Else each lane
-/// calls [`fast_gain_to_db`].
-#[allow(
-    clippy::cast_possible_wrap,
-    clippy::cast_precision_loss,
-    reason = "the operations of fast_log2 on a normal magnitude"
-)]
-fn gain_to_db_lanes<const N: usize>(gains: [f32; N]) -> [f32; N] {
-    let magnitudes = gains.map(f32::abs);
-    if !magnitudes
-        .iter()
-        .all(|x| (f32::MIN_POSITIVE..f32::INFINITY).contains(x))
-    {
-        return gains.map(fast_gain_to_db);
-    }
-    let [d1, d2, d3, d4, d5] = LOG2;
-    magnitudes.map(|x| {
-        let bits = x.to_bits();
-        let exponent = (bits >> 23) as i32 - 127;
-        let t = f32::from_bits((bits & 0x007F_FFFF) | 0x3F80_0000) - 1.0;
-        let p = t * (d1 + t * (d2 + t * (d3 + t * (d4 + t * d5))));
-        // `fast_log2` adds an offset of 0 to the exponent here. An integer
-        // in f32 is never -0, so that sum has the bits of the integer.
-        DB_PER_OCTAVE * (exponent as f32 + p)
-    })
 }
 
 /// One dynamic EQ band: a static EQ band whose gain also follows a detector.
@@ -443,15 +346,15 @@ impl DynamicBand {
 /// signed range.
 ///
 /// The detector paths of the four bands read the same input and nothing of
-/// each other, so their key filters and detectors run as the lanes of one
-/// filter and one detector, band `n` in lane `n - 1`.
+/// each other, so their key filters run as the lanes of one filter, band `n` in
+/// lane `n - 1`, and their detectors in one loop.
 #[derive(Debug)]
 pub struct DynamicEq {
     bands: [DynamicBand; BANDS],
     key: LaneCoefficients<BANDS>,
     /// The key filter states of each key channel.
     key_states: [LaneStates<BANDS>; 2],
-    detectors: Detectors<BANDS>,
+    detectors: [PeakDetector; BANDS],
     /// The frame of the EQ control grid, the same for every band: 0 on a
     /// grid frame.
     control_phase: u8,
@@ -498,11 +401,10 @@ impl Kernel for DynamicEq {
             key: LaneCoefficients::new(bands.each_ref().map(|band| band.key)),
             bands,
             key_states: [LaneStates::default(); 2],
-            detectors: Detectors::new(
-                config.rate(),
-                std::array::from_fn(|index| params(index)[8].default),
-                std::array::from_fn(|index| params(index)[9].default),
-            ),
+            detectors: std::array::from_fn(|index| {
+                let params = params(index);
+                PeakDetector::new(config.rate(), params[8].default, params[9].default)
+            }),
             control_phase: 0,
             reduction: 0.0,
         }
@@ -510,8 +412,8 @@ impl Kernel for DynamicEq {
 
     fn set_param(&mut self, id: ParamId, value: f32) {
         match band_id(id) {
-            Some((index, 9)) => self.detectors.set_attack(index, value),
-            Some((index, 10)) => self.detectors.set_release(index, value),
+            Some((index, 9)) => self.detectors[index].set_attack(value),
+            Some((index, 10)) => self.detectors[index].set_release(value),
             Some((index, local)) => self.bands[index].set_param(local, value),
             None => {}
         }
@@ -572,8 +474,8 @@ impl Kernel for DynamicEq {
                     }
                 }
                 let depths = controls.map(|[.., range]| range.abs());
-                let levels = gain_to_db_lanes(peaks.map(|peak| peak.max(LEVEL_FLOOR)));
-                let targets = std::array::from_fn(|lane| {
+                let levels = fast_level_db_lanes(peaks);
+                let amounts: [f32; BANDS] = std::array::from_fn(|lane| {
                     let [_, _, threshold, ratio, _] = controls[lane];
                     let curve = GainComputer {
                         threshold,
@@ -581,9 +483,9 @@ impl Kernel for DynamicEq {
                         knee: 0.0,
                         mode: CurveMode::Compress,
                     };
-                    curve.reduction_db(levels[lane]).min(depths[lane])
+                    let target = curve.reduction_db(levels[lane]).min(depths[lane]);
+                    self.detectors[lane].tick(target, f64::from(depths[lane]))
                 });
-                let amounts = self.detectors.tick(targets, depths.map(f64::from));
                 for (lane, band) in self.bands.iter_mut().enumerate() {
                     let [gain, weight, .., range] = controls[lane];
                     let dynamic = if range < 0.0 {
@@ -635,7 +537,9 @@ impl Kernel for DynamicEq {
         }
         self.key = LaneCoefficients::new(self.bands.each_ref().map(|band| band.key));
         self.key_states = [LaneStates::default(); 2];
-        self.detectors.reset();
+        for detector in &mut self.detectors {
+            detector.reset();
+        }
         self.control_phase = 0;
         self.reduction = 0.0;
     }
@@ -760,7 +664,7 @@ impl ChannelSplit {
     }
 }
 
-/// The controls of one multiband band. Its detector is a lane of
+/// The controls of one multiband band. Its detector is in
 /// [`Multiband::detectors`].
 #[derive(Debug)]
 struct CompressorBand {
@@ -770,9 +674,6 @@ struct CompressorBand {
     bypass: Smoother,
     /// The gain change of the last frame, `-(1 - beta) * B`, in dB.
     change_db: f32,
-    /// `fast_db_to_gain` of the wet band level: it holds while the
-    /// reduction and the band gain hold.
-    wet_gain: Memo,
 }
 
 impl CompressorBand {
@@ -783,7 +684,6 @@ impl CompressorBand {
             gain: Smoother::new(params[4].default, rate, PARAM_RAMP_MS),
             bypass: Smoother::new(params[5].default, rate, PARAM_RAMP_MS),
             change_db: 0.0,
-            wet_gain: Memo::new(0.0, fast_db_to_gain),
         }
     }
 
@@ -806,24 +706,56 @@ impl CompressorBand {
         ]
     }
 
-    /// The threshold, ratio, band gain and bypass weight (clamped) of the
-    /// frame.
-    fn controls(&self) -> [f32; 4] {
-        [
-            self.threshold.value(),
-            self.ratio.value(),
-            self.gain.value(),
-            self.bypass.value().clamp(0.0, 1.0),
-        ]
+    /// The reduction that the curve asks for at each magnitude of `levels`, in
+    /// dB, with the knee of each frame, or one knee while it is settled.
+    fn targets(
+        &mut self,
+        levels: &[f32],
+        knee: &[f32; CHUNK],
+        settled_knee: Option<f32>,
+        targets: &mut [f32; CHUNK],
+    ) {
+        for (target, level) in targets.iter_mut().zip(levels) {
+            *target = fast_level_db(*level);
+        }
+        let computer = |threshold, ratio, knee| GainComputer {
+            threshold,
+            ratio,
+            knee,
+            mode: CurveMode::Compress,
+        };
+        let targets = &mut targets[..levels.len()];
+        if let Some(knee) = settled_knee
+            && self.threshold.is_settled()
+            && self.ratio.is_settled()
+        {
+            let computer = computer(self.threshold.value(), self.ratio.value(), knee);
+            for target in targets {
+                *target = computer.reduction_db(*target);
+            }
+        } else {
+            for (target, knee) in targets.iter_mut().zip(knee) {
+                let computer = computer(self.threshold.tick(), self.ratio.tick(), *knee);
+                *target = computer.reduction_db(*target);
+            }
+        }
     }
 
-    /// Returns the linear band gain and the reduction for the meter.
-    fn gain(&mut self, reduction: f32, controls: [f32; 4]) -> (f32, f32) {
-        let [_, _, gain, bypass] = controls;
-        let meter = (1.0 - bypass) * reduction;
-        self.change_db = 0.0 - meter;
-        let wet = self.wet_gain.get(gain - reduction, fast_db_to_gain);
-        (bypass + (1.0 - bypass) * wet, meter)
+    /// The linear band gain of each frame, to `gains`. Turns the reductions
+    /// into those of the meter: the part that the bypass leaves.
+    fn gains(&mut self, reductions: &mut [f32], gains: &mut [f32; CHUNK]) {
+        let [mut gain, mut bypass] = [[0.0_f32; CHUNK]; 2];
+        ramp(&mut self.gain, &mut gain[..reductions.len()]);
+        ramp(&mut self.bypass, &mut bypass[..reductions.len()]);
+        for (frame, reduction) in reductions.iter_mut().enumerate() {
+            let bypass = bypass[frame].clamp(0.0, 1.0);
+            let wet = fast_db_to_gain(gain[frame] - *reduction);
+            gains[frame] = bypass + (1.0 - bypass) * wet;
+            *reduction *= 1.0 - bypass;
+        }
+        if let Some(meter) = reductions.last() {
+            self.change_db = 0.0 - meter;
+        }
     }
 
     /// The settled static law of the band, for a knee of `knee` dB.
@@ -849,8 +781,8 @@ impl CompressorBand {
 }
 
 /// The linear gain of a multiband band: the band gain less the reduction,
-/// mixed with unity by the bypass weight. [`CompressorBand::gain`] has the
-/// same law with a cached `fast_db_to_gain`.
+/// mixed with unity by the bypass weight. [`CompressorBand::gains`] has the
+/// same law with `fast_db_to_gain`.
 fn band_gain(gain_db: f32, reduction_db: f32, bypass: f32) -> f32 {
     let wet = db_to_gain(gain_db - reduction_db);
     bypass + (1.0 - bypass) * wet
@@ -886,8 +818,7 @@ impl MultibandCurve {
 /// A four-band compressor on three Linkwitz-Riley crossovers. The bands sum
 /// to an all-pass, so unity bands give a flat magnitude. With an external
 /// key, a second split tree divides the key for the band detectors. The
-/// four band detectors are independent, so they run as the lanes of one
-/// detector, band `n` in lane `n - 1`.
+/// four band detectors are independent, so they run in one loop.
 #[derive(Debug)]
 pub struct Multiband {
     rate_hz: f64,
@@ -899,11 +830,8 @@ pub struct Multiband {
     /// The split trees of the key channels. They run only with a key.
     key_channels: [ChannelSplit; 2],
     bands: [CompressorBand; BANDS],
-    detectors: Detectors<BANDS>,
+    detectors: [PeakDetector; BANDS],
     reduction: f32,
-    /// `fast_db_to_gain` of the output trim: it holds while the trim is
-    /// settled.
-    output_gain: Memo,
 }
 
 impl Multiband {
@@ -924,41 +852,44 @@ impl Multiband {
         );
     }
 
-    /// True when no smoother moves. Every frame then reads the same
-    /// controls and splits.
-    fn is_settled(&self) -> bool {
-        self.crossovers
-            .iter()
-            .chain([&self.knee, &self.output])
-            .chain(
-                self.bands
-                    .iter()
-                    .flat_map(|band| [&band.threshold, &band.ratio, &band.gain, &band.bypass]),
-            )
-            .all(Smoother::is_settled)
-    }
-
-    /// Advances every ramp by one frame and designs the splits again if a
-    /// crossover moved. Returns the knee and the linear output gain.
-    fn advance(&mut self) -> (f32, f64) {
-        let moving = self
-            .crossovers
-            .iter()
-            .any(|crossover| !crossover.is_settled());
-        for crossover in &mut self.crossovers {
-            crossover.tick();
+    /// Runs the split trees of the audio and of the key over the frames
+    /// `range`. Settled crossovers run each tree skewed.
+    fn split(
+        &mut self,
+        channels: &[&mut [f32]],
+        key: Option<&[&[f32]]>,
+        range: Range<usize>,
+        split: &mut [[[f64; BANDS]; CHUNK]; 2],
+        key_split: &mut [[[f64; BANDS]; CHUNK]; 2],
+    ) {
+        let key = key.unwrap_or_default();
+        if self.crossovers.iter().all(Smoother::is_settled) {
+            let trees = split.iter_mut().zip(&mut self.channels);
+            for ((bands, tree), samples) in trees.zip(channels) {
+                tree.bands_skewed(&samples[range.clone()], &self.splits, bands);
+            }
+            let trees = key_split.iter_mut().zip(&mut self.key_channels);
+            for ((bands, tree), samples) in trees.zip(key) {
+                tree.bands_skewed(&samples[range.clone()], &self.splits, bands);
+            }
+            return;
         }
-        if moving {
-            self.update_splits();
-        }
-        for band in &mut self.bands {
-            for smoother in band.smoothers() {
-                smoother.tick();
+        for (offset, frame) in range.enumerate() {
+            if !self.crossovers.iter().all(Smoother::is_settled) {
+                for crossover in &mut self.crossovers {
+                    crossover.tick();
+                }
+                self.update_splits();
+            }
+            let trees = split.iter_mut().zip(&mut self.channels);
+            for ((bands, tree), samples) in trees.zip(channels) {
+                bands[offset] = tree.bands(f64::from(samples[frame]), &self.splits);
+            }
+            let trees = key_split.iter_mut().zip(&mut self.key_channels);
+            for ((bands, tree), samples) in trees.zip(key) {
+                bands[offset] = tree.bands(f64::from(samples[frame]), &self.splits);
             }
         }
-        let knee = self.knee.tick();
-        let output = self.output_gain.get(self.output.tick(), fast_db_to_gain);
-        (knee, f64::from(output))
     }
 }
 
@@ -989,13 +920,11 @@ impl Kernel for Multiband {
             channels: [ChannelSplit::default(); 2],
             key_channels: [ChannelSplit::default(); 2],
             bands: std::array::from_fn(|index| CompressorBand::new(rate, band_params(index))),
-            detectors: Detectors::new(
-                rate,
-                std::array::from_fn(|index| band_params(index)[2].default),
-                std::array::from_fn(|index| band_params(index)[3].default),
-            ),
+            detectors: std::array::from_fn(|index| {
+                let params = band_params(index);
+                PeakDetector::new(rate, params[2].default, params[3].default)
+            }),
             reduction: 0.0,
-            output_gain: Memo::new(params[4].default, fast_db_to_gain),
         }
     }
 
@@ -1005,8 +934,8 @@ impl Kernel for Multiband {
             4 => self.knee.set_target(value),
             5 => self.output.set_target(value),
             _ => match band_id(id) {
-                Some((index, 3)) => self.detectors.set_attack(index, value),
-                Some((index, 4)) => self.detectors.set_release(index, value),
+                Some((index, 3)) => self.detectors[index].set_attack(value),
+                Some((index, 4)) => self.detectors[index].set_release(value),
                 Some((index, local)) => self.bands[index].set_param(local, value),
                 None => {}
             },
@@ -1020,6 +949,10 @@ impl Kernel for Multiband {
     /// The band detectors read the bands of the key, from the key split
     /// trees, in place of the bands of the input. The listen output is the
     /// key before the split.
+    ///
+    /// Each chunk runs in stages: the split trees, the level and the target
+    /// of each band, the detectors, the band gains and the sum. Only the
+    /// trees and the detectors are serial.
     #[allow(
         clippy::cast_possible_truncation,
         reason = "audio is f32; recursive state stays f64"
@@ -1031,106 +964,76 @@ impl Kernel for Multiband {
         mut listen: Option<&mut [&mut [f32]]>,
     ) {
         self.reduction = 0.0;
-        let mut signals = [[0.0_f64; BANDS]; 2];
-        let mut key_signals = [[0.0_f64; BANDS]; 2];
-        let width = channels.len();
-        // Settled crossovers keep the splits for the block: the trees then
-        // run ahead over each chunk, skewed.
-        let skewed = self.crossovers.iter().all(Smoother::is_settled);
-        let mut split = [[[0.0_f64; BANDS]; CHUNK_FRAMES]; 2];
-        let mut key_split = [[[0.0_f64; BANDS]; CHUNK_FRAMES]; 2];
-        let mut settled = self.is_settled();
-        let mut knee = self.knee.value();
-        let mut output = f64::from(self.output_gain.get(self.output.value(), fast_db_to_gain));
-        let mut controls = self.bands.each_ref().map(CompressorBand::controls);
-        for frame in 0..channels[0].len() {
-            let offset = frame % CHUNK_FRAMES;
-            if skewed && offset == 0 {
-                let frames = frame..channels[0].len().min(frame + CHUNK_FRAMES);
-                for ((bands, state), samples) in split
-                    .iter_mut()
-                    .zip(&mut self.channels)
-                    .zip(channels.iter())
-                {
-                    state.bands_skewed(&samples[frames.clone()], &self.splits, bands);
-                }
-                for ((bands, state), samples) in key_split
-                    .iter_mut()
-                    .zip(&mut self.key_channels)
-                    .zip(key.unwrap_or_default())
-                {
-                    state.bands_skewed(&samples[frames.clone()], &self.splits, bands);
+        let frames = channels[0].len();
+        let mut split = [[[0.0_f64; BANDS]; CHUNK]; 2];
+        let mut key_split = [[[0.0_f64; BANDS]; CHUNK]; 2];
+        for start in (0..frames).step_by(CHUNK) {
+            let len = CHUNK.min(frames - start);
+            if listen.is_some() {
+                for frame in start..start + len {
+                    let input = KeyFrame::read(channels, key, frame);
+                    write_listen(&mut listen, frame, input.samples());
                 }
             }
-            if !settled {
-                (knee, output) = self.advance();
-                controls = self.bands.each_ref().map(CompressorBand::controls);
-                settled = self.is_settled();
-            }
-            for (((bands, state), samples), split) in signals
-                .iter_mut()
-                .zip(&mut self.channels)
-                .zip(channels.iter())
-                .zip(&split)
-            {
-                *bands = if skewed {
-                    split[offset]
-                } else {
-                    state.bands(f64::from(samples[frame]), &self.splits)
-                };
-            }
-            let input = KeyFrame::read(channels, key, frame);
-            write_listen(&mut listen, frame, input.samples());
-            let detected = if key.is_some() {
-                for (((bands, state), sample), split) in key_signals
-                    .iter_mut()
-                    .zip(&mut self.key_channels)
-                    .zip(input.samples())
-                    .zip(&key_split)
-                {
-                    *bands = if skewed {
-                        split[offset]
-                    } else {
-                        state.bands(f64::from(*sample), &self.splits)
-                    };
-                }
-                &key_signals[..input.len]
-            } else {
-                &signals[..width]
+            self.split(
+                channels,
+                key,
+                start..start + len,
+                &mut split,
+                &mut key_split,
+            );
+            let detected = match key {
+                Some(key) => &key_split[..key.len().min(2)],
+                None => &split[..channels.len()],
             };
             // The linked level of each band, folded over the channels in
             // order.
-            let mut peaks = [0.0_f32; BANDS];
+            let mut levels = [[0.0_f32; CHUNK]; BANDS];
             for bands in detected {
-                for (peak, band) in peaks.iter_mut().zip(bands) {
-                    *peak = peak.max((*band as f32).abs());
+                for (lane, levels) in levels.iter_mut().enumerate() {
+                    for (level, bands) in levels[..len].iter_mut().zip(bands) {
+                        *level = level.max((bands[lane] as f32).abs());
+                    }
                 }
             }
-            let levels = gain_to_db_lanes(peaks.map(|peak| peak.max(LEVEL_FLOOR)));
-            let targets = std::array::from_fn(|lane| {
-                let [threshold, ratio, ..] = controls[lane];
-                let curve = GainComputer {
-                    threshold,
-                    ratio,
-                    knee,
-                    mode: CurveMode::Compress,
-                };
-                curve.reduction_db(levels[lane])
-            });
-            let reductions = self.detectors.tick(targets, [f64::INFINITY; BANDS]);
-            let mut gains = [0.0_f64; BANDS];
-            for (lane, (band, gain)) in self.bands.iter_mut().zip(&mut gains).enumerate() {
-                let (linear, meter) = band.gain(reductions[lane], controls[lane]);
-                *gain = f64::from(linear);
-                self.reduction = self.reduction.max(meter);
+            let settled_knee = self.knee.is_settled().then(|| self.knee.value());
+            let mut knee = [0.0_f32; CHUNK];
+            ramp(&mut self.knee, &mut knee[..len]);
+            let mut targets = [[0.0_f32; CHUNK]; BANDS];
+            for ((band, levels), targets) in self.bands.iter_mut().zip(&levels).zip(&mut targets) {
+                band.targets(&levels[..len], &knee, settled_knee, targets);
             }
-            for (samples, bands) in channels.iter_mut().zip(&signals) {
-                let sum: f64 = bands
-                    .iter()
-                    .zip(gains)
-                    .map(|(band, gain)| band * gain)
-                    .sum();
-                samples[frame] = flush_subnormal((sum * output) as f32);
+            // One loop for the four detectors, so their recurrences overlap.
+            let mut reductions = [[0.0_f32; CHUNK]; BANDS];
+            let mut detectors = self.detectors;
+            for frame in 0..len {
+                for (lane, detector) in detectors.iter_mut().enumerate() {
+                    reductions[lane][frame] = detector.tick(targets[lane][frame], f64::INFINITY);
+                }
+            }
+            self.detectors = detectors;
+            let mut gains = [[0.0_f32; CHUNK]; BANDS];
+            for ((band, reductions), gains) in
+                self.bands.iter_mut().zip(&mut reductions).zip(&mut gains)
+            {
+                band.gains(&mut reductions[..len], gains);
+                self.reduction = largest(self.reduction, &reductions[..len]);
+            }
+            let mut output = [0.0_f32; CHUNK];
+            ramp(&mut self.output, &mut output[..len]);
+            for output in &mut output[..len] {
+                *output = fast_db_to_gain(*output);
+            }
+            for (samples, bands) in channels.iter_mut().zip(&split) {
+                let samples = &mut samples[start..start + len];
+                for (frame, (sample, bands)) in samples.iter_mut().zip(bands).enumerate() {
+                    let sum: f64 = bands
+                        .iter()
+                        .zip(&gains)
+                        .map(|(band, gains)| band * f64::from(gains[frame]))
+                        .sum();
+                    *sample = flush_subnormal((sum * f64::from(output[frame])) as f32);
+                }
             }
         }
     }
@@ -1149,7 +1052,9 @@ impl Kernel for Multiband {
         for band in &mut self.bands {
             band.reset();
         }
-        self.detectors.reset();
+        for detector in &mut self.detectors {
+            detector.reset();
+        }
         self.reduction = 0.0;
     }
 

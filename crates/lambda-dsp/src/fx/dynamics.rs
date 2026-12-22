@@ -1,6 +1,6 @@
 //! Linked, feed-forward dynamics. The contract is `spec/dsp/dynamics.md`.
 
-use crate::math::{fast_db_to_gain, fast_gain_to_db};
+use crate::math::{fast_db_to_gain, fast_level_db, largest, level_magnitude, loudest_db};
 use crate::{
     Kernel, KernelConfig, MeterDesc, PARAM_RAMP_MS, ParamDesc, ParamId, SUBNORMAL_FLOOR,
     SampleRate, Smoother, db_to_gain, flush_subnormal, gain_to_db,
@@ -46,6 +46,15 @@ pub(crate) fn apply_reduction(channels: &mut [&mut [f32]], start: usize, reducti
     for channel in channels.iter_mut() {
         let samples = &mut channel[start..start + reduction.len()];
         for (sample, gain) in samples.iter_mut().zip(&gains) {
+            *sample = flush_subnormal(*sample * gain);
+        }
+    }
+}
+
+/// Multiplies `len` frames from `start` by one gain.
+fn apply_gain(channels: &mut [&mut [f32]], start: usize, len: usize, gain: f32) {
+    for channel in channels.iter_mut() {
+        for sample in &mut channel[start..start + len] {
             *sample = flush_subnormal(*sample * gain);
         }
     }
@@ -153,6 +162,9 @@ impl CompressorType {
 const OPTO_MIN_KNEE_DB: f32 = 12.0;
 /// The share of the release memory that holds the slow opto reduction.
 const OPTO_MEMORY_WEIGHT: f32 = 0.5;
+/// More than the logarithm of a level falls below that of a smaller level:
+/// at most 0.000 07 dB.
+const LOG_MARGIN_DB: f32 = 0.001;
 /// The time constant of the mean-square key, in ms.
 const MEAN_SQUARE_MS: f32 = 10.0;
 
@@ -168,7 +180,8 @@ impl Compressor {
     /// [`Kernel::process_keyed`]. Each chunk runs in stages: the key
     /// recurrences, the curve, the detector recurrence and the gain. Only
     /// the recurrences are serial; the other stages have no feedback, so they
-    /// can vectorize.
+    /// can vectorize. While the detector reads the plain key, the key
+    /// recurrences run beside it, in one loop.
     fn run(
         &mut self,
         channels: &mut [&mut [f32]],
@@ -177,76 +190,140 @@ impl Compressor {
     ) {
         self.reduction = 0.0;
         self.detector_db = f32::NEG_INFINITY;
-        let mean_square_key = matches!(self.kind, CompressorType::Rms | CompressorType::SlowOpto);
+        let kind = self.kind;
+        let mean_square_key = matches!(kind, CompressorType::Rms | CompressorType::SlowOpto);
         // A power in dB is half the amplitude dB of the same value; `1.0 * x` is `x`.
         let scale = if mean_square_key { 0.5 } else { 1.0 };
+        // The share of the release memory that holds the reduction.
+        let weight = if kind == CompressorType::SlowOpto {
+            OPTO_MEMORY_WEIGHT
+        } else {
+            1.0
+        };
         let frames = channels[0].len();
         for start in (0..frames).step_by(CHUNK) {
             let len = CHUNK.min(frames - start);
             // Stage 1: the key filter and the mean square, both always run.
             let mut keys = KeyChunk::read(channels, key, start, len);
-            let mean_square = self.key.filter(&mut keys, &mut self.mean_square);
-            keys.listen(&mut listen, start);
-            let mut level = if mean_square_key {
-                mean_square
-            } else {
+            let plain_key = !mean_square_key && self.key.is_off();
+            let mut level = if plain_key {
                 keys.peak()
+            } else {
+                let mean_square = self.key.filter(&mut keys, &mut self.mean_square);
+                if mean_square_key {
+                    mean_square
+                } else {
+                    keys.peak()
+                }
             };
+            keys.listen(&mut listen, start);
             // Stage 2: the level and the target of the curve, in dB.
-            let mut values = [[0.0_f32; CHUNK]; 5];
-            let smoothers = [
-                &mut self.threshold,
-                &mut self.ratio,
-                &mut self.knee,
-                &mut self.makeup,
-                &mut self.mix,
-            ];
-            for (smoother, values) in smoothers.into_iter().zip(&mut values) {
-                ramp(smoother, &mut values[..len]);
+            let loudest = scale * loudest_db(&level[..len]);
+            self.detector_db = self.detector_db.max(loudest);
+            let quiet = self.is_quiet(loudest);
+            // Below the threshold with the detector at rest, the gain is that
+            // of the makeup and the mix alone.
+            if quiet
+                && self.memory.value == 0.0
+                && self.detector.rest(0.0, f32::INFINITY) == Some(0.0)
+                && self.makeup.is_settled()
+                && self.mix.is_settled()
+            {
+                if plain_key {
+                    let mut beside = self.key.beside(&keys, &self.mean_square);
+                    beside.run();
+                    (self.key.state, self.mean_square.state) = (beside.state, beside.power);
+                }
+                let mix = self.mix.value() * 0.01;
+                if mix > 0.0 {
+                    let gain = parallel_gain(mix, fast_db_to_gain(self.makeup.value()));
+                    apply_gain(channels, start, len, gain);
+                }
+                continue;
             }
-            let [threshold, ratio, knee, makeup, mix] = &mut values;
-            for level in &mut level[..len] {
-                *level = scale * fast_gain_to_db(level.max(LEVEL_FLOOR));
-            }
-            let kind = self.kind;
             let mut target = [0.0_f32; CHUNK];
-            for i in 0..len {
-                target[i] = kind
-                    .computer(threshold[i], ratio[i], knee[i])
-                    .reduction_db(level[i]);
+            if !quiet {
+                self.targets(&mut level[..len], scale, &mut target[..len]);
             }
             // Stage 3: the detector and the release memory.
             let mut reduction = [0.0_f32; CHUNK];
-            for i in 0..len {
-                self.detector_db = self.detector_db.max(level[i]);
-                let fast = self.detector.tick(target[i], f64::INFINITY);
-                reduction[i] = match self.kind {
-                    CompressorType::Peak | CompressorType::Rms => {
-                        self.memory.follow(fast);
-                        fast
-                    }
-                    CompressorType::SlowOpto => {
-                        fast.max(OPTO_MEMORY_WEIGHT * self.memory.tick(target[i]))
-                    }
-                    CompressorType::Punch => fast.max(self.memory.tick(target[i])),
-                };
-                self.reduction = self.reduction.max(reduction[i]);
+            let mut held = [0.0_f32; CHUNK];
+            let (target, ceiling) = (&target[..len], &[f32::INFINITY; CHUNK][..len]);
+            let two_stage = matches!(kind, CompressorType::SlowOpto | CompressorType::Punch);
+            let memory = two_stage.then(|| self.memory.beside(target, &mut held));
+            if plain_key {
+                let beside = (self.key.beside(&keys, &self.mean_square), memory);
+                let (key, memory) = self
+                    .detector
+                    .follow(target, ceiling, &mut reduction, beside);
+                (self.key.state, self.mean_square.state) = (key.state, key.power);
+                self.memory = memory.map_or(self.memory, |beside| beside.memory);
+            } else {
+                let memory = self
+                    .detector
+                    .follow(target, ceiling, &mut reduction, memory);
+                self.memory = memory.map_or(self.memory, |beside| beside.memory);
             }
+            if two_stage {
+                for (reduction, held) in reduction.iter_mut().zip(&held) {
+                    *reduction = reduction.max(weight * held);
+                }
+            } else {
+                self.memory.follow(reduction[len - 1]);
+            }
+            self.reduction = largest(self.reduction, &reduction[..len]);
             // Stage 4: the gain of each frame.
+            let [mut makeup, mut mix] = [[0.0_f32; CHUNK]; 2];
+            ramp(&mut self.makeup, &mut makeup[..len]);
+            ramp(&mut self.mix, &mut mix[..len]);
             let mut gain = [0.0_f32; CHUNK];
             for i in 0..len {
-                let wet_gain = fast_db_to_gain(makeup[i] - reduction[i]);
                 mix[i] *= 0.01;
-                gain[i] = parallel_gain(mix[i], wet_gain);
+                gain[i] = parallel_gain(mix[i], fast_db_to_gain(makeup[i] - reduction[i]));
             }
             for channel in channels.iter_mut() {
                 let samples = &mut channel[start..start + len];
-                for ((sample, gain), mix) in samples.iter_mut().zip(&gain).zip(&*mix) {
+                for ((sample, gain), mix) in samples.iter_mut().zip(&gain).zip(&mix) {
                     // Keep a fully dry path bit-identical, including very small samples.
-                    if *mix > 0.0 {
-                        *sample = flush_subnormal(*sample * gain);
-                    }
+                    let wet = flush_subnormal(*sample * gain);
+                    *sample = if *mix > 0.0 { wet } else { *sample };
                 }
+            }
+        }
+    }
+
+    /// The curve, while it is settled.
+    fn settled_computer(&self) -> Option<GainComputer> {
+        let curve = [&self.threshold, &self.ratio, &self.knee];
+        curve.iter().all(|smoother| smoother.is_settled()).then(|| {
+            let [threshold, ratio, knee] = curve.map(Smoother::value);
+            self.kind.computer(threshold, ratio, knee)
+        })
+    }
+
+    /// True if a settled curve asks for no reduction at a level of `loudest`
+    /// dB, so at no smaller level.
+    fn is_quiet(&self, loudest: f32) -> bool {
+        self.settled_computer()
+            .is_some_and(|computer| computer.reduction_db(loudest + LOG_MARGIN_DB) == 0.0)
+    }
+
+    /// The reduction that the curve asks for at each magnitude of `level`, in
+    /// dB. A level in dB is `scale` times that of its magnitude.
+    fn targets(&mut self, level: &mut [f32], scale: f32, target: &mut [f32]) {
+        for level in &mut *level {
+            *level = scale * fast_level_db(*level);
+        }
+        if let Some(computer) = self.settled_computer() {
+            for (target, level) in target.iter_mut().zip(level) {
+                *target = computer.reduction_db(*level);
+            }
+        } else {
+            for (target, level) in target.iter_mut().zip(level) {
+                *target = self
+                    .kind
+                    .computer(self.threshold.tick(), self.ratio.tick(), self.knee.tick())
+                    .reduction_db(*level);
             }
         }
     }
@@ -398,11 +475,71 @@ pub struct Gate {
     detector: PeakDetector,
     key_mode: KeyFilter,
     key: KeySvf,
-    open: bool,
-    hold_remaining: u32,
+    state: GateState,
+    /// The bits of the opening and the holding level in dB, and
+    /// [`level_magnitude`] of both.
+    magnitudes: ([u32; 2], Option<[f32; 2]>),
     reduction: f32,
     /// The largest key level of the last block, in dB.
     detector_db: f32,
+}
+
+/// The open state and the hold timer of a gate.
+#[derive(Clone, Copy, Debug, Default)]
+struct GateState {
+    open: bool,
+    hold_remaining: u32,
+}
+
+impl GateState {
+    /// Advances one frame. `opens` and `stays` tell if the key level opens a
+    /// closed gate and if it keeps an open one open; `hold` is the hold time
+    /// in frames. Returns the open state of the frame.
+    ///
+    /// The key is a signal near the threshold, so a branch on it mispredicts:
+    /// every step is a select.
+    #[allow(clippy::needless_bitwise_bool, reason = "`&&` and `||` branch")]
+    #[inline]
+    fn tick(&mut self, opens: bool, stays: bool, hold: u32) -> bool {
+        let hit = opens | (self.open & stays);
+        let waits = self.open & (self.hold_remaining != 0);
+        let remaining = self.hold_remaining - u32::from(waits);
+        self.hold_remaining = if hit { hold } else { remaining };
+        self.open = hit | waits;
+        self.open
+    }
+
+    /// [`GateState::tick`] on each frame of a chunk, to `open`.
+    fn run(&mut self, opens: &[bool], stays: &[bool], hold: &[u32], open: &mut [bool]) {
+        let mut state = *self;
+        for (((open, opens), stays), hold) in open.iter_mut().zip(opens).zip(stays).zip(hold) {
+            *open = state.tick(*opens, *stays, *hold);
+        }
+        *self = state;
+    }
+
+    /// Advances over a chunk that cannot change the open state, and returns
+    /// that state: a closed gate that no frame opens, or an open gate whose
+    /// hold is longer than the chunk. Else `None`, with nothing advanced.
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "a chunk has at most 64 frames"
+    )]
+    fn skip(&mut self, opens: &[bool], stays: &[bool], hold: u32) -> Option<bool> {
+        let frames = opens.len() as u32;
+        if !self.open {
+            let hit = opens.iter().fold(false, |hit, opens| hit | opens);
+            return (!hit).then_some(false);
+        }
+        if self.hold_remaining.min(hold) < frames {
+            return None;
+        }
+        self.hold_remaining = match stays.iter().rposition(|stays| *stays) {
+            Some(last) => hold - (frames - 1 - last as u32),
+            None => self.hold_remaining - frames,
+        };
+        Some(true)
+    }
 }
 
 /// The key filter of a [`Gate`].
@@ -443,65 +580,106 @@ impl Gate {
         } else {
             SVF_BUTTERWORTH_DAMPING
         };
+        // A settled hold gives the same frame count on every frame.
+        let settled_hold = self
+            .hold
+            .is_settled()
+            .then(|| hold_frames(self.hold.value(), self.rate));
+        let magnitudes = self.magnitudes();
         let frames = channels[0].len();
         for start in (0..frames).step_by(CHUNK) {
             let len = CHUNK.min(frames - start);
             let mut keys = KeyChunk::read(channels, key, start, len);
-            // The filter runs in every mode, so a mode change starts from warm state.
-            self.key
-                .filter(&mut keys, damping, |output, sample| match mode {
-                    KeyFilter::Off => sample,
-                    KeyFilter::HighPass => output.high,
-                    KeyFilter::LowPass => output.low,
-                    KeyFilter::BandPass => output.band,
-                });
+            // The filter runs in every mode, so a mode change starts from
+            // warm state. While off, it runs beside the detector.
+            let plain_key = mode == KeyFilter::Off;
+            if !plain_key {
+                self.key
+                    .filter(&mut keys, damping, |output, sample| match mode {
+                        KeyFilter::Off => sample,
+                        KeyFilter::HighPass => output.high,
+                        KeyFilter::LowPass => output.low,
+                        KeyFilter::BandPass => output.band,
+                    });
+            }
             keys.listen(&mut listen, start);
             let mut level = keys.peak();
-            for level in &mut level[..len] {
-                *level = fast_gain_to_db(level.max(LEVEL_FLOOR));
-            }
-            // A settled hold gives the same frame count on every frame.
-            let settled_hold = self
-                .hold
-                .is_settled()
-                .then(|| hold_frames(self.hold.value(), self.rate));
-            let mut values = [[0.0_f32; CHUNK]; 4];
-            let smoothers = [
-                &mut self.threshold,
-                &mut self.range,
-                &mut self.hold,
-                &mut self.hysteresis,
-            ];
-            for (smoother, values) in smoothers.into_iter().zip(&mut values) {
-                ramp(smoother, &mut values[..len]);
-            }
-            let [threshold, range, hold, hysteresis] = &values;
-            let mut reduction = [0.0_f32; CHUNK];
-            let (mut open, mut hold_remaining) = (self.open, self.hold_remaining);
-            for i in 0..len {
-                self.detector_db = self.detector_db.max(level[i]);
-                if level[i] >= threshold[i] || (open && level[i] >= threshold[i] - hysteresis[i]) {
-                    open = true;
-                    hold_remaining =
-                        settled_hold.unwrap_or_else(|| hold_frames(hold[i], self.rate));
-                } else if open {
-                    if hold_remaining == 0 {
-                        open = false;
-                    } else {
-                        hold_remaining -= 1;
-                    }
+            self.detector_db = self.detector_db.max(loudest_db(&level[..len]));
+            let [mut opens, mut stays] = [[false; CHUNK]; 2];
+            if let Some([open, stay]) = magnitudes {
+                for i in 0..len {
+                    opens[i] = level[i] >= open;
+                    stays[i] = opens[i] || level[i] >= stay;
                 }
-                // A rising lift opens the gate with attack; falling lift closes it
-                // with release. All three kernels share the same peak detector.
-                let lift = self
-                    .detector
-                    .tick(if open { range[i] } else { 0.0 }, f64::from(range[i]));
-                reduction[i] = (range[i] - lift).max(0.0);
-                self.reduction = self.reduction.max(reduction[i]);
+            } else {
+                let [mut threshold, mut hysteresis] = [[0.0_f32; CHUNK]; 2];
+                ramp(&mut self.threshold, &mut threshold[..len]);
+                ramp(&mut self.hysteresis, &mut hysteresis[..len]);
+                for level in &mut level[..len] {
+                    *level = fast_level_db(*level);
+                }
+                for i in 0..len {
+                    opens[i] = level[i] >= threshold[i];
+                    stays[i] = opens[i] || level[i] >= threshold[i] - hysteresis[i];
+                }
             }
-            (self.open, self.hold_remaining) = (open, hold_remaining);
-            apply_reduction(channels, start, &reduction[..len]);
+            let (opens, stays) = (&opens[..len], &stays[..len]);
+            // A rising lift opens the gate with attack; falling lift closes it
+            // with release. All three kernels share the same peak detector.
+            let lifted = |open: bool, range: f32| if open { range } else { 0.0 };
+            // An open or a closed gate with the detector at rest has one gain.
+            let steady = settled_hold.and_then(|hold| self.state.skip(opens, stays, hold));
+            if let Some(open) = steady
+                && self.range.is_settled()
+                && let range = self.range.value()
+                && let Some(lift) = self.detector.rest(lifted(open, range), range)
+            {
+                if plain_key {
+                    let mut beside = self.key.beside(&keys, damping);
+                    beside.run();
+                    self.key.resume(&beside);
+                }
+                let reduction = (range - lift).max(0.0);
+                self.reduction = self.reduction.max(reduction);
+                apply_gain(channels, start, len, fast_db_to_gain(-reduction));
+                continue;
+            }
+            let [mut range, mut target, mut lift] = [[0.0_f32; CHUNK]; 3];
+            ramp(&mut self.range, &mut range[..len]);
+            let mut open = [steady.unwrap_or_default(); CHUNK];
+            if steady.is_none() {
+                let hold = hold_chunk(&mut self.hold, settled_hold, self.rate, len);
+                self.state.run(opens, stays, &hold, &mut open);
+            }
+            for i in 0..len {
+                target[i] = lifted(open[i], range[i]);
+            }
+            let (target, range) = (&target[..len], &range[..len]);
+            if plain_key {
+                let beside = self.key.beside(&keys, damping);
+                let beside = self.detector.follow(target, range, &mut lift, beside);
+                self.key.resume(&beside);
+            } else {
+                self.detector.follow(target, range, &mut lift, ());
+            }
+            self.reduction = self.reduction.max(attenuate(channels, start, range, &lift));
         }
+    }
+
+    /// The magnitudes that open the closed gate and that keep the open gate
+    /// open, while both thresholds are settled.
+    fn magnitudes(&mut self) -> Option<[f32; 2]> {
+        if !self.threshold.is_settled() || !self.hysteresis.is_settled() {
+            return None;
+        }
+        let threshold = self.threshold.value();
+        let levels = [threshold, threshold - self.hysteresis.value()];
+        let bits = levels.map(f32::to_bits);
+        if self.magnitudes.0 != bits {
+            let [open, stay] = levels.map(level_magnitude);
+            self.magnitudes = (bits, open.zip(stay).map(|(open, stay)| [open, stay]));
+        }
+        self.magnitudes.1
     }
 
     /// The settled static curve of a closed gate.
@@ -553,8 +731,8 @@ impl Kernel for Gate {
             detector: PeakDetector::new(rate, params[2].default, params[4].default),
             key_mode: KeyFilter::from_param(params[6].default),
             key: KeySvf::new(rate, params[7].default),
-            open: false,
-            hold_remaining: 0,
+            state: GateState::default(),
+            magnitudes: ([f32::NAN.to_bits(); 2], None),
             reduction: 0.0,
             detector_db: f32::NEG_INFINITY,
         }
@@ -598,8 +776,7 @@ impl Kernel for Gate {
         }
         self.detector.reset();
         self.key.reset();
-        self.open = false;
-        self.hold_remaining = 0;
+        self.state = GateState::default();
         self.reduction = 0.0;
         self.detector_db = f32::NEG_INFINITY;
     }
@@ -609,7 +786,7 @@ impl Kernel for Gate {
     }
 
     fn meters(&self, values: &mut [f32]) {
-        let open = if self.open { 1.0 } else { 0.0 };
+        let open = if self.state.open { 1.0 } else { 0.0 };
         for (value, meter) in values.iter_mut().zip([self.detector_db, open]) {
             *value = meter;
         }
@@ -645,32 +822,62 @@ impl Expander {
             let len = CHUNK.min(frames - start);
             let keys = KeyChunk::read(channels, key, start, len);
             keys.listen(&mut listen, start);
-            let mut values = [[0.0_f32; CHUNK]; 3];
-            let smoothers = [&mut self.threshold, &mut self.ratio, &mut self.range];
-            for (smoother, values) in smoothers.into_iter().zip(&mut values) {
-                ramp(smoother, &mut values[..len]);
-            }
-            let [threshold, ratio, range] = &values;
             let mut level = keys.peak();
+            let loudest = loudest_db(&level[..len]);
+            self.detector_db = self.detector_db.max(loudest);
+            // Far below the threshold, with the detector at rest, the gain is
+            // that of the range alone.
+            if let Some(range) = self.closed_range(loudest)
+                && self.detector.rest(0.0, range) == Some(0.0)
+            {
+                self.reduction = self.reduction.max(range);
+                apply_gain(channels, start, len, fast_db_to_gain(-range));
+                continue;
+            }
+            let [mut target, mut range] = [[0.0_f32; CHUNK]; 2];
+            ramp(&mut self.range, &mut range[..len]);
+            self.targets(&mut level[..len], &range[..len], &mut target[..len]);
             let mut lift = [0.0_f32; CHUNK];
-            for i in 0..len {
-                level[i] = fast_gain_to_db(level[i].max(LEVEL_FLOOR));
-                let curve = GainComputer {
-                    threshold: threshold[i],
-                    ratio: ratio[i],
-                    knee: 0.0,
-                    mode: CurveMode::Expand,
-                };
-                lift[i] = range[i] - curve.reduction_db(level[i]).min(range[i]);
+            let (target, range) = (&target[..len], &range[..len]);
+            self.detector.follow(target, range, &mut lift, ());
+            let deepest = attenuate(channels, start, range, &lift);
+            self.reduction = self.reduction.max(deepest);
+        }
+    }
+
+    /// The settled range, if a settled curve asks for all of it at a level of
+    /// `loudest` dB, so at every smaller level.
+    fn closed_range(&self, loudest: f32) -> Option<f32> {
+        let controls = [&self.threshold, &self.ratio, &self.range];
+        let ExpanderCurve { computer, range } = self.transfer();
+        (controls.iter().all(|smoother| smoother.is_settled())
+            && computer.reduction_db(loudest + LOG_MARGIN_DB) >= range)
+            .then_some(range)
+    }
+
+    /// The lift above the attenuation floor that the curve asks for at each
+    /// magnitude of `level`, in dB.
+    fn targets(&mut self, level: &mut [f32], range: &[f32], target: &mut [f32]) {
+        for level in &mut *level {
+            *level = fast_level_db(*level);
+        }
+        let computer = |threshold, ratio| GainComputer {
+            threshold,
+            ratio,
+            knee: 0.0,
+            mode: CurveMode::Expand,
+        };
+        let frames = target.iter_mut().zip(level).zip(range);
+        if self.threshold.is_settled() && self.ratio.is_settled() {
+            let computer = computer(self.threshold.value(), self.ratio.value());
+            for ((target, level), range) in frames {
+                *target = range - computer.reduction_db(*level).min(*range);
             }
-            let mut reduction = [0.0_f32; CHUNK];
-            for i in 0..len {
-                self.detector_db = self.detector_db.max(level[i]);
-                let lift = self.detector.tick(lift[i], f64::from(range[i]));
-                reduction[i] = (range[i] - lift).max(0.0);
-                self.reduction = self.reduction.max(reduction[i]);
+        } else {
+            for ((target, level), range) in frames {
+                let computer = computer(self.threshold.tick(), self.ratio.tick());
+                *target = range - computer.reduction_db(*level).min(*range);
             }
-            apply_reduction(channels, start, &reduction[..len]);
         }
     }
 
@@ -785,8 +992,7 @@ pub struct DualExpander {
     key_low_pass: KeySvf,
     high_pass_on: bool,
     low_pass_on: bool,
-    open: bool,
-    hold_remaining: u32,
+    state: GateState,
     reduction: f32,
     /// The largest key level of the last block, in dB.
     detector_db: f32,
@@ -805,79 +1011,97 @@ impl DualExpander {
         self.reduction = 0.0;
         self.detector_db = f32::NEG_INFINITY;
         let (high_pass_on, low_pass_on) = (self.high_pass_on, self.low_pass_on);
+        let settled_hold = self
+            .hold
+            .is_settled()
+            .then(|| hold_frames(self.hold.value(), self.rate));
         let frames = channels[0].len();
         for start in (0..frames).step_by(CHUNK) {
             let len = CHUNK.min(frames - start);
             let mut keys = KeyChunk::read(channels, key, start, len);
             // Both filters run while off, so switching one on starts from warm
-            // state. One loop for both, so their recurrences overlap.
-            let high_pass = self
-                .key_high_pass
-                .coefficients(SVF_BUTTERWORTH_DAMPING, len);
-            let low_pass = self.key_low_pass.coefficients(SVF_BUTTERWORTH_DAMPING, len);
-            let mut high_states = self.key_high_pass.state;
-            let mut low_states = self.key_low_pass.state;
-            for i in 0..len {
-                let states = high_states.iter_mut().zip(&mut low_states);
-                for (samples, (high_state, low_state)) in keys.channels_mut().iter_mut().zip(states)
-                {
-                    let filtered = high_pass[i].tick(high_state, samples[i]).high;
-                    let stage = if high_pass_on { filtered } else { samples[i] };
-                    let filtered = low_pass[i].tick(low_state, stage).low;
-                    samples[i] = if low_pass_on { filtered } else { stage };
-                }
+            // state. One loop for both, so their recurrences overlap. While
+            // both are off, they run beside the detector.
+            let plain_key = !high_pass_on && !low_pass_on;
+            if !plain_key {
+                self.filter_key(&mut keys);
             }
-            self.key_high_pass.state = high_states;
-            self.key_low_pass.state = low_states;
             keys.listen(&mut listen, start);
-            let settled_hold = self
-                .hold
-                .is_settled()
-                .then(|| hold_frames(self.hold.value(), self.rate));
-            let mut values = [[0.0_f32; CHUNK]; 6];
+            let mut values = [[0.0_f32; CHUNK]; 5];
             let smoothers = [
                 &mut self.upper_threshold,
                 &mut self.upper_ratio,
                 &mut self.lower_threshold,
                 &mut self.lower_ratio,
                 &mut self.range,
-                &mut self.hold,
             ];
             for (smoother, values) in smoothers.into_iter().zip(&mut values) {
                 ramp(smoother, &mut values[..len]);
             }
-            let [upper, upper_ratio, lower, lower_ratio, range, hold] = &values;
+            let [upper, upper_ratio, lower, lower_ratio, range] = &values;
             let mut level = keys.peak();
             let mut closed = [0.0_f32; CHUNK];
             for i in 0..len {
-                level[i] = fast_gain_to_db(level[i].max(LEVEL_FLOOR));
+                level[i] = fast_level_db(level[i]);
                 let curve =
                     DualCurve::new(upper[i], upper_ratio[i], lower[i], lower_ratio[i], range[i]);
                 closed[i] = curve.closed_db(level[i]);
             }
-            let mut reduction = [0.0_f32; CHUNK];
-            let (mut open, mut hold_remaining) = (self.open, self.hold_remaining);
+            self.detector_db = largest(self.detector_db, &level[..len]);
+            let mut opens = [false; CHUNK];
             for i in 0..len {
-                self.detector_db = self.detector_db.max(level[i]);
-                if level[i] >= upper[i] {
-                    open = true;
-                    hold_remaining =
-                        settled_hold.unwrap_or_else(|| hold_frames(hold[i], self.rate));
-                } else if open {
-                    if hold_remaining == 0 {
-                        open = false;
-                    } else {
-                        hold_remaining -= 1;
-                    }
-                }
-                let target = if open { 0.0 } else { closed[i] };
-                let lift = self.detector.tick(range[i] - target, f64::from(range[i]));
-                reduction[i] = (range[i] - lift).max(0.0);
-                self.reduction = self.reduction.max(reduction[i]);
+                opens[i] = level[i] >= upper[i];
             }
-            (self.open, self.hold_remaining) = (open, hold_remaining);
-            apply_reduction(channels, start, &reduction[..len]);
+            let opens = &opens[..len];
+            let steady = settled_hold.and_then(|hold| self.state.skip(opens, opens, hold));
+            let mut open = [steady.unwrap_or_default(); CHUNK];
+            if steady.is_none() {
+                let hold = hold_chunk(&mut self.hold, settled_hold, self.rate, len);
+                self.state.run(opens, opens, &hold, &mut open);
+            }
+            let mut target = [0.0_f32; CHUNK];
+            for i in 0..len {
+                target[i] = range[i] - if open[i] { 0.0 } else { closed[i] };
+            }
+            let mut lift = [0.0_f32; CHUNK];
+            let (target, range) = (&target[..len], &range[..len]);
+            if plain_key {
+                let beside = (
+                    self.key_high_pass.beside(&keys, SVF_BUTTERWORTH_DAMPING),
+                    self.key_low_pass.beside(&keys, SVF_BUTTERWORTH_DAMPING),
+                );
+                let (high, low) = self.detector.follow(target, range, &mut lift, beside);
+                self.key_high_pass.resume(&high);
+                self.key_low_pass.resume(&low);
+            } else {
+                self.detector.follow(target, range, &mut lift, ());
+            }
+            let deepest = attenuate(channels, start, range, &lift);
+            self.reduction = self.reduction.max(deepest);
         }
+    }
+
+    /// Runs the key filters over the key in place, high-pass first.
+    fn filter_key(&mut self, keys: &mut KeyChunk) {
+        let (high_pass_on, low_pass_on) = (self.high_pass_on, self.low_pass_on);
+        let len = keys.len;
+        let high_pass = self
+            .key_high_pass
+            .coefficients(SVF_BUTTERWORTH_DAMPING, len);
+        let low_pass = self.key_low_pass.coefficients(SVF_BUTTERWORTH_DAMPING, len);
+        let mut high_states = self.key_high_pass.state;
+        let mut low_states = self.key_low_pass.state;
+        for i in 0..len {
+            let states = high_states.iter_mut().zip(&mut low_states);
+            for (samples, (high_state, low_state)) in keys.channels_mut().iter_mut().zip(states) {
+                let filtered = high_pass[i].tick(high_state, samples[i]).high;
+                let stage = if high_pass_on { filtered } else { samples[i] };
+                let filtered = low_pass[i].tick(low_state, stage).low;
+                samples[i] = if low_pass_on { filtered } else { stage };
+            }
+        }
+        self.key_high_pass.state = high_states;
+        self.key_low_pass.state = low_states;
     }
 
     /// The settled static curve.
@@ -970,8 +1194,7 @@ impl Kernel for DualExpander {
             key_low_pass: KeySvf::new(rate, params[11].default),
             high_pass_on: params[8].default != 0.0,
             low_pass_on: params[10].default != 0.0,
-            open: false,
-            hold_remaining: 0,
+            state: GateState::default(),
             reduction: 0.0,
             detector_db: f32::NEG_INFINITY,
         }
@@ -1022,8 +1245,7 @@ impl Kernel for DualExpander {
         self.detector.reset();
         self.key_high_pass.reset();
         self.key_low_pass.reset();
-        self.open = false;
-        self.hold_remaining = 0;
+        self.state = GateState::default();
         self.reduction = 0.0;
         self.detector_db = f32::NEG_INFINITY;
     }
@@ -1072,7 +1294,7 @@ impl GainComputer {
 
 // Decoupled log-domain peak detector. Its input is nonnegative reduction for
 // compression, or lift above the attenuation floor for expansion and gating.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct PeakDetector {
     rate: SampleRate,
     attack_step: f32,
@@ -1104,6 +1326,7 @@ impl PeakDetector {
         clippy::cast_possible_truncation,
         reason = "the envelope is a bounded dB control value"
     )]
+    #[inline]
     pub(crate) fn tick(&mut self, target: f32, ceiling: f64) -> f32 {
         let target = f64::from(target);
         let released = self.peak + f64::from(self.release_step) * (target - self.peak);
@@ -1125,10 +1348,110 @@ impl PeakDetector {
         self.envelope as f32
     }
 
+    /// The output of every tick with these inputs, if the detector is at rest:
+    /// the state stops on a constant target, and a tick that keeps it keeps
+    /// it for good.
+    pub(crate) fn rest(&self, target: f32, ceiling: f32) -> Option<f32> {
+        let mut next = *self;
+        let output = next.tick(target, f64::from(ceiling));
+        ((next.peak, next.envelope) == (self.peak, self.envelope)).then_some(output)
+    }
+
+    /// [`PeakDetector::tick`] on each target of a chunk, to `lift`, with
+    /// `beside` in the same loop.
+    fn follow<B: Beside>(
+        &mut self,
+        targets: &[f32],
+        ceilings: &[f32],
+        lift: &mut [f32; CHUNK],
+        beside: B,
+    ) -> B {
+        // The width is a constant in the loop, so the states of `beside` stay
+        // in registers.
+        if beside.width() == 1 {
+            self.follow_width::<B, 1>(targets, ceilings, lift, beside)
+        } else {
+            self.follow_width::<B, 2>(targets, ceilings, lift, beside)
+        }
+    }
+
+    fn follow_width<B: Beside, const WIDTH: usize>(
+        &mut self,
+        targets: &[f32],
+        ceilings: &[f32],
+        lift: &mut [f32; CHUNK],
+        mut beside: B,
+    ) -> B {
+        let frames = targets.iter().zip(ceilings).zip(lift);
+        for (frame, ((target, ceiling), lift)) in frames.enumerate() {
+            *lift = self.tick(*target, f64::from(*ceiling));
+            beside.tick::<WIDTH>(frame);
+        }
+        beside
+    }
+
     pub(crate) fn reset(&mut self) {
         self.peak = 0.0;
         self.envelope = 0.0;
     }
+}
+
+/// A recurrence that shares the loop of the detector and depends on nothing
+/// of it. The time of a recurrence is the latency of its dependency chain:
+/// two chains in one loop overlap, two loops do not.
+trait Beside {
+    /// The channel count: 1 or 2.
+    fn width(&self) -> usize;
+
+    /// Advances the first `WIDTH` channels by the frame `frame` of the chunk.
+    fn tick<const WIDTH: usize>(&mut self, frame: usize);
+}
+
+/// No recurrence.
+impl Beside for () {
+    fn width(&self) -> usize {
+        1
+    }
+
+    fn tick<const WIDTH: usize>(&mut self, _frame: usize) {}
+}
+
+/// A recurrence that runs or not.
+impl<B: Beside> Beside for Option<B> {
+    fn width(&self) -> usize {
+        self.as_ref().map_or(1, B::width)
+    }
+
+    #[inline]
+    fn tick<const WIDTH: usize>(&mut self, frame: usize) {
+        if let Some(beside) = self {
+            beside.tick::<WIDTH>(frame);
+        }
+    }
+}
+
+impl<A: Beside, B: Beside> Beside for (A, B) {
+    fn width(&self) -> usize {
+        self.0.width().max(self.1.width())
+    }
+
+    #[inline]
+    fn tick<const WIDTH: usize>(&mut self, frame: usize) {
+        self.0.tick::<WIDTH>(frame);
+        self.1.tick::<WIDTH>(frame);
+    }
+}
+
+/// Attenuates the frames from `start` by the part of the range that the lift
+/// does not cover. Returns the largest reduction in dB.
+fn attenuate(channels: &mut [&mut [f32]], start: usize, range: &[f32], lift: &[f32]) -> f32 {
+    let mut reduction = [0.0_f32; CHUNK];
+    for ((reduction, range), lift) in reduction.iter_mut().zip(range).zip(lift) {
+        *reduction = (range - lift).max(0.0);
+    }
+    let reduction = &reduction[..range.len()];
+    apply_reduction(channels, start, reduction);
+    largest(0.0, reduction)
 }
 
 #[allow(
@@ -1140,13 +1463,36 @@ pub(crate) fn time_step(milliseconds: f32, rate: SampleRate) -> f32 {
     -exponent.exp_m1() as f32
 }
 
+/// The hold time in frames, rounded to nearest, a half up.
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     reason = "hold is in 0..=2000 ms, at most 192000 frames"
 )]
 fn hold_frames(milliseconds: f32, rate: SampleRate) -> u32 {
-    (f64::from(milliseconds) * f64::from(rate.hz()) / 1_000.0).round() as u32
+    let frames = f64::from(milliseconds) * f64::from(rate.hz()) / 1_000.0;
+    // `round` is a libm call on a baseline x86-64 CPU.
+    let whole = frames as u32;
+    whole + u32::from(frames - f64::from(whole) >= 0.5)
+}
+
+/// The hold times of the next `len` frames: `settled`, or one tick of `hold`
+/// per frame.
+fn hold_chunk(
+    hold: &mut Smoother,
+    settled: Option<u32>,
+    rate: SampleRate,
+    len: usize,
+) -> [u32; CHUNK] {
+    let mut frames = [settled.unwrap_or_default(); CHUNK];
+    if settled.is_none() {
+        let mut milliseconds = [0.0_f32; CHUNK];
+        ramp(hold, &mut milliseconds[..len]);
+        for (frames, milliseconds) in frames.iter_mut().zip(milliseconds) {
+            *frames = hold_frames(milliseconds, rate);
+        }
+    }
+    frames
 }
 
 /// The detector input of one frame: the side-chain key channels, or the
@@ -1290,6 +1636,24 @@ impl KeyHighPass {
         self.coefficient.set_target(coefficient);
     }
 
+    /// True while the filter is off and settled: the detector then reads the
+    /// plain key.
+    fn is_off(&self) -> bool {
+        self.coefficient.is_settled() && self.enabled.is_settled() && self.enabled.value() == 0.0
+    }
+
+    /// The settled filter and the mean square over a plain key, for their
+    /// states.
+    fn beside<'a>(&self, keys: &'a KeyChunk, mean_square: &MeanSquare) -> KeyBeside<'a> {
+        KeyBeside {
+            keys,
+            coefficient: self.coefficient.value(),
+            step: mean_square.step,
+            state: self.state,
+            power: mean_square.state,
+        }
+    }
+
     /// Filters the key and blends it in by the enabled share, in place,
     /// and advances `mean_square` on the result. Returns the largest mean
     /// square of each frame. One loop, so the recurrences overlap.
@@ -1335,6 +1699,50 @@ impl KeyHighPass {
     }
 }
 
+/// [`KeyHighPass::beside`]: the recurrences of [`KeyHighPass::filter`].
+struct KeyBeside<'a> {
+    keys: &'a KeyChunk,
+    coefficient: f32,
+    step: f32,
+    state: [KeyState; 2],
+    power: [f32; 2],
+}
+
+impl KeyBeside<'_> {
+    /// Runs over the key alone.
+    fn run(&mut self) {
+        for frame in 0..self.keys.len {
+            if self.keys.width == 1 {
+                self.tick::<1>(frame);
+            } else {
+                self.tick::<2>(frame);
+            }
+        }
+    }
+}
+
+impl Beside for KeyBeside<'_> {
+    fn width(&self) -> usize {
+        self.keys.width
+    }
+
+    #[inline]
+    fn tick<const WIDTH: usize>(&mut self, frame: usize) {
+        let coefficient = self.coefficient;
+        for channel in 0..WIDTH {
+            let (state, power) = (&mut self.state[channel], &mut self.power[channel]);
+            let sample = self.keys.samples[channel][frame];
+            let filtered =
+                coefficient * (sample - state.input) + (2.0 * coefficient - 1.0) * state.output;
+            *state = KeyState {
+                input: flush_predicted(sample),
+                output: flush_predicted(filtered),
+            };
+            *power = flush_predicted(*power + self.step * (sample * sample - *power));
+        }
+    }
+}
+
 #[allow(
     clippy::cast_possible_truncation,
     reason = "coefficients are computed in f64 and stored in f32"
@@ -1366,7 +1774,7 @@ impl MeanSquare {
 
 /// The slow stage of a two-stage release: a one-pole on the desired reduction
 /// that charges at one rate and discharges at another.
-#[derive(Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 struct ReleaseMemory {
     charge_step: f32,
     discharge_step: f32,
@@ -1397,6 +1805,15 @@ impl ReleaseMemory {
         self.value as f32
     }
 
+    /// The memory over the targets of a chunk, to `held`.
+    fn beside<'a>(&self, targets: &'a [f32], held: &'a mut [f32; CHUNK]) -> MemoryBeside<'a> {
+        MemoryBeside {
+            memory: *self,
+            targets,
+            held,
+        }
+    }
+
     /// Copies the fast detector output, so a later type change starts without
     /// a step.
     fn follow(&mut self, input: f32) {
@@ -1405,6 +1822,24 @@ impl ReleaseMemory {
 
     fn reset(&mut self) {
         self.value = 0.0;
+    }
+}
+
+/// [`ReleaseMemory::beside`].
+struct MemoryBeside<'a> {
+    memory: ReleaseMemory,
+    targets: &'a [f32],
+    held: &'a mut [f32; CHUNK],
+}
+
+impl Beside for MemoryBeside<'_> {
+    fn width(&self) -> usize {
+        1
+    }
+
+    #[inline]
+    fn tick<const WIDTH: usize>(&mut self, frame: usize) {
+        self.held[frame] = self.memory.tick(self.targets[frame]);
     }
 }
 
@@ -1422,7 +1857,19 @@ struct SvfCoefficients {
 }
 
 impl SvfCoefficients {
+    fn new(g: f32, damping: f32) -> Self {
+        let a1 = 1.0 / (1.0 + g * (g + damping));
+        let a2 = g * a1;
+        Self {
+            damping,
+            a1,
+            a2,
+            a3: g * a2,
+        }
+    }
+
     /// One frame of one channel with the state `[ic1, ic2]`.
+    #[inline]
     fn tick(self, [ic1, ic2]: &mut [f32; 2], input: f32) -> SvfOutput {
         let v3 = input - *ic2;
         let v1 = self.a1 * *ic1 + self.a2 * v3;
@@ -1467,6 +1914,22 @@ impl KeySvf {
         self.warp.set_target(svf_warp(frequency, self.rate));
     }
 
+    /// The filter over a key that the detector reads plain, for its state.
+    fn beside<'a>(&self, keys: &'a KeyChunk, damping: f32) -> SvfBeside<'a> {
+        SvfBeside {
+            keys,
+            warp: self.warp,
+            damping,
+            coefficients: SvfCoefficients::new(self.warp.value(), damping),
+            state: self.state,
+        }
+    }
+
+    /// Takes the state after the frames of `beside`.
+    fn resume(&mut self, beside: &SvfBeside) {
+        (self.warp, self.state) = (beside.warp, beside.state);
+    }
+
     /// Runs the filter over the key in place. `pick` chooses the key of a
     /// frame from the filter outputs and the input sample. Frames outside,
     /// channels inside, so the channels' recurrences overlap.
@@ -1485,23 +1948,57 @@ impl KeySvf {
     /// Advances the frequency ramp over a chunk of `len` frames and returns
     /// the coefficients of each frame.
     fn coefficients(&mut self, damping: f32, len: usize) -> [SvfCoefficients; CHUNK] {
-        let mut warp = [0.0_f32; CHUNK];
-        ramp(&mut self.warp, &mut warp[..len]);
-        warp.map(|g| {
-            let a1 = 1.0 / (1.0 + g * (g + damping));
-            let a2 = g * a1;
-            SvfCoefficients {
-                damping,
-                a1,
-                a2,
-                a3: g * a2,
+        let mut coefficients = [SvfCoefficients::new(self.warp.value(), damping); CHUNK];
+        if !self.warp.is_settled() {
+            for coefficients in &mut coefficients[..len] {
+                *coefficients = SvfCoefficients::new(self.warp.tick(), damping);
             }
-        })
+        }
+        coefficients
     }
 
     fn reset(&mut self) {
         self.warp.jump(self.warp.target());
         self.state = [[0.0; 2]; 2];
+    }
+}
+
+/// [`KeySvf::beside`].
+struct SvfBeside<'a> {
+    keys: &'a KeyChunk,
+    warp: Smoother,
+    damping: f32,
+    coefficients: SvfCoefficients,
+    state: [[f32; 2]; 2],
+}
+
+impl SvfBeside<'_> {
+    /// Runs over the key alone.
+    fn run(&mut self) {
+        for frame in 0..self.keys.len {
+            if self.keys.width == 1 {
+                self.tick::<1>(frame);
+            } else {
+                self.tick::<2>(frame);
+            }
+        }
+    }
+}
+
+impl Beside for SvfBeside<'_> {
+    fn width(&self) -> usize {
+        self.keys.width
+    }
+
+    #[inline]
+    fn tick<const WIDTH: usize>(&mut self, frame: usize) {
+        if !self.warp.is_settled() {
+            self.coefficients = SvfCoefficients::new(self.warp.tick(), self.damping);
+        }
+        for channel in 0..WIDTH {
+            let sample = self.keys.samples[channel][frame];
+            self.coefficients.tick(&mut self.state[channel], sample);
+        }
     }
 }
 
@@ -1523,6 +2020,7 @@ fn svf_warp(frequency: f32, rate: SampleRate) -> f32 {
 )]
 mod tests {
     use super::*;
+    use crate::math::fast_gain_to_db;
     use crate::{MAX_BLOCK_FRAMES, MAX_METERS, Width};
 
     fn config(rate: SampleRate, width: Width) -> KernelConfig {
@@ -1855,11 +2353,11 @@ mod tests {
             // round(0.005 * fs): 240 frames at 48 kHz, 480 at 96 kHz.
             let hold = rate.hz() as usize / 200;
             constant(&mut kernel, db_to_gain(-60.0), hold);
-            assert!(kernel.open);
-            assert_eq!(kernel.hold_remaining, 0);
+            assert!(kernel.state.open);
+            assert_eq!(kernel.state.hold_remaining, 0);
             assert!(kernel.gain_reduction_db() < 1e-4);
             assert!(frame(&mut kernel, db_to_gain(-60.0)) > 0.0);
-            assert!(!kernel.open);
+            assert!(!kernel.state.open);
             let input = db_to_gain(-60.0);
             let output = constant(&mut kernel, input, rate.hz() as usize / 5);
             assert!((gain_to_db(input / output) - 48.0).abs() < 0.02);
@@ -1873,18 +2371,18 @@ mod tests {
         set(&mut kernel, &[(1, -30.0), (4, 0.0), (6, 6.0)]);
         frame(&mut kernel, db_to_gain(-33.0));
         assert!(
-            !kernel.open,
+            !kernel.state.open,
             "a closed gate must not open in the hysteresis band"
         );
         frame(&mut kernel, db_to_gain(-29.0));
-        assert!(kernel.open);
+        assert!(kernel.state.open);
         constant(&mut kernel, db_to_gain(-33.0), rate.hz() as usize);
         assert!(
-            kernel.open,
+            kernel.state.open,
             "an open gate must stay open in the hysteresis band"
         );
         frame(&mut kernel, db_to_gain(-37.0));
-        assert!(!kernel.open);
+        assert!(!kernel.state.open);
     }
 
     fn linked<K: Kernel>(rate: SampleRate, parameters: &[(u16, f32)]) {
@@ -2479,11 +2977,11 @@ mod tests {
             set(&mut kernel, &[(6, 0.05), (7, 5.0), (8, 5.0)]);
             constant(&mut kernel, db_to_gain(-20.0), limit / 10);
             constant(&mut kernel, db_to_gain(-80.0), rate.hz() as usize / 200);
-            assert!(kernel.open);
-            assert_eq!(kernel.hold_remaining, 0);
+            assert!(kernel.state.open);
+            assert_eq!(kernel.state.hold_remaining, 0);
             assert!(kernel.gain_reduction_db() < 1e-4);
             assert!(frame(&mut kernel, db_to_gain(-80.0)) > 0.0);
-            assert!(!kernel.open);
+            assert!(!kernel.state.open);
         }
     }
 

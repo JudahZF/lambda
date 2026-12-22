@@ -1,7 +1,7 @@
 //! The wideband de-esser kernel. See `spec/dsp/deesser.md`.
 
 use super::dynamics::{CHUNK, KeyChunk, apply_reduction, flush_predicted, ramp};
-use crate::math::fast_gain_to_db;
+use crate::math::{fast_gain_to_db, largest};
 use crate::{
     Kernel, KernelConfig, MeterDesc, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother,
 };
@@ -183,7 +183,10 @@ impl DeEsser {
             // The reduction stage clamps by the same amounts, so this clamp
             // panics on no other amount.
             let mut desired = [0.0_f32; CHUNK];
-            for i in 0..len {
+            let loudest = largest(0.0, &band_power[..len]);
+            self.block_power = self.block_power.max(loudest);
+            let wanting = if f64::from(loudest) < quiet { 0 } else { len };
+            for i in 0..wanting {
                 // A power in dB is half the amplitude dB of the same value.
                 let level_db = 0.5 * fast_gain_to_db(band_power[i]);
                 let wanted = wanted_reduction_db(level_db, threshold[i], amount[i]);
@@ -193,9 +196,8 @@ impl DeEsser {
             let mut reduction = [0.0_f32; CHUNK];
             for i in 0..len {
                 reduction[i] = self.follow(desired[i], attack[i], release[i], amount[i]);
-                self.block_reduction_db = self.block_reduction_db.max(reduction[i]);
-                self.block_power = self.block_power.max(band_power[i]);
             }
+            self.block_reduction_db = largest(self.block_reduction_db, &reduction[..len]);
             apply_reduction(channels, start, &reduction[..len]);
         }
     }
