@@ -85,6 +85,12 @@ impl Smoother {
         self.target
     }
 
+    /// The frames that tick before the one that settles the ramp; `None`
+    /// when no ramp runs.
+    pub(crate) fn frames_before_settling(&self) -> Option<u32> {
+        self.remaining.checked_sub(1)
+    }
+
     /// True when the value equals the target and no ramp is running.
     pub fn is_settled(&self) -> bool {
         self.remaining == 0
