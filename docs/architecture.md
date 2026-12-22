@@ -683,7 +683,10 @@ call. They match Tunnel `docs/architecture.md` section 10.
   channels per task; a heavy channel gets its own task), sorted heaviest first
   within each layer. Then there is one
   layer per bus depth: buses fed only by channels, then buses fed by those
-  buses. A strip with a side-chain key moves to a later layer than its key
+  buses. A bus with 8 or more sources that are ready one layer before the
+  others (the channels of a main bus with FX returns) adds them in a task of
+  that layer (`Job::Gather`); its own task adds the others, so the source
+  order holds. A strip with a side-chain key moves to a later layer than its key
   strip ("Side-chain keys" below). The last layer holds parallel tasks: the cue bus task (only if an
   output plays the cue bus) and the output tasks (`OUTPUT_BATCH`, up to 8
   bus or direct output patch entries per task). After the pool run, the

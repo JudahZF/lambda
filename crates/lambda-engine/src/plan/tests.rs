@@ -561,6 +561,58 @@ fn mixer_show() -> (Show, u16) {
     (show, input)
 }
 
+/// A bus with at least 8 sources that are ready one layer early adds them
+/// in a task of their own, beside the buses that feed it. The sum keeps the
+/// source order, channels and then buses, for any worker count: with these
+/// levels another order rounds to another sample.
+#[test]
+fn a_bus_adds_its_channels_while_its_returns_run() {
+    let mut show = new_show();
+    let channels: Vec<StripRef> = (0..9)
+        .map(|i| add_channel(&mut show, Width::Stereo, 2 * i))
+        .collect();
+    let main = add_bus(&mut show, Width::Stereo, Some(0));
+    let fx_return = add_bus(&mut show, Width::Stereo, None);
+    for &channel in &channels {
+        add_send(&mut show, channel, main, Tap::PostFader, 0.0, 0.0);
+    }
+    let post = Tap::PostFader;
+    add_send(&mut show, channels[8], fx_return, post, 0.0, 0.0);
+    add_send(&mut show, StripRef::Bus(fx_return), main, post, 0.0, 0.0);
+    show.validate().expect("valid show");
+
+    let config = plan_config(18, 2);
+    let layout = Layout::new(&show, config, crate::FxKinds::ALL);
+    // Strip indices: channels 0..9, main 9, the return 10.
+    let mut beside = layout.layers[1].clone();
+    beside.sort_by_key(|job| matches!(job, Job::Gather(_)));
+    assert_eq!(beside, [Job::Bus(10), Job::Gather(9)]);
+    assert_eq!(layout.layers[2], [Job::Bus(9)]);
+
+    let levels = [3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 1e8_f32];
+    let mut input = Planar::new(18, usize::from(FRAMES));
+    for (channel, side) in input.iter_mut().enumerate() {
+        side.fill(levels[channel / 2]);
+    }
+    let sum = |sources: &mut dyn Iterator<Item = f32>| sources.fold(0.0, |sum, x| sum + x);
+    let in_order = sum(&mut levels.into_iter().chain([1e8]));
+    let return_first = sum(&mut [1e8].into_iter().chain(levels));
+    assert_ne!(in_order.to_bits(), return_first.to_bits());
+    for workers in [1_u16, 4] {
+        let plan = compile(1, &show, config, usize::from(workers), None);
+        let mut rig = Rig::new(plan, workers);
+        for _ in 0..20 {
+            let output = rig.block(&input);
+            assert!(
+                output
+                    .iter()
+                    .flatten()
+                    .all(|x| x.to_bits() == in_order.to_bits())
+            );
+        }
+    }
+}
+
 /// A mixer-shaped show gives bit-identical output for 1, 2 and 8 workers.
 #[test]
 fn output_is_bit_identical_for_any_worker_count() {

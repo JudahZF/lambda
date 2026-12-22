@@ -107,10 +107,18 @@ struct BusMix {
     scratch: Planar,
     /// The work buffer of [`add_pass`].
     copies: Planar,
+    /// The early sources ([`StripPlan::early`](super::layout::StripPlan))
+    /// and the others.
+    parts: [BusPart; 2],
+}
+
+/// The sources of a bus that one task adds.
+#[derive(Debug)]
+struct BusPart {
     /// The settled sources, in source order.
     lanes: Vec<Lane>,
     /// The follow pan switch of the last block, while every source of the
-    /// bus is off or in `lanes` and nothing set a value of one since: then
+    /// part is off or in `lanes` and nothing set a value of one since: then
     /// the lanes hold for this block too. [`Plan::source`] clears it.
     steady: Option<bool>,
 }
@@ -1398,7 +1406,7 @@ impl Plan {
         let bus = self.layout.sources[index].to;
         let first = self.layout.strips[bus].sources.start;
         AtomicRefMut::map(self.buses[bus - self.layout.channels].borrow_mut(), |bus| {
-            bus.steady = None;
+            bus.parts.iter_mut().for_each(|part| part.steady = None);
             &mut bus.sources[index - first]
         })
     }
@@ -1645,12 +1653,12 @@ impl Plan {
     /// [`Plan::finish`] (with the bus delay after the inserts).
     fn run_bus(&self, index: usize, analysing: u32) {
         let mut history = self.taps_mut(index);
-        let taps = history.advance();
+        if self.layout.strips[index].early == 0 {
+            history.advance().pre.fill(0.0);
+        }
+        let taps = history.now_mut();
         let mut state = self.strips[index].borrow_mut();
-        taps.pre.fill(0.0);
-        let mut mix = self.buses[index - self.layout.channels].borrow_mut();
-        self.mix_sources(index, &mut mix, state.follow_pan, &mut taps.pre);
-        drop(mix);
+        self.mix_sources(index, false, state.follow_pan, &mut taps.pre);
         let reads = self.layout.strips[index].signals;
         if reads != Reads::default() {
             self.signals.borrow().mix(reads, &mut taps.pre);
@@ -1662,17 +1670,34 @@ impl Plan {
         self.finish(index, taps, &mut state, analysing);
     }
 
-    /// Adds the sources of the bus at strip index `index` to `bus`, in
-    /// source order: in the lanes of the last block while every source is
-    /// steady, else each source on its own terms.
-    fn mix_sources(&self, index: usize, mix: &mut BusMix, follow_pan: bool, bus: &mut Planar) {
+    /// Starts the block of a bus with its early sources. [`Plan::run_bus`]
+    /// adds the others one layer later.
+    fn run_gather(&self, index: usize) {
+        let mut history = self.taps_mut(index);
+        let taps = history.advance();
+        taps.pre.fill(0.0);
+        let follow_pan = self.strips[index].borrow().follow_pan;
+        self.mix_sources(index, true, follow_pan, &mut taps.pre);
+    }
+
+    /// Adds the early sources of the bus at strip index `index`, or the
+    /// others, to `bus` in source order: in the lanes of the last block
+    /// while every source of the part is steady, else each source on its
+    /// own terms.
+    fn mix_sources(&self, index: usize, early: bool, follow_pan: bool, bus: &mut Planar) {
+        let mut mix = self.buses[index - self.layout.channels].borrow_mut();
         let BusMix {
             sources,
             scratch,
             copies,
-            lanes,
-            steady,
-        } = mix;
+            parts: [first, others],
+        } = &mut *mix;
+        let strip = &self.layout.strips[index];
+        let (range, BusPart { lanes, steady }) = if early {
+            (0..strip.early, first)
+        } else {
+            (strip.early..strip.sources.len(), others)
+        };
         if *steady == Some(follow_pan) {
             self.add_lanes(lanes, copies, bus);
             return;
@@ -1680,8 +1705,8 @@ impl Plan {
         lanes.clear();
         let mut added = 0;
         let mut moving = false;
-        let plans = &self.layout.sources[self.layout.strips[index].sources.clone()];
-        for (source, plan) in sources.iter_mut().zip(plans) {
+        let plans = &self.layout.sources[strip.sources.clone()][range.clone()];
+        for (source, plan) in sources[range].iter_mut().zip(plans) {
             let step = source.prepare(&self.taps(plan.from), follow_pan, scratch, bus.channels());
             match step {
                 Step::Off => {}
@@ -2156,6 +2181,7 @@ impl Program for Plan {
                 }
             }
             Some(Job::Bus(bus)) => self.run_bus(*bus, self.analyser.mask()),
+            Some(Job::Gather(bus)) => self.run_gather(*bus),
             Some(Job::Signals) => {
                 let input = self.input.borrow();
                 (self.signals.borrow_mut()).run(&self.layout.signals, &input);
@@ -2253,7 +2279,7 @@ fn tap_banks(layout: &Layout) -> (Box<[AtomicRefCell<Box<[TapHistory]>>]>, Box<[
         Job::Channels(channels) => Some(channels.clone().collect()),
         Job::Automix(group) => Some(layout.automix[*group].members.clone()),
         Job::Bus(bus) => Some(vec![*bus]),
-        Job::Signals | Job::Cue(_) | Job::Outputs(_) => None,
+        Job::Gather(_) | Job::Signals | Job::Cue(_) | Job::Outputs(_) => None,
     });
     let banks = (written.enumerate())
         .map(|(bank, strips): (usize, Vec<usize>)| {
@@ -2292,8 +2318,10 @@ fn new_buses(layout: &Layout, show: &Show, fade: bool) -> Box<[AtomicRefCell<Bus
                     .collect(),
                 scratch: Planar::new(widest, frames),
                 copies: Planar::new(COPIES, frames),
-                lanes: Vec::with_capacity(plans.len()),
-                steady: None,
+                parts: [bus.early, plans.len() - bus.early].map(|count| BusPart {
+                    lanes: Vec::with_capacity(count),
+                    steady: None,
+                }),
             })
         })
         .collect()

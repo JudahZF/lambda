@@ -31,6 +31,10 @@ const SIGNAL_PARAMS: [ParamRef; 6] = [
     ParamRef::Talkback(TalkbackParam::On),
 ];
 
+/// The fewest early sources of a bus that make a [`Job::Gather`]: fewer cost
+/// less than a task.
+const EARLY_SOURCES: usize = 8;
+
 /// The structure of a plan for one show: which task runs what, in which
 /// layer, and what each task costs.
 ///
@@ -104,6 +108,10 @@ pub(super) struct StripPlan {
     pub(super) racks: Range<usize>,
     /// The sources of a bus in [`Layout::sources`]. Empty for a channel.
     pub(super) sources: Range<usize>,
+    /// The sources of a bus, from the first, that a [`Job::Gather`] adds one
+    /// layer before the bus's own task adds the others: so the sum keeps
+    /// its order. 0 without such a task.
+    pub(super) early: usize,
     /// The sources that this strip sends, in [`Layout::outgoing`].
     pub(super) outgoing: Range<usize>,
     /// The first input channel of source A and source B of a channel. `None`
@@ -360,6 +368,9 @@ pub(super) enum Job {
     Channels(Range<usize>),
     /// The bus with this strip index.
     Bus(usize),
+    /// The first [`StripPlan::early`] sources of the bus with this strip
+    /// index.
+    Gather(usize),
     /// The generator and talkback: one task of the first layer.
     Signals,
     /// A cue bus.
@@ -509,6 +520,14 @@ impl Layout {
             (&strips, &automix, cues),
         );
 
+        for bus in channels..strips.len() {
+            let early = (sources[strips[bus].sources.clone()].iter())
+                .take_while(|source| level[source.from] + 1 < level[bus])
+                .count();
+            strips[bus].early = if early < EARLY_SOURCES { 0 } else { early };
+        }
+        let early: Vec<bool> = strips.iter().map(|strip| strip.early > 0).collect();
+
         let plans = Plans {
             strips: &strips,
             fx: &fx,
@@ -530,6 +549,7 @@ impl Layout {
         let layers = layers(
             channels,
             &level,
+            &early,
             signals.runs(),
             cues,
             &outputs,
@@ -728,6 +748,7 @@ fn strip_plans(
             inserts: start..fx.len(),
             racks: first_rack..racks.len(),
             sources: 0..0,
+            early: 0,
             outgoing: 0..0,
             inputs: [None; 2],
             latency,
@@ -941,7 +962,7 @@ fn set_rack_layers(layers: &[Vec<Job>], automix: &[AutomixPlan], racks: &mut [Ra
                 Job::Channels(range) => range.contains(&strip),
                 Job::Bus(bus) => *bus == strip,
                 Job::Automix(group) => automix[*group].members.contains(&strip),
-                Job::Signals | Job::Cue(_) | Job::Outputs(_) => false,
+                Job::Signals | Job::Cue(_) | Job::Outputs(_) | Job::Gather(_) => false,
             };
             for rack in racks.iter_mut().filter(|rack| runs(rack.strip)) {
                 rack.layer = layer;
@@ -1259,6 +1280,7 @@ fn signal_plans(
 fn layers(
     channels: usize,
     level: &[usize],
+    early: &[bool],
     signals: bool,
     cues: [Option<CuePlan>; 2],
     outputs: &[OutputPlan],
@@ -1307,6 +1329,11 @@ fn layers(
             (channels..level.len())
                 .filter(|&bus| level[bus] == at)
                 .map(Job::Bus),
+        );
+        jobs.extend(
+            (channels..level.len())
+                .filter(|&bus| early[bus] && level[bus] == at + 1)
+                .map(Job::Gather),
         );
         if !jobs.is_empty() {
             layers.push(jobs);
@@ -1589,14 +1616,8 @@ fn job_cost(job: &Job, plans: &Plans<'_>, cues: [Option<CuePlan>; 2]) -> TaskCos
             let to = strips[*bus].format;
             strip_ops(&mut ops, &strips[*bus]);
             add(&mut ops, strip_op(WideOp::BusInput, to), 1);
-            for source in &sources[strips[*bus].sources.clone()] {
-                let from = &strips[source.from];
-                source_cost(&mut ops, from, to);
-                // The delay has a line per channel of the tapped signal: a
-                // mono strip's panned tap has two.
-                let channels = from.format.channels().max(2);
-                stage_cost(&mut ops, rate, channels, source.capacity());
-            }
+            let late = strips[*bus].sources.start + strips[*bus].early..strips[*bus].sources.end;
+            sources_cost(&mut ops, strips, &sources[late], to, rate);
             let Reads {
                 generator,
                 talkback,
@@ -1611,6 +1632,11 @@ fn job_cost(job: &Job, plans: &Plans<'_>, cues: [Option<CuePlan>; 2]) -> TaskCos
             } else {
                 add(&mut ops, Op::Source(Width::Mono), signal_sums);
             }
+        }
+        Job::Gather(bus) => {
+            let start = strips[*bus].sources.start;
+            let early = &sources[start..start + strips[*bus].early];
+            sources_cost(&mut ops, strips, early, strips[*bus].format, rate);
         }
         Job::Signals => {
             add(&mut ops, Op::Generator, usize::from(signals.generator));
@@ -1641,6 +1667,24 @@ fn job_cost(job: &Job, plans: &Plans<'_>, cues: [Option<CuePlan>; 2]) -> TaskCos
         }
     }
     TaskCost { ops }
+}
+
+/// The cost items of `sources` into a bus of format `to`.
+fn sources_cost(
+    ops: &mut Vec<OpCount>,
+    strips: &[StripPlan],
+    sources: &[SourcePlan],
+    to: BusFormat,
+    rate: SampleRate,
+) {
+    for source in sources {
+        let from = &strips[source.from];
+        source_cost(ops, from, to);
+        // The delay has a line per channel of the tapped signal: a mono
+        // strip's panned tap has two.
+        let channels = from.format.channels().max(2);
+        stage_cost(ops, rate, channels, source.capacity());
+    }
 }
 
 /// Adds the stages of a compensation delay of `frames` on `channels`
