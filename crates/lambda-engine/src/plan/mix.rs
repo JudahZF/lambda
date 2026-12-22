@@ -19,6 +19,8 @@ pub(super) struct TapHistory {
     blocks: Box<[Taps]>,
     /// The index of this block's taps in `blocks`.
     now: usize,
+    /// True if every block has a pre-insert tap.
+    pre_insert: bool,
 }
 
 /// A tap that a send reads.
@@ -60,11 +62,13 @@ impl SendTap {
 impl TapHistory {
     /// The history of `taps()` for delays of up to `delay` frames, silent.
     pub(super) fn new(frames: usize, delay: usize, taps: impl FnMut() -> Taps) -> Self {
+        let blocks: Box<[Taps]> = std::iter::repeat_with(taps)
+            .take(1 + delay.div_ceil(frames))
+            .collect();
         Self {
-            blocks: std::iter::repeat_with(taps)
-                .take(1 + delay.div_ceil(frames))
-                .collect(),
             now: 0,
+            pre_insert: blocks.iter().all(|taps| taps.pre_insert.is_some()),
+            blocks,
         }
     }
 
@@ -108,6 +112,10 @@ impl TapHistory {
         if !(self.now().mute.is_kept() && old.now().mute.is_kept()) {
             return;
         }
+        if self.blocks.len() == old.blocks.len() && (old.pre_insert || !self.pre_insert) {
+            mem::swap(self, old);
+            return;
+        }
         for ago in 0..self.blocks.len().min(old.blocks.len()) {
             let (to, from) = (self.index(ago), old.index(ago));
             let (to, from) = (&mut self.blocks[to], &mut old.blocks[from]);
@@ -117,6 +125,7 @@ impl TapHistory {
                 mem::swap(&mut to.pre_insert, &mut from.pre_insert);
             }
         }
+        self.pre_insert = (self.blocks.iter()).all(|taps| taps.pre_insert.is_some());
     }
 
     /// Writes channel `side` of `tap` into `out` from frame `at` of this
@@ -135,7 +144,7 @@ impl TapHistory {
             let count = out.len().min(source.len());
             let (now, later) = mem::take(&mut out).split_at_mut(count);
             now.copy_from_slice(&source[..count]);
-            if tap.before_mute() {
+            if !tap.is_plain(taps) {
                 taps.mute.apply(start, now);
                 for sample in now {
                     *sample = flush_subnormal(*sample);
@@ -170,6 +179,28 @@ impl At {
             ago,
             start: ago * frames + at.saturating_sub(delay) - back,
         }
+    }
+}
+
+/// A tap that a source in motion reads in place.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct InPlace {
+    tap: SendTap,
+    /// The block of the tap, in blocks before this one.
+    ago: usize,
+}
+
+impl InPlace {
+    /// `tap` as it was `delay` frames before, if one block of `from` holds
+    /// those samples as the source reads them.
+    pub(super) fn new(from: &TapHistory, tap: SendTap, delay: usize) -> Option<Self> {
+        let At { ago, start } = At::new(delay, 0, from.now().pre.frames());
+        (start == 0 && tap.is_plain(from.ago(ago))).then_some(Self { tap, ago })
+    }
+
+    /// The samples.
+    pub(super) fn signal(self, from: &TapHistory) -> &Planar {
+        self.tap.signal(from.ago(self.ago))
     }
 }
 

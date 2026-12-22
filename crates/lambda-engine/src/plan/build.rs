@@ -1705,24 +1705,32 @@ impl Plan {
         lanes.clear();
         let mut added = 0;
         let mut moving = false;
+        let mut bank: Option<(usize, AtomicRef<'_, Box<[TapHistory]>>)> = None;
         let plans = &self.layout.sources[strip.sources.clone()][range.clone()];
         for (source, plan) in sources[range].iter_mut().zip(plans) {
-            let step = source.prepare(&self.taps(plan.from), follow_pan, scratch, bus.channels());
-            match step {
+            // Sources in a row whose taps one task wrote share a borrow.
+            let place = self.places[plan.from];
+            let (_, taps) = match bank.take() {
+                Some(held) if held.0 == place.bank => bank.insert(held),
+                _ => bank.insert((place.bank, self.taps[place.bank].borrow())),
+            };
+            let from = &taps[place.index];
+            match source.prepare(from, follow_pan, scratch, bus.channels()) {
                 Step::Off => {}
                 // One lane per source: `lanes` has room for every source.
-                Step::Settled(source) => {
-                    lanes.push(Lane::new(self.places[plan.from], source, bus.frames()));
-                }
-                Step::Moving { channels } => {
+                Step::Settled(source) => lanes.push(Lane::new(place, source, bus.frames())),
+                Step::Moving(samples) => {
                     // The sources before this one come first.
-                    self.add_lanes(&lanes[added..], copies, bus);
-                    added = lanes.len();
-                    source.add(channels, scratch, bus);
+                    if added < lanes.len() {
+                        self.add_lanes(&lanes[added..], copies, bus);
+                        added = lanes.len();
+                    }
+                    source.add(samples, from, scratch, bus);
                     moving = true;
                 }
             }
         }
+        drop(bank);
         self.add_lanes(&lanes[added..], copies, bus);
         *steady = (!moving).then_some(follow_pan);
     }

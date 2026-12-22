@@ -26,7 +26,7 @@ use lambda_model::{
 
 use super::Planar;
 use super::layout::SourcePlan;
-use super::mix::{SendTap, Settled, TapHistory};
+use super::mix::{InPlace, SendTap, Settled, TapHistory};
 
 /// The tap buffers of one strip. The strip's task writes them; tasks of
 /// later layers read them.
@@ -1051,9 +1051,17 @@ pub(super) enum Step {
     Off,
     /// The source is settled, until something sets a value of it.
     Settled(Settled),
-    /// The samples of this block, on that many channels, are in the work
-    /// buffer.
-    Moving { channels: usize },
+    /// The source is in motion.
+    Moving(Moving),
+}
+
+/// The delayed samples of a source in motion, for [`Source::add`].
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Moving {
+    channels: usize,
+    /// Where the samples are in the history of the tap. `None` if they are
+    /// in the work buffer.
+    in_place: Option<InPlace>,
 }
 
 /// The state of a source into an LCR or surround bus, or of a surround
@@ -1268,9 +1276,9 @@ impl Source {
     /// mute (a pre-fader tap, after or before the inserts) and the
     /// compensation delay. A source with nothing in motion stays as it is
     /// until something sets a value of it: it is off or settled, and the
-    /// bus adds it with others in one pass. Any other source has its
-    /// delayed samples in `scratch` (at least two channels, and at least
-    /// the source's), for [`Source::add`].
+    /// bus adds it with others in one pass. The delayed samples of any other
+    /// source stay in place, or go into `scratch` (at least two channels,
+    /// and at least the source's), for [`Source::add`].
     ///
     /// - Into a stereo bus: the pre-fader tap with the send pan (mono) or
     ///   balance (stereo); or, with `follow_pan`, the post-fader tap after
@@ -1304,17 +1312,20 @@ impl Source {
         let channels = from.channels(read);
         let mono_signal = channels == 1;
         self.choose_delay(from, read);
-        let moving = Step::Moving { channels };
+        let copied = Step::Moving(Moving {
+            channels,
+            in_place: None,
+        });
         if self.private {
             self.delay_private(taps, read, channels, scratch);
-            return moving;
+            return copied;
         }
         let Some(delay) = self.delay[0].settled() else {
             let sides = scratch.iter_mut().zip(&mut self.delay).take(channels);
             for (side, (out, delay)) in sides.enumerate() {
                 delay.process_taps(out, |delay, at, out| from.read(read, side, delay, at, out));
             }
-            return moving;
+            return copied;
         };
         let gate = self.gate();
         if gate.is_some_and(|gain| gain.to_bits() == 0.0_f32.to_bits()) {
@@ -1338,10 +1349,14 @@ impl Source {
                 pan,
             });
         }
-        for (side, out) in scratch.iter_mut().enumerate().take(channels) {
-            from.read(read, side, delay, 0, out);
+        // A stereo source folds into a mono bus in the work buffer.
+        let in_place = InPlace::new(from, read, delay).filter(|_| mono_signal || bus_channels == 2);
+        if in_place.is_none() {
+            for (side, out) in scratch.iter_mut().enumerate().take(channels) {
+                from.read(read, side, delay, 0, out);
+            }
         }
-        moving
+        Step::Moving(Moving { channels, in_place })
     }
 
     /// The gain of the on/off gate and the route gate on every frame while
@@ -1354,10 +1369,18 @@ impl Source {
         }
     }
 
-    /// The second half of the block of a source in motion: adds the
-    /// `channels` that [`Source::prepare`] left in `scratch` to `bus`,
-    /// through the gates and the rule of the bus.
-    pub(super) fn add(&mut self, channels: usize, scratch: &mut Planar, bus: &mut Planar) {
+    /// The second half of the block of a source in motion: adds the samples
+    /// that [`Source::prepare`] gave for the taps `from` and `scratch` to
+    /// `bus`, through the gates and the rule of the bus.
+    pub(super) fn add(
+        &mut self,
+        moving: Moving,
+        from: &TapHistory,
+        scratch: &mut Planar,
+        bus: &mut Planar,
+    ) {
+        let Moving { channels, in_place } = moving;
+        let mut in_place = in_place.map(|place| place.signal(from));
         let mono_signal = channels == 1;
         let follows = self.route.1;
         // Keep the delay filled while off, and mix the complete fade-out.
@@ -1373,6 +1396,11 @@ impl Source {
             Some(gain) if gain.to_bits() == 0.0_f32.to_bits() => return,
             Some(gain) if gain.to_bits() == 1.0_f32.to_bits() => {}
             _ => {
+                if let Some(signal) = in_place.take() {
+                    for (out, side) in scratch.iter_mut().zip(signal) {
+                        out.copy_from_slice(side);
+                    }
+                }
                 let mut audible = false;
                 let mut route = [0.0; GAIN_CHUNK];
                 linked_gain(scratch, |gains| {
@@ -1398,15 +1426,19 @@ impl Source {
         let (Some(left), Some(right)) = (sides.next(), sides.next()) else {
             return;
         };
+        let (left_in, right_in) = match in_place {
+            Some(signal) => (signal.channel(0), signal.channel(channels - 1)),
+            None => (&*left, &*right),
+        };
         let mut outputs = bus.iter_mut();
         match (outputs.next(), outputs.next()) {
             (Some(bus_left), Some(bus_right)) if mono_signal => {
-                self.send.add_mono(left, bus_left, bus_right);
+                self.send.add_mono(left_in, bus_left, bus_right);
             }
             (Some(bus_left), Some(bus_right)) => {
-                self.send.add_stereo(left, right, bus_left, bus_right);
+                self.send.add_stereo(left_in, right_in, bus_left, bus_right);
             }
-            (Some(bus), None) if mono_signal => self.send.gain.add(left, bus),
+            (Some(bus), None) if mono_signal => self.send.gain.add(left_in, bus),
             (Some(bus), None) => {
                 sum_into(right, 1.0, left);
                 self.send.gain.process(left);
@@ -2376,7 +2408,7 @@ mod tests {
                 let mut copies = Planar::new(COPIES, 64);
                 add_pass([taps], &[lane], &mut copies, &mut bus);
             }
-            Step::Moving { channels } => send.add(channels, &mut scratch, &mut bus),
+            Step::Moving(moving) => send.add(moving, taps, &mut scratch, &mut bus),
         }
         bus
     }
