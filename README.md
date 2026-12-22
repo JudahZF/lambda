@@ -110,8 +110,9 @@ nix develop -c cargo run -p lambda-engine-bin -- serve --aes67-interface 192.168
 - `--aes67-priority1 N` (0 to 254): the priority1 of the master mode.
 
 PTP binds UDP ports 319 and 320. Give the binary `CAP_NET_BIND_SERVICE`
-(`setcap cap_net_bind_service=ep`), or run it where these ports are free to
-bind. PTP uses software timestamps.
+(`setcap cap_net_bind_service=ep`; in a package, also `lambda-engine-v3`
+beside it), or run it where these ports are free to bind. PTP uses software
+timestamps.
 
 Streams are part of the show (`Aes67Receive`, `Aes67Send`). The Patch
 screen adds, edits and removes them, and sets the receive delay:

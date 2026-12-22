@@ -1,6 +1,12 @@
 //! Headless Lambda engine: serve, pair, calibrate, enumerate devices and render WAV.
 
 mod cli;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    not(target_feature = "avx2")
+))]
+mod cpu;
 mod render;
 
 use std::io::IsTerminal;
@@ -19,6 +25,12 @@ use sd_notify::NotifyState;
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn main() -> ExitCode {
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        not(target_feature = "avx2")
+    ))]
+    cpu::use_v3_build();
     let command = match cli::parse(std::env::args_os().skip(1)) {
         Ok(command) => command,
         Err(error) => {

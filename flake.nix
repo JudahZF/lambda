@@ -60,9 +60,14 @@
             wine = pinnedWine pkgs.stdenv.hostPlatform.system;
             superposition = superposition.outPath;
           };
-          lambda-engine = pkgs.callPackage ./nix/package.nix {
-            rustToolchain = pkgs.rust-bin.stable."1.95.0".default;
+          engine =
+            arguments:
+            pkgs.callPackage ./nix/package.nix (
+              { rustToolchain = pkgs.rust-bin.stable."1.95.0".default; } // arguments
+            );
+          lambda-engine = engine {
             pluginHelpers = if x86 then plugin-helpers else null;
+            v3 = if x86 then engine { RUSTFLAGS = "-C target-cpu=x86-64-v3"; } else null;
           };
           # The web client that the engine serves (`serve --web`).
           lambda-web = pkgs.callPackage ./nix/web.nix { };

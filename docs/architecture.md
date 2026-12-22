@@ -4647,7 +4647,7 @@ SSH, opens the control port and DNS-SD, serves the web client
 options for the kernel part
 of the BIOS and kernel profile (`isolcpus`, `nohz_full`, `amd_pstate`,
 `processor.max_cstate`), which are off until plan phase P0 fixes them. The
-tarball holds the binary with the system loader and no Nix library paths,
+tarball holds the binaries with the system loader and no Nix library paths,
 a unit file and a README; it needs the glibc version that the README names.
 `checks.x86_64-linux.appliance` is a NixOS VM test of the service.
 
@@ -4691,10 +4691,21 @@ a unit file and a README; it needs the glibc version that the README names.
   difference. The process does not lock its memory (`mlockall` needs FFI,
   so it belongs in `quanta-audio-io`): a DSP worker takes a page fault on
   the first write to a page of a new delay ring or kernel after a plan
-  change, and the calibration leaves such faults out of its prices. The
-  build targets the x86-64 baseline; `-C target-cpu=x86-64-v3` gives the
-  same bits and about 15% less time on a large show, and is a product
-  decision about the oldest CPU.
+  change, and the calibration leaves such faults out of its prices.
+- Two x86-64 builds (21 December 2026). The Linux package holds
+  `lambda-engine` for the x86-64 baseline and `lambda-engine-v3` for
+  x86-64-v3 (AVX2). At its start the baseline build runs the other one in
+  its own place (`exec`: same process ID, arguments and environment) if the
+  CPU has every feature of that level (`apps/lambda-engine/src/cpu.rs`). A
+  52-channel show takes about 13% less time, with the same bits. The choice
+  is per program and not per kernel, because `#[target_feature]` reaches
+  only code that inlines into the marked function: a dispatch around a task
+  left every kernel on SSE2. No unsafe code is necessary. `cargo build`
+  makes the baseline build only; the benchmark compares the two
+  with `RUSTFLAGS="$RUSTFLAGS -C target-cpu=x86-64-v3"`. There is no
+  AVX-512 build: it is about 4% faster than AVX2, and only with 512-bit
+  registers turned on by an unstable flag. Wider registers do little for
+  the kernels of one channel, which wait on their own recurrences.
 - Bus formats (14 November 2026, the faults and console features plan, E1;
   decisions 7, 8 and 9). A bus has a format; channels and FX kernels stay
   mono or stereo. The format encodes as the channel count in the bus's old
