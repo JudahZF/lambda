@@ -101,10 +101,6 @@ fn measure_table(
 ) -> Result<CostModel, StartError> {
     let sampling = Sampling::new(rate, block, samples);
     let mut pool = Pool::start(config, (), Arc::new(JoinProgram::new(1, 1)))?;
-    let mut leads = (1..=config.workers.get())
-        .filter_map(NonZeroU16::new)
-        .map(|workers| RecordWorkload::start(rate, workers, config.realtime))
-        .collect::<Result<Vec<_>, _>>()?;
     let mut ops: HashMap<Op, Vec<u64>> = HashMap::new();
     let workers = usize::from(config.workers.get());
     let (mut wakes, mut barriers) = (vec![Vec::new(); workers], vec![Vec::new(); workers]);
@@ -114,7 +110,10 @@ fn measure_table(
         for (op, ns) in measure_ops(rate, block, sampling) {
             ops.entry(op).or_default().push(ns);
         }
-        for (lead, records) in leads.iter_mut().zip(&mut records) {
+        // One engine at a time: each has its own pool.
+        let counts = (1..=config.workers.get()).filter_map(NonZeroU16::new);
+        for (count, records) in counts.zip(&mut records) {
+            let mut lead = RecordWorkload::start(rate, count, config.realtime)?;
             records.push(lead.record_ns(RECORD_ROUNDS.min(samples), sleep));
         }
         for active in 2..=workers {
@@ -348,9 +347,10 @@ impl RecordWorkload {
 
     /// The p99, for each record, of a block with a full ring less the next
     /// block, in which every ramp still moves. Another thread sends the
-    /// records, as the control thread does.
+    /// records, as the control thread does. The first round is not timed: the
+    /// first write to a page of a new engine is a page fault.
     fn record_ns(&mut self, rounds: usize, sleep: Duration) -> u64 {
-        let mut times: Vec<u64> = (0..rounds)
+        let mut times: Vec<u64> = (0..=rounds)
             .map(|_| {
                 let (link, records) = (&mut self.link, &self.records);
                 thread::scope(|scope| {
@@ -364,6 +364,7 @@ impl RecordWorkload {
                 let full = self.step(sleep);
                 full.saturating_sub(self.step(sleep))
             })
+            .skip(1)
             .collect();
         let count = u64::try_from(self.records.len()).unwrap_or(u64::MAX);
         p99(&mut times).div_ceil(count.max(1)).max(1)

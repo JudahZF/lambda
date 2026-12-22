@@ -721,8 +721,8 @@ call. They match Tunnel `docs/architecture.md` section 10.
     batches as there are workers, the lightest, have 4 signals and not 8: they
     run at the end of the layer and let its workers end together. After it has
     chosen the worker count, the control side admits the tasks with batches
-    again, at that count. If they do not fit the budget, it tries batches of
-    at most 4 signals, and then none.
+    again, at that count. If they do not fit the budget, it splits every batch
+    of 7 or 8 signals, and then tries none.
 - Workers claim the tasks of a block with one atomic counter, in layer order.
   A layer starts when every task of the earlier layers has finished: a worker
   spins at that wait, then also yields its core (`SPINS_BEFORE_YIELD`), so a
