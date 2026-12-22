@@ -3,12 +3,12 @@
 use lambda_catalogue::fx::modulation::chorus::MAX_DELAY_MS;
 
 use super::{
-    DelayLine, HALF_TURN, QUARTER_TURN, RandomLfo, SIXTH_TURN, Shape, THIRD_TURN, TWO_THIRDS_TURN,
-    low_pass_pole, mix, phase_step,
+    DelayLine, HALF_TURN, PER_TURN, QUARTER_TURN, RandomLfo, SIXTH_TURN, Shape, THIRD_TURN,
+    TWO_THIRDS_TURN, flush_chain, low_pass_pole, phase_step,
 };
-use crate::{
-    Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, flush_subnormal,
-};
+use crate::fx::block::{FRAMES, TURN_ERROR, fill, turn_cosine, turn_sine};
+use crate::fx::pitch::mix_run;
+use crate::{Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother};
 
 /// The largest excursion of any model, in ms.
 const MAX_EXCURSION_MS: f32 = 4.0;
@@ -71,119 +71,182 @@ pub struct Chorus {
     mix: Smoother,
 }
 
-/// The smoothed controls of one frame.
-#[derive(Clone, Copy, Debug)]
+/// The smoothed controls of each frame of a run.
+#[derive(Debug)]
 struct Controls {
-    centre: f64,
-    excursion: f64,
-    width: f32,
-    pole: f32,
-    wet_fraction: f32,
+    centre: [f64; FRAMES],
+    excursion: [f64; FRAMES],
+    width: [f32; FRAMES],
+    pole: [f32; FRAMES],
+}
+
+/// The LFO of one voice.
+#[derive(Clone, Copy, Debug)]
+enum Lfo<'a> {
+    Triangle,
+    Sine,
+    /// The glide between two random targets.
+    Random(&'a RandomLfo),
+}
+
+impl Lfo<'_> {
+    /// The value in -1..=1 at `phase`, as the spec computes it.
+    fn exact(self, phase: u32) -> f64 {
+        match self {
+            Self::Triangle => Shape::Triangle.value(phase),
+            Self::Sine => Shape::Sine.value(phase),
+            Self::Random(random) => random.value(RandomLfo::rise(phase)),
+        }
+    }
+
+    /// Writes the value of each frame, with a phase of `phase` in frame 0
+    /// and `step` more in each next one. Returns the largest error.
+    fn fill(self, phase: u32, step: u32, values: &mut [f64]) -> f64 {
+        let phases = (0_u32..).map(|n| phase.wrapping_add(step.wrapping_mul(n)));
+        let values = values.iter_mut().zip(phases);
+        match self {
+            Self::Triangle => {
+                for (value, phase) in values {
+                    *value = Shape::Triangle.value(phase);
+                }
+                0.0
+            }
+            Self::Sine => {
+                for (value, phase) in values {
+                    *value = turn_sine(f64::from(phase) * PER_TURN);
+                }
+                TURN_ERROR
+            }
+            Self::Random(random) => {
+                for (value, phase) in values {
+                    let rise = 1.0 - turn_cosine(f64::from(phase) * (0.5 * PER_TURN));
+                    *value = random.value(rise);
+                }
+                // Two targets are at most 2 apart; the second one is for roundings.
+                2.0 * TURN_ERROR
+            }
+        }
+    }
 }
 
 impl Chorus {
+    /// One voice on the line of `channel`, with its LFO `offset` ahead of
+    /// the phase of the run. The samples of the run are in the line.
+    fn tap(
+        &self,
+        channel: usize,
+        lfo: Lfo,
+        offset: u32,
+        controls: &Controls,
+        frames: usize,
+    ) -> [f32; FRAMES] {
+        let Controls {
+            centre, excursion, ..
+        } = controls;
+        let phase = self.phase.wrapping_add(offset);
+        let mut delays = [0.0; FRAMES];
+        let error = lfo.fill(phase, self.step, &mut delays[..frames]);
+        let mut largest = 0.0_f64;
+        for ((delay, centre), excursion) in delays[..frames].iter_mut().zip(centre).zip(excursion) {
+            *delay = centre + excursion * *delay;
+            largest = largest.max(*excursion);
+        }
+        let exact = |n: usize| {
+            let turned = (0..n).fold(phase, |phase, _| phase.wrapping_add(self.step));
+            centre[n] + excursion[n] * lfo.exact(turned)
+        };
+        let mut out = [0.0; FRAMES];
+        self.lines[channel].read_written(
+            &mut delays[..frames],
+            error * largest,
+            exact,
+            &mut out[..frames],
+        );
+        out
+    }
+
     /// The model's wet signal for each channel, before width and tone.
-    fn voices(&self, centre: f64, excursion: f64) -> [f32; 2] {
-        let last = self.channels - 1;
-        let tap = |channel: usize, value: f64| self.lines[channel].read(centre + excursion * value);
-        let mut wet = [0.0; 2];
+    fn voices(&self, controls: &Controls, frames: usize) -> [[f32; FRAMES]; 2] {
+        let tap = |channel, lfo, offset| self.tap(channel, lfo, offset, controls, frames);
+        let mut wet = [[0.0; FRAMES]; 2];
         match self.model {
             Model::Chorus => {
-                for (channel, offset) in [0, QUARTER_TURN]
-                    .into_iter()
-                    .enumerate()
+                for ((channel, wet), offset) in (wet.iter_mut().enumerate())
+                    .zip([0, QUARTER_TURN])
                     .take(self.channels)
                 {
-                    let phase = self.phase.wrapping_add(offset);
-                    wet[channel] = tap(channel, Shape::Triangle.value(phase));
+                    *wet = tap(channel, Lfo::Triangle, offset);
                 }
             }
             Model::Ensemble => {
-                for (channel, offset) in [0, SIXTH_TURN].into_iter().enumerate().take(self.channels)
+                for ((channel, wet), offset) in (wet.iter_mut().enumerate())
+                    .zip([0, SIXTH_TURN])
+                    .take(self.channels)
                 {
-                    let base = self.phase.wrapping_add(offset);
-                    wet[channel] = ENSEMBLE_VOICES.iter().fold(0.0, |sum, &voice| {
-                        let value = Shape::Sine.value(base.wrapping_add(voice));
-                        sum + ENSEMBLE_VOICE_GAIN * tap(channel, value)
-                    });
+                    for voice in ENSEMBLE_VOICES {
+                        let heard = tap(channel, Lfo::Sine, offset.wrapping_add(voice));
+                        for (wet, heard) in wet[..frames].iter_mut().zip(heard) {
+                            *wet += ENSEMBLE_VOICE_GAIN * heard;
+                        }
+                    }
                 }
             }
             Model::Dimension => {
-                let a = tap(0, Shape::Triangle.value(self.phase));
-                let b = tap(
-                    last,
-                    Shape::Triangle.value(self.phase.wrapping_add(HALF_TURN)),
-                );
-                wet = [a - DIMENSION_CROSS * b, b - DIMENSION_CROSS * a];
+                let a = tap(0, Lfo::Triangle, 0);
+                let b = tap(self.channels - 1, Lfo::Triangle, HALF_TURN);
+                let [left, right] = &mut wet;
+                for (n, (left, right)) in left[..frames].iter_mut().zip(right).enumerate() {
+                    *left = a[n] - DIMENSION_CROSS * b[n];
+                    *right = b[n] - DIMENSION_CROSS * a[n];
+                }
             }
             Model::Doubler => {
-                let rise = RandomLfo::rise(self.phase);
                 for (channel, wet) in wet.iter_mut().enumerate().take(self.channels) {
-                    *wet = tap(channel, self.random[channel].value(rise));
+                    *wet = tap(channel, Lfo::Random(&self.random[channel]), 0);
                 }
             }
         }
         wet
     }
 
-    /// Advances the smoothers by one frame.
-    fn tick_controls(&mut self) -> Controls {
-        let depth = self.depth.tick().clamp(0.0, 1.0);
-        let centre = self.delay_frames.tick();
-        let width = self.width.tick().clamp(0.0, 1.0);
-        let pole = self.high_cut_pole.tick().clamp(0.0, 1.0);
-        let wet_fraction = self.mix.tick().clamp(0.0, 1.0);
-        let limit = (self.model.excursion_ms() * self.frames_per_ms).min(0.9 * centre);
-        Controls {
-            centre: f64::from(centre),
-            excursion: f64::from(depth * limit),
-            width,
-            pole,
-            wet_fraction,
+    /// Advances the smoothers, but not the mix, over `frames` frames.
+    fn tick_controls(&mut self, frames: usize) -> Controls {
+        let mut controls = Controls {
+            centre: [0.0; FRAMES],
+            excursion: [0.0; FRAMES],
+            width: [0.0; FRAMES],
+            pole: [0.0; FRAMES],
+        };
+        let mut depths = [0.0; FRAMES];
+        let mut centres = [0.0; FRAMES];
+        for (smoother, values) in [
+            (&mut self.depth, &mut depths),
+            (&mut self.delay_frames, &mut centres),
+            (&mut self.width, &mut controls.width),
+            (&mut self.high_cut_pole, &mut controls.pole),
+        ] {
+            fill(smoother, &mut values[..frames]);
         }
-    }
-
-    fn settled(&self) -> bool {
-        [
-            &self.depth,
-            &self.delay_frames,
-            &self.width,
-            &self.high_cut_pole,
-            &self.mix,
-        ]
-        .iter()
-        .all(|smoother| smoother.is_settled())
-    }
-
-    /// Runs one frame with `controls`.
-    fn frame(&mut self, channels: &mut [&mut [f32]], frame: usize, controls: Controls) {
-        let Controls {
-            centre,
-            excursion,
-            width,
-            pole,
-            wet_fraction,
-        } = controls;
-        let mut wet = self.voices(centre, excursion);
-        if self.channels == 2 {
-            let mid = 0.5 * (wet[0] + wet[1]);
-            let side = 0.5 * (wet[0] - wet[1]);
-            wet = [mid + width * side, mid - width * side];
-        }
-        for (channel, samples) in channels.iter_mut().enumerate() {
-            self.tone[channel] =
-                flush_subnormal((1.0 - pole) * wet[channel] + pole * self.tone[channel]);
-            let dry = samples[frame];
-            samples[frame] = mix(dry, self.tone[channel], wet_fraction);
-            self.lines[channel].push(dry);
-        }
-        let (phase, wrapped) = self.phase.overflowing_add(self.step);
-        self.phase = phase;
-        if wrapped {
-            for random in &mut self.random {
-                random.advance();
+        for values in [&mut depths, &mut controls.width, &mut controls.pole] {
+            for value in &mut values[..frames] {
+                *value = value.clamp(0.0, 1.0);
             }
         }
+        let most = self.model.excursion_ms() * self.frames_per_ms;
+        let delays = controls.centre[..frames]
+            .iter_mut()
+            .zip(&mut controls.excursion);
+        for (((centre, excursion), &depth), &delay) in delays.zip(&depths).zip(&centres) {
+            *centre = f64::from(delay);
+            *excursion = f64::from(depth * most.min(0.9 * delay));
+        }
+        controls
+    }
+
+    /// The frames, at most `limit`, until the LFO phase wraps.
+    fn frames_to_wrap(&self, limit: usize) -> usize {
+        let left = (1_u64 << 32) - u64::from(self.phase);
+        usize::try_from(left.div_ceil(u64::from(self.step.max(1)))).map_or(limit, |n| n.min(limit))
     }
 }
 
@@ -234,18 +297,57 @@ impl Kernel for Chorus {
         }
     }
 
+    /// Runs in stages over at most [`FRAMES`] frames, up to the frame where
+    /// the LFO wraps and the random LFOs take new targets: the controls, the
+    /// voices, then the width, the tone and the mix. The lines have no
+    /// feedback, so each takes the samples of the whole run before its
+    /// reads.
     fn process(&mut self, channels: &mut [&mut [f32]]) {
-        let frames = channels[0].len();
+        let total = channels[0].len();
         let mut start = 0;
-        while start < frames {
-            let controls = self.tick_controls();
-            // Settled smoothers give the same value on every tick, so one
-            // set of controls serves the rest of the block.
-            let end = if self.settled() { frames } else { start + 1 };
-            for frame in start..end {
-                self.frame(channels, frame, controls);
+        while start < total {
+            let frames = self.frames_to_wrap(FRAMES.min(total - start));
+            let run = start..start + frames;
+            let controls = self.tick_controls(frames);
+            let mut mix = [0.0; FRAMES];
+            fill(&mut self.mix, &mut mix[..frames]);
+            for (line, samples) in self.lines.iter_mut().zip(channels.iter()) {
+                line.push(&samples[run.clone()]);
             }
-            start = end;
+            let mut wet = self.voices(&controls, frames);
+            if self.channels == 2 {
+                let [left, right] = &mut wet;
+                for ((left, right), width) in
+                    left[..frames].iter_mut().zip(right).zip(&controls.width)
+                {
+                    let mid = 0.5 * (*left + *right);
+                    let side = 0.5 * (*left - *right);
+                    (*left, *right) = (mid + width * side, mid - width * side);
+                }
+            }
+            for ((samples, wet), tone) in channels.iter_mut().zip(&mut wet).zip(&mut self.tone) {
+                let mut state = *tone;
+                for (wet, pole) in wet[..frames].iter_mut().zip(&controls.pole) {
+                    state = flush_chain((1.0 - pole) * *wet + pole * state);
+                    *wet = state;
+                }
+                *tone = state;
+                mix_run(&mut samples[run.clone()], wet, &mix);
+            }
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "a run is at most FRAMES frames"
+            )]
+            let turned = self.step.wrapping_mul(frames as u32);
+            let phase = self.phase.wrapping_add(turned);
+            // A run ends at the first wrap, and a step is far below a turn.
+            if phase < self.phase {
+                for random in &mut self.random {
+                    random.advance();
+                }
+            }
+            self.phase = phase;
+            start = run.end;
         }
     }
 

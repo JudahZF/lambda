@@ -5,6 +5,7 @@
 //! an amplitude modulation and a Doppler delay. Two mics sit at the spread
 //! angle; mono output is their mean.
 
+use std::cell::Cell;
 use std::f64::consts::{SQRT_2, TAU};
 
 use lambda_catalogue::fx::rotary::SPEEDS;
@@ -13,10 +14,16 @@ use crate::{
     Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, flush_subnormal,
 };
 
+use super::block::{FRAMES, TURN_ERROR, fill, read_within, turn_cosine};
 use super::eq::{Coefficients, Design, FilterState, tangent};
-use super::pitch::hermite;
+use super::pitch::{mix_run, mono_input};
 
 const CROSSOVER_HZ: f32 = 800.0;
+
+/// The largest error of a facing cosine against the sum of products of the
+/// spec from libm's sines: that of the cosine, and room for the roundings of
+/// the products and of the angle.
+const FACING_ERROR: f64 = 2.0 * TURN_ERROR;
 
 /// The fixed facts of one rotor.
 #[derive(Debug)]
@@ -55,17 +62,15 @@ fn inertia(time_ms: f32, rate_hz: f64) -> f64 {
 }
 
 /// The ring length of a Doppler line: the longest line, the horn's at
-/// 96 kHz, needs 128.
-const LINE_FRAMES: usize = 128;
+/// 96 kHz, needs 128 and the frames of one run.
+const LINE_FRAMES: usize = 256;
 
-/// The Doppler line of a rotor: `pitch::DelayLine` with the same pushes,
-/// reads and clamp, in a fixed ring. A larger ring holds the same sample
-/// at each delay that the clamp lets a read reach.
+/// The Doppler line of a rotor.
 #[derive(Debug)]
 struct DopplerLine {
     buffer: [f32; LINE_FRAMES],
     newest: usize,
-    /// The clamp of `pitch::DelayLine::read` for a line of this length.
+    /// The clamp of `pitch::DelayLine` for a line of this length.
     max_delay: f64,
 }
 
@@ -76,7 +81,7 @@ impl DopplerLine {
     )]
     fn new(max_delay_frames: usize) -> Self {
         let len = (max_delay_frames + 3).next_power_of_two();
-        debug_assert!(len <= LINE_FRAMES, "{len}");
+        debug_assert!(len + FRAMES <= LINE_FRAMES, "{len}");
         Self {
             buffer: [0.0; LINE_FRAMES],
             newest: 0,
@@ -84,39 +89,10 @@ impl DopplerLine {
         }
     }
 
-    fn push(&mut self, sample: f32) {
-        self.newest = (self.newest + 1) % LINE_FRAMES;
-        self.buffer[self.newest] = flush_subnormal(sample);
-    }
-
-    fn at(&self, delay: usize) -> f32 {
-        self.buffer[self.newest.wrapping_sub(delay) % LINE_FRAMES]
-    }
-
-    /// Reads `delay_frames` before the newest sample, as
-    /// `pitch::DelayLine::read` does.
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "the clamped delay is in 1..LINE_FRAMES"
-    )]
-    fn read(&self, delay_frames: f64) -> f32 {
-        let delay = delay_frames.clamp(1.0, self.max_delay);
-        // The delay is positive, so the cast is its floor, with no libm call.
-        let whole = delay as u32;
-        let fraction = (delay - f64::from(whole)) as f32;
-        let whole = whole as usize;
-        let x0 = self.at(whole);
-        if fraction == 0.0 {
-            x0
-        } else {
-            let points = [
-                self.at(whole - 1),
-                x0,
-                self.at(whole + 1),
-                self.at(whole + 2),
-            ];
-            hermite(points, fraction)
+    fn push(&mut self, samples: &[f32]) {
+        for &sample in samples {
+            self.newest = (self.newest + 1) % LINE_FRAMES;
+            self.buffer[self.newest] = flush_subnormal(sample);
         }
     }
 
@@ -135,10 +111,6 @@ struct Rotor {
     brake: f64,
     rate_hz: f64,
     phase: f64,
-    /// `[cos, sin]` of the angle at the bits of `angle_phase`: a stopped
-    /// rotor keeps its angle.
-    angle: [f64; 2],
-    angle_phase: u64,
     line: DopplerLine,
 }
 
@@ -147,48 +119,104 @@ impl Rotor {
         self.model.rates_hz[self.speed]
     }
 
-    /// Advances the speed and angle by one frame and returns `[cos, sin]`
-    /// of the new angle.
-    fn turn(&mut self, rate_hz: f64) -> [f64; 2] {
-        let target = self.target_hz();
-        let step = if target > self.rate_hz {
-            self.accel
-        } else {
-            self.brake
-        };
-        self.rate_hz += step * (target - self.rate_hz);
-        if self.rate_hz.abs() < 1e-20 {
-            self.rate_hz = 0.0;
-        }
-        // The phase is in 0..1 and the step is not negative and far below
-        // one turn, so `next - next.floor()` is this, with no libm call.
-        let next = self.phase + self.rate_hz / rate_hz;
-        self.phase = if next >= 1.0 { next - 1.0 } else { next };
-        if self.phase.to_bits() != self.angle_phase {
-            let (sin, cos) = (TAU * self.phase).sin_cos();
-            self.angle = [cos, sin];
-            self.angle_phase = self.phase.to_bits();
-        }
-        self.angle
-    }
-
-    /// The sample at one mic. `facing` is the cosine of the angle between
-    /// the rotor and the mic.
+    /// Writes the samples at one mic for a run whose samples are in the
+    /// line. `facing` holds the cosine of the angle between the rotor and
+    /// the mic of each frame, within [`FACING_ERROR`]; `exact(n)` gives it for
+    /// frame `n` without an error.
     #[allow(
         clippy::cast_possible_truncation,
         reason = "the modulation is in 0..=1"
     )]
-    fn mic(&self, facing: f64, frames_per_ms: f64) -> f32 {
-        let away = 0.5 * (1.0 - facing);
-        let delay = (self.model.base_delay_ms + self.model.doppler_ms * away) * frames_per_ms;
-        let gain = 1.0 - self.model.am_depth * away as f32;
-        gain * self.line.read(delay)
+    fn mic(
+        &self,
+        facing: &[f64],
+        exact: impl Fn(usize) -> f64,
+        frames_per_ms: f64,
+        out: &mut [f32; FRAMES],
+    ) {
+        let model = self.model;
+        let away = |facing: f64| 0.5 * (1.0 - facing);
+        let delay = |facing: f64| {
+            let delay = (model.base_delay_ms + model.doppler_ms * away(facing)) * frames_per_ms;
+            delay.clamp(1.0, self.line.max_delay)
+        };
+        let gain = |facing: f64| 1.0 - model.am_depth * away(facing) as f32;
+
+        let mut delays = [0.0; FRAMES];
+        let mut gains = [0.0; FRAMES];
+        let mut certain = true;
+        for ((delay_out, gain_out), &facing) in delays.iter_mut().zip(&mut gains).zip(facing) {
+            *delay_out = delay(facing);
+            *gain_out = gain(facing - FACING_ERROR);
+            certain &= gain_out.to_bits() == gain(facing + FACING_ERROR).to_bits();
+        }
+        if !certain {
+            for (n, gain_out) in gains[..facing.len()].iter_mut().enumerate() {
+                if gain_out.to_bits() != gain(facing[n] + FACING_ERROR).to_bits() {
+                    *gain_out = gain(exact(n));
+                }
+            }
+        }
+        // The error of the facing, and the roundings of `delay` twice.
+        let delay_error = 0.5 * model.doppler_ms * frames_per_ms * FACING_ERROR
+            + 4.0 * f64::EPSILON * self.line.max_delay;
+        let origin = (self.line.newest + 1).wrapping_sub(facing.len());
+        read_within(
+            &self.line.buffer,
+            origin,
+            &delays[..facing.len()],
+            delay_error,
+            |n| delay(exact(n)),
+            out,
+        );
+        for (out, gain) in out[..facing.len()].iter_mut().zip(&gains) {
+            *out *= gain;
+        }
     }
 
     fn reset(&mut self) {
         self.rate_hz = self.target_hz();
         self.phase = self.model.start_phase;
         self.line.clear();
+    }
+}
+
+/// Advances the speed and angle of two rotors by `frames` frames and writes
+/// the new angles of each, in turns. The rotors are lanes of one loop.
+fn turn(rotors: [&mut Rotor; 2], rate_hz: f64, frames: usize, phases: &mut [[f64; FRAMES]; 2]) {
+    let targets = rotors.each_ref().map(|rotor| rotor.target_hz());
+    let steps = rotors.each_ref().map(|rotor| [rotor.accel, rotor.brake]);
+    // The state stays in locals, out of memory, for the run.
+    let mut speeds = rotors.each_ref().map(|rotor| rotor.rate_hz);
+    let mut angles = rotors.each_ref().map(|rotor| rotor.phase);
+    // A speed that a frame does not change stays for the run.
+    let next_speeds = |speeds: [f64; 2]| -> [f64; 2] {
+        std::array::from_fn(|i| {
+            let [accel, brake] = steps[i];
+            let step = if targets[i] > speeds[i] { accel } else { brake };
+            let speed = speeds[i] + step * (targets[i] - speeds[i]);
+            if speed.abs() < 1e-20 { 0.0 } else { speed }
+        })
+    };
+    let steady = next_speeds(speeds).map(f64::to_bits) == speeds.map(f64::to_bits);
+    let mut moves = speeds.map(|speed| speed / rate_hz);
+    let [first, second] = phases;
+    for (first, second) in first[..frames].iter_mut().zip(second) {
+        if !steady {
+            speeds = next_speeds(speeds);
+            moves = speeds.map(|speed| speed / rate_hz);
+        }
+        for (i, phase) in [first, second].into_iter().enumerate() {
+            // The phase is in 0..1 and the step is not negative and far
+            // below one turn, so `next - next.floor()` is this, with no
+            // libm call.
+            let next = angles[i] + moves[i];
+            angles[i] = if next >= 1.0 { next - 1.0 } else { next };
+            *phase = angles[i];
+        }
+    }
+    for ((rotor, speed), angle) in rotors.into_iter().zip(speeds).zip(angles) {
+        (rotor.rate_hz, rotor.phase) = (speed, angle);
     }
 }
 
@@ -212,38 +240,26 @@ impl Crossover {
         }
     }
 
-    /// Splits one sample into `[low, high]`.
+    /// Splits `input` into its low and high bands.
     #[allow(
         clippy::cast_possible_truncation,
         reason = "audio is f32; filter state stays f64"
     )]
-    fn split(&mut self, input: f32) -> [f32; 2] {
-        let input = f64::from(input);
-        let low = self.low[0].tick(input, self.low_pass);
-        let low = self.low[1].tick(low, self.low_pass);
-        let high = self.high[0].tick(input, self.high_pass);
-        let high = self.high[1].tick(high, self.high_pass);
-        [flush_subnormal(low as f32), flush_subnormal(high as f32)]
+    fn split(&mut self, input: &[f32], low: &mut [f32], high: &mut [f32]) {
+        // The states stay in locals, out of memory, for the run.
+        let ([mut low0, mut low1], [mut high0, mut high1]) = (self.low, self.high);
+        for ((&input, low), high) in input.iter().zip(low).zip(high) {
+            let x = f64::from(input);
+            *low = low1.tick_lone(low0.tick_lone(x, self.low_pass), self.low_pass) as f32;
+            *high = high1.tick_lone(high0.tick_lone(x, self.high_pass), self.high_pass) as f32;
+        }
+        (self.low, self.high) = ([low0, low1], [high0, high1]);
     }
 
     fn reset(&mut self) {
         self.low = [FilterState::default(); 2];
         self.high = [FilterState::default(); 2];
     }
-}
-
-/// The frames of one chunk of `Rotary::process`.
-const CHUNK_FRAMES: usize = 64;
-
-/// The values of one frame that do not depend on the audio.
-#[derive(Clone, Copy, Debug, Default)]
-struct Controls {
-    mix: f32,
-    /// The horn and drum gains.
-    gains: [f32; 2],
-    half_spread: [f64; 2],
-    /// `[cos, sin]` of the horn and the drum angle.
-    angles: [[f64; 2]; 2],
 }
 
 /// A rotary speaker with a horn and a drum rotor.
@@ -257,16 +273,19 @@ pub struct Rotary {
     drum: Rotor,
     balance: Smoother,
     spread: Smoother,
-    /// `[cos, sin]` of half the mic spread angle.
-    half_spread: [f64; 2],
     mix: Smoother,
 }
 
-impl Rotary {
-    fn update_spread(&mut self) {
-        let (sin, cos) = (TAU * 0.25 * f64::from(self.spread.value().clamp(0.0, 1.0))).sin_cos();
-        self.half_spread = [cos, sin];
-    }
+/// `[cos, sin]` of `turns`, from libm.
+fn angle(turns: f64) -> [f64; 2] {
+    let (sin, cos) = (TAU * turns).sin_cos();
+    [cos, sin]
+}
+
+/// Half the mic spread angle in turns: `TAU` times it has the bits of
+/// `TAU * 0.25 * spread`, as a quarter is a power of two.
+fn half_spread_turns(spread: f32) -> f64 {
+    0.25 * f64::from(spread.clamp(0.0, 1.0))
 }
 
 impl Kernel for Rotary {
@@ -292,8 +311,6 @@ impl Kernel for Rotary {
             brake: 0.0,
             rate_hz: 0.0,
             phase: 0.0,
-            angle: [1.0, 0.0],
-            angle_phase: 0.0_f64.to_bits(),
             line: DopplerLine::new(
                 ((model.base_delay_ms + model.doppler_ms) * frames_per_ms).ceil() as usize,
             ),
@@ -307,7 +324,6 @@ impl Kernel for Rotary {
             drum: rotor(&DRUM),
             balance: Smoother::new(0.0, rate, PARAM_RAMP_MS),
             spread: Smoother::new(0.0, rate, PARAM_RAMP_MS),
-            half_spread: [1.0, 0.0],
             mix: Smoother::new(0.0, rate, PARAM_RAMP_MS),
         };
         for param in Self::PARAMS {
@@ -340,62 +356,88 @@ impl Kernel for Rotary {
         }
     }
 
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "mic facing cosines are in -1..=1"
-    )]
+    /// Runs in stages over at most [`FRAMES`] frames: the smoothers and
+    /// rotors, which do not hear the audio, the crossover, the four mic
+    /// reads and the mix. The Doppler lines have no feedback, so each takes
+    /// the samples of the whole run before its reads.
     fn process(&mut self, channels: &mut [&mut [f32]]) {
-        // Each chunk runs in two loops. The first advances everything that
-        // does not hear the audio (smoothers, rotors) and makes all the libm
-        // calls; the second runs the audio with no call. Each part keeps its
-        // own order of updates, so the output is the same.
-        let frames = channels[0].len();
-        let mut controls = [Controls::default(); CHUNK_FRAMES];
-        for start in (0..frames).step_by(CHUNK_FRAMES) {
-            let end = (start + CHUNK_FRAMES).min(frames);
-            for control in &mut controls[..end - start] {
-                let mix = self.mix.tick().clamp(0.0, 1.0);
-                let balance = self.balance.tick().clamp(-1.0, 1.0);
-                if !self.spread.is_settled() {
-                    self.spread.tick();
-                    self.update_spread();
-                }
-                *control = Controls {
-                    mix,
-                    gains: [(1.0 + balance).min(1.0), (1.0 - balance).min(1.0)],
-                    half_spread: self.half_spread,
-                    angles: [self.horn.turn(self.rate_hz), self.drum.turn(self.rate_hz)],
-                };
-            }
-            for (frame, control) in (start..end).zip(&controls) {
-                let input = if self.stereo {
-                    0.5 * (channels[0][frame] + channels[1][frame])
-                } else {
-                    channels[0][frame]
-                };
-                let [low, high] = self.crossover.split(input);
-                self.horn.line.push(high);
-                self.drum.line.push(low);
-                let [c, s] = control.half_spread;
-                let mut wet = [0.0; 2];
-                for ((rotor, gain), [cos, sin]) in [&self.horn, &self.drum]
-                    .into_iter()
-                    .zip(control.gains)
-                    .zip(control.angles)
-                {
-                    // The left mic is at -spread/2, the right mic at +spread/2.
-                    wet[0] += gain * rotor.mic(cos * c - sin * s, self.frames_per_ms);
-                    wet[1] += gain * rotor.mic(cos * c + sin * s, self.frames_per_ms);
-                }
-                if !self.stereo {
-                    wet[0] = 0.5 * (wet[0] + wet[1]);
-                }
-                for (channel, samples) in channels.iter_mut().enumerate() {
-                    let dry = samples[frame];
-                    if control.mix > 0.0 {
-                        samples[frame] = (1.0 - control.mix) * dry + control.mix * wet[channel];
+        let total = channels[0].len();
+        for start in (0..total).step_by(FRAMES) {
+            let frames = FRAMES.min(total - start);
+            let mut mix = [0.0; FRAMES];
+            fill(&mut self.mix, &mut mix[..frames]);
+            let mut balance = [0.0; FRAMES];
+            fill(&mut self.balance, &mut balance[..frames]);
+            let mut spreads = [0.0; FRAMES];
+            fill(&mut self.spread, &mut spreads[..frames]);
+
+            let mut input = [0.0; FRAMES];
+            mono_input(channels, self.stereo, start, &mut input[..frames]);
+            let (mut low, mut high) = ([0.0; FRAMES], [0.0; FRAMES]);
+            self.crossover
+                .split(&input[..frames], &mut low[..frames], &mut high[..frames]);
+            self.horn.line.push(&high[..frames]);
+            self.drum.line.push(&low[..frames]);
+
+            let mut phases = [[0.0; FRAMES]; 2];
+            turn(
+                [&mut self.horn, &mut self.drum],
+                self.rate_hz,
+                frames,
+                &mut phases,
+            );
+            let mut wet = [[0.0; FRAMES]; 2];
+            // The horn is quieter at a negative balance, the drum at a
+            // positive one.
+            for ((rotor, side), phases) in [(&self.horn, 1.0), (&self.drum, -1.0)]
+                .into_iter()
+                .zip(&phases)
+            {
+                // The left mic is at -spread/2, the right mic at +spread/2.
+                for (wet, mic) in wet.iter_mut().zip([-1.0, 1.0]) {
+                    // `cos(phase - mic * spread / 2)`. The cosine is even and
+                    // repeats every turn, which brings both sides to 0..=1.
+                    let mut facing = [0.0; FRAMES];
+                    let turns = if mic < 0.0 { 1.0 } else { 0.0 };
+                    for ((facing, phase), &spread) in
+                        facing[..frames].iter_mut().zip(phases).zip(&spreads)
+                    {
+                        let angle = phase - mic * half_spread_turns(spread);
+                        *facing = turn_cosine((angle - turns).abs());
+                    }
+                    // A stopped rotor asks for the same facing again.
+                    let last = Cell::new(None);
+                    let exact = |n: usize| {
+                        let key = (phases[n].to_bits(), spreads[n].to_bits());
+                        if let Some((asked, facing)) = last.get()
+                            && asked == key
+                        {
+                            return facing;
+                        }
+                        let ([cos, sin], [c, s]) =
+                            (angle(phases[n]), angle(half_spread_turns(spreads[n])));
+                        let facing = cos * c + mic * (sin * s);
+                        last.set(Some((key, facing)));
+                        facing
+                    };
+                    let mut heard = [0.0; FRAMES];
+                    rotor.mic(&facing[..frames], exact, self.frames_per_ms, &mut heard);
+                    for ((wet, heard), balance) in
+                        wet[..frames].iter_mut().zip(&heard).zip(&balance)
+                    {
+                        *wet += (1.0 + side * balance.clamp(-1.0, 1.0)).min(1.0) * heard;
                     }
                 }
+            }
+
+            if !self.stereo {
+                let [left, right] = &mut wet;
+                for (left, right) in left[..frames].iter_mut().zip(right) {
+                    *left = 0.5 * (*left + *right);
+                }
+            }
+            for (samples, wet) in channels.iter_mut().zip(&wet) {
+                mix_run(&mut samples[start..start + frames], wet, &mix);
             }
         }
     }
@@ -406,7 +448,6 @@ impl Kernel for Rotary {
         self.drum.reset();
         self.balance.jump(self.balance.target());
         self.spread.jump(self.spread.target());
-        self.update_spread();
         self.mix.jump(self.mix.target());
     }
 }
@@ -534,7 +575,9 @@ mod tests {
                 let mut power = [0.0_f64; 4];
                 for n in 0..frames {
                     let x = (TAU * frequency * n as f64 / f64::from(rate.hz())).sin() as f32;
-                    let [low, high] = crossover.split(x);
+                    let (mut low, mut high) = ([0.0], [0.0]);
+                    crossover.split(&[x], &mut low, &mut high);
+                    let ([low], [high]) = (low, high);
                     if n >= frames - measure {
                         for (sum, value) in power.iter_mut().zip([x, low, high, low + high]) {
                             *sum += f64::from(value).powi(2);

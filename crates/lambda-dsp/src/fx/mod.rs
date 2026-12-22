@@ -5,6 +5,7 @@
 
 pub mod amp_cab;
 pub mod batch;
+mod block;
 pub mod character;
 pub mod console_eq;
 pub mod deesser;

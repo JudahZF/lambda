@@ -4,13 +4,19 @@
 //! sweep through a fixed 30 ms window at the rate that the pitch ratio sets,
 //! half a window apart, with complementary flat-top gains.
 
+#![allow(
+    clippy::needless_bitwise_bool,
+    reason = "a test without a branch lets its loop vectorize"
+)]
+
 use std::f64::consts::PI;
 
 use lambda_catalogue::fx::pitch::{MAX_DELAY_MS, MAX_FEEDBACK};
 
+use super::block::{self, FRAMES, SINE_ERROR, fill, read_one, sine};
 use crate::{
     Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, base::pan_gains,
-    db_to_gain, flush_subnormal,
+    db_to_gain, flush_subnormal, pan_law,
 };
 
 /// The length of the tap sweep window.
@@ -36,8 +42,7 @@ const TAME_LIMIT: f32 = 1e36;
 #[derive(Debug)]
 pub(crate) struct DelayLine {
     buffer: Vec<f32>,
-    mask: usize,
-    /// The longest delay that a read takes, `len - 3`, below 2^32.
+    /// The longest delay that a read takes.
     longest: f64,
     newest: usize,
     /// The newest pushes, at most the length, below [`TAME_LIMIT`]. At the
@@ -46,64 +51,41 @@ pub(crate) struct DelayLine {
 }
 
 impl DelayLine {
-    /// Makes a cleared line that reads delays up to at least `max_delay_frames`.
-    /// Allocates.
+    /// Makes a cleared line that reads delays up to at least `max_delay_frames`
+    /// in any of the last [`FRAMES`] frames. Allocates.
     #[allow(clippy::cast_precision_loss, reason = "the line is far below 2^52")]
     pub(crate) fn new(max_delay_frames: usize) -> Self {
         let len = (max_delay_frames + 3).next_power_of_two();
+        let buffer = vec![0.0; (max_delay_frames + 3 + FRAMES).next_power_of_two()];
         Self {
-            buffer: vec![0.0; len],
-            mask: len - 1,
             longest: (len - 3) as f64,
             newest: 0,
-            tame: len,
+            tame: buffer.len(),
+            buffer,
         }
     }
 
-    /// Writes the newest sample, flushed. It is at delay 0.
-    pub(crate) fn push(&mut self, sample: f32) {
-        self.newest = (self.newest + 1) & self.mask;
-        let sample = flush_subnormal(sample);
-        self.buffer[self.newest] = sample;
-        self.tame = if sample.abs() < TAME_LIMIT {
-            (self.tame + 1).min(self.buffer.len())
+    /// Writes the newest samples, flushed, in frame order. The last one is
+    /// at delay 0.
+    pub(crate) fn push(&mut self, samples: &[f32]) {
+        let mask = self.buffer.len() - 1;
+        let mut tame = true;
+        for &sample in samples {
+            self.newest = (self.newest + 1) & mask;
+            let sample = flush_subnormal(sample);
+            self.buffer[self.newest] = sample;
+            tame &= is_tame(sample);
+        }
+        self.tame = if tame {
+            (self.tame + samples.len()).min(self.buffer.len())
         } else {
             0
         };
     }
 
-    fn at(&self, delay: usize) -> f32 {
-        self.buffer[self.newest.wrapping_sub(delay) & self.mask]
-    }
-
-    /// Reads `delay_frames` before the newest sample. The delay is clamped
-    /// to `1..=len-3`, so all four Hermite points are in the line.
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "the delay is clamped to the line length, below 2^32; the fraction is in 0..1"
-    )]
-    pub(crate) fn read(&self, delay_frames: f64) -> f32 {
-        let delay = delay_frames.clamp(1.0, self.longest);
-        // The delay is in `1..2^32` (or NaN, which both forms cast to 0),
-        // so the cast is its floor, without a libm call.
-        let whole = delay as u32;
-        let fraction = (delay - f64::from(whole)) as f32;
-        let whole = whole as usize;
-        let x0 = self.at(whole);
-        if fraction == 0.0 {
-            x0
-        } else {
-            hermite(
-                [
-                    self.at(whole - 1),
-                    x0,
-                    self.at(whole + 1),
-                    self.at(whole + 2),
-                ],
-                fraction,
-            )
-        }
+    /// True when every read of the line is finite.
+    fn is_tame(&self) -> bool {
+        self.tame == self.buffer.len()
     }
 
     /// Clears the line.
@@ -112,6 +94,10 @@ impl DelayLine {
         self.newest = 0;
         self.tame = self.buffer.len();
     }
+}
+
+fn is_tame(sample: f32) -> bool {
+    sample.abs() < TAME_LIMIT
 }
 
 /// The gain of a tap at sweep phase `phase`. It is 0 near the wrap at
@@ -143,22 +129,15 @@ pub(crate) struct Shifter {
     hold: Smoother,
     /// The tap that a hold keeps: true for tap 0.
     hold_tap0: bool,
-    /// The phase of the last tap weight, and that weight. A held sweep
-    /// keeps its phase bits, so its weight needs no new `sin`.
-    weighed: f64,
-    weight: f32,
 }
 
 impl Shifter {
     /// A shifter in the reset state: held on tap 0 at phase 0.5.
-    #[allow(clippy::cast_possible_truncation, reason = "tap weights are in 0..=1")]
     pub(crate) fn new(rate: SampleRate) -> Self {
         Self {
             phase: 0.5,
             hold: Smoother::new(1.0, rate, PARAM_RAMP_MS),
             hold_tap0: true,
-            weighed: 0.5,
-            weight: tap_weight(0.5) as f32,
         }
     }
 
@@ -181,48 +160,15 @@ impl Shifter {
         }
     }
 
-    /// Advances one frame: reads the two taps at `delay` frames plus their
-    /// sweep positions in a window of `window` frames, then moves the
-    /// sweep by `step` (from [`Shifter::step`]), unless held.
-    #[allow(clippy::cast_possible_truncation, reason = "tap weights are in 0..=1")]
-    pub(crate) fn tick(&mut self, line: &DelayLine, window: f64, delay: f64, step: f64) -> f32 {
+    /// Advances one frame and writes its place in the sweep to frame `n` of
+    /// `places`, then moves the sweep by `step` (from [`Shifter::step`]),
+    /// unless held.
+    #[inline]
+    pub(crate) fn tick(&mut self, step: f64, places: &mut Places, n: usize) {
         let hold = self.hold.tick().clamp(0.0, 1.0);
-        let phase0 = self.phase;
-        let phase1 = if phase0 >= 0.5 {
-            phase0 - 0.5
-        } else {
-            phase0 + 0.5
-        };
-        if phase0.to_bits() != self.weighed.to_bits() {
-            self.weighed = phase0;
-            self.weight = tap_weight(phase0) as f32;
-        }
-        let free = self.weight;
-        let kept = if self.hold_tap0 { 1.0 } else { 0.0 };
-        let weight0 = free + hold * (kept - free);
-        let weight1 = 1.0 - weight0;
-        let read0 = || line.read(delay + window * phase0);
-        let read1 = || line.read(delay + window * phase1);
-        // A tap of weight 0 adds a signed zero when every read is finite. It
-        // changes the sum only if the other term is -0, so only then is it read.
-        let finite = line.tame == line.buffer.len();
-        let out = if finite && weight1 == 0.0 {
-            let near = weight0 * read0();
-            if near == 0.0 && near.is_sign_negative() {
-                near + weight1 * read1()
-            } else {
-                near
-            }
-        } else if finite && weight0 == 0.0 {
-            let far = weight1 * read1();
-            if far == 0.0 && far.is_sign_negative() {
-                weight0 * read0() + far
-            } else {
-                far
-            }
-        } else {
-            weight0 * read0() + weight1 * read1()
-        };
+        places.phases[n] = self.phase;
+        places.holds[n] = hold;
+        places.kept[n] = if self.hold_tap0 { 1.0 } else { 0.0 };
         if hold == 0.0 {
             let next = self.phase + step;
             // The phase is never -0, so neither is `next`. In `0..1` its
@@ -235,7 +181,35 @@ impl Shifter {
                 if next >= 1.0 { 0.0 } else { next }
             };
         }
-        out
+    }
+
+    /// [`Shifter::tick`] for the first `frames` frames of `places`, with one
+    /// `step`.
+    #[allow(clippy::float_cmp, reason = "a settled hold is exactly 0 or 1")]
+    pub(crate) fn run(&mut self, step: f64, places: &mut Places, frames: usize) {
+        if self.hold.is_settled() {
+            places.holds[..frames].fill(self.hold.value());
+            places.kept[..frames].fill(if self.hold_tap0 { 1.0 } else { 0.0 });
+            let phases = &mut places.phases[..frames];
+            if self.hold.value() == 1.0 {
+                phases.fill(self.phase);
+                return;
+            }
+            let mut phase = self.phase;
+            for out in phases {
+                *out = phase;
+                phase += step;
+            }
+            // The step has one sign, so if the last phase is in range, all
+            // are.
+            if (0.0..1.0).contains(&phase) {
+                self.phase = phase;
+                return;
+            }
+        }
+        for n in 0..frames {
+            self.tick(step, places, n);
+        }
     }
 
     /// Returns to the reset state; the hold jumps to its target.
@@ -249,6 +223,152 @@ impl Shifter {
     #[cfg(test)]
     pub(crate) fn hold_value(&self) -> f32 {
         self.hold.value()
+    }
+}
+
+/// The place of a [`Shifter`] in its sweep in each frame of a run.
+#[derive(Debug)]
+pub(crate) struct Places {
+    /// The phase of tap 0.
+    phases: [f64; FRAMES],
+    holds: [f32; FRAMES],
+    /// The gain of tap 0 at a full hold: 1 or 0.
+    kept: [f32; FRAMES],
+}
+
+impl Places {
+    pub(crate) const START: Self = Self {
+        phases: [0.0; FRAMES],
+        holds: [0.0; FRAMES],
+        kept: [0.0; FRAMES],
+    };
+}
+
+/// The two taps of a shifter over one run of at most [`FRAMES`] frames.
+#[derive(Debug)]
+pub(crate) struct Taps {
+    delays: [[f64; FRAMES]; 2],
+    /// The gains of the taps. They sum to 1.
+    weights: [[f32; FRAMES]; 2],
+}
+
+/// Writes the gain of tap 0 at each phase, before the hold.
+#[allow(clippy::cast_possible_truncation, reason = "tap weights are in 0..=1")]
+fn free_weights(phases: &[f64], weights: &mut [f32]) {
+    // A weight is a square of a sine; the bound also covers the square.
+    const ERROR: f64 = 4.0 * SINE_ERROR;
+    let mut fades = [0.0; FRAMES];
+    let fades = &mut fades[..phases.len()];
+    let mut fading = false;
+    for ((t, &phase), weight) in fades.iter_mut().zip(phases).zip(&mut *weights) {
+        // `min` with no NaN case: a phase is in 0..1.
+        let opposite = 1.0 - phase;
+        let edge = if phase < opposite { phase } else { opposite };
+        *t = (edge - 0.25) / CROSSFADE + 0.5;
+        fading |= (*t > 0.0) & (*t < 1.0);
+        *weight = if *t > 0.0 { 1.0 } else { 0.0 };
+    }
+    // One tap plays alone for half of the sweep.
+    if !fading {
+        return;
+    }
+    let mut certain = true;
+    for (weight, &t) in weights.iter_mut().zip(&*fades) {
+        let s = sine(0.5 * PI * t.clamp(0.0, 1.0));
+        let square = s * s;
+        *weight = (square * (1.0 - ERROR)) as f32;
+        certain &= weight.to_bits() == ((square * (1.0 + ERROR)) as f32).to_bits();
+    }
+    if !certain {
+        for (weight, &phase) in weights.iter_mut().zip(phases) {
+            *weight = tap_weight(phase) as f32;
+        }
+    }
+}
+
+impl Taps {
+    pub(crate) const IDLE: Self = Self {
+        delays: [[1.0; FRAMES]; 2],
+        weights: [[0.0; FRAMES]; 2],
+    };
+
+    /// Sets the taps at `places`, one per value of `delays`: the delays of
+    /// the voice in frames. The sweep window is `window` frames.
+    pub(crate) fn set(&mut self, places: &Places, delays: &[f32], window: f64, line: &DelayLine) {
+        let frames = delays.len();
+        let phases = &places.phases[..frames];
+        let [near, far] = &mut self.delays;
+        for (((near, far), &phase), &delay) in near.iter_mut().zip(far).zip(phases).zip(delays) {
+            let opposite = if phase >= 0.5 {
+                phase - 0.5
+            } else {
+                phase + 0.5
+            };
+            let delay = f64::from(delay);
+            *near = (delay + window * phase).clamp(1.0, line.longest);
+            *far = (delay + window * opposite).clamp(1.0, line.longest);
+        }
+        let [first, second] = &mut self.weights;
+        let first = &mut first[..frames];
+        free_weights(phases, first);
+        let places = places.holds.iter().zip(&places.kept);
+        for ((first, second), (hold, kept)) in first.iter_mut().zip(second).zip(places) {
+            *first += hold * (kept - *first);
+            *second = 1.0 - *first;
+        }
+    }
+
+    /// True if no tap with a gain reads a sample of the run: then the reads
+    /// of all `frames` frames can run before the pushes of the run.
+    fn is_behind(&self, frames: usize) -> bool {
+        self.delays
+            .iter()
+            .zip(&self.weights)
+            .all(|(delays, weights)| {
+                (delays[..frames].iter().zip(weights).zip(2_i32..)).fold(
+                    true,
+                    |behind, ((&delay, &weight), nearest)| {
+                        behind & ((weight == 0.0) | (delay >= f64::from(nearest)))
+                    },
+                )
+            })
+    }
+
+    /// Writes the sum of the taps for each frame. `origin` is the slot of
+    /// the sample of frame 0 in `line`. A tap whose gain is 0 for the whole
+    /// run is not read: every read is finite, so it would add a signed zero
+    /// to the other tap, whose gain is 1. That sum has the bits of the other
+    /// tap, as a read is never `-0.0`: the line holds none.
+    fn sum(&self, line: &DelayLine, origin: usize, out: &mut [f32]) {
+        let frames = out.len();
+        let mut values = [[0.0; FRAMES]; 2];
+        for ((delays, weights), values) in self.delays.iter().zip(&self.weights).zip(&mut values) {
+            let heard = weights[..frames]
+                .iter()
+                .fold(false, |any, &w| any | (w != 0.0));
+            if heard || !line.is_tame() {
+                block::read(&line.buffer, origin, &delays[..frames], values);
+            }
+        }
+        let taps = values[0].iter().zip(&values[1]);
+        let weights = self.weights[0].iter().zip(&self.weights[1]);
+        for ((out, (first, second)), (weight0, weight1)) in out.iter_mut().zip(taps).zip(weights) {
+            *out = weight0 * first + weight1 * second;
+        }
+    }
+
+    /// [`Taps::sum`] for a line that already holds the samples of the run:
+    /// the sample of frame 0 is `pushes` pushes back, 1 for the last push.
+    pub(crate) fn sum_written(&self, line: &DelayLine, pushes: usize, out: &mut [f32]) {
+        self.sum(line, (line.newest + 1).wrapping_sub(pushes), out);
+    }
+
+    /// The sum of the taps for frame `n`, whose sample is the last push.
+    fn sum_frame(&self, line: &DelayLine, n: usize) -> f32 {
+        let tap = |tap: usize| {
+            self.weights[tap][n] * read_one(&line.buffer, self.delays[tap][n], line.newest)
+        };
+        tap(0) + tap(1)
     }
 }
 
@@ -288,18 +408,28 @@ impl Voice {
         self.shifter.set_unity(shift == 0.0);
     }
 
-    /// Advances one frame and returns the shifted sample before level and pan.
-    fn tick(&mut self, line: &DelayLine, window_frames: f64) -> f32 {
-        let delay = f64::from(self.delay_frames.tick());
-        self.shifter.tick(line, window_frames, delay, self.step)
-    }
-
-    /// Advances the level, and the pan if `stereo`: mono reads no pan.
-    fn next_gains(&mut self, stereo: bool) -> (f32, [f32; 2]) {
-        if stereo && !self.pan.is_settled() {
-            self.pan_gains = pan_gains(self.pan.tick());
+    /// Advances the voice over `frames` frames: its taps, its level and, if
+    /// `stereo`, its pan (mono reads no pan).
+    fn run(
+        &mut self,
+        frames: usize,
+        stereo: bool,
+        window: f64,
+        line: &DelayLine,
+        run: &mut VoiceRun,
+    ) {
+        let mut places = Places::START;
+        self.shifter.run(self.step, &mut places, frames);
+        let mut delays = [0.0; FRAMES];
+        fill(&mut self.delay_frames, &mut delays[..frames]);
+        run.taps.set(&places, &delays[..frames], window, line);
+        fill(&mut self.gain, &mut run.gains[..frames]);
+        for gain in &mut run.gains[..frames] {
+            *gain = gain.clamp(0.0, 1.0);
         }
-        (self.gain.tick().clamp(0.0, 1.0), self.pan_gains)
+        if stereo {
+            fill_pan(&mut self.pan, &mut self.pan_gains, frames, &mut run.pans);
+        }
     }
 
     fn reset(&mut self) {
@@ -308,6 +438,73 @@ impl Voice {
         self.gain.jump(self.gain.target());
         self.pan.jump(self.pan.target());
         self.pan_gains = pan_gains(self.pan.value());
+    }
+}
+
+/// What the audio of one voice needs over one run of frames.
+#[derive(Debug)]
+struct VoiceRun {
+    taps: Taps,
+    gains: [f32; FRAMES],
+    /// The left and right pan gains.
+    pans: [[f32; FRAMES]; 2],
+}
+
+impl VoiceRun {
+    const IDLE: Self = Self {
+        taps: Taps::IDLE,
+        gains: [0.0; FRAMES],
+        pans: [[0.0; FRAMES]; 2],
+    };
+}
+
+/// Ticks `pan` over `frames` frames and writes the pan gains of each. `last`
+/// holds the gains of the last frame: a settled pan keeps them.
+pub(crate) fn fill_pan(
+    pan: &mut Smoother,
+    last: &mut [f32; 2],
+    frames: usize,
+    gains: &mut [[f32; FRAMES]; 2],
+) {
+    let [left, right] = gains;
+    let (left, right) = (&mut left[..frames], &mut right[..frames]);
+    if pan.is_settled() {
+        left.fill(last[0]);
+        right.fill(last[1]);
+        return;
+    }
+    let mut positions = [0.0; FRAMES];
+    let positions = &mut positions[..frames];
+    fill(pan, positions);
+    if !pan_law::gains(positions, left, right) {
+        for ((&position, left), right) in positions.iter().zip(&mut *left).zip(&mut *right) {
+            [*left, *right] = pan_gains(position);
+        }
+    }
+    *last = [left[frames - 1], right[frames - 1]];
+}
+
+/// Writes the input of a run of `input.len()` frames from frame `start`: the
+/// first channel, or the mean of both if `stereo`.
+pub(crate) fn mono_input(channels: &[&mut [f32]], stereo: bool, start: usize, input: &mut [f32]) {
+    let run = start..start + input.len();
+    if stereo {
+        let pairs = channels[0][run.clone()].iter().zip(&channels[1][run]);
+        for (input, (&left, &right)) in input.iter_mut().zip(pairs) {
+            *input = 0.5 * (left + right);
+        }
+    } else {
+        input.copy_from_slice(&channels[0][run]);
+    }
+}
+
+/// Mixes `wet` into `samples` with the wet fraction of each frame, clamped
+/// to `0..=1`. A fraction of 0 keeps the dry sample.
+pub(crate) fn mix_run(samples: &mut [f32], wet: &[f32; FRAMES], mix: &[f32; FRAMES]) {
+    for ((sample, &wet), mix) in samples.iter_mut().zip(wet).zip(mix) {
+        let mix = mix.clamp(0.0, 1.0);
+        let mixed = (1.0 - mix) * *sample + mix * wet;
+        *sample = if mix > 0.0 { mixed } else { *sample };
     }
 }
 
@@ -320,6 +517,8 @@ pub struct PitchShift {
     window_frames: f64,
     line: DelayLine,
     voices: [Voice; 2],
+    /// The current run of each voice.
+    runs: [VoiceRun; 2],
     feedback: Smoother,
     mix: Smoother,
     /// The flushed feedback sample of the previous frame.
@@ -349,6 +548,7 @@ impl Kernel for PitchShift {
             window_frames,
             line: DelayLine::new(max_delay),
             voices: [Voice::new(rate), Voice::new(rate)],
+            runs: [VoiceRun::IDLE; 2],
             feedback: Smoother::new(0.0, rate, PARAM_RAMP_MS),
             mix: Smoother::new(0.0, rate, PARAM_RAMP_MS),
             returned: 0.0,
@@ -390,34 +590,84 @@ impl Kernel for PitchShift {
         }
     }
 
+    /// Runs in stages over at most [`FRAMES`] frames: the controls and
+    /// taps, which do not depend on the audio, then the voices, the feedback
+    /// into the line and the mix. A tap has a gain only when it is far from
+    /// its wrap, so its reads end before the run starts, and the whole run
+    /// reads the line before it writes. Where that does not hold, the frames
+    /// read and write one by one.
     fn process(&mut self, channels: &mut [&mut [f32]]) {
-        for frame in 0..channels[0].len() {
-            let mix = self.mix.tick().clamp(0.0, 1.0);
-            let feedback = self.feedback.tick().clamp(0.0, MAX_FEEDBACK);
-            let input = if self.stereo {
-                0.5 * (channels[0][frame] + channels[1][frame])
-            } else {
-                channels[0][frame]
+        let total = channels[0].len();
+        for start in (0..total).step_by(FRAMES) {
+            let frames = FRAMES.min(total - start);
+            let mut mix = [0.0; FRAMES];
+            let mut feedback = [0.0; FRAMES];
+            fill(&mut self.mix, &mut mix[..frames]);
+            fill(&mut self.feedback, &mut feedback[..frames]);
+            let mut input = [0.0; FRAMES];
+            let input = &mut input[..frames];
+            mono_input(channels, self.stereo, start, input);
+            for (voice, run) in self.voices.iter_mut().zip(&mut self.runs) {
+                voice.run(frames, self.stereo, self.window_frames, &self.line, run);
+            }
+            let runs = &self.runs;
+
+            let mut shifted = [[0.0; FRAMES]; 2];
+            let mut written = [0.0; FRAMES];
+            let returned = |shifted: &[[f32; FRAMES]; 2], n: usize| {
+                flush_subnormal(0.5 * (shifted[0][n] + shifted[1][n]))
             };
-            self.line.push(input + feedback * self.returned);
-            let raw = [
-                self.voices[0].tick(&self.line, self.window_frames),
-                self.voices[1].tick(&self.line, self.window_frames),
-            ];
-            let (gain0, pan0) = self.voices[0].next_gains(self.stereo);
-            let (gain1, pan1) = self.voices[1].next_gains(self.stereo);
-            let shifted = [gain0 * raw[0], gain1 * raw[1]];
-            self.returned = flush_subnormal(0.5 * (shifted[0] + shifted[1]));
-            for (channel, samples) in channels.iter_mut().enumerate() {
-                let wet = if self.stereo {
-                    pan0[channel] * shifted[0] + pan1[channel] * shifted[1]
-                } else {
-                    shifted[0] + shifted[1]
-                };
-                let dry = samples[frame];
-                if mix > 0.0 {
-                    samples[frame] = (1.0 - mix) * dry + mix * wet;
+            let mut behind =
+                self.line.is_tame() && runs.iter().all(|run| run.taps.is_behind(frames));
+            if behind {
+                for (run, shifted) in runs.iter().zip(&mut shifted) {
+                    let shifted = &mut shifted[..frames];
+                    run.taps.sum(&self.line, self.line.newest + 1, shifted);
+                    for (shifted, gain) in shifted.iter_mut().zip(&run.gains) {
+                        *shifted *= gain;
+                    }
                 }
+                for (n, (written, &input)) in written.iter_mut().zip(&*input).enumerate() {
+                    let last = match n.checked_sub(1) {
+                        Some(last) => returned(&shifted, last),
+                        None => self.returned,
+                    };
+                    *written = input + feedback[n].clamp(0.0, MAX_FEEDBACK) * last;
+                }
+                // A frame of the run can read, at a gain of 0, a sample of
+                // the run that is not finite.
+                behind = written[..frames]
+                    .iter()
+                    .fold(true, |tame, &w| tame & is_tame(w));
+            }
+            if behind {
+                self.line.push(&written[..frames]);
+                self.returned = returned(&shifted, frames - 1);
+            } else {
+                for (n, &input) in input.iter().enumerate() {
+                    let feedback = feedback[n].clamp(0.0, MAX_FEEDBACK);
+                    self.line.push(&[input + feedback * self.returned]);
+                    for (run, shifted) in runs.iter().zip(&mut shifted) {
+                        shifted[n] = run.gains[n] * run.taps.sum_frame(&self.line, n);
+                    }
+                    self.returned = returned(&shifted, n);
+                }
+            }
+
+            let [first, second] = &shifted;
+            for (channel, samples) in channels.iter_mut().enumerate() {
+                let mut wet = [0.0; FRAMES];
+                if self.stereo {
+                    let [pan0, pan1] = runs.each_ref().map(|run| &run.pans[channel]);
+                    for (n, wet) in wet[..frames].iter_mut().enumerate() {
+                        *wet = pan0[n] * first[n] + pan1[n] * second[n];
+                    }
+                } else {
+                    for (n, wet) in wet[..frames].iter_mut().enumerate() {
+                        *wet = first[n] + second[n];
+                    }
+                }
+                mix_run(&mut samples[start..start + frames], &wet, &mix);
             }
         }
     }
