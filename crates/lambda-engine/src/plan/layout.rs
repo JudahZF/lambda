@@ -31,6 +31,9 @@ const SIGNAL_PARAMS: [ParamRef; 6] = [
     ParamRef::Talkback(TalkbackParam::On),
 ];
 
+/// The workers that [`spread`] fills a level for.
+const SPREAD_WORKERS: u64 = 3;
+
 /// The structure of a plan for one show: which task runs what, in which
 /// layer, and what each task costs.
 ///
@@ -475,7 +478,7 @@ impl Layout {
             visit(bus, &taps, channels, &mut strips, &mut depth, &mut arrival);
         }
         let keys = key_plans(show, config, &index, &mut strips, &mut fx, &racks);
-        let level = levels(channels, &feeds, &keys, &automix);
+        let mut level = levels(channels, &feeds, &keys, &automix);
 
         let (sources, source_index) = source_plans(show, channels, &taps, &arrival, &mut strips);
         let outgoing = outgoing(&sources, &mut strips);
@@ -527,6 +530,9 @@ impl Layout {
         let plain =
             (model.op_ns(Op::Strip(Width::Mono))).saturating_add(model.op_ns(Op::IoChannel));
         let budget = plain.saturating_mul(u64::try_from(BATCH_CHANNELS).unwrap_or(u64::MAX));
+        spread(channels, &feeds, &keys, &strips, &mut level, |bus| {
+            weight(&Job::Bus(bus))
+        });
         let layers = layers(
             channels,
             &level,
@@ -1042,6 +1048,65 @@ fn levels(
         strip_level(strip, channels, &before, &mut level);
     }
     level.into_iter().map(|level| level.unwrap_or(0)).collect()
+}
+
+/// Moves buses that can wait into a later level that one heavy bus fills
+/// almost alone (the main bus, after its FX returns), so that the other
+/// workers have work beside it. `level` holds the first level of each strip;
+/// a bus stays before every strip that reads it. A bus with a rack stays
+/// too: a later level leaves its plug-ins less time.
+///
+/// A level takes buses that weigh at most as much as its heaviest one, and
+/// at most [`SPREAD_WORKERS`] times that in total. So its longest task, the
+/// total work and with them the schedule bound of admission do not grow.
+fn spread(
+    channels: usize,
+    feeds: &[Vec<usize>],
+    keys: &[KeyPlan],
+    strips: &[StripPlan],
+    level: &mut [usize],
+    weight: impl Fn(usize) -> u64,
+) {
+    let deepest = level.iter().copied().max().unwrap_or(0);
+    let mut loads = vec![(0_u64, 0_u64); deepest + 1];
+    let mut last = vec![deepest; level.len()];
+    // The level of a channel does not move: its key strips stay before it.
+    for key in keys.iter().filter(|key| key.strip < channels) {
+        last[key.from] = last[key.from].min(level[key.strip].saturating_sub(1));
+    }
+    let mut buses: Vec<(usize, u64)> = (channels..level.len())
+        .map(|bus| (bus, weight(bus)))
+        .collect();
+    for &(bus, cost) in &buses {
+        let (total, largest) = &mut loads[level[bus]];
+        *total = total.saturating_add(cost);
+        *largest = cost.max(*largest);
+    }
+    // The readers of a bus first: their level is final when it comes.
+    buses.sort_by_key(|&(bus, _)| std::cmp::Reverse(level[bus]));
+    for (bus, cost) in buses {
+        let from = level[bus];
+        let room = |to: &usize| {
+            let (total, largest) = loads[*to];
+            let room = (largest.saturating_mul(SPREAD_WORKERS)).saturating_sub(total);
+            (cost <= largest && cost <= room).then_some(room)
+        };
+        let to = (from + 1..=last[bus])
+            .filter(|to| room(to).is_some())
+            .max_by_key(|to| room(to));
+        if let Some(to) = to
+            && strips[bus].racks.is_empty()
+        {
+            level[bus] = to;
+            loads[from].0 = loads[from].0.saturating_sub(cost);
+            loads[to].0 = loads[to].0.saturating_add(cost);
+        }
+        let sources = feeds[bus].iter().copied();
+        let keyed = (keys.iter()).filter(|key| key.strip == bus && key.from != bus);
+        for before in sources.chain(keyed.map(|key| key.from)) {
+            last[before] = last[before].min(level[bus].saturating_sub(1));
+        }
+    }
 }
 
 /// Sets the level of `strip` after the strips before it. A provisional

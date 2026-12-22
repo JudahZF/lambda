@@ -181,10 +181,12 @@ fn period_is_block_over_rate() {
 }
 
 /// Layer 0 holds batches of 8 channels; then one layer per bus depth
-/// (group -> main -> matrix), whatever the show order of the buses; a bus
-/// with no source is at depth 1; the output tasks are last, with no cue
+/// (group -> main -> matrix), whatever the show order of the buses. A bus
+/// that no other bus waits for (the aux, the unused bus) runs beside the main
+/// bus. The output tasks are last, with no cue
 /// task when no output plays the cue bus. The costs end with the output
 /// assembly. A bus gathers its sources in show order: channels, then buses.
+/// Each strip comes after its sources and its key strips.
 #[test]
 fn layers_follow_bus_depth() {
     let mut show = new_show();
@@ -196,7 +198,7 @@ fn layers_follow_bus_depth() {
     let main = add_bus(&mut show, Width::Stereo, Some(0));
     let group = add_bus(&mut show, Width::Stereo, None);
     let aux = add_bus(&mut show, Width::Mono, None);
-    add_bus(&mut show, Width::Stereo, None);
+    let unused = add_bus(&mut show, Width::Stereo, None);
     add_send(
         &mut show,
         StripRef::Bus(main),
@@ -229,14 +231,14 @@ fn layers_follow_bus_depth() {
         layout.layers,
         [
             vec![Job::Channels(0..8), Job::Channels(8..9)],
-            vec![Job::Bus(11), Job::Bus(12), Job::Bus(13)],
-            vec![Job::Bus(10)],
+            vec![Job::Bus(11)],
+            vec![Job::Bus(10), Job::Bus(12), Job::Bus(13)],
             vec![Job::Bus(9)],
             vec![Job::Outputs(0..2)],
         ]
     );
     let costs: Vec<usize> = layout.costs().iter().map(Vec::len).collect();
-    assert_eq!(costs, [2, 3, 1, 1, 1, 1]);
+    assert_eq!(costs, [2, 1, 3, 1, 1, 1]);
     let main_sources: Vec<usize> = layout.sources[layout.strips[10].sources.clone()]
         .iter()
         .map(|source| source.from)
@@ -246,6 +248,42 @@ fn layers_follow_bus_depth() {
         op: Op::Source(Width::Mono),
         count: 4,
     }));
+
+    let assert_order = |layout: &Layout| {
+        let layer = |strip: usize| {
+            (layout.layers.iter())
+                .position(|jobs| {
+                    jobs.iter().any(|job| match job {
+                        Job::Channels(channels) => channels.contains(&strip),
+                        Job::Bus(bus) => *bus == strip,
+                        _ => false,
+                    })
+                })
+                .expect("every strip has a task")
+        };
+        for source in &layout.sources {
+            assert!(layer(source.from) < layer(source.to), "{source:?}");
+        }
+        for key in &layout.keys {
+            assert!(layer(key.from) < layer(key.strip), "{key:?}");
+        }
+    };
+    assert_order(&layout);
+    // A channel keyed from a bus holds that bus before it.
+    let gate = add_fx(&mut show, channels[8], FxKind::Gate, &[]);
+    let keyed = show
+        .fx
+        .iter_mut()
+        .find(|fx| fx.id == gate)
+        .expect("the gate");
+    keyed.key = Some(lambda_model::KeySource {
+        strip: StripRef::Bus(unused),
+        tap: DirectTap::PostFader,
+    });
+    show.validate().expect("valid show");
+    let layout = Layout::new(&show, plan_config(9, 3), crate::FxKinds::ALL);
+    assert_eq!(layout.keys.len(), 1);
+    assert_order(&layout);
 }
 
 /// An impulse through a channel with a 2x-saturation insert (32 frames of
