@@ -139,13 +139,28 @@ call. They match Tunnel `docs/architecture.md` section 10.
   of 10 ms stages (`COMPENSATION_STAGE_MS`), whatever the channel range.
   Admission prices a bus's trim, polarity and delay as one `Op::BusInput`
   per bus, and a channel's alignment is part of its `Op::Strip`. Every
-  stage of a compensation delay runs on every block. The op that holds a
+  stage of a compensation delay runs on every block, except the delay of a
+  settled bus source, which reads the history of its tap ("Settled sends"
+  below). The op that holds a
   delay (a bus source, an output, a key, a rack's dry and wet delays, a
   cue delay) covers its first stage; each further stage costs one
   `Op::BusInput` per delay channel (`Op::Wide` past two). That op measures
   one delay line per channel with trim and polarity, so it bounds a stage,
   and the calibration format does not change. So a long fixed latency or
   a long compensation path is in admission and the load report.
+- **Settled sends** (22 December 2026, `plan/mix.rs`). A strip keeps its
+  taps, with their mute gains, for as many blocks as the longest
+  compensation delay of its sends. A send of a mono or stereo strip into a
+  mono or stereo bus reads the delayed samples there, and its own delay
+  rests, also while a new plan's change of the delay crossfades. Its own
+  delay runs while it holds other samples than the tap: a new send that
+  rises, a new route, a new pre-fader point.
+  While no source of a bus moves, the bus keeps its sources as a list and
+  adds them up to 8 in a pass, in source order, so every sum has the bits
+  of one pass per source. A set of any value of a source, and a plan
+  change, drop the list for that block. Off sends are not in it. The
+  prices do not count on this: a source keeps the price of its own delay
+  with every ramp in motion.
 - **Bus formats** (14 November 2026, the faults and console features plan,
   E1; the arithmetic is `spec/dsp/base.md`, "Bus formats"). A surround bus
   (LCR and up) has taps of N channels and no pan stage; its output is the

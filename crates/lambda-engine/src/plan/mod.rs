@@ -159,6 +159,7 @@ mod buffer;
 mod build;
 mod layout;
 mod meters;
+mod mix;
 mod rack;
 mod signals;
 mod state;

@@ -9,8 +9,8 @@ use std::sync::Arc;
 use atomic_refcell::{AtomicRef, AtomicRefCell, AtomicRefMut};
 use lambda_dsp::automix::Member;
 use lambda_dsp::base::{
-    AlignmentDelay, GAIN_RAMP_MS, GainStage, MAX_BUS_DELAY_MS, MUTE_RAMP_MS, Mute, PeakMeter,
-    StereoMode, delay_samples, sum_into,
+    AlignmentDelay, GAIN_RAMP_MS, GainStage, MAX_BUS_DELAY_MS, MUTE_RAMP_MS, Mute, StereoMode,
+    StripGains, delay_samples, gain_into, peak, strip_end, sum_into,
 };
 use lambda_dsp::{BusFormat, FxLatency, MAX_BUS_CHANNELS, MAX_METERS, SampleRate, Width};
 use lambda_model::{
@@ -25,13 +25,15 @@ use crate::rack::{RackHost, RackKey, RackRuntime, RackSpec, RuntimeKind};
 
 use super::analyser::{Analyser, MeterSource, MeterTx, TapSource};
 use super::automix::GroupState;
-use super::layout::{CuePlan, Job, OutputPlan, OutputSignal, Target, side_index};
+use super::layout::{CuePlan, Job, OutputPlan, OutputSignal, SourcePlan, Target, side_index};
 use super::meters::MeteredFx;
+use super::mix::{COPIES, Lane, PASS, TapHistory, TapPlace, add_pass};
 use super::rack::{Rack, RackStats};
 use super::signals::{Reads, Signals};
 use super::state::{
     Compensation, Cue, CueDelay, CueSource, External, Insert, KeyFeed, Listen, Monitor, Source,
-    StripState, Taps, gain_chunks, linked_gain, pan_into, polarity, rising, stage_gain,
+    Step, StripState, Taps, gain_chunks, is_flushed, linked_gain, pan_into, polarity, rising,
+    stage_gain,
 };
 use super::{FxCells, Layout, Meters, ParamSlot, PlanConfig, PlanId, Planar};
 
@@ -57,8 +59,12 @@ pub struct Plan {
     /// The I/O output block. [`Plan::output`] assembles it after the
     /// block.
     output: AtomicRefCell<Planar>,
-    /// By strip index.
-    strips: Box<[StripCell]>,
+    /// The state of each strip, by strip index.
+    strips: Box<[AtomicRefCell<StripState>]>,
+    /// The taps of the strips, one bank per task that writes them.
+    taps: Box<[AtomicRefCell<Box<[TapHistory]>>]>,
+    /// The place of each strip's taps, by strip index.
+    places: Box<[TapPlace]>,
     /// By FX index of the layout.
     fx: Box<[AtomicRefCell<Insert>]>,
     /// By rack index of the layout.
@@ -66,15 +72,12 @@ pub struct Plan {
     /// The counters of each rack, by rack index. A carried rack shares its
     /// counters with the plan before.
     rack_stats: Box<[Arc<RackStats>]>,
-    /// By source index of the layout.
-    sources: Box<[AtomicRefCell<Source>]>,
+    /// By strip index minus the channel count. The bus's task owns each.
+    buses: Box<[AtomicRefCell<BusMix>]>,
     /// By key index of the layout. The keyed strip's task owns each.
     keys: Box<[AtomicRefCell<KeyFeed>]>,
     /// The key listen of Cue A and of Cue B, by [`CueId::index`].
     listens: [Listen; 2],
-    /// One work buffer (stereo) per bus, by strip index minus the channel
-    /// count.
-    scratch: Box<[AtomicRefCell<Planar>]>,
     /// Cue A and Cue B, by [`CueId::index`]; `None` for a cue bus that no
     /// output plays. Its cue task owns it; [`Plan::output`] reads it.
     cues: [Option<AtomicRefCell<Cue>>; 2],
@@ -95,11 +98,21 @@ pub struct Plan {
     analyser: Analyser,
 }
 
-/// The buffers and state of one strip.
+/// The sources of one bus and their work buffers.
 #[derive(Debug)]
-struct StripCell {
-    taps: AtomicRefCell<Taps>,
-    state: AtomicRefCell<StripState>,
+struct BusMix {
+    /// In source order: those of [`StripPlan::sources`](super::layout::StripPlan).
+    sources: Box<[Source]>,
+    /// As wide as the widest source, and at least stereo.
+    scratch: Planar,
+    /// The work buffer of [`add_pass`].
+    copies: Planar,
+    /// The settled sources, in source order.
+    lanes: Vec<Lane>,
+    /// The follow pan switch of the last block, while every source of the
+    /// bus is off or in `lanes` and nothing set a value of one since: then
+    /// the lanes hold for this block too. [`Plan::source`] clears it.
+    steady: Option<bool>,
 }
 
 /// The scratch, compensation and fade of one output patch entry.
@@ -784,17 +797,8 @@ impl Plan {
                 (show.buses.iter().enumerate())
                     .map(|(i, bus)| StripState::bus(rate, bus, show, rise(channels + i))),
             );
-        let strips = (layout.strips.iter().zip(states))
-            .map(|(plan, state)| StripCell {
-                taps: AtomicRefCell::new(Taps::new(
-                    plan.format.channels(),
-                    frames,
-                    plan.pre_insert,
-                    plan.sends,
-                )),
-                state: AtomicRefCell::new(state),
-            })
-            .collect();
+        let strips = states.map(AtomicRefCell::new).collect();
+        let (taps, places) = tap_banks(&layout);
         let starts_dry = handover.starts_dry(&layout, &carry);
         let fx = (layout.fx.iter().zip(starts_dry))
             .map(|(plan, dry)| {
@@ -815,11 +819,10 @@ impl Plan {
                 AtomicRefCell::new(insert)
             })
             .collect();
-        let sources = new_sources(&layout, show, fade);
+        let buses = new_buses(&layout, show, fade);
         let keys = (layout.keys.iter())
             .map(|key| AtomicRefCell::new(KeyFeed::new(rate, frames, key.width, key.delay, fade)))
             .collect();
-        let scratch = bus_scratch(&layout);
         let cues = CueId::ALL.map(|cue| {
             (layout.cues[cue.index()])
                 .map(|plan| AtomicRefCell::new(new_cue(&layout, show, cue, plan, fade)))
@@ -845,13 +848,14 @@ impl Plan {
             input: AtomicRefCell::new(Planar::new(usize::from(config.io.inputs), frames)),
             output: AtomicRefCell::new(Planar::new(usize::from(config.io.outputs), frames)),
             strips,
+            taps,
+            places,
             fx,
             racks: rack_cells,
             rack_stats,
-            sources,
+            buses,
             keys,
             listens: [(); 2].map(|()| Listen::new(frames)),
-            scratch,
             cues,
             signals: AtomicRefCell::new(signals),
             outputs,
@@ -1072,13 +1076,13 @@ impl Plan {
             return;
         }
         for &(o, pre_insert) in &self.handover.fade {
-            old.strips[o].state.borrow_mut().fade.down(pre_insert);
+            old.strips[o].borrow_mut().fade.down(pre_insert);
         }
         for &fx in &self.handover.dry {
             old.fx[fx].borrow_mut().leave();
         }
         for &source in &self.handover.sends {
-            old.sources[source].borrow_mut().leave();
+            old.source(source).leave();
         }
         for &output in &self.handover.outputs {
             old.outputs[output].borrow_mut().fade.set_muted(true);
@@ -1113,19 +1117,18 @@ impl Plan {
         let carried = self.carry.from == Some(old.id) && old.id != self.id;
         if carried {
             for &(o, n) in &self.carry.strips {
-                swap(&self.strips[n].state, &old.strips[o].state);
+                swap(&self.strips[n], &old.strips[o]);
+                (self.taps_mut(n)).take_over(&mut old.taps_mut(o));
                 // A preamp model that turns on or off keeps the stage that
                 // this plan built; the strip fades over the change.
-                let (mut state, mut built) = (
-                    self.strips[n].state.borrow_mut(),
-                    old.strips[o].state.borrow_mut(),
-                );
+                let (mut state, mut built) =
+                    (self.strips[n].borrow_mut(), old.strips[o].borrow_mut());
                 if state.input.preamp.is_some() != built.input.preamp.is_some() {
                     mem::swap(&mut state.input.preamp, &mut built.input.preamp);
                 }
             }
             for &(n, wait) in &self.handover.rise {
-                self.strips[n].state.borrow_mut().fade.up(wait);
+                self.strips[n].borrow_mut().fade.up(wait);
             }
             for &(o, n) in &self.carry.fx {
                 swap(&self.fx[n], &old.fx[o]);
@@ -1135,10 +1138,9 @@ impl Plan {
                 self.racks[n].borrow_mut().take_over(&mut old, same_delays);
             }
             for &(o, n) in &self.carry.sources {
-                swap(&self.sources[n], &old.sources[o]);
-                self.sources[n]
-                    .borrow_mut()
-                    .set_plan(&self.layout.sources[n]);
+                let mut source = self.source(n);
+                mem::swap(&mut *source, &mut *old.source(o));
+                source.set_plan(&self.layout.sources[n]);
             }
             for &(o, n) in &self.carry.keys {
                 swap(&self.keys[n], &old.keys[o]);
@@ -1235,13 +1237,13 @@ impl Plan {
         let rate = self.config.rate;
         match (target, value) {
             (Target::Source(strip), ParamValue::Source(side)) => {
-                self.strips[strip].state.borrow_mut().source.set(side);
+                self.strips[strip].borrow_mut().source.set(side);
             }
             (Target::Trim(strip), ParamValue::Number(db)) => {
-                (self.strips[strip].state.borrow_mut().input.trim).set_gain_db(db);
+                (self.strips[strip].borrow_mut().input.trim).set_gain_db(db);
             }
             (Target::Invert(strip, side), ParamValue::Switch(invert)) => {
-                let mut state = self.strips[strip].state.borrow_mut();
+                let mut state = self.strips[strip].borrow_mut();
                 if let Some(slot) = state.input.polarity.get_mut(side) {
                     slot.set(polarity(invert));
                 }
@@ -1250,29 +1252,29 @@ impl Plan {
                 // The model keeps a channel within 340 ms; each ring clamps
                 // to its own maximum.
                 let samples = delay_samples(rate, ms, MAX_BUS_DELAY_MS);
-                for delay in &mut self.strips[strip].state.borrow_mut().input.delay {
+                for delay in &mut self.strips[strip].borrow_mut().input.delay {
                     delay.set_delay_samples(samples);
                 }
             }
             (Target::StereoMode(strip), ParamValue::Number(code)) => {
                 let mode = StereoMode::from_number(code);
-                let mut state = self.strips[strip].state.borrow_mut();
+                let mut state = self.strips[strip].borrow_mut();
                 if let (Some(image), Some(mode)) = (&mut state.input.image, mode) {
                     image.set_mode(mode);
                 }
             }
             (Target::Preamp(strip, param), ParamValue::Number(value)) => {
-                if let Some(preamp) = &mut self.strips[strip].state.borrow_mut().input.preamp {
+                if let Some(preamp) = &mut self.strips[strip].borrow_mut().input.preamp {
                     preamp.set_param(param.0, value);
                 }
             }
             (Target::StereoWidth(strip), ParamValue::Number(percent)) => {
-                if let Some(image) = &mut self.strips[strip].state.borrow_mut().input.image {
+                if let Some(image) = &mut self.strips[strip].borrow_mut().input.image {
                     image.set_width(percent / 100.0);
                 }
             }
             (Target::Mute(strip), ParamValue::Switch(muted)) => {
-                self.strips[strip].state.borrow_mut().mute.set_muted(muted);
+                self.strips[strip].borrow_mut().mute.set_muted(muted);
                 self.automix_member(strip, |group, k| group.set_muted(k, muted));
             }
             (Target::AutomixGroup(group, param), value) => {
@@ -1303,26 +1305,26 @@ impl Plan {
                 });
             }
             (Target::Fader(strip), ParamValue::Number(db)) => {
-                self.strips[strip].state.borrow_mut().fader.set_gain_db(db);
+                self.strips[strip].borrow_mut().fader.set_gain_db(db);
             }
             (Target::Pan(strip), ParamValue::Number(pan)) => {
-                (self.strips[strip].state.borrow_mut().pan).set_position(pan / 100.0);
+                (self.strips[strip].borrow_mut().pan).set_position(pan / 100.0);
                 self.follow(strip, None, pan);
             }
             (Target::FollowPan(strip), ParamValue::Switch(follow)) => {
-                self.strips[strip].state.borrow_mut().follow_pan = follow;
+                self.strips[strip].borrow_mut().follow_pan = follow;
             }
             (Target::SendLevel(source), ParamValue::Number(db)) => {
-                self.sources[source].borrow_mut().send.gain.set_gain_db(db);
+                self.source(source).send.gain.set_gain_db(db);
             }
             (Target::SendPan(source), ParamValue::Number(pan)) => {
-                self.sources[source].borrow_mut().set_pan(pan);
+                self.source(source).set_pan(pan);
             }
             (Target::SendTap(source), ParamValue::Tap(tap)) => {
-                self.sources[source].borrow_mut().set_tap(tap);
+                self.source(source).set_tap(tap);
             }
             (Target::SendOn(source), ParamValue::Switch(on)) => {
-                self.sources[source].borrow_mut().set_on(on);
+                self.source(source).set_on(on);
             }
             (Target::Fx(fx, param), ParamValue::Number(value)) => {
                 self.fx[fx].borrow_mut().set_param(param, value);
@@ -1374,9 +1376,9 @@ impl Plan {
         match target {
             Target::Position(strip, param) => self.follow(strip, Some(param), value),
             Target::SendPosition(source, param) => {
-                self.sources[source].borrow_mut().set_position(param, value);
+                self.source(source).set_position(param, value);
             }
-            Target::SendLfe(source) => self.sources[source].borrow_mut().set_lfe(value),
+            Target::SendLfe(source) => self.source(source).set_lfe(value),
             _ => {}
         }
     }
@@ -1387,8 +1389,69 @@ impl Plan {
     fn follow(&self, strip: usize, param: Option<lambda_model::ChannelParam>, value: f32) {
         let outgoing = &self.layout.outgoing[self.layout.strips[strip].outgoing.clone()];
         for &source in outgoing {
-            self.sources[source].borrow_mut().follow(param, value);
+            self.source(source).follow(param, value);
         }
+    }
+
+    /// The state of one source, by source index of the layout, for change.
+    fn source(&self, index: usize) -> AtomicRefMut<'_, Source> {
+        let bus = self.layout.sources[index].to;
+        let first = self.layout.strips[bus].sources.start;
+        AtomicRefMut::map(self.buses[bus - self.layout.channels].borrow_mut(), |bus| {
+            bus.steady = None;
+            &mut bus.sources[index - first]
+        })
+    }
+
+    /// The taps of a strip, by strip index.
+    fn taps(&self, strip: usize) -> AtomicRef<'_, TapHistory> {
+        let TapPlace { bank, index } = self.places[strip];
+        AtomicRef::map(self.taps[bank].borrow(), |bank| &bank[index])
+    }
+
+    /// The taps of a strip, by strip index, for its task and for the lead
+    /// between blocks. The other strips of the task share the borrow.
+    fn taps_mut(&self, strip: usize) -> AtomicRefMut<'_, TapHistory> {
+        let TapPlace { bank, index } = self.places[strip];
+        AtomicRefMut::map(self.taps[bank].borrow_mut(), |bank| &mut bank[index])
+    }
+
+    /// Adds `lanes` to `bus` in order, [`PASS`] or fewer in a pass.
+    fn add_lanes(&self, lanes: &[Lane], copies: &mut Planar, bus: &mut Planar) {
+        for mut lanes in lanes.chunk_by(Lane::joins) {
+            while let Some((pass, rest)) = lanes.split_first_chunk::<PASS>() {
+                self.add_pass(pass, copies, bus);
+                lanes = rest;
+            }
+            if let Some((pass, rest)) = lanes.split_first_chunk::<4>() {
+                self.add_pass(pass, copies, bus);
+                lanes = rest;
+            }
+            if let Some((pass, rest)) = lanes.split_first_chunk::<2>() {
+                self.add_pass(pass, copies, bus);
+                lanes = rest;
+            }
+            if let Some((pass, _)) = lanes.split_first_chunk::<1>() {
+                self.add_pass(pass, copies, bus);
+            }
+        }
+    }
+
+    /// One pass of [`Plan::add_lanes`]. Lanes in a row whose taps one task
+    /// wrote share a borrow.
+    fn add_pass<const N: usize>(&self, lanes: &[Lane; N], copies: &mut Planar, bus: &mut Planar) {
+        let banks: [Option<AtomicRef<'_, Box<[TapHistory]>>>; N] = std::array::from_fn(|slot| {
+            let bank = lanes[slot].from.bank;
+            (slot == 0 || lanes[slot - 1].from.bank != bank).then(|| self.taps[bank].borrow())
+        });
+        let mut bank: &[TapHistory] = &[];
+        let from = std::array::from_fn(|slot| {
+            if let Some(next) = &banks[slot] {
+                bank = next;
+            }
+            &bank[lanes[slot].from.index]
+        });
+        add_pass(from, lanes, copies, bus);
     }
 
     /// The I/O input block, for the lead to fill before the block.
@@ -1439,11 +1502,7 @@ impl Plan {
                 }
             }
             if self.meters.outputs_on() {
-                self.meters.outputs(output.iter().map(|channel| {
-                    let mut meter = PeakMeter::new(Width::Mono);
-                    meter.accumulate(&[channel]);
-                    meter.read_and_reset()[0]
-                }));
+                self.meters.outputs(output.iter().map(peak));
             }
         }
         self.output.borrow()
@@ -1451,11 +1510,9 @@ impl Plan {
 
     /// One channel: [`Plan::channel_input`], [`Plan::inserts`], then
     /// [`Plan::finish`]. `analysing` is the analyser mask of the block.
-    fn run_channel(&self, index: usize, analysing: u32) {
-        let cell = &self.strips[index];
-        let mut taps = cell.taps.borrow_mut();
-        let mut state = cell.state.borrow_mut();
-        let (taps, state) = (&mut *taps, &mut *state);
+    fn run_channel(&self, index: usize, history: &mut TapHistory, analysing: u32) {
+        let mut state = self.strips[index].borrow_mut();
+        let (taps, state) = (history.advance(), &mut *state);
         self.channel_input(index, taps, state, analysing);
         self.inserts(index, taps, state, analysing);
         self.finish(index, taps, state, analysing);
@@ -1481,11 +1538,11 @@ impl Plan {
             .zip(kernels.iter_mut())
             .zip(members.iter_mut())
         {
-            let cell = &self.strips[index];
-            let mut taps = cell.taps.borrow_mut();
-            let mut strip = cell.state.borrow_mut();
-            self.channel_input(index, &mut taps, &mut strip, analysing);
-            self.inserts(index, &mut taps, &mut strip, analysing);
+            let mut history = self.taps_mut(index);
+            let taps = history.advance();
+            let mut strip = self.strips[index].borrow_mut();
+            self.channel_input(index, taps, &mut strip, analysing);
+            self.inserts(index, taps, &mut strip, analysing);
             for (side, pad) in taps.pre.iter_mut().zip(&mut pads.pad) {
                 pad.process(side);
             }
@@ -1505,19 +1562,19 @@ impl Plan {
             member.apply(&mut sides[..width], frames);
         };
         for (&index, member) in plan.members.iter().zip(kernels.iter_mut()) {
-            let cell = &self.strips[index];
-            let mut taps = cell.taps.borrow_mut();
-            let mut strip = cell.state.borrow_mut();
+            let mut history = self.taps_mut(index);
+            let taps = history.now_mut();
+            let mut strip = self.strips[index].borrow_mut();
             if plan.monitors {
                 gain(member, &mut taps.pre);
-                self.pre_fader(index, &mut taps, &mut strip, analysing);
+                self.pre_fader(index, taps, &mut strip, analysing);
             } else {
-                self.pre_fader(index, &mut taps, &mut strip, analysing);
+                self.pre_fader(index, taps, &mut strip, analysing);
                 gain(member, &mut taps.post);
             }
             let (db, open) = member.meter();
             self.meters.automix(index, db, open);
-            self.post_fader(index, &mut taps, &mut strip, analysing);
+            self.post_fader(index, taps, &mut strip, analysing);
         }
     }
 
@@ -1528,6 +1585,28 @@ impl Plan {
         let inputs = &self.layout.strips[index].inputs;
         let first = |side: SourceSide| inputs[side_index(side)];
         let io = self.input.borrow();
+        if let (Some(side), Some(trim), 0) = (
+            state.source.settled(),
+            state.input.trim.settled(),
+            analysing,
+        ) {
+            // The common case: the copy, the input meter and the trim in one
+            // pass. An unpatched side is silence, whose peak is 0.
+            let first = first(side);
+            let sides = taps.pre.iter_mut().enumerate();
+            let peaks = sides.map(|(offset, channel)| {
+                let Some(first) = first else {
+                    channel.fill(0.0);
+                    return 0.0;
+                };
+                gain_into(io.channel(first + offset), trim, channel)
+            });
+            self.meters.peak(index, MeterTap::Input, peaks);
+            drop(io);
+            state.input.polarity(&mut taps.pre);
+            self.align_input(taps, state);
+            return;
+        }
         if let Some(side) = state.source.settled() {
             for (offset, channel) in taps.pre.iter_mut().enumerate() {
                 match first(side) {
@@ -1548,6 +1627,13 @@ impl Plan {
         drop(io);
         self.tap(index, MeterTap::Input, &taps.pre, analysing);
         state.input.trim(&mut taps.pre);
+        self.align_input(taps, state);
+    }
+
+    /// The input of a channel after trim and polarity: the preamp model, the
+    /// stereo image and the alignment, then the pre-insert tap.
+    #[allow(clippy::unused_self, reason = "a stage of the strip, as the others")]
+    fn align_input(&self, taps: &mut Taps, state: &mut StripState) {
         state.input.preamp(&mut taps.pre);
         state.input.image(&mut taps.pre);
         state.input.delay(&mut taps.pre);
@@ -1558,19 +1644,13 @@ impl Plan {
     /// talkback where it is their destination, trim and polarity, then
     /// [`Plan::finish`] (with the bus delay after the inserts).
     fn run_bus(&self, index: usize, analysing: u32) {
-        let cell = &self.strips[index];
-        let mut taps = cell.taps.borrow_mut();
-        let mut state = cell.state.borrow_mut();
-        let mut scratch = self.scratch[index - self.layout.channels].borrow_mut();
+        let mut history = self.taps_mut(index);
+        let taps = history.advance();
+        let mut state = self.strips[index].borrow_mut();
         taps.pre.fill(0.0);
-        let range = self.layout.strips[index].sources.clone();
-        for (source, plan) in self.sources[range.clone()]
-            .iter()
-            .zip(&self.layout.sources[range])
-        {
-            let from = self.strips[plan.from].taps.borrow();
-            (source.borrow_mut()).mix(&from, state.follow_pan, &mut scratch, &mut taps.pre);
-        }
+        let mut mix = self.buses[index - self.layout.channels].borrow_mut();
+        self.mix_sources(index, &mut mix, state.follow_pan, &mut taps.pre);
+        drop(mix);
         let reads = self.layout.strips[index].signals;
         if reads != Reads::default() {
             self.signals.borrow().mix(reads, &mut taps.pre);
@@ -1578,8 +1658,48 @@ impl Plan {
         self.tap(index, MeterTap::Input, &taps.pre, analysing);
         state.input.trim(&mut taps.pre);
         taps.keep_pre_insert();
-        self.inserts(index, &mut taps, &mut state, analysing);
-        self.finish(index, &mut taps, &mut state, analysing);
+        self.inserts(index, taps, &mut state, analysing);
+        self.finish(index, taps, &mut state, analysing);
+    }
+
+    /// Adds the sources of the bus at strip index `index` to `bus`, in
+    /// source order: in the lanes of the last block while every source is
+    /// steady, else each source on its own terms.
+    fn mix_sources(&self, index: usize, mix: &mut BusMix, follow_pan: bool, bus: &mut Planar) {
+        let BusMix {
+            sources,
+            scratch,
+            copies,
+            lanes,
+            steady,
+        } = mix;
+        if *steady == Some(follow_pan) {
+            self.add_lanes(lanes, copies, bus);
+            return;
+        }
+        lanes.clear();
+        let mut added = 0;
+        let mut moving = false;
+        let plans = &self.layout.sources[self.layout.strips[index].sources.clone()];
+        for (source, plan) in sources.iter_mut().zip(plans) {
+            let step = source.prepare(&self.taps(plan.from), follow_pan, scratch, bus.channels());
+            match step {
+                Step::Off => {}
+                // One lane per source: `lanes` has room for every source.
+                Step::Settled(source) => {
+                    lanes.push(Lane::new(self.places[plan.from], source, bus.frames()));
+                }
+                Step::Moving { channels } => {
+                    // The sources before this one come first.
+                    self.add_lanes(&lanes[added..], copies, bus);
+                    added = lanes.len();
+                    source.add(channels, scratch, bus);
+                    moving = true;
+                }
+            }
+        }
+        self.add_lanes(&lanes[added..], copies, bus);
+        *steady = (!moving).then_some(follow_pan);
     }
 
     /// The inserts of a strip, in order.
@@ -1685,8 +1805,52 @@ impl Plan {
     }
 
     /// The common strip end, after the inserts: [`Plan::pre_fader`], then
-    /// [`Plan::post_fader`].
+    /// [`Plan::post_fader`]. While mute, fader and pan are settled, the
+    /// taps and their meters come from one pass over the strip.
     fn finish(&self, index: usize, taps: &mut Taps, state: &mut StripState, analysing: u32) {
+        let width = match taps.pre.channels() {
+            1 => Width::Mono,
+            2 => Width::Stereo,
+            _ => return self.finish_stages(index, taps, state, analysing),
+        };
+        let (Some(mute), Some(fader), Some(pan)) = (
+            state.mute.settled(),
+            state.fader.settled(),
+            state.pan.settled(width),
+        ) else {
+            return self.finish_stages(index, taps, state, analysing);
+        };
+        self.fade_strip(index, taps, state);
+        taps.mute.settle(mute);
+        let gains = StripGains { mute, fader };
+        let mut outputs = taps.panned.iter_mut().zip(pan);
+        let mut pre = [0.0; 2];
+        let mut post = [0.0; 2];
+        taps.flushed = (taps.pre_insert.iter().flatten()).all(is_flushed);
+        for (side, (signal, faded)) in taps.pre.iter().zip(taps.post.iter_mut()).enumerate() {
+            let end = match (width, outputs.next()) {
+                (Width::Mono, Some(left)) => {
+                    let Some(right) = outputs.next() else { return };
+                    strip_end(signal, gains, faded, [left, right])
+                }
+                (Width::Stereo, Some(output)) => strip_end(signal, gains, faded, [output]),
+                (_, None) => return,
+            };
+            (pre[side], post[side]) = (end.pre, end.post);
+            taps.flushed &= end.flushed;
+        }
+        let channels = width.channels();
+        for (tap, peaks, signal) in [
+            (MeterTap::PreFader, pre, &taps.pre),
+            (MeterTap::PostFader, post, taps.output()),
+        ] {
+            (self.meters).peak(index, tap, peaks.into_iter().take(channels));
+            (self.analyser).copy(analysing, TapSource::Strip(index, tap), signal);
+        }
+    }
+
+    /// [`Plan::finish`] stage by stage.
+    fn finish_stages(&self, index: usize, taps: &mut Taps, state: &mut StripState, analysing: u32) {
         self.pre_fader(index, taps, state, analysing);
         self.post_fader(index, taps, state, analysing);
     }
@@ -1695,6 +1859,19 @@ impl Plan {
     /// the strip fade, the pre-fader tap and its meter, and the copy into
     /// the post-fader buffer.
     fn pre_fader(&self, index: usize, taps: &mut Taps, state: &mut StripState, analysing: u32) {
+        self.fade_strip(index, taps, state);
+        self.tap(index, MeterTap::PreFader, &taps.pre, analysing);
+        if self.layout.strips[index].sends {
+            taps.note_flushed();
+        }
+        for (post, pre) in taps.post.iter_mut().zip(&taps.pre) {
+            post.copy_from_slice(pre);
+        }
+    }
+
+    /// The delay of a bus, then the strip fade, which leaves the pre-fader
+    /// signal.
+    fn fade_strip(&self, index: usize, taps: &mut Taps, state: &mut StripState) {
         let plan = &self.layout.strips[index];
         if index >= self.layout.channels {
             state.input.delay(&mut taps.pre);
@@ -1708,11 +1885,6 @@ impl Plan {
         state
             .fade
             .apply(taps, [first.as_deref_mut(), second.as_deref_mut()]);
-        drop(listens);
-        self.tap(index, MeterTap::PreFader, &taps.pre, analysing);
-        for (post, pre) in taps.post.iter_mut().zip(&taps.pre) {
-            post.copy_from_slice(pre);
-        }
     }
 
     /// The strip after the pre-fader tap: mute, fader, the post-fader tap,
@@ -1741,7 +1913,8 @@ impl Plan {
         if plan.from == index {
             feed.feed(taps.pre_insert.as_ref());
         } else {
-            let from = self.strips[plan.from].taps.borrow();
+            let history = self.taps(plan.from);
+            let from = history.now();
             feed.feed(match plan.tap {
                 DirectTap::PreInsert => from.pre_insert.as_ref(),
                 DirectTap::PreFader => Some(&from.pre),
@@ -1806,7 +1979,7 @@ impl Plan {
         *idle_hold = idle_hold.saturating_sub(frames);
         bus.fill(0.0);
         if let Some(index) = plan.idle {
-            idle.process(self.strips[index].taps.borrow().output(), scratch, |_| {});
+            idle.process(self.taps(index).now().output(), scratch, |_| {});
             if idle_gate.settled() != Some(0.0) {
                 if idle_gate.settled() != Some(1.0) {
                     linked_gain(scratch, |gains| idle_gate.next_gains(gains));
@@ -1816,12 +1989,12 @@ impl Plan {
                 }
             }
         }
-        let strips = self.strips.iter().zip(sources.iter_mut());
-        for (index, (strip, source)) in strips.enumerate() {
+        for (index, source) in sources.iter_mut().enumerate() {
             let Some(solo) = source.begin(frames) else {
                 continue;
             };
-            let taps = strip.taps.borrow();
+            let history = self.taps(index);
+            let taps = history.now();
             let signal = match solo {
                 Solo::Off => continue,
                 Solo::Pfl => &taps.pre,
@@ -1910,7 +2083,8 @@ impl Plan {
                 OutputSignal::Direct { channel, tap } => (Some(channel), Some(tap)),
             };
             if let Some(strip) = strip {
-                let taps = self.strips[strip].taps.borrow();
+                let history = self.taps(strip);
+                let taps = history.now();
                 let signal = match tap {
                     None => taps.output(),
                     Some(DirectTap::PreInsert) => {
@@ -1922,6 +2096,13 @@ impl Plan {
                     Some(DirectTap::PreFader) => &taps.pre,
                     Some(DirectTap::PostFader) => &taps.post,
                 };
+                if (fade.settled()).is_some_and(|gain| gain.to_bits() == 1.0_f32.to_bits()) {
+                    let sides = scratch.iter_mut().zip(signal).zip(delays.iter_mut());
+                    for ((destination, source), delay) in sides {
+                        delay.process_from(source, destination);
+                    }
+                    continue;
+                }
                 for (destination, source) in scratch.iter_mut().zip(signal) {
                     destination.copy_from_slice(source);
                 }
@@ -1938,7 +2119,7 @@ impl Plan {
     /// One meter tap of a strip: adds the sample peaks of `signal` to its
     /// meter, and copies it to the analyser slot that reads it, if any.
     fn tap(&self, strip: usize, tap: MeterTap, signal: &Planar, analysing: u32) {
-        self.meters.peak(strip, tap, peaks(signal));
+        self.meters.peak(strip, tap, signal.iter().map(peak));
         self.analyser
             .copy(analysing, TapSource::Strip(strip, tap), signal);
     }
@@ -1947,14 +2128,11 @@ impl Plan {
 /// The sample peaks of `signal`, in channel order. Channels past the
 /// signal's count are 0.
 fn peaks(signal: &Planar) -> [f32; MAX_BUS_CHANNELS] {
-    let mut channels: [&[f32]; MAX_BUS_CHANNELS] = [&[]; MAX_BUS_CHANNELS];
-    for (slot, channel) in channels.iter_mut().zip(signal.iter()) {
-        *slot = channel;
+    let mut peaks = [0.0; MAX_BUS_CHANNELS];
+    for (largest, channel) in peaks.iter_mut().zip(signal) {
+        *largest = peak(channel);
     }
-    let count = signal.channels().min(MAX_BUS_CHANNELS);
-    let mut meter = PeakMeter::with_channels(count);
-    meter.accumulate(&channels[..count]);
-    meter.read_channels_and_reset()
+    peaks
 }
 
 impl Program for Plan {
@@ -1971,9 +2149,11 @@ impl Program for Plan {
         match job {
             Some(Job::Channels(channels)) => {
                 let analysing = self.analyser.mask();
-                channels
-                    .clone()
-                    .for_each(|i| self.run_channel(i, analysing));
+                // The bank of the task holds the taps of its channels, in order.
+                let mut bank = self.taps[self.places[channels.start].bank].borrow_mut();
+                for (index, taps) in channels.clone().zip(bank.iter_mut()) {
+                    self.run_channel(index, taps, analysing);
+                }
             }
             Some(Job::Bus(bus)) => self.run_bus(*bus, self.analyser.mask()),
             Some(Job::Signals) => {
@@ -2062,49 +2242,86 @@ impl Racks {
 
 /// The meter cells of every strip and insert of `layout`, and of its I/O
 /// outputs.
-/// The state of every bus source of `layout`, settled at the values of
-/// `show`. With `fade` (a running engine), each fades in.
-fn new_sources(layout: &Layout, show: &Show, fade: bool) -> Box<[AtomicRefCell<Source>]> {
-    let rate = layout.config().rate;
+/// The silent taps of the strips of `layout`, one bank per task that writes
+/// strips, and the place of each strip in them.
+#[allow(clippy::type_complexity, reason = "two fields of the plan")]
+fn tap_banks(layout: &Layout) -> (Box<[AtomicRefCell<Box<[TapHistory]>>]>, Box<[TapPlace]>) {
+    let PlanConfig { rate, block, .. } = *layout.config();
+    let frames = block.frames();
+    let mut places = vec![TapPlace::default(); layout.strips.len()].into_boxed_slice();
+    let written = layout.layers.iter().flatten().filter_map(|job| match job {
+        Job::Channels(channels) => Some(channels.clone().collect()),
+        Job::Automix(group) => Some(layout.automix[*group].members.clone()),
+        Job::Bus(bus) => Some(vec![*bus]),
+        Job::Signals | Job::Cue(_) | Job::Outputs(_) => None,
+    });
+    let banks = (written.enumerate())
+        .map(|(bank, strips): (usize, Vec<usize>)| {
+            let taps = strips.into_iter().enumerate().map(|(index, strip)| {
+                places[strip] = TapPlace { bank, index };
+                let plan = &layout.strips[strip];
+                let delay = (layout.outgoing[plan.outgoing.clone()].iter())
+                    .map(|&source| {
+                        Compensation::capacity_for(rate, layout.sources[source].capacity())
+                    })
+                    .max();
+                TapHistory::new(frames, delay.unwrap_or(0), || {
+                    Taps::new(plan.format.channels(), frames, plan.pre_insert, plan.sends)
+                })
+            });
+            AtomicRefCell::new(taps.collect())
+        })
+        .collect();
+    (banks, places)
+}
+
+/// The sources of every bus of `layout`, settled at the values of `show`,
+/// and their work buffers. With `fade` (a running engine), each source fades
+/// in.
+fn new_buses(layout: &Layout, show: &Show, fade: bool) -> Box<[AtomicRefCell<BusMix>]> {
     let frames = layout.config().block.frames();
-    (layout.sources.iter())
-        .map(|plan| {
-            let from = layout.strips[plan.from].strip;
-            let send = (show.strip(from).ok())
-                .and_then(|strip| strip.sends().iter().find(|s| s.bus == plan.bus).copied())
-                .unwrap_or_else(|| BusSend::new(plan.bus, Tap::PostFader));
-            let channel = match from {
-                StripRef::Channel(id) => show.channel(id).ok().map(|ch| (ch.pan, ch.position)),
-                StripRef::Bus(_) => None,
-            };
-            AtomicRefCell::new(Source::new(
-                rate,
-                frames,
-                &send,
-                plan,
-                fade,
-                layout.strips[plan.from].format,
-                channel,
-                layout.strips[plan.to].format,
-                (show.buses.iter())
-                    .find(|bus| bus.id == plan.bus)
-                    .is_none_or(|bus| bus.follow_pan),
-            ))
+    (layout.strips[layout.channels..].iter())
+        .map(|bus| {
+            let plans = &layout.sources[bus.sources.clone()];
+            let widest = (plans.iter())
+                .map(|source| layout.strips[source.from].format.channels())
+                .fold(2, usize::max);
+            AtomicRefCell::new(BusMix {
+                sources: (plans.iter())
+                    .map(|plan| new_source(layout, show, plan, fade))
+                    .collect(),
+                scratch: Planar::new(widest, frames),
+                copies: Planar::new(COPIES, frames),
+                lanes: Vec::with_capacity(plans.len()),
+                steady: None,
+            })
         })
         .collect()
 }
 
-/// One work buffer per bus: its widest source, and at least two channels.
-fn bus_scratch(layout: &Layout) -> Box<[AtomicRefCell<Planar>]> {
-    let frames = layout.config().block.frames();
-    (layout.strips[layout.channels..].iter())
-        .map(|bus| {
-            let widest = (layout.sources[bus.sources.clone()].iter())
-                .map(|source| layout.strips[source.from].format.channels())
-                .fold(2, usize::max);
-            AtomicRefCell::new(Planar::new(widest, frames))
-        })
-        .collect()
+/// The state of one bus source of `layout` ([`new_buses`]).
+fn new_source(layout: &Layout, show: &Show, plan: &SourcePlan, fade: bool) -> Source {
+    let from = layout.strips[plan.from].strip;
+    let send = (show.strip(from).ok())
+        .and_then(|strip| strip.sends().iter().find(|s| s.bus == plan.bus).copied())
+        .unwrap_or_else(|| BusSend::new(plan.bus, Tap::PostFader));
+    let channel = match from {
+        StripRef::Channel(id) => show.channel(id).ok().map(|ch| (ch.pan, ch.position)),
+        StripRef::Bus(_) => None,
+    };
+    Source::new(
+        layout.config().rate,
+        layout.config().block.frames(),
+        &send,
+        plan,
+        fade,
+        layout.strips[plan.from].format,
+        channel,
+        layout.strips[plan.to].format,
+        (show.buses.iter())
+            .find(|bus| bus.id == plan.bus)
+            .is_none_or(|bus| bus.follow_pan),
+    )
 }
 
 /// The cue bus `cue` of `layout`, settled at the values of `show`. With
