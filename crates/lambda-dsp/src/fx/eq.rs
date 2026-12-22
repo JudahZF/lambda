@@ -218,6 +218,69 @@ pub(crate) fn flush_state(value: f64) -> f64 {
     }
 }
 
+/// `K` filters side by side as a structure of arrays, so that they share SIMD
+/// registers. Each step ticks every lane once, on an input of its own. In a
+/// plain series each filter waits for the one before it. Here the caller
+/// feeds a lane with the output that the lane before it gave in the last
+/// step: then no lane waits, and lane `k` of a series runs `k` frames late.
+///
+/// A lane also runs in the steps before its first frame and after its last
+/// one. So the caller sets the state of a lane right before its first frame
+/// and takes it right after its last. In between, the lane does the
+/// operations of [`FilterState::tick`], with the same bits.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FilterLanes<const K: usize> {
+    a1: [f64; K],
+    a2: [f64; K],
+    a3: [f64; K],
+    mix: [[f64; K]; 3],
+    ic1: [f64; K],
+    ic2: [f64; K],
+}
+
+impl<const K: usize> FilterLanes<K> {
+    pub(crate) fn new(coefficients: [Coefficients; K]) -> Self {
+        Self {
+            a1: coefficients.map(|c| c.a1),
+            a2: coefficients.map(|c| c.a2),
+            a3: coefficients.map(|c| c.a3),
+            mix: std::array::from_fn(|m| coefficients.map(|c| c.mix[m])),
+            ic1: [0.0; K],
+            ic2: [0.0; K],
+        }
+    }
+
+    pub(crate) fn set_state(&mut self, lane: usize, state: FilterState) {
+        self.ic1[lane] = state.ic1;
+        self.ic2[lane] = state.ic2;
+    }
+
+    pub(crate) fn state(&self, lane: usize) -> FilterState {
+        FilterState {
+            ic1: self.ic1[lane],
+            ic2: self.ic2[lane],
+        }
+    }
+
+    /// Ticks every lane and returns the outputs.
+    #[inline]
+    pub(crate) fn tick(&mut self, input: &[f64; K]) -> [f64; K] {
+        // One operation of all lanes after the other, as a SIMD unit runs
+        // them.
+        let (ic1, ic2) = (self.ic1, self.ic2);
+        let v3 = std::array::from_fn::<f64, K, _>(|k| input[k] - ic2[k]);
+        let v1 = std::array::from_fn::<f64, K, _>(|k| self.a1[k] * ic1[k] + self.a2[k] * v3[k]);
+        let v2 =
+            std::array::from_fn::<f64, K, _>(|k| ic2[k] + self.a2[k] * ic1[k] + self.a3[k] * v3[k]);
+        let [m0, m1, m2] = &self.mix;
+        let output =
+            std::array::from_fn::<f64, K, _>(|k| m0[k] * input[k] + m1[k] * v1[k] + m2[k] * v2[k]);
+        self.ic1 = std::array::from_fn::<f64, K, _>(|k| flush_state(2.0 * v1[k] - ic1[k]));
+        self.ic2 = std::array::from_fn::<f64, K, _>(|k| flush_state(2.0 * v2[k] - ic2[k]));
+        output
+    }
+}
+
 /// One section of [`run_series`]: a TPT SVF, its state per channel, and
 /// the weight that the output stage takes.
 #[derive(Clone, Copy, Debug)]
