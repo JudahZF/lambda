@@ -19,6 +19,7 @@ use quanta_audio_io::{
     WorkgroupMembership,
 };
 use rtrb::{Consumer, Producer, RingBuffer};
+use tunnel_host::audio::FULL_SCALE;
 
 /// The default buffer size that the host asks a device for, in frames. The
 /// settings change it. JACK ignores it: the server owns its buffer size.
@@ -634,6 +635,26 @@ impl<const N: usize> IoBlock for PlanarBlock<'_, N> {
     }
 }
 
+/// Converts samples to 24 bits: rounds, a half away from zero, and clips to
+/// the 24-bit range; NaN gives 0. It gives the bits of
+/// [`tunnel_host::audio::from_f32`], but the compiler vectorises it on every
+/// CPU: `f32::round` is a library call for each sample without SSE4.1, and
+/// so is a cast to `i32` one at a time.
+pub(crate) fn to_24_bit(samples: &[f32], out: &mut [i32]) {
+    for (sample, out) in samples.iter().zip(out) {
+        let sample = if sample.is_nan() { 0.0 } else { *sample };
+        let scaled = (sample * FULL_SCALE).clamp(-FULL_SCALE, FULL_SCALE - 1.0);
+        let size = scaled.abs();
+        // Between 2^23 and 2^24 the f32 values are the integers. So this sum
+        // rounds `size` to an integer, a half to even, and its bits count
+        // the integers from 2^23.
+        let sum = size + FULL_SCALE;
+        let half_down = size - (sum - FULL_SCALE) >= 0.5;
+        let whole = (sum.to_bits() - FULL_SCALE.to_bits()).cast_signed() + i32::from(half_down);
+        *out = if scaled < 0.0 { -whole } else { whole };
+    }
+}
+
 /// The worker hooks of the host: each DSP helper keeps off the plug-in
 /// cores and joins the device's audio workgroup, if it has one, for the
 /// life of the thread.
@@ -788,6 +809,28 @@ mod tests {
             (alone.inputs.to_vec(), alone.outputs.to_vec()),
             (vec![Some(0), Some(1)], vec![Some(0), Some(1)])
         );
+    }
+
+    /// A Tunnel or AES67 output and a recording keep the bits of Tunnel's
+    /// own conversion: over all exponents and signs, at each half step, at
+    /// the clip points and for NaN.
+    #[test]
+    fn to_24_bit_gives_the_bits_of_the_tunnel_conversion() {
+        let halves = (0..=u16::MAX).flat_map(|k| {
+            let step = (f32::from(k) + 0.5) / FULL_SCALE;
+            [step, -step, 1.0 - step, step - 1.0]
+        });
+        let samples: Vec<f32> = (0..=u32::MAX)
+            .step_by(65_521)
+            .map(f32::from_bits)
+            .chain(halves)
+            .chain([1.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY])
+            .collect();
+        let mut expected = vec![0; samples.len()];
+        let mut converted = vec![0; samples.len()];
+        tunnel_host::audio::from_f32(&samples, &mut expected);
+        to_24_bit(&samples, &mut converted);
+        assert_eq!(converted, expected);
     }
 
     #[test]

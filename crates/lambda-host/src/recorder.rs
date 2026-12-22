@@ -1564,7 +1564,7 @@ mod tests {
             .map(|value| 0.5 * value as f32)
             .collect();
         let mut bytes = Vec::new();
-        wav::encode(SampleFormat::Float32, tone.into_iter(), &mut bytes);
+        wav::encode(SampleFormat::Float32, &tone, &mut bytes);
         writer.write(&bytes).unwrap();
         writer.finish(0).unwrap();
         let info = source::probe(&path, FileKind::Wav).unwrap();
@@ -1994,11 +1994,7 @@ mod tests {
         let path = root.join("recordings").join("short.wav");
         let mut writer = wav::Writer::new(File::create(&path).unwrap(), format).unwrap();
         let mut bytes = Vec::new();
-        wav::encode(
-            SampleFormat::Float32,
-            std::iter::repeat_n(0.5, 2_400),
-            &mut bytes,
-        );
+        wav::encode(SampleFormat::Float32, &[0.5; 2_400], &mut bytes);
         writer.write(&bytes).unwrap();
         writer.finish(0).unwrap();
         let mut recorder = Recorder::start(&root).unwrap();
@@ -2081,11 +2077,7 @@ mod tests {
         let path = root.join("recordings").join("short.wav");
         let mut writer = wav::Writer::new(File::create(&path).unwrap(), format).unwrap();
         let mut bytes = Vec::new();
-        wav::encode(
-            SampleFormat::Float32,
-            std::iter::repeat_n(0.5, 2_400),
-            &mut bytes,
-        );
+        wav::encode(SampleFormat::Float32, &[0.5; 2_400], &mut bytes);
         writer.write(&bytes).unwrap();
         writer.finish(0).unwrap();
         let mut recorder = Recorder::start(&root).unwrap();
@@ -2351,11 +2343,7 @@ mod tests {
         let path = root.join("recordings").join("short.wav");
         let mut writer = wav::Writer::new(File::create(&path).unwrap(), format).unwrap();
         let mut bytes = Vec::new();
-        wav::encode(
-            SampleFormat::Float32,
-            std::iter::repeat_n(0.5, 2_400),
-            &mut bytes,
-        );
+        wav::encode(SampleFormat::Float32, &[0.5; 2_400], &mut bytes);
         writer.write(&bytes).unwrap();
         writer.finish(0).unwrap();
         let mut recorder = Recorder::start(&root).unwrap();

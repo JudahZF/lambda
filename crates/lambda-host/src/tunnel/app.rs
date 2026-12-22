@@ -10,11 +10,11 @@ use lambda_engine::plan::{BlockFrames, IoChannels, PlanConfig};
 use lambda_engine::runtime::IoSide;
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
 use tunnel_device::Adoption;
-use tunnel_host::audio::{AudioApp, Block, MAX_FRAMES, from_f32, to_f32};
+use tunnel_host::audio::{AudioApp, Block, MAX_FRAMES, to_f32};
 
 use super::protect::CycleWithhold;
 use super::{CHANNELS, INPUTS, OUTPUTS};
-use crate::audio::PlanarBlock;
+use crate::audio::{PlanarBlock, to_24_bit};
 
 /// [`Shared::origin`] while no engine has taken a cycle.
 const UNMAPPED: u64 = u64::MAX;
@@ -192,7 +192,7 @@ impl AudioApp for EngineApp {
         }
         for (channel, samples) in (0..).zip(&self.output) {
             if let Some(source) = block.source(OUTPUTS, channel) {
-                from_f32(&samples[..frames], source);
+                to_24_bit(&samples[..frames], source);
             }
         }
         if !(rendered && self.send.load(Acquire)) {
