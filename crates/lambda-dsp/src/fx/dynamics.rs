@@ -1,5 +1,7 @@
 //! Linked, feed-forward dynamics. The contract is `spec/dsp/dynamics.md`.
 
+mod batch;
+
 use crate::math::{fast_db_to_gain, fast_level_db, largest, level_magnitude, loudest_db};
 use crate::{
     Kernel, KernelConfig, MeterDesc, PARAM_RAMP_MS, ParamDesc, ParamId, SUBNORMAL_FLOOR,

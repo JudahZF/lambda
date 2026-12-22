@@ -1,9 +1,12 @@
 //! TPT state-variable EQ kernels. See `spec/dsp/eq.md` for the contract.
 
+mod batch;
+
 use std::f64::consts::{PI, SQRT_2};
 use std::ops::Range;
 
 use crate::curve::{Band as ResponseBand, Biquad, Response};
+use crate::fx::batch::{Batch, Signals};
 use crate::{
     Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SUBNORMAL_FLOOR, SampleRate, Smoother,
     flush_subnormal,
@@ -1206,6 +1209,21 @@ macro_rules! equalizer {
                 for band in &mut self.bands {
                     band.reset();
                 }
+            }
+        }
+
+        impl Batch for $name {
+            fn is_ready(&mut self) -> bool {
+                batch::is_ready(&self.bands)
+            }
+
+            fn run<const L: usize, const W: usize>(
+                kernels: &mut [Option<&mut Self>],
+                signals: &mut Signals<'_>,
+            ) {
+                batch::run_bands::<Self, $shapes, $count, L, W>(kernels, signals, |kernel| {
+                    &mut kernel.bands
+                });
             }
         }
     };

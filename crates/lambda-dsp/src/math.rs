@@ -65,7 +65,21 @@ const ROUND_TO_INTEGER: f32 = 12_582_912.0;
 #[inline]
 pub fn fast_exp2(x: f32) -> f32 {
     let inside = (-126.0..128.0).contains(&x);
-    let y = if inside { x } else { 0.0 };
+    let power = exp2_inside(if inside { x } else { 0.0 });
+    if inside {
+        power
+    } else if x >= 128.0 {
+        f32::INFINITY
+    } else if x < -126.0 {
+        0.0
+    } else {
+        x
+    }
+}
+
+/// [`fast_exp2`] for `y` in `-126.0..128.0`.
+#[inline]
+fn exp2_inside(y: f32) -> f32 {
     // The integer part, from the mantissa bits of a sum. A cast `as i32`
     // also saturates, and that costs a vector loop more than the cast.
     let nearest = y + ROUND_TO_INTEGER;
@@ -79,16 +93,7 @@ pub fn fast_exp2(x: f32) -> f32 {
     let [c1, c2, c3, c4, c5] = EXP2;
     let p = 1.0 + f * (c1 + f * (c2 + f * (c3 + f * (c4 + f * c5))));
     // `floor + 127` is in 1..=254, a normal biased exponent.
-    let scale = f32::from_bits(floor.wrapping_add(127) << 23);
-    if inside {
-        p * scale
-    } else if x >= 128.0 {
-        f32::INFINITY
-    } else if x < -126.0 {
-        0.0
-    } else {
-        x
-    }
+    p * f32::from_bits(floor.wrapping_add(127) << 23)
 }
 
 /// `log2(x)` from the exponent bits and a degree-5 polynomial. No libm
@@ -148,6 +153,13 @@ fn log2_parts(x: f32) -> (f32, f32) {
 #[inline]
 pub fn fast_db_to_gain(db: f32) -> f32 {
     fast_exp2(db * OCTAVES_PER_DB)
+}
+
+/// [`fast_db_to_gain`] for `db` from -750 to +750: half the work, as it has
+/// no edge case there.
+#[inline]
+pub(crate) fn fast_db_to_gain_inside(db: f32) -> f32 {
+    exp2_inside(db * OCTAVES_PER_DB)
 }
 
 /// [`gain_to_db`] for per-sample level paths: [`fast_log2`] of the
@@ -290,6 +302,7 @@ mod tests {
             #[allow(clippy::cast_possible_truncation, reason = "a test grid in f32")]
             let db = db as f32;
             let gain = fast_db_to_gain(db);
+            assert!(fast_db_to_gain_inside(db) == gain, "{db} dB");
             let exact = 10.0_f64.powf(f64::from(db) / 20.0);
             let error = 20.0 * (f64::from(gain) / exact).log10();
             worst_db_gain = worst_db_gain.max(error.abs());
