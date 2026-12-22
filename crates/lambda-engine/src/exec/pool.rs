@@ -1,5 +1,8 @@
 //! The worker pool: helper threads, block calls, task claims and layer
-//! barriers.
+//! order.
+//!
+//! A block waits for its tasks, never for a helper: a helper that wakes
+//! late, or not at all, only leaves more tasks to the workers that run.
 
 use std::hint;
 use std::num::NonZeroU16;
@@ -69,9 +72,14 @@ pub enum StartError {
 /// A wait ended because the pool stops or a worker panicked.
 struct Aborted;
 
+/// [`Shared::inside`]: the block is over, and no helper can enter it.
+const CLOSED: u64 = 1 << (ACTIVE_BITS - 1);
+/// [`Shared::inside`]: the bits of the helper count.
+const INSIDE_MASK: u64 = CLOSED - 1;
+
 /// State that the lead and the helpers share. Each atomic that workers
 /// write or spin on has its own cache lines ([`CachePadded`]), so that the
-/// task claims of one worker do not slow the barrier spins of another.
+/// task claims of one worker do not slow the waits of another.
 struct Shared<P> {
     /// The program. The lead writes it only between blocks.
     program: AtomicRefCell<Arc<P>>,
@@ -83,13 +91,16 @@ struct Shared<P> {
     /// announced ([`Pool::wake_helpers`]). A helper that wakes and finds
     /// this above the call that it saw waits awake for the call.
     announced: CachePadded<AtomicU64>,
-    /// The next unclaimed task of the current layer.
-    claim: CachePadded<AtomicUsize>,
-    /// Workers at the current barrier.
-    arrived: CachePadded<AtomicUsize>,
-    /// Increments when a barrier opens.
-    generation: CachePadded<AtomicUsize>,
-    /// Helpers that finished the block.
+    /// The helpers in the block: the sequence number of the block above
+    /// [`ACTIVE_BITS`], then [`CLOSED`], then the helper count. A helper
+    /// counts itself in before it touches the program or the task counters,
+    /// and cannot once the lead has closed the block.
+    inside: CachePadded<AtomicU64>,
+    /// Task claims in this block. Claim `n` is task `n` of the block,
+    /// counted through the layers in run order.
+    claimed: CachePadded<AtomicUsize>,
+    /// Tasks of this block that have finished. No task of a layer starts
+    /// before every task of the earlier layers is in this count.
     finished: CachePadded<AtomicUsize>,
     stop: CachePadded<AtomicBool>,
     panicked: CachePadded<AtomicBool>,
@@ -134,9 +145,8 @@ impl<P: Program> Pool<P> {
                 program: AtomicRefCell::new(program),
                 call: CachePadded::default(),
                 announced: CachePadded::default(),
-                claim: CachePadded::default(),
-                arrived: CachePadded::default(),
-                generation: CachePadded::default(),
+                inside: CachePadded::default(),
+                claimed: CachePadded::default(),
                 finished: CachePadded::default(),
                 stop: CachePadded::default(),
                 panicked: CachePadded::default(),
@@ -190,15 +200,20 @@ impl<P: Program> Pool<P> {
     /// when the program changes. No allocation, no lock.
     pub fn wake_helpers(&self) {
         self.shared.announced.store(self.sequence + 1, Release);
-        let helpers = self.active.min(self.helpers.len() + 1) - 1;
-        for helper in &self.helpers[..helpers] {
+        self.unpark(self.active);
+    }
+
+    /// Wakes the helpers of a block with `active` workers. A helper that is
+    /// awake takes no system call.
+    fn unpark(&self, active: usize) {
+        for helper in self.helpers.iter().take(active - 1) {
             helper.thread().unpark();
         }
     }
 
     /// Runs one block of the installed program. It wakes the helpers that
     /// the program needs, runs tasks on the calling thread, and returns when
-    /// every task of the last layer has finished and the lead has run
+    /// every task has finished, no helper is in the block and the lead has run
     /// [`Program::layer_done`] for the last layer. No allocation, no lock.
     ///
     /// # Panics
@@ -213,21 +228,25 @@ impl<P: Program> Pool<P> {
         let active = program.workers().clamp(1, usize::from(self.size));
         self.active = active;
 
-        // The helpers sleep, so the lead alone writes the block state.
-        shared.claim.store(0, Relaxed);
+        // No helper is in a block, so the lead alone writes the block state.
+        shared.claimed.store(0, Relaxed);
         shared.finished.store(0, Relaxed);
         self.sequence += 1;
+        shared.inside.store(self.sequence << ACTIVE_BITS, Release);
         let active_bits = u64::try_from(active).unwrap_or(ACTIVE_MASK);
         shared
             .call
             .store(self.sequence << ACTIVE_BITS | active_bits, Release);
-        for helper in &self.helpers[..active - 1] {
-            helper.thread().unpark();
-        }
+        self.unpark(active);
 
         let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
-            let busy = shared.run_layers(&program, active)?;
-            shared.spin_until(|| shared.finished.load(Acquire) == active - 1)?;
+            let busy = shared.run_tasks(&program)?;
+            let tasks = program.layers().iter().sum();
+            shared.spin_until(|| shared.finished.load(Acquire) == tasks)?;
+            // A helper that comes from now on does not enter, so the lead
+            // waits only for helpers that are on their way out.
+            shared.inside.fetch_or(CLOSED, AcqRel);
+            shared.spin_until(|| shared.inside.load(Acquire) & INSIDE_MASK == 0)?;
             if let Some(last) = program.layers().len().checked_sub(1) {
                 program.layer_done(last);
             }
@@ -294,14 +313,14 @@ impl<P: Program> Shared<P> {
             }
             seen = call;
             let active = usize::from((call & ACTIVE_MASK) as u16);
-            if worker >= active {
+            if worker >= active || !self.enter(call >> ACTIVE_BITS) {
                 continue;
             }
             let mut ran = false;
             let run = panic::catch_unwind(AssertUnwindSafe(|| {
                 hooks.block(|| {
                     ran = true;
-                    self.run_helper(worker, active);
+                    self.run_helper(worker);
                 });
             }));
             if run.is_err() || !ran {
@@ -309,6 +328,16 @@ impl<P: Program> Shared<P> {
                 return;
             }
         }
+    }
+
+    /// Counts a helper into block `sequence`. False if the lead has closed
+    /// that block: the helper came too late for it.
+    fn enter(&self, sequence: u64) -> bool {
+        self.inside
+            .fetch_update(AcqRel, Acquire, |inside| {
+                (inside & !INSIDE_MASK == sequence << ACTIVE_BITS).then_some(inside + 1)
+            })
+            .is_ok()
     }
 
     /// Waits awake for a new block call if the lead has announced one after
@@ -340,54 +369,53 @@ impl<P: Program> Shared<P> {
         }
     }
 
-    /// Runs one block on a helper, then tells the lead.
-    fn run_helper(&self, worker: usize, active: usize) {
+    /// Runs tasks of the block on a helper that has entered it, then leaves
+    /// the block.
+    fn run_helper(&self, worker: usize) {
         let program = self.program.borrow();
-        let outcome = self.run_layers(&program, active);
-        // Release the program before the lead can see this helper finish.
+        let outcome = self.run_tasks(&program);
+        // Release the program before the lead can see this helper leave.
         drop(program);
         if let Ok(busy) = outcome {
             self.telemetry.add_busy(worker, busy);
-            self.finished.fetch_add(1, Release);
+            self.inside.fetch_sub(1, Release);
         }
     }
 
-    /// Claims and runs tasks layer by layer, with a barrier between layers.
-    /// Returns the time spent in tasks.
-    fn run_layers(&self, program: &P, active: usize) -> Result<Duration, Aborted> {
+    /// Claims and runs tasks in run order until every task of the block is
+    /// claimed. A task waits until every task of the earlier layers has
+    /// finished. The worker that finishes the last task of a layer runs
+    /// [`Program::layer_done`] for it, but the lead does it for the last
+    /// layer. Returns the time spent in tasks.
+    fn run_tasks(&self, program: &P) -> Result<Duration, Aborted> {
         let mut busy = Duration::ZERO;
-        let layers = program.layers();
-        for (layer, &tasks) in layers.iter().enumerate() {
-            loop {
-                let index = self.claim.fetch_add(1, Relaxed);
-                if index >= tasks {
-                    break;
-                }
-                let task_start = Instant::now();
-                program.run(Task { layer, index });
-                busy += task_start.elapsed();
+        // The first task of the layer, counted through the block.
+        let mut first = 0;
+        let mut layers = program.layers().iter().copied().enumerate().peekable();
+        let mut now = Instant::now();
+        loop {
+            let claim = self.claimed.fetch_add(1, Relaxed);
+            while let Some((_, tasks)) = layers.next_if(|&(_, tasks)| claim >= first + tasks) {
+                first += tasks;
             }
-            if layer + 1 < layers.len() {
-                self.barrier(active, || program.layer_done(layer))?;
+            let Some(&(layer, tasks)) = layers.peek() else {
+                return Ok(busy);
+            };
+            if self.finished.load(Acquire) < first {
+                self.spin_until(|| self.finished.load(Acquire) >= first)?;
+                now = Instant::now();
             }
-        }
-        Ok(busy)
-    }
-
-    /// Waits until all `active` workers arrive. The last one to arrive
-    /// resets the task claim for the next layer (every worker has made its
-    /// last claim of this layer before it arrives), opens the barrier, then
-    /// runs `done`.
-    fn barrier(&self, active: usize, done: impl FnOnce()) -> Result<(), Aborted> {
-        let generation = self.generation.load(Acquire);
-        if self.arrived.fetch_add(1, AcqRel) + 1 == active {
-            self.arrived.store(0, Relaxed);
-            self.claim.store(0, Relaxed);
-            self.generation.fetch_add(1, Release);
-            done();
-            Ok(())
-        } else {
-            self.spin_until(|| self.generation.load(Acquire) != generation)
+            program.run(Task {
+                layer,
+                index: claim - first,
+            });
+            let end = Instant::now();
+            busy += end - now;
+            now = end;
+            let last = self.finished.fetch_add(1, AcqRel) + 1 == first + tasks;
+            if last && layer + 1 < program.layers().len() {
+                program.layer_done(layer);
+            }
         }
     }
 
@@ -407,5 +435,81 @@ impl<P: Program> Shared<P> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use super::*;
+
+    /// Two tasks. With `meet`, each waits until both have started, so two
+    /// workers must be in the block.
+    struct Pair {
+        meet: bool,
+        started: AtomicUsize,
+    }
+
+    impl Pair {
+        fn new(meet: bool) -> Arc<Self> {
+            Arc::new(Self {
+                meet,
+                started: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl Program for Pair {
+        fn layers(&self) -> &[usize] {
+            &[2]
+        }
+
+        fn workers(&self) -> usize {
+            2
+        }
+
+        fn run(&self, _task: Task) {
+            self.started.fetch_add(1, Relaxed);
+            let start = Instant::now();
+            while self.meet && self.started.load(Relaxed) < 2 {
+                assert!(start.elapsed() < Duration::from_secs(5), "no helper came");
+                thread::yield_now();
+            }
+        }
+    }
+
+    /// Spec: a block does not wait for a helper that is late. The helper
+    /// cannot enter a closed block, nor the next one with the old call, so it
+    /// never sees a program that the lead swaps. It joins the next block.
+    #[test]
+    fn a_late_helper_misses_its_block_and_joins_the_next() {
+        let config = PoolConfig {
+            workers: NonZeroU16::MIN,
+            realtime: None,
+        };
+        let first = Pair::new(false);
+        let mut pool = Pool::start(config, (), Arc::clone(&first)).expect("pool starts");
+        // Worker 1 exists for the pool, but its thread does not run yet.
+        pool.size = 2;
+        pool.run_block();
+        assert_eq!(first.started.load(Relaxed), 2, "the lead ran every task");
+        assert!(!pool.shared.enter(1), "block 1 is closed");
+
+        let second = Pair::new(true);
+        drop(pool.install(Arc::clone(&second)));
+        assert_eq!(
+            Arc::strong_count(&first),
+            1,
+            "nothing holds the old program"
+        );
+        pool.shared.inside.store(2 << ACTIVE_BITS, Release);
+        assert!(!pool.shared.enter(1), "the old call does not open block 2");
+
+        let shared = Arc::clone(&pool.shared);
+        pool.helpers
+            .push(thread::spawn(move || shared.serve(&(), 1)));
+        pool.run_block();
+        assert_eq!(second.started.load(Relaxed), 2, "both workers ran a task");
     }
 }

@@ -4,12 +4,13 @@
 //! - The thread that calls [`Pool::run_block`] is the lead worker (worker 0)
 //!   and runs tasks too. Helper threads sleep between blocks until the lead
 //!   wakes them.
-//! - Workers claim the tasks of a layer with one atomic counter. A spin
-//!   barrier ends each layer, so a task sees every result of the earlier
-//!   layers.
+//! - Workers claim the tasks of a block with one atomic counter, in run
+//!   order. A task spins until every task of the earlier layers has
+//!   finished, so it sees their results. A block waits for its tasks and not
+//!   for its helpers: one that wakes late does not hold the others.
 //! - After each layer, [`Program::layer_done`] runs once on the thread that
-//!   completes the layer: the last worker at its barrier, or the lead after
-//!   the last layer.
+//!   finishes the last task of the layer, or on the lead after the last
+//!   layer.
 //! - The program reaches the helpers through a slot that only the lead
 //!   writes, between blocks. [`Pool::install`] gives the old program back,
 //!   so that the caller can free it off the real-time path.
@@ -68,11 +69,10 @@ pub trait Program: Send + Sync + 'static {
     fn run(&self, task: Task);
 
     /// Runs once per block after every task of `layer` has finished, on the
-    /// thread that completes the layer: the last worker to arrive at the
-    /// layer's barrier, or the lead after the last layer (before
-    /// [`Pool::run_block`] returns). The next layer may already run on other
-    /// workers. It must not block, allocate or lock. The default does
-    /// nothing.
+    /// thread that finished the last one, or on the lead after the last layer
+    /// (before [`Pool::run_block`] returns). The next layer may already run on
+    /// other workers. An empty layer before the last one gets no call. It must
+    /// not block, allocate or lock. The default does nothing.
     fn layer_done(&self, layer: usize) {
         let _ = layer;
     }
@@ -90,8 +90,9 @@ pub trait WorkerHooks: Send + Sync + 'static {
     /// `worker` is from 1; the lead is worker 0.
     fn start(&self, worker: usize) -> Self::Guard<'_>;
 
-    /// Runs one block on a helper thread. It must call `block` once. The
-    /// default only calls it.
+    /// Runs one block on a helper thread. It must call `block` once. A helper
+    /// that wakes after the other workers finished the block skips it, with
+    /// no call. The default only calls `block`.
     fn block(&self, block: impl FnOnce()) {
         block();
     }

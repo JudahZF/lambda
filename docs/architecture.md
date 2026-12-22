@@ -103,7 +103,8 @@ call. They match Tunnel `docs/architecture.md` section 10.
 
 1. No allocation and no free. Every buffer exists before the first block.
 2. No lock that another thread can hold, no file or log I/O, no blocking
-   system call. The only waits are for the next block and at a layer barrier.
+   system call. The only waits are for the next block and for the tasks of
+   the earlier layers.
    A plug-in rack never waits for its workers: it reads and publishes
    memory, and wakes them with a non-blocking call (section 5.1).
 3. Hand-offs between threads are wait-free single-producer single-consumer
@@ -673,15 +674,16 @@ call. They match Tunnel `docs/architecture.md` section 10.
   output plays the cue bus) and the output tasks (`OUTPUT_BATCH`, up to 8
   bus or direct output patch entries per task). After the pool run, the
   lead builds the output block in output patch order (`Plan::output`).
-- Workers claim tasks in a layer with one atomic counter. A barrier ends each
-  layer: a worker spins at a wait, then also yields its core
-  (`SPINS_BEFORE_YIELD`), so a pool with more workers than free cores does
-  not stall for a whole time slice. Between blocks, workers sleep until the
-  lead wakes them.
-- After each layer, the thread that completes it runs
-  `Program::layer_done` once: the last worker at the layer's barrier (after
-  it opens the barrier), or the lead after the last layer, before it builds
-  the output block. The hook must not block.
+- Workers claim the tasks of a block with one atomic counter, in layer order.
+  A layer starts when every task of the earlier layers has finished: a worker
+  spins at that wait, then also yields its core (`SPINS_BEFORE_YIELD`), so a
+  pool with more workers than free cores does not stall for a whole time
+  slice. A block waits for its tasks and not for its helpers: a helper that
+  wakes late leaves its tasks to the others, and cannot enter a block that has
+  ended. Between blocks, workers sleep until the lead wakes them.
+- After each layer, the thread that finishes its last task runs
+  `Program::layer_done` once, but for the last layer the lead does it, before
+  it builds the output block. The hook must not block.
 - The pool (`lambda_engine::exec`) does not know what a task does: it runs
   any `Program` (layer sizes, worker count, `run(task)`). `Pool::install`
   swaps the program between blocks and gives the old one back to be freed
