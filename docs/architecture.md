@@ -830,11 +830,38 @@ call. They match Tunnel `docs/architecture.md` section 10.
 - Shared buffers and FX state are borrowed through `AtomicRefCell`. The
   layer schedule guarantees that a borrow never conflicts; a conflict is a
   bug and panics in tests.
-- Admission: for each layer with total cost T, largest task M and w
-  workers, the bound is T/w + (1 − 1/w)·M plus one barrier (the
-  list-scheduling bound, so it is safe). The sum of the bounds must be at
-  most the configured budget of a block period (70% by default,
-  `BudgetPercent::DEFAULT`). Admission uses the
+- Admission: the bound of a block has three parts, each at its measured
+  price (`cost/admit.rs`).
+  1. One parameter record for each strip parameter of the show, up to the
+     4096 that the ring holds, as a scene recall sends them, and one wake of
+     the pool. The lead applies the records alone, before the workers start.
+     Then each worker fetches the state that the lead wrote from the lead's
+     cache, so a record costs more with more workers, and the table has its
+     price for each worker count. This part does not get shorter with the
+     block, so it decides at 16 and 32 frames.
+  2. For each layer, the time in which w workers claim its tasks in order,
+     each worker the next task when it is free, as the pool does. A task
+     that takes less than its price never makes that time longer, so it is
+     an upper bound. (It is never above the list-scheduling bound
+     T/w + (1 − 1/w)·M that admission used before.) The claim order of a
+     layer must stay the order of `Layout::costs`.
+  3. One barrier for each layer.
+
+  The schedule of part 2 has every worker from the start. A helper that
+  comes late takes capacity away until it comes. If every helper comes
+  within one wake, no layer ends later than that wake after its place in the
+  schedule, so one wake for each block is enough, also for a pool that does
+  not wait for its helpers. The calibration measures the wake with tasks
+  that wait for each other, so that every worker must come.
+
+  The bound must be at most the configured budget of a block period (70% by
+  default, `BudgetPercent::DEFAULT`). The rest is for what has no price: the
+  copies of the I/O blocks, bypass crossfades, cold caches in a large show,
+  page faults after a plan change and the jitter of the host. The bound is a
+  sum of p99 prices, not a proof. The tails of the ops are not independent
+  (clock speed, a busy sibling thread and memory slow every op at the same
+  time), so they add up, and a root of the sum of their squares is too low.
+  Admission uses the
   fewest workers that fit. Costs come from a calibration of this machine at
   the clock's rate, block size and pool size; the host measures a table at
   the first clock start with that format and stores it (section 8.3). A live
@@ -862,7 +889,14 @@ call. They match Tunnel `docs/architecture.md` section 10.
   to a page of new memory is a page fault, not the cost of the delay. The
   graphic EQ is measured with both identical gains and independent boosts
   and cuts across its bands. The latter cannot share amplitude calculations
-  during a scene recall. Admission uses the higher p99. The table format is 12.
+  during a scene recall. Admission uses the higher price. The calibration
+  moves every control, then times every block until the longest ramp (20 ms)
+  has ended: the block in which a ramp ends can cost more than the others.
+  The price is the largest median of these blocks plus the p99 of how late a
+  block is against its median. The table is measured in three passes and
+  keeps the median of each price, so that a stall of the host in one pass
+  does not stay in the table. The wake of the pool is measured after a sleep.
+  The table format is 13.
 
 ### 5.1 Plug-in racks
 
