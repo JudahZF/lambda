@@ -17,6 +17,8 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 
 use lambda_protocol::SampleFormat;
 
+use crate::audio::to_24_bit;
+
 const PCM: u16 = 1;
 const FLOAT: u16 = 3;
 const EXTENSIBLE: u16 = 0xFFFE;
@@ -337,19 +339,29 @@ fn fmt(fields: &[u8; 16], extensible: Option<&[u8; 40]>) -> Result<Format, WavEr
 /// the same scale, so a sample on the 24-bit grid comes back exactly.
 const FULL_24: f32 = 8_388_608.0;
 
-/// Appends `samples` to `out` in `format`. Integer samples past full
-/// scale clip.
-pub fn encode(format: SampleFormat, samples: impl Iterator<Item = f32>, out: &mut Vec<u8>) {
-    for sample in samples {
-        if format == SampleFormat::Float32 {
-            out.extend_from_slice(&sample.to_le_bytes());
-        } else {
-            #[allow(
-                clippy::cast_possible_truncation,
-                reason = "clamped to the 24-bit range"
-            )]
-            let value = (sample * FULL_24).round().clamp(-FULL_24, FULL_24 - 1.0) as i32;
-            out.extend_from_slice(&value.to_le_bytes()[..3]);
+/// Samples that [`encode`] converts at once.
+const ENCODE: usize = 64;
+
+/// Appends `samples` to `out`: 32-bit float, or else 24-bit integer, where
+/// samples past full scale clip.
+pub fn encode(format: SampleFormat, samples: &[f32], out: &mut Vec<u8>) {
+    let start = out.len();
+    if format == SampleFormat::Float32 {
+        out.resize(start + samples.len() * 4, 0);
+        for (sample, bytes) in samples.iter().zip(out[start..].chunks_exact_mut(4)) {
+            bytes.copy_from_slice(&sample.to_le_bytes());
+        }
+        return;
+    }
+    out.resize(start + samples.len() * 3, 0);
+    let mut values = [0; ENCODE];
+    for (samples, bytes) in samples
+        .chunks(ENCODE)
+        .zip(out[start..].chunks_mut(ENCODE * 3))
+    {
+        to_24_bit(samples, &mut values);
+        for (value, bytes) in values.iter().zip(bytes.chunks_exact_mut(3)) {
+            bytes.copy_from_slice(&value.to_le_bytes()[..3]);
         }
     }
 }

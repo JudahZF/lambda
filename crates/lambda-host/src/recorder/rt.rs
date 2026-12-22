@@ -47,6 +47,28 @@ pub(super) fn take_peaks(peaks: &[AtomicU32]) -> Vec<f32> {
         .collect()
 }
 
+/// The larger of `peak` and the level of `sample`; a NaN has none.
+fn louder(peak: f32, sample: f32) -> f32 {
+    let level = sample.abs();
+    if level > peak { level } else { peak }
+}
+
+/// The peak of `samples`, linear: a peak in each of 8 lanes, so that the
+/// compiler can vectorise it.
+fn peak_of(samples: &[f32]) -> f32 {
+    let (blocks, rest) = samples.as_chunks::<8>();
+    let mut lanes = [0.0; 8];
+    for block in blocks {
+        for (lane, sample) in lanes.iter_mut().zip(block) {
+            *lane = louder(*lane, *sample);
+        }
+    }
+    lanes
+        .iter()
+        .chain(rest)
+        .fold(0.0, |peak, s| louder(peak, *s))
+}
+
 /// The counters of a recording, shared by the real-time side, its writer and
 /// the control thread.
 #[derive(Debug)]
@@ -176,6 +198,8 @@ pub(super) struct Virtual {
     record: Box<[f32]>,
     /// The player tracks of one block, planar.
     play: Box<[f32]>,
+    /// One block of a take or a feed, interleaved: a ring moves it whole.
+    interleaved: Box<[f32]>,
     frames: usize,
     /// The player tracks that the patch reads, from track 1. The control
     /// thread sets it.
@@ -219,6 +243,7 @@ impl Virtual {
             ended_feeds,
             record: vec![0.0; usize::from(RECORDER_TRACKS) * frames].into(),
             play: vec![0.0; usize::from(PLAYER_TRACKS) * frames].into(),
+            interleaved: vec![0.0; usize::from(PLAYER_TRACKS.max(RECORDER_TRACKS)) * frames].into(),
             frames,
             reads,
             playing: 0,
@@ -326,29 +351,28 @@ impl Virtual {
         };
         let tracks = feed.tracks;
         let count = (feed.ring.slots() / tracks).min(frames - from);
-        let Ok(chunk) = feed.ring.read_chunk(count * tracks) else {
+        let block = &mut self.interleaved[..count * tracks];
+        if feed.ring.pop_entire_slice(block).is_err() {
             return from;
-        };
-        let shown = self.playing;
+        }
         let mut peaks = [0.0_f32; PLAYER_TRACKS as usize];
-        // Interleaved frames: the chunk holds `count` whole frames.
-        let mut samples = chunk.into_iter();
-        for frame in from..from + count {
+        for samples in block.chunks_exact_mut(tracks) {
             self.gain = if target {
                 (self.gain + self.step).min(1.0)
             } else {
                 (self.gain - self.step).max(0.0)
             };
-            for (track, sample) in (0..tracks).zip(&mut samples) {
-                let value = sample * self.gain;
-                if track < shown {
-                    self.play[track * frames + frame] = value;
-                }
-                peaks[track] = peaks[track].max(value.abs());
+            for (sample, peak) in samples.iter_mut().zip(&mut peaks) {
+                *sample *= self.gain;
+                *peak = louder(*peak, *sample);
             }
         }
-        // Commits the read: every sample was taken.
-        drop(samples);
+        let planes = self.play.chunks_exact_mut(frames).take(self.playing);
+        for (track, plane) in planes.enumerate() {
+            for (to, samples) in plane[from..].iter_mut().zip(block.chunks_exact(tracks)) {
+                *to = samples[track];
+            }
+        }
         for (peak, value) in feed.stats.peaks.iter().zip(peaks) {
             peak.fetch_max(value.to_bits(), Relaxed);
         }
@@ -378,7 +402,12 @@ impl Virtual {
     /// take's ring, or the frames counted as dropped when it is full.
     fn drain(&mut self) {
         let frames = self.frames;
-        let Self { take, record, .. } = self;
+        let Self {
+            take,
+            record,
+            interleaved,
+            ..
+        } = self;
         let Some(take) = take else {
             return;
         };
@@ -387,23 +416,19 @@ impl Virtual {
             return;
         }
         let tracks = take.tracks;
-        match take.ring.write_chunk_uninit(frames * tracks) {
-            Ok(chunk) => {
-                let record = &*record;
-                let samples = (0..frames)
-                    .flat_map(|frame| (0..tracks).map(move |track| record[track * frames + frame]));
-                chunk.fill_from_iter(samples);
-                stats.frames.fetch_add(frames as u64, Relaxed);
+        let block = &mut interleaved[..frames * tracks];
+        let planes = record.chunks_exact(frames).take(tracks);
+        for (track, (plane, peak)) in planes.zip(&stats.peaks).enumerate() {
+            for (samples, from) in block.chunks_exact_mut(tracks).zip(plane) {
+                samples[track] = *from;
             }
-            Err(_) => {
-                stats.dropped.fetch_add(frames as u64, Relaxed);
-            }
+            peak.fetch_max(peak_of(plane).to_bits(), Relaxed);
         }
-        for (track, peak) in stats.peaks.iter().enumerate() {
-            let samples = &record[track * frames..(track + 1) * frames];
-            let value = samples.iter().fold(0.0_f32, |max, s| max.max(s.abs()));
-            peak.fetch_max(value.to_bits(), Relaxed);
-        }
+        let count = match take.ring.push_entire_slice(block) {
+            Ok(()) => &stats.frames,
+            Err(_) => &stats.dropped,
+        };
+        count.fetch_add(frames as u64, Relaxed);
     }
 }
 

@@ -140,7 +140,10 @@ fn run_writer(
                 .read_chunk(whole)
                 .map_err(|_| io::Error::other("the ring lost samples"))?;
             bytes.clear();
-            wav::encode(format.sample, chunk.into_iter(), &mut bytes);
+            let (first, second) = chunk.as_slices();
+            wav::encode(format.sample, first, &mut bytes);
+            wav::encode(format.sample, second, &mut bytes);
+            chunk.commit_all();
             writer.write(&bytes)?;
         }
         if abandoned && ring.is_empty() {
@@ -290,10 +293,8 @@ fn run_reader(reading: &Reading, mut ring: Producer<f32>, stats: &FeedStats) -> 
         let frames = frames.min(usize::try_from(left).unwrap_or(usize::MAX));
         left -= frames as u64;
         pushed = pushed.saturating_add(frames as u64);
-        let chunk = ring
-            .write_chunk_uninit(frames * tracks)
+        ring.push_entire_slice(&samples[..frames * tracks])
             .map_err(|_| io::Error::other("the ring has no room"))?;
-        chunk.fill_from_iter(samples[..frames * tracks].iter().copied());
         if ending && left == 0 {
             return Ok(());
         }

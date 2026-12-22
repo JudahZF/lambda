@@ -53,13 +53,13 @@ use quanta_aes67::packetiser::Packetiser;
 use quanta_aes67::receiver::Receiver;
 use quanta_aes67::time::MediaTime;
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
-use tunnel_host::audio::{FULL_SCALE, from_f32};
+use tunnel_host::audio::FULL_SCALE;
 use tunnel_host::ptp_clock::{ClockMapping, PtpClock};
 use tunnel_os::batch::{BATCH, Message, monotonic_nanos, recv_batch, sleep_until_monotonic};
 use tunnel_types::Instant;
 
 use super::CHANNELS;
-use crate::audio::PlanarBlock;
+use crate::audio::{PlanarBlock, to_24_bit};
 
 // The receive path scales by `1 / FULL_SCALE`: exact only for a power of 2.
 const _: () = assert!(FULL_SCALE.to_bits() == 8_388_608.0_f32.to_bits());
@@ -628,7 +628,7 @@ impl TxStream {
             return;
         };
         for (channel, samples) in channels.iter().enumerate() {
-            from_f32(&samples[..frames], &mut scratch[..frames]);
+            to_24_bit(&samples[..frames], &mut scratch[..frames]);
             for (frame, &sample) in self
                 .frames
                 .chunks_exact_mut(self.channels)
