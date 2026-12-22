@@ -5,11 +5,12 @@ use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::time::Duration;
 
+use assert_no_alloc::assert_no_alloc;
 use lambda_dsp::{FxKind, FxLatency, ParamId, SampleRate, Width};
 use lambda_model::{
     Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ClockSource, CueId, DirectTap,
-    FxId, FxInstance, InputPatch, IoChannel, OutputPatch, OutputSource, Show, ShowId, Solo,
-    SourceSide, StripRef, Tap,
+    FxId, FxInstance, InputPatch, IoChannel, KeySource, OutputPatch, OutputSource, ParamRef, Show,
+    ShowId, Solo, SourceSide, StripRef, Tap,
 };
 
 use super::layout::Job;
@@ -124,6 +125,43 @@ fn add_fx(show: &mut Show, strip: StripRef, kind: FxKind, params: &[(u16, f32)])
     id
 }
 
+/// Ten mono and three stereo channels with the inserts of [`CHAIN`], and
+/// one mono channel with other inserts, all into one stereo bus. Every
+/// channel has its own values.
+fn chain_show() -> (Show, Vec<[FxId; 4]>) {
+    let mut show = new_show();
+    let main = add_bus(&mut show, Width::Stereo, Some(0));
+    let mut fx = Vec::new();
+    for index in 0..14_u16 {
+        let width = if index < 11 {
+            Width::Mono
+        } else {
+            Width::Stereo
+        };
+        let strip = add_channel(&mut show, width, index % 8);
+        add_send(&mut show, strip, main, Tap::PostFader, -6.0, 0.0);
+        let own = f32::from(index);
+        if index == 5 {
+            add_fx(&mut show, strip, FxKind::Eq4, &[(19, 6.0)]);
+            continue;
+        }
+        let values: [&[(u16, f32)]; 4] = [
+            &[(2, own % 2.0), (3, 60.0 + 10.0 * own)],
+            &[(1, -40.0 + own), (2, 20.0 + own), (4, 5.0)],
+            &[(19, own - 4.0), (35, 3.0), (51, own * 0.5 - 2.0)],
+            &[(1, -40.0 + own), (2, 2.0 + own), (6, 3.0)],
+        ];
+        let mut ids = CHAIN.iter().zip(values);
+        fx.push([(); 4].map(|()| {
+            let (&kind, values) = ids.next().expect("four kinds");
+            add_fx(&mut show, strip, kind, values)
+        }));
+    }
+    (show, fx)
+}
+
+const CHAIN: [FxKind; 4] = [FxKind::HpLp, FxKind::Gate, FxKind::Eq4, FxKind::Compressor];
+
 /// Runs plans on a pool, one block at a time.
 struct Rig {
     pool: Pool<Plan>,
@@ -143,7 +181,7 @@ impl Rig {
 
     fn block(&mut self, input: &Planar) -> Planar {
         *self.plan.input_mut() = input.clone();
-        self.pool.run_block();
+        assert_no_alloc(|| self.pool.run_block());
         self.plan.output().clone()
     }
 
@@ -559,6 +597,111 @@ fn mixer_show() -> (Show, u16) {
         });
     }
     (show, input)
+}
+
+/// One worker runs the channels with the same inserts in batches of up to
+/// 8 signals, whatever stands between them; more workers keep the layout
+/// that admission priced.
+#[test]
+fn one_worker_batches_channels_with_the_same_inserts() {
+    let (show, _) = chain_show();
+    let layout = || Layout::new(&show, plan_config(8, 2), crate::FxKinds::ALL);
+    let shared = |layout: &Layout| -> Vec<Vec<usize>> {
+        (layout.layers[0].iter())
+            .filter_map(|job| match job {
+                Job::Batch(channels) => Some(channels.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let batched = layout().batched(1);
+    let mut groups = shared(&batched);
+    groups.sort();
+    // Two mono channels are too few for a batch.
+    assert_eq!(groups, [vec![0, 1, 2, 3, 4, 6, 7, 8], vec![11, 12, 13]]);
+    for alone in [5, 9, 10] {
+        assert!(batched.layers[0].contains(&Job::Channels(alone..alone + 1)));
+    }
+    let ops = |layout: &Layout| -> u32 {
+        (layout.costs()[0].iter().flat_map(|task| &task.ops))
+            .map(|op| op.count)
+            .sum()
+    };
+    assert_eq!(ops(&batched), ops(&layout()), "the same work");
+    assert_eq!(batched.layers[0].len(), batched.costs()[0].len());
+    assert!(shared(&layout().batched(2)).is_empty());
+}
+
+/// A batch changes neither the audio nor the meters: the plan of one worker
+/// gives those of a plan with no batch, while parameters and bypasses move,
+/// an instance has a key, a cue bus plays a key, and a new plan takes over.
+#[test]
+fn a_batch_has_the_audio_and_meters_of_channels_alone() {
+    let (mut show, fx) = chain_show();
+    // The key of its own strip leaves the channel in the first layer.
+    let strip = StripRef::Channel(show.channels[2].id);
+    let keyed = show.fx.iter_mut().find(|instance| instance.id == fx[2][3]);
+    keyed.expect("a compressor").key = Some(KeySource {
+        strip,
+        tap: DirectTap::PreInsert,
+    });
+    show.patch
+        .outputs
+        .push(OutputPatch::new(OutputSource::Cue(CueId::A), IoChannel(2)));
+    let config = plan_config(8, 4);
+    let every: Vec<FxId> = fx.iter().flatten().copied().collect();
+    let render = |workers: usize| {
+        let mut rig = Rig::new(compile(1, &show, config, workers, None), 1);
+        let mut state = 0x2545_F491_u32;
+        let mut blocks = Vec::new();
+        let mut meters = Vec::new();
+        for block in 0..400_u16 {
+            if block == 250 {
+                rig.switch(compile(2, &show, config, workers, Some(&rig.plan)));
+            }
+            let [_, gate, eq, _] = fx[usize::from(block / 7) % fx.len()];
+            let number = |value: u16| ParamValue::Number(f32::from(value));
+            let change = match block % 21 {
+                4 => Some((ParamRef::Fx(eq, ParamId(19)), number(block % 13))),
+                11 => Some((ParamRef::Fx(gate, ParamId(2)), number(block % 80))),
+                17 => {
+                    let id = every[usize::from(block) % every.len()];
+                    let bypass = ParamValue::Switch(block % 2 == 0);
+                    Some((ParamRef::FxBypass(id), bypass))
+                }
+                _ => None,
+            };
+            if let Some((param, value)) = change {
+                let slot = rig.plan.param_slot(&param).expect("a slot");
+                rig.plan.apply(slot, value);
+            }
+            let details = if block % 3 == 0 { &[][..] } else { &every };
+            rig.plan.meters().request(details, false);
+            let heard = (100..200).contains(&block).then_some(fx[0][1]);
+            rig.plan.request_listen(heard, CueId::A);
+            rig.plan.latch_taps(false);
+            let mut input = Planar::new(8, usize::from(FRAMES));
+            for sample in input.iter_mut().flatten() {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                let unit = f32::from(u16::try_from(state >> 16).unwrap_or(0)) / 32768.0 - 1.0;
+                // Loud and quiet stretches, for the gates.
+                *sample = if block % 40 < 25 { unit } else { unit * 1e-3 };
+            }
+            blocks.push(rig.block(&input));
+            meters.push((
+                rig.plan.meters().read_all(),
+                rig.plan.meters().read_fx(&every),
+            ));
+        }
+        (bits(&blocks), meters)
+    };
+    let (batched, batched_meters) = render(1);
+    let (alone, alone_meters) = render(2);
+    assert!(batched.iter().any(|&b| f32::from_bits(b) != 0.0));
+    assert!(batched == alone, "a batch changes the audio");
+    assert_eq!(batched_meters, alone_meters);
 }
 
 /// A mixer-shaped show gives bit-identical output for 1, 2 and 8 workers.

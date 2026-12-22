@@ -26,6 +26,8 @@
 //!   task of their layer (`spec/dsp/automix.md`): each member up to its
 //!   inserts and its alignment pad, the group's detectors and sum, then
 //!   each member's gain (before the strip fade) and the rest of its strip.
+//!   A plan for one worker runs channels with the same inserts in batches
+//!   ([`Layout`], `batched`), so that equal kernels share SIMD lanes.
 //! - Layers 1 to D: one layer per bus depth. Depth 1 holds the buses fed
 //!   only by channels (and buses with no source), depth 2 the buses fed by
 //!   depth-1 buses, and so on. A strip with a side-chain key runs at least

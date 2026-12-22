@@ -12,6 +12,7 @@ use lambda_dsp::base::{
     AlignmentDelay, GAIN_RAMP_MS, GainStage, MAX_BUS_DELAY_MS, MUTE_RAMP_MS, Mute, PeakMeter,
     StereoMode, delay_samples, sum_into,
 };
+use lambda_dsp::fx::batch::{LANES, process_batch};
 use lambda_dsp::{BusFormat, FxLatency, MAX_BUS_CHANNELS, MAX_METERS, SampleRate, Width};
 use lambda_model::{
     AutomixGroupParam, AutomixMemberParam, BusId, BusSend, CueId, DirectTap, FxId, FxInstance,
@@ -33,7 +34,7 @@ use super::state::{
     Compensation, Cue, CueDelay, CueSource, External, Insert, KeyFeed, Listen, Monitor, Source,
     StripState, Taps, gain_chunks, linked_gain, pan_into, polarity, rising, stage_gain,
 };
-use super::{FxCells, Layout, Meters, ParamSlot, PlanConfig, PlanId, Planar};
+use super::{ChannelsMut, FxCells, Layout, Meters, ParamSlot, PlanConfig, PlanId, Planar};
 
 /// One compiled show: every buffer, FX instance and strip state, ready to
 /// run. It implements [`Program`].
@@ -731,9 +732,10 @@ impl Plan {
     /// every buffer and every FX instance (`Fx::new` with the show's
     /// parameter values and bypass).
     ///
-    /// `workers` is the admitted worker count (at least 1). `previous` is the
-    /// plan that the lead will run just before this one (the last plan sent,
-    /// not yet installed). The compiler builds the carry-over map against
+    /// `workers` is the admitted worker count (at least 1): one worker runs
+    /// channels with the same inserts in batches ([`Layout::batched`]).
+    /// `previous` is the plan that the lead will run just before this one
+    /// (the last plan sent, not yet installed). The compiler builds the carry-over map against
     /// it: an FX instance carries over if its ID, kind and width are
     /// unchanged (also after `MoveFx`); strip state carries over by strip
     /// ID and width; send and compensation state by (sending strip, its
@@ -761,6 +763,7 @@ impl Plan {
         previous: Option<&Plan>,
         racks: Option<&mut dyn RackHost>,
     ) -> Self {
+        let layout = layout.batched(workers);
         let config = *layout.config();
         let rate = config.rate;
         let frames = config.block.frames();
@@ -1628,59 +1631,143 @@ impl Plan {
                 }
                 continue;
             }
-            let cells = self.meters.fx(index, position);
-            let detail = cells.is_some_and(FxCells::detail);
-            let input = if detail {
-                peaks(&taps.pre)
-            } else {
-                [0.0; MAX_BUS_CHANNELS]
-            };
-            // An analyser slot that reads this insert gets its signal
-            // before and after it: one relaxed load while none does.
-            self.analyser
-                .copy(analysing, TapSource::Fx(fx, false), &taps.pre);
-            let mut insert = self.fx[fx].borrow_mut();
-            let plan_fx = &self.layout.fx[fx];
-            let key = plan_fx.key.map(|key| self.feed_key(key, index, taps));
-            // The first cue bus that listens to this instance takes the
-            // key; the other one, if it listens too, gets a copy.
-            let mut listens = (self.listens.iter())
-                .filter(|listen| plan_fx.keyable() && listen.running() == Some(fx))
-                .map(|listen| listen.key.borrow_mut());
-            let mut first = listens.next();
-            insert.process(
-                &mut taps.pre,
-                (key.as_deref())
-                    .filter(|key| key.full)
-                    .map(|key| &key.signal),
-                first.as_deref_mut(),
+            self.insert(index, position, fx, taps, analysing);
+        }
+    }
+
+    /// One insert, not of a rack: the instance `fx` at `position` of the
+    /// strip at `index`.
+    fn insert(&self, index: usize, position: usize, fx: usize, taps: &mut Taps, analysing: u32) {
+        let mut passing = self.enter(index, position, fx, &taps.pre, analysing);
+        let plan_fx = &self.layout.fx[fx];
+        let key = plan_fx.key.map(|key| self.feed_key(key, index, taps));
+        // The first cue bus that listens to this instance takes the
+        // key; the other one, if it listens too, gets a copy.
+        let mut listens = (self.listens.iter())
+            .filter(|listen| plan_fx.keyable() && listen.running() == Some(fx))
+            .map(|listen| listen.key.borrow_mut());
+        let mut first = listens.next();
+        passing.insert.process(
+            &mut taps.pre,
+            (key.as_deref())
+                .filter(|key| key.full)
+                .map(|key| &key.signal),
+            first.as_deref_mut(),
+        );
+        if let (Some(first), Some(mut second)) = (&first, listens.next()) {
+            for (to, from) in second.iter_mut().zip(first.iter()) {
+                to.copy_from_slice(from);
+            }
+        }
+        drop(first);
+        drop(key);
+        self.leave(&passing, &taps.pre, analysing);
+    }
+
+    /// Takes the instance `fx` for the block, and reads `signal` before it.
+    fn enter(
+        &self,
+        index: usize,
+        position: usize,
+        fx: usize,
+        signal: &Planar,
+        analysing: u32,
+    ) -> Passing<'_> {
+        let cells = self.meters.fx(index, position);
+        let detail = cells.is_some_and(FxCells::detail);
+        // An analyser slot that reads this insert gets its signal
+        // before and after it: one relaxed load while none does.
+        self.analyser
+            .copy(analysing, TapSource::Fx(fx, false), signal);
+        Passing {
+            fx,
+            insert: self.fx[fx].borrow_mut(),
+            cells,
+            input: detail.then(|| peaks(signal)),
+        }
+    }
+
+    /// Reads `signal` after the instance, and its meters.
+    fn leave(&self, passing: &Passing<'_>, signal: &Planar, analysing: u32) {
+        let Passing {
+            fx,
+            insert,
+            cells,
+            input,
+        } = passing;
+        self.analyser
+            .copy(analysing, TapSource::Fx(*fx, true), signal);
+        let Some(cells) = cells else { return };
+        // On a surround bus each channel group has a kernel: the meters
+        // take the largest gain reduction, the largest `Max` values and
+        // the `Last` values of the group that reduces most.
+        if !insert.bypass
+            && let Some(kernel) = insert.metered().last()
+        {
+            cells.reduction(kernel.gain_reduction_db());
+        }
+        if let Some(input) = *input {
+            cells.peaks(input, peaks(signal));
+            for kernel in insert.metered() {
+                let mut values = [0.0; MAX_METERS];
+                kernel.meters(&mut values);
+                cells.values(&values);
+            }
+        }
+    }
+
+    /// The channels of a [`Job::Batch`]: as [`Plan::run_channel`] for each,
+    /// but every channel runs its insert at one position before any runs the
+    /// next, so that equal kernels run side by side. An instance with a key,
+    /// or whose key a cue bus plays, runs alone.
+    fn run_batch(&self, channels: &[usize], analysing: u32) {
+        let mut strips: [_; LANES] = std::array::from_fn(|k| {
+            let index = *channels.get(k)?;
+            let cell = &self.strips[index];
+            Some((index, cell.taps.borrow_mut(), cell.state.borrow_mut()))
+        });
+        for (index, taps, state) in strips.iter_mut().flatten() {
+            self.channel_input(*index, taps, state, analysing);
+        }
+        let Some(&first) = channels.first() else {
+            return;
+        };
+        let first = &self.layout.strips[first];
+        for position in 0..first.inserts.len() {
+            let mut passing = [const { None }; LANES];
+            for (strip, passing) in strips.iter_mut().zip(&mut passing) {
+                let Some((index, taps, _)) = strip else {
+                    continue;
+                };
+                let fx = self.layout.strips[*index].inserts.start + position;
+                let heard = (self.listens.iter()).any(|listen| listen.running() == Some(fx));
+                if heard || self.layout.fx[fx].key.is_some() {
+                    self.insert(*index, position, fx, taps, analysing);
+                } else {
+                    *passing = Some(self.enter(*index, position, fx, &taps.pre, analysing));
+                }
+            }
+            let instances = (strips.iter_mut().flatten().zip(&mut passing)).filter_map(
+                |((_, taps, _), passing)| {
+                    let kernel = passing.as_mut()?.insert.start_batched(&taps.pre)?;
+                    Some((kernel, taps.pre.iter_mut()))
+                },
             );
-            if let (Some(first), Some(mut second)) = (&first, listens.next()) {
-                for (to, from) in second.iter_mut().zip(first.iter()) {
-                    to.copy_from_slice(from);
+            match first.width {
+                Width::Mono => process_batch(instances.map(|(fx, sides)| (fx, planes::<1>(sides)))),
+                Width::Stereo => {
+                    process_batch(instances.map(|(fx, sides)| (fx, planes::<2>(sides))));
                 }
             }
-            drop(first);
-            drop(key);
-            self.analyser
-                .copy(analysing, TapSource::Fx(fx, true), &taps.pre);
-            let Some(cells) = cells else { continue };
-            // On a surround bus each channel group has a kernel: the meters
-            // take the largest gain reduction, the largest `Max` values and
-            // the `Last` values of the group that reduces most.
-            if !insert.bypass
-                && let Some(kernel) = insert.metered().last()
-            {
-                cells.reduction(kernel.gain_reduction_db());
-            }
-            if detail {
-                cells.peaks(input, peaks(&taps.pre));
-                for kernel in insert.metered() {
-                    let mut values = [0.0; MAX_METERS];
-                    kernel.meters(&mut values);
-                    cells.values(&values);
+            for ((_, taps, _), passing) in strips.iter_mut().flatten().zip(&mut passing) {
+                if let Some(passing) = passing {
+                    passing.insert.mix_dry(&mut taps.pre, None);
+                    self.leave(passing, &taps.pre, analysing);
                 }
             }
+        }
+        for (index, taps, state) in strips.iter_mut().flatten() {
+            self.finish(*index, taps, state, analysing);
         }
     }
 
@@ -1944,6 +2031,20 @@ impl Plan {
     }
 }
 
+/// An instance while its strip's signal passes it.
+struct Passing<'a> {
+    fx: usize,
+    insert: AtomicRefMut<'a, Insert>,
+    cells: Option<&'a FxCells>,
+    /// The peaks before the instance, while its detail meters are on.
+    input: Option<[f32; MAX_BUS_CHANNELS]>,
+}
+
+/// The first `W` channels of a buffer that has them.
+fn planes<const W: usize>(mut sides: ChannelsMut<'_>) -> [&mut [f32]; W] {
+    [(); W].map(|()| sides.next().unwrap_or_default())
+}
+
 /// The sample peaks of `signal`, in channel order. Channels past the
 /// signal's count are 0.
 fn peaks(signal: &Planar) -> [f32; MAX_BUS_CHANNELS] {
@@ -1975,6 +2076,7 @@ impl Program for Plan {
                     .clone()
                     .for_each(|i| self.run_channel(i, analysing));
             }
+            Some(Job::Batch(channels)) => self.run_batch(channels, self.analyser.mask()),
             Some(Job::Bus(bus)) => self.run_bus(*bus, self.analyser.mask()),
             Some(Job::Signals) => {
                 let input = self.input.borrow();

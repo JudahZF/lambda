@@ -673,6 +673,28 @@ call. They match Tunnel `docs/architecture.md` section 10.
   output plays the cue bus) and the output tasks (`OUTPUT_BATCH`, up to 8
   bus or direct output patch entries per task). After the pool run, the
   lead builds the output block in output patch order (`Plan::output`).
+- **Channel batches in SIMD lanes** (22 December 2026). A recursive filter or
+  an envelope cannot use SIMD along time, but the same kernel on other
+  channels can run beside it. In a plan for one worker, the channels of a
+  layer with the same width and the same kinds of inserts share tasks
+  (`Job::Batch`, `Layout::batched`) of up to 8 signals: every channel runs its
+  insert at one position before any runs the next, and
+  `lambda_dsp::fx::batch::process_batch` runs equal kernels side by side, one
+  signal per lane: the EQs, the high-pass and low-pass filter, the gate, and
+  the compressor of type Peak or RMS.
+  - Each lane does the operations of the kernel in its order, so the audio
+    and the meters have the same bits in a batch and alone.
+  - The state stays in each instance. A batch reads it before the block and
+    writes it back after. So parameters, bypass, detail meters, analyser taps,
+    moves and a recompile work as for a channel alone.
+  - An instance runs alone for a block while one of its parameters moves. One
+    with a side-chain key, or whose key a cue bus plays, always does. A
+    channel with a plug-in rack or in an automix group is in no batch.
+  - A batch makes the largest task of its layer larger. The schedule bound of
+    one worker does not depend on that task, but the bound of more workers
+    does: a plan for more workers keeps the layout that admission priced.
+    Admission prices a batch as its channels alone, because the parameters of
+    all of them can move in one block.
 - Workers claim tasks in a layer with one atomic counter. A barrier ends each
   layer: a worker spins at a wait, then also yields its core
   (`SPINS_BEFORE_YIELD`), so a pool with more workers than free cores does

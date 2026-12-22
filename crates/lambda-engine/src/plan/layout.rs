@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::time::Duration;
 
+use lambda_dsp::fx::batch::{FEWEST_LANES, LANES, batches};
 use lambda_dsp::preamp_model::PreampModel;
 use lambda_dsp::{BusFormat, FxKind, FxLatency, ParamId, SampleRate, Width};
 use lambda_model::{
@@ -358,6 +359,9 @@ impl OutputSignal {
 pub(super) enum Job {
     /// The channels with these strip indices.
     Channels(Range<usize>),
+    /// The channels with these strip indices, which have the same width and
+    /// the same kinds of inserts, side by side ([`Layout::batched`]).
+    Batch(Vec<usize>),
     /// The bus with this strip index.
     Bus(usize),
     /// The generator and talkback: one task of the first layer.
@@ -567,6 +571,96 @@ impl Layout {
             shown: values.clone(),
             values,
         }
+    }
+
+    /// The layout for `workers`, the admitted count. For one worker, the
+    /// channels of a layer that run the same inserts move into tasks of
+    /// [`Job::Batch`], up to [`LANES`] signals each: their EQs, gates and
+    /// compressors then run side by side in SIMD lanes, with the same bits.
+    /// A channel with a plug-in rack or in an automix group stays as it is.
+    ///
+    /// The work of a layer stays the same for admission, but its largest
+    /// task grows. The schedule bound of one worker does not depend on that
+    /// task; the bound of more workers does. So more workers keep the
+    /// layout that admission saw.
+    pub(super) fn batched(mut self, workers: usize) -> Self {
+        if workers > 1 {
+            return self;
+        }
+        let mut layers = std::mem::take(&mut self.layers);
+        for jobs in &mut layers {
+            let mut groups: Vec<Vec<usize>> = Vec::new();
+            for job in &*jobs {
+                let Job::Channels(range) = job else { continue };
+                for channel in range.clone().filter(|&channel| self.has_batch(channel)) {
+                    let lanes = self.strips[channel].width.channels();
+                    let open = groups.iter_mut().find(|group| {
+                        (group.len() + 1) * lanes <= LANES && self.run_alike(group[0], channel)
+                    });
+                    match open {
+                        Some(group) => group.push(channel),
+                        None => groups.push(vec![channel]),
+                    }
+                }
+            }
+            groups.retain(|group| {
+                group.len() * self.strips[group[0]].width.channels() >= FEWEST_LANES
+            });
+            if groups.is_empty() {
+                continue;
+            }
+            let batched = |channel: &usize| groups.iter().any(|group| group.contains(channel));
+            let mut rest = Vec::new();
+            for job in jobs.drain(..) {
+                match job {
+                    Job::Channels(range) => rest.extend(
+                        range
+                            .filter(|channel| !batched(channel))
+                            .map(|channel| Job::Channels(channel..channel + 1)),
+                    ),
+                    job => rest.push(job),
+                }
+            }
+            rest.extend(groups.into_iter().map(Job::Batch));
+            *jobs = rest;
+        }
+        let plans = Plans {
+            strips: &self.strips,
+            fx: &self.fx,
+            racks: &self.racks,
+            sources: &self.sources,
+            keys: &self.keys,
+            outputs: &self.outputs,
+            signals: &self.signals,
+            automix: &self.automix,
+            rate: self.config.rate,
+            block: u32::from(self.config.block.get()),
+        };
+        for (costs, jobs) in self.costs.iter_mut().zip(&layers) {
+            *costs = (jobs.iter())
+                .map(|job| job_cost(job, &plans, self.cues))
+                .collect();
+        }
+        self.layers = layers;
+        self
+    }
+
+    /// True if the channel at `strip` has an insert that can run in a batch,
+    /// and no rack.
+    fn has_batch(&self, strip: usize) -> bool {
+        let plan = &self.strips[strip];
+        plan.racks.is_empty()
+            && (self.fx[plan.inserts.clone()].iter()).any(|fx| fx.active && batches(fx.kind))
+    }
+
+    /// True if the strips at `a` and `b` have the same width and the same
+    /// kinds of inserts, in the same order.
+    fn run_alike(&self, a: usize, b: usize) -> bool {
+        let kinds = |strip: usize| {
+            let inserts = self.strips[strip].inserts.clone();
+            self.fx[inserts].iter().map(|fx| (fx.kind, fx.active))
+        };
+        self.strips[a].width == self.strips[b].width && kinds(a).eq(kinds(b))
     }
 
     /// Asks `host` where each rack runs ([`RackHost::runtime`]) and how
@@ -939,6 +1033,7 @@ fn set_rack_layers(layers: &[Vec<Job>], automix: &[AutomixPlan], racks: &mut [Ra
         for job in jobs {
             let runs = |strip: usize| match job {
                 Job::Channels(range) => range.contains(&strip),
+                Job::Batch(channels) => channels.contains(&strip),
                 Job::Bus(bus) => *bus == strip,
                 Job::Automix(group) => automix[*group].members.contains(&strip),
                 Job::Signals | Job::Cue(_) | Job::Outputs(_) => false,
@@ -1571,6 +1666,12 @@ fn job_cost(job: &Job, plans: &Plans<'_>, cues: [Option<CuePlan>; 2]) -> TaskCos
         Job::Channels(range) => {
             for strip in &strips[range.clone()] {
                 channel_ops(&mut ops, strip);
+            }
+        }
+        // A channel whose parameters all move costs the same as alone.
+        Job::Batch(channels) => {
+            for &channel in channels {
+                channel_ops(&mut ops, &strips[channel]);
             }
         }
         Job::Automix(group) => {
