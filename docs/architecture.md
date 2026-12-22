@@ -103,7 +103,8 @@ call. They match Tunnel `docs/architecture.md` section 10.
 
 1. No allocation and no free. Every buffer exists before the first block.
 2. No lock that another thread can hold, no file or log I/O, no blocking
-   system call. The only waits are for the next block and at a layer barrier.
+   system call. The only waits are for the next block and for the tasks of
+   the earlier layers.
    A plug-in rack never waits for its workers: it reads and publishes
    memory, and wakes them with a non-blocking call (section 5.1).
 3. Hand-offs between threads are wait-free single-producer single-consumer
@@ -668,7 +669,10 @@ call. They match Tunnel `docs/architecture.md` section 10.
   channels per task; a heavy channel gets its own task), sorted heaviest first
   within each layer. Then there is one
   layer per bus depth: buses fed only by channels, then buses fed by those
-  buses. A strip with a side-chain key moves to a later layer than its key
+  buses. A bus that no strip of the next layers waits for (a monitor mix)
+  moves into a later layer that one heavy bus would fill almost alone (the
+  main bus, after its FX returns), so that the other workers have work beside
+  it. A strip with a side-chain key moves to a later layer than its key
   strip ("Side-chain keys" below). The last layer holds parallel tasks: the cue bus task (only if an
   output plays the cue bus) and the output tasks (`OUTPUT_BATCH`, up to 8
   bus or direct output patch entries per task). After the pool run, the
@@ -695,15 +699,19 @@ call. They match Tunnel `docs/architecture.md` section 10.
     does: a plan for more workers keeps the layout that admission priced.
     Admission prices a batch as its channels alone, because the parameters of
     all of them can move in one block.
-- Workers claim tasks in a layer with one atomic counter. A barrier ends each
-  layer: a worker spins at a wait, then also yields its core
-  (`SPINS_BEFORE_YIELD`), so a pool with more workers than free cores does
-  not stall for a whole time slice. Between blocks, workers sleep until the
-  lead wakes them.
-- After each layer, the thread that completes it runs
-  `Program::layer_done` once: the last worker at the layer's barrier (after
-  it opens the barrier), or the lead after the last layer, before it builds
-  the output block. The hook must not block.
+- Workers claim the tasks of a block with one atomic counter, in layer order.
+  A layer starts when every task of the earlier layers has finished: a worker
+  spins at that wait, then also yields its core (`SPINS_BEFORE_YIELD`), so a
+  pool with more workers than free cores does not stall for a whole time
+  slice. A block waits for its tasks and not for its helpers: a helper that
+  wakes late leaves its tasks to the others, and cannot enter a block that has
+  ended. Between blocks, helpers sleep. Each one wakes itself shortly before
+  the block that it expects from the period of the last ones, and waits awake
+  for a bounded time (`EARLY`); if no block comes, it sleeps until the lead
+  wakes it. So a wrong guess costs a wake, never a block.
+- After each layer, the thread that finishes its last task runs
+  `Program::layer_done` once, but for the last layer the lead does it, before
+  it builds the output block. The hook must not block.
 - The pool (`lambda_engine::exec`) does not know what a task does: it runs
   any `Program` (layer sizes, worker count, `run(task)`). `Pool::install`
   swaps the program between blocks and gives the old one back to be freed
