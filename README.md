@@ -4,7 +4,8 @@ Lambda is a live audio mixer. It has two engines with one show model and one
 control protocol:
 
 - the **PC engine**, which runs on the CPU of a macOS or Linux machine, and
-- the **Qubit role**, which runs on Qubit FPGA hardware.
+- the **Qubit role**, which runs on Qubit FPGA hardware. Its work stopped on
+  5 November 2026; the PC engine is the main engine.
 
 This repository contains the PC engine, its host, the operator UI, the
 desktop app and the headless engine. The same UI controls any Lambda engine
@@ -53,17 +54,15 @@ On macOS, Lambda's audio device is a Core Audio device. A show names its
 device by the device UID, which `lambda-engine devices` prints in brackets
 (for example `MacBook Pro Speakers [BuiltInSpeakerDevice]`). Lambda asks
 the device for the show's rate and for the block size of the settings (64
-frames by default; Setup or `HostChange::Block` changes it, 1 to 1024
-frames). Other apps that use the same device can be affected while Lambda
+frames by default; `HostChange::Block` changes it, 1 to 1024 frames). Other apps that use the same device can be affected while Lambda
 runs (not measured).
 
 A show can also use more Core Audio devices at the same time, for example
 an interface, the built-in microphone and a loopback device. The show's
-device is the clock. Turn the others on in Setup, Audio, "Audio and I/O", "More
-devices" (a host setting, `HostChange::Devices`). Core Audio joins them to
-the clock device and keeps them in time with it. Their channels come after
-the clock device's channels, in the order in which you turned them on, and
-the Patch screen names each channel `"<device name> <n>"`. Each device keeps
+device is the clock. The host setting `HostChange::Devices` turns the others
+on. Core Audio joins them to the clock device and keeps them in time with it.
+Their channels come after the clock device's channels, in the order of the
+setting, each with the name `"<device name> <n>"`. Each device keeps
 the channel counts that it had when you turned it on, so a patch stays on
 the same channel: a device that is not connected is silent. To take new
 counts, turn the device off and on again. At most 128 channels in each
@@ -85,7 +84,7 @@ Use a release build for audio. The first start at a new rate, block size
 or pool size measures a cost table before audio starts: 10 to 25 s in a
 release build on an Apple Silicon laptop, minutes in a debug build. When a
 stored table is wrong (a show that should fit is over the DSP budget),
-Setup, Engine, "Measure again" measures it again. The
+`lambda-engine calibrate` measures it again. The
 `session_report` example of `lambda-host` runs the running show of a data
 directory for a time and prints the device format, the thread priorities,
 the misses and the underruns; it has no network listener.
@@ -114,8 +113,8 @@ PTP binds UDP ports 319 and 320. Give the binary `CAP_NET_BIND_SERVICE`
 beside it), or run it where these ports are free to bind. PTP uses software
 timestamps.
 
-Streams are part of the show (`Aes67Receive`, `Aes67Send`). The Patch
-screen adds, edits and removes them, and sets the receive delay:
+Streams and the receive delay are part of the show (`Aes67Receive`,
+`Aes67Send`):
 
 - A receive names an SDP session that SAP announces, and its first AES67
   input. The host subscribes it when SAP finds it. It must be L16 or L24 at
@@ -145,33 +144,17 @@ nix build .#lambda-web -o result-web
 nix develop -c cargo run -p lambda-engine-bin -- serve --web result-web
 ```
 
-Open `https://HOST:5190/`, accept the engine's self-signed certificate, and
-pair on the Connect screen as in the desktop: connect without a code, read
-the code at the engine (`lambda-engine pair` on a service), enter it and
-connect again. Such a code pairs a client that only views; for more, make
-the code first with `lambda-engine pair --mix BUS` (a monitor mix) or
-`pair` (full control), or in Setup, Clients, Remote clients
-([docs/remote-control.md](docs/remote-control.md), "Client access"). The
-browser keeps its token in `localStorage`. To work on the
-client on loopback only (no DNS-SD, no other interface), use the
-`web_serve` example in `lambda-host`. A dev build: `env -u RUSTFLAGS cargo
-build -p lambda-web --target wasm32-unknown-unknown --release`, then
-`wasm-bindgen --target web --out-name lambda_web` (both in the dev shell).
+Open `https://HOST:5190/` and accept the engine's self-signed certificate.
+The client shows a demo show: it does not pair or control an engine yet
+([docs/remote-control.md](docs/remote-control.md#web-client)). To serve it
+on loopback only (no DNS-SD, no other interface), use the `web_serve`
+example in `lambda-host`. To work on the client:
 
-### Screenshots of the UI
-
-`tools/lambda-screens` renders the real operator UI to PNG files with no
-window, display server or GPU: it runs `LambdaApp` on the fake engine with a
-realistic show (40 channels, 8 mixes, DCAs, an automix group, 30 scenes, a
-recorder that records) and rasterises egui's triangles itself. It writes
-each picture (the mixer, a mix, a spill, the strip page, the meters, Patch,
-Routing, Scenes, the Recorder, Setup, every popover, pairing, Connect, the
-lock, a refused typed value and the recovery banner) for a 1080p console
-screen at a display scale of 100 % and of 85 % (`1080p-100`, `1080p-85`):
-`nix develop -c cargo run --release -p lambda-screens -- [OUT_DIR]
-[FILTER] [SIZES]` (default `target/screens`; FILTER keeps the pictures or
-variants whose name holds it; SIZES keeps the variants named in a
-comma-separated list). Do not commit the pictures.
+```sh
+nix develop -c pnpm --dir web install --frozen-lockfile
+nix develop -c pnpm --dir web dev     # a development server
+nix develop -c pnpm --dir web check   # types, tests and the bundle
+```
 
 ### Headless engine
 
@@ -189,32 +172,14 @@ nix develop -c cargo run -p lambda-engine-bin -- render --show S --input in.wav 
 nix develop -c cargo run -p lambda-engine-bin -- plugins check DIR --report report.json
 ```
 
-- `serve` runs until Ctrl-C or SIGTERM. Options: `--data-dir D`, `--port P`
-  (default 5190), `--name N`, `--midi-input NAME` (repeat for each input),
-  `--midi-output NAME` (repeat for each output that gets feedback: the
-  bound values, for motor faders and lamps)
-  and `--tunnel-interface IPv4[/PREFIX]` (once for Tunnel path A, again for
-  path B), the AES67 options (see above), `--workers N`,
-  `--budget PERCENT` (1 to 100, default 70) and the redundancy role
-  (`--role main|backup --group N --peer HOST[:PORT]`, with the other
-  engine's address),
-  and the plug-in options: `--plugin-cores LIST` (Linux only, for example
-  `10-11`; racks are refused until it is set; macOS has no core pinning
-  and refuses the option), `--plugin-workers N` (16 by default) and
-  `--qualify PLATFORM:BLOCK:FLOOR_US` (repeat; replaces the default
-  qualification table: on Linux the P1 smoke values, on macOS the values
-  measured on 10 November 2026), and `--plugin-costs REPORT` (imports the
-  block times of a `plugins check` JSON report of this machine as imported
-  plug-in costs; `--plugin-costs-force REPORT` takes a report of another
-  machine and marks its costs foreign). `serve` prints the qualification
-  table, the count of imported and learned costs and the plug-in notes. The Setup screen, Engine, "Plug-ins", changes the rack
-  time of each row and the worker cap too, and "Reset to measured values"
-  puts the default rows back; both write the same plug-in settings file.
-  The host saves these options in
-  the data directory settings. The desktop accepts the same MIDI, Tunnel,
-  AES67, worker and budget options (but not `--name`).
-- A paired client changes most of these settings without SSH, on the
-  Setup screen or with `HostRequest::Change`
+`lambda-engine --help` describes every command and option. In addition:
+
+- `serve` saves most of its options in the data directory settings. The
+  desktop accepts the same MIDI, Tunnel, AES67, worker and budget options.
+- The default qualification rows (`--qualify`) are smoke-test values on
+  Linux and the values measured on 10 November 2026 on macOS.
+- A paired client changes most of these settings without SSH, with
+  `HostRequest::Change`
   ([remote-control.md](docs/remote-control.md#host-settings)): the engine
   name, the MIDI inputs and outputs, the Tunnel and AES67 interfaces, AES67 master
   mode, the worker count, the budget and the block size of a local device
@@ -222,57 +187,22 @@ nix develop -c cargo run -p lambda-engine-bin -- plugins check DIR --report repo
   redundancy role and the plug-in options need the command line. A change
   that the running clock uses starts a new session; the name shows on the
   network from the next start.
-- `serve --web DIR` serves the web client from `DIR` on the control port
-  (not saved). Build `DIR` with `nix build .#lambda-web`; see "Web client".
-- `--fake-preamps N` (on `serve` and the desktop) is a development option:
-  N fake remote preamps with Phonon's ranges on the first N inputs, so
-  the preamp controls can be tried with no hardware (not saved). Make the
-  engine the owner on Setup → Audio → Preamps, and add each
-  preamp to the show there.
-- `serve --phonon-draft on` is a development option: on the Tunnel clock,
-  the host controls Phonon preamps over the Tunnel product channel with
-  Lambda's draft schema, which Tunnel and Phonon have not accepted
-  ([docs/preamp-phonon-draft.md](docs/preamp-phonon-draft.md)). Off by
-  default, not saved; it runs beside `--fake-preamps` and the preamp
-  drivers.
 - Preamp drivers control the preamps of stage boxes from other makers
   ([docs/preamp-drivers.md](docs/preamp-drivers.md)). A driver is a
   package folder in `<data directory>/preamp-drivers/<name>/`: its
   `driver.json` and its program. The host finds a new folder within 2 s.
-  A driver is off until the operator turns it on in Setup, Audio, "Preamp
-  drivers", and it runs only while its files are as they were then. A
-  driver is a program with the engine's rights: install only drivers that
-  you trust. `tools/preamp-driver-example` is an example to install and
-  try with no hardware ([its README](tools/preamp-driver-example/README.md)).
-- Under systemd, `serve` reports readiness and sends watchdog keep-alives
-  while its control loop runs (`Type=notify`, `WatchdogSec`).
-- `pair` prints a pairing code of the `serve` that runs with the same data
-  directory (see Pairing): for full control, or with `--view` or `--mix
-  BUS` for a client that only views or sets one monitor mix.
-- `pair-peer` pairs an engine with the other engine of its protected group,
-  with a code from `pair` on that engine. Run it on both engines, as each
-  engine's user. `hand-over`, on the engine in control, asks the Tunnel
-  master to switch the group to the other engine; it is refused while that
-  engine is not ready. After a takeover the old main follows the backup by
-  itself. `protect` sets the group on the Tunnel master once: with no
-  options it prints this engine's "Lambda outputs" ID; on the other
-  engine, `protect --peer-endpoint ID [--master IPv4:PORT]` sends the
-  group and keeps the system's other groups. See
+  A driver is off until the operator turns it on (`HostChange::DriverOn`),
+  and it runs only while its files are as they were then. A driver is a
+  program with the engine's rights: install only drivers that you trust.
+  `tools/preamp-driver-example` is an example to install and try with no
+  hardware ([its README](tools/preamp-driver-example/README.md)).
+- To set up redundancy, pair the engines with `pair` and `pair-peer`, then
+  run `protect` with no options on one engine and `protect --peer-endpoint
+  ID` with that ID on the other. See
   [architecture section 8.8](docs/architecture.md#88-redundancy).
-- `calibrate` measures and stores a new cost table for the show's clock.
-  The engine also measures one by itself at the first start with a new
-  rate, block size or pool size.
-- `devices` lists audio devices. On Linux, a device is a JACK server.
-  `midi` lists the MIDI input names for `--midi-input` and the MIDI output
-  names for `--midi-output`.
-- `render` runs a show file through the offline engine and writes a 32-bit
-  float WAV at the show's rate.
-- `plugins check DIR` checks each plug-in in `DIR` (see "Plug-ins" below).
-  It needs no audio device. Options: `--report FILE` (the JSON report),
-  `--block 32,64,128` (default 64), `--rate 48000|96000` (default 48000),
-  `--blocks N` (default 2000) and `--timeout SECONDS` for each plug-in
-  (default 120). It exits with 0 when the check ran, also when plug-ins
-  failed, and with 1 when it could not run (no folder, no helpers).
+- The engine also calibrates by itself at the first start with a new rate,
+  block size or pool size.
+- On Linux, a device that `devices` lists is a JACK server.
 
 **Plug-ins** (Linux and macOS) are installed on the machine, from the
 console or over SSH; there is no remote installer in v1. On Linux, put
@@ -280,15 +210,13 @@ native VST3 bundles in `~/.vst3` of the engine's user (on the appliance,
 `/var/lib/lambda/.vst3`), or in a folder of `VST3_PATH`. Run Windows
 installers in the engine's Wine prefix, `<data directory>/plugins/wine`:
 `WINEPREFIX=/var/lib/lambda/plugins/wine $SUPERPOSITION_WINE setup.exe` as
-the engine's user. Then press Setup → Engine → Plug-ins → Scan again (or restart
-the engine, which scans at start). Running racks keep playing during the
-scan. Licence managers such as iLok may not run under Wine.
+the engine's user. Then restart the engine, or send
+`HostRequest::ScanPlugins`: running racks keep playing during that scan. Licence managers such as iLok may not run under Wine.
 
 On an appliance with the Windows plug-in VM (`services.lambda-engine.pluginVm`),
-Windows plug-ins that are installed in the VM run there. Setup → Engine → Windows VM
-shows the VM's state, restarts and resets it, and shows its screen. To
-install a plug-in or a licence manager, drop its installer on the Setup
-screen of a client: it runs on the VM screen.
+Windows plug-ins that are installed in the VM run there. A client restarts
+and resets the VM (`HostRequest::Vm`), shows its screen (`VmScreen`) and
+runs an installer on it (`VmInstall`).
 
 On Linux a plug-in's own window (its editor) shows inside the Lambda UI,
 in the plug-in page, also on a remote UI and in the browser. For that the
@@ -306,7 +234,7 @@ scanner process, so a plug-in can show a licence window or contact its
 licence service at that time. The engine needs Superposition's helpers:
 build them and point `LAMBDA_PLUGIN_HELPERS` at them, or put them beside
 the binary. Without them the engine scans nothing and blames no plug-in,
-and Setup, Engine, Plug-ins says why. There is no app bundle yet.
+and the host report says why. There is no app bundle yet.
 
 ```sh
 nix build .#plugin-helpers -o result-helpers
@@ -353,18 +281,10 @@ licences; without it the check makes a new prefix, which takes a minute.
 On macOS Windows plug-ins are reported as not run.
 
 Admission counts a plug-in's CPU only when the operator imported a
-measured cost for it (at that block size and rate, for the version that
-runs): `serve --plugin-costs REPORT` imports the 99th percentiles of a
-report of this machine (the same CPU model and count; at most 8 MiB and
-4096 plug-ins). A rack then needs its window to hold the floor plus each
-imported cost × 1.25, or the show is refused with the plug-in named. A
-plug-in that runs alone in a rack gets a learned cost from the running
-engine after 20 000 blocks: the lowest of the last 5 sessions. It is
-advisory: it never refuses a show, and the plug-in page warns when the
-rack needs more than its window with it. A plug-in with no cost is
-admitted; the plug-in page says "not measured". Setup, Engine, "Plug-ins", lists
-the stored costs and clears them. The page also shows the rack's time for
-a block as a part of its window, and warns above 70 %.
+measured cost for it: `serve --plugin-costs REPORT` imports the report of a
+check on this machine. The host also learns costs from the running engine;
+they only warn. `HostRequest::ClearPluginCosts` clears stored costs. See
+[architecture section 5.1](docs/architecture.md#51-plug-in-racks).
 
 On macOS the system places the plug-in workers (there are no plug-in
 cores), and the default DSP pool leaves one more performance core free
@@ -378,7 +298,7 @@ template (HP/LP, gate, 4-band EQ and compressor; only the EQ is in, flat),
 four monitor auxes, and a reverb and a delay return. The channel faders
 start at off: raise the fader of channel 1 and input 1 plays on outputs 1
 and 2. Use the desktop UI, or a remote UI,
-to build the show. Setup → Show → New show makes a new show from one of four
+to build the show. `ShowRequest::New` makes a new show from one of four
 starters (Empty, Main only, Front of house, Monitors). To use the
 Tunnel clock, set the Tunnel interfaces, select Tunnel as the show's clock
 source, and adopt the engine into a Tunnel system.
@@ -409,7 +329,7 @@ The service ships Superposition's plug-in helpers;
 `services.lambda-engine.plugins` sets the plug-in cores, the worker cap and
 the qualification rows. `services.lambda-engine.kernel` has the kernel options of the BIOS and kernel
 profile (`isolcpus`, `nohz_full`, `amd_pstate`, the deepest C-state); they
-are off until the plan's phase P0 fixes them. See
+are off by default. See
 [nix/nixos-module.nix](nix/nixos-module.nix) for all options.
 
 ```sh
@@ -428,7 +348,7 @@ systemd restarts the engine when its keep-alives stop.
 ## Pairing
 
 A remote UI pairs once with each engine. Connect without a code: the engine
-then shows a six-digit code in the desktop window, or in the terminal that
+then shows a six-digit code in the terminal that
 runs `lambda-engine serve` (only an interactive terminal; logs never contain
 codes). Enter the code on the remote UI and connect again. The client then
 keeps a token and pins the engine's certificate.
@@ -439,8 +359,7 @@ remote request. On the engine's machine, as the engine's user or root, run
 on the NixOS appliance, `sudo lambda-engine pair`). It prints a code that is
 valid for five minutes. Then connect from the remote UI and enter it.
 
-Five wrong codes lock pairing until the engine operator resets it (desktop)
-or restarts the engine (headless). Saved tokens still work. Pair on a
+Five wrong codes lock pairing until the engine restarts. Saved tokens still work. Pair on a
 trusted network. See [remote-control.md](docs/remote-control.md).
 
 ## Data directory
@@ -455,20 +374,17 @@ state. Back it up with care: it contains credentials. Two engines on one
 machine need separate data directories and separate ports. A running show
 that does not load at a start does not stop the engine: it moves to
 `shows/damaged/`, the newest autosave that loads runs (else a new show),
-and the UI says so until an operator dismisses it. Setup → Show → Show library
-exports a stored show to a file and imports one, also in the web client.
+and the host report says so until an operator dismisses it.
 [Architecture section 8.6](docs/architecture.md#86-data-directory) lists the
 layout.
 
 ## Qubit
 
-With a Qubit engine, the UI runs on a separate device. The Qubit 2 target is
-Z7020 at 96 kHz with 128×128 network audio over Tunnel and no local audio
-I/O; AES67 devices connect through the Qubit IO role. Hardware figures are
-planning estimates. Hardware capacity and sizing live in the Qubit
-repository; do not keep another capacity table in Lambda. The PC engine
-has no fixed capacity: it admits each show against the active device, its
-measured DSP cost and structural limits.
+The Qubit mixer role stopped at round 3 on 5 November 2026. Hardware
+capacity and sizing live in the Qubit repository; do not keep another
+capacity table in Lambda. The PC engine has no fixed capacity: it admits
+each show against the active device, its measured DSP cost and structural
+limits.
 
 ## Commercial license and support
 
