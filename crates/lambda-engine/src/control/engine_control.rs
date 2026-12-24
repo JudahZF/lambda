@@ -32,7 +32,7 @@ use crate::cost::{self, Admission, BUS_PROFILES, CostModel, Policy};
 use crate::engine::{EngineConfig, FxKinds};
 use crate::plan::{
     IoChannels, Layout, METER_TAPS, MeterSource, ParamRecord, ParamSlot, Plan, PlanConfig, PlanId,
-    SPECTRUM_TAPS,
+    SPECTRUM_TAPS, admit_batched,
 };
 use crate::rack::RackConfig;
 use crate::runtime::RuntimeLink;
@@ -1390,7 +1390,7 @@ impl EngineControl {
             if objects.is_empty() {
                 objects = touched_objects(&edits, &self.show);
             }
-            if let Err(reasons) = self.compile(&candidate, &objects, now) {
+            if let Err(reasons) = self.compile(&candidate, &objects, now, self.admission.bound_ns) {
                 return self.rejected(reasons);
             }
         }
@@ -1480,7 +1480,7 @@ impl EngineControl {
     ) -> Result<(), Vec<Reason>> {
         let previous_capabilities = self.capabilities();
         let show = self.show.clone();
-        self.compile(&show, &[], now)?;
+        self.compile(&show, &[], now, self.admission.bound_ns)?;
         if previous_capabilities != self.capabilities() {
             self.publish_capabilities(out);
         }
@@ -1504,8 +1504,10 @@ impl EngineControl {
         candidate: &Show,
         added: &[ObjectRef],
         now: Instant,
+        previous_ns: u64,
     ) -> Result<(), Vec<Reason>> {
-        let Some((layout, dsp_show, admission)) = self.admit(candidate, added, now)? else {
+        let Some((layout, dsp_show, admission)) = self.admit(candidate, added, now, previous_ns)?
+        else {
             return Ok(());
         };
         let plan = Arc::new(Plan::build(
@@ -1540,6 +1542,7 @@ impl EngineControl {
         candidate: &Show,
         added: &[ObjectRef],
         now: Instant,
+        previous_ns: u64,
     ) -> Result<Option<(Layout, Show, Admission)>, Vec<Reason>> {
         if candidate.rate != self.plan_config.rate {
             let plan = PlanConfig {
@@ -1556,7 +1559,7 @@ impl EngineControl {
                 &mut layout,
                 &costs,
                 self.clock_io,
-                self.policy,
+                self.policy.into(),
                 self.aes67,
                 self.racks.as_ref().map(|racks| &racks.rules),
             )
@@ -1579,12 +1582,15 @@ impl EngineControl {
         if let Some(racks) = &mut self.racks {
             layout.ask_runtimes(&dsp_show, &mut *racks.host);
         }
-        let admission = match cost::admit_layout(
+        let admission = match admit_batched(
             candidate,
             &mut layout,
             &self.costs,
             self.clock_io,
-            self.policy,
+            cost::Schedule {
+                policy: self.policy,
+                previous_ns,
+            },
             self.aes67,
             self.racks.as_ref().map(|racks| &racks.rules),
         ) {
@@ -1801,7 +1807,7 @@ impl EngineControl {
                 return self.invalid(error);
             }
             let objects: Vec<ObjectRef> = retaps.into_iter().map(ObjectRef::from).collect();
-            if let Err(reasons) = self.compile(&candidate, &objects, now) {
+            if let Err(reasons) = self.compile(&candidate, &objects, now, self.admission.bound_ns) {
                 return self.rejected(reasons);
             }
             self.show = candidate;
@@ -2501,7 +2507,7 @@ impl EngineControl {
         if let Some((state, at)) = recall {
             self.take_recall_state(state, at, true);
         }
-        if let Err(reasons) = self.compile(&candidate, &added, now) {
+        if let Err(reasons) = self.compile(&candidate, &added, now, 0) {
             (
                 self.ramps,
                 self.glides,

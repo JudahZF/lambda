@@ -6,6 +6,8 @@
 //! a two-tap shifter on one shared mono delay line, with a delay, a level,
 //! a pan and a detune.
 
+use std::ops::Range;
+
 use lambda_catalogue::fx::harmoniser::MAX_DELAY_MS;
 
 use crate::{
@@ -13,7 +15,8 @@ use crate::{
     base::pan_gains, db_to_gain,
 };
 
-use super::pitch::{DelayLine, Shifter};
+use super::block::{FRAMES, fill};
+use super::pitch::{DelayLine, Places, Shifter, Taps, fill_pan, mix_run, mono_input};
 use super::pitch_detect::{
     DORIAN, MAJOR, MINOR, MIXOLYDIAN, PENTATONIC_MAJOR, PENTATONIC_MINOR, PitchDetector,
     nearest_note, scale_step,
@@ -85,6 +88,8 @@ pub struct Harmoniser {
     detector: PitchDetector,
     line: DelayLine,
     voices: [Voice; 4],
+    /// The taps of the current run of one voice.
+    taps: Taps,
     fixed: bool,
     root: i32,
     scale: &'static [i32],
@@ -120,6 +125,51 @@ impl Harmoniser {
             self.update_shift(index);
         }
     }
+
+    /// Adds the voices in the frames `range` of a run of `frames` frames,
+    /// whose samples are in the line, to `wet`.
+    fn voices(&mut self, range: Range<usize>, frames: usize, wet: &mut [[f32; FRAMES]; 2]) {
+        let count = range.len();
+        for voice in &mut self.voices {
+            let mut delays = [0.0; FRAMES];
+            fill(&mut voice.delay_frames, &mut delays[..count]);
+            let mut pans = [[1.0; FRAMES]; 2];
+            // Mono reads no pan, so its pan never ticks.
+            if self.stereo {
+                fill_pan(&mut voice.pan, &mut voice.pan_gains, count, &mut pans);
+            }
+            // A voice that is off, and settled off, costs nothing: its sweep
+            // stands still.
+            let mut gains = [0.0; FRAMES];
+            let mut places = Places::START;
+            let mut active = 0;
+            for gain in &mut gains[..count] {
+                *gain = voice.gain.tick().clamp(0.0, 1.0);
+                if voice.gain.is_settled() && *gain == 0.0 {
+                    break;
+                }
+                active += 1;
+            }
+            if active == 0 {
+                continue;
+            }
+            voice.shifter.run(voice.step, &mut places, active);
+            self.taps
+                .set(&places, &delays[..active], self.window_frames, &self.line);
+            let mut shifted = [0.0; FRAMES];
+            self.taps
+                .sum_written(&self.line, frames - range.start, &mut shifted[..active]);
+            for (shifted, gain) in shifted[..active].iter_mut().zip(&gains) {
+                *shifted *= gain;
+            }
+            for (wet, pan) in wet.iter_mut().zip(&pans).take(1 + usize::from(self.stereo)) {
+                let wet = &mut wet[range.start..range.start + active];
+                for ((wet, pan), shifted) in wet.iter_mut().zip(pan).zip(&shifted) {
+                    *wet += pan * shifted;
+                }
+            }
+        }
+    }
 }
 
 impl Kernel for Harmoniser {
@@ -148,6 +198,7 @@ impl Kernel for Harmoniser {
             detector: PitchDetector::new(rate),
             line: DelayLine::new(max_delay),
             voices: std::array::from_fn(|_| Voice::new(rate)),
+            taps: Taps::IDLE,
             fixed: false,
             root: 0,
             scale: MAJOR,
@@ -205,15 +256,26 @@ impl Kernel for Harmoniser {
         }
     }
 
+    /// Runs the input path of at most [`FRAMES`] frames, then the voices
+    /// over the frames before and after a pitch decision, then the mix.
     fn process(&mut self, channels: &mut [&mut [f32]]) {
-        for frame in 0..channels[0].len() {
-            let mix = self.mix.tick().clamp(0.0, 1.0);
-            let input = if self.stereo {
-                0.5 * (channels[0][frame] + channels[1][frame])
-            } else {
-                channels[0][frame]
-            };
-            if self.detector.push(input) {
+        let total = channels[0].len();
+        for start in (0..total).step_by(FRAMES) {
+            let frames = FRAMES.min(total - start);
+            let mut mix = [0.0; FRAMES];
+            fill(&mut self.mix, &mut mix[..frames]);
+            let mut input = [0.0; FRAMES];
+            let input = &mut input[..frames];
+            mono_input(channels, self.stereo, start, input);
+            self.line.push(input);
+
+            let mut wet = [[0.0; FRAMES]; 2];
+            let decided = self.detector.push(input);
+            let before = decided.unwrap_or(frames);
+            if before > 0 {
+                self.voices(0..before, frames, &mut wet);
+            }
+            if decided.is_some() {
                 if let Some(midi) = self.detector.midi() {
                     self.detected_midi = midi;
                     let note = nearest_note(self.scale, self.root, midi);
@@ -224,35 +286,10 @@ impl Kernel for Harmoniser {
                 } else {
                     self.detected_midi = 0.0;
                 }
+                self.voices(before..frames, frames, &mut wet);
             }
-            self.line.push(input);
-            let mut wet = [0.0_f32; 2];
-            for voice in &mut self.voices {
-                let delay = f64::from(voice.delay_frames.tick());
-                // Mono reads no pan, so its pan never ticks.
-                if self.stereo && !voice.pan.is_settled() {
-                    voice.pan_gains = pan_gains(voice.pan.tick());
-                }
-                let gain = voice.gain.tick().clamp(0.0, 1.0);
-                // A voice that is off, and settled off, costs nothing.
-                if voice.gain.is_settled() && gain == 0.0 {
-                    continue;
-                }
-                let shifted = gain
-                    * voice
-                        .shifter
-                        .tick(&self.line, self.window_frames, delay, voice.step);
-                if self.stereo {
-                    wet[0] += voice.pan_gains[0] * shifted;
-                    wet[1] += voice.pan_gains[1] * shifted;
-                } else {
-                    wet[0] += shifted;
-                }
-            }
-            if mix > 0.0 {
-                for (samples, wet) in channels.iter_mut().zip(wet) {
-                    samples[frame] = (1.0 - mix) * samples[frame] + mix * wet;
-                }
+            for (samples, wet) in channels.iter_mut().zip(&wet) {
+                mix_run(&mut samples[start..start + frames], wet, &mix);
             }
         }
     }

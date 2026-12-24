@@ -12,7 +12,8 @@ use crate::{
 };
 
 use super::eq::{
-    Cached, Coefficients, Design, FilterState, SeriesSection, Shape, run_series, tangent,
+    Cached, Coefficients, Design, FilterState, SeriesSection, Shape, run_series, run_series_moving,
+    tangent,
 };
 use crate::curve::{Band as ResponseBand, Biquad, Response};
 
@@ -99,16 +100,15 @@ struct Band {
 /// The frames of a moving block that share one amplitude cache.
 const CHUNK: usize = 64;
 
-/// The bell amplitude `A` of a gain, and its square root: the part of a
-/// band design that depends on the gain only.
-fn amplitude(gain_db: f32) -> [f64; 2] {
+/// The bell amplitude `A` of a gain: the part of a band design that depends
+/// on the gain only.
+fn amplitude(gain_db: f32) -> f64 {
     // A = 1 gives the output mix [1, 0, 0]: a zero-gain frame is exactly dry.
-    let a = if gain_db == 0.0 {
+    if gain_db == 0.0 {
         1.0
     } else {
         10.0_f64.powf(f64::from(gain_db) / 40.0)
-    };
-    [a, a.sqrt()]
+    }
 }
 
 impl Band {
@@ -116,9 +116,10 @@ impl Band {
         self.design_with(amplitude(gain_db), gain_db, curve)
     }
 
-    fn design_with(&self, [a, sqrt_a]: [f64; 2], gain_db: f32, curve: Curve) -> Coefficients {
+    fn design_with(&self, a: f64, gain_db: f32, curve: Curve) -> Coefficients {
         let q = curve.q(self.q, gain_db);
-        Design::band(Shape::Bell, self.tangent, a, sqrt_a, q).into()
+        // A bell does not use the square root of `a`.
+        Design::band(Shape::Bell, self.tangent, a, 1.0, q).into()
     }
 
     /// True when the band is settled at 0 dB. It is skipped, and its
@@ -148,6 +149,61 @@ impl Band {
         }
     }
 
+    /// Runs `bands` in one series over at most [`CHUNK`] frames, in place,
+    /// while some of them move. Not for a chunk in which a band
+    /// [settles flat](Self::settles_flat).
+    fn run_moving(bands: &mut [Self; BANDS], channels: &mut [&mut [f32]], curve: Curve) {
+        let frames = channels[0].len();
+        let mut amplitudes = [Cached::new(0.0, amplitude); CHUNK];
+        let mut sections = [SeriesSection::IDLE; BANDS];
+        // The band of each section, and its gain and amplitude at each frame.
+        let mut band_of = [0_usize; BANDS];
+        let mut moves = [false; BANDS];
+        let mut gains = [[0.0_f32; CHUNK]; BANDS];
+        let mut amps = [[0.0_f64; CHUNK]; BANDS];
+        let mut count = 0;
+        for (index, band) in bands.iter_mut().enumerate() {
+            if band.is_flat() {
+                continue;
+            }
+            band_of[count] = index;
+            if !band.gain.is_settled() {
+                moves[count] = true;
+                let (gains, amps) = (&mut gains[count][..frames], &mut amps[count][..frames]);
+                for ((gain, a), cached) in gains.iter_mut().zip(&mut *amps).zip(&mut amplitudes) {
+                    *gain = band.gain.tick();
+                    *a = cached.get(*gain, amplitude);
+                }
+                band.coefficients = band.design_with(amps[frames - 1], gains[frames - 1], curve);
+            }
+            sections[count] = SeriesSection {
+                coefficients: band.coefficients,
+                weight: 0.0,
+                state: band.state,
+            };
+            count += 1;
+        }
+        run_series_moving::<BANDS>(
+            &mut sections[..count],
+            channels,
+            |_, wet, _| wet,
+            |k, frame| {
+                let band = &bands[band_of[k]];
+                moves[k].then(|| band.design_with(amps[k][frame], gains[k][frame], curve))
+            },
+        );
+        for (&index, section) in band_of.iter().zip(&sections[..count]) {
+            bands[index].state = section.state;
+        }
+    }
+
+    /// True if the band ends its ramp at 0 dB in the next `frames` frames:
+    /// from there on it is skipped and its state is zero.
+    fn settles_flat(&self, frames: usize) -> bool {
+        self.gain.target() == 0.0
+            && (self.gain.frames_before_settling()).is_some_and(|before| (before as usize) < frames)
+    }
+
     /// Runs the band over at most [`CHUNK`] frames, in place. `amplitudes`
     /// holds the last amplitude of each frame, which the bands share: a
     /// ramp to one target moves many bands alike.
@@ -159,7 +215,7 @@ impl Band {
         &mut self,
         channels: &mut [&mut [f32]],
         curve: Curve,
-        amplitudes: &mut [Cached<[f64; 2]>; CHUNK],
+        amplitudes: &mut [Cached<f64>; CHUNK],
     ) {
         if self.gain.is_settled() {
             Self::run_settled(std::array::from_mut(self), channels);
@@ -283,8 +339,12 @@ impl Kernel for GraphicEq {
             let frames = channels.iter().map(|channel| channel.len()).min();
             for start in (0..frames.unwrap_or(0)).step_by(CHUNK) {
                 let end = frames.unwrap_or(0).min(start + CHUNK);
-                let mut amplitudes = [Cached::new(0.0, amplitude); CHUNK];
                 let mut run = |chunk: &mut [&mut [f32]]| {
+                    if !(self.bands.iter()).any(|band| band.settles_flat(end - start)) {
+                        Band::run_moving(&mut self.bands, chunk, self.curve);
+                        return;
+                    }
+                    let mut amplitudes = [Cached::new(0.0, amplitude); CHUNK];
                     for band in &mut self.bands {
                         band.process(chunk, self.curve, &mut amplitudes);
                     }

@@ -9,7 +9,7 @@ use lambda_protocol::{Backend, EngineId, Reason};
 use crate::control::EngineControl;
 use crate::cost::{self, CostModel, Policy};
 use crate::exec::{self, PoolConfig, RealTime, WorkerHooks};
-use crate::plan::{Layout, Plan, PlanConfig, PlanId};
+use crate::plan::{Layout, Plan, PlanConfig, PlanId, admit_batched};
 use crate::rack::RackConfig;
 use crate::runtime::{self, IoSide, Lead};
 use crate::store::ShowStore;
@@ -188,7 +188,8 @@ pub enum StartError {
 }
 
 /// Starts an engine, even when the saved show does not fit the active backend.
-/// A show that does not fit stays on the control side; the runtime runs silence.
+/// A saved show over its DSP budget plays with its excess visible in the
+/// capabilities. Other failures keep the show on the control side and run silence.
 /// [`EngineControl::unadmitted`] gives the reasons. A fitting transaction or
 /// show load installs the real plan. No startup autosave replaces the saved show.
 /// Control thread; allocates and makes a new run ID.
@@ -238,12 +239,15 @@ fn start_inner<H: WorkerHooks>(
         layout.ask_runtimes(&show, &mut *racks.host);
     }
     let clock = cost::clock_io(&config.backends, &show.clock, config.plan.io);
-    let admitted = cost::admit_layout(
+    let admitted = admit_batched(
         &show,
         &mut layout,
         &config.costs,
         clock,
-        config.policy,
+        cost::Schedule {
+            policy: config.policy,
+            previous_ns: if strict { 0 } else { u64::MAX },
+        },
         config.aes67,
         config.racks.as_ref().map(|racks| &racks.rules),
     );

@@ -29,9 +29,12 @@ use crate::plan::BlockFrames;
 /// no cost for them. Version 11 (9 December 2026): the source op of a mono
 /// bus is new, and the strip, source and bus input stages and many kernels
 /// cost much less; a version 10 table prices them too high. Version 12
-/// also measures independent graphic EQ ramps. An older table does not
-/// decode, so the host measures again.
-const FORMAT_VERSION: u16 = 12;
+/// also measures independent graphic EQ ramps. Version 13 (21 December
+/// 2026): an op has the price of the costliest block of a whole ramp, a
+/// barrier no longer holds the wake of the pool, and the wake and the
+/// parameter record are new, and the machine identity names the build. An
+/// older table does not decode, so the host measures again.
+const FORMAT_VERSION: u16 = 13;
 
 /// A stored calibration could not be read.
 #[derive(Debug, thiserror::Error)]
@@ -41,7 +44,8 @@ pub enum CalibrationError {
     Format(String),
 }
 
-/// The p99 time of each op and one layer barrier, in nanoseconds.
+/// The p99 time of each op, of one layer barrier, of one wake of the pool and
+/// of one parameter record, in nanoseconds.
 ///
 /// Calibrate again when the rate, block size or machine changes. The host
 /// stores this table with [`CostModel::encode`].
@@ -54,6 +58,8 @@ pub struct CostModel {
     ops: HashMap<Op, u64>,
     missing_ns: u64,
     barriers: Vec<u64>,
+    wakes: Vec<u64>,
+    records: Vec<u64>,
 }
 
 impl CostModel {
@@ -165,7 +171,10 @@ impl CostModel {
             machine: machine_identity(),
             ops,
             missing_ns: Self::UNKNOWN_NS,
+            // Each holds a wake too.
             barriers: vec![0, 4_000, 8_000, 10_000, 10_000, 20_000],
+            wakes: Vec::new(),
+            records: vec![60, 120],
         }
     }
 
@@ -179,10 +188,13 @@ impl CostModel {
             ops: HashMap::new(),
             missing_ns: 0,
             barriers: Vec::new(),
+            wakes: Vec::new(),
+            records: Vec::new(),
         }
     }
 
-    /// A measured table. Entry `i` of `barriers` is for `i + 1` workers.
+    /// A measured table. Entry `i` of `barriers` is for `i + 1` workers. The
+    /// wake and the parameter record are free until [`CostModel::with_lead`].
     pub fn measured(
         rate: SampleRate,
         block: BlockFrames,
@@ -197,6 +209,19 @@ impl CostModel {
             ops,
             missing_ns: Self::UNKNOWN_NS,
             barriers,
+            wakes: Vec::new(),
+            records: Vec::new(),
+        }
+    }
+
+    /// Adds what a block costs outside its layers: the wake of the pool and
+    /// one parameter record. Entry `i` of each is for `i + 1` workers.
+    #[must_use]
+    pub fn with_lead(self, wakes: Vec<u64>, records: Vec<u64>) -> Self {
+        Self {
+            wakes,
+            records,
+            ..self
         }
     }
 
@@ -215,7 +240,8 @@ impl CostModel {
         self.block
     }
 
-    /// The machine identity stored with this table: OS, architecture and CPU.
+    /// The machine identity stored with this table: OS, architecture, CPU and
+    /// the vector level that this engine was built for.
     /// The host compares it with a new table before it reuses a calibration.
     pub fn machine(&self) -> &str {
         &self.machine
@@ -254,6 +280,28 @@ impl CostModel {
             .unwrap_or(self.missing_ns)
     }
 
+    /// The p99 time to wake the helpers, once for each block. One worker has
+    /// no helper. Counts beyond the table use its last cost.
+    pub fn wake_ns(&self, workers: usize) -> u64 {
+        if workers <= 1 {
+            return 0;
+        }
+        (self.wakes.get(workers - 1).or(self.wakes.last()))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// What `count` parameter records add to a block: the lead applies them
+    /// before the workers start, then the workers fetch the state that it
+    /// wrote. Counts of workers beyond the table use its last cost.
+    pub fn records_ns(&self, count: usize, workers: usize) -> u64 {
+        let ns = (self.records.get(workers.saturating_sub(1)))
+            .or(self.records.last())
+            .copied()
+            .unwrap_or(0);
+        ns.saturating_mul(u64::try_from(count).unwrap_or(u64::MAX))
+    }
+
     /// The task time: the saturating sum of its op times.
     pub fn task_ns(&self, task: &TaskCost) -> u64 {
         task.ops
@@ -279,6 +327,8 @@ impl CostModel {
             ops,
             missing_ns: self.missing_ns,
             barriers: self.barriers.clone(),
+            wakes: self.wakes.clone(),
+            records: self.records.clone(),
         };
         let mut bytes = Vec::new();
         // This derived record contains only infallibly encoded primitive fields.
@@ -337,6 +387,8 @@ impl CostModel {
             ops,
             missing_ns: stored.missing_ns,
             barriers: stored.barriers,
+            wakes: stored.wakes,
+            records: stored.records,
         })
     }
 }
@@ -360,6 +412,10 @@ struct StoredModel {
     missing_ns: u64,
     #[n(7)]
     barriers: Vec<u64>,
+    #[n(8)]
+    wakes: Vec<u64>,
+    #[n(9)]
+    records: Vec<u64>,
 }
 
 #[derive(Clone, Encode, Decode)]
@@ -441,10 +497,25 @@ fn machine_identity() -> String {
     let cpu = cpu_identity().unwrap_or_else(|| "unknown CPU".into());
     let cores = std::thread::available_parallelism().map_or(0, std::num::NonZeroUsize::get);
     format!(
-        "{} / {} / {cpu} / {cores} logical CPUs",
+        "{} / {} / {cpu} / {cores} logical CPUs / {}",
         std::env::consts::OS,
-        std::env::consts::ARCH
+        std::env::consts::ARCH,
+        build_level(
+            cfg!(target_feature = "avx2"),
+            cfg!(target_feature = "avx512f")
+        )
     )
+}
+
+/// The vector level of an engine that is compiled with these features. One
+/// machine can run builds of two levels, and the prices of the faster build
+/// are too low for the other one.
+const fn build_level(avx2: bool, avx512: bool) -> &'static str {
+    match (avx2, avx512) {
+        (_, true) => "AVX-512 build",
+        (true, false) => "AVX2 build",
+        (false, false) => "baseline build",
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -489,7 +560,7 @@ mod tests {
             FxKind::ALL.len(),
             lambda_dsp::generator::GeneratorKind::ALL.len(),
         );
-        assert_eq!((FORMAT_VERSION, kinds), (12, (31, 3)));
+        assert_eq!((FORMAT_VERSION, kinds), (13, (31, 3)));
     }
 
     #[test]
@@ -509,7 +580,8 @@ mod tests {
         ops.insert(Op::IoChannel, 12);
         ops.insert(Op::Generator, 987);
         ops.insert(Op::Talkback, 76);
-        let measured = CostModel::measured(SampleRate::Hz96000, block, ops, vec![0, 890, 1_234]);
+        let measured = CostModel::measured(SampleRate::Hz96000, block, ops, vec![0, 890, 1_234])
+            .with_lead(vec![0, 5_000, 6_000], vec![30, 50, 60]);
         for model in [
             &measured,
             &CostModel::estimate(measured.rate, block),
@@ -552,6 +624,24 @@ mod tests {
         let free = CostModel::free(model.rate, block);
         assert_eq!(free.op_ns(Op::Fx(FxKind::Reverb, Width::Stereo)), 0);
         assert_eq!(free.barrier_ns(99), 0);
+    }
+
+    /// The host reuses a stored table only if its machine identity is that of
+    /// a new model. So a table of the AVX2 build must not have the identity of
+    /// the baseline build: it would admit shows that the baseline build cannot
+    /// run.
+    #[test]
+    fn a_table_names_the_vector_level_of_its_build() {
+        let levels = [(false, false), (true, false), (true, true)]
+            .map(|(avx2, avx512)| build_level(avx2, avx512));
+        assert!(levels[0] != levels[1] && levels[1] != levels[2] && levels[0] != levels[2]);
+        let level = build_level(
+            cfg!(target_feature = "avx2"),
+            cfg!(target_feature = "avx512f"),
+        );
+        let block = BlockFrames::new(64).unwrap();
+        let model = CostModel::free(SampleRate::Hz48000, block);
+        assert!(model.machine().ends_with(level), "{}", model.machine());
     }
 
     #[test]

@@ -219,6 +219,12 @@ export interface SafetyStates {
   recordingSeconds: number;
 }
 
+/** DSP time per block against the admission budget, in nanoseconds. */
+export interface DspUse {
+  usedNs: number;
+  budgetNs: number;
+}
+
 export interface EngineStatus {
   mode: "demo" | "live";
   connection: "connected" | "connecting" | "disconnected";
@@ -227,7 +233,12 @@ export interface EngineStatus {
   sampleRateHz: 48000 | 96000;
   blockFrames: number;
   latencyMs: number;
+  /** Simulated, for the demo only. */
   dspLoadPct: number;
+  /** The schedule bound of the running plan; null: not known. */
+  runningLoad: DspUse | null;
+  /** What the show needs when the DSP budget keeps it from running; null: it does not. */
+  refusedLoad: DspUse | null;
   budgetBasis: "measured" | "estimate";
   access: "full" | "mix" | "view";
   faultBanner: string | null;

@@ -527,6 +527,26 @@ fn real_time_threads_do_not_allocate_under_plan_swaps_and_parameters() {
     );
 }
 
+/// Repeated sets to one slot may fill the ring between two blocks.
+#[test]
+fn a_burst_of_sets_stops_at_the_priced_record_limit() {
+    let fixture = Fixture::new();
+    let plan = fixture.plan(1, 1, None);
+    let record = fixture.records(&plan, 0)[0];
+    let limit = plan.record_limit();
+    assert!(limit > 0 && limit < super::PARAM_RING);
+    let (mut link, mut io, mut lead) = start(plan, EVERY, pool(1), ()).expect("runtime starts");
+    for _ in 0..=limit {
+        assert!(link.send_param(record).is_ok());
+    }
+    for remaining in [1, 0] {
+        cycle(&mut io, &SILENT);
+        assert_eq!(assert_no_alloc(|| lead.step()), Step::Ran);
+        assert_eq!(assert_no_alloc(|| lead.step()), Step::Idle);
+        assert_eq!(link.params.slots(), super::PARAM_RING - remaining);
+    }
+}
+
 /// Review of plan F2, findings 3 and 12: a full ring of late records
 /// takes [`INPUT_GAINS_PER_BLOCK`] blocks' worth per block, not more, with
 /// no allocation; a record that is not finite or is outside ±72 dB never

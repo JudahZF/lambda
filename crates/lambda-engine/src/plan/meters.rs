@@ -226,10 +226,10 @@ impl Meters {
     }
 
     /// Adds linear peaks (in channel order) at one tap of the strip at
-    /// `strip`. A DSP task calls it once per block per tap, with the result
-    /// of `PeakMeter::read_channels_and_reset`. No allocation. An index out
-    /// of range or a NaN is ignored.
-    pub fn peak(&self, strip: usize, tap: MeterTap, peaks: [f32; MAX_BUS_CHANNELS]) {
+    /// `strip`. A DSP task calls it once per block per tap, with one peak
+    /// per channel of the tap. No allocation. An index out of range or a
+    /// NaN is ignored.
+    pub fn peak(&self, strip: usize, tap: MeterTap, peaks: impl IntoIterator<Item = f32>) {
         if let Some(cells) = self.strips.get(strip) {
             for (cell, peak) in cells.taps[tap as usize].iter().zip(peaks) {
                 accumulate(cell, peak);

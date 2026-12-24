@@ -4,6 +4,8 @@
 //! table in this file maps each [`FxKind`] to its kernel type.
 
 pub mod amp_cab;
+pub mod batch;
+mod block;
 pub mod character;
 pub mod console_eq;
 pub mod deesser;

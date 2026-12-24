@@ -5,7 +5,7 @@ pub use lambda_catalogue::base::{MAX_ALIGNMENT_MS, StereoMode};
 
 use crate::surround::MAX_BUS_CHANNELS;
 use crate::{Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Width};
-use crate::{flush_subnormal, pan_law};
+use crate::{SUBNORMAL_FLOOR, flush_subnormal, pan_law};
 
 /// The trim, fader and send gain ramp time, in milliseconds.
 pub const GAIN_RAMP_MS: f32 = 10.0;
@@ -340,6 +340,61 @@ impl AlignmentDelay {
         self.history.len() - 1
     }
 
+    /// The tap of every next frame while no new delay comes. `None` during a
+    /// crossfade, and while one is due.
+    pub fn settled(&self) -> Option<usize> {
+        (self.elapsed == self.fade_frames && self.requested == self.current).then_some(self.current)
+    }
+
+    /// The tap that plays now, or that a crossfade in progress leaves.
+    pub fn tap(&self) -> usize {
+        self.current
+    }
+
+    /// Fills the ring as if [`AlignmentDelay::process`] had taken the
+    /// samples of the frames before; a crossfade in progress keeps its
+    /// place. `read` gets an age and a slice, and fills the slice with the
+    /// flushed samples from that many frames before the next frame on.
+    pub fn preload(&mut self, mut read: impl FnMut(usize, &mut [f32])) {
+        let depth = self.max_delay_samples();
+        let start = self.tap_index(depth);
+        // The slots from `write - depth` on wrap at most once.
+        let first = depth.min(self.history.len() - start);
+        read(depth, &mut self.history[start..start + first]);
+        read(depth - first, &mut self.history[..depth - first]);
+    }
+
+    /// The output of [`AlignmentDelay::process`] for a caller that keeps
+    /// the input: `read` gets a tap, a frame of this block and a slice, and
+    /// fills the slice with that tap from that frame on, flushed. The ring
+    /// takes nothing, so it needs an [`AlignmentDelay::preload`] before the
+    /// next `process`.
+    pub fn process_taps(
+        &mut self,
+        output: &mut [f32],
+        mut read: impl FnMut(usize, usize, &mut [f32]),
+    ) {
+        let mut at = 0;
+        while at < output.len() {
+            if self.elapsed == self.fade_frames {
+                if self.requested == self.current {
+                    read(self.current, at, &mut output[at..]);
+                    return;
+                }
+                self.destination = self.requested;
+                self.elapsed = 0;
+            }
+            let left = (self.fade_frames - self.elapsed) as usize;
+            let frames = (output.len() - at).min(CHUNK).min(left);
+            let (mut old, mut new) = ([0.0; CHUNK], [0.0; CHUNK]);
+            let (old, new) = (&mut old[..frames], &mut new[..frames]);
+            read(self.current, at, old);
+            read(self.destination, at, new);
+            self.blend(old, new, &mut output[at..at + frames]);
+            at += frames;
+        }
+    }
+
     /// The ring slot of tap `delay` (at most the ring length − 1), with a
     /// wrap instead of a division.
     #[inline]
@@ -484,19 +539,30 @@ impl AlignmentDelay {
             self.write = (self.write + now.len()) % len;
             inputs = later;
         }
+        self.blend(old, new, samples);
+    }
+
+    /// Writes the next frames of the tap crossfade in progress from the
+    /// samples of both taps, and advances it. The slices have one length:
+    /// at most the frames that the fade has left.
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "audio samples use f32 precision"
+    )]
+    fn blend(&mut self, old: &[f32], new: &[f32], output: &mut [f32]) {
         let fade_frames = f64::from(self.fade_frames);
-        let taps = old.iter().zip(&*new).zip(self.elapsed + 1..);
-        for (sample, ((&old, &new), elapsed)) in samples.iter_mut().zip(taps) {
+        let taps = old.iter().zip(new).zip(self.elapsed + 1..);
+        for (sample, ((&old, &new), elapsed)) in output.iter_mut().zip(taps) {
             let (old, new) = (f64::from(old), f64::from(new));
             let alpha = f64::from(elapsed) / fade_frames;
             *sample = flush_subnormal((old + (new - old) * alpha) as f32);
         }
-        // `frames` is at most the frames that the fade has left, a `u32`.
-        self.elapsed += frames as u32;
+        // At most the frames that the fade has left, a `u32`.
+        self.elapsed += output.len() as u32;
         if self.elapsed == self.fade_frames {
             // The last frame of a fade plays the new tap alone.
             self.current = self.destination;
-            if let (Some(sample), Some(&new)) = (samples.last_mut(), new.last()) {
+            if let (Some(sample), Some(&new)) = (output.last_mut(), new.last()) {
                 *sample = new;
             }
         }
@@ -532,7 +598,14 @@ impl AlignmentDelay {
             let read = self.tap_index(delay);
             let frames = samples.len().min(len - write).min(len - read);
             let (chunk, rest) = std::mem::take(&mut samples).split_at_mut(frames);
-            if frames <= gap {
+            if delay == 0 {
+                // A frame's tap is its own slot: one pass.
+                let slots = &mut self.history[write..write + frames];
+                for (slot, sample) in slots.iter_mut().zip(chunk) {
+                    *sample = flush_subnormal(*sample);
+                    *slot = *sample;
+                }
+            } else if frames <= gap {
                 // Write all, then read all: a read of frame `i` is of frame
                 // `i - D`, which no write of this chunk overwrote.
                 let slots = &mut self.history[write..write + frames];
@@ -1035,6 +1108,241 @@ pub fn sum_into(source: &[f32], gain: f32, destination: &mut [f32]) {
     }
 }
 
+/// The samples that a many-source sum keeps in registers.
+const SUM_LANES: usize = 16;
+
+/// Adds `term` of each of `N` sources to `destination`, source by source in
+/// order for each sample, so the result is bit for bit that of one pass per
+/// source. The sum stays in registers over the sources: one load and one
+/// store of the destination for all of them.
+#[inline]
+fn sum_sources<const N: usize, const C: usize, S: Copy>(
+    sources: [[&[f32]; C]; N],
+    values: [S; N],
+    destination: &mut [f32],
+    term: impl Fn([f32; C], S) -> f32,
+) {
+    let frames = destination.len();
+    let sources = sources.map(|sides| sides.map(|side| &side[..frames]));
+    let bodies = sources.map(|sides| sides.map(|side| side.as_chunks::<SUM_LANES>().0));
+    let (body, tail) = destination.as_chunks_mut::<SUM_LANES>();
+    let start = body.len() * SUM_LANES;
+    for (index, sums) in body.iter_mut().enumerate() {
+        let mut lanes = *sums;
+        for (sides, value) in bodies.iter().zip(values) {
+            let sides = sides.map(|side| &side[index]);
+            for (lane, sum) in lanes.iter_mut().enumerate() {
+                *sum += term(sides.map(|side| side[lane]), value);
+            }
+        }
+        *sums = lanes;
+    }
+    for (frame, sum) in (start..).zip(tail) {
+        for (sides, value) in sources.iter().zip(values) {
+            *sum += term(sides.map(|side| side[frame]), value);
+        }
+    }
+}
+
+/// Adds `(x * gain) * pan` of each source, with `[gain, pan]` in `gains`, to
+/// one side of a stereo bus: that side of [`Send::add_mono`] or
+/// [`Send::add_stereo`] at settled gains, for each source in order, with the
+/// same bits.
+#[inline]
+pub fn sum_panned<const N: usize>(
+    sources: [[&[f32]; 1]; N],
+    gains: [[f32; 2]; N],
+    destination: &mut [f32],
+) {
+    sum_sources(sources, gains, destination, |[sample], [gain, pan]| {
+        (sample * gain) * pan
+    });
+}
+
+/// Adds `F(x * gain)` of each mono source to a mono bus: [`GainStage::add`]
+/// at a settled gain, for each source in order, with the same bits.
+#[inline]
+pub fn sum_mono<const N: usize>(
+    sources: [[&[f32]; 1]; N],
+    gains: [f32; N],
+    destination: &mut [f32],
+) {
+    sum_sources(sources, gains, destination, |[sample], gain| {
+        flush_subnormal(sample * gain)
+    });
+}
+
+/// Adds `F((left + right) * gain) / 2` of each stereo source to a mono bus,
+/// for each source in order (`spec/dsp/base.md`, "Engine signal widths").
+#[inline]
+pub fn sum_folded<const N: usize>(
+    sources: [[&[f32]; 2]; N],
+    gains: [f32; N],
+    destination: &mut [f32],
+) {
+    sum_sources(sources, gains, destination, |[left, right], gain| {
+        flush_subnormal((left + right) * gain) * 0.5
+    });
+}
+
+/// The running maxima of a peak loop. More lanes than one vector, so that
+/// the loop does not wait for the maximum before it.
+const PEAK_LANES: usize = 16;
+
+/// The lanes of [`strip_end`]: its three maxima and its gains fit the
+/// registers of any target.
+const STRIP_LANES: usize = 8;
+
+/// The running largest magnitude of a signal, per lane.
+///
+/// `F` is monotonic on magnitudes, so `F(max |x|)` equals `max F(|x|)`, bit
+/// for bit. A NaN is not above a lane, so it is skipped, and every
+/// magnitude is at least +0: so maxima in any order give the same result.
+#[derive(Clone, Copy, Debug)]
+struct Peak<const LANES: usize> {
+    lanes: [f32; LANES],
+}
+
+impl<const LANES: usize> Peak<LANES> {
+    const ZERO: Self = Self {
+        lanes: [0.0; LANES],
+    };
+
+    #[inline]
+    fn add(&mut self, samples: &[f32; LANES]) {
+        for (lane, sample) in self.lanes.iter_mut().zip(samples) {
+            *lane = larger(*lane, *sample);
+        }
+    }
+
+    /// The peak of the samples added before and of `tail`, flushed.
+    #[inline]
+    fn finish(self, tail: &[f32]) -> f32 {
+        let largest = self.lanes.iter().chain(tail).copied().fold(0.0, larger);
+        flush_subnormal(largest)
+    }
+}
+
+/// `peak` or the magnitude of `sample` if that is larger: one compare, which
+/// a NaN sample fails.
+#[inline]
+fn larger(peak: f32, sample: f32) -> f32 {
+    let magnitude = sample.abs();
+    if magnitude > peak { magnitude } else { peak }
+}
+
+/// The largest magnitude of a block, flushed. A NaN is skipped.
+pub fn peak(samples: &[f32]) -> f32 {
+    let mut largest = Peak::ZERO;
+    let (body, tail) = samples.as_chunks::<PEAK_LANES>();
+    for samples in body {
+        largest.add(samples);
+    }
+    largest.finish(tail)
+}
+
+/// Writes `F(x * gain)` of a block to an equal-length destination, and gives
+/// [`peak`] of the source: a copy, a meter and [`GainStage::process`] at a
+/// settled gain in one pass.
+pub fn gain_into(source: &[f32], gain: f32, destination: &mut [f32]) -> f32 {
+    debug_assert_eq!(source.len(), destination.len());
+    let mut largest = Peak::ZERO;
+    let (body, tail) = source.as_chunks::<PEAK_LANES>();
+    let (body_out, tail_out) = destination.as_chunks_mut::<PEAK_LANES>();
+    for (samples, out) in body.iter().zip(body_out) {
+        largest.add(samples);
+        *out = samples.map(|sample| flush_subnormal(sample * gain));
+    }
+    for (sample, out) in tail.iter().zip(tail_out) {
+        *out = flush_subnormal(*sample * gain);
+    }
+    largest.finish(tail)
+}
+
+/// The settled gains of a strip after its pre-fader tap.
+#[derive(Clone, Copy, Debug)]
+pub struct StripGains {
+    /// The mute gain.
+    pub mute: f32,
+    /// The fader gain.
+    pub fader: f32,
+}
+
+/// What [`strip_end`] reads on its way.
+#[derive(Clone, Copy, Debug)]
+pub struct StripEnd {
+    /// [`peak`] of the pre-fader signal.
+    pub pre: f32,
+    /// [`peak`] of the post-fader meter tap: before pan on a mono strip,
+    /// after balance on a stereo strip.
+    pub post: f32,
+    /// True if a flush changes no sample of the pre-fader signal.
+    pub flushed: bool,
+}
+
+/// The end of one side of a strip in one pass: from the pre-fader signal
+/// `pre`, writes `post = F(F(x * mute) * fader)` and, for each of `outputs`,
+/// `F(post * pan)`: both sides of a mono strip, or this side of a stereo
+/// strip. Bit for bit that of [`Mute::process`], [`GainStage::process`] and
+/// a pan, one after the other, at the same settled gains.
+pub fn strip_end<const N: usize>(
+    pre: &[f32],
+    gains: StripGains,
+    post: &mut [f32],
+    outputs: [(&mut [f32], f32); N],
+) -> StripEnd {
+    let StripGains { mute, fader } = gains;
+    let scale = |sample: f32| flush_subnormal(flush_subnormal(sample * mute) * fader);
+    // The part of a magnitude that a flush removes.
+    let removed = |sample: f32| {
+        if sample.abs() < SUBNORMAL_FLOOR {
+            sample
+        } else {
+            0.0
+        }
+    };
+    let frames = pre.len();
+    let mut pre_peak = Peak::ZERO;
+    let mut post_peak = Peak::ZERO;
+    let mut residue = Peak::ZERO;
+    let (body, tail) = pre.as_chunks::<STRIP_LANES>();
+    let (post_body, post_tail) = post[..frames].as_chunks_mut::<STRIP_LANES>();
+    let mut outputs = outputs.map(|(out, pan)| (out[..frames].as_chunks_mut::<STRIP_LANES>(), pan));
+    for (index, (samples, post)) in body.iter().zip(post_body).enumerate() {
+        pre_peak.add(samples);
+        residue.add(&samples.map(removed));
+        let scaled = samples.map(scale);
+        *post = scaled;
+        if N != 1 {
+            post_peak.add(&scaled);
+        }
+        for ((out, _), pan) in &mut outputs {
+            let panned = scaled.map(|sample| flush_subnormal(sample * *pan));
+            if N == 1 {
+                post_peak.add(&panned);
+            }
+            out[index] = panned;
+        }
+    }
+    let mut flushed = residue.lanes.iter().all(|part| part.to_bits() == 0);
+    for (index, (sample, post)) in tail.iter().zip(post_tail.iter_mut()).enumerate() {
+        flushed &= removed(*sample) == 0.0;
+        *post = scale(*sample);
+        for ((_, out), pan) in &mut outputs {
+            out[index] = flush_subnormal(*post * *pan);
+        }
+    }
+    let metered = match outputs.as_slice() {
+        [((_, tail), _)] => &**tail,
+        _ => &*post_tail,
+    };
+    StripEnd {
+        pre: pre_peak.finish(tail),
+        post: post_peak.finish(metered),
+        flushed,
+    }
+}
+
 /// Absolute sample peaks since the last read, independently per channel.
 #[derive(Debug)]
 pub struct PeakMeter {
@@ -1059,23 +1367,9 @@ impl PeakMeter {
 
     /// Accumulates equal-length planar channels at the meter's width.
     pub fn accumulate(&mut self, channels: &[&[f32]]) {
-        // `F` is monotonic on magnitudes, so `F(max |x|)` equals
-        // `max F(|x|)`, bit for bit. `max` skips NaN and every magnitude is
-        // at least +0, so eight running maxima in any order give the same
-        // result, and that loop can vectorize.
-        const LANES: usize = 8;
         debug_assert!(channels.len() <= self.channels);
-        for (peak, samples) in self.peaks.iter_mut().zip(channels) {
-            let mut lanes = [0.0_f32; LANES];
-            let mut chunks = samples.chunks_exact(LANES);
-            for chunk in &mut chunks {
-                for (lane, &sample) in lanes.iter_mut().zip(chunk) {
-                    *lane = lane.max(sample.abs());
-                }
-            }
-            let tail = (chunks.remainder().iter()).fold(0.0_f32, |m, sample| m.max(sample.abs()));
-            let largest = lanes.into_iter().fold(tail, f32::max);
-            *peak = peak.max(flush_subnormal(largest));
+        for (largest, samples) in self.peaks.iter_mut().zip(channels) {
+            *largest = largest.max(peak(samples));
         }
     }
 
@@ -1877,6 +2171,136 @@ mod tests {
             }
             assert_eq!(bits(&output), bits(&reference), "blocks {blocks}");
             assert_eq!(bits(&sum), bits(&summed), "sum, blocks {blocks}");
+        }
+    }
+
+    /// `frames` samples of a full range of magnitudes, with silence, values
+    /// around the flush floor, infinity and NaN among them.
+    fn awkward(seed: &mut u32, frames: usize) -> Vec<f32> {
+        let mut next = || {
+            *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *seed >> 8
+        };
+        (0..frames)
+            .map(|_| {
+                let sample = f32::from(u16::try_from(next() % 65_536).unwrap()) / 32_768.0 - 1.0;
+                match next() % 200 {
+                    0 => f32::NAN,
+                    1 => f32::NEG_INFINITY,
+                    2..10 => -0.0,
+                    10..30 => sample * 2e-20,
+                    _ => sample,
+                }
+            })
+            .collect()
+    }
+
+    /// The bits of `samples`, with one value for every NaN: which NaN an
+    /// addition of two gives is not specified.
+    fn number_bits(samples: &[f32]) -> Vec<u32> {
+        (samples.iter())
+            .map(|x| if x.is_nan() { f32::NAN } else { *x }.to_bits())
+            .collect()
+    }
+
+    /// A pass over many sources adds bit for bit what one pass per source
+    /// adds, in the same order, for each rule.
+    #[test]
+    fn many_source_sums_are_bit_identical_to_one_pass_per_source() {
+        fn scale(samples: &mut [f32], gain: f32) {
+            for sample in samples {
+                *sample = flush_subnormal(*sample * gain);
+            }
+        }
+        fn check<const N: usize>(seed: &mut u32, frames: usize) {
+            let sides: [[Vec<f32>; 2]; N] =
+                std::array::from_fn(|_| [(); 2].map(|()| awkward(seed, frames)));
+            let gains: [[f32; 2]; N] = std::array::from_fn(|index| {
+                let step = f32::from(u8::try_from(index).unwrap());
+                [0.13 + 0.21 * step, 1.0 - 0.05 * step]
+            });
+            let mut sums = [(); 3].map(|()| awkward(seed, frames));
+            let mut expected = sums.clone();
+            for ([left, right], [gain, pan]) in sides.iter().zip(gains) {
+                for (sum, sample) in expected[0].iter_mut().zip(left) {
+                    *sum += (sample * gain) * pan;
+                }
+                let mut scaled = left.clone();
+                scale(&mut scaled, gain);
+                sum_into(&scaled, 1.0, &mut expected[1]);
+                let mut scaled = left.clone();
+                sum_into(right, 1.0, &mut scaled);
+                scale(&mut scaled, gain);
+                sum_into(&scaled, 0.5, &mut expected[2]);
+            }
+            let left = sides.each_ref().map(|[left, _]| [&left[..]]);
+            let both = (sides.each_ref()).map(|sides| sides.each_ref().map(|x| &x[..]));
+            let levels = gains.map(|[gain, _]| gain);
+            sum_panned(left, gains, &mut sums[0]);
+            sum_mono(left, levels, &mut sums[1]);
+            sum_folded(both, levels, &mut sums[2]);
+            for (sum, expected) in sums.iter().zip(&expected) {
+                assert_eq!(number_bits(sum), number_bits(expected), "{N} x {frames}");
+            }
+        }
+        let mut seed = 7;
+        for frames in [1, 15, 16, 17, 64, 100] {
+            check::<1>(&mut seed, frames);
+            check::<2>(&mut seed, frames);
+            check::<4>(&mut seed, frames);
+            check::<8>(&mut seed, frames);
+        }
+    }
+
+    /// The one-pass strip input and strip end give the samples and peaks of
+    /// their stages, bit for bit.
+    #[test]
+    fn strip_passes_are_bit_identical_to_their_stages() {
+        let mut seed = 3;
+        let stage = |samples: &[f32], gain: f32| -> Vec<f32> {
+            samples.iter().map(|x| flush_subnormal(x * gain)).collect()
+        };
+        for frames in [1, 7, 8, 9, 16, 17, 64, 100] {
+            for (mute, fader, pan) in [
+                (1.0, 0.7, [0.6, 0.8]),
+                (1.0, 3.9, [1.0, 0.0]),
+                (0.0, 1.0, [0.5; 2]),
+            ] {
+                for clean in [false, true] {
+                    let mut pre = awkward(&mut seed, frames);
+                    if clean {
+                        for sample in &mut pre {
+                            *sample = flush_subnormal(*sample);
+                        }
+                    }
+                    let mut trimmed = vec![0.0; frames];
+                    let input = gain_into(&pre, fader, &mut trimmed);
+                    assert_eq!(bits(&trimmed), bits(&stage(&pre, fader)));
+                    assert_eq!(input.to_bits(), peak(&pre).to_bits());
+
+                    let faded = stage(&stage(&pre, mute), fader);
+                    let sides = pan.map(|gain| stage(&faded, gain));
+                    let flushed = pre.iter().all(|x| x.is_nan() || flush_subnormal(*x) == *x);
+                    let gains = StripGains { mute, fader };
+                    let mut post = vec![0.0; frames];
+                    let [mut left, mut right] = [(); 2].map(|()| vec![0.0; frames]);
+                    let outputs = [(&mut left[..], pan[0]), (&mut right[..], pan[1])];
+                    let mono = strip_end(&pre, gains, &mut post, outputs);
+                    assert_eq!(bits(&post), bits(&faded));
+                    assert_eq!(
+                        [bits(&left), bits(&right)],
+                        sides.each_ref().map(|x| bits(x))
+                    );
+                    let stereo = strip_end(&pre, gains, &mut post, [(&mut left[..], pan[0])]);
+                    assert_eq!(bits(&post), bits(&faded));
+                    assert_eq!(bits(&left), bits(&sides[0]));
+                    for (end, post) in [(mono, &faded), (stereo, &sides[0])] {
+                        assert_eq!(end.pre.to_bits(), input.to_bits());
+                        assert_eq!(end.post.to_bits(), peak(post).to_bits());
+                        assert_eq!(end.flushed, flushed);
+                    }
+                }
+            }
         }
     }
 

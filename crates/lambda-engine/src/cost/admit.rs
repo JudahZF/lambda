@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use lambda_model::{
-    BusFormat, BusProfile, ClockSource, ObjectRef, OutputSource, Show, VIRTUAL_BASE, channel_count,
-    format_channels,
+    BusFormat, BusProfile, ClockSource, ObjectRef, OutputSource, ParamRef, Show, VIRTUAL_BASE,
+    channel_count, format_channels,
 };
 use lambda_protocol::{Backend, BackendKind, DspLoad, Limit, Reason};
 
@@ -14,6 +14,7 @@ use crate::rack::{
     COST_MARGIN_PERCENT, MAX_RACK_FRAMES, MAX_RACK_PLUGINS, MAX_RACKS, RackRules, RuntimeKind,
     hop_margin,
 };
+use crate::runtime::PARAM_RING;
 
 /// The clock's own channels for a plan with `io` channels: the counts of
 /// the backend of `clock` in `backends`, at most `io` and below
@@ -66,10 +67,9 @@ impl Admission {
 /// consecutive I/O channels. Sends count even while off. An AES67 show
 /// needs `aes67`: true if the engine runs AES67.
 ///
-/// Each layer with `w` workers costs the list-scheduling bound
-/// `ceil((total + (w - 1) * largest) / w)`, that is
-/// `total / w + (1 - 1 / w) * largest`, plus one barrier. Workers claim
-/// tasks greedily, so no layer takes longer. [`WorkerChoice::Fewest`] picks the first count that fits. [`WorkerChoice::All`]
+/// The bound of a block is its parameter records and the wake of the pool
+/// ([`lead_ns`]), then for each layer the time of its schedule
+/// ([`makespan`]) and one barrier. [`WorkerChoice::Fewest`] picks the first count that fits. [`WorkerChoice::All`]
 /// uses the pool size. An incompatible model (rate or block size) cannot admit
 /// a plan. DSP-budget objects stay empty; control names added or touched objects.
 ///
@@ -86,23 +86,60 @@ pub fn admit(
     policy: &Policy,
     aes67: bool,
 ) -> Result<Admission, Vec<Reason>> {
-    let mut reasons = check_caps(show, *plan, clock, BUS_PROFILES, BUS_FORMATS, aes67);
+    schedule(show, costs, model, *plan, clock, (*policy).into(), aes67)
+}
+
+/// A running show can keep its previous bound while the operator trims it.
+/// Always report the configured budget, even when this exception applies.
+#[derive(Clone, Copy)]
+pub(crate) struct Schedule {
+    pub policy: Policy,
+    pub previous_ns: u64,
+}
+
+impl From<Policy> for Schedule {
+    fn from(policy: Policy) -> Self {
+        Self {
+            policy,
+            previous_ns: 0,
+        }
+    }
+}
+
+fn schedule(
+    show: &Show,
+    costs: &[Vec<TaskCost>],
+    model: &CostModel,
+    plan: PlanConfig,
+    clock: IoChannels,
+    Schedule {
+        policy,
+        previous_ns,
+    }: Schedule,
+    aes67: bool,
+) -> Result<Admission, Vec<Reason>> {
+    let mut reasons = check_caps(show, plan, clock, BUS_PROFILES, BUS_FORMATS, aes67);
     let budget_ns = u64::try_from(plan.period().as_nanos() * u128::from(policy.budget.get()) / 100)
         .unwrap_or(u64::MAX);
     let layers = layer_costs(costs, model);
+    let records = record_count(show);
     let compatible = model.rate() == plan.rate && model.block() == plan.block;
     let pool = usize::from(policy.pool.get());
     let mut smallest = u64::MAX;
-    let mut chosen = None;
+    let mut chosen: Option<Admission> = None;
     for workers in 1..=pool {
         let bound_ns = if compatible {
-            bound(&layers, model, workers)
+            bound(&layers, records, model, workers)
         } else {
             u64::MAX
         };
         smallest = smallest.min(bound_ns);
-        if bound_ns <= budget_ns
-            && chosen.is_none()
+        // Prefer the fewest workers that fit. If none fit, keep the
+        // fastest eligible schedule. A mismatched or saturated cost
+        // table has no usable bound, even at a saved show's first start.
+        if bound_ns < u64::MAX
+            && bound_ns <= budget_ns.max(previous_ns)
+            && chosen.is_none_or(|best| best.bound_ns > budget_ns && bound_ns < best.bound_ns)
             && (policy.workers == WorkerChoice::Fewest || workers == pool)
         {
             chosen = Some(Admission {
@@ -128,39 +165,82 @@ pub fn admit(
     }
 }
 
-/// The schedule bound of `(total, largest task)` layers at `workers`.
-fn bound(layers: &[(u64, u64)], model: &CostModel, workers: usize) -> u64 {
-    layer_bounds(layers, model, workers).fold(0, u64::saturating_add)
+/// The schedule bound of a block with the task times `layers` and `records`
+/// parameter records, at `workers`.
+fn bound(layers: &[Vec<u64>], records: usize, model: &CostModel, workers: usize) -> u64 {
+    layer_ends(layers, records, model, workers)
+        .last()
+        .unwrap_or_else(|| lead_ns(records, model, workers))
 }
 
-/// The schedule bound of each `(total, largest task)` layer at `workers`,
-/// with its barrier.
-fn layer_bounds<'a>(
-    layers: &'a [(u64, u64)],
+/// The bound up to the end of each layer, with its barrier.
+fn layer_ends<'a>(
+    layers: &'a [Vec<u64>],
+    records: usize,
     model: &'a CostModel,
     workers: usize,
 ) -> impl Iterator<Item = u64> + 'a {
-    let workers_u128 = u128::try_from(workers).unwrap_or(u128::MAX).max(1);
-    layers.iter().map(move |&(total, largest)| {
-        let work = u128::from(total) + (workers_u128 - 1) * u128::from(largest);
-        u64::try_from(work.div_ceil(workers_u128))
-            .unwrap_or(u64::MAX)
-            .saturating_add(model.barrier_ns(workers))
+    let start = lead_ns(records, model, workers);
+    layers.iter().scan(start, move |end, tasks| {
+        *end = end
+            .saturating_add(makespan(tasks, workers))
+            .saturating_add(model.barrier_ns(workers));
+        Some(*end)
     })
 }
 
-/// The `(total, largest task)` of each layer of `costs`.
-fn layer_costs(costs: &[Vec<TaskCost>], model: &CostModel) -> Vec<(u64, u64)> {
-    costs
-        .iter()
-        .map(|layer| {
-            layer
-                .iter()
-                .map(|task| model.task_ns(task))
-                .fold((0_u64, 0_u64), |(total, largest), task| {
-                    (total.saturating_add(task), largest.max(task))
-                })
-        })
+/// What a block costs outside its layers: its parameter records and the wake
+/// of the helpers.
+///
+/// One wake for each block covers helpers that come late, whether the pool
+/// waits for them or not. Let every helper come within the wake `W`. If a
+/// layer starts at most `W` after its place in a schedule where every worker
+/// is there from the start, then each worker is free for it at most `W` after
+/// its time there, so the layer ends at most `W` after its place too
+/// ([`makespan`] keeps the order of free times). The first layer starts on
+/// time, and so on for each layer. A helper that comes later than `W` has no
+/// price: the reserve of the budget covers it.
+fn lead_ns(records: usize, model: &CostModel, workers: usize) -> u64 {
+    (model.records_ns(records, workers)).saturating_add(model.wake_ns(workers))
+}
+
+/// The lead takes at most one ring or one slot table per block, whichever
+/// is smaller. Count all potential slots, even if this layout omits a cue.
+/// Plug-in values go to the plug-in workers.
+fn record_count(show: &Show) -> usize {
+    let lookup = show.lookup();
+    (show.strips())
+        .flat_map(|strip| lookup.strip_values(strip.strip_ref()))
+        .filter(|(target, _)| !matches!(target, ParamRef::Plugin(..)))
+        .map(|(target, _)| target)
+        .chain(crate::plan::non_strip_params(show))
+        .take(PARAM_RING)
+        .count()
+}
+
+/// The time of one layer: each free worker claims the next task in order, as
+/// the pool does.
+///
+/// This is an upper bound when `tasks` are upper bounds in claim order,
+/// which is the order of [`Layout::costs`]. Sort the workers by the time at
+/// which they are free. A shorter task leaves no entry of that sorted list
+/// later than it was, and each later claim keeps that so. Thus a task that
+/// takes less than its price never makes the layer longer, and a task that
+/// takes `e` more makes it at most `e` longer.
+fn makespan(tasks: &[u64], workers: usize) -> u64 {
+    let mut free = vec![0_u64; workers.max(1)];
+    for &task in tasks {
+        if let Some(first) = free.iter_mut().min() {
+            *first = first.saturating_add(task);
+        }
+    }
+    free.into_iter().max().unwrap_or(0)
+}
+
+/// The task times of each layer of `costs`, in claim order.
+fn layer_costs(costs: &[Vec<TaskCost>], model: &CostModel) -> Vec<Vec<u64>> {
+    (costs.iter())
+        .map(|layer| layer.iter().map(|task| model.task_ns(task)).collect())
         .collect()
 }
 
@@ -172,7 +252,7 @@ fn layer_costs(costs: &[Vec<TaskCost>], model: &CostModel) -> Vec<(u64, u64)> {
 /// plug-ins per rack, platform qualification, worker window or plug-in
 /// cost, worker processes, VM ports, plug-in cores. A rack's window is one
 /// block period less the schedule bound up to the end of its layer, at the
-/// admitted worker count; it is checked only when the DSP budget fits.
+/// chosen worker count, including for an over-budget running show.
 /// Admission stores it in the rack's plan ([`RackPlan::window`]): the
 /// lane's read deadline uses the same value.
 ///
@@ -204,12 +284,12 @@ pub(crate) fn admit_layout(
     layout: &mut Layout,
     model: &CostModel,
     clock: IoChannels,
-    policy: Policy,
+    limits: Schedule,
     aes67: bool,
     rules: Option<&RackRules>,
 ) -> Result<Admission, Vec<Reason>> {
     let plan = layout.config();
-    let admitted = admit(show, layout.costs(), model, plan, clock, &policy, aes67);
+    let admitted = schedule(show, layout.costs(), model, *plan, clock, limits, aes67);
     let Some(rules) = rules.filter(|_| !layout.racks.is_empty()) else {
         return admitted;
     };
@@ -314,12 +394,7 @@ fn check_windows(
     let hop = hop_margin(period);
     let ends: Vec<u64> = workers.map_or_else(Vec::new, |workers| {
         let layers = layer_costs(layout.costs(), model);
-        layer_bounds(&layers, model, workers)
-            .scan(0_u64, |end, bound| {
-                *end = end.saturating_add(bound);
-                Some(*end)
-            })
-            .collect()
+        layer_ends(&layers, record_count(show), model, workers).collect()
     });
     for rack in &mut layout.racks {
         let floor = match rack.runtime.kind {
@@ -674,6 +749,17 @@ mod tests {
     }
 
     #[test]
+    fn even_a_show_without_strips_prices_its_control_records() {
+        let (show, plan, policy) = setup();
+        let model = CostModel::free(plan.rate, plan.block).with_lead(vec![0], vec![1]);
+        let admitted = admit(&show, &[], &model, &plan, plan.io, &policy, true).unwrap();
+        assert!(
+            admitted.bound_ns >= 6,
+            "generator and talkback alone have six slots"
+        );
+    }
+
+    #[test]
     fn small_show_fits_and_large_schedule_reports_the_smallest_bound() {
         let (mut show, plan, policy) = setup();
         show.channels
@@ -704,7 +790,7 @@ mod tests {
             reasons,
             vec![Reason {
                 limit: Limit::DspBudget,
-                needed: 885_000,
+                needed: 810_000,
                 available: 700_000,
                 objects: vec![]
             }]
@@ -720,16 +806,16 @@ mod tests {
             HashMap::from([(Op::Strip(Width::Mono), 100_000)]),
             vec![0, 10_000, 10_000, 10_000],
         );
-        let layers = [(800_000, 100_000)];
-        assert_eq!(bound(&layers, &model, 1), 800_000);
-        assert_eq!(bound(&layers, &model, 2), 460_000);
-        assert_eq!(bound(&layers, &model, 4), 285_000);
+        let layers = [vec![100_000; 8]];
+        assert_eq!(bound(&layers, 0, &model, 1), 800_000);
+        assert_eq!(bound(&layers, 0, &model, 2), 410_000);
+        assert_eq!(bound(&layers, 0, &model, 4), 210_000);
         let admitted = admit(&show, &tasks(8), &model, &plan, plan.io, &policy, true).unwrap();
         assert_eq!(admitted.workers, 2);
         assert_eq!(
             admitted.load(),
             DspLoad {
-                used_ns: 460_000,
+                used_ns: 410_000,
                 budget_ns: 700_000
             }
         );
@@ -745,7 +831,7 @@ mod tests {
             plan.rate,
             plan.block,
             HashMap::from([(Op::Strip(Width::Mono), 100_000)]),
-            vec![0, 300_000, 10_000, 900_000],
+            vec![0, 400_000, 10_000, 900_000],
         );
         policy.workers = WorkerChoice::Fewest;
         assert_eq!(
@@ -754,19 +840,105 @@ mod tests {
                 .workers,
             3
         );
+        // The fastest schedule for a saved show can also be inside the pool.
+        let saved = schedule(
+            &show,
+            &tasks(24),
+            &model,
+            plan,
+            plan.io,
+            Schedule {
+                policy,
+                previous_ns: u64::MAX,
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(saved.workers, 3);
+        assert_eq!(saved.bound_ns, 810_000);
+        assert_eq!(saved.budget_ns, 700_000);
         policy.workers = WorkerChoice::All;
         assert!(admit(&show, &tasks(8), &model, &plan, plan.io, &policy, true).is_err());
     }
 
+    /// The bound holds the lead's work once and a barrier for each layer,
+    /// also for an empty one, and does not wrap.
     #[test]
-    fn bound_is_list_scheduling_rounded_up_with_empty_layer_barriers() {
+    fn bound_adds_the_lead_once_and_a_barrier_per_layer() {
         let (_, plan, _) = setup();
-        let model = CostModel::measured(plan.rate, plan.block, HashMap::new(), vec![0, 7, 11]);
+        let model = CostModel::measured(plan.rate, plan.block, HashMap::new(), vec![0, 7, 11])
+            .with_lead(vec![0, 500, 900], vec![2, 3, 4]);
+        let layers = [vec![3, 1, 1], vec![], vec![8]];
         assert_eq!(
-            bound(&[(5, 3), (0, 0), (8, 8)], &model, 3),
-            (4 + 11) + 11 + (8 + 11)
+            bound(&layers, 40, &model, 3),
+            (4 * 40 + 900) + (3 + 11) + 11 + (8 + 11)
         );
-        assert_eq!(bound(&[(u64::MAX, u64::MAX)], &model, 2), u64::MAX);
+        assert_eq!(bound(&layers, 40, &model, 1), 2 * 40 + 5 + 8);
+        assert_eq!(bound(&[], 40, &model, 2), 3 * 40 + 500);
+        let full = [vec![u64::MAX, u64::MAX]];
+        assert_eq!(bound(&full, 40, &model, 1), u64::MAX);
+        assert_eq!(bound(&full, 40, &model, 2), u64::MAX);
+    }
+
+    /// Admission is safe only if a layer whose tasks take at most their
+    /// prices never takes longer than the bound. Every set of six tasks of
+    /// up to three units, against every layer with one task that is one
+    /// unit shorter: by steps, this covers every faster layer. The bound is
+    /// also never above the list-scheduling bound of Graham.
+    #[test]
+    fn a_faster_task_never_makes_a_layer_longer() {
+        for code in 0..4_u64.pow(6) {
+            let tasks: Vec<u64> = (0..6).map(|task| code / 4_u64.pow(task) % 4).collect();
+            for (workers, count) in [(2, 2), (3, 3), (4, 4)] {
+                let bound = makespan(&tasks, workers);
+                let total: u64 = tasks.iter().sum();
+                let largest = tasks.iter().copied().max().unwrap_or(0);
+                assert!(bound >= largest.max(total.div_ceil(count)));
+                assert!(bound <= (total + (count - 1) * largest).div_ceil(count));
+                for faster in 0..tasks.len() {
+                    let mut tasks = tasks.clone();
+                    tasks[faster] = tasks[faster].saturating_sub(1);
+                    assert!(makespan(&tasks, workers) <= bound);
+                }
+            }
+        }
+    }
+
+    /// Safety of the wake price: a pool that does not wait for its helpers
+    /// runs with fewer workers until they come. Two layers of every three
+    /// tasks of up to three units, on three workers, with each helper late by
+    /// up to the wake: no block ends after the bound.
+    #[test]
+    fn one_wake_covers_every_helper_that_comes_within_it() {
+        const WAKE: u64 = 4;
+        let (_, plan, _) = setup();
+        let model = CostModel::measured(plan.rate, plan.block, HashMap::new(), vec![0])
+            .with_lead(vec![0, WAKE], vec![0]);
+        // The end of the last task: a late helper with no task holds nobody.
+        let run = |layers: &[Vec<u64>], late: [u64; 2]| {
+            let mut free = [0, late[0], late[1]];
+            layers.iter().fold(0, |start, tasks| {
+                tasks.iter().fold(start, |end, &task| {
+                    let first = free.iter_mut().min_by_key(|free| (**free).max(start));
+                    let first = first.expect("three workers");
+                    *first = (*first).max(start) + task;
+                    end.max(*first)
+                })
+            })
+        };
+        let mut worst = 0;
+        for code in 0..4_u64.pow(6) {
+            let tasks: Vec<u64> = (0..6).map(|task| code / 4_u64.pow(task) % 4).collect();
+            let layers = [tasks[..3].to_vec(), tasks[3..].to_vec()];
+            let bound = bound(&layers, 0, &model, 3);
+            for late in 0..(WAKE + 1).pow(2) {
+                let end = run(&layers, [late / (WAKE + 1), late % (WAKE + 1)]);
+                assert!(end <= bound, "{layers:?} late {late}: {end} > {bound}");
+                worst = worst.max(end - run(&layers, [0, 0]).min(end));
+            }
+        }
+        // Without the wake the bound is too low.
+        assert_eq!(worst, WAKE);
     }
 
     #[test]

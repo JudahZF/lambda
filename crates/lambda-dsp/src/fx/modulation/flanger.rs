@@ -136,8 +136,8 @@ impl Flanger {
             };
             let dry = samples[frame];
             samples[frame] = mix(dry, wet, wet_fraction);
-            self.swept[channel].push(dry + feedback * returned);
-            self.reference[channel].push(dry);
+            self.swept[channel].push(&[dry + feedback * returned]);
+            self.reference[channel].push(&[dry]);
         }
         self.phase = self.phase.wrapping_add(self.step);
     }

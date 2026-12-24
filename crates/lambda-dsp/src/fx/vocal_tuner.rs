@@ -9,8 +9,9 @@ use crate::{
     Kernel, KernelConfig, MeterDesc, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother,
 };
 
+use super::block::{FRAMES, fill};
 use super::eq::{Coefficients, Design, FilterState, Shape, tangent};
-use super::pitch::{DelayLine, Shifter};
+use super::pitch::{DelayLine, Places, Shifter, Taps, mix_run, mono_input};
 use super::pitch_detect::{
     CHROMATIC, DORIAN, MAJOR, MINOR, MIXOLYDIAN, PENTATONIC_MAJOR, PENTATONIC_MINOR, PitchDetector,
     in_scale, nearest_note,
@@ -61,6 +62,8 @@ pub struct VocalTuner {
     detector: PitchDetector,
     line: DelayLine,
     shifter: Shifter,
+    /// The taps of the current run.
+    taps: Taps,
     gridder: bool,
     root: i32,
     scale: &'static [i32],
@@ -179,6 +182,7 @@ impl Kernel for VocalTuner {
             detector: PitchDetector::new(rate),
             line: DelayLine::new(window_frames.ceil() as usize),
             shifter: Shifter::new(rate),
+            taps: Taps::IDLE,
             gridder: false,
             root: 0,
             scale: CHROMATIC,
@@ -231,53 +235,65 @@ impl Kernel for VocalTuner {
         }
     }
 
+    /// Runs in stages over at most [`FRAMES`] frames: the detector, the
+    /// correction and the sweep, then the taps, the formant shelves and the
+    /// mix.
     #[allow(clippy::float_cmp, reason = "the hold is for an exact zero correction")]
     #[allow(
         clippy::cast_possible_truncation,
         reason = "the wet sample is stored in f32"
     )]
     fn process(&mut self, channels: &mut [&mut [f32]]) {
-        for frame in 0..channels[0].len() {
-            let mix = self.mix.tick().clamp(0.0, 1.0);
-            let amount = self.amount.tick().clamp(0.0, 1.0);
-            if !self.formant.is_settled() {
-                let semitones = self.formant.tick();
-                self.formant_coefficients = self.formant_design(semitones);
-            }
-            let input = if self.stereo {
-                0.5 * (channels[0][frame] + channels[1][frame])
-            } else {
-                channels[0][frame]
-            };
-            if self.detector.push(input) {
-                self.update_target();
-            }
-            let target = amount * self.target_cents;
-            self.correction += (target - self.correction) * self.weight;
-            if (target - self.correction).abs() < SNAP_CENTS {
-                self.correction = target;
-            }
-            self.shifter.set_unity(self.correction == 0.0);
+        let total = channels[0].len();
+        for start in (0..total).step_by(FRAMES) {
+            let frames = FRAMES.min(total - start);
+            let mut mix = [0.0; FRAMES];
+            fill(&mut self.mix, &mut mix[..frames]);
+            let mut input = [0.0; FRAMES];
+            let input = &mut input[..frames];
+            mono_input(channels, self.stereo, start, input);
             self.line.push(input);
-            if self.correction.to_bits() != self.stepped.to_bits() {
-                self.stepped = self.correction;
-                let ratio = (f64::from(self.correction) / 1_200.0).exp2();
-                self.step = Shifter::step(ratio, self.window_frames);
-            }
-            let shifted = self
-                .shifter
-                .tick(&self.line, self.window_frames, 0.0, self.step);
-            let mut wet = f64::from(shifted);
-            for (state, coefficients) in
-                self.formant_state.iter_mut().zip(self.formant_coefficients)
-            {
-                wet = state.tick(wet, coefficients);
-            }
-            let wet = wet as f32;
-            if mix > 0.0 {
-                for samples in channels.iter_mut() {
-                    samples[frame] = (1.0 - mix) * samples[frame] + mix * wet;
+            let decided = self.detector.push(input);
+
+            let mut places = Places::START;
+            for frame in 0..frames {
+                if decided == Some(frame) {
+                    self.update_target();
                 }
+                let target = self.amount.tick().clamp(0.0, 1.0) * self.target_cents;
+                self.correction += (target - self.correction) * self.weight;
+                if (target - self.correction).abs() < SNAP_CENTS {
+                    self.correction = target;
+                }
+                self.shifter.set_unity(self.correction == 0.0);
+                if self.correction.to_bits() != self.stepped.to_bits() {
+                    self.stepped = self.correction;
+                    let ratio = (f64::from(self.correction) / 1_200.0).exp2();
+                    self.step = Shifter::step(ratio, self.window_frames);
+                }
+                self.shifter.tick(self.step, &mut places, frame);
+            }
+
+            let mut wet = [0.0; FRAMES];
+            let delays = [0.0; FRAMES];
+            self.taps
+                .set(&places, &delays[..frames], self.window_frames, &self.line);
+            self.taps
+                .sum_written(&self.line, frames, &mut wet[..frames]);
+
+            let [mut low, mut high] = self.formant_state;
+            for wet in &mut wet[..frames] {
+                if !self.formant.is_settled() {
+                    let semitones = self.formant.tick();
+                    self.formant_coefficients = self.formant_design(semitones);
+                }
+                let [low_shelf, high_shelf] = self.formant_coefficients;
+                let shelved = low.tick_lone(f64::from(*wet), low_shelf);
+                *wet = high.tick_lone(shelved, high_shelf) as f32;
+            }
+            self.formant_state = [low, high];
+            for samples in channels.iter_mut() {
+                mix_run(&mut samples[start..start + frames], &wet, &mix);
             }
         }
     }

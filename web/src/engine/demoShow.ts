@@ -429,6 +429,8 @@ export function createDemoShow(): ShowState {
       blockFrames: 64,
       latencyMs: 1.8,
       dspLoadPct: 18,
+      runningLoad: null,
+      refusedLoad: null,
       budgetBasis: "measured",
       access: "full",
       faultBanner: null,

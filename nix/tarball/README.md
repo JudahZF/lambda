@@ -4,6 +4,10 @@
 systemd service on a Linux distribution that is not NixOS. On NixOS, use the
 module in the Lambda flake (`nixosModules.default`).
 
+On x86-64, `bin/lambda-engine-v3` is the same engine for a CPU with AVX2.
+`lambda-engine` finds it in its own directory and runs it by itself: keep the
+two files together, and start `lambda-engine` only.
+
 ## Requirements
 
 - glibc @glibc@ or later. The tarball build finds this version from the

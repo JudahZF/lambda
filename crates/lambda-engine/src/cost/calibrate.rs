@@ -1,9 +1,13 @@
 //! Calibration: measures the real primitives and kernels on this machine.
 
 use std::collections::HashMap;
-use std::hint::black_box;
+use std::hint::{self, black_box};
+use std::num::NonZeroU16;
 use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering::{AcqRel, Acquire};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use lambda_dsp::automix::{Group, Member, Mode};
 use lambda_dsp::base::{
@@ -12,19 +16,50 @@ use lambda_dsp::base::{
 };
 use lambda_dsp::generator::{Generator, GeneratorKind, MAX_LEVEL_DB, MIN_LEVEL_DB};
 use lambda_dsp::preamp_model::PreampModel;
-use lambda_dsp::{Fx, FxKind, KernelConfig, ParamKind, SampleRate, Width, flush_subnormal};
+use lambda_dsp::{
+    Fx, FxKind, KernelConfig, PARAM_RAMP_MS, ParamKind, SampleRate, Width, flush_subnormal,
+};
+use lambda_model::{
+    Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ClockSource, Show, ShowId, Tap,
+};
 
 use super::{CostModel, Op};
-use crate::exec::{Pool, PoolConfig, Program, StartError, Task};
-use crate::plan::BlockFrames;
+use crate::FxKinds;
+use crate::exec::{Pool, PoolConfig, Program, RealTime, StartError, Task};
+use crate::plan::{BlockFrames, IoChannels, Layout, ParamRecord, Plan, PlanConfig, PlanId};
+use crate::runtime::{self, IoSide, Lead, PARAM_RING, RuntimeLink};
 
-const WARMUP_BLOCKS: usize = 64;
-const SAMPLE_BLOCKS: usize = 1_024;
+/// The passes over the whole table. The price of an op is the median of its
+/// prices in the passes, so that a stall of the host during one pass (each
+/// takes seconds) does not stay in the table.
+const PASSES: usize = 3;
+/// The blocks that one pass times for each op and setting.
+const SAMPLE_BLOCKS: usize = 640;
+/// The fewest rounds of one measurement, for a small block, whose ramps last
+/// for many blocks.
+const MIN_ROUNDS: usize = 16;
+/// The blocks that one pass times for each worker count.
+const POOL_BLOCKS: usize = 128;
+/// The full parameter rings that one pass times for each worker count.
+const RECORD_ROUNDS: usize = 64;
+/// The longest sleep between two blocks of the pool.
+const MAX_SLEEP: Duration = Duration::from_millis(1);
+/// The barriers that one block runs to measure one of them.
+const BARRIERS: usize = 16;
 
-/// Measures every op at both widths, and a barrier at every pool size.
-/// Keeps the larger p99 of settled controls and moving controls, and for an
-/// FX its costliest choice setting found, so parameter changes need no new
-/// admission. Buffers are refilled outside the timed call, and every delay
+/// The longest parameter ramp in ms: that of the kernels.
+const RAMP_MS: u16 = 20;
+const _: () = assert!(PARAM_RAMP_MS <= 20.0, "a round must hold a whole ramp");
+
+/// Measures every op at both widths, and at every pool size the wake, a
+/// barrier and a parameter record.
+///
+/// Every control of an op moves at once, then the op runs until its ramps
+/// have ended, and every one of those blocks is timed. The price is that of
+/// the costliest block of the ramp ([`price`]): the block in which a ramp
+/// ends can cost more than those before it. A choice setting of an FX has
+/// its costliest value found. So parameter changes need no new admission.
+/// Buffers are refilled outside the timed call, and every delay
 /// ring and kernel has run over its memory once before a block is timed: a
 /// first write to a page is a page fault, which the table does not price.
 ///
@@ -33,9 +68,9 @@ const SAMPLE_BLOCKS: usize = 1_024;
 /// of a bus; a stereo image the mode and width of a stereo channel. An I/O
 /// op covers patch copies. The generator keeps its costliest kind;
 /// talkback is its two gain stages; an automix member is one member of a
-/// two-member group, in its costlier mode. Barrier samples include pool
-/// wake and completion costs; this is conservative for a layer barrier.
-/// One worker needs no barrier.
+/// two-member group, in its costlier mode. The pool sleeps before each block
+/// that measures a wake, as it does between live blocks. One worker needs no
+/// wake and no barrier.
 ///
 /// Run only when the live engine is stopped. This takes seconds. Use a
 /// release build for a production table. With real-time helpers, the caller
@@ -53,51 +88,76 @@ pub fn calibrate(
     block: BlockFrames,
     pool: PoolConfig,
 ) -> Result<CostModel, StartError> {
-    measure_table(rate, block, pool, WARMUP_BLOCKS, SAMPLE_BLOCKS)
+    measure_table(rate, block, pool, PASSES, SAMPLE_BLOCKS, POOL_BLOCKS)
 }
 
 fn measure_table(
     rate: SampleRate,
     block: BlockFrames,
     config: PoolConfig,
-    warmup: usize,
+    passes: usize,
     samples: usize,
+    pool_blocks: usize,
 ) -> Result<CostModel, StartError> {
-    let mut pool = Pool::start(config, (), Arc::new(BarrierProgram { workers: 1 }))?;
+    let sampling = Sampling::new(rate, block, samples);
+    let mut pool = Pool::start(config, (), Arc::new(JoinProgram::new(1, 1)))?;
+    let mut ops: HashMap<Op, Vec<u64>> = HashMap::new();
+    let workers = usize::from(config.workers.get());
+    let (mut wakes, mut barriers) = (vec![Vec::new(); workers], vec![Vec::new(); workers]);
+    let mut records = vec![Vec::new(); workers];
+    let sleep = block_period(rate, block).min(MAX_SLEEP);
+    for _ in 0..passes {
+        for (op, ns) in measure_ops(rate, block, sampling) {
+            ops.entry(op).or_default().push(ns);
+        }
+        // One engine at a time: each has its own pool.
+        let counts = (1..=config.workers.get()).filter_map(NonZeroU16::new);
+        for (count, records) in counts.zip(&mut records) {
+            let mut lead = RecordWorkload::start(rate, count, config.realtime)?;
+            records.push(lead.record_ns(RECORD_ROUNDS.min(samples), sleep));
+        }
+        for active in 2..=workers {
+            let (wake, barrier) = measure_pool(&mut pool, active, pool_blocks, sleep);
+            wakes[active - 1].push(wake);
+            barriers[active - 1].push(barrier);
+        }
+    }
+    let medians = |table: Vec<Vec<u64>>| table.into_iter().map(|mut ns| median(&mut ns));
+    let ops = (ops.into_iter())
+        .map(|(op, mut ns)| (op, median(&mut ns)))
+        .collect();
+    Ok(
+        CostModel::measured(rate, block, ops, medians(barriers).collect())
+            .with_lead(medians(wakes).collect(), medians(records).collect()),
+    )
+}
+
+/// The price of every op in one pass.
+fn measure_ops(rate: SampleRate, block: BlockFrames, sampling: Sampling) -> HashMap<Op, u64> {
     let mut ops = HashMap::new();
     for width in Width::ALL {
         ops.insert(
             Op::Strip(width),
-            measure(&mut StripWorkload::new(rate, block, width), warmup, samples),
+            measure(&mut StripWorkload::new(rate, block, width), sampling),
         );
         ops.insert(
             Op::BusInput(width),
-            measure(
-                &mut BusInputWorkload::new(rate, block, width),
-                warmup,
-                samples,
-            ),
+            measure(&mut BusInputWorkload::new(rate, block, width), sampling),
         );
-        let [send, sum, mono] = [Mix::Send, Mix::Sum, Mix::Mono].map(|mix| {
-            measure(
-                &mut SourceWorkload::new(rate, block, width, mix),
-                warmup,
-                samples,
-            )
-        });
+        let [send, sum, mono] = [Mix::Send, Mix::Sum, Mix::Mono]
+            .map(|mix| measure(&mut SourceWorkload::new(rate, block, width, mix), sampling));
         ops.insert(Op::Source(width), send.max(sum));
         ops.insert(Op::MonoSource(width), mono);
         let automix = [Mode::GainSharing, Mode::Nom].map(|mode| {
             measure(
                 &mut AutomixWorkload::new(rate, block, width, mode),
-                warmup,
-                samples,
+                sampling,
             )
         });
         ops.insert(Op::Automix(width), automix.into_iter().max().unwrap_or(0));
         ops.insert(
             Op::PreampModel(width),
-            PreampWorkload::costliest(rate, block, width, warmup, samples),
+            PreampWorkload::costliest(rate, block, width, sampling),
         );
         for kind in FxKind::KERNELS {
             let Some(kernel) = KernelConfig::new(rate, width, block.frames()) else {
@@ -115,12 +175,12 @@ fn measure_table(
                 audio: Audio::new(block),
             };
             workload.fill(rate);
-            ops.insert(Op::Fx(kind, width), workload.costliest(warmup, samples));
+            ops.insert(Op::Fx(kind, width), workload.costliest(sampling));
         }
     }
     ops.insert(
         Op::StereoImage,
-        measure(&mut StereoImageWorkload::new(rate, block), warmup, samples),
+        measure(&mut StereoImageWorkload::new(rate, block), sampling),
     );
     ops.insert(
         Op::IoChannel,
@@ -129,85 +189,290 @@ fn measure_table(
                 signal: signal(block),
                 output: vec![0.0; block.frames()],
             },
-            warmup,
-            samples,
+            sampling,
         ),
     );
-    let generator = GeneratorKind::ALL.map(|kind| {
-        measure(
-            &mut GeneratorWorkload::new(rate, block, kind),
-            warmup,
-            samples,
-        )
-    });
+    let generator = GeneratorKind::ALL
+        .map(|kind| measure(&mut GeneratorWorkload::new(rate, block, kind), sampling));
     ops.insert(Op::Generator, generator.into_iter().max().unwrap_or(0));
     ops.insert(
         Op::Talkback,
-        measure(&mut TalkbackWorkload::new(rate, block), warmup, samples),
+        measure(&mut TalkbackWorkload::new(rate, block), sampling),
     );
-    let mut barriers = vec![0];
-    let mut times = vec![0; samples];
-    for workers in 2..=usize::from(config.workers.get()) {
-        drop(pool.install(Arc::new(BarrierProgram { workers })));
-        for _ in 0..warmup {
-            pool.run_block();
+    ops
+}
+
+/// The time of one block.
+fn block_period(rate: SampleRate, block: BlockFrames) -> Duration {
+    Duration::from_secs(1) * u32::from(block.get()) / rate.hz()
+}
+
+/// The wake and one barrier of `active` workers ([`JoinProgram`]). The wake
+/// is a block with one layer after a sleep of `sleep`: from the lead's call
+/// until the last helper has come. A barrier is what each of [`BARRIERS`]
+/// more layers adds.
+fn measure_pool(
+    pool: &mut Pool<JoinProgram>,
+    active: usize,
+    blocks: usize,
+    sleep: Duration,
+) -> (u64, u64) {
+    let mut time = |layers: usize, sleep: Duration| {
+        drop(pool.install(Arc::new(JoinProgram::new(active, layers))));
+        let mut times: Vec<u64> = (0..blocks)
+            .map(|_| {
+                thread::sleep(sleep);
+                let start = Instant::now();
+                pool.run_block();
+                elapsed_ns(start)
+            })
+            .collect();
+        (p99(&mut times), median(&mut times))
+    };
+    let (wake, _) = time(1, sleep);
+    let (_, awake) = time(1, Duration::ZERO);
+    let (layers, _) = time(1 + BARRIERS, Duration::ZERO);
+    let barriers = u64::try_from(BARRIERS).unwrap_or(u64::MAX);
+    (wake, layers.saturating_sub(awake).div_ceil(barriers).max(1))
+}
+
+/// Layers with one task per worker. A task waits until every task of its
+/// layer has started, so every worker must come to every layer. A block does
+/// not have to wait for a helper that has no task, so a program with empty
+/// layers would measure no wake.
+struct JoinProgram {
+    layers: Vec<usize>,
+    /// The tasks of each layer that have started, over every block.
+    started: Vec<AtomicUsize>,
+}
+
+impl JoinProgram {
+    fn new(workers: usize, layers: usize) -> Self {
+        Self {
+            layers: vec![workers; layers],
+            started: (0..layers).map(|_| AtomicUsize::new(0)).collect(),
         }
-        for time in &mut times {
-            let start = Instant::now();
-            pool.run_block();
-            *time = elapsed_ns(start);
-        }
-        barriers.push(p99(&mut times));
     }
-    Ok(CostModel::measured(rate, block, ops, barriers))
 }
 
-struct BarrierProgram {
-    workers: usize,
-}
-
-impl Program for BarrierProgram {
+impl Program for JoinProgram {
     fn layers(&self) -> &[usize] {
-        &[0, 0]
+        &self.layers
     }
 
     fn workers(&self) -> usize {
-        self.workers
+        self.layers[0]
     }
 
-    fn run(&self, _task: Task) {}
+    fn run(&self, task: Task) {
+        let workers = self.workers();
+        let started = &self.started[task.layer];
+        let block = started.fetch_add(1, AcqRel) / workers;
+        let mut spins = 0_u32;
+        while started.load(Acquire) < (block + 1) * workers {
+            // Without real-time priority a helper may need this core.
+            spins += 1;
+            if spins.is_multiple_of(1 << 12) {
+                thread::yield_now();
+            } else {
+                hint::spin_loop();
+            }
+        }
+    }
+}
+
+/// What a block costs more because the lead applied parameter records before
+/// it: the time of the lead, and the time in which the other workers fetch
+/// the state that it wrote from its cache. An engine of `workers` runs the
+/// real path, [`Lead::step`]. Its show has more parameters than the ring
+/// holds.
+struct RecordWorkload {
+    link: RuntimeLink,
+    io: IoSide,
+    lead: Lead,
+    records: Vec<ParamRecord>,
+}
+
+impl RecordWorkload {
+    /// The price of a record does not depend on the block size. A short block
+    /// has the least DSP time beside it, and its ramps last for many blocks.
+    const FRAMES: u16 = 16;
+
+    fn start(
+        rate: SampleRate,
+        workers: NonZeroU16,
+        realtime: Option<RealTime>,
+    ) -> Result<Self, StartError> {
+        let Some(block) = BlockFrames::new(Self::FRAMES) else {
+            unreachable!("a valid block size");
+        };
+        let show = record_show(rate);
+        let io = IoChannels {
+            inputs: 0,
+            outputs: 0,
+        };
+        let layout = Layout::new(&show, PlanConfig { rate, block, io }, FxKinds::ALL);
+        let active = usize::from(workers.get());
+        let plan = Arc::new(Plan::build(PlanId(1), layout, &show, active, None, None));
+        let lookup = show.lookup();
+        let records = (show.strips())
+            .flat_map(|strip| lookup.strip_values(strip.strip_ref()))
+            .filter_map(|(target, value)| {
+                Some(ParamRecord {
+                    plan: plan.id(),
+                    slot: plan.param_slot(&target)?,
+                    value: value.ok()?.0,
+                })
+            })
+            .take(PARAM_RING)
+            .collect();
+        let (link, io, lead) = runtime::start(plan, io, PoolConfig { workers, realtime }, ())?;
+        Ok(Self {
+            link,
+            io,
+            lead,
+            records,
+        })
+    }
+
+    /// The time of one block after a sleep. A core that has slept starts
+    /// with cold caches, as it does for a live block.
+    fn step(&mut self, sleep: Duration) -> u64 {
+        self.io.process_planar(&[], &mut []);
+        thread::sleep(sleep);
+        let start = Instant::now();
+        black_box(self.lead.step());
+        elapsed_ns(start)
+    }
+
+    /// The p99, for each record, of a block with a full ring less the next
+    /// block, in which every ramp still moves. Another thread sends the
+    /// records, as the control thread does. The first round is not timed: the
+    /// first write to a page of a new engine is a page fault.
+    fn record_ns(&mut self, rounds: usize, sleep: Duration) -> u64 {
+        let mut times: Vec<u64> = (0..=rounds)
+            .map(|_| {
+                let (link, records) = (&mut self.link, &self.records);
+                thread::scope(|scope| {
+                    scope.spawn(move || {
+                        for &record in records {
+                            // The step before emptied the ring.
+                            let _ = link.send_param(record);
+                        }
+                    });
+                });
+                let full = self.step(sleep);
+                full.saturating_sub(self.step(sleep))
+            })
+            .skip(1)
+            .collect();
+        let count = u64::try_from(self.records.len()).unwrap_or(u64::MAX);
+        p99(&mut times).div_ceil(count.max(1)).max(1)
+    }
+}
+
+/// 64 channels with a send to each of 16 stereo buses. A send has the
+/// costliest records: its state has its own memory, and four records write
+/// all of it, where the many records of one insert write one block.
+fn record_show(rate: SampleRate) -> Show {
+    let mut show = Show::new(ShowId::generate(), "Records", rate, ClockSource::Tunnel);
+    show.buses.extend((0..16).map(|_| {
+        Bus::new(
+            BusId::generate(),
+            BusPreset::Aux,
+            Width::Stereo,
+            BusProfile::In64,
+        )
+    }));
+    show.channels.extend((0..64).map(|_| {
+        let mut channel = Channel::new(ChannelId::generate(), "Records", Width::Mono);
+        (channel.sends).extend((show.buses.iter()).map(|bus| BusSend::new(bus.id, Tap::PreFader)));
+        channel
+    }));
+    show
+}
+
+/// How often [`measure`] runs a workload.
+#[derive(Clone, Copy)]
+struct Sampling {
+    /// The blocks of one round: from a move of every control until each ramp
+    /// has ended, and one settled block.
+    phases: usize,
+    /// The rounds that are timed.
+    rounds: usize,
+}
+
+impl Sampling {
+    /// About `samples` timed blocks.
+    fn new(rate: SampleRate, block: BlockFrames, samples: usize) -> Self {
+        let ramp = Duration::from_millis(u64::from(RAMP_MS)).as_nanos();
+        let blocks = ramp.div_ceil(block_period(rate, block).as_nanos().max(1));
+        let phases = usize::try_from(blocks).unwrap_or(usize::MAX) + 1;
+        Self {
+            phases,
+            rounds: (samples / phases).max(MIN_ROUNDS),
+        }
+    }
 }
 
 trait Workload {
-    fn prepare(&mut self, index: usize, moving: bool);
+    /// Moves every control to one end of its move (`alternate`) or the other.
+    fn move_controls(&mut self, alternate: bool);
+    /// Makes the input of the next block.
+    fn refill(&mut self);
     fn run(&mut self);
 }
 
-fn measure(workload: &mut impl Workload, warmup: usize, samples: usize) -> u64 {
-    let mut times = vec![0; samples];
-    let mut largest = 0;
-    for moving in [false, true] {
-        for index in 0..warmup {
-            workload.prepare(index, moving);
-            workload.run();
-        }
-        for (index, time) in times.iter_mut().enumerate() {
-            workload.prepare(index, moving);
+/// The price of `workload` over whole ramps. Each round moves every control,
+/// then runs until each ramp has ended.
+fn measure(workload: &mut impl Workload, sampling: Sampling) -> u64 {
+    let Sampling { phases, rounds } = sampling;
+    let warmup = rounds.div_ceil(8);
+    let mut times = vec![vec![0; rounds]; phases];
+    for round in 0..warmup + rounds {
+        workload.move_controls(round.is_multiple_of(2));
+        for phase in &mut times {
+            workload.refill();
             let start = Instant::now();
             workload.run();
-            *time = elapsed_ns(start);
+            let time = elapsed_ns(start);
+            if let Some(slot) = round.checked_sub(warmup) {
+                phase[slot] = time;
+            }
         }
-        largest = largest.max(p99(&mut times));
     }
-    largest
+    price(&mut times)
+}
+
+/// The price of an op from the times of each block of its ramps: the
+/// largest median of a phase, plus the p99 of how late a block is against
+/// the median of its phase, over every phase. So each phase needs only the
+/// samples of a median, and a rare late block still has its price.
+fn price(phases: &mut [Vec<u64>]) -> u64 {
+    let mut costliest = 0;
+    let mut late = Vec::new();
+    for times in phases {
+        let typical = median(times);
+        costliest = costliest.max(typical);
+        late.extend(times.iter().map(|time| time.saturating_sub(typical)));
+    }
+    costliest + p99(&mut late)
+}
+
+fn median(times: &mut [u64]) -> u64 {
+    if times.is_empty() {
+        return 0;
+    }
+    let (_, value, _) = times.select_nth_unstable(times.len() / 2);
+    *value
 }
 
 /// A model, mode or stage choice can change the cost of an FX. This sweeps
 /// one choice parameter at a time and keeps its costliest value, so each
 /// later sweep runs on the costliest setting found so far. It returns the
 /// cost of that last setting, the largest it measured.
-fn measure_fx(workload: &mut FxWorkload, warmup: usize, samples: usize) -> u64 {
-    let mut largest = measure(workload, warmup, samples);
+fn measure_fx(workload: &mut FxWorkload, sampling: Sampling) -> u64 {
+    let mut largest = measure(workload, sampling);
     for (index, param) in workload.fx.kind().params().iter().enumerate() {
         let ParamKind::Choice(labels) = param.kind else {
             continue;
@@ -216,7 +481,7 @@ fn measure_fx(workload: &mut FxWorkload, warmup: usize, samples: usize) -> u64 {
         let mut costliest = 0;
         for (value, _) in (0_u16..).zip(labels).skip(1) {
             workload.choices[index] = value;
-            let cost = measure(workload, warmup, samples);
+            let cost = measure(workload, sampling);
             if cost > largest {
                 largest = cost;
                 costliest = value;
@@ -283,8 +548,8 @@ struct FxWorkload {
 }
 
 impl FxWorkload {
-    fn costliest(&mut self, warmup: usize, samples: usize) -> u64 {
-        let cost = measure_fx(self, warmup, samples);
+    fn costliest(&mut self, sampling: Sampling) -> u64 {
+        let cost = measure_fx(self, sampling);
         if self.fx.kind() != FxKind::GraphicEq {
             return cost;
         }
@@ -292,7 +557,7 @@ impl FxWorkload {
         // move every band independently, in any curve mode.
         self.independent_bands = true;
         self.choices.fill(0);
-        cost.max(measure_fx(self, warmup, samples))
+        cost.max(measure_fx(self, sampling))
     }
 
     /// Runs the kernel over 2.5 s of signal, longer than its longest delay
@@ -302,38 +567,38 @@ impl FxWorkload {
     /// blocks.
     fn fill(&mut self, rate: SampleRate) {
         let frames = usize::try_from(rate.hz()).unwrap_or(usize::MAX) / 2 * 5;
-        for index in 0..frames.div_ceil(self.signal.len()) {
-            self.prepare(index, false);
+        self.move_controls(false);
+        for _ in 0..frames.div_ceil(self.signal.len()) {
+            self.refill();
             self.run();
         }
     }
 }
 
 impl Workload for FxWorkload {
-    fn prepare(&mut self, index: usize, moving: bool) {
-        self.audio.refill(&self.signal);
+    fn move_controls(&mut self, alternate: bool) {
         for (param, &choice) in self.fx.kind().params().iter().zip(&self.choices) {
             let value = match param.kind {
                 ParamKind::Choice(_) => f32::from(choice),
-                ParamKind::Continuous if moving && self.independent_bands && param.id.0 <= 31 => {
+                ParamKind::Continuous if self.independent_bands && param.id.0 <= 31 => {
                     // Band IDs 1..=31 span 0.375 to 11.625 dB. Alternate
-                    // boosts and cuts on adjacent bands and on each block.
+                    // boosts and cuts on adjacent bands and on each move.
                     let magnitude = f32::from(param.id.0) * 0.375;
-                    if index.is_multiple_of(2) == param.id.0.is_multiple_of(2) {
+                    if alternate == param.id.0.is_multiple_of(2) {
                         magnitude
                     } else {
                         -magnitude
                     }
                 }
-                ParamKind::Continuous
-                    if moving && index.is_multiple_of(2) && param.key != "mix_percent" =>
-                {
-                    param.default
-                }
+                ParamKind::Continuous if alternate && param.key != "mix_percent" => param.default,
                 ParamKind::Continuous | ParamKind::Toggle => param.max,
             };
             self.fx.set_param(param.id, value);
         }
+    }
+
+    fn refill(&mut self) {
+        self.audio.refill(&self.signal);
     }
 
     /// A kind that takes a key runs keyed from a stereo key, its costlier
@@ -404,9 +669,7 @@ impl StripWorkload {
 }
 
 impl Workload for StripWorkload {
-    fn prepare(&mut self, index: usize, moving: bool) {
-        self.audio.refill(&self.signal);
-        let alternate = moving && index.is_multiple_of(2);
+    fn move_controls(&mut self, alternate: bool) {
         self.trim.set_gain_db(if alternate { -12.0 } else { -6.0 });
         self.fader.set_gain_db(if alternate { -12.0 } else { -6.0 });
         self.mute.set_muted(alternate);
@@ -418,6 +681,10 @@ impl Workload for StripWorkload {
                 delay.max_delay_samples()
             });
         }
+    }
+
+    fn refill(&mut self) {
+        self.audio.refill(&self.signal);
     }
 
     /// The stages of a strip task, each as its own pass over the block, as
@@ -526,9 +793,7 @@ impl BusInputWorkload {
 }
 
 impl Workload for BusInputWorkload {
-    fn prepare(&mut self, index: usize, moving: bool) {
-        self.audio.refill(&self.signal);
-        let alternate = moving && index.is_multiple_of(2);
+    fn move_controls(&mut self, alternate: bool) {
         self.trim.set_gain_db(if alternate { -12.0 } else { -6.0 });
         for delay in &mut self.delays {
             delay.set_delay_samples(if alternate {
@@ -537,6 +802,10 @@ impl Workload for BusInputWorkload {
                 delay.max_delay_samples()
             });
         }
+    }
+
+    fn refill(&mut self) {
+        self.audio.refill(&self.signal);
     }
 
     fn run(&mut self) {
@@ -554,9 +823,9 @@ impl Workload for BusInputWorkload {
     }
 }
 
-/// The stereo mode and width of a stereo channel. Moving controls change
-/// the mode (a crossfade between two pairs) and ramp the width every block;
-/// settled controls run M/S at half width.
+/// The stereo mode and width of a stereo channel. A move changes the mode (a
+/// crossfade between two pairs) and ramps the width, to or from M/S at half
+/// width.
 struct StereoImageWorkload {
     signal: Vec<f32>,
     audio: Audio,
@@ -578,17 +847,17 @@ impl StereoImageWorkload {
 }
 
 impl Workload for StereoImageWorkload {
-    fn prepare(&mut self, index: usize, moving: bool) {
+    fn move_controls(&mut self, alternate: bool) {
+        self.image.set_mode(if alternate {
+            StereoMode::Mono
+        } else {
+            StereoMode::MidSide
+        });
+        self.image.set_width(if alternate { 0.0 } else { 0.5 });
+    }
+
+    fn refill(&mut self) {
         self.audio.refill(&self.signal);
-        if moving {
-            let alternate = index.is_multiple_of(2);
-            self.image.set_mode(if alternate {
-                StereoMode::Mono
-            } else {
-                StereoMode::MidSide
-            });
-            self.image.set_width(if alternate { 0.0 } else { 0.5 });
-        }
     }
 
     fn run(&mut self) {
@@ -599,7 +868,7 @@ impl Workload for StereoImageWorkload {
 }
 
 /// The preamp model of a channel in one model (its code), driven hard
-/// with both valve stages on. Moving: drive and output ramp every block.
+/// with both valve stages on. A move ramps drive and output.
 struct PreampWorkload {
     width: Width,
     signal: Vec<f32>,
@@ -625,15 +894,9 @@ impl PreampWorkload {
 
 impl PreampWorkload {
     /// The cost of the costliest model at `width`, in ns.
-    fn costliest(
-        rate: SampleRate,
-        block: BlockFrames,
-        width: Width,
-        warmup: usize,
-        samples: usize,
-    ) -> u64 {
+    fn costliest(rate: SampleRate, block: BlockFrames, width: Width, sampling: Sampling) -> u64 {
         [1.0, 2.0, 3.0]
-            .map(|model| measure(&mut Self::new(rate, block, width, model), warmup, samples))
+            .map(|model| measure(&mut Self::new(rate, block, width, model), sampling))
             .into_iter()
             .max()
             .unwrap_or(0)
@@ -641,14 +904,14 @@ impl PreampWorkload {
 }
 
 impl Workload for PreampWorkload {
-    fn prepare(&mut self, index: usize, moving: bool) {
+    fn move_controls(&mut self, alternate: bool) {
+        self.preamp.set_param(3, if alternate { 6.0 } else { 24.0 });
+        self.preamp
+            .set_param(10, if alternate { -6.0 } else { 0.0 });
+    }
+
+    fn refill(&mut self) {
         self.audio.refill(&self.signal);
-        if moving {
-            let alternate = index.is_multiple_of(2);
-            self.preamp.set_param(3, if alternate { 6.0 } else { 24.0 });
-            self.preamp
-                .set_param(10, if alternate { -6.0 } else { 0.0 });
-        }
     }
 
     fn run(&mut self) {
@@ -708,11 +971,7 @@ impl SourceWorkload {
 }
 
 impl Workload for SourceWorkload {
-    fn prepare(&mut self, index: usize, moving: bool) {
-        self.audio.refill(&self.signal);
-        self.output.left.fill(0.0);
-        self.output.right.fill(0.0);
-        let alternate = moving && index.is_multiple_of(2);
+    fn move_controls(&mut self, alternate: bool) {
         self.mute.set_muted(alternate);
         self.send
             .gain
@@ -727,6 +986,12 @@ impl Workload for SourceWorkload {
                 delay.max_delay_samples()
             });
         }
+    }
+
+    fn refill(&mut self) {
+        self.audio.refill(&self.signal);
+        self.output.left.fill(0.0);
+        self.output.right.fill(0.0);
     }
 
     fn run(&mut self) {
@@ -785,8 +1050,7 @@ impl Workload for SourceWorkload {
     }
 }
 
-/// One kind of the generator, on. Moving controls step the level and the
-/// frequency every other block.
+/// One kind of the generator, on. A move steps the level and the frequency.
 struct GeneratorWorkload {
     generator: Generator,
     output: Vec<f32>,
@@ -806,8 +1070,7 @@ impl GeneratorWorkload {
 }
 
 impl Workload for GeneratorWorkload {
-    fn prepare(&mut self, index: usize, moving: bool) {
-        let alternate = moving && index.is_multiple_of(2);
+    fn move_controls(&mut self, alternate: bool) {
         self.generator.set_level_db(if alternate {
             MIN_LEVEL_DB
         } else {
@@ -817,14 +1080,16 @@ impl Workload for GeneratorWorkload {
             .set_frequency(if alternate { 100.0 } else { 10_000.0 });
     }
 
+    fn refill(&mut self) {}
+
     fn run(&mut self) {
         black_box(self.generator.render(&mut self.output));
         black_box(&self.output);
     }
 }
 
-/// Talkback: the input copied through the level and on stages. Moving
-/// controls ramp both every other block.
+/// Talkback: the input copied through the level and on stages. A move ramps
+/// both.
 struct TalkbackWorkload {
     signal: Vec<f32>,
     output: Vec<f32>,
@@ -844,11 +1109,12 @@ impl TalkbackWorkload {
 }
 
 impl Workload for TalkbackWorkload {
-    fn prepare(&mut self, index: usize, moving: bool) {
-        let alternate = moving && index.is_multiple_of(2);
+    fn move_controls(&mut self, alternate: bool) {
         self.level.set_gain_db(if alternate { -12.0 } else { 0.0 });
         self.on.set_muted(alternate);
     }
+
+    fn refill(&mut self) {}
 
     fn run(&mut self) {
         self.output.copy_from_slice(black_box(&self.signal));
@@ -860,8 +1126,8 @@ impl Workload for TalkbackWorkload {
 
 /// One member of a two-member automix group in `mode`: its detector, the
 /// group's pass over both members and its gain. The other member's
-/// detector runs outside the timed call. Moving: the weight, the chair and
-/// the participation change every other block.
+/// detector runs outside the timed call. A move changes the weight, the
+/// chair and the participation.
 struct AutomixWorkload {
     width: Width,
     signal: Vec<f32>,
@@ -883,14 +1149,16 @@ impl AutomixWorkload {
 }
 
 impl Workload for AutomixWorkload {
-    fn prepare(&mut self, index: usize, moving: bool) {
-        self.audio.refill(&self.signal);
-        let alternate = moving && index.is_multiple_of(2);
+    fn move_controls(&mut self, alternate: bool) {
         let [member, other] = &mut self.members;
         member.set_weight_db(if alternate { 6.0 } else { 0.0 });
         member.set_active(!alternate);
         other.set_chair(alternate);
-        other.detect(&[&self.signal], self.signal.len());
+    }
+
+    fn refill(&mut self) {
+        self.audio.refill(&self.signal);
+        self.members[1].detect(&[&self.signal], self.signal.len());
     }
 
     fn run(&mut self) {
@@ -913,7 +1181,9 @@ struct IoWorkload {
 }
 
 impl Workload for IoWorkload {
-    fn prepare(&mut self, _index: usize, _moving: bool) {}
+    fn move_controls(&mut self, _alternate: bool) {}
+
+    fn refill(&mut self) {}
 
     fn run(&mut self) {
         self.output.copy_from_slice(black_box(&self.signal));
@@ -923,7 +1193,9 @@ impl Workload for IoWorkload {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU16;
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    use std::thread::ThreadId;
 
     use lambda_protocol::BudgetBasis;
 
@@ -936,6 +1208,55 @@ mod tests {
         let mut times: Vec<_> = (1..=101).rev().collect();
         assert_eq!(p99(&mut times), 100);
         assert_eq!(p99(&mut [17]), 17);
+    }
+
+    /// The price of an op holds in its costliest block, wherever the ramp
+    /// has it, and a rare late block of any phase is in it.
+    #[test]
+    fn the_price_is_that_of_the_costliest_phase_with_the_late_blocks() {
+        let mut phases = vec![vec![10; 50], vec![30; 50], vec![20; 50]];
+        assert_eq!(price(&mut phases), 30);
+        phases[2][..2].fill(27);
+        assert_eq!(price(&mut phases), 37);
+    }
+
+    /// The wake that admission adds to each block is the time until the last
+    /// helper has come. So the program that measures it must not finish
+    /// before every worker has run a task of every layer, on a pool that
+    /// waits only for tasks too.
+    #[test]
+    fn every_worker_joins_every_measured_layer() {
+        struct Seen {
+            join: JoinProgram,
+            threads: [Mutex<HashSet<ThreadId>>; 2],
+        }
+        impl Program for Seen {
+            fn layers(&self) -> &[usize] {
+                self.join.layers()
+            }
+            fn workers(&self) -> usize {
+                self.join.workers()
+            }
+            fn run(&self, task: Task) {
+                (self.threads[task.layer].lock().unwrap()).insert(thread::current().id());
+                self.join.run(task);
+            }
+        }
+        let config = PoolConfig {
+            workers: NonZeroU16::new(3).unwrap(),
+            realtime: None,
+        };
+        let seen = Arc::new(Seen {
+            join: JoinProgram::new(3, 2),
+            threads: Default::default(),
+        });
+        let mut pool = Pool::start(config, (), Arc::clone(&seen)).unwrap();
+        for _ in 0..20 {
+            pool.run_block();
+            for threads in &seen.threads {
+                assert_eq!(std::mem::take(&mut *threads.lock().unwrap()).len(), 3);
+            }
+        }
     }
 
     #[test]
@@ -952,7 +1273,7 @@ mod tests {
             workers: NonZeroU16::new(2).unwrap(),
             realtime: None,
         };
-        let model = measure_table(SampleRate::Hz48000, block, config, 4, 32).unwrap();
+        let model = measure_table(SampleRate::Hz48000, block, config, 1, 32, 4).unwrap();
         assert_eq!(model.basis(), BudgetBasis::Measured);
         for width in Width::ALL {
             assert!(model.op_ns(Op::Strip(width)) > 0);
@@ -971,6 +1292,9 @@ mod tests {
         assert!(model.op_ns(Op::Talkback) > 0);
         assert_eq!(model.barrier_ns(1), 0);
         assert!(model.barrier_ns(2) > 0);
+        assert!(model.wake_ns(2) > 0);
+        assert!(model.records_ns(1, 1) > 0);
+        assert!(model.records_ns(1, 2) > 0);
         // Positive fallback costs must not hide a missing measurement.
         let bytes = model.encode();
         let stored: StoredOps = minicbor::decode(&bytes).unwrap();

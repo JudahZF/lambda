@@ -2,16 +2,17 @@
 //!
 //! - The compiler describes each task as a list of [`Op`]s ([`TaskCost`]),
 //!   from [`Layout::costs`](crate::plan::Layout::costs).
-//! - A [`CostModel`] gives the p99 time of each op, and of one barrier at
-//!   each worker count, for one rate and block size. [`calibrate`] measures
+//! - A [`CostModel`] gives the p99 time of each op, of one parameter record,
+//!   and of the pool's wake and one barrier at each worker count, for one
+//!   rate and block size. [`calibrate`] measures
 //!   it on this machine. The host must calibrate (at first start, and when
 //!   the rate, block size or hardware changes) and store the table;
 //!   [`CostModel::estimate`] is only a fallback.
 //! - [`admit`] checks the hard caps and the DSP budget and picks the worker
-//!   count. For each layer with total `T`, largest task `M` and `w`
-//!   workers, the bound is `T/w + (1 - 1/w)·M` (the list-scheduling bound)
-//!   plus one barrier. The sum of the bounds must be at most the budget
-//!   share of one block period.
+//!   count. The bound is the lead's work before the workers start (the
+//!   parameter records of a full recall and the wake), then for each layer
+//!   the time in which the workers claim its tasks at their prices, plus one
+//!   barrier. It must be at most the budget share of one block period.
 //!
 //! Everything here runs on the control thread (or the host's calibrate
 //! command) and may allocate.
@@ -25,8 +26,8 @@ use std::num::NonZeroU16;
 use lambda_dsp::{BusFormat, FxKind, Width};
 use lambda_model::BusProfile;
 
-pub(crate) use admit::admit_layout;
 pub use admit::{Admission, admit, clock_io};
+pub(crate) use admit::{Schedule, admit_layout};
 pub use calibrate::calibrate;
 pub use model::{CalibrationError, CostModel};
 

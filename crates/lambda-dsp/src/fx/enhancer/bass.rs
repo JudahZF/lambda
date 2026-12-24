@@ -2,7 +2,7 @@
 
 use std::f64::consts::{PI, SQRT_2};
 
-use crate::fx::eq::{Coefficients, Design, FilterState, tangent};
+use crate::fx::eq::{Coefficients, Design, FilterLanes, FilterState, tangent};
 use crate::{
     Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother, db_to_gain,
     flush_subnormal,
@@ -72,10 +72,78 @@ impl Default for Generator {
 /// The frames of one chunk of `BassEnhancer::process`.
 const CHUNK_FRAMES: usize = 64;
 
-/// The three stages of the generator use disjoint state, so they may run
-/// stage after stage over a chunk: each state sees the same updates in the
-/// same order as frame after frame.
+/// The filters on the band, and on the sub: two sections and the rumble
+/// high-pass.
+const SERIES: usize = 3;
+
 impl Generator {
+    /// Runs one chunk with settled filters: `mid` in, the sub and the
+    /// harmonics out.
+    ///
+    /// The band and the sub have three filters in series each. Filter `k` of
+    /// both shares one SIMD register, and it takes the output of filter
+    /// `k - 1` one step later, so no filter waits for another. In step `n`
+    /// band filter `k` runs frame `n - k`, and the sub is [`SERIES`] frames
+    /// behind the band. Each state sees the same updates in the same order
+    /// as frame after frame.
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "audio is f32; the generator runs in f64"
+    )]
+    fn run(
+        &mut self,
+        mid: &[f64],
+        filters: &Filters,
+        rumble: Coefficients,
+        release: f64,
+        sub: &mut [f32],
+        harmonics: &mut [f32],
+    ) {
+        let frames = mid.len();
+        let ([band0, band1], [sub0, sub1]) = (filters.band, filters.sub);
+        let mut lanes = [[band0, sub0], [band1, sub1], [rumble, rumble]].map(FilterLanes::new);
+        let mut states = [
+            [self.band[0], self.band[1], self.band_rumble],
+            [self.sub[0], self.sub[1], self.sub_rumble],
+        ];
+        let mut outputs = [[0.0; 2]; SERIES];
+        for step in 0..frames + 2 * SERIES - 1 {
+            let [first, second, [band, _]] = outputs;
+            let mut octave = 0.0;
+            if let Some(harmonics) = (step.checked_sub(SERIES)).and_then(|at| harmonics.get_mut(at))
+            {
+                octave = self.divide(band);
+                *harmonics = self.harmonics(band, filters, release) as f32;
+            }
+            // Each state is set right before the first frame of its filter.
+            if step < 2 * SERIES {
+                let (series, k) = (step / SERIES, step % SERIES);
+                lanes[k].set_state(series, states[series][k]);
+            }
+            let input = mid.get(step).copied().unwrap_or(0.0);
+            outputs = [
+                lanes[0].tick(&[input, octave]),
+                lanes[1].tick(&first),
+                lanes[2].tick(&second),
+            ];
+            // And it is taken right after the last one.
+            if let Some(filter) = (step + 1).checked_sub(frames) {
+                let (series, k) = (filter / SERIES, filter % SERIES);
+                states[series][k] = lanes[k].state(series);
+            }
+            if let Some(sub) = (step + 1)
+                .checked_sub(2 * SERIES)
+                .and_then(|at| sub.get_mut(at))
+            {
+                *sub = outputs[2][1] as f32;
+            }
+        }
+        [
+            [self.band[0], self.band[1], self.band_rumble],
+            [self.sub[0], self.sub[1], self.sub_rumble],
+        ] = states;
+    }
+
     /// The bass band of one mid sample.
     fn band(&mut self, mid: f64, filters: &Filters, rumble: Coefficients) -> f64 {
         let low = self.band[0].tick(mid, filters.band[0]);
@@ -83,20 +151,25 @@ impl Generator {
         self.band_rumble.tick(low, rumble)
     }
 
-    /// The sub-octave of one band sample.
-    fn sub(&mut self, band: f64, filters: &Filters, rumble: Coefficients) -> f64 {
-        // Octave divider: the sign flips on each upward zero crossing.
+    /// The octave divider: the sign flips on each upward zero crossing.
+    fn divide(&mut self, band: f64) -> f64 {
         if self.previous <= 0.0 && band > 0.0 {
             self.sign = -self.sign;
         }
         self.previous = band;
-        let sub = self.sub[0].tick(self.sign * band, filters.sub[0]);
+        self.sign * band
+    }
+
+    /// The sub-octave of one band sample.
+    fn sub(&mut self, band: f64, filters: &Filters, rumble: Coefficients) -> f64 {
+        let octave = self.divide(band);
+        let sub = self.sub[0].tick(octave, filters.sub[0]);
         let sub = self.sub[1].tick(sub, filters.sub[1]);
         self.sub_rumble.tick(sub, rumble)
     }
 
-    /// The upper harmonics of one band sample.
-    fn harmonics(&mut self, band: f64, filters: &Filters, release: f64) -> f64 {
+    /// The harmonics of one band sample, before their high-pass.
+    fn shape(&mut self, band: f64, release: f64) -> f64 {
         // The envelope is never below |band|, so |u| <= 1.
         self.envelope = flush_envelope(band.abs().max(self.envelope * release));
         let u = if self.envelope > 0.0 {
@@ -109,8 +182,13 @@ impl Generator {
         let shaped = w2 * (2.0 * u2 - 1.0)
             + w3 * (4.0 * u2 - 3.0) * u
             + w4 * (8.0 * u2 * u2 - 8.0 * u2 + 1.0);
-        self.harmonics
-            .tick(self.envelope * shaped, filters.harmonics)
+        self.envelope * shaped
+    }
+
+    /// The upper harmonics of one band sample.
+    fn harmonics(&mut self, band: f64, filters: &Filters, release: f64) -> f64 {
+        let shaped = self.shape(band, release);
+        self.harmonics.tick(shaped, filters.harmonics)
     }
 }
 
@@ -201,21 +279,11 @@ impl Kernel for BassEnhancer {
             }
             let mut sub = [0.0; CHUNK_FRAMES];
             let mut harmonics = [0.0; CHUNK_FRAMES];
+            let (sub, harmonics) = (&mut sub[..mid.len()], &mut harmonics[..mid.len()]);
             if self.frequency.is_settled() {
-                // Stage after stage, so the CPU overlaps the frames of each.
-                let filters = &self.filters;
-                let mut band = [0.0; CHUNK_FRAMES];
-                for (band, &mid) in band.iter_mut().zip(&*mid) {
-                    *band = generator.band(mid, filters, rumble);
-                }
-                for (sub, &band) in sub.iter_mut().zip(&band[..mid.len()]) {
-                    *sub = generator.sub(band, filters, rumble) as f32;
-                }
-                for (harmonics, &band) in harmonics.iter_mut().zip(&band[..mid.len()]) {
-                    *harmonics = generator.harmonics(band, filters, release) as f32;
-                }
+                generator.run(mid, &self.filters, rumble, release, sub, harmonics);
             } else {
-                for ((&mid, sub), harmonics) in mid.iter().zip(&mut sub).zip(&mut harmonics) {
+                for ((&mid, sub), harmonics) in mid.iter().zip(&mut *sub).zip(&mut *harmonics) {
                     if !self.frequency.is_settled() {
                         self.filters = Filters::new(self.frequency.tick(), self.rate_hz);
                     }
@@ -224,7 +292,7 @@ impl Kernel for BassEnhancer {
                     *harmonics = generator.harmonics(band, &self.filters, release) as f32;
                 }
             }
-            for ((frame, &sub), &harmonics) in (start..end).zip(&sub).zip(&harmonics) {
+            for ((frame, &sub), &harmonics) in (start..end).zip(&*sub).zip(&*harmonics) {
                 let sub_gain = self.sub.tick();
                 let harmonics_gain = self.harmonics.tick();
                 let dry_gain = self.dry.tick();

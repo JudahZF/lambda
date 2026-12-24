@@ -1,5 +1,6 @@
 import { useCallback, useSyncExternalStore } from "react";
 import { createDemoShow } from "@/engine/demoShow";
+import { applyDspMessage } from "@/engine/dspLoad";
 import { WebEngineLink } from "@/engine/link";
 import { meterBus } from "@/engine/meterBus";
 import type {
@@ -277,11 +278,15 @@ class LambdaStore {
             mode: status === "connected" ? "live" : s.engine.mode,
             connection: status,
             faultBanner: err ?? null,
+            // Not known until this connection's greeting.
+            runningLoad: null,
+            refusedLoad: null,
           },
         }));
       },
-      onMessage: () => {
-        // Live CBOR messages advance revision/meters when attached to a live host
+      onMessage: (message) => {
+        const engine = applyDspMessage(this.state.engine, message);
+        if (engine !== this.state.engine) this.update((s) => ({ ...s, engine }));
       },
     });
     this.liveLink = link;

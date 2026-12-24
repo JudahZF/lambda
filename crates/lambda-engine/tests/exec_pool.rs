@@ -250,8 +250,8 @@ impl Program for LayerHook {
 }
 
 /// Spec: after each layer, the thread that completes it runs the hook once
-/// (the last at the barrier, or the lead after the last layer), when every
-/// task of the layer has finished. Racks wake their workers there.
+/// (the worker of its last task, or the lead after the last layer), when every
+/// task of the layer has finished.
 #[test]
 fn the_layer_hook_runs_once_per_layer_after_its_tasks() {
     let layers = vec![9, 1, 16, 4];
@@ -378,25 +378,47 @@ fn a_helper_panic_reaches_the_lead() {
     pool.run_block();
 }
 
-/// Omits the required block closure.
-struct SkipsBlock;
+/// Omits the required block closure, and says that a helper came.
+struct SkipsBlock(Arc<AtomicBool>);
 
 impl WorkerHooks for SkipsBlock {
     type Guard<'a> = ();
 
     fn start(&self, _worker: usize) {}
 
-    fn block(&self, _block: impl FnOnce()) {}
+    fn block(&self, _block: impl FnOnce()) {
+        self.0.store(true, Relaxed);
+    }
+}
+
+/// One task, which waits until a helper is in the block.
+struct WaitsForHelper(Arc<AtomicBool>);
+
+impl Program for WaitsForHelper {
+    fn layers(&self) -> &[usize] {
+        &[1]
+    }
+
+    fn workers(&self) -> usize {
+        2
+    }
+
+    fn run(&self, _task: Task) {
+        while !self.0.load(Relaxed) {
+            thread::yield_now();
+        }
+    }
 }
 
 /// Regression: an omitted block closure must break the pool, not hang the
-/// lead at a barrier. Later block calls must also panic.
+/// lead at the end of the block. Later block calls must also panic.
 #[test]
 fn an_omitted_block_closure_breaks_the_pool() {
     let (done_tx, done_rx) = mpsc::sync_channel(1);
     let runner = thread::spawn(move || {
-        let mut pool =
-            Pool::start(config(2), SkipsBlock, Arc::new(Census::new(2))).expect("pool starts");
+        let came = Arc::new(AtomicBool::new(false));
+        let program = Arc::new(WaitsForHelper(Arc::clone(&came)));
+        let mut pool = Pool::start(config(2), SkipsBlock(came), program).expect("pool starts");
         for _ in 0..2 {
             let payload = panic::catch_unwind(AssertUnwindSafe(|| pool.run_block()))
                 .expect_err("a broken pool must panic");

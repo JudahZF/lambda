@@ -1,9 +1,12 @@
 //! TPT state-variable EQ kernels. See `spec/dsp/eq.md` for the contract.
 
+mod batch;
+
 use std::f64::consts::{PI, SQRT_2};
 use std::ops::Range;
 
 use crate::curve::{Band as ResponseBand, Biquad, Response};
+use crate::fx::batch::{Batch, Signals};
 use crate::{
     Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SUBNORMAL_FLOOR, SampleRate, Smoother,
     flush_subnormal,
@@ -215,6 +218,69 @@ pub(crate) fn flush_state(value: f64) -> f64 {
     }
 }
 
+/// `K` filters side by side as a structure of arrays, so that they share SIMD
+/// registers. Each step ticks every lane once, on an input of its own. In a
+/// plain series each filter waits for the one before it. Here the caller
+/// feeds a lane with the output that the lane before it gave in the last
+/// step: then no lane waits, and lane `k` of a series runs `k` frames late.
+///
+/// A lane also runs in the steps before its first frame and after its last
+/// one. So the caller sets the state of a lane right before its first frame
+/// and takes it right after its last. In between, the lane does the
+/// operations of [`FilterState::tick`], with the same bits.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FilterLanes<const K: usize> {
+    a1: [f64; K],
+    a2: [f64; K],
+    a3: [f64; K],
+    mix: [[f64; K]; 3],
+    ic1: [f64; K],
+    ic2: [f64; K],
+}
+
+impl<const K: usize> FilterLanes<K> {
+    pub(crate) fn new(coefficients: [Coefficients; K]) -> Self {
+        Self {
+            a1: coefficients.map(|c| c.a1),
+            a2: coefficients.map(|c| c.a2),
+            a3: coefficients.map(|c| c.a3),
+            mix: std::array::from_fn(|m| coefficients.map(|c| c.mix[m])),
+            ic1: [0.0; K],
+            ic2: [0.0; K],
+        }
+    }
+
+    pub(crate) fn set_state(&mut self, lane: usize, state: FilterState) {
+        self.ic1[lane] = state.ic1;
+        self.ic2[lane] = state.ic2;
+    }
+
+    pub(crate) fn state(&self, lane: usize) -> FilterState {
+        FilterState {
+            ic1: self.ic1[lane],
+            ic2: self.ic2[lane],
+        }
+    }
+
+    /// Ticks every lane and returns the outputs.
+    #[inline]
+    pub(crate) fn tick(&mut self, input: &[f64; K]) -> [f64; K] {
+        // One operation of all lanes after the other, as a SIMD unit runs
+        // them.
+        let (ic1, ic2) = (self.ic1, self.ic2);
+        let v3 = std::array::from_fn::<f64, K, _>(|k| input[k] - ic2[k]);
+        let v1 = std::array::from_fn::<f64, K, _>(|k| self.a1[k] * ic1[k] + self.a2[k] * v3[k]);
+        let v2 =
+            std::array::from_fn::<f64, K, _>(|k| ic2[k] + self.a2[k] * ic1[k] + self.a3[k] * v3[k]);
+        let [m0, m1, m2] = &self.mix;
+        let output =
+            std::array::from_fn::<f64, K, _>(|k| m0[k] * input[k] + m1[k] * v1[k] + m2[k] * v2[k]);
+        self.ic1 = std::array::from_fn::<f64, K, _>(|k| flush_state(2.0 * v1[k] - ic1[k]));
+        self.ic2 = std::array::from_fn::<f64, K, _>(|k| flush_state(2.0 * v2[k] - ic2[k]));
+        output
+    }
+}
+
 /// One section of [`run_series`]: a TPT SVF, its state per channel, and
 /// the weight that the output stage takes.
 #[derive(Clone, Copy, Debug)]
@@ -287,6 +353,43 @@ pub(crate) fn run_series<const N: usize>(
     match channels {
         [left, right] => series_lanes::<N, 2>(sections, [left, right], stage, |_, _| {}),
         [mono, ..] => series_lanes::<N, 1>(sections, [mono], stage, |_, _| {}),
+        [] => {}
+    }
+}
+
+/// [`run_series`] of `sections` whose coefficients move: `design(k, frame)`
+/// gives the coefficients of section `k` from that frame of the block on, or
+/// `None` where they stay.
+pub(crate) fn run_series_moving<const N: usize>(
+    sections: &mut [SeriesSection],
+    channels: &mut [&mut [f32]],
+    stage: impl Fn(f64, f64, f64) -> f64,
+    design: impl Fn(usize, usize) -> Option<Coefficients>,
+) {
+    let count = sections.len().min(N);
+    let frames = channels.iter().map(|channel| channel.len()).min();
+    let frames = frames.unwrap_or(0);
+    // The sections that run in `step`, each with its frame.
+    let running = |step: usize| {
+        let first = (step + 1).saturating_sub(frames).div_ceil(SKEW);
+        (first..count.min(step / SKEW + 1)).map(move |k| (k, step - SKEW * k))
+    };
+    match channels {
+        [left, right] => series_lanes::<N, 2>(sections, [left, right], stage, |step, lanes| {
+            for (k, frame) in running(step) {
+                if let Some(coefficients) = design(k, frame) {
+                    lanes.set_coefficients::<2>(k, 0, coefficients);
+                    lanes.set_coefficients::<2>(k, 1, coefficients);
+                }
+            }
+        }),
+        [mono, ..] => series_lanes::<N, 1>(sections, [mono], stage, |step, lanes| {
+            for (k, frame) in running(step) {
+                if let Some(coefficients) = design(k, frame) {
+                    lanes.set_coefficients::<1>(k, 0, coefficients);
+                }
+            }
+        }),
         [] => {}
     }
 }
@@ -462,39 +565,66 @@ impl<const N: usize> Lanes<N> {
         input: [f64; 2],
         stage: &impl Fn(f64, f64, f64) -> f64,
     ) {
-        let [b0, b1, b2] = &mut self.outputs;
+        let Self {
+            a1,
+            a2,
+            a3,
+            mix: [m0, m1, m2],
+            weight,
+            ic1,
+            ic2,
+            outputs: [b0, b1, b2],
+        } = self;
         let (earlier, outputs) = match step % (SKEW + 1) {
             0 => (&*b1, b0),
             1 => (&*b2, b1),
             _ => (&*b0, b2),
         };
-        for p in pairs {
+        // `Coefficients::step`, then the stage, for both lanes at once, one
+        // operation at a time: as two calls, one per lane, it is slower.
+        let mut run_pair = |p: usize, x: [f64; 2]| {
+            let ([a1, a2, a3], [m0, m1, m2]) =
+                ([a1[p].0, a2[p].0, a3[p].0], [m0[p].0, m1[p].0, m2[p].0]);
+            let (weight, [s1, s2]) = (weight[p].0, [ic1[p].0, ic2[p].0]);
+            let v3 = [x[0] - s2[0], x[1] - s2[1]];
+            let v1 = [a1[0] * s1[0] + a2[0] * v3[0], a1[1] * s1[1] + a2[1] * v3[1]];
+            let v2 = [
+                s2[0] + a2[0] * s1[0] + a3[0] * v3[0],
+                s2[1] + a2[1] * s1[1] + a3[1] * v3[1],
+            ];
+            let wet = [
+                m0[0] * x[0] + m1[0] * v1[0] + m2[0] * v2[0],
+                m0[1] * x[1] + m1[1] * v1[1] + m2[1] * v2[1],
+            ];
+            let y = [
+                flush_subnormal(stage(x[0], wet[0], weight[0]) as f32),
+                flush_subnormal(stage(x[1], wet[1], weight[1]) as f32),
+            ];
+            ic1[p] = Pair([
+                flush_state(2.0 * v1[0] - s1[0]),
+                flush_state(2.0 * v1[1] - s1[1]),
+            ]);
+            ic2[p] = Pair([
+                flush_state(2.0 * v2[0] - s2[0]),
+                flush_state(2.0 * v2[1] - s2[1]),
+            ]);
+            outputs[p] = Pair(y.map(f64::from));
+        };
+        if pairs.start == 0 {
             let x = if C == 2 {
-                p.checked_sub(1).map_or(input, |q| earlier[q].0)
+                input
             } else {
-                let first = p.checked_sub(1).map_or(input[0], |q| earlier[q].0[1]);
-                [first, earlier[p].0[0]]
+                [input[0], earlier[0].0[0]]
             };
-            let lane = |h: usize| {
-                let coefficients = Coefficients {
-                    a1: self.a1[p].0[h],
-                    a2: self.a2[p].0[h],
-                    a3: self.a3[p].0[h],
-                    mix: [
-                        self.mix[0][p].0[h],
-                        self.mix[1][p].0[h],
-                        self.mix[2][p].0[h],
-                    ],
-                };
-                let ([new1, new2], wet) =
-                    coefficients.step([self.ic1[p].0[h], self.ic2[p].0[h]], x[h]);
-                let output = flush_subnormal(stage(x[h], wet, self.weight[p].0[h]) as f32);
-                [flush_state(new1), flush_state(new2), f64::from(output)]
+            run_pair(0, x);
+        }
+        for p in pairs.start.max(1)..pairs.end {
+            let x = if C == 2 {
+                earlier[p - 1].0
+            } else {
+                [earlier[p - 1].0[1], earlier[p].0[0]]
             };
-            let [[ic1_0, ic2_0, y0], [ic1_1, ic2_1, y1]] = [lane(0), lane(1)];
-            self.ic1[p] = Pair([ic1_0, ic1_1]);
-            self.ic2[p] = Pair([ic2_0, ic2_1]);
-            outputs[p] = Pair([y0, y1]);
+            run_pair(p, x);
         }
     }
 }
@@ -528,7 +658,23 @@ fn series_lanes<const N: usize, const C: usize>(
     // A lane past the last section keeps zero coefficients and is never
     // read.
     let mut lanes = Lanes::<N>::IDLE;
+    let (last_pair, last_lane) = Lanes::<N>::lane::<C>(last, 0);
+    // The steps in which every section runs, none starts and none ends.
+    let steady = SKEW * last + 1..frames - 1;
     for step in 0..frames + SKEW * last {
+        if steady.contains(&step) {
+            changes(step, &mut lanes);
+            let mut input = [0.0; 2];
+            for (value, channel) in input.iter_mut().zip(&channels) {
+                *value = f64::from(channel[step]);
+            }
+            lanes.run::<C>(0..last_pair + 1, step, input, &stage);
+            let output = lanes.outputs[step % (SKEW + 1)][last_pair].0;
+            for (c, channel) in channels.iter_mut().enumerate() {
+                channel[step - SKEW * last] = output[last_lane + c] as f32;
+            }
+            continue;
+        }
         // Section `k` runs frame 0 in step `SKEW * k` and its last frame
         // `frames - 1` steps later. A pair runs while one of its sections
         // runs, so a lane can run outside the steps of its section, on any
@@ -557,10 +703,9 @@ fn series_lanes<const N: usize, const C: usize>(
             }
         }
         if let Some(frame) = step.checked_sub(SKEW * last) {
-            let (p, h) = Lanes::<N>::lane::<C>(last, 0);
-            let output = lanes.outputs[step % (SKEW + 1)][p].0;
+            let output = lanes.outputs[step % (SKEW + 1)][last_pair].0;
             for (c, channel) in channels.iter_mut().enumerate() {
-                channel[frame] = output[h + c] as f32;
+                channel[frame] = output[last_lane + c] as f32;
             }
         }
     }
@@ -827,9 +972,7 @@ impl<const S: usize> Band<S> {
             settles |= enabled.is_settled();
         }
         if settles {
-            // A smoother settles in the run: back to a run of one frame.
-            // This happens once per ramp end.
-            return 1;
+            return self.run_to_ramp_end(weights);
         }
         (self.frequency, self.gain, self.q, self.enabled) = (frequency, gain, q, enabled);
         if let Some(shapes) = shapes {
@@ -840,6 +983,20 @@ impl<const S: usize> Band<S> {
             self.control_countdown -= u32::try_from(plain).unwrap_or(0);
         }
         plain + 1
+    }
+
+    /// [`Self::run_plain`] of a run in which a smoother settles: the run ends
+    /// before that frame, which then starts the next one. Out of line, once
+    /// per ramp end, so that the other runs do not pay for the search.
+    #[cold]
+    #[inline(never)]
+    fn run_to_ramp_end(&mut self, weights: &mut [f64]) -> usize {
+        let ramps = [&self.frequency, &self.gain, &self.q, &self.enabled];
+        let before = (ramps.into_iter().chain(&self.shape_mix))
+            .filter_map(Smoother::frames_before_settling)
+            .min()
+            .unwrap_or(0);
+        self.run_plain(&mut weights[..=before as usize])
     }
 
     /// True when no design smoother (shape, frequency, gain, Q) moves.
@@ -1206,6 +1363,21 @@ macro_rules! equalizer {
                 for band in &mut self.bands {
                     band.reset();
                 }
+            }
+        }
+
+        impl Batch for $name {
+            fn is_ready(&mut self) -> bool {
+                batch::is_ready(&self.bands)
+            }
+
+            fn run<const L: usize, const W: usize>(
+                kernels: &mut [Option<&mut Self>],
+                signals: &mut Signals<'_>,
+            ) {
+                batch::run_bands::<Self, $shapes, $count, L, W>(kernels, signals, |kernel| {
+                    &mut kernel.bands
+                });
             }
         }
     };

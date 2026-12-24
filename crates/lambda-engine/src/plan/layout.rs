@@ -1,5 +1,7 @@
 //! The plan layout: the structure of a plan, without DSP state.
 
+mod batch;
+
 use std::collections::HashMap;
 use std::ops::Range;
 use std::time::Duration;
@@ -16,6 +18,8 @@ use lambda_model::{
 use crate::cost::{CostModel, Op, OpCount, TaskCost, WideOp};
 use crate::rack::{RackHost, RackKey, RackRuntime, RuntimeKind};
 
+pub(crate) use batch::admit_batched;
+
 use super::automix::{AutomixPlan, automix_plans};
 use super::signals::{Reads, SignalsPlan};
 use super::{BATCH_CHANNELS, OUTPUT_BATCH, ParamSlot, PlanConfig};
@@ -30,6 +34,13 @@ const SIGNAL_PARAMS: [ParamRef; 6] = [
     ParamRef::Talkback(TalkbackParam::Level),
     ParamRef::Talkback(TalkbackParam::On),
 ];
+
+/// The fewest early sources of a bus that make a [`Job::Gather`]: fewer cost
+/// less than a task.
+const EARLY_SOURCES: usize = 8;
+
+/// The workers that [`spread`] fills a level for.
+const SPREAD_WORKERS: u64 = 3;
 
 /// The structure of a plan for one show: which task runs what, in which
 /// layer, and what each task costs.
@@ -104,6 +115,10 @@ pub(super) struct StripPlan {
     pub(super) racks: Range<usize>,
     /// The sources of a bus in [`Layout::sources`]. Empty for a channel.
     pub(super) sources: Range<usize>,
+    /// The sources of a bus, from the first, that a [`Job::Gather`] adds one
+    /// layer before the bus's own task adds the others: so the sum keeps
+    /// its order. 0 without such a task.
+    pub(super) early: usize,
     /// The sources that this strip sends, in [`Layout::outgoing`].
     pub(super) outgoing: Range<usize>,
     /// The first input channel of source A and source B of a channel. `None`
@@ -358,8 +373,14 @@ impl OutputSignal {
 pub(super) enum Job {
     /// The channels with these strip indices.
     Channels(Range<usize>),
+    /// The channels with these strip indices, which have the same width and
+    /// the same kinds of inserts, side by side ([`admit_batched`]).
+    Batch(Vec<usize>),
     /// The bus with this strip index.
     Bus(usize),
+    /// The first [`StripPlan::early`] sources of the bus with this strip
+    /// index.
+    Gather(usize),
     /// The generator and talkback: one task of the first layer.
     Signals,
     /// A cue bus.
@@ -475,7 +496,7 @@ impl Layout {
             visit(bus, &taps, channels, &mut strips, &mut depth, &mut arrival);
         }
         let keys = key_plans(show, config, &index, &mut strips, &mut fx, &racks);
-        let level = levels(channels, &feeds, &keys, &automix);
+        let mut level = levels(channels, &feeds, &keys, &automix);
 
         let (sources, source_index) = source_plans(show, channels, &taps, &arrival, &mut strips);
         let outgoing = outgoing(&sources, &mut strips);
@@ -509,6 +530,32 @@ impl Layout {
             (&strips, &automix, cues),
         );
 
+        let model = CostModel::estimate(config.rate, config.block);
+        let all = Plans {
+            strips: &strips,
+            fx: &fx,
+            racks: &racks,
+            sources: &sources,
+            keys: &keys,
+            outputs: &outputs,
+            signals: &signals,
+            automix: &automix,
+            rate: config.rate,
+            block: u32::from(config.block.get()),
+        };
+        spread(channels, &feeds, &keys, &strips, &mut level, |bus| {
+            model.task_ns(&job_cost(&Job::Bus(bus), &all, cues))
+        });
+        for bus in channels..strips.len() {
+            let sources = &sources[strips[bus].sources.clone()];
+            let early = (sources.iter())
+                .take_while(|source| level[source.from] + 1 < level[bus])
+                .count();
+            // A bus that waits for no source only has a later level.
+            let gathers = (EARLY_SOURCES..sources.len()).contains(&early);
+            strips[bus].early = if gathers { early } else { 0 };
+        }
+
         let plans = Plans {
             strips: &strips,
             fx: &fx,
@@ -521,7 +568,6 @@ impl Layout {
             rate: config.rate,
             block: u32::from(config.block.get()),
         };
-        let model = CostModel::estimate(config.rate, config.block);
         let weight = |job: &Job| model.task_ns(&job_cost(job, &plans, cues));
         // A plain mono channel: its strip and its input copy.
         let plain =
@@ -530,6 +576,7 @@ impl Layout {
         let layers = layers(
             channels,
             &level,
+            &strips,
             signals.runs(),
             cues,
             &outputs,
@@ -728,6 +775,7 @@ fn strip_plans(
             inserts: start..fx.len(),
             racks: first_rack..racks.len(),
             sources: 0..0,
+            early: 0,
             outgoing: 0..0,
             inputs: [None; 2],
             latency,
@@ -939,9 +987,10 @@ fn set_rack_layers(layers: &[Vec<Job>], automix: &[AutomixPlan], racks: &mut [Ra
         for job in jobs {
             let runs = |strip: usize| match job {
                 Job::Channels(range) => range.contains(&strip),
+                Job::Batch(channels) => channels.contains(&strip),
                 Job::Bus(bus) => *bus == strip,
                 Job::Automix(group) => automix[*group].members.contains(&strip),
-                Job::Signals | Job::Cue(_) | Job::Outputs(_) => false,
+                Job::Signals | Job::Cue(_) | Job::Outputs(_) | Job::Gather(_) => false,
             };
             for rack in racks.iter_mut().filter(|rack| runs(rack.strip)) {
                 rack.layer = layer;
@@ -1042,6 +1091,65 @@ fn levels(
         strip_level(strip, channels, &before, &mut level);
     }
     level.into_iter().map(|level| level.unwrap_or(0)).collect()
+}
+
+/// Moves buses that can wait into a later level that one heavy bus fills
+/// almost alone (the main bus, after its FX returns), so that the other
+/// workers have work beside it. `level` holds the first level of each strip;
+/// a bus stays before every strip that reads it. A bus with a rack stays
+/// too: a later level leaves its plug-ins less time.
+///
+/// A level takes buses that weigh at most as much as its heaviest one, and
+/// at most [`SPREAD_WORKERS`] times that in total. So its longest task, the
+/// total work and with them the schedule bound of admission do not grow.
+fn spread(
+    channels: usize,
+    feeds: &[Vec<usize>],
+    keys: &[KeyPlan],
+    strips: &[StripPlan],
+    level: &mut [usize],
+    weight: impl Fn(usize) -> u64,
+) {
+    let deepest = level.iter().copied().max().unwrap_or(0);
+    let mut loads = vec![(0_u64, 0_u64); deepest + 1];
+    let mut last = vec![deepest; level.len()];
+    // The level of a channel does not move: its key strips stay before it.
+    for key in keys.iter().filter(|key| key.strip < channels) {
+        last[key.from] = last[key.from].min(level[key.strip].saturating_sub(1));
+    }
+    let mut buses: Vec<(usize, u64)> = (channels..level.len())
+        .map(|bus| (bus, weight(bus)))
+        .collect();
+    for &(bus, cost) in &buses {
+        let (total, largest) = &mut loads[level[bus]];
+        *total = total.saturating_add(cost);
+        *largest = cost.max(*largest);
+    }
+    // The readers of a bus first: their level is final when it comes.
+    buses.sort_by_key(|&(bus, _)| std::cmp::Reverse(level[bus]));
+    for (bus, cost) in buses {
+        let from = level[bus];
+        let room = |to: &usize| {
+            let (total, largest) = loads[*to];
+            let room = (largest.saturating_mul(SPREAD_WORKERS)).saturating_sub(total);
+            (cost <= largest && cost <= room).then_some(room)
+        };
+        let to = (from + 1..=last[bus])
+            .filter(|to| room(to).is_some())
+            .max_by_key(|to| room(to));
+        if let Some(to) = to
+            && strips[bus].racks.is_empty()
+        {
+            level[bus] = to;
+            loads[from].0 = loads[from].0.saturating_sub(cost);
+            loads[to].0 = loads[to].0.saturating_add(cost);
+        }
+        let sources = feeds[bus].iter().copied();
+        let keyed = (keys.iter()).filter(|key| key.strip == bus && key.from != bus);
+        for before in sources.chain(keyed.map(|key| key.from)) {
+            last[before] = last[before].min(level[bus].saturating_sub(1));
+        }
+    }
 }
 
 /// Sets the level of `strip` after the strips before it. A provisional
@@ -1259,6 +1367,7 @@ fn signal_plans(
 fn layers(
     channels: usize,
     level: &[usize],
+    strips: &[StripPlan],
     signals: bool,
     cues: [Option<CuePlan>; 2],
     outputs: &[OutputPlan],
@@ -1308,6 +1417,11 @@ fn layers(
                 .filter(|&bus| level[bus] == at)
                 .map(Job::Bus),
         );
+        jobs.extend(
+            (channels..level.len())
+                .filter(|&bus| strips[bus].early > 0 && level[bus] == at + 1)
+                .map(Job::Gather),
+        );
         if !jobs.is_empty() {
             layers.push(jobs);
         }
@@ -1334,6 +1448,17 @@ fn layers(
         layer.sort_by_cached_key(|job| std::cmp::Reverse(weight(job)));
     }
     layers
+}
+
+/// Non-strip candidates for the slot table and the admission bound.
+pub(crate) fn non_strip_params(show: &Show) -> impl Iterator<Item = ParamRef> + '_ {
+    (CueId::ALL.into_iter())
+        .flat_map(|cue| {
+            std::iter::once(ParamRef::cue_level(cue))
+                .chain(CueParam::ALL.map(|param| ParamRef::cue_param(cue, param)))
+        })
+        .chain(SIGNAL_PARAMS)
+        .chain(show.automix_params())
 }
 
 /// The slot index, the slot targets and the show values: every parameter
@@ -1443,13 +1568,7 @@ fn slot_table(
     let mut targets = Vec::new();
     let mut values = Vec::new();
     let lookup = show.lookup();
-    let others = (CueId::ALL.into_iter())
-        .flat_map(|cue| {
-            std::iter::once(ParamRef::cue_level(cue))
-                .chain(CueParam::ALL.map(|param| ParamRef::cue_param(cue, param)))
-        })
-        .chain(SIGNAL_PARAMS)
-        .chain(show.automix_params());
+    let others = non_strip_params(show);
     let params = (show.strips())
         .flat_map(|view| lookup.strip_values(view.strip_ref()))
         .chain(others.map(|param| (param, lookup.param(&param))));
@@ -1573,6 +1692,12 @@ fn job_cost(job: &Job, plans: &Plans<'_>, cues: [Option<CuePlan>; 2]) -> TaskCos
                 channel_ops(&mut ops, strip);
             }
         }
+        // A channel whose parameters all move costs the same as alone.
+        Job::Batch(channels) => {
+            for &channel in channels {
+                channel_ops(&mut ops, &strips[channel]);
+            }
+        }
         Job::Automix(group) => {
             let group = &automix[*group];
             for (&member, &pad) in group.members.iter().zip(&group.pads) {
@@ -1589,14 +1714,8 @@ fn job_cost(job: &Job, plans: &Plans<'_>, cues: [Option<CuePlan>; 2]) -> TaskCos
             let to = strips[*bus].format;
             strip_ops(&mut ops, &strips[*bus]);
             add(&mut ops, strip_op(WideOp::BusInput, to), 1);
-            for source in &sources[strips[*bus].sources.clone()] {
-                let from = &strips[source.from];
-                source_cost(&mut ops, from, to);
-                // The delay has a line per channel of the tapped signal: a
-                // mono strip's panned tap has two.
-                let channels = from.format.channels().max(2);
-                stage_cost(&mut ops, rate, channels, source.capacity());
-            }
+            let late = strips[*bus].sources.start + strips[*bus].early..strips[*bus].sources.end;
+            sources_cost(&mut ops, strips, &sources[late], to, rate);
             let Reads {
                 generator,
                 talkback,
@@ -1611,6 +1730,11 @@ fn job_cost(job: &Job, plans: &Plans<'_>, cues: [Option<CuePlan>; 2]) -> TaskCos
             } else {
                 add(&mut ops, Op::Source(Width::Mono), signal_sums);
             }
+        }
+        Job::Gather(bus) => {
+            let start = strips[*bus].sources.start;
+            let early = &sources[start..start + strips[*bus].early];
+            sources_cost(&mut ops, strips, early, strips[*bus].format, rate);
         }
         Job::Signals => {
             add(&mut ops, Op::Generator, usize::from(signals.generator));
@@ -1641,6 +1765,24 @@ fn job_cost(job: &Job, plans: &Plans<'_>, cues: [Option<CuePlan>; 2]) -> TaskCos
         }
     }
     TaskCost { ops }
+}
+
+/// The cost items of `sources` into a bus of format `to`.
+fn sources_cost(
+    ops: &mut Vec<OpCount>,
+    strips: &[StripPlan],
+    sources: &[SourcePlan],
+    to: BusFormat,
+    rate: SampleRate,
+) {
+    for source in sources {
+        let from = &strips[source.from];
+        source_cost(ops, from, to);
+        // The delay has a line per channel of the tapped signal: a mono
+        // strip's panned tap has two.
+        let channels = from.format.channels().max(2);
+        stage_cost(ops, rate, channels, source.capacity());
+    }
 }
 
 /// Adds the stages of a compensation delay of `frames` on `channels`

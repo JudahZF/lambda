@@ -1599,44 +1599,8 @@ fn unadmitted_start_keeps_the_show_runs_silence_and_recovers_after_an_edit() {
     assert_eq!(test.store.load_running().unwrap(), Some(committed));
 }
 
-/// A budget failure also starts silently and names the saved objects to repair.
-#[test]
-fn unadmitted_budget_start_recovers_after_removing_the_costly_strip() {
-    let show = show_with_channel(channel("Too costly"));
-    let channel = show.channels[0].id;
-    let mut config = config(8, None);
-    let ops = HashMap::from([(Op::Strip(Width::Mono), 1_000_000_000)]);
-    config.costs = CostModel::measured(config.plan.rate, config.plan.block, ops, vec![0]);
-    let mut engine = start(config, show, ()).unwrap();
-    assert!(
-        engine
-            .control
-            .unadmitted()
-            .unwrap()
-            .iter()
-            .any(|reason| reason.limit == Limit::DspBudget
-                && reason.objects.contains(&ObjectRef::Channel(channel)))
-    );
-    assert!(matches!(
-        request(
-            &mut engine.control,
-            Request::Transaction(Transaction {
-                base: Revision(0),
-                edits: vec![Edit::RemoveChannel(channel)],
-            }),
-            Instant::now()
-        ),
-        Response::Accepted(_)
-    ));
-    assert!(engine.control.unadmitted().is_none());
-}
-
-/// A width change that does not fit the DSP budget is refused and names
-/// the strip. The show, the revision and the running plan stay, and the
-/// audio goes on as before.
-#[test]
-fn a_width_change_over_the_budget_keeps_the_running_plan_and_the_audio() {
-    let mut show = show_with_channel(channel("Grows"));
+fn direct_channel_show() -> Show {
+    let mut show = show_with_channel(channel("Vocal"));
     let id = show.channels[0].id;
     show.patch.inputs.push(lambda_model::InputPatch {
         channel: id,
@@ -1651,6 +1615,82 @@ fn a_width_change_over_the_budget_keeps_the_running_plan_and_the_audio() {
         output: lambda_model::IoChannel(0),
         group: None,
     });
+    show
+}
+
+/// A saved show can play while the operator reduces its load in steps.
+/// Each step lowers the ceiling, even if the show is still over budget.
+#[test]
+fn over_budget_start_plays_and_allows_incremental_repair() {
+    let mut show = direct_channel_show();
+    let extras = [channel("Two"), channel("Three")];
+    let [second, third] = extras.each_ref().map(|ch| ch.id);
+    show.channels.extend(extras);
+    let priced = || {
+        let mut config = config(8, None);
+        // One strip fits the 1.87 ms budget, two do not.
+        let ops = HashMap::from([
+            (Op::Strip(Width::Mono), 1_000_000),
+            (Op::Source(Width::Mono), 0),
+            (Op::IoChannel, 0),
+        ]);
+        config.costs = CostModel::measured(config.plan.rate, config.plan.block, ops, vec![0]);
+        config
+    };
+    assert!(matches!(
+        crate::start_strict(priced(), show.clone(), ()),
+        Err(crate::StartError::Rejected(reasons)) if reasons[0].limit == Limit::DspBudget
+    ));
+    let mut engine = start(priced(), show, ()).unwrap();
+    assert!(engine.control.unadmitted().is_none());
+    let initial = engine.control.capabilities().budget.load;
+    assert!(initial.used_ns > initial.budget_ns);
+    let input = [0.5; 128];
+    let mut left = [0.0; 128];
+    for _ in 0..4 {
+        engine.io.process_planar(&[&input], &mut [&mut left]);
+        assert_eq!(engine.lead.step(), Step::Ran);
+    }
+    assert_eq!(left, input);
+
+    let mut edit = |base, edit| {
+        request(
+            &mut engine.control,
+            Request::Transaction(Transaction {
+                base: Revision(base),
+                edits: vec![edit],
+            }),
+            Instant::now(),
+        )
+    };
+    let Response::Accepted(partial) = edit(0, Edit::RemoveChannel(third)) else {
+        panic!("a partial reduction must fit");
+    };
+    assert!(partial.load.used_ns < initial.used_ns);
+    assert!(partial.load.used_ns > partial.load.budget_ns);
+    let add = Edit::AddChannel {
+        channel: channel("Replacement"),
+        at: 2,
+    };
+    assert!(matches!(
+        edit(1, add),
+        Response::Rejected(rejected) if rejected.reasons[0].limit == Limit::DspBudget
+    ));
+    assert!(matches!(
+        edit(1, Edit::RemoveChannel(second)),
+        Response::Accepted(_)
+    ));
+    let repaired = engine.control.capabilities().budget.load;
+    assert!(repaired.used_ns <= repaired.budget_ns);
+}
+
+/// A width change that does not fit the DSP budget is refused and names
+/// the strip. The show, the revision and the running plan stay, and the
+/// audio goes on as before.
+#[test]
+fn a_width_change_over_the_budget_keeps_the_running_plan_and_the_audio() {
+    let show = direct_channel_show();
+    let id = show.channels[0].id;
     let mut config = config(8, None);
     // Every op of the show is free, but a stereo strip needs more than the
     // budget of a block.
@@ -3160,8 +3200,7 @@ fn loudness_edits_make_no_plan() {
     // A show that is not admitted takes the edits too, and stays so.
     let costly = show_with_channel(channel("Too costly"));
     let mut config = config(8, None);
-    let ops = HashMap::from([(Op::Strip(Width::Mono), 1_000_000_000)]);
-    config.costs = CostModel::measured(config.plan.rate, config.plan.block, ops, vec![0]);
+    config.costs = CostModel::free(SampleRate::Hz96000, config.plan.block);
     let mut engine = start(config, costly, ()).unwrap();
     assert!(engine.control.unadmitted().is_some());
     let base = engine.control.revision;
@@ -3850,6 +3889,64 @@ fn a_ramped_recall_with_a_tap_change_that_does_not_fit_is_refused_at_the_start()
     assert!(matches!(response, Response::Rejected(_)), "{response:?}");
     assert_eq!((control.show(), control.revision()), (&before, revision));
     assert!(control.recall_ends.is_empty());
+}
+
+/// The action drops a compensation stage at the start. The stored tap
+/// restores the same cost on another bus at the end, above the new bound.
+#[test]
+fn over_budget_recall_checks_the_end_against_the_cheaper_start() {
+    use lambda_model::{
+        BusId, BusSend, FxInstance, FxKind, MidiAction, Setting, SoftKeyAction, Tap,
+    };
+
+    let (mut show, first) = limited_send();
+    // Seven limiters at 48 kHz need 504 frames, just over one 10 ms stage.
+    for slot in &mut show.channels[0].inserts[1..7] {
+        let limiter = FxInstance::new(FxId::generate(), FxKind::Limiter, Width::Mono);
+        *slot = Some(limiter.id);
+        show.fx.push(limiter);
+    }
+    show.channels[0].sends[0].tap = Tap::PostFader;
+    let mut bus = show.buses[0].clone();
+    bus.id = BusId::generate();
+    let second = ParamRef::Send {
+        from: StripRef::Channel(show.channels[0].id),
+        to: bus.id,
+        param: SendParam::Tap,
+    };
+    show.channels[0]
+        .sends
+        .push(BusSend::new(bus.id, Tap::PreFader));
+    show.buses.push(bus);
+    let values = vec![Setting {
+        target: second,
+        value: ParamValue::Tap(Tap::PostFader),
+    }];
+    let mut stored = scene_of(&mut show, values, Ramp::from_ms(1_000).unwrap());
+    stored
+        .actions
+        .push(SoftKeyAction::Control(MidiAction::SetTo {
+            target: first,
+            value: ParamValue::Tap(Tap::PreFader),
+        }));
+    let id = stored.id;
+    show.scenes.push(stored);
+    // The unknown-op price puts even the cheaper start above budget.
+    let mut config = config(8, None);
+    config.costs =
+        CostModel::measured(config.plan.rate, config.plan.block, HashMap::new(), vec![0]);
+    let mut engine = start(config, show, ()).unwrap();
+    let control = &mut engine.control;
+    let before = control.show().clone();
+    let response = scene(control, SceneRequest::Recall(id), Instant::now());
+    assert!(
+        matches!(response, Response::Rejected(ref rejected) if rejected.reasons[0].limit == Limit::DspBudget),
+        "{response:?}"
+    );
+    assert_eq!(control.show(), &before);
+    assert_eq!(control.revision(), Revision(0));
+    assert!(control.recall_ends.is_empty());
+    assert!(control.undo.is_none());
 }
 
 /// Finding A2: when an end value no longer holds because the show changed

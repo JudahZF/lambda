@@ -1,7 +1,7 @@
 //! The wideband de-esser kernel. See `spec/dsp/deesser.md`.
 
 use super::dynamics::{CHUNK, KeyChunk, apply_reduction, flush_predicted, ramp};
-use crate::math::fast_gain_to_db;
+use crate::math::{fast_gain_to_db, fast_level_db, largest};
 use crate::{
     Kernel, KernelConfig, MeterDesc, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother,
 };
@@ -125,9 +125,17 @@ impl DeEsser {
         } else {
             0.0
         };
+        let settled = [&self.frequency, &self.q, &self.threshold]
+            .into_iter()
+            .chain([&self.amount, &self.attack, &self.release])
+            .all(Smoother::is_settled);
         let frames = channels[0].len();
         for start in (0..frames).step_by(CHUNK) {
             let len = CHUNK.min(frames - start);
+            if settled {
+                self.run_settled(channels, key, &mut listen, start, len, quiet);
+                continue;
+            }
             let [mut threshold, mut amount] = [[0.0_f32; CHUNK]; 2];
             ramp(&mut self.threshold, &mut threshold[..len]);
             ramp(&mut self.amount, &mut amount[..len]);
@@ -183,7 +191,10 @@ impl DeEsser {
             // The reduction stage clamps by the same amounts, so this clamp
             // panics on no other amount.
             let mut desired = [0.0_f32; CHUNK];
-            for i in 0..len {
+            let loudest = largest(0.0, &band_power[..len]);
+            self.block_power = self.block_power.max(loudest);
+            let wanting = if f64::from(loudest) < quiet { 0 } else { len };
+            for i in 0..wanting {
                 // A power in dB is half the amplitude dB of the same value.
                 let level_db = 0.5 * fast_gain_to_db(band_power[i]);
                 let wanted = wanted_reduction_db(level_db, threshold[i], amount[i]);
@@ -193,11 +204,55 @@ impl DeEsser {
             let mut reduction = [0.0_f32; CHUNK];
             for i in 0..len {
                 reduction[i] = self.follow(desired[i], attack[i], release[i], amount[i]);
-                self.block_reduction_db = self.block_reduction_db.max(reduction[i]);
-                self.block_power = self.block_power.max(band_power[i]);
             }
+            self.block_reduction_db = largest(self.block_reduction_db, &reduction[..len]);
             apply_reduction(channels, start, &reduction[..len]);
         }
+    }
+
+    /// One chunk of [`Self::run`] while no control moves, with the same bits.
+    /// The controls are constants of the loops, not one value per frame.
+    fn run_settled(
+        &mut self,
+        channels: &mut [&mut [f32]],
+        key: Option<&[&[f32]]>,
+        listen: &mut Option<&mut [&mut [f32]]>,
+        start: usize,
+        len: usize,
+        quiet: f64,
+    ) {
+        let (threshold, amount) = (self.threshold.value(), self.amount.value());
+        let (attack, release) = (self.attack_coefficient, self.release_coefficient);
+        let (band, kept) = (self.coefficients, self.power_coefficient);
+        let mut keys = KeyChunk::read(channels, key, start, len);
+        let mut band_power = [0.0_f32; CHUNK];
+        let mut last = self.band_power;
+        for (i, band_power) in band_power[..len].iter_mut().enumerate() {
+            let mut power = 0.0_f32;
+            for (samples, state) in keys.channels_mut().iter_mut().zip(&mut self.bands) {
+                samples[i] = state.process(samples[i], band);
+                power = power.max(samples[i] * samples[i]);
+            }
+            last = flush_predicted(kept * last + (1.0 - kept) * power);
+            *band_power = last;
+        }
+        self.band_power = last;
+        keys.listen(listen, start);
+        let mut desired = [0.0_f32; CHUNK];
+        for (desired, &power) in desired[..len].iter_mut().zip(&band_power) {
+            let wanted = wanted_reduction_db(0.5 * fast_level_db(power), threshold, amount);
+            let loud = power > 0.0 && f64::from(power) >= quiet;
+            *desired = if loud { wanted } else { 0.0 };
+        }
+        let mut reduction = [0.0_f32; CHUNK];
+        let (mut most, mut loudest) = (self.block_reduction_db, self.block_power);
+        for i in 0..len {
+            reduction[i] = self.follow(desired[i], attack, release, amount);
+            most = most.max(reduction[i]);
+            loudest = loudest.max(band_power[i]);
+        }
+        (self.block_reduction_db, self.block_power) = (most, loudest);
+        apply_reduction(channels, start, &reduction[..len]);
     }
 
     /// One frame of the reduction: it follows `desired` dB with the attack

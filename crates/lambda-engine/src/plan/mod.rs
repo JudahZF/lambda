@@ -26,6 +26,8 @@
 //!   task of their layer (`spec/dsp/automix.md`): each member up to its
 //!   inserts and its alignment pad, the group's detectors and sum, then
 //!   each member's gain (before the strip fade) and the rest of its strip.
+//!   Channels with the same inserts share batches where admission has room
+//!   for them ([`admit_batched`]), so that equal kernels share SIMD lanes.
 //! - Layers 1 to D: one layer per bus depth. Depth 1 holds the buses fed
 //!   only by channels (and buses with no source), depth 2 the buses fed by
 //!   depth-1 buses, and so on. A strip with a side-chain key runs at least
@@ -159,6 +161,7 @@ mod buffer;
 mod build;
 mod layout;
 mod meters;
+mod mix;
 mod rack;
 mod signals;
 mod state;
@@ -177,7 +180,7 @@ pub use analyser::{
 pub use buffer::{Channels, ChannelsMut, Planar};
 pub use build::Plan;
 pub use layout::Layout;
-pub(crate) use layout::RackPlan;
+pub(crate) use layout::{RackPlan, admit_batched, non_strip_params};
 pub use meters::{FxCells, MeteredFx, Meters};
 
 /// The batch weight of one layer-0 task, in plain mono channels: a batch

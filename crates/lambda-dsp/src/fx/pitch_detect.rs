@@ -13,6 +13,7 @@ pub use lambda_catalogue::fx::ROOTS;
 
 use crate::{SampleRate, flush_subnormal};
 
+use super::block::FRAMES;
 use super::eq::{Coefficients, Design, FilterState, tangent};
 
 /// The analysis rate, in Hz.
@@ -37,6 +38,8 @@ const _: () = assert!(WINDOW.is_multiple_of(LANES));
 // The batches end before the next hop, also at 48 kHz (a hop of 256 input
 // frames), so each decision sees a complete analysis.
 const _: () = assert!((MAX_LAG + 1).div_ceil(LANES) * LANES < HOP as usize * 4);
+// A run of frames holds at most one decision.
+const _: () = assert!(FRAMES <= HOP as usize * 4);
 /// The anti-alias low-pass corner, in Hz.
 const LOW_PASS_HZ: f32 = 2_000.0;
 /// `1 / Q` of the two sections of a fourth-order Butterworth low-pass.
@@ -220,39 +223,45 @@ impl PitchDetector {
         self.voiced.then_some(self.midi)
     }
 
-    /// Takes one input frame. Returns true on the frames where a decision
-    /// was made (once per hop), so the estimate can have changed.
+    /// Takes the input of one run of at most [`FRAMES`] frames. Returns the
+    /// frame where a decision was made (once per hop, so at most once per
+    /// run), if any: the estimate can have changed there.
     #[allow(
         clippy::cast_possible_truncation,
-        clippy::cast_precision_loss,
-        reason = "the filtered sample is stored in f32; lags are small"
+        reason = "the filtered sample is stored in f32"
     )]
-    pub(crate) fn push(&mut self, input: f32) -> bool {
-        let mut filtered = f64::from(input);
-        for (state, coefficients) in self.low_pass.iter_mut().zip(self.coefficients) {
-            filtered = state.tick(filtered, coefficients);
+    pub(crate) fn push(&mut self, input: &[f32]) -> Option<usize> {
+        // The filter states stay in locals, out of memory, for the run.
+        let [mut first, mut second] = self.low_pass;
+        let mut filtered = [0.0; FRAMES];
+        for (filtered, &input) in filtered.iter_mut().zip(input) {
+            let x = first.tick_lone(f64::from(input), self.coefficients[0]);
+            *filtered = second.tick_lone(x, self.coefficients[1]) as f32;
         }
-        let mut decided = false;
-        self.count += 1;
-        if self.count >= self.decimation {
-            self.count = 0;
-            self.newest = (self.newest + 1) % HISTORY;
-            self.history[self.newest] = flush_subnormal(filtered as f32);
-            self.filled = (self.filled + 1).min(SPAN);
-            self.since += 1;
-            if self.since >= HOP {
-                self.since = 0;
-                decided = true;
-                if self.lag == DONE {
-                    self.decide();
-                } else {
-                    self.voiced = false;
+        self.low_pass = [first, second];
+        let mut decided = None;
+        for (frame, &filtered) in filtered[..input.len()].iter().enumerate() {
+            self.count += 1;
+            if self.count >= self.decimation {
+                self.count = 0;
+                self.newest = (self.newest + 1) % HISTORY;
+                self.history[self.newest] = flush_subnormal(filtered);
+                self.filled = (self.filled + 1).min(SPAN);
+                self.since += 1;
+                if self.since >= HOP {
+                    self.since = 0;
+                    decided = Some(frame);
+                    if self.lag == DONE {
+                        self.decide();
+                    } else {
+                        self.voiced = false;
+                    }
+                    self.start();
                 }
-                self.start();
             }
-        }
-        if (1..DONE).contains(&self.lag) {
-            self.analyse();
+            if (1..DONE).contains(&self.lag) {
+                self.analyse();
+            }
         }
         decided
     }
@@ -418,7 +427,7 @@ mod tests {
                     for n in 0..rate.hz() as usize / 2 {
                         let t = std::f64::consts::TAU * hz * n as f64 / rate_hz;
                         let x = 0.3 * (t.sin() + harmonic * (2.0 * t).sin());
-                        if detector.push(x as f32) {
+                        if detector.push(&[x as f32]).is_some() {
                             readings.push(detector.midi());
                         }
                     }
@@ -449,14 +458,14 @@ mod tests {
                 seed ^= seed >> 17;
                 seed ^= seed << 5;
                 let x = (f64::from(seed) / f64::from(u32::MAX) - 0.5) as f32;
-                if detector.push(x) && detector.midi().is_some() {
+                if detector.push(&[x]).is_some() && detector.midi().is_some() {
                     voiced += 1;
                 }
             }
             assert_eq!(voiced, 0, "{rate:?}");
             let mut silent = PitchDetector::new(rate);
             for x in sine(rate, 440.0, rate.hz() as usize) {
-                silent.push(x * 1e-4);
+                silent.push(&[x * 1e-4]);
             }
             assert_eq!(silent.midi(), None, "{rate:?}");
         }

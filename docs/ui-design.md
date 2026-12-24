@@ -331,7 +331,13 @@ on this client until its words change ("View only" cannot be put away).
 When every notice is put away, a small "N hidden" in the row's place lists
 them with their actions and Show, which brings a notice's row back. A
 banner is as high as its finger-size actions. A limit of the protected pair
-shows in the top bar only, not again in the Redundancy notice. A show
+shows in the top bar only, not again in the Redundancy notice.
+
+When a saved show runs over budget, the operator sees a persistent amber
+"DSP over budget" warning. It gives the schedule bound and budget per
+block, warns that audio may drop out and suggests reducing processing
+or increasing the block size. It clears when the running plan fits again.
+A show
 that the engine does not admit has a "Show" banner with the reason; for
 the DSP budget it gives the numbers and what gives room ("Audio is
 silent. DSP budget: the show needs 2.19 ms per block and the budget is

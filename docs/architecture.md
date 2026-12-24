@@ -103,7 +103,8 @@ call. They match Tunnel `docs/architecture.md` section 10.
 
 1. No allocation and no free. Every buffer exists before the first block.
 2. No lock that another thread can hold, no file or log I/O, no blocking
-   system call. The only waits are for the next block and at a layer barrier.
+   system call. The only waits are for the next block and for the tasks of
+   the earlier layers.
    A plug-in rack never waits for its workers: it reads and publishes
    memory, and wakes them with a non-blocking call (section 5.1).
 3. Hand-offs between threads are wait-free single-producer single-consumer
@@ -139,13 +140,30 @@ call. They match Tunnel `docs/architecture.md` section 10.
   of 10 ms stages (`COMPENSATION_STAGE_MS`), whatever the channel range.
   Admission prices a bus's trim, polarity and delay as one `Op::BusInput`
   per bus, and a channel's alignment is part of its `Op::Strip`. Every
-  stage of a compensation delay runs on every block. The op that holds a
+  stage of a compensation delay runs on every block, except the delay of a
+  settled bus source, which reads the history of its tap ("Settled sends"
+  below). The op that holds a
   delay (a bus source, an output, a key, a rack's dry and wet delays, a
   cue delay) covers its first stage; each further stage costs one
   `Op::BusInput` per delay channel (`Op::Wide` past two). That op measures
   one delay line per channel with trim and polarity, so it bounds a stage,
   and the calibration format does not change. So a long fixed latency or
   a long compensation path is in admission and the load report.
+- **Settled sends** (22 December 2026, `plan/mix.rs`). A strip keeps its
+  taps, with their mute gains, for as many blocks as the longest
+  compensation delay of its sends. A send of a mono or stereo strip into a
+  mono or stereo bus reads the delayed samples there, and its own delay
+  rests even during a single-stage delay crossfade. A chain of stages
+  uses its private delay during a crossfade and until all stages settle
+  and matching samples refill the delay's full capacity. Its own delay
+  also runs while it holds other samples than the tap: a new send that
+  rises, a new route, a new pre-fader point.
+  While no source of a bus moves, the bus keeps its sources as a list and
+  adds them up to 8 in a pass, in source order, so every sum has the bits
+  of one pass per source. A set of any value of a source, and a plan
+  change, drop the list for that block. Off sends are not in it. The
+  prices do not count on this: a source keeps the price of its own delay
+  with every ramp in motion.
 - **Bus formats** (14 November 2026, the faults and console features plan,
   E1; the arithmetic is `spec/dsp/base.md`, "Bus formats"). A surround bus
   (LCR and up) has taps of N channels and no pan stage; its output is the
@@ -668,20 +686,58 @@ call. They match Tunnel `docs/architecture.md` section 10.
   channels per task; a heavy channel gets its own task), sorted heaviest first
   within each layer. Then there is one
   layer per bus depth: buses fed only by channels, then buses fed by those
-  buses. A strip with a side-chain key moves to a later layer than its key
+  buses. A bus that no strip of the next layers waits for (a monitor mix)
+  moves into a later layer that one heavy bus would fill almost alone (the
+  main bus, after its FX returns), so that the other workers have work beside
+  it. A bus with 8 or more sources that are ready one layer before its others
+  (the channels of a main bus with FX returns) adds them in a task of that
+  layer (`Job::Gather`); its own task adds the others, so the source order
+  holds. A strip with a side-chain key moves to a later layer than its key
   strip ("Side-chain keys" below). The last layer holds parallel tasks: the cue bus task (only if an
   output plays the cue bus) and the output tasks (`OUTPUT_BATCH`, up to 8
   bus or direct output patch entries per task). After the pool run, the
   lead builds the output block in output patch order (`Plan::output`).
-- Workers claim tasks in a layer with one atomic counter. A barrier ends each
-  layer: a worker spins at a wait, then also yields its core
-  (`SPINS_BEFORE_YIELD`), so a pool with more workers than free cores does
-  not stall for a whole time slice. Between blocks, workers sleep until the
-  lead wakes them.
-- After each layer, the thread that completes it runs
-  `Program::layer_done` once: the last worker at the layer's barrier (after
-  it opens the barrier), or the lead after the last layer, before it builds
-  the output block. The hook must not block.
+- **Channel batches in SIMD lanes** (22 December 2026). A recursive filter or
+  an envelope cannot use SIMD along time, but the same kernel on other
+  channels can run beside it. So the channels of a layer with the same width
+  and the same kinds of inserts share tasks (`Job::Batch`, `admit_batched`) of
+  up to 8 signals: every channel runs its insert at one position before any
+  runs the next, and
+  `lambda_dsp::fx::batch::process_batch` runs equal kernels side by side, one
+  signal per lane: the EQs, the high-pass and low-pass filter, the gate, and
+  the compressor of type Peak or RMS.
+  - Each lane does the operations of the kernel in its order, so the audio
+    and the meters have the same bits in a batch and alone.
+  - The state stays in each instance. A batch reads it before the block and
+    writes it back after. So parameters, bypass, detail meters, analyser taps,
+    moves and a recompile work as for a channel alone.
+  - An instance runs alone for a block while one of its parameters moves. One
+    with a side-chain key, or whose key a cue bus plays, always does. A
+    channel with a plug-in rack or in an automix group is in no batch.
+  - Admission prices a batch as its channels alone, because the parameters of
+    all of them can move in one block. So a batch never helps a show to be
+    admitted: the worker count and the reported load are those of the show
+    with no batch.
+  - A batch makes the largest task of its layer larger. With more than one
+    worker, the layer can then take longer while everything moves. So as many
+    batches as there are workers, the lightest, have 4 signals and not 8: they
+    run at the end of the layer and let its workers end together. After it has
+    chosen the worker count, the control side admits the tasks with batches
+    again, at that count. If they do not fit the budget, it splits every batch
+    of 7 or 8 signals, and then tries none.
+- Workers claim the tasks of a block with one atomic counter, in layer order.
+  A layer starts when every task of the earlier layers has finished: a worker
+  spins at that wait, then also yields its core (`SPINS_BEFORE_YIELD`), so a
+  pool with more workers than free cores does not stall for a whole time
+  slice. A block waits for its tasks and not for its helpers: a helper that
+  wakes late leaves its tasks to the others, and cannot enter a block that has
+  ended. Between blocks, helpers sleep. Each one wakes itself shortly before
+  the block that it expects from the period of the last ones, and waits awake
+  for a bounded time (`EARLY`); if no block comes, it sleeps until the lead
+  wakes it. So a wrong guess costs a wake, never a block.
+- After each layer, the thread that finishes its last task runs
+  `Program::layer_done` once, but for the last layer the lead does it, before
+  it builds the output block. The hook must not block.
 - The pool (`lambda_engine::exec`) does not know what a task does: it runs
   any `Program` (layer sizes, worker count, `run(task)`). `Pool::install`
   swaps the program between blocks and gives the old one back to be freed
@@ -776,19 +832,53 @@ call. They match Tunnel `docs/architecture.md` section 10.
 - Shared buffers and FX state are borrowed through `AtomicRefCell`. The
   layer schedule guarantees that a borrow never conflicts; a conflict is a
   bug and panics in tests.
-- Admission: for each layer with total cost T, largest task M and w
-  workers, the bound is T/w + (1 − 1/w)·M plus one barrier (the
-  list-scheduling bound, so it is safe). The sum of the bounds must be at
-  most the configured budget of a block period (70% by default,
-  `BudgetPercent::DEFAULT`). Admission uses the
+- Admission: the bound of a block has three parts, each at its measured
+  price (`cost/admit.rs`).
+  1. One parameter record per potential plan slot, including cues, signal
+     controls and automix, up to the 4096 that the ring holds, and one wake
+     of the pool. Before the workers start, the lead consumes at most the
+     smaller of the installed slot count and ring capacity. Repeated writes
+     and stale records count toward the limit. Excess records stay in order
+     for subsequent blocks.
+     Then each worker fetches the state that the lead wrote from the lead's
+     cache, so a record costs more with more workers, and the table has its
+     price for each worker count. This part does not get shorter with the
+     block, so it decides at 16 and 32 frames.
+  2. For each layer, the time in which w workers claim its tasks in order,
+     each worker the next task when it is free, as the pool does. A task
+     that takes less than its price never makes that time longer, so it is
+     an upper bound. (It is never above the list-scheduling bound
+     T/w + (1 − 1/w)·M that admission used before.) The claim order of a
+     layer must stay the order of `Layout::costs`.
+  3. One barrier for each layer.
+
+  The schedule of part 2 has every worker from the start. A helper that
+  comes late takes capacity away until it comes. If every helper comes
+  within one wake, no layer ends later than that wake after its place in the
+  schedule, so one wake for each block is enough, also for a pool that does
+  not wait for its helpers. The calibration measures the wake with tasks
+  that wait for each other, so that every worker must come.
+
+  The bound must be at most the configured budget of a block period (70% by
+  default, `BudgetPercent::DEFAULT`). The rest is for what has no price: the
+  copies of the I/O blocks, bypass crossfades, cold caches in a large show,
+  page faults after a plan change and the jitter of the host. The bound is a
+  sum of p99 prices, not a proof. The tails of the ops are not independent
+  (clock speed, a busy sibling thread and memory slow every op at the same
+  time), so they add up, and a root of the sum of their squares is too low.
+  Admission uses the
   fewest workers that fit. Costs come from a calibration of this machine at
   the clock's rate, block size and pool size; the host measures a table at
   the first clock start with that format and stores it (section 8.3). A live
   clock uses the built-in estimate only with `Calibration::Never`, which is
   for tests. Clockless sessions use a zero-cost model and enforce structural
-  caps only. When the clock opens, admission checks the measured budget; a
-  stored show that does not fit plays silence and the host reports its
-  reasons.
+  caps only. When the clock opens, a saved show above the measured budget
+  plays with the lowest eligible schedule bound. The host warns of possible
+  dropouts and the console shows a warning while the bound exceeds the budget.
+  Edits may keep or reduce that bound until it fits. A replacement show and
+  strict starts must fit the normal budget. An incompatible calibration,
+  a hard limit or a rack refusal still leaves the saved show silent with
+  reasons. Batching may not raise an over-budget bound.
 - The price of an op is that of its costliest block: every ramp of the op
   moves on every frame, because a scene recall can move every control of
   a show at once. So the moving paths of the base strip run in blocks, as
@@ -808,7 +898,14 @@ call. They match Tunnel `docs/architecture.md` section 10.
   to a page of new memory is a page fault, not the cost of the delay. The
   graphic EQ is measured with both identical gains and independent boosts
   and cuts across its bands. The latter cannot share amplitude calculations
-  during a scene recall. Admission uses the higher p99. The table format is 12.
+  during a scene recall. Admission uses the higher price. The calibration
+  moves every control, then times every block until the longest ramp (20 ms)
+  has ended: the block in which a ramp ends can cost more than the others.
+  The price is the largest median of these blocks plus the p99 of how late a
+  block is against its median. The table is measured in three passes and
+  keeps the median of each price, so that a stall of the host in one pass
+  does not stay in the table. The wake of the pool is measured after a sleep.
+  The table format is 13.
 
 ### 5.1 Plug-in racks
 
@@ -4647,7 +4744,7 @@ SSH, opens the control port and DNS-SD, serves the web client
 options for the kernel part
 of the BIOS and kernel profile (`isolcpus`, `nohz_full`, `amd_pstate`,
 `processor.max_cstate`), which are off until plan phase P0 fixes them. The
-tarball holds the binary with the system loader and no Nix library paths,
+tarball holds the binaries with the system loader and no Nix library paths,
 a unit file and a README; it needs the glibc version that the README names.
 `checks.x86_64-linux.appliance` is a NixOS VM test of the service.
 
@@ -4691,10 +4788,21 @@ a unit file and a README; it needs the glibc version that the README names.
   difference. The process does not lock its memory (`mlockall` needs FFI,
   so it belongs in `quanta-audio-io`): a DSP worker takes a page fault on
   the first write to a page of a new delay ring or kernel after a plan
-  change, and the calibration leaves such faults out of its prices. The
-  build targets the x86-64 baseline; `-C target-cpu=x86-64-v3` gives the
-  same bits and about 15% less time on a large show, and is a product
-  decision about the oldest CPU.
+  change, and the calibration leaves such faults out of its prices.
+- Two x86-64 builds (21 December 2026). The Linux package holds
+  `lambda-engine` for the x86-64 baseline and `lambda-engine-v3` for
+  x86-64-v3 (AVX2). At its start the baseline build runs the other one in
+  its own place (`exec`: same process ID, arguments and environment) if the
+  CPU has every feature of that level (`apps/lambda-engine/src/cpu.rs`). A
+  52-channel show takes about 13% less time, with the same bits. The choice
+  is per program and not per kernel, because `#[target_feature]` reaches
+  only code that inlines into the marked function: a dispatch around a task
+  left every kernel on SSE2. No unsafe code is necessary. `cargo build`
+  makes the baseline build only; the benchmark compares the two
+  with `RUSTFLAGS="$RUSTFLAGS -C target-cpu=x86-64-v3"`. There is no
+  AVX-512 build: it is about 4% faster than AVX2, and only with 512-bit
+  registers turned on by an unstable flag. Wider registers do little for
+  the kernels of one channel, which wait on their own recurrences.
 - Bus formats (14 November 2026, the faults and console features plan, E1;
   decisions 7, 8 and 9). A bus has a format; channels and FX kernels stay
   mono or stereo. The format encodes as the channel count in the bus's old

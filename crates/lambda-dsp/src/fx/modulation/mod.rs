@@ -16,6 +16,7 @@ use std::f64::consts::{PI, TAU};
 
 use lambda_catalogue::fx::modulation::HIGH_CUT_OFF_HZ;
 
+use super::block::{self, FRAMES};
 use crate::{SUBNORMAL_FLOOR, SampleRate, flush_subnormal};
 
 /// One full LFO turn in phase steps: the phase is a wrapping `u32`.
@@ -166,8 +167,7 @@ impl RandomLfo {
         self.to = self.draw();
     }
 
-    /// The raised cosine `1 - cos(pi * turns)` at `phase`. It does not
-    /// depend on the targets, so LFOs at the same phase share it.
+    /// The raised cosine `1 - cos(pi * turns)` at `phase`.
     fn rise(phase: u32) -> f64 {
         1.0 - (PI * (f64::from(phase) * PER_TURN)).cos()
     }
@@ -187,7 +187,8 @@ struct DelayLine {
 }
 
 impl DelayLine {
-    /// Makes a line that reads delays up to `max_delay_ms` at `rate`.
+    /// Makes a line that reads delays up to `max_delay_ms` at `rate`, in any
+    /// of the last [`FRAMES`] frames.
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -196,7 +197,7 @@ impl DelayLine {
     fn new(max_delay_ms: f32, rate: SampleRate) -> Self {
         let max_delay = f64::from(max_delay_ms) * f64::from(rate.hz()) / 1_000.0;
         Self {
-            buffer: vec![0.0; (max_delay.ceil() as usize + 4).next_power_of_two()],
+            buffer: vec![0.0; (max_delay.ceil() as usize + 4 + FRAMES).next_power_of_two()],
             write: 0,
             max_delay,
         }
@@ -234,10 +235,44 @@ impl DelayLine {
         ((c3 * u + c2) * u + c1) * u + y0
     }
 
-    /// Writes one sample, flushed, and advances.
-    fn push(&mut self, sample: f32) {
-        self.buffer[self.write] = flush_subnormal(sample);
-        self.write = (self.write + 1) & (self.buffer.len() - 1);
+    /// Reads `out.len()` frames whose samples are the last pushes, frame `n`
+    /// at `delays[n]` frames back, with the clamp and the curve of
+    /// [`DelayLine::read`]. `error` is the largest error of a delay from its
+    /// LFO; `exact(n)` gives the delay of frame `n` without it.
+    fn read_written(
+        &self,
+        delays: &mut [f64],
+        error: f64,
+        exact: impl Fn(usize) -> f64,
+        out: &mut [f32],
+    ) {
+        let clamp = |delay: f64| delay.clamp(MIN_DELAY_FRAMES, self.max_delay);
+        for delay in &mut *delays {
+            *delay = clamp(*delay);
+        }
+        let origin = self.write.wrapping_sub(out.len());
+        if error == 0.0 {
+            block::read(&self.buffer, origin, delays, out);
+        } else {
+            // The delay rounds a few times on its way from the LFO.
+            let error = error + 4.0 * f64::EPSILON * self.max_delay;
+            block::read_within(
+                &self.buffer,
+                origin,
+                delays,
+                error,
+                |n| clamp(exact(n)),
+                out,
+            );
+        }
+    }
+
+    /// Writes the newest samples, flushed, in frame order.
+    fn push(&mut self, samples: &[f32]) {
+        for &sample in samples {
+            self.buffer[self.write] = flush_subnormal(sample);
+            self.write = (self.write + 1) & (self.buffer.len() - 1);
+        }
     }
 
     fn clear(&mut self) {
@@ -386,7 +421,7 @@ mod tests {
     fn cubic_read_is_exact_at_whole_delays_and_on_lines() {
         let mut line = DelayLine::new(1.0, SampleRate::Hz48000);
         for n in 0..40_u8 {
-            line.push(f32::from(n) * 0.25);
+            line.push(&[f32::from(n) * 0.25]);
         }
         // Age 1 holds the last push, 39 * 0.25.
         assert_eq!(line.read(2.0), 38.0 * 0.25);
