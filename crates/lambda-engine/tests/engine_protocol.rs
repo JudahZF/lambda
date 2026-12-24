@@ -1,6 +1,6 @@
 //! Reconnect at the protocol level: clients that see only CBOR messages keep
 //! an exact copy of the running show from a snapshot and deltas, and get it
-//! back after a reconnect (PC engine plan, section 06).
+//! back after a reconnect.
 //!
 //! - `since` in the same run replays exactly the missing deltas.
 //! - A gap in the bounded history, or a new run, gives a snapshot.

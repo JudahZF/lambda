@@ -158,10 +158,6 @@ pub struct Autosave {
 
 impl Autosave {
     /// Starts the storage thread for `store`.
-    ///
-    /// # Errors
-    ///
-    /// The OS did not make the thread.
     pub fn start(store: ShowStore) -> io::Result<Self> {
         let pending = Arc::new(Pending::default());
         let failures = Arc::new(AtomicU64::new(0));
@@ -397,9 +393,8 @@ mod tests {
         assert!(saved >= 6, "continuous sets must not starve autosave");
     }
 
-    /// Review finding 8: while storage is slow, a newer document replaces
-    /// the one that waits, so the writer never holds more than one besides
-    /// the one that it writes.
+    /// While storage is slow, a newer document replaces the one that waits, so
+    /// the writer never holds more than one besides the one that it writes.
     #[test]
     fn a_stalled_writer_holds_only_the_newest_document() {
         let mut autosave = detached();
@@ -415,8 +410,8 @@ mod tests {
         assert_eq!(take(&autosave), None, "one slot, not a queue");
     }
 
-    /// Review finding 1: a document that the engine cannot make is a
-    /// failure, and the file keeps the last good show.
+    /// A document that the engine cannot make is a failure, and the file keeps
+    /// the last good show.
     #[test]
     fn a_document_without_its_state_bytes_is_never_written() {
         let test = TestStore::new();

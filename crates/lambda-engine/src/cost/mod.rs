@@ -1,4 +1,4 @@
-//! The cost model, calibration and admission (owner: cost).
+//! The cost model, calibration and admission.
 //!
 //! - The compiler describes each task as a list of [`Op`]s ([`TaskCost`]),
 //!   from [`Layout::costs`](crate::plan::Layout::costs).
@@ -31,7 +31,8 @@ pub(crate) use admit::{Schedule, admit_layout};
 pub use calibrate::calibrate;
 pub use model::{CalibrationError, CostModel};
 
-/// The bus input profiles that the PC engine runs.
+/// The bus input profiles that the PC engine runs. Admission relies on
+/// every profile being here: a shorter list needs a check of the profile.
 pub const BUS_PROFILES: &[BusProfile] = BusProfile::ALL;
 
 /// The bus formats that the PC engine runs (capabilities key 41).
@@ -115,7 +116,6 @@ impl WideOp {
 /// `count` times one op.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpCount {
-    /// The op.
     pub op: Op,
     /// How many times the task runs it per block.
     pub count: u32,
@@ -146,15 +146,8 @@ impl BudgetPercent {
         }
     }
 
-    /// The percent.
     pub const fn get(self) -> u8 {
         self.0
-    }
-}
-
-impl Default for BudgetPercent {
-    fn default() -> Self {
-        Self::DEFAULT
     }
 }
 

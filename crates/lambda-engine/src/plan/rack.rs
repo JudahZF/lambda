@@ -253,8 +253,6 @@ pub(super) struct Rack {
     valid: u8,
     /// True if the reported latency is above the reserve.
     over_reserve: bool,
-    /// True if this block published a request.
-    published: bool,
     /// The last reported latency, in frames.
     latency: u32,
     reserve: u32,
@@ -348,7 +346,6 @@ impl Rack {
             gate: Gate::Waiting(None),
             valid: 0,
             over_reserve: false,
-            published: false,
             latency: 0,
             reserve,
             window,
@@ -413,17 +410,6 @@ impl Rack {
         }
     }
 
-    /// Wakes the workers if this block published. The strip task calls it
-    /// right after [`Rack::process`], on its own worker, so the wakes of
-    /// one layer do not wait for each other on one thread.
-    pub(super) fn wake(&self) {
-        if self.published
-            && let Some(lane) = &self.lane
-        {
-            lane.wake();
-        }
-    }
-
     /// Runs one block in place on `signal`: reads the last block's output,
     /// publishes this block's input, and writes wet audio or the fallback.
     /// `bypass` has bit `i` set if slot `i` is bypassed; `all_bypassed`
@@ -432,7 +418,6 @@ impl Rack {
     /// a switch of its slots: then it publishes nothing and plays dry.
     pub(super) fn process(&mut self, signal: &mut Planar, bypass: u8, all_bypassed: bool) -> bool {
         self.delay_dry(signal);
-        self.published = false;
         self.read();
         let slots = self.switch();
         if slots == Slots::Run {
@@ -581,7 +566,7 @@ impl Rack {
         };
         match lane.publish(signal, bypass) {
             Publish::Sent => {
-                self.published = true;
+                lane.wake();
                 self.gate = Gate::Open { pending: true };
                 let dry = bypass & self.on == self.on;
                 if self.worker_dry && !dry {

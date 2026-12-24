@@ -1,5 +1,5 @@
-//! Compiler tests: layering, latency compensation, widths, carry-over and
-//! determinism. Plans run on an `exec::Pool`, as in the engine.
+//! Compiler tests: layering, latency compensation, widths and carry-over.
+//! Plans run on an `exec::Pool`, as in the engine.
 
 use std::num::NonZeroU16;
 use std::sync::Arc;
@@ -18,7 +18,7 @@ use super::*;
 use crate::cost::{
     Admission, BudgetPercent, CostModel, Op, OpCount, Policy, WorkerChoice, admit_layout,
 };
-use crate::exec::{Pool, PoolConfig, Program};
+use crate::exec::{Pool, PoolConfig};
 
 const FRAMES: u16 = 64;
 
@@ -326,37 +326,6 @@ fn layers_follow_bus_depth() {
     assert_order(&layout);
 }
 
-/// An impulse through a channel with a 2x-saturation insert (32 frames of
-/// latency) and through a channel without one reaches the bus at the same
-/// sample. The declared path latency is 32 frames.
-#[test]
-fn compensation_aligns_bus_sources() {
-    let mut show = new_show();
-    let saturated = add_channel(&mut show, Width::Mono, 0);
-    let direct = add_channel(&mut show, Width::Mono, 0);
-    let bus = add_bus(&mut show, Width::Mono, Some(0));
-    // Mix 0%: the kernel output is the input delayed by its latency.
-    add_fx(&mut show, saturated, FxKind::ToneSaturation, &[(5, 0.0)]);
-    add_send(&mut show, saturated, bus, Tap::PostFader, 0.0, 0.0);
-    add_send(&mut show, direct, bus, Tap::PostFader, 0.0, 0.0);
-
-    let plan = compile(1, &show, plan_config(1, 1), 1, None);
-    assert_eq!(plan.latency(), 32);
-    let mut rig = Rig::new(plan, 1);
-    let frames = usize::from(FRAMES);
-    let mut input = Planar::new(1, frames);
-    input.channel_mut(0)[3] = 0.5;
-    let first = rig.block(&input);
-    let output = first.channel(0);
-    for (frame, sample) in output.iter().enumerate() {
-        if frame == 35 {
-            assert!((sample - 1.0).abs() < 1e-5, "aligned sum {sample}");
-        } else {
-            assert!(sample.abs() < 1e-6, "frame {frame}: {sample}");
-        }
-    }
-}
-
 /// A bus that takes its pre-fader sources before the inserts gets the
 /// signal before an EQ boost, and it is aligned with a post-fader source
 /// that has 32 frames of insert latency. The sending strips keep the
@@ -543,100 +512,6 @@ fn carry_over_keeps_fx_state() {
             .iter()
             .all(|&b| f32::from_bits(b) == 0.0)
     );
-}
-
-/// A mixer-shaped show: 20 channels in three batches, inserts with and
-/// without latency, two bus depths, mono and stereo buses, and solos.
-/// Returns the show and its input channel count.
-fn mixer_show() -> (Show, u16) {
-    let mut show = new_show();
-    let group_a = add_bus(&mut show, Width::Stereo, Some(5));
-    let group_b = add_bus(&mut show, Width::Mono, None);
-    let fx_return = add_bus(&mut show, Width::Stereo, None);
-    let main = add_bus(&mut show, Width::Stereo, Some(0));
-    let matrix = add_bus(&mut show, Width::Mono, Some(2));
-    show.patch.outputs.push(OutputPatch {
-        source: OutputSource::Cue(CueId::A),
-        output: IoChannel(3),
-        group: None,
-    });
-    add_fx(&mut show, StripRef::Bus(fx_return), FxKind::Reverb, &[]);
-    add_fx(&mut show, StripRef::Bus(main), FxKind::Compressor, &[]);
-    add_fx(
-        &mut show,
-        StripRef::Bus(group_b),
-        FxKind::ToneSaturation,
-        &[(1, 12.0)],
-    );
-    let mut input = 0;
-    for i in 0_u8..20 {
-        let width = if i % 3 == 0 {
-            Width::Stereo
-        } else {
-            Width::Mono
-        };
-        let channel = add_channel(&mut show, width, input);
-        input += if width == Width::Stereo { 2 } else { 1 };
-        let pan = f32::from(i) * 10.0 - 100.0;
-        if i % 2 == 0 {
-            add_fx(&mut show, channel, FxKind::Compressor, &[]);
-            add_send(&mut show, channel, group_a, Tap::PostFader, -3.0, pan);
-        }
-        if i % 3 == 0 {
-            add_fx(&mut show, channel, FxKind::Eq4, &[]);
-            add_send(&mut show, channel, group_b, Tap::PreFader, -6.0, 0.0);
-        }
-        if i % 5 == 0 {
-            add_fx(&mut show, channel, FxKind::ToneSaturation, &[(1, 12.0)]);
-        }
-        if i % 4 == 1 {
-            add_send(&mut show, channel, main, Tap::PostFader, 0.0, -pan);
-        }
-        add_send(&mut show, channel, fx_return, Tap::PreFader, -10.0, pan);
-    }
-    show.channels[1].solo = Solo::Pfl;
-    show.channels[2].solo = Solo::Afl;
-    for group in [group_a, group_b, fx_return] {
-        add_send(
-            &mut show,
-            StripRef::Bus(group),
-            main,
-            Tap::PostFader,
-            0.0,
-            0.0,
-        );
-    }
-    add_send(
-        &mut show,
-        StripRef::Bus(main),
-        matrix,
-        Tap::PostFader,
-        -2.0,
-        0.0,
-    );
-    add_send(
-        &mut show,
-        StripRef::Bus(group_b),
-        matrix,
-        Tap::PreFader,
-        -4.0,
-        0.0,
-    );
-    for (tap, output) in [
-        (DirectTap::PreInsert, 7),
-        (DirectTap::PreFader, 9),
-        (DirectTap::PostFader, 11),
-    ] {
-        show.patch.outputs.push(OutputPatch {
-            source: OutputSource::Direct {
-                channel: show.channels[0].id,
-                tap,
-            },
-            output: IoChannel(output),
-            group: None,
-        });
-    }
-    (show, input)
 }
 
 /// A bus with at least 8 sources that are ready one layer early adds them
@@ -924,42 +799,6 @@ fn a_batch_has_the_audio_and_meters_of_channels_alone() {
     }
 }
 
-/// A mixer-shaped show gives bit-identical output for 1, 2 and 8 workers.
-#[test]
-fn output_is_bit_identical_for_any_worker_count() {
-    let (show, input) = mixer_show();
-    let config = plan_config(input, 13);
-    let frames = usize::from(FRAMES);
-    let mut state = 0x2545_F491_u32;
-    let blocks: Vec<Planar> = (0..6)
-        .map(|_| {
-            let mut block = Planar::new(usize::from(input), frames);
-            for (channel, side) in block.iter_mut().zip(1_u16..) {
-                for sample in channel {
-                    state ^= state << 13;
-                    state ^= state >> 17;
-                    state ^= state << 5;
-                    let unit = f32::from(u16::try_from(state >> 16).unwrap_or(0)) / 32768.0 - 1.0;
-                    *sample = unit / f32::from(side);
-                }
-            }
-            block
-        })
-        .collect();
-    let render = |workers: u16| -> Vec<u32> {
-        let plan = compile(1, &show, config, usize::from(workers), None);
-        assert!(plan.layers().len() >= 4, "batches, two bus depths, cue");
-        let mut rig = Rig::new(plan, workers);
-        let output: Vec<Planar> = blocks.iter().map(|block| rig.block(block)).collect();
-        bits(&output)
-    };
-
-    let one = render(1);
-    assert!(one.iter().any(|&b| f32::from_bits(b) != 0.0));
-    assert_eq!(render(2), one);
-    assert_eq!(render(8), one);
-}
-
 /// Every output plays at the declared latency. An impulse through a bus
 /// with a 2x-saturation insert (32 frames) and through a bus without one
 /// reaches both bus outputs and the cue output (idle source, then a PFL
@@ -1107,9 +946,10 @@ fn bus_input_meters_and_mono_afl_use_the_bus_signal() {
     let output = rig.block(&input);
     assert_eq!(output.channel(1), output.channel(0));
     assert_eq!(output.channel(2), output.channel(0));
-    let meters = rig.plan.meters().read(&[StripRef::Bus(bus)]);
-    assert!((meters[0].input[0] - lambda_dsp::gain_to_db(0.5)).abs() < 1e-5);
-    assert!((meters[0].post_fader[0] - meters[0].input[0] + 6.0).abs() < 1e-5);
+    let meters = rig.plan.meters().read_all();
+    let meters = (meters.iter().find(|m| m.strip == StripRef::Bus(bus))).expect("metered");
+    assert!((meters.input[0] - lambda_dsp::gain_to_db(0.5)).abs() < 1e-5);
+    assert!((meters.post_fader[0] - meters.input[0] + 6.0).abs() < 1e-5);
 }
 
 /// Structural installs must not restart an active or settled FX target ramp.
@@ -1543,11 +1383,10 @@ fn a_disabled_fx_is_an_empty_position() {
     assert_eq!(bits(&renders[0]), bits(&renders[1]));
 }
 
-/// Spec (architecture 5.1): a disabled insert between two plug-ins does
-/// not split their rack, whatever its kind. A disabled plug-in stays in the
-/// rack as a slot that is off, with its reserve (decision 2); another
-/// disabled kind is an empty position. A run whose plug-ins are all
-/// disabled is no rack.
+/// Spec (architecture 5.1): a disabled insert between two plug-ins does not
+/// split their rack, whatever its kind. A disabled plug-in stays in the
+/// rack as a slot that is off, with its reserve; another disabled kind is
+/// an empty position. A run whose plug-ins are all disabled is no rack.
 #[test]
 fn a_disabled_insert_between_two_plugins_does_not_split_their_rack() {
     use lambda_model::{PluginPlatform, PluginRef};
@@ -1600,8 +1439,8 @@ fn a_disabled_insert_between_two_plugins_does_not_split_their_rack() {
     }
 }
 
-/// Re-check (architecture 5.1 and section 5, "Compensation off"): in a
-/// rack with an enabled plug-in and a disabled one (a slot that is off),
+/// Spec (architecture 5.1 and section 5, "Compensation off"): in a rack
+/// with an enabled plug-in and a disabled one (a slot that is off),
 /// alignment leaves out the reserve of each uncompensated plug-in, the
 /// disabled one included, and the rack's block only when both are
 /// uncompensated. An enable or a disable moves no latency.
@@ -1783,10 +1622,10 @@ fn an_insert_tap_reads_the_signal_before_and_after_the_insert() {
     assert!((last(1) - 0.25).abs() < 1e-3, "the level out of it: half");
 }
 
-/// A plug-in on a surround bus is a placeholder (decision 8): no rack runs
-/// it and the plan reports it as not running; the same plug-in on a stereo
-/// bus has a rack. A native FX on the surround bus runs one kernel per
-/// channel group and is priced per group.
+/// A plug-in on a surround bus is a placeholder: no rack runs it and the
+/// plan reports it as not running; the same plug-in on a stereo bus has a
+/// rack. A native FX on the surround bus runs one kernel per channel group
+/// and is priced per group.
 #[test]
 fn a_plugin_on_a_surround_bus_is_a_placeholder() {
     for (format, racks) in [

@@ -17,9 +17,7 @@ use super::Planar;
 /// The signals that a bus sums.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Reads {
-    /// The generator.
     pub(super) generator: bool,
-    /// Talkback.
     pub(super) talkback: bool,
 }
 

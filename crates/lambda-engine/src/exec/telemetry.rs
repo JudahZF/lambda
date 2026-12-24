@@ -10,7 +10,6 @@ use super::CachePadded;
 #[derive(Debug)]
 pub struct Telemetry {
     blocks: AtomicU64,
-    last_block_ns: AtomicU64,
     peak_block_ns: AtomicU64,
     /// The times of each worker, each on its own cache lines: every worker
     /// writes its entry at the end of each block. Index 0 is the lead.
@@ -26,15 +25,12 @@ struct WorkerTimes {
     peak_busy_ns: AtomicU64,
 }
 
-/// One read of [`Telemetry`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TelemetryReading {
     /// Blocks run since the pool started.
     pub blocks: u64,
-    /// The time of the last block, from its start to the end of its last
-    /// layer.
-    pub last_block: Duration,
-    /// The longest block time since the previous read.
+    /// The longest block time, from its start to the end of its last layer,
+    /// since the previous read.
     pub peak_block: Duration,
     /// Total time that each worker spent in tasks since the pool started.
     /// Index 0 is the lead.
@@ -47,7 +43,6 @@ impl Telemetry {
     pub(super) fn new(workers: usize) -> Self {
         Self {
             blocks: AtomicU64::new(0),
-            last_block_ns: AtomicU64::new(0),
             peak_block_ns: AtomicU64::new(0),
             workers: (0..workers).map(|_| CachePadded::default()).collect(),
         }
@@ -65,7 +60,6 @@ impl Telemetry {
     /// Records the time of one block. Only the lead calls it.
     pub(super) fn end_block(&self, time: Duration) {
         let ns = nanos(time);
-        self.last_block_ns.store(ns, Relaxed);
         self.peak_block_ns.fetch_max(ns, Relaxed);
         self.blocks.fetch_add(1, Relaxed);
     }
@@ -75,7 +69,6 @@ impl Telemetry {
     pub fn read(&self) -> TelemetryReading {
         TelemetryReading {
             blocks: self.blocks.load(Relaxed),
-            last_block: Duration::from_nanos(self.last_block_ns.load(Relaxed)),
             peak_block: Duration::from_nanos(self.peak_block_ns.swap(0, Relaxed)),
             peak_busy: (self.workers.iter())
                 .map(|times| Duration::from_nanos(times.peak_busy_ns.swap(0, Relaxed)))

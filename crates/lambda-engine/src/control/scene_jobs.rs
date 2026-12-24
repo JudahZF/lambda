@@ -169,16 +169,16 @@ impl EngineControl {
     }
 
     /// Takes the result of a capture that ended on the storage thread and
-    /// answers its request. False if `ticket` is not a capture's.
+    /// answers its request.
     pub(super) fn finish_capture(
         &mut self,
         ticket: Ticket,
         result: JobResult,
         now: Instant,
         out: &mut Vec<Outgoing>,
-    ) -> bool {
+    ) {
         let Some(wait) = self.captures.remove(&ticket) else {
-            return false;
+            return;
         };
         let answer = match result {
             _ if self.following => Response::Failed(Failure::NotInControl),
@@ -196,7 +196,6 @@ impl EngineControl {
                 message: EngineMessage::Response(id, Box::new(answer)),
             });
         }
-        true
     }
 
     /// Commits the new `heads` of a capture into `scenes` as one change,
@@ -409,10 +408,10 @@ mod tests {
         (engine.control).handle(Origin::Local, request, Instant::now(), &mut Vec::new())
     }
 
-    /// Finding B2: with a cue list active, Go follows its cues (a scene
-    /// in it twice is recalled twice, in list order), Next moves along it,
-    /// and past its last cue there is no next; with no active list, Go
-    /// follows scene numbers again, from the last recalled scene.
+    /// With a cue list active, Go follows its cues (a scene in it twice is
+    /// recalled twice, in list order), Next moves along it, and past its last
+    /// cue there is no next; with no active list, Go follows scene numbers
+    /// again, from the last recalled scene.
     #[test]
     fn go_follows_the_active_cue_list_and_falls_back_to_numbers() {
         let mut show = scenes_show(4);
@@ -473,9 +472,8 @@ mod tests {
         assert_eq!(engine.control.show().pointers.next, Some(four));
     }
 
-    /// Finding B2: a scene's action runs once, in the recall's change;
-    /// Undo takes back the recall's values but neither runs the action
-    /// again nor takes it back.
+    /// A scene's action runs once, in the recall's change; Undo takes back the
+    /// recall's values but neither runs the action again nor takes it back.
     #[test]
     fn an_action_fires_once_on_recall_and_not_on_undo() {
         let mut show = scenes_show(1);
@@ -515,16 +513,16 @@ mod tests {
             ParamValue::Switch(true),
             "the action stays"
         );
-        // Finding R4: a second recall sets the same state again.
+        // A second recall sets the same state again.
         scene(&mut engine, SceneRequest::Recall(id));
         let show = engine.control.show();
         assert_eq!(show.param(&mute).unwrap().0, ParamValue::Switch(true));
     }
 
-    /// Finding R6: with a list that holds a scene twice, a Go that names
-    /// the first of its cues fails once another surface moved on to the
-    /// second; a Go that names the scene fails while a list is active; a
-    /// Go that names the next cue, and a Go with no guard, recall.
+    /// With a list that holds a scene twice, a Go that names the first of its
+    /// cues fails once another surface moved on to the second; a Go that names
+    /// the scene fails while a list is active; a Go that names the next cue,
+    /// and a Go with no guard, recall.
     #[test]
     fn a_stale_go_for_a_scene_that_a_list_holds_twice_recalls_nothing() {
         let mut show = scenes_show(2);
@@ -581,10 +579,9 @@ mod tests {
         assert_eq!(engine.control.show().pointers.cue, Some(ids[1]));
     }
 
-    /// Finding S2: a guarded Go names the cue's scene too. When the cue
-    /// now names another scene (a list edit after the operator saw it), the
-    /// Go that the operator saw is refused; the Go that names the new scene
-    /// recalls it.
+    /// A guarded Go names the cue's scene too. When the cue now names another
+    /// scene (a list edit after the operator saw it), the Go that the operator
+    /// saw is refused; the Go that names the new scene recalls it.
     #[test]
     fn a_retargeted_cue_refuses_a_stale_go() {
         let mut show = scenes_show(2);
@@ -623,11 +620,10 @@ mod tests {
         assert_eq!(engine.control.show().pointers.last, Some(two));
     }
 
-    /// Finding S3: a scene's MIDI and OSC messages go to the host once,
-    /// after its recall, and not after an Undo or on an engine that follows.
-    /// Review finding X1: an OSC message carries its target's address from
-    /// the commit, so an edit of the target before the host sends it does
-    /// not redirect it.
+    /// A scene's MIDI and OSC messages go to the host once, after its recall,
+    /// and not after an Undo or on an engine that follows. An OSC message
+    /// carries its target's address from the commit, so an edit of the target
+    /// before the host sends it does not redirect it.
     #[test]
     fn scene_sends_go_once_on_recall_and_not_on_undo_or_a_follower() {
         use lambda_model::{MidiChannel, MidiSend, OscTarget, SceneSend, U7};
@@ -692,9 +688,9 @@ mod tests {
         assert_eq!(follower.control.take_scene_sends(), [], "not on a follower");
     }
 
-    /// Finding B2: an update of 300 scenes runs on the storage thread. The
-    /// request has no answer at once; a later tick commits every new head
-    /// in one revision and answers. Each scene keeps every other value.
+    /// An update of 300 scenes runs on the storage thread. The request has no
+    /// answer at once; a later tick commits every new head in one revision and
+    /// answers. Each scene keeps every other value.
     #[test]
     fn an_update_across_scenes_runs_on_the_storage_thread() {
         let test = TestStore::new();

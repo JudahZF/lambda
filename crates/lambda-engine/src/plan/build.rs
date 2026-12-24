@@ -15,8 +15,8 @@ use lambda_dsp::base::{
 use lambda_dsp::fx::batch::{LANES, process_batch};
 use lambda_dsp::{BusFormat, FxLatency, MAX_BUS_CHANNELS, MAX_METERS, SampleRate, Width};
 use lambda_model::{
-    AutomixGroupParam, AutomixMemberParam, BusId, BusSend, CueId, DirectTap, FxId, FxInstance,
-    ParamRef, ParamValue, Show, Solo, SourceSide, StripRef, Tap,
+    AutomixGroupParam, AutomixMemberParam, BusId, BusSend, CueId, DirectTap, FxId, ParamRef,
+    ParamValue, Show, Solo, SourceSide, StripRef, Tap,
 };
 use lambda_protocol::{GroupLatency, KeyLag, MeterTap, RackReport, SpectrumTap};
 use rtrb::Producer;
@@ -811,19 +811,11 @@ impl Plan {
         let starts_dry = handover.starts_dry(&layout, &carry);
         let fx = (layout.fx.iter().zip(starts_dry))
             .map(|(plan, dry)| {
-                let insert = if plan.active {
-                    match show.fx(plan.id) {
-                        Ok(instance) => Insert::new(rate, frames, instance, plan.format, dry),
-                        Err(_) => Insert::new(
-                            rate,
-                            frames,
-                            &FxInstance::new(plan.id, plan.kind, plan.width),
-                            plan.format,
-                            dry,
-                        ),
+                let insert = match show.fx(plan.id) {
+                    Ok(instance) if plan.active => {
+                        Insert::new(rate, frames, instance, plan.format, dry)
                     }
-                } else {
-                    Insert::placeholder(rate)
+                    _ => Insert::placeholder(rate),
                 };
                 AtomicRefCell::new(insert)
             })
@@ -878,7 +870,6 @@ impl Plan {
         }
     }
 
-    /// The ID.
     pub fn id(&self) -> PlanId {
         self.id
     }
@@ -2067,9 +2058,7 @@ impl Plan {
             }
         }
         let mut cell = self.racks[rack].borrow_mut();
-        let held = cell.process(signal, bypass, all);
-        cell.wake();
-        held
+        cell.process(signal, bypass, all)
     }
 
     /// A cue bus: the idle source through its gate, and the sum of the
@@ -2516,7 +2505,6 @@ fn meter_cells(layout: &Layout) -> Meters {
             let fx = layout.fx[strip.inserts.clone()].iter().map(|fx| MeteredFx {
                 id: fx.id,
                 kind: fx.kind,
-                channels: strip.format.channels(),
                 kernel: fx.active && fx.kind.has_kernel(),
             });
             (

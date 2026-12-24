@@ -3,21 +3,9 @@
 //! transactions and parameter sets.
 //!
 //! - Real-time rules (architecture section 4): the I/O side, the lead and
-//!   every pool helper run under `assert_no_alloc`. The show also uses
-//!   every strip input and send rule, a DCA group, a mute group and the
-//!   monitor section of the cue bus, the signal generator and talkback,
-//!   and moves them during audio (a member edit and a generator
-//!   destination edit too). An allocation or a free
-//!   there aborts the test binary. Each added channel runs with the FX
-//!   detail meters of its inserts, the output meters and an analyser tap
-//!   on, through every plan swap. Each added channel is a metered tap too
-//!   (loudness, with its stereo copy), with a goniometer, as the main bus
-//!   is for the whole test. Each added channel also changes to
-//!   stereo, so a width change swaps the plan too. Its compressor keys
-//!   from another channel and its gate from its own pre-insert tap, with
-//!   key listen on the compressor: a plan swap that adds side-chain keys
-//!   and a later channel layer. Its removal fades its sends, its direct
-//!   output and the key listen out before the plan without them installs.
+//!   every pool helper run under `assert_no_alloc`, so an allocation or a
+//!   free there aborts the test binary. `Fixture` and `Driver` say what
+//!   moves meanwhile.
 //! - One block of latency (section 5): the simulated device waits for the
 //!   lead after each block, so no block is late. A unity-gain path (input 0
 //!   to the main bus to output 0) must then play every input block exactly
@@ -876,6 +864,8 @@ fn live_engine_takes_transactions_and_sets_during_audio_without_allocation_or_gl
         }
         driver.commit_sets(vec![set(fx_fader, ParamValue::Number(0.0), 20)]);
         driver.run_blocks(10);
+        // The sends, the direct output and the key listen fade out before the
+        // plan without them installs.
         driver.accept(vec![Edit::RemoveChannel(id)]);
         driver.run_blocks(10);
     }

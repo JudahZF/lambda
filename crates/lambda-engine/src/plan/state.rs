@@ -1650,7 +1650,6 @@ fn set_value(panner: &mut SurroundPan, param: ChannelParam, value: f32) {
     }
 }
 
-/// Sets the value of `param` from `position` on `panner`.
 fn set_position(panner: &mut SurroundPan, param: ChannelParam, position: Position) {
     let value = match param {
         ChannelParam::Azimuth => position.azimuth,

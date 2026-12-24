@@ -34,10 +34,6 @@ struct Tasks {
 /// A batch is a larger task, so with more than one worker a layer can take
 /// longer while everything moves. The batches stay only if the show with
 /// them fits the same budget at the same worker count; else smaller ones may.
-///
-/// # Errors
-///
-/// As [`admit_layout`].
 pub(crate) fn admit_batched(
     show: &Show,
     layout: &mut Layout,

@@ -221,8 +221,8 @@ pub(crate) struct RackPlan {
     pub(crate) off: Vec<bool>,
     /// The platform of each plug-in, in insert order.
     pub(crate) platforms: Vec<PluginPlatform>,
-    /// The sum of the plug-ins' latency reserves, in frames, the disabled
-    /// ones included (faults and console features plan, decision 2).
+    /// The sum of the plug-ins' latency reserves, in frames, the disabled ones
+    /// included (architecture section 5.1).
     pub(crate) reserve: u32,
     /// The layer of the strip's task.
     pub(crate) layer: usize,
@@ -315,7 +315,6 @@ pub(super) struct GroupPlan {
 /// One output patch entry, clipped to the I/O outputs.
 #[derive(Debug)]
 pub(super) struct OutputPlan {
-    /// The signal of this output.
     pub(super) source: OutputSignal,
     /// The stable source identity for state carry-over.
     pub(super) origin: OutputSource,
@@ -490,10 +489,17 @@ impl Layout {
                 }
             }
         }
-        let mut depth = vec![0; views.len()];
+        let mut visited = vec![false; views.len()];
         let mut arrival = vec![0; views.len()];
         for bus in channels..views.len() {
-            visit(bus, &taps, channels, &mut strips, &mut depth, &mut arrival);
+            visit(
+                bus,
+                &taps,
+                channels,
+                &mut strips,
+                &mut visited,
+                &mut arrival,
+            );
         }
         let keys = key_plans(show, config, &index, &mut strips, &mut fx, &racks);
         let mut level = levels(channels, &feeds, &keys, &automix);
@@ -695,8 +701,7 @@ impl Layout {
 /// enabled; empty positions (also those of disabled instances) do not split
 /// a run, a placeholder does. It has one block of latency plus the reserve
 /// of every plug-in of the run, the disabled ones included, so a disable or
-/// an enable in a running rack moves no latency (the faults and console
-/// features plan, decision 2).
+/// an enable in a running rack moves no latency (architecture section 5.1).
 ///
 /// The aligned latency of a strip leaves out the latency of each
 /// uncompensated instance; in a rack, the reserve of each uncompensated
@@ -727,8 +732,8 @@ fn strip_plans(
         let mut excluded = 0_u32;
         let mut run = Run::default();
         for instance in (view.inserts().iter().flatten()).filter_map(|id| show.fx(*id).ok()) {
-            // A plug-in on a surround bus is a placeholder: the worker ABI
-            // has two channels (decision 8).
+            // A plug-in on a surround bus is a placeholder: the worker ABI has two
+            // channels.
             let active = match instance.plugin.as_deref() {
                 Some(data) => {
                     supported.runs_plugins(data.plugin.platform) && !view.format().is_surround()
@@ -868,9 +873,9 @@ pub(super) const fn side_index(side: SourceSide) -> usize {
     }
 }
 
-/// Sets the depth and arrival latency of `bus`, after every bus that feeds
-/// it, and adds the arrival latency to the bus's own latency. Depth 1 is a
-/// bus fed by channels only, or by nothing. `feeds` holds the sources of
+/// Sets the arrival latency of `bus`, after every bus that feeds it, and
+/// adds the arrival latency to the bus's own latency. `feeds` holds the
+/// sources of
 /// each bus, with true for a source that the bus takes before the sending
 /// strip's inserts: its latency is that of the strip's pre-insert tap.
 ///
@@ -885,21 +890,18 @@ fn visit(
     feeds: &[Vec<(usize, bool)>],
     channels: usize,
     strips: &mut [StripPlan],
-    depth: &mut [usize],
+    visited: &mut [bool],
     arrival: &mut [u32],
 ) {
-    if depth[bus] != 0 {
+    // Marked before the search: an invalid show can have a cycle.
+    if std::mem::replace(&mut visited[bus], true) {
         return;
     }
-    // Provisional: stops the search if an invalid show has a cycle.
-    depth[bus] = 1;
-    let mut level = 1;
     let mut latest = 0;
     let mut late = 0;
     for &(from, before_inserts) in &feeds[bus] {
         if from >= channels {
-            visit(from, feeds, channels, strips, depth, arrival);
-            level = level.max(depth[from] + 1);
+            visit(from, feeds, channels, strips, visited, arrival);
         }
         let strip = &strips[from];
         let (aligned, heard) = if before_inserts {
@@ -910,7 +912,6 @@ fn visit(
         latest = latest.max(aligned);
         late = late.max(heard.saturating_sub(aligned));
     }
-    depth[bus] = level;
     arrival[bus] = latest;
     strips[bus].latency += latest + late;
     strips[bus].aligned += latest;

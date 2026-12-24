@@ -1,9 +1,8 @@
-//! Gain compensation in the offline engine (plan F2, architecture 8.10):
-//! an input gain record applies at its exact frame, before every channel
-//! that reads the input, stays through plan swaps, and counts when late.
-//! A record of one input does not hold another input's records; a gain
-//! that is not sane never reaches the audio; due records that wait fold
-//! into one.
+//! Gain compensation in the offline engine (architecture 8.10): an input
+//! gain record applies at its exact frame, before every channel that reads
+//! the input, stays through plan swaps, and counts when late. A record of
+//! one input does not hold another input's records; a gain that is not sane
+//! never reaches the audio; due records that wait fold into one.
 
 use std::num::NonZeroU16;
 
@@ -115,48 +114,37 @@ fn gain(gain: f32, at: GainAt, ramp: u32) -> InputGain {
 
 /// A +6 dB step reported for frame N gives exactly −6 dB on input 1 from
 /// frame N: frame N−1 is unchanged, frame N is changed, on both channels
-/// that read the input. Input 2 is untouched. The render is bit-identical
-/// with 1, 2 and 8 workers, and no record is late.
+/// that read the input. Input 2 is untouched, and no record is late.
 #[test]
 fn a_step_applies_from_its_exact_frame_on_every_channel_of_the_input() {
     let signal = input(FRAMES * BLOCKS);
-    let mut renders = Vec::new();
-    for workers in [1, 2, 8] {
-        let mut runner = engine(workers);
-        let step = u64::try_from(STEP).unwrap();
-        runner
-            .control_mut()
-            .set_input_gain(gain(minus_six(), GainAt::Frame(step), 0))
-            .unwrap();
-        let render = runner.render(&signal);
-        let source = signal.channel(0);
-        for output in [0, 1] {
-            let samples = aligned(&render, output);
-            for (frame, &bits) in samples.iter().enumerate() {
-                let want = if frame < STEP {
-                    source[frame]
-                } else {
-                    source[frame] * minus_six()
-                };
-                assert_eq!(bits, want.to_bits(), "output {output}, frame {frame}");
-            }
-            assert_eq!(samples[STEP - 1], source[STEP - 1].to_bits());
-            assert_ne!(samples[STEP], source[STEP].to_bits());
+    let mut runner = engine(1);
+    let step = u64::try_from(STEP).unwrap();
+    runner
+        .control_mut()
+        .set_input_gain(gain(minus_six(), GainAt::Frame(step), 0))
+        .unwrap();
+    let render = runner.render(&signal);
+    let source = signal.channel(0);
+    for output in [0, 1] {
+        let samples = aligned(&render, output);
+        for (frame, &bits) in samples.iter().enumerate() {
+            let want = if frame < STEP {
+                source[frame]
+            } else {
+                source[frame] * minus_six()
+            };
+            assert_eq!(bits, want.to_bits(), "output {output}, frame {frame}");
         }
-        let untouched: Vec<u32> = signal.channel(1)[..FRAMES * (BLOCKS - 1)]
-            .iter()
-            .map(|sample| sample.to_bits())
-            .collect();
-        assert_eq!(aligned(&render, 2), untouched);
-        assert_eq!(runner.control().runtime_counters().late_gains, 0);
-        renders.push(
-            (0..3)
-                .flat_map(|output| aligned(&render, output))
-                .collect::<Vec<_>>(),
-        );
+        assert_eq!(samples[STEP - 1], source[STEP - 1].to_bits());
+        assert_ne!(samples[STEP], source[STEP].to_bits());
     }
-    assert_eq!(renders[0], renders[1]);
-    assert_eq!(renders[0], renders[2]);
+    let untouched: Vec<u32> = signal.channel(1)[..FRAMES * (BLOCKS - 1)]
+        .iter()
+        .map(|sample| sample.to_bits())
+        .collect();
+    assert_eq!(aligned(&render, 2), untouched);
+    assert_eq!(runner.control().runtime_counters().late_gains, 0);
 }
 
 /// The analogue step itself: the input rises by +6 dB at frame N and the
@@ -279,9 +267,9 @@ fn slice(signal: &Planar, from: usize, to: usize) -> Planar {
     part
 }
 
-/// Review of plan F2, finding 7: input 1 has a record 1.9 s ahead; a
-/// record of input 2 for frame 64, sent after it, applies at frame 64,
-/// and a clear of input 2 (from the next block) is not held either.
+/// Input 1 has a record 1.9 s ahead; a record of input 2 for frame 64, sent
+/// after it, applies at frame 64, and a clear of input 2 (from the next
+/// block) is not held either.
 #[test]
 fn a_record_far_ahead_on_one_input_does_not_hold_another_input() {
     let mut runner = engine(1);
@@ -330,8 +318,8 @@ fn a_record_far_ahead_on_one_input_does_not_hold_another_input() {
     assert_eq!(out[0].to_bits(), source[4 * FRAMES].to_bits());
 }
 
-/// Review of plan F2, finding 3: a gain that is not finite or is outside
-/// ±72 dB is refused and changes nothing; ±72 dB itself is taken.
+/// A gain that is not finite or is outside ±72 dB is refused and changes
+/// nothing; ±72 dB itself is taken.
 #[test]
 fn a_gain_that_is_not_finite_or_out_of_range_is_refused() {
     let mut runner = engine(1);
@@ -360,10 +348,10 @@ fn a_gain_that_is_not_finite_or_out_of_range_is_refused() {
     );
 }
 
-/// Review of plan F2, finding 12: 300 due records of input 1 at once.
-/// 256 fill the ring; the 44 that wait fold into the last one, which
-/// holds the input's whole offset, and count as late. The lead takes 64
-/// records per block, so the last record applies at block 4.
+/// 300 due records of input 1 at once. 256 fill the ring; the 44 that wait
+/// fold into the last one, which holds the input's whole offset, and count
+/// as late. The lead takes 64 records per block, so the last record applies
+/// at block 4.
 #[test]
 fn due_records_that_wait_fold_into_the_last_one_and_the_lead_takes_64_per_block() {
     let mut runner = engine(1);

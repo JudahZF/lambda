@@ -25,7 +25,6 @@ pub(super) struct AutomixPlan {
     /// The alignment pad of each member, in frames: the longest real
     /// insert latency of the members less the member's own.
     pub(super) pads: Vec<u32>,
-    /// The mode.
     pub(super) mode: Mode,
     /// True if the gain comes before the pre-fader tap ("Automix the
     /// monitor sends too"); false, after it.

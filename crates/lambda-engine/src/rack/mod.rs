@@ -138,13 +138,12 @@ pub enum Switch {
 ///
 /// Every method is real-time: no allocation, no lock, no blocking call
 /// (architecture section 4). The engine never calls two methods of one lane
-/// at the same time: `read`, `publish` and `fresh_worker` run in the strip
-/// task, and `wake` runs after the strip's layer ends.
+/// at the same time: `read`, `publish`, `wake` and `fresh_worker` run in the
+/// strip task.
 ///
 /// # For the host
 ///
-/// Implement it with the Superposition per-lane crate (product plan
-/// section 04):
+/// Implement it with the Superposition per-lane crate:
 ///
 /// - [`RackLane::publish`] is the lane's non-blocking publish: copy `input`
 ///   into the request slot of the live bank, set the host read deadline
@@ -398,7 +397,6 @@ pub struct PluginCost {
     pub vm: bool,
     /// The block size.
     pub block: BlockFrames,
-    /// The rate.
     pub rate: SampleRate,
     /// The 99th percentile of the worker's time for one block.
     pub time: Duration,

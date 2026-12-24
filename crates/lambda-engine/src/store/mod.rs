@@ -1,5 +1,5 @@
 //! The show store: the running show, autosave, the show library and the
-//! user presets (owner: store-offline).
+//! user presets.
 //!
 //! Layout of the store directory:
 //!

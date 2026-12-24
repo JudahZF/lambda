@@ -102,9 +102,8 @@ impl Analyser {
     }
 
     /// Gives a slot to each tap of `wanted`, in order, while slots are
-    /// free. A tap that keeps its slot keeps its history. Returns the taps
-    /// that get no slot.
-    pub(super) fn assign(&mut self, wanted: &[SpectrumTap]) -> Vec<SpectrumTap> {
+    /// free. A tap that keeps its slot keeps its history.
+    pub(super) fn assign(&mut self, wanted: &[SpectrumTap]) {
         for slot in &mut self.slots {
             if slot
                 .as_ref()
@@ -114,24 +113,19 @@ impl Analyser {
             }
         }
         let length = self.window.len();
-        let mut refused = Vec::new();
         for &tap in wanted {
             if self.slot(tap).is_some() {
                 continue;
             }
-            match self.slots.iter_mut().find(|slot| slot.is_none()) {
-                Some(free) => {
-                    *free = Some(Slot {
-                        tap,
-                        history: vec![0.0; length],
-                        write: 0,
-                        fresh: true,
-                    });
-                }
-                None => refused.push(tap),
+            if let Some(free) = self.slots.iter_mut().find(|slot| slot.is_none()) {
+                *free = Some(Slot {
+                    tap,
+                    history: vec![0.0; length],
+                    write: 0,
+                    fresh: true,
+                });
             }
         }
-        refused
     }
 
     /// The slot of `tap`, if it has one.
@@ -229,7 +223,7 @@ mod tests {
                 assert!(pair[0].end <= pair[1].start || pair[0] == pair[1]);
             }
             let tap = SpectrumTap::Cue;
-            assert!(analyser.assign(&[tap]).is_empty());
+            analyser.assign(&[tap]);
             let (mut producer, mut consumer) = RingBuffer::new(analyser.window() + 1);
             let hz = f64::from(rate.hz());
             let amplitude = 0.5_f64;
@@ -276,9 +270,10 @@ mod tests {
             SpectrumTap::Strip(strip, MeterTap::PostFader),
             SpectrumTap::Strip(StripRef::Channel(ChannelId::generate()), MeterTap::Input),
         ];
-        assert_eq!(analyser.assign(&taps), [taps[4]]);
+        analyser.assign(&taps);
+        assert_eq!(analyser.slot(taps[4]), None);
         assert_eq!(analyser.slot(taps[3]), Some(3));
-        assert_eq!(analyser.assign(&[taps[3], taps[4]]), []);
+        analyser.assign(&[taps[3], taps[4]]);
         assert_eq!(analyser.slot(taps[3]), Some(3), "a kept tap keeps its slot");
         assert_eq!(analyser.slot(taps[4]), Some(0));
         assert_eq!(analyser.tap(1), None);

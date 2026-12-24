@@ -1,5 +1,5 @@
 //! The real-time side: the I/O side, the lead loop, the rings between them
-//! and the control thread, plan install and return (owner: runtime).
+//! and the control thread, plan install and return.
 //!
 //! [`start`] makes three parts:
 //!
@@ -319,10 +319,6 @@ impl RuntimeLink {
 /// them, the host stops this runtime and starts a new one.
 ///
 /// Control thread; allocates.
-///
-/// # Errors
-///
-/// A pool helper did not start.
 pub fn start<H: WorkerHooks>(
     plan: Arc<Plan>,
     clock: IoChannels,

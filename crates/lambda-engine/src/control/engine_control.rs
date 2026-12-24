@@ -816,13 +816,10 @@ impl EngineControl {
     /// engine's store (the follower fetched it as it fetches a scene
     /// body), and when it came: it takes the place of this engine's own
     /// (section 8.8, "Recalls"). A whole show installs with it as one value
-    /// ([`EngineControl::install_show`]). Another change meets it before
-    /// it applies, so the change's gains meet its glides and holds and the
-    /// commit gives a new hold its basis as on the engine in control; a
-    /// refused change puts this engine's state back. After a commit, each
-    /// strip that held or glided before and does not now, or no longer
-    /// holds as it did, gets its acting values, and a change that cleared
-    /// the undo flag drops the undo record.
+    /// ([`EngineControl::install_show`]); another change goes through
+    /// `follow_with`, so its gains meet the state's glides and holds and the
+    /// commit gives a new hold its basis as on the engine in control. A
+    /// change that cleared the undo flag drops the undo record.
     pub fn follow(
         &mut self,
         change: Change,

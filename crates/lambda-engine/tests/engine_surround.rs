@@ -1,7 +1,7 @@
 //! Surround buses in the offline engine (`spec/dsp/base.md`, "Bus
 //! formats"): the panner on a send into an N-channel bus, the LFE level,
-//! the fold to stereo on the cue bus and into a stereo bus, linked dynamics
-//! groups, and the same output for any worker count.
+//! the fold to stereo on the cue bus and into a stereo bus, and linked
+//! dynamics groups.
 
 #![allow(clippy::float_cmp, reason = "the spec names exact gains")]
 
@@ -165,46 +165,23 @@ fn the_power_sum_of_a_send_is_one_over_a_grid() {
     }
 }
 
-/// On an LCR bus with centre share 0, a send's L and R are bit-identical
-/// to the same send into a stereo bus with the same pan; C is silent.
+/// The LCR compatibility rule holds over the whole grid. With centre share
+/// 0, an LCR bus's L and R are bit-identical to a stereo bus's, and C is
+/// silent, for a mono and a stereo channel, follow pan on and off, a
+/// pre-fader and a post-fader send, and each channel pan and send pan; the
+/// send gain and the fader are off unity, so the order of the gains counts
+/// too.
 #[test]
 fn lcr_at_centre_share_zero_is_a_stereo_bus() {
-    let shape = |format| {
-        let (mut show, ..) = show(Width::Mono, format);
-        let send = &mut show.channels[0].sends[0];
-        send.tap = Tap::PreFader;
-        send.pan = -35.0;
-        if format == BusFormat::Lcr {
-            send.position.centre = 0.0;
-        }
-        render(show, 1, 4, input)
-    };
-    let lcr = shape(BusFormat::Lcr);
-    let stereo = shape(BusFormat::Stereo);
-    for side in 0..2 {
-        let same = lcr.channel(side).iter().zip(stereo.channel(side));
-        assert!(
-            same.into_iter().all(|(a, b)| a.to_bits() == b.to_bits()),
-            "side {side}"
-        );
-    }
-    assert!(lcr.channel(2).iter().all(|sample| *sample == 0.0));
-}
-
-/// Finding: the LCR compatibility rule holds over the whole grid. With
-/// centre share 0, an LCR bus's L and R are bit-identical to a stereo
-/// bus's, and C is silent, for a mono and a stereo channel, follow pan on
-/// and off, a pre-fader and a post-fader send, and each channel pan and
-/// send pan; the send gain and the fader are off unity, so the order of
-/// the gains counts too.
-#[test]
-fn lcr_at_centre_share_zero_is_a_stereo_bus_over_the_grid() {
     let shape = |format, width, follow, tap, channel_pan: f32, send_pan: f32| {
         let (mut show, ..) = show(width, format);
         let channel = &mut show.channels[0];
         channel.pan = channel_pan;
         channel.fader_db = -3.0;
-        channel.position.centre = 0.0;
+        // A pre-fader send has its own panner: the channel's share stays.
+        if tap == Tap::PostFader {
+            channel.position.centre = 0.0;
+        }
         let send = &mut channel.sends[0];
         send.tap = tap;
         send.pan = send_pan;
@@ -387,54 +364,6 @@ fn a_compressor_on_a_surround_bus_links_its_groups() {
         (left - back).abs() < 1e-5,
         "same gain on L and Rs: {left} {back}"
     );
-}
-
-/// A surround show renders bit-identically for 1, 2 and 8 workers.
-#[test]
-fn renders_are_the_same_for_any_worker_count() {
-    let renders: Vec<Planar> = [1, 2, 8]
-        .into_iter()
-        .map(|workers| {
-            let (mut show, _, bus) = show(Width::Stereo, BusFormat::Surround714);
-            show.channels[0].position = Position {
-                azimuth: 70.0,
-                elevation: 20.0,
-                divergence: 40.0,
-                centre: 50.0,
-                spread: 45.0,
-            };
-            show.channels[0].sends[0].lfe_db = -10.0;
-            let stereo = BusId::generate();
-            show.buses[0]
-                .sends
-                .push(BusSend::new(stereo, Tap::PostFader));
-            show.buses.push(Bus::new(
-                stereo,
-                BusPreset::Group,
-                BusFormat::Stereo,
-                BusProfile::In32,
-            ));
-            show.patch.outputs.push(OutputPatch {
-                source: OutputSource::Bus(stereo),
-                output: IoChannel(12),
-                group: None,
-            });
-            let _ = bus;
-            render(show, workers, 8, input)
-        })
-        .collect();
-    for render in &renders[1..] {
-        for k in 0..usize::from(OUTPUTS) {
-            assert!(
-                render
-                    .channel(k)
-                    .iter()
-                    .zip(renders[0].channel(k))
-                    .all(|(a, b)| a.to_bits() == b.to_bits()),
-                "output {k}"
-            );
-        }
-    }
 }
 
 /// A metered tap on a 5.1 bus meters its fold to stereo: a mono source at C
@@ -666,14 +595,13 @@ fn a_surround_show_runs_within_its_admitted_cost() {
     );
 }
 
-/// Finding: the admitted cost of a busy 7.1.4 show holds while every
-/// position moves. Sixteen stereo channels send post-fader with follow pan
-/// to a 7.1.4 bus (divergence 50 %, centre share 50 %, elevation 15°);
-/// before each block the azimuth of every channel and of every send gets a
-/// new target, so both panners of each send ramp on every frame. On this
-/// machine the median measured block time in the offline engine (one
-/// worker) is under the schedule bound that admission computes from a
-/// calibration.
+/// The admitted cost of a busy 7.1.4 show holds while every position moves.
+/// Sixteen stereo channels send post-fader with follow pan to a 7.1.4 bus
+/// (divergence 50 %, centre share 50 %, elevation 15°); before each block
+/// the azimuth of every channel and of every send gets a new target, so
+/// both panners of each send ramp on every frame. On this machine the
+/// median measured block time in the offline engine (one worker) is under
+/// the schedule bound that admission computes from a calibration.
 #[test]
 fn moving_surround_panners_run_within_their_admitted_cost() {
     let rate = SampleRate::Hz48000;

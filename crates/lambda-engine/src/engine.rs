@@ -1,4 +1,4 @@
-//! Engine start: the top-level types that the host uses (owner: control).
+//! Engine start: the top-level types that the host uses.
 
 use std::sync::Arc;
 
@@ -34,12 +34,6 @@ pub struct FxKinds {
 }
 
 impl FxKinds {
-    /// No kernels enabled.
-    pub const NONE: Self = Self {
-        kinds: 0,
-        skipped: 0,
-        automix: false,
-    };
     /// Every kernel in the catalogue and the automix enabled.
     pub const ALL: Self = {
         let mut kinds = 0;
@@ -118,14 +112,6 @@ impl Default for FxKinds {
     }
 }
 
-impl FromIterator<FxKind> for FxKinds {
-    fn from_iter<T: IntoIterator<Item = FxKind>>(kinds: T) -> Self {
-        kinds
-            .into_iter()
-            .fold(Self::NONE, |set, kind| set.with(kind, true))
-    }
-}
-
 /// How to start an engine. The host fills it from the active backend and
 /// its settings.
 #[derive(Debug)]
@@ -197,10 +183,6 @@ pub enum StartError {
 /// To restore the show of the last run, load it with
 /// [`ShowStore::recover_running`].
 /// Use [`start_strict`] when silence is not an acceptable fallback.
-///
-/// # Errors
-///
-/// The show is not valid, or a pool helper did not start.
 pub fn start<H: WorkerHooks>(
     config: EngineConfig,
     show: Show,

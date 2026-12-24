@@ -159,8 +159,7 @@ fn start(show: Show, workers: u16, rules: RackRules) -> (Offline, FakeRacks) {
     (offline, fake)
 }
 
-/// Renders one block per entry of `inputs` (a value per input channel, or
-/// a function of the frame), and returns each output block, two channels.
+/// An offline engine, and the next frame that it renders.
 struct Rig {
     offline: Offline,
     frame: usize,
@@ -535,9 +534,6 @@ fn a_transaction_with_an_unqualified_rack_is_rejected() {
     assert!(all(&output[9][0], 1.0), "the running rack plays on");
 }
 
-/// Spec: an engine that does not run plug-ins keeps them as placeholders:
-/// settings kept, audio passed through bit-exactly, no latency. The Qubit
-/// role relies on this.
 /// Spec (model rule): on an engine whose host does not run Windows
 /// plug-ins (macOS), a Windows plug-in is a placeholder. The show is not
 /// refused although Windows racks are not qualified; the plug-in makes no
@@ -581,6 +577,8 @@ fn plugins_of_a_platform_that_does_not_run_are_placeholders() {
     assert_eq!((data.reserve, data.values.0[&FAKE_GAIN]), (64, 0.1));
 }
 
+/// Spec: an engine that does not run plug-ins keeps them as placeholders:
+/// settings kept, audio passed through bit-exactly, no latency.
 #[test]
 fn without_racks_a_plugin_is_a_pass_through_placeholder() {
     let plugins = [Plug {
@@ -729,7 +727,7 @@ fn try_start(show: Show, rules: RackRules, fake: &FakeRacks) -> Result<Offline, 
     }
 }
 
-/// Spec (plug-in VM plan, section 08): a rack with no runtime skips the
+/// Spec (architecture 8.9): a rack with no runtime skips the
 /// platform, window, worker and core checks, gets no lane and plays its
 /// fallback; the report gives the reason. A host-started recompile that
 /// the engine refuses keeps the running plan.
@@ -811,7 +809,7 @@ fn a_new_runtime_kind_or_epoch_opens_a_new_lane_and_an_unchanged_one_carries_it(
     assert_eq!(rig.report().runtime, RuntimeKind::Vm);
 }
 
-/// Spec (plug-in VM plan, section 08): a VM rack needs the windows-vm
+/// Spec (architecture 8.9): a VM rack needs the windows-vm
 /// qualification row at the block size and a window for one segment. It
 /// needs no Linux qualification, worker processes or plug-in cores.
 #[test]
@@ -1234,10 +1232,10 @@ fn a_recall_sets_a_disabled_plugin_and_enabling_plays_the_recalled_value() {
     );
 }
 
-/// Review finding E4: an engine that follows committed what its own
-/// plug-ins reported (a window's value, a saved state), so its show moved
-/// apart from the engine in control's. While it follows, its show stays,
-/// and the plug-in gets the show's value and state back.
+/// An engine that follows does not commit what its own plug-ins report (a
+/// window's value, a saved state), or its show would move apart from the
+/// show of the engine in control. While it follows, its show stays, and the
+/// plug-in gets the show's value and state back.
 #[test]
 fn a_following_engine_keeps_its_show_when_its_plugin_reports_a_value() {
     let (mut show, ids) = show(&[Plug {

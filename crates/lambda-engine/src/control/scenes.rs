@@ -563,15 +563,8 @@ impl EngineControl {
             let target = groups::gain_param(strip, false);
             self.glides.apply(&target, muted, now) == ParamValue::Switch(true)
         };
-        let holds = if ramp == Ramp::ZERO {
-            Vec::new()
-        } else {
-            self.show.mute_holds(edits, start, end, &heard)
-        };
+        let holds = self.show.mute_holds(edits, start, end, &heard);
         let released = self.glides.release();
-        if ramp == Ramp::ZERO {
-            return released;
-        }
         let length = Duration::from_millis(u64::from(ramp.ms()));
         let mut gliding = edited_strips(edits, true);
         // A glide belongs to the recall that started it: a later recall that
@@ -603,12 +596,6 @@ impl EngineControl {
         released
     }
 
-    /// Before a cut of `scene` (the body `content`) commits `start` and
-    /// `edits`: every hold ends, and so does the glide of each strip whose
-    /// fader, membership or holding DCA's fader the scene stores (in its
-    /// scope, out of the safes), also where the stored value holds already
-    /// and the recall sets nothing. Returns the strips, for the caller to
-    /// send their acting values once the cut commits.
     /// The faders (of a strip or a DCA) that `scene` stores in its body
     /// `content`, in its scope and out of the safes: a recall sets them,
     /// also where the planner emits no set as the value holds already.
@@ -633,6 +620,12 @@ impl EngineControl {
             .collect()
     }
 
+    /// Before a cut of `scene` (the body `content`) commits `start` and
+    /// `edits`: every hold ends, and so does the glide of each strip whose
+    /// fader, membership or holding DCA's fader the scene stores (in its
+    /// scope, out of the safes), also where the stored value holds already
+    /// and the recall sets nothing. Returns the strips, for the caller to
+    /// send their acting values once the cut commits.
     fn cut_glides(
         &mut self,
         scene: &Scene,

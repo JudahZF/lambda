@@ -16,7 +16,7 @@ use lambda_model::{
 };
 use lambda_protocol::{AutosaveEntry, Chunk, Failure, MAX_CHUNK, ShowEntry};
 
-use super::{PresetStore, States};
+use super::PresetStore;
 
 /// The bytes at the start of a show file that hold its list entry: the
 /// format version, the ID and the name, which has at most
@@ -84,10 +84,6 @@ pub enum StoreError {
     /// The engine has no store directory.
     #[error("the engine has no store")]
     NoStore,
-    /// An uploaded document names a plug-in state by reference that the
-    /// engine does not have.
-    #[error("the document names state {0:?}, which the engine does not have")]
-    StateNotFound(StateRef),
     /// The store has no autosave generation with this number.
     #[error("no autosave generation {0}")]
     NoAutosave(u8),
@@ -122,7 +118,6 @@ impl StoreError {
             Self::ChunkOrder => Failure::ChunkOrder,
             Self::PresetNotFound(_) => Failure::PresetNotFound,
             Self::ReadOnly(_) => Failure::ReadOnly,
-            Self::StateNotFound(_) => Failure::StateNotFound,
         }
     }
 }
@@ -140,10 +135,6 @@ pub struct ShowStore {
 
 impl ShowStore {
     /// Opens the store at `dir` and creates its directories if needed.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::Io`].
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self, StoreError> {
         let dir = dir.into();
         fs::create_dir_all(dir.join("shows"))?;
@@ -163,12 +154,10 @@ impl ShowStore {
         self.presets.clone()
     }
 
-    /// The running show of the last run, or `None` if there is none.
-    ///
-    /// # Errors
-    ///
-    /// The file exists but cannot be read, decoded or validated.
-    pub fn load_running(&self) -> Result<Option<Show>, StoreError> {
+    /// The running show of the last run with no recovery, or `None` if there
+    /// is none.
+    #[cfg(test)]
+    pub(crate) fn load_running(&self) -> Result<Option<Show>, StoreError> {
         match fs::read(self.dir.join("running.show")) {
             Ok(document) => self.read_linked(&document).map(Some),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -380,10 +369,6 @@ impl ShowStore {
     /// file: its identity while the generations move. A file whose start is
     /// not a show is skipped. The storage thread calls it: it reads every
     /// generation whole.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::Io`] if a generation cannot be read.
     pub fn autosaves(&self) -> Result<Vec<AutosaveEntry>, StoreError> {
         let mut entries = Vec::new();
         for generation in 1..=GENERATIONS {
@@ -436,10 +421,6 @@ impl ShowStore {
     /// plug-in state. A file whose start is not a show of this format
     /// version under its own ID, and temporary files, are skipped; a load
     /// checks the whole document.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::Io`] if the library or a show file cannot be read.
     pub fn list(&self) -> Result<Vec<ShowEntry>, StoreError> {
         let mut shows = Vec::new();
         for entry in fs::read_dir(self.dir.join("shows"))? {
@@ -466,10 +447,6 @@ impl ShowStore {
 
     /// Stores `show` in the library under its ID, atomically.
     /// Replaces a stored show with the same ID.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::Invalid`] or [`StoreError::Io`].
     pub fn save(&self, show: &Show) -> Result<(), StoreError> {
         #[cfg(test)]
         if let Some(slow) = self.slow {
@@ -486,11 +463,6 @@ impl ShowStore {
     }
 
     /// Reads the stored show with `id`, migrates it and validates it.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::NotFound`], [`StoreError::Document`],
-    /// [`StoreError::Invalid`] or [`StoreError::Io`].
     pub fn load(&self, id: ShowId) -> Result<Show, StoreError> {
         let path = self.dir.join("shows").join(format!("{id}.show"));
         let document = fs::read(path).map_err(|error| match error.kind() {
@@ -510,10 +482,6 @@ impl ShowStore {
 
     /// Removes the stored show with `id`. The removal is atomic: the file
     /// is there or it is not.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::NotFound`] or [`StoreError::Io`].
     pub fn delete(&self, id: ShowId) -> Result<(), StoreError> {
         let library = self.dir.join("shows");
         let directory = File::open(&library)?;
@@ -528,36 +496,10 @@ impl ShowStore {
     }
 
     /// Renames the stored show with `id`, atomically.
-    ///
-    /// # Errors
-    ///
-    /// As [`ShowStore::load`] and [`ShowStore::save`].
     pub fn rename(&self, id: ShowId, name: &str) -> Result<(), StoreError> {
         let mut show = self.load(id)?;
         name.clone_into(&mut show.name);
         self.save(&show)
-    }
-
-    /// Validates an uploaded document and stores it in the current format.
-    /// A state by reference gets its bytes from `states`, so the stored
-    /// file is complete. Returns its ID.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::Document`], [`StoreError::Invalid`],
-    /// [`StoreError::StateNotFound`] for a state by reference that
-    /// `states` does not have, or [`StoreError::Io`].
-    pub fn store_document(&self, document: &[u8], states: &States) -> Result<ShowId, StoreError> {
-        let mut show = load_document(document)?;
-        for state in show.states_mut() {
-            if let Some(reference) = state.reference()
-                && !states.attach(state)
-            {
-                return Err(StoreError::StateNotFound(reference));
-            }
-        }
-        self.save(&show)?;
-        Ok(show.id)
     }
 
     /// Reads at most [`MAX_CHUNK`] bytes at `offset` from stored show `id`.
@@ -887,34 +829,8 @@ mod tests {
         show
     }
 
-    /// Review finding 11: an uploaded document holds its states' bytes, or
-    /// names only states that the engine has; the stored file then holds
-    /// the bytes. Else the upload is refused and nothing is stored.
-    #[test]
-    fn an_uploaded_show_without_its_state_bytes_is_refused() {
-        let test = TestStore::new();
-        let mut wire = show_with_state(vec![3; 1000]);
-        let bytes = wire.states_mut().next().unwrap().detach().unwrap();
-        let document = cbor::encode(&wire);
-        let reference = StateRef::of(&bytes);
-        assert!(matches!(
-            test.store.store_document(&document, &States::default()),
-            Err(StoreError::StateNotFound(missing)) if missing == reference
-        ));
-        assert!(test.store.list().unwrap().is_empty());
-        let mut states = States::default();
-        states.put(bytes.clone());
-        assert_eq!(
-            test.store.store_document(&document, &states).unwrap(),
-            wire.id
-        );
-        let stored = test.store.load(wire.id).unwrap();
-        assert_eq!(stored.states().next().unwrap().bytes(), Some(&bytes));
-    }
-
-    /// Review finding 10: a list reads only the start of each file, not its
-    /// plug-in states, so a file whose states are damaged still lists (its
-    /// load fails).
+    /// A list reads only the start of each file, not its plug-in states, so a
+    /// file whose states are damaged still lists (its load fails).
     #[test]
     fn a_list_reads_only_the_start_of_each_show_file() {
         let test = TestStore::new();
@@ -978,10 +894,10 @@ mod tests {
         show
     }
 
-    /// Review finding (start): a running show that does not load moves
-    /// aside, never deleted, and the newest autosave generation that loads
-    /// runs in its place; a generation that does not load moves aside too.
-    /// With none left, the host makes a new show.
+    /// A running show that does not load moves aside, never deleted, and the
+    /// newest autosave generation that loads runs in its place; a generation
+    /// that does not load moves aside too. With none left, the host makes a new
+    /// show.
     #[test]
     fn a_running_show_that_does_not_load_falls_back_to_an_autosave() {
         let test = TestStore::new();
@@ -1017,10 +933,10 @@ mod tests {
         );
     }
 
-    /// Review finding D1: a start that stopped after it moved the running
-    /// show aside left no `running.show`; the next start skipped the
-    /// autosaves and ran an empty show. A missing running show beside
-    /// autosaves is a recovery; a new data directory is not.
+    /// A start that stops after it moved the running show aside leaves no
+    /// `running.show`; the next start must not skip the autosaves and run an
+    /// empty show. A missing running show beside autosaves is a recovery; a new
+    /// data directory is not.
     #[test]
     fn a_missing_running_show_beside_autosaves_is_recovered() {
         let test = TestStore::new();
@@ -1037,9 +953,9 @@ mod tests {
         assert!(matches!(recovery.error, StoreError::RunningMissing));
     }
 
-    /// Review finding D2: the generations move while a client looks at
-    /// their list. A load names the file by hash, so it loads the show the
-    /// client picked, or fails when that file is gone.
+    /// The generations move while a client looks at their list. A load names
+    /// the file by hash, so it loads the show the client picked, or fails when
+    /// that file is gone.
     #[test]
     fn an_autosave_loads_by_its_hash_after_the_generations_move() {
         let test = TestStore::new();
@@ -1065,11 +981,11 @@ mod tests {
         ));
     }
 
-    /// Review finding D3: a running show whose scene body is missing did
-    /// not load, nor did a generation that names the same body, and the
-    /// start ran an empty show. Now a generation with its own body loads
-    /// (the cleanup of `scenes/` keeps the bodies that generations name);
-    /// without one, the show runs with that scene emptied and named.
+    /// A running show whose scene body is missing does not load, nor does a
+    /// generation that names the same body, but the start does not run an empty
+    /// show. A generation with its own body loads (the cleanup of `scenes/`
+    /// keeps the bodies that generations name); without one, the show runs with
+    /// that scene emptied and named.
     #[test]
     fn a_missing_scene_body_falls_back_and_then_empties_that_scene() {
         let test = TestStore::new();
@@ -1101,8 +1017,8 @@ mod tests {
         assert_eq!(running.name, "Newer");
         assert_eq!(recovery.lost_scenes, [newer.scenes[0].id]);
         assert_eq!(running.scenes[0].counts.values, 0);
-        // Review finding R10: the scope editor reads `stored`; it must
-        // not show values that the empty body lacks.
+        // The scope editor reads `stored`; it must not show values that the empty
+        // body lacks.
         assert_eq!(
             running.scenes[0].stored,
             Some(lambda_model::Stored::default())
@@ -1126,13 +1042,8 @@ mod tests {
             chunks += 1;
             if let Some(document) = upload.push(chunk).unwrap() {
                 assert_eq!(document, cbor::encode(&large));
-                assert_eq!(
-                    destination
-                        .store
-                        .store_document(&document, &States::default())
-                        .unwrap(),
-                    large.id
-                );
+                let show = load_document(&document).unwrap();
+                destination.store.save(&show).unwrap();
                 break;
             }
         }
@@ -1254,7 +1165,7 @@ mod tests {
         let valid = show("Valid");
         test.store.save(&valid).unwrap();
         assert!(matches!(
-            test.store.store_document(&[0xff], &States::default()),
+            load_document(&[0xff]),
             Err(StoreError::Document(_))
         ));
         let mut invalid = valid.clone();
@@ -1266,12 +1177,12 @@ mod tests {
         invalid.channels.push(channel.clone());
         invalid.channels.push(channel);
         assert!(matches!(
-            test.store
-                .store_document(&cbor::encode(&invalid), &States::default()),
+            load_document(&cbor::encode(&invalid)),
             Err(StoreError::Invalid(_))
         ));
         assert_eq!(test.store.load(valid.id).unwrap(), valid);
     }
+
     #[test]
     fn oversized_upload_is_rejected_and_resets_the_upload() {
         let mut upload = Upload::default();

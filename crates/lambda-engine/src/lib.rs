@@ -76,20 +76,7 @@
 //!
 //! Plug-ins run in racks ([`rack`]) only with [`EngineConfig::racks`]: the
 //! host's lanes and admission rules. A rack is pipelined by one block; the
-//! pool wakes its workers after its layer
-//! ([`Program::layer_done`](exec::Program::layer_done)).
-//!
-//! # Modules and owners
-//!
-//! | Module | Owner role |
-//! | --- | --- |
-//! | [`plan`] | compiler |
-//! | [`runtime`] | runtime |
-//! | [`cost`] | cost |
-//! | [`control`], [`start`] and [`EngineConfig`] | control |
-//! | [`store`], [`offline`] | store-offline |
-//! | [`exec`] | finished |
-//! | [`rack`] | rack |
+//! strip task wakes its workers once it has published the rack's input.
 
 pub mod control;
 pub mod cost;

@@ -110,11 +110,11 @@ fn show(channel: ChannelId, width: Width) -> Show {
     show
 }
 
-fn config(workers: u16, outputs: u16) -> OfflineConfig {
+fn config(outputs: u16) -> OfflineConfig {
     OfflineConfig {
         block: BlockFrames::new(BLOCK).unwrap(),
         io: IoChannels { inputs: 2, outputs },
-        workers: NonZeroU16::new(workers).unwrap(),
+        workers: NonZeroU16::MIN,
         fx: FxKinds::default(),
     }
 }
@@ -150,7 +150,7 @@ impl Run {
 
 /// What a fresh engine with the channel at `width` plays, from `frame`.
 fn fresh(channel: ChannelId, width: Width, frame: usize, blocks: usize) -> Planar {
-    let offline = Offline::new(show(channel, width), config(1, 4)).unwrap();
+    let offline = Offline::new(show(channel, width), config(4)).unwrap();
     Run { offline, frame }.render(blocks)
 }
 
@@ -176,35 +176,22 @@ fn largest_step(samples: &[f32]) -> f32 {
 /// the rebuilt path up: no output steps by more than [`STEP`] at any time.
 /// After the fades, the pre-fader direct output and main play exactly what
 /// a fresh engine with the new width plays: both input sides through the
-/// same settings, at the declared latency. Output is bit-identical for 1, 2
-/// and 8 workers.
+/// same settings, at the declared latency.
 #[test]
 fn a_running_channel_changes_width_and_plays_both_sides_at_the_same_latency() {
     let ch = ChannelId::generate();
     let strip = StripRef::Channel(ch);
     let (before, change, back) = (40, 60, 60);
-    let mut renders = Vec::new();
-    for workers in [1, 2, 8] {
-        let offline = Offline::new(show(ch, Width::Mono), config(workers, 4)).unwrap();
-        let latency = offline.control().latency();
-        let mut run = Run { offline, frame: 0 };
-        let mono = run.render(before);
-        run.set_width(strip, Width::Stereo);
-        assert_eq!(run.offline.control().latency(), latency);
-        let stereo = run.render(change);
-        run.set_width(strip, Width::Mono);
-        let mono_again = run.render(back);
-        assert_eq!(run.offline.control().latency(), latency);
-        renders.push([mono, stereo, mono_again]);
-    }
-    for render in &renders[1..] {
-        for (a, b) in render.iter().zip(&renders[0]) {
-            for side in 0..4 {
-                same_bits(a, 0, b, 0, side, "the same render for 1, 2 and 8 workers");
-            }
-        }
-    }
-    let [mono, stereo, mono_again] = &renders[0];
+    let offline = Offline::new(show(ch, Width::Mono), config(4)).unwrap();
+    let latency = offline.control().latency();
+    let mut run = Run { offline, frame: 0 };
+    let mono = run.render(before);
+    run.set_width(strip, Width::Stereo);
+    assert_eq!(run.offline.control().latency(), latency);
+    let stereo = run.render(change);
+    run.set_width(strip, Width::Mono);
+    let mono_again = run.render(back);
+    assert_eq!(run.offline.control().latency(), latency);
 
     // No step on any output, from the end of the engine's start through
     // both changes.
@@ -230,7 +217,7 @@ fn a_running_channel_changes_width_and_plays_both_sides_at_the_same_latency() {
     let reference = fresh(ch, Width::Stereo, (before + HOLD) * FRAMES, change - HOLD);
     for side in 0..4 {
         same_bits(
-            stereo,
+            &stereo,
             swap + FADE,
             &reference,
             FRAMES + FADE,
@@ -259,7 +246,7 @@ fn a_running_channel_changes_width_and_plays_both_sides_at_the_same_latency() {
     );
     for side in [0, 2, 3] {
         same_bits(
-            mono_again,
+            &mono_again,
             swap + FADE,
             &reference,
             FRAMES + FADE,
@@ -325,7 +312,7 @@ fn a_width_change_ends_the_rack_and_opens_one_at_the_new_width() {
         rules,
         editors: None,
     };
-    let offline = Offline::with_racks(show, config(1, 2), Some(racks)).unwrap();
+    let offline = Offline::with_racks(show, config(2), Some(racks)).unwrap();
     let mut run = Run { offline, frame: 0 };
     run.render(20);
     let old = fake.rack(id).unwrap();

@@ -155,7 +155,6 @@ fn largest_step(samples: &[f32]) -> f32 {
         .fold(0.0, f32::max)
 }
 
-/// The peak of `samples`.
 fn peak(samples: &[f32]) -> f32 {
     samples
         .iter()
@@ -625,10 +624,10 @@ fn latency_show(limiters: usize) -> (Fixture, Late) {
 /// twice (the strip and the send's delay), with the fades.
 const LATE_SETTLE: usize = 45;
 
-/// Finding: a bus's pre-fader point moves before eight limiters. The send
-/// of A now reads A's pre-insert tap through a new 576-frame delay. That
-/// tap fades too, so the delay fills with silence and the send fades up
-/// from there, with no step when its first sample arrives.
+/// A bus's pre-fader point moves before eight limiters. The send of A then
+/// reads A's pre-insert tap through a new 576-frame delay. That tap fades
+/// too, so the delay fills with silence and the send fades up from there,
+/// with no step when its first sample arrives.
 #[test]
 fn a_pre_fader_point_before_long_inserts_fills_its_delay_silently() {
     let (fixture, ids) = latency_show(8);
@@ -715,11 +714,11 @@ fn tap_show(tap: Tap, uncompensated: bool) -> (Fixture, Request) {
     (fixture, retap)
 }
 
-/// Finding: a send tap change across the inserts while audio runs. The
-/// send reads the pre-insert tap before a 72-frame limiter, or the tap
-/// after it; both have a delay of one stage, so the delay carries. The
-/// strip fades over the change, so the bus never jumps by 72 frames: pre
-/// to post and post to pre, and with the limiter's compensation off.
+/// A send tap change across the inserts while audio runs. The send reads
+/// the pre-insert tap before a 72-frame limiter, or the tap after it; both
+/// have a delay of one stage, so the delay carries. The strip fades over
+/// the change, so the bus never jumps by 72 frames: pre to post and post to
+/// pre, and with the limiter's compensation off.
 #[test]
 fn a_send_tap_change_across_the_inserts_fades() {
     for (tap, uncompensated) in [
@@ -734,14 +733,14 @@ fn a_send_tap_change_across_the_inserts_fades() {
     }
 }
 
-/// Finding: a fade in an automatic group does not touch an output of a
-/// fixed group. Channels C (input 0) and D (input 1) each have a
-/// post-fader direct output in the default group (outputs 0 and 2) and in
-/// a group fixed at 20 ms (outputs 1 and 3: 896 frames of path). Seven
-/// limiters on D make its path 504 frames, inside the fixed latency. C's
-/// default output goes from 0 to 504 frames of delay, with one more delay
-/// stage: it fades on its own, with no step. C's fixed output keeps its
-/// delay, so it is bit-identical through the edit.
+/// A fade in an automatic group does not touch an output of a fixed group.
+/// Channels C (input 0) and D (input 1) each have a post-fader direct
+/// output in the default group (outputs 0 and 2) and in a group fixed at 20
+/// ms (outputs 1 and 3: 896 frames of path). Seven limiters on D make its
+/// path 504 frames, inside the fixed latency. C's default output goes from
+/// 0 to 504 frames of delay, with one more delay stage: it fades on its
+/// own, with no step. C's fixed output keeps its delay, so it is
+/// bit-identical through the edit.
 #[test]
 fn a_fade_in_an_automatic_group_leaves_a_fixed_group_alone() {
     let mut show = Show::new(
@@ -882,10 +881,10 @@ fn listen_show(key: bool, listen: bool) -> (Fixture, Keyed) {
     (fixture, ids)
 }
 
-/// Finding: key listen follows the fade of the keyed strip. A client
-/// listens to the compressor's key while its channel is removed: the key
-/// fades down with the channel, and the cue bus fades back to main after
-/// the install, with no step and no cut.
+/// Key listen follows the fade of the keyed strip. A client listens to the
+/// compressor's key while its channel is removed: the key fades down with
+/// the channel, and the cue bus fades back to main after the install, with
+/// no step and no cut.
 #[test]
 fn key_listen_fades_with_its_removed_strip() {
     let (fixture, ids) = listen_show(true, true);

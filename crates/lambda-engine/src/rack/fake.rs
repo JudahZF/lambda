@@ -1,5 +1,5 @@
 //! An in-process fake of the plug-in workers, for deterministic tests and
-//! offline renders (owner: rack).
+//! offline renders.
 //!
 //! [`FakeRacks`] is a [`RackHost`]. Each rack it opens gets a [`FakeRack`]
 //! control and a lane whose "worker" runs inside [`RackLane::wake`], on the

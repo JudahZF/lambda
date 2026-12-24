@@ -63,9 +63,6 @@ use lambda_protocol::EngineMessage;
 
 pub use engine_control::{EngineControl, QueuedSend};
 
-/// How often the host should call [`EngineControl::tick`].
-pub const TICK: Duration = Duration::from_millis(10);
-
 /// The interval between scene ramp targets.
 pub const RAMP_STEP: Duration = Duration::from_millis(10);
 
@@ -101,8 +98,6 @@ pub enum Restart {
 /// A message for one client.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Outgoing {
-    /// The client.
     pub to: ClientId,
-    /// The message.
     pub message: EngineMessage,
 }
