@@ -36,10 +36,8 @@ pub enum MeterTap {
 /// A strip at a meter tap. CDDL `loudness-tap`: `[strip, tap]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Encode, Decode)]
 pub struct LoudnessTap {
-    /// The strip.
     #[n(0)]
     pub strip: StripRef,
-    /// The meter tap.
     #[n(1)]
     pub tap: MeterTap,
 }
@@ -50,10 +48,10 @@ pub struct LoudnessTap {
 #[cbor(map)]
 pub struct LoudnessMarks {
     /// Key 0: the loudness target, in LUFS (for example -23). Absent: none.
-    #[cbor(n(0), with = "crate::cbor::opt_float", has_nil)]
+    #[cbor(n(0), with = "crate::cbor::float_or_nil")]
     pub target_lufs: Option<f32>,
     /// Key 1: the true-peak limit, in dBTP (for example -1). Absent: none.
-    #[cbor(n(1), with = "crate::cbor::opt_float", has_nil)]
+    #[cbor(n(1), with = "crate::cbor::float_or_nil")]
     pub true_peak_db: Option<f32>,
 }
 

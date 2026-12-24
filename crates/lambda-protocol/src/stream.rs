@@ -115,7 +115,7 @@ pub struct GlideState {
     pub strip: StripRef,
     /// Key 1: the acting fader dB that the glide starts from. Absent: the
     /// fader does not glide.
-    #[cbor(n(1), with = "lambda_model::cbor::opt_float", has_nil)]
+    #[cbor(n(1), with = "lambda_model::cbor::float_or_nil")]
     pub from_db: Option<f32>,
     /// Key 2: the mute that holds for the ramp. Absent: none holds.
     #[n(2)]
@@ -192,7 +192,7 @@ pub struct StripMeters {
     /// Key 5: the largest automix gain reduction since the last frame, in
     /// positive dB, while the strip is a member of an automix group that
     /// the engine runs (`spec/dsp/automix.md`). Absent otherwise.
-    #[cbor(n(5), with = "lambda_model::cbor::opt_float", has_nil)]
+    #[cbor(n(5), with = "lambda_model::cbor::float_or_nil")]
     pub automix: Option<f32>,
     /// Key 6: true if the strip, a member of an automix group that the
     /// engine runs, was open since the last frame: its NOM gate, or in gain

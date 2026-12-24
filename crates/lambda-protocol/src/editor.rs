@@ -126,7 +126,6 @@ pub enum EditorButton {
     /// The primary button.
     #[n(0)]
     Left,
-    /// The middle button.
     #[n(1)]
     Middle,
     /// The secondary button.
@@ -160,7 +159,6 @@ pub enum EditorInput {
         /// Pixels from the top edge.
         #[n(1)]
         y: i16,
-        /// The button.
         #[n(2)]
         button: EditorButton,
         /// True when it goes down.

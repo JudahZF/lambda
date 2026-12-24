@@ -157,10 +157,6 @@ impl AutomixGroup {
 
 impl Show {
     /// The automix group with `id`.
-    ///
-    /// # Errors
-    ///
-    /// [`ModelError::NotFound`].
     pub fn automix_group(&self, id: AutomixGroupId) -> Result<&AutomixGroup, ModelError> {
         self.automix
             .iter()
@@ -249,10 +245,6 @@ impl Show {
     /// Makes `channel` a member of group `id` (moved from any other group,
     /// with its weight and bypass) or not. A channel that already is (or is
     /// not) a member stays so.
-    ///
-    /// # Errors
-    ///
-    /// [`ModelError::NotFound`] for a missing group.
     pub(crate) fn set_automix_member(
         &mut self,
         id: AutomixGroupId,

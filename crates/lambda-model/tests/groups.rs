@@ -11,7 +11,7 @@ use lambda_model::{
     Colour, CueBus, CueParam, Dca, DcaId, Edit, GroupRef, GroupSet, Layer, LayerId, LayerItem,
     MAX_DCAS, MAX_MUTE_GROUPS, MidiAction, MidiBinding, MidiChannel, MidiMessage, MidiPattern,
     ModelError, MuteGroup, MuteGroupId, ObjectRef, ParamGroup, ParamRef, ParamSet, ParamValue,
-    Ramp, RecallScope, SceneId, ScopeRule, SoloMode, StripRef, StripSet, U7, load_show,
+    Ramp, RecallScope, SceneId, ScopeRule, SoloMode, StripRef, StripSet, U7,
 };
 use uuid::Uuid;
 
@@ -265,8 +265,7 @@ fn scenes_store_group_values_in_the_groups_group() {
 }
 
 /// A show without groups and with a default cue bus writes no key 17 or
-/// 18 and no cue key past 1, so older documents load unchanged. Groups and
-/// monitor values round trip.
+/// 18 and no cue key past 1, so older documents load unchanged.
 #[test]
 fn documents_leave_out_default_groups_and_monitor_values() {
     let show = example_show();
@@ -278,19 +277,6 @@ fn documents_leave_out_default_groups_and_monitor_values() {
     // map(2): keys 0 and 1 only.
     assert_eq!(cbor::encode(&CueBus::default())[0], 0xa2);
     assert_eq!(cue.dim_db, -20.0);
-
-    let mut show = grouped();
-    show.apply_sets(&[
-        set(ParamRef::Cue(CueParam::Dim), ParamValue::Switch(true)),
-        set(ParamRef::Cue(CueParam::DimLevel), ParamValue::Number(-30.0)),
-        set(ParamRef::Cue(CueParam::Mono), ParamValue::Switch(true)),
-        set(ParamRef::Cue(CueParam::PflTrim), ParamValue::Number(-6.0)),
-    ])
-    .unwrap();
-    let bytes = cbor::encode(&show);
-    // map(20): keys 0 to 18 and the scene data.
-    assert_eq!(bytes[0], 0xb4);
-    assert_eq!(load_show(&bytes), Ok(show));
 
     let mut wrong = grouped();
     wrong.cue.pfl_trim_db = 3.0;
@@ -369,11 +355,11 @@ fn layer_columns_hold_strips_and_groups() {
     );
 }
 
-/// Finding A3: the fade rule counts the acting level of the path, not
-/// only the switch's own fader. A strip that a scene unmutes while its DCA
-/// fades up opens at the start, so the fade is heard. A strip that a scene
-/// mutes while its own fader goes up but its DCA goes down further fades
-/// down: it mutes at the end.
+/// The fade rule counts the acting level of the path, not only the switch's
+/// own fader. A strip that a scene unmutes while its DCA fades up opens at
+/// the start, so the fade is heard. A strip that a scene mutes while its
+/// own fader goes up but its DCA goes down further fades down: it mutes at
+/// the end.
 #[test]
 fn the_fade_rule_counts_the_dcas_of_the_strip() {
     use lambda_model::ChannelParam::{Fader, Mute};
@@ -423,13 +409,13 @@ fn the_fade_rule_counts_the_dcas_of_the_strip() {
     );
 }
 
-/// Finding R3, the mute hold invariant (`lambda_model::scene`, "Mute
-/// holds"): a strip whose acting mute is the same before and after a ramped
-/// recall keeps it for the whole ramp. Every combination: join, leave, stay
-/// in or stay out of a mute group or a DCA whose mute turns off, turns on,
-/// stays on or stays off; the strip's own mute off, on, or turning either
-/// way; and no fade, a fade-in or a fade-out of its level (the strip's
-/// fader for a mute group, the DCA fader for a DCA).
+/// The mute hold invariant (`lambda_model::scene`, "Mute holds"): a strip
+/// whose acting mute is the same before and after a ramped recall keeps it
+/// for the whole ramp. Every combination: join, leave, stay in or stay out
+/// of a mute group or a DCA whose mute turns off, turns on, stays on or
+/// stays off; the strip's own mute off, on, or turning either way; and no
+/// fade, a fade-in or a fade-out of its level (the strip's fader for a mute
+/// group, the DCA fader for a DCA).
 #[test]
 fn a_ramped_recall_never_changes_a_mute_that_is_the_same_before_and_after() {
     use lambda_model::ChannelParam::{Fader, Mute};

@@ -106,10 +106,8 @@ pub enum SceneSend {
         /// The output port, by name (host settings, MIDI outputs).
         #[n(0)]
         port: String,
-        /// The MIDI channel.
         #[n(1)]
         channel: MidiChannel,
-        /// The message.
         #[n(2)]
         message: MidiSend,
     },
@@ -167,7 +165,6 @@ pub enum OscArg {
     /// A 32-bit float.
     #[n(1)]
     Float(#[cbor(n(0), with = "crate::cbor::float")] f32),
-    /// A string.
     #[n(2)]
     Text(#[n(0)] String),
 }
@@ -189,27 +186,18 @@ pub struct OscTarget {
 }
 
 impl Show {
-    /// The OSC target named `name`.
     pub fn osc_target(&self, name: &str) -> Option<&OscTarget> {
         self.osc_targets.iter().find(|target| target.name == name)
     }
 
     /// The parameter sets of the actions of `scene`: each runs in order
     /// against the show as the earlier ones left it (a staged copy), and a
-    /// later set of a target takes the place of an earlier one. A set whose value the
-    /// show holds already goes, so a recall that changes nothing commits
-    /// nothing. An action whose target is gone gives none. "All channels
-    /// to A or B" is [`Show::all_to`]. While the virtual soundcheck is on,
-    /// no action changes a source, as a recall does not change sources
-    /// then.
-    pub fn scene_action_sets(&self, scene: &Scene) -> Vec<ParamSet> {
-        let mut sets = self.scene_action_values(scene);
-        sets.retain(|set| self.known_value(&set.target) != Some(set.value));
-        sets
-    }
-
-    /// The sets of [`Show::scene_action_sets`] before it drops those whose
-    /// value the show holds already: a recall fans them out first.
+    /// later set of a target takes the place of an earlier one. A set whose
+    /// value the show holds already stays: a recall fans the sets out first
+    /// and drops it then. An action whose target is gone gives none. "All
+    /// channels to A or B" is [`Show::all_to`]. While the virtual soundcheck
+    /// is on, no action changes a source, as a recall does not change
+    /// sources then.
     pub fn scene_action_values(&self, scene: &Scene) -> Vec<ParamSet> {
         if scene.actions.is_empty() {
             return Vec::new();

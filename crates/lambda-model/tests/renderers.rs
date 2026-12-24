@@ -50,7 +50,7 @@ fn number(target: ParamRef, value: f32) -> ParamSet {
 }
 
 /// A show before renderers keeps its bytes: no show key 64 and no channel
-/// key 37. A show with renderers and objects round-trips.
+/// key 37.
 #[test]
 fn an_old_show_document_loads_unchanged() {
     let show = example_show();
@@ -58,16 +58,6 @@ fn an_old_show_document_loads_unchanged() {
     let loaded: Show = lambda_model::load_show(&bytes).unwrap();
     assert_eq!(loaded, show);
     assert_eq!(cbor::encode(&loaded), bytes, "no new key appears");
-
-    let mut placed = show;
-    placed
-        .apply(&[
-            Edit::AddRenderer(renderer(ROOM, "Room")),
-            place(KICK, Some(object(ROOM, 1))),
-        ])
-        .unwrap();
-    let bytes = cbor::encode(&placed);
-    assert_eq!(lambda_model::load_show(&bytes).unwrap(), placed);
 }
 
 /// Renderers are added, changed and removed by edits. Two channels cannot

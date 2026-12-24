@@ -23,10 +23,8 @@ use crate::show::Show;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
 #[cbor(index_only)]
 pub enum Signal {
-    /// The signal generator.
     #[n(0)]
     Generator,
-    /// Talkback.
     #[n(1)]
     Talkback,
 }
@@ -117,7 +115,6 @@ pub enum GeneratorParam {
     /// The sine frequency.
     #[n(2)]
     Frequency,
-    /// The level.
     #[n(3)]
     Level,
 }
@@ -130,7 +127,6 @@ pub enum TalkbackParam {
     /// On or off.
     #[n(0)]
     On,
-    /// The level.
     #[n(1)]
     Level,
 }

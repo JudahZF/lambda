@@ -37,26 +37,9 @@ enum Visit {
 }
 
 impl Show {
-    /// Checks every rule of the model: IDs are unique, references exist,
-    /// values are in range (FX values against the catalogue, plug-in values
-    /// 0 to 1), plug-in data matches the kind and is in its limits, each
-    /// strip has [`STRIP_INSERTS`] insert positions, widths match, each FX
-    /// instance sits in exactly one insert position, the bus graph has no
-    /// cycle, no bus needs more input connections than its profile has,
-    /// each side-chain key is on a kind
-    /// that takes one, names a strip that exists and makes no cycle through
-    /// sends and keys, the AES67 streams fit the AES67
-    /// channels without overlap, the alignment groups are at most
-    /// [`MAX_ALIGNMENT_GROUPS`] with fixed latencies in range and outputs
-    /// name only groups that exist, the layers are in their limits and name
-    /// only strips that exist, the destinations of the generator and
-    /// talkback exist and occur once, the scene pointers name scenes that
-    /// exist, each soft key's action fits a target that exists, there are
-    /// at most [`crate::MAX_RENDERERS`] renderers, and each channel object
-    /// names a renderer that exists and an object that no other channel
-    /// names. The
-    /// talkback input is any I/O channel: it is mono, and an input that the
-    /// backend does not have reads silence.
+    /// Checks every rule of the model: see the check functions that it calls.
+    /// The talkback input is any I/O channel: it is mono, and an input that
+    /// the backend does not have reads silence.
     ///
     /// A receive's channel count comes from its SDP at run time, so for a
     /// receive only the first input is checked: it is an AES67 input, and no

@@ -97,10 +97,6 @@ impl PreampOffer {
     /// Checks the offer before use: finite numbers, limits in order,
     /// ascending spans, a step above 0 unless the span is one value, at
     /// most [`MAX_GAIN_SPANS`] spans and [`MAX_GAIN_VALUES`] gain values.
-    ///
-    /// # Errors
-    ///
-    /// The first fault of the offer.
     pub fn check(&self) -> Result<(), OfferFault> {
         if self.gain.len() > MAX_GAIN_SPANS {
             return Err(OfferFault::Spans);
@@ -354,7 +350,6 @@ pub struct BadOffer {
     /// The device ID.
     #[n(0)]
     pub device: String,
-    /// The input.
     #[n(1)]
     pub input: u16,
     /// Why.

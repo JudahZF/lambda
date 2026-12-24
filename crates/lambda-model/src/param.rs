@@ -87,7 +87,6 @@ pub enum ChannelParam {
     /// The active source, A or B.
     #[n(0)]
     Source,
-    /// Trim.
     #[n(1)]
     Trim,
     /// Polarity invert of the left (or mono) channel.
@@ -99,10 +98,8 @@ pub enum ChannelParam {
     /// Alignment delay.
     #[n(4)]
     Align,
-    /// Mute.
     #[n(5)]
     Mute,
-    /// Fader.
     #[n(6)]
     Fader,
     /// Pan or balance.
@@ -140,10 +137,8 @@ pub enum ChannelParam {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
 #[cbor(index_only)]
 pub enum BusParam {
-    /// Mute.
     #[n(0)]
     Mute,
-    /// Fader.
     #[n(1)]
     Fader,
     /// Pan or balance.
@@ -171,7 +166,6 @@ pub enum BusParam {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
 #[cbor(index_only)]
 pub enum SendParam {
-    /// Level.
     #[n(0)]
     Level,
     /// Pan or balance into the bus.
@@ -212,13 +206,11 @@ pub enum CueParam {
     /// Dim on or off.
     #[n(0)]
     Dim,
-    /// The dim level.
     #[n(1)]
     DimLevel,
     /// Mono on or off.
     #[n(2)]
     Mono,
-    /// The PFL trim.
     #[n(3)]
     PflTrim,
     /// The output delay.
@@ -303,7 +295,6 @@ pub enum ParamRef {
     /// The solo state of a strip on Cue A.
     #[n(5)]
     Solo(#[n(0)] StripRef),
-    /// The level of Cue A.
     #[n(6)]
     CueLevel,
     /// A parameter of a plug-in instance, by VST3 parameter ID. The value
@@ -338,7 +329,6 @@ pub enum ParamRef {
     /// The solo state of a strip on Cue B.
     #[n(16)]
     SoloB(#[n(0)] StripRef),
-    /// The level of Cue B.
     #[n(17)]
     CueLevelB,
     /// A monitor parameter of Cue B.
@@ -366,7 +356,6 @@ pub enum ParamGroup {
     /// bypass.
     #[n(1)]
     Inserts,
-    /// Fader and mute.
     #[n(2)]
     FaderMute,
     /// Send level, pan, tap and on, and the follow pan of a stereo bus.
@@ -410,12 +399,6 @@ impl ParamGroup {
         Self::Names,
         Self::Membership,
     ];
-
-    /// True for a group of each strip: a rule that lists strips can hold
-    /// it. The groups and the preamps belong to no strip.
-    pub const fn of_strip(self) -> bool {
-        !matches!(self, Self::Groups | Self::Preamps)
-    }
 }
 
 impl ParamRef {
@@ -427,7 +410,6 @@ impl ParamRef {
         }
     }
 
-    /// The level of `cue`.
     pub const fn cue_level(cue: CueId) -> Self {
         match cue {
             CueId::A => Self::CueLevel,
@@ -1017,10 +999,6 @@ impl Show {
 
     /// Applies parameter sets in order. Either all apply or none: the show
     /// is unchanged on error.
-    ///
-    /// # Errors
-    ///
-    /// The error that [`Show::check_sets`] gives.
     pub fn apply_sets(&mut self, sets: &[ParamSet]) -> Result<(), ModelError> {
         self.check_sets(sets)?;
         for set in sets {
@@ -1032,11 +1010,6 @@ impl Show {
     /// Checks one parameter set against this show: the target exists, the
     /// value has the right kind and range, and only a continuous number has
     /// a ramp.
-    ///
-    /// # Errors
-    ///
-    /// The errors of [`Show::param`] and [`ValueSpec::check`], and
-    /// [`ModelError::RampNotAllowed`].
     pub fn check_set(&self, set: &ParamSet) -> Result<(), ModelError> {
         self.check_value(set)?;
         self.check_sip_sets(std::slice::from_ref(set))

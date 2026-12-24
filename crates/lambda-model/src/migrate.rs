@@ -59,10 +59,6 @@ struct InlineScene {
 /// Version 1 held each scene's body inline (scene keys 5 and 8 to 10).
 /// It decodes as the current show, whose scene decoder skips those keys,
 /// then its bodies go to the show's scene data.
-///
-/// # Errors
-///
-/// [`LoadError`].
 pub fn load_show(bytes: &[u8]) -> Result<Show, LoadError> {
     let mut show = decode_show(bytes)?;
     show.check_scene_data()?;

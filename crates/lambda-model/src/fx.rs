@@ -83,7 +83,6 @@ pub const MAX_SHOW_STATE_BYTES: u64 = 120 * 1024 * 1024;
 pub struct StateHash(pub [u8; 32]);
 
 impl StateHash {
-    /// The hash of `bytes`.
     pub fn of(bytes: &[u8]) -> Self {
         Self(Sha256::digest(bytes).into())
     }

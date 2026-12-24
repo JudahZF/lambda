@@ -85,12 +85,6 @@ impl LinkSet {
         Self(self.0 | 1 << link as u8)
     }
 
-    /// The set with `link` added, or taken out when it holds it.
-    #[must_use]
-    pub const fn toggled(self, link: Link) -> Self {
-        Self(self.0 ^ 1 << link as u8)
-    }
-
     /// True if the set holds `link`.
     pub const fn contains(self, link: Link) -> bool {
         self.0 & 1 << link as u8 != 0
@@ -205,10 +199,6 @@ fn relative(target: &ParamRef) -> Option<Relative> {
 
 impl Show {
     /// The gang with `id`.
-    ///
-    /// # Errors
-    ///
-    /// [`ModelError::NotFound`].
     pub fn gang(&self, id: GangId) -> Result<&Gang, ModelError> {
         self.gangs
             .iter()
@@ -420,9 +410,9 @@ mod tests {
     use crate::show::ClockSource;
     use crate::strip::Channel;
 
-    /// Finding K1: Processing copies a plug-in value to the member's same
-    /// plug-in also while the show holds no value of it there: a copy needs
-    /// no current value.
+    /// Processing copies a plug-in value to the member's same plug-in also
+    /// while the show holds no value of it there: a copy needs no current
+    /// value.
     #[test]
     fn processing_copies_a_plugin_value_that_the_member_does_not_hold() {
         let mut show = Show::new(
@@ -468,8 +458,8 @@ mod tests {
         );
     }
 
-    /// Finding E1 (round 8): a set that does not change its fader moves no
-    /// mate: a mate below the link floor stays where it is, not at Off.
+    /// A set that does not change its fader moves no mate: a mate below the
+    /// link floor stays where it is, not at Off.
     #[test]
     fn a_set_of_the_same_level_moves_no_mate() {
         let mut show = Show::new(

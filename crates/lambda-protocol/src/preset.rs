@@ -31,7 +31,6 @@ pub enum PresetRequest {
     /// list. Answer: [`crate::Response::PresetList`].
     #[n(0)]
     List {
-        /// Which presets.
         #[n(0)]
         filter: PresetFilter,
         /// The first entry of the page.
@@ -48,10 +47,8 @@ pub enum PresetRequest {
     /// Renames a user preset. Answer: `Done`.
     #[n(3)]
     Rename {
-        /// The preset.
         #[n(0)]
         preset: PresetId,
-        /// The new name.
         #[n(1)]
         name: String,
     },
@@ -92,7 +89,6 @@ pub enum PresetFilter {
     /// The FX presets of one kind: the library of one processing block.
     #[n(2)]
     Kind(#[cbor(n(0), with = "lambda_model::cbor::fx_kind")] FxKind),
-    /// The strip presets.
     #[n(3)]
     Strip,
 }
@@ -130,7 +126,6 @@ pub struct PresetEntry {
 }
 
 impl PresetEntry {
-    /// The entry of `preset`.
     pub fn of(preset: &Preset) -> Self {
         Self {
             id: preset.id,

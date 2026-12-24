@@ -137,9 +137,9 @@ fn old_documents_load_unchanged_and_an_unknown_target_is_kept() {
     assert_eq!(loaded.preamps, vec![unknown]);
 }
 
-/// Decision 10: a scene stores gain and pad. A new show's recall safes
-/// keep preamps safe, so a recall moves neither; with the safe off it
-/// moves both. Phantom power and the high-pass filter never move.
+/// A scene stores gain and pad. A new show's recall safes keep preamps
+/// safe, so a recall moves neither; with the safe off it moves both.
+/// Phantom power and the high-pass filter never move.
 #[test]
 fn a_recall_moves_gain_and_pad_only_without_the_safe_and_never_phantom() {
     let mut show = Show::new(
@@ -191,10 +191,9 @@ fn a_recall_moves_gain_and_pad_only_without_the_safe_and_never_phantom() {
     );
 }
 
-/// Review of plan F1, finding 2: the order that keeps a level change
-/// safe. Less gain or the pad in lowers the level; more gain or the pad
-/// out raises it; the same value, the high-pass filter and phantom power
-/// do neither.
+/// The order that keeps a level change safe. Less gain or the pad in lowers
+/// the level; more gain or the pad out raises it; the same value, the
+/// high-pass filter and phantom power do neither.
 #[test]
 fn each_value_lowers_raises_or_keeps_the_level() {
     let from = PreampValues {

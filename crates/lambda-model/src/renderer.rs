@@ -126,10 +126,6 @@ mod full_distance {
 
 impl Show {
     /// The renderer with `id`.
-    ///
-    /// # Errors
-    ///
-    /// [`ModelError::NotFound`].
     pub fn renderer(&self, id: RendererId) -> Result<&Renderer, ModelError> {
         self.renderers
             .iter()

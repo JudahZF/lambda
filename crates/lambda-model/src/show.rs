@@ -81,7 +81,6 @@ pub enum ClockSource {
     /// The show's AES67 streams run only with this clock.
     #[n(2)]
     Aes67 {
-        /// The PTP domain.
         #[n(0)]
         domain: PtpDomain,
     },
@@ -260,10 +259,6 @@ impl Show {
     }
 
     /// The channel with `id`.
-    ///
-    /// # Errors
-    ///
-    /// [`ModelError::NotFound`].
     pub fn channel(&self, id: ChannelId) -> Result<&Channel, ModelError> {
         self.channels
             .iter()
@@ -272,10 +267,6 @@ impl Show {
     }
 
     /// The bus with `id`.
-    ///
-    /// # Errors
-    ///
-    /// [`ModelError::NotFound`].
     pub fn bus(&self, id: BusId) -> Result<&Bus, ModelError> {
         self.buses
             .iter()
@@ -284,10 +275,6 @@ impl Show {
     }
 
     /// The FX instance with `id`.
-    ///
-    /// # Errors
-    ///
-    /// [`ModelError::NotFound`].
     pub fn fx(&self, id: FxId) -> Result<&FxInstance, ModelError> {
         self.fx
             .iter()
@@ -296,10 +283,6 @@ impl Show {
     }
 
     /// The scene with `id`.
-    ///
-    /// # Errors
-    ///
-    /// [`ModelError::NotFound`].
     pub fn scene(&self, id: SceneId) -> Result<&Scene, ModelError> {
         self.scenes
             .iter()
@@ -308,10 +291,6 @@ impl Show {
     }
 
     /// The channel or bus `strip`.
-    ///
-    /// # Errors
-    ///
-    /// [`ModelError::NotFound`].
     pub fn strip(&self, strip: StripRef) -> Result<&dyn Strip, ModelError> {
         match strip {
             StripRef::Channel(id) => self.channel(id).map(|ch| ch as &dyn Strip),
@@ -410,10 +389,6 @@ pub struct Lookup<'a> {
 }
 
 impl Lookup<'_> {
-    /// As [`Show::param`].
-    ///
-    /// # Errors
-    ///
     /// As [`Show::param`].
     pub fn param(&self, target: &ParamRef) -> Result<(ParamValue, ValueSpec), ModelError> {
         self.show.param_in(self, target)

@@ -144,7 +144,6 @@ impl StripSet {
 /// Some parameter groups of some strips. CDDL `scope-rule`.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 pub struct ScopeRule {
-    /// The strips.
     #[n(0)]
     pub strips: StripSet,
     /// The parameter groups.
@@ -206,7 +205,6 @@ pub struct Setting {
     /// The parameter. Always one with a [`ParamGroup`].
     #[n(0)]
     pub target: ParamRef,
-    /// The value.
     #[n(1)]
     pub value: ParamValue,
 }
@@ -270,7 +268,7 @@ pub struct Scene {
     #[cbor(n(13), default, skip_if = "Option::is_none")]
     pub stored: Option<Stored>,
     /// Key 14: the states that a recall of this scene sets besides its
-    /// values, in order, in the recall's change ([`Show::scene_action_sets`]). At
+    /// values, in order, in the recall's change ([`Show::scene_action_values`]). At
     /// most [`MAX_SCENE_ACTIONS`]. Absent while empty.
     #[cbor(n(14), default, skip_if = "Vec::is_empty")]
     pub actions: Vec<SoftKeyAction>,
@@ -328,13 +326,6 @@ impl Stored {
         })
     }
 
-    /// True if the body holds `group` of no strip: [`ParamGroup::Groups`]
-    /// or [`ParamGroup::Preamps`], which only a rule for every strip holds.
-    pub fn holds_shared(&self, group: ParamGroup) -> bool {
-        (self.scope.0.iter())
-            .any(|rule| rule.strips == StripSet::All && rule.groups.contains(group))
-    }
-
     /// Whether the body holds the values of the FX instance `fx` on
     /// `owner`: its FX rule decides, else the Inserts of its strip.
     pub fn holds_fx(&self, fx: FxId, owner: Option<StripRef>) -> bool {
@@ -362,7 +353,6 @@ pub struct SceneCounts {
     /// The stored values.
     #[n(0)]
     pub values: u32,
-    /// The preamps.
     #[n(1)]
     pub preamps: u32,
     /// The strips whose name and colour it holds.
@@ -399,7 +389,6 @@ pub struct SceneContent {
 }
 
 impl SceneContent {
-    /// The counts of this content.
     pub fn counts(&self) -> SceneCounts {
         let count = |len: usize| u32::try_from(len).unwrap_or(u32::MAX);
         SceneCounts {
@@ -602,7 +591,6 @@ pub struct SceneReader<'a, S: ?Sized> {
 }
 
 impl<'a, S: SceneStore + ?Sized> SceneReader<'a, S> {
-    /// A reader of `store`.
     pub fn new(store: &'a S) -> Self {
         Self {
             store,
@@ -1169,10 +1157,6 @@ impl Show {
     /// A scene that stores the current values within `scope`, with its
     /// body in this show's own scene data (the document form). The engine
     /// writes bodies to its store instead. The scene is not added.
-    ///
-    /// # Errors
-    ///
-    /// As [`SceneContent::write`].
     pub fn capture_scene(
         &mut self,
         id: SceneId,

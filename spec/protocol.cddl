@@ -2377,8 +2377,8 @@ edit = [0, channel, u32]                      ; AddChannel: channel, at
      / [45, scene-pointers]                   ; SetScenePointers
      / [48, dca, u32]                         ; AddDca: group, at
      / [49, mute-group, u32]                  ; AddMuteGroup: group, at
-     / [50, group-ref]                        ; RemoveGroup: also its scene values, MIDI
-                                              ; bindings and layer columns
+     / [50, group-ref]                        ; RemoveGroup: also its MIDI bindings and
+                                              ; layer columns; scene bodies keep values
      / [51, group-ref, u32]                   ; MoveGroup: group, to (in the order of its kind)
      / [52, group-ref, strip-ref, bool]       ; SetMember: true adds, false removes; no plan
      / [53, group-ref, tstr]                  ; RenameGroup
@@ -2430,8 +2430,8 @@ edit = [0, channel, u32]                      ; AddChannel: channel, at
      / [148, preamp-id, preamp-target]        ; MovePreamp: another target; ID, values,
                                               ; link and scene values stay; no plan
      / [149, automix-group]                   ; AddAutomixGroup: at the end; a plan
-     / [150, automix-group-id]                ; RemoveAutomixGroup: its values go from scenes,
-                                              ; MIDI and soft keys; a plan
+     / [150, automix-group-id]                ; RemoveAutomixGroup: its values go from MIDI
+                                              ; and soft keys, not scene bodies; a plan
      / [151, automix-group-id, tstr]          ; RenameAutomixGroup: no plan
      / [152, automix-group-id, channel-id, bool] ; SetAutomixMember: add (moves it from another
                                               ; group, with its values) or remove; a plan

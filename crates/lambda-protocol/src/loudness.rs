@@ -83,7 +83,7 @@ pub struct LoudnessMeter {
     #[cbor(n(6), with = "lambda_model::cbor::floats")]
     pub true_peak_max: Vec<f32>,
     /// Key 7: the phase correlation, -1 to +1. Absent for a mono tap.
-    #[cbor(n(7), with = "lambda_model::cbor::opt_float", has_nil)]
+    #[cbor(n(7), with = "lambda_model::cbor::float_or_nil")]
     pub correlation: Option<f32>,
     /// Key 8: true while the integrated loudness and the range run.
     #[n(8)]

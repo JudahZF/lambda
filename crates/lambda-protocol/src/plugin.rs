@@ -84,7 +84,6 @@ pub enum PluginRequest {
     /// `Failed(StateNotFound)` when the engine does not have the state.
     #[n(9)]
     GetState {
-        /// The state.
         #[n(0)]
         state: StateHash,
         /// The byte offset.

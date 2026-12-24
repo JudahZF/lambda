@@ -137,10 +137,8 @@ object_id!(
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Encode, Decode)]
 #[cbor(flat)]
 pub enum StripRef {
-    /// A channel.
     #[n(0)]
     Channel(#[n(0)] ChannelId),
-    /// A bus.
     #[n(1)]
     Bus(#[n(0)] BusId),
 }
@@ -150,16 +148,13 @@ pub enum StripRef {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Encode, Decode)]
 #[cbor(flat)]
 pub enum ObjectRef {
-    /// A channel.
     #[n(0)]
     Channel(#[n(0)] ChannelId),
-    /// A bus.
     #[n(1)]
     Bus(#[n(0)] BusId),
     /// An FX instance.
     #[n(2)]
     Fx(#[n(0)] FxId),
-    /// A scene.
     #[n(3)]
     Scene(#[n(0)] SceneId),
     /// A channel template.
@@ -168,40 +163,30 @@ pub enum ObjectRef {
     /// An AES67 receive or send.
     #[n(5)]
     Stream(#[n(0)] StreamId),
-    /// A layer.
     #[n(6)]
     Layer(#[n(0)] LayerId),
-    /// A DCA group.
     #[n(7)]
     Dca(#[n(0)] DcaId),
-    /// A mute group.
     #[n(8)]
     MuteGroup(#[n(0)] MuteGroupId),
-    /// A soft key.
     #[n(9)]
     SoftKey(#[n(0)] SoftKeyId),
-    /// An automix group.
     #[n(10)]
     AutomixGroup(#[n(0)] AutomixGroupId),
-    /// A gang.
     #[n(11)]
     Gang(#[n(0)] GangId),
-    /// A cue list.
     #[n(12)]
     CueList(#[n(0)] CueListId),
-    /// A preamp.
     #[n(30)]
     Preamp(#[n(0)] PreampId),
     /// An output alignment group.
     #[n(20)]
     AlignmentGroup(#[n(0)] AlignmentGroupId),
-    /// An object renderer.
     #[n(51)]
     Renderer(#[n(0)] RendererId),
 }
 
 impl ObjectRef {
-    /// The UUID of the object.
     pub const fn uuid(self) -> Uuid {
         match self {
             Self::Channel(ChannelId(id))
@@ -228,10 +213,8 @@ impl ObjectRef {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Encode, Decode)]
 #[cbor(flat)]
 pub enum GroupRef {
-    /// A DCA group.
     #[n(0)]
     Dca(#[n(0)] DcaId),
-    /// A mute group.
     #[n(1)]
     Mute(#[n(0)] MuteGroupId),
 }

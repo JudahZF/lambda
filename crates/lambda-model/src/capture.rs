@@ -51,10 +51,6 @@ pub enum SceneSet {
 
 impl Show {
     /// The scenes of `set` in number order, locked scenes too.
-    ///
-    /// # Errors
-    ///
-    /// [`ModelError::NotFound`] for a listed scene that does not exist.
     pub fn scene_set(&self, set: &SceneSet) -> Result<Vec<&Scene>, ModelError> {
         let mut scenes: Vec<&Scene> = match set {
             SceneSet::All => self.scenes.iter().collect(),
@@ -88,10 +84,6 @@ impl Show {
     /// The `PutScene` edits that copy the scope of `from` to each scene of
     /// `set` but `from` and the locked scenes. Their bodies do not change,
     /// so each keeps what it stored ([`Scene::stored`]).
-    ///
-    /// # Errors
-    ///
-    /// [`ModelError::NotFound`] for `from` or a listed scene.
     pub fn copy_scope_edits(&self, from: SceneId, set: &SceneSet) -> Result<Vec<Edit>, ModelError> {
         let scope = &self.scene(from)?.scope;
         Ok((self.scene_set(set)?.into_iter())
