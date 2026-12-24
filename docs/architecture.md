@@ -3993,7 +3993,6 @@ generation.
 
 ### 8.10 Remote preamps
 
-The faults and console features plan, package F1, and decisions 10 and 11.
 A preamp is the analogue gain, pad, phantom power and high-pass filter of
 one physical input, such as an input of a Phonon stage box (Phonon 16·8
 spec, section 07) or of a local interface. No engine runs it; the host
@@ -4015,11 +4014,10 @@ need no plan; a removal also takes the preamp out of every scene. They are
 edits and not parameters: a parameter needs a slot in the engine's plan, and
 a preamp has no DSP.
 
-*Driver targets* (plan `2026-11-16-lambda-preamp-driver-packages`, phase
-P1). `PreampTarget::Driver { driver, device, input }` names an input of a
-box behind a preamp driver package: the package name (lower-case letters,
-digits and hyphens, at most 32 bytes), the device ID that the driver gives
-the box (1 to 128 bytes, from its hardware) and the input
+*Driver targets.* `PreampTarget::Driver { driver, device, input }` names an
+input of a box behind a preamp driver package: the package name (lower-case
+letters, digits and hyphens, at most 32 bytes), the device ID that the
+driver gives the box (1 to 128 bytes, from its hardware) and the input
 (`ModelError::PreampDriver`, 146, else). A driver does not know where the
 audio arrives, so a driver preamp has a link (`Preamp::link`, preamp key
 3, absent while empty): the engine inputs that it feeds, at most 16, set
@@ -4045,7 +4043,7 @@ edits (`Show::plan_preamp_recall`), which the engine commits with the
 scene pointers, at the start of the recall; the undo record keeps the
 values before it. A new show's safes hold `Preamps`
 (`RecallScope::new_show_safes`, in every starter), so no recall moves a
-preamp until the operator changes the safes (decision 10). A show from
+preamp until the operator changes the safes. A show from
 before preamps keeps its own safes. Phantom power and the high-pass
 filter are never in a scene: a scene has no place for them.
 
@@ -4177,25 +4175,24 @@ engine pushes, and builds the host report part.
   power. A link outage pushes nothing; the values that wait are sent again
   when the device answers.
 
-**Ownership** (decision 11). A protected pair is one owner. The pair owns
-a target when the device names this controller's identity as its holder,
-or names no holder and the host setting `preamp_owner` names it
+**Ownership.** A protected pair is one owner. The pair owns a target when
+the device names this controller's identity as its holder, or names no
+holder and the host setting `preamp_owner` names it
 (`HostChange::PreampOwner`, 13, the whole list; host settings key 14; the
 `preamps` file of the data directory). Only the engine of the pair that is
 in control pushes, and only to a target that its own setting names; the
 engine that follows pushes nothing, and neither compensates a step of a
-target that the pair owns. Give both engines of a pair the same owner
-list. With no owner set the host changes no device. Who may set a Phonon
-input is the device's rule too; that schema is Phonon's. A preamp that
-moves to another target (`Edit::MovePreamp`, by this engine's client, the
-other engine's or an undo) takes this host's owner entry with it
-(`Preamps::take_moves`; plan decision 5): the moves of one pass apply at
-once, as one mapping from old targets to new ones (`preamp::move_owners`),
-and the host saves the settings. A target that a moved preamp reached is
-owned if and only if that preamp's old target was, so the spare is owned
-where the broken box was, and two preamps that swap targets each keep
-their own ownership. The next pass sends the new target gain, pad and
-high-pass, and never phantom power.
+target that the pair owns. Give both engines of a pair the same owner list.
+With no owner set the host changes no device. Who may set a Phonon input is
+the device's rule too; that schema is Phonon's. A preamp that moves to
+another target (`Edit::MovePreamp`, by this engine's client, the other
+engine's or an undo) takes this host's owner entry with it
+(`Preamps::take_moves`): the moves of one pass apply at once, as one mapping
+from old targets to new ones (`preamp::move_owners`), and the host saves the
+settings. A target that a moved preamp reached is owned if and only if that
+preamp's old target was, so the spare is owned where the broken box was, and
+two preamps that swap targets each keep their own ownership. The next pass
+sends the new target gain, pad and high-pass, and never phantom power.
 
 **Driver routes.** A driver may give an input a route: the local audio
 device and channel that carry its audio (`spec/preamp-driver.cddl`
@@ -4216,128 +4213,59 @@ it), `unconfirmed` (key 6: values that the device has not confirmed after
 phantom power while this engine is the owner and the device's differs). A
 UI finds a channel's preamp from the input of its active source.
 
-**Preamp drivers** (plan `2026-11-16-lambda-preamp-driver-packages`).
-A driver is a program for one family of boxes, in a package folder
-`preamp-drivers/<name>/` of the data directory: `driver.json` and the
-program. The folder name is the package name and must equal the
-manifest's `name`. The contract of a driver is `docs/preamp-drivers.md`
-(the author's guide) and `spec/preamp-driver.cddl` (the messages and the
-manifest); `crates/lambda-preamp-driver` implements both sides of it and
-depends on no other Lambda crate. `preamp::Drivers` runs on the control
-thread at each preamp pass, with no disk I/O of its own: a worker thread
-lists at most 64 packages every 2 s (the first 64 folders by name of at
-most 1024 entries; a `driver.json` must be a regular file of at most
-64 KiB) and hashes the package of a `DriverOn`, and its answers arrive at
-a later pass. `Drivers` starts a supervisor for each driver that the host settings have on
-(`HostSettings::drivers`, the `drivers` file) and whose package is usable
-(a manifest that reads, this platform, protocol 1) and not changed, adds
-its `DriverBackend` under `BackendKey::Driver(name)`, and stops and
-removes one that is turned off, removed or changed; a new setting value,
-or a new hash when the operator turns it on again, starts it again. It builds host report key 61: each installed package with its
-state, the messages and values dropped (by the supervisor and by
-`Preamps`), the gains off the offer, the starts, the refused offers and
-the manifest's settings (key and title, key 8). A driver target's name is
-"<box name> · <input name>": a client adds the driver's title.
+**Preamp drivers.** A driver is a program for one family of boxes, in a
+package folder `preamp-drivers/<name>/` of the data directory.
+[preamp-drivers.md](preamp-drivers.md) is its contract, with every rule and
+number: what a driver does (section 3), the manifest, the hash and the run
+copy (section 4), the messages and limits (section 5) and what the host does
+with a driver (section 6: start, stop, silence, back-off, offers and
+states). `spec/preamp-driver.cddl` is the schema.
+`crates/lambda-preamp-driver` implements both sides and depends on no other
+Lambda crate.
 
-- *Trust.* `HostChange::DriverOn` asks the worker for the SHA-256 of the
-  package as it is then: every entry of the folder in the order of the
-  relative paths, a file as its path and contents, a link as its path and
-  the path that it names; a link that leaves the folder, an entry that is
-  neither a file, a link nor a folder, more than 10 000 entries, or more
-  than 128 MiB of files refuse the package. The driver reads `Starting`
-  meanwhile, and the answer to the change does not hold the hash. When
-  the hash arrives, the host puts it into the settings and saves them;
-  when it fails, the driver stays off and reads `Stopped` ("it was not
-  turned on: …"). `DriverSetting` sets one text value of a key that the
-  manifest lists (at most 128 bytes; empty removes it).
-- *The run copy.* Each start, also one after a fault, runs on the
-  supervisor's start thread: it removes the older run copy, copies the
-  package to a new folder under `preamp-driver-run/<name>/`, hashes the
-  copy and compares it with the approved hash (a different hash turns the
-  driver off with the state `Changed` until the operator turns it on
-  again), checks that `run` names a file inside the copy, and makes the
-  state directory (`package::copy_for_run`). So what runs is exactly what
-  was hashed, also when an update replaces the program after the hash.
-  The copy guards against a package that changes under a running system,
-  not against another program with the engine's rights, which can change
-  the copy too.
-- *The process.* The program of the run copy starts with the copy as its
-  working directory and its three pipes. A started process is always
-  stopped and reaped: also one whose start the host abandons (the driver
-  is turned off or gets a new setting while its start thread runs), and
-  one that drops without a stop. The host sends its hello (protocol 1,
-  the setting values in the manifest's order, the state directory
-  `preamp-driver-state/<name>/`) and `InControl` with the role, and again
-  `InControl` with the role as it is when the role changes or the owned
-  targets of that driver change, which voids every set that waits in the
-  driver. The driver's error output goes to the engine's log, a line at
-  most 512 bytes, with the driver's name.
+A driver is a process, and not a library or a WASM module: a fault in it
+cannot stop the engine, it can link a vendor library whose licence keeps it
+out of Lambda, and it has its own release dates. It talks over its standard
+input and output, so there is no socket and no question of who may connect.
+It only translates: the host keeps ownership, the phantom rule, the order,
+range checks and retries. The crate's `run` owns the order of writes and the
+checks before a write, so an author who uses it cannot get them wrong.
+
+- *Packages.* `preamp::Drivers` runs on the control thread at each preamp
+  pass, with no disk I/O of its own: a worker thread lists the packages and
+  hashes the package of a `DriverOn`, and its answers arrive at a later
+  pass. When a hash arrives, the host puts it into the settings and saves
+  them on the control thread. `Drivers` starts a supervisor for each driver
+  that the host settings have on (`HostSettings::drivers`, the `drivers`
+  file) and whose package is usable and not changed, and adds its
+  `DriverBackend` under `BackendKey::Driver(name)`. It removes the backend
+  of a driver that is turned off, removed or changed, and starts it again
+  for a new setting value or a new hash. It builds host report key 61 from
+  the supervisors and the counts of `Preamps`. A driver target's name is
+  "<box name> · <input name>": a client adds the driver's title.
+- *Start.* The supervisor's start thread makes and checks the run copy
+  (`package::copy_for_run`), so what runs is what was hashed.
 - *Threads and queues.* A reader thread merges the driver's messages into
   a mailbox: the newest state of each input that the driver announced,
   each new or changed box, the hello, the time of the last message and
   the dropped count; the control thread takes it under a lock that the
-  reader holds for a merge only. So a flood of states keeps the newest of
-  each input, and its memory is bounded by the announced inputs. A writer
-  thread writes a queue of 1024 messages; a full queue means a driver
-  that does not read its input, and it stops. The control loop never
-  waits for a driver: a stop drops the queue (the writer closes the
-  driver's input) and hands the child to a thread that waits 1 s, then
-  kills it and reaps it. Dropping the host stops every driver and waits
+  reader holds for a merge only. A writer thread writes a queue of 1024
+  messages; a full queue means a driver that does not read its input, and
+  it stops, so a role change is never lost. The control loop never waits
+  for a driver: a stop drops the queue (the writer closes the driver's
+  input) and hands the child to a thread that waits, then kills it and
+  reaps it. A start that the host abandons goes to a thread that stops the
+  process that it gives. Dropping the host stops every driver and waits
   for those threads.
-- *Limits.* A message over 64 KiB, or one that is not CBOR, stops the
-  driver with the reason. A message of a known kind that does not match
-  the schema is dropped and counted. At most 64 boxes for a driver in
-  total, across its processes, and 128 inputs a box; more, and a state of
-  an input that the driver did not announce, are left out and counted. A
-  start forgets the boxes that the show does not name. Names are cut to
-  128 bytes.
-- *Numbers.* Each set carries the supervisor's next number, which keeps
-  rising across the driver's processes; each state of an input carries
-  the driver's `done` to `Preamps` (the confirmation rule above).
-- *Silence and stops.* An input with no state for 10 s reads Offline. A
-  driver that sends nothing for 10 s is stopped as one that stopped, so a
-  set that waited in its pipe dies with it. A driver that stops reads
-  Offline (a `voided` report for each input) and stays in the show; its
-  boxes stay known, and its next start forgets those that the show does
-  not name. It starts again after 1 s, doubling to 30 s; after 5
-  starts in a minute it stays stopped, with the reason, until
-  `HostRequest::StartDriver`, which starts it with a fresh count.
 - *Rules for a driver target* in `Preamps`, beside the rules for every
-  target above: a driver target's engine inputs are the show's link; a
-  driver whose box has no boot number gives none, and the host then never
-  re-pushes phantom power to it; a raising change waits the offer's
-  `pad_settle_ms` after a pad change; `InControl` follows the redundancy
-  role and each change of this driver's owned targets; an input with no
-  state for 10 s reads Offline; a gain in range that is not offered is
-  shown and counted (`off_offer`). A driver reports no gain step, so a
-  gain change by another controller shows as the box's true gain, and the
-  engine applies no offset.
-- *The driver side.* `lambda_preamp_driver::run` serves the host for a
-  driver author's `Driver` (`devices`, `read`, `write`, optional
-  `read_all`, `boot`): it ends before it makes the driver, with its hello
-  and a failure, when the host's hello does not list its protocol; it
-  reads its input on a thread of its own, which applies each message (the
-  role, the void of an `InControl`, a new set with its arrival time, the
-  replacement of an older one) under one lock; it writes nothing before
-  the first `InControl` that is true, voids what waits on each
-  `InControl`, replaces a waiting set by a newer one of the same kind,
-  drops a set 2 s after its arrival if it is not written, writes one input
-  at a time (the next write waits for a read that shows the last one, or
-  for the box's longest mute plus 250 ms), writes nothing for that mute
-  time after a start, reads before each write, and makes the check before
-  the write and the write itself under that lock, so every message that
-  it has read is in the check (a message still in the pipe is not). It
-  sends a state of each input about once a second (with `read_all` when
-  the driver has it), at once after a write, and the empty state while it
-  knows no box; each input of a state carries `done`, taken at the read.
-  A failed `make` ends it with "the driver could not start: …". The guide
-  lists what the author must still do (a state only from a read of the
-  box, the whole record from that read, a hardware device ID, a boot
-  number only from the box, the longest mute, fast reads, no writes into
-  the package or its run copy).
+  target above: its engine inputs are the show's link; a driver that stops
+  gives a `voided` report for each input, so its next process never gets
+  48 V from a press made before; and it reports no gain step, so the engine
+  applies no offset. The set numbers keep rising across the driver's
+  processes.
 - *Tests.* `tools/preamp-driver-example/tests/host.rs` and `host_remote.rs`
   install the example driver as packages of a test's data directory and
-  run every rule above with the process, at 10 times real time
+  run the rules with the process, at 10 times real time
   (`HostConfig::driver_time_scale` and the driver's `time-scale`). They
   live in the tool's crate because only its own tests get the program's
   path from Cargo.
@@ -4355,7 +4283,7 @@ is the engine input frame count. `HostConfig::fake_preamps` adds it as a
 backend; `lambda-engine serve --fake-preamps N` and the desktop app's
 `--fake-preamps N` are development options for it.
 
-**Gain compensation** (package F2). When another controller (the gain
+**Gain compensation.** When another controller (the gain
 owner) steps the analogue gain of a target, the backend reports the old
 gain, the new gain and the engine input frame N of the first sample at the
 new gain (`GainStep`). An engine that does not own the target applies the
@@ -4426,35 +4354,22 @@ hears its own change; nor does the other engine of its protected pair.
   running engine, and the device reports that the host dropped
   (`rejected`). Absent while there is none of them.
 
-**Phonon over Tunnel, a draft** (package F3, decision 12).
-`preamp::PhononDraft` speaks Lambda's draft schema
-(`preamp::phonon_draft::messages`, `docs/preamp-phonon-draft.md`) on the
-Tunnel product channel, namespace 6, which the Tunnel and Phonon change
-proposal asks for and which neither has accepted. It finds Phonons in the
-registry (a source endpoint of a device whose model starts with
-"Phonon", at most 64 inputs), the engine inputs that each Phonon input
-feeds from the routes into "Lambda inputs" (read every 250 ms), and the
-flow latencies from the flows (every second). It subscribes to each
-active Phonon every second under this engine's controller identity
-(`owner_identity`: the "Lambda inputs" endpoint ID of a standalone engine;
-one identity from the protected group for both engines of a pair), with
-the inputs that the pair owns as claims, so the engine in control pushes
-after a takeover with no new claim. Each state report carries the boot
-number of the last `hello`. A subscribe that cannot be delivered, or an
-inactive endpoint, makes every input of that Phonon read offline; its
-boot number and values stay. A `gain-step` becomes a `GainStep`; a restore
-(the owner's first gain set after a boot) is a report whose gain is the
-new reference. Every message is checked: one that does not decode, names
-an input that the Phonon does not have, or holds a gain or high-pass
-outside the offer is dropped and counted. The host starts it only with
-`HostConfig::phonon_draft` (`lambda-engine serve --phonon-draft on`, a
-development option, off by default; it runs beside the fake device and
-the drivers), on the Tunnel clock, once the Tunnel device is adopted; a
-new Tunnel device gets a new backend. Each control pass removes it, and
-clears every offset that it made, while the show is not on the Tunnel
-clock; the other backends stay as they are. The tests run it
-against a simulated Phonon on `tunnel-device`'s simulated product channel
-(`tests/phonon_draft_sim.rs`).
+**Phonon over Tunnel, a draft.** `preamp::PhononDraft` speaks Lambda's
+draft schema on the Tunnel product channel.
+[preamp-phonon-draft.md](preamp-phonon-draft.md) has the messages, the
+controller identity, the claims, the checks and what is open. The backend
+finds Phonons in the registry (a source endpoint of a device whose model
+starts with "Phonon", at most 64 inputs), the engine inputs that each Phonon
+input feeds from the routes into "Lambda inputs" (read every 250 ms), and
+the flow latencies from the flows (every second). A subscribe that cannot be
+delivered, or an inactive endpoint, makes every input of that Phonon read
+offline; its boot number and values stay. The host starts the backend only
+with `HostConfig::phonon_draft` (`lambda-engine serve --phonon-draft on`, a
+development option, off by default; it runs beside the fake device and the
+drivers), on the Tunnel clock, once the Tunnel device is adopted; a new
+Tunnel device gets a new backend. Each control pass removes it, and clears
+every offset that it made, while the show is not on the Tunnel clock; the
+other backends stay as they are.
 
 ### 8.11 Recorder and player
 
