@@ -551,9 +551,20 @@ impl EngineControl {
         let mut after = self.show.clone();
         (after.apply_in_place(edits))
             .and_then(|()| after.apply_sets(start))
-            .and_then(|()| after.apply_sets(end))
             .map_err(|error| self.invalid(error))?;
-        self.admit(&after, &retaps, now, self.admission.bound_ns)
+        // An over-budget start can lower the ceiling for the end. Check
+        // against the plan that will actually be running after the start.
+        let mut ceiling = self.admission.bound_ns;
+        if ceiling > self.admission.budget_ns
+            && (edits.iter().any(super::needs_plan) || start.iter().any(|set| self.retaps(set)))
+            && let Some((_, _, admission)) = self
+                .admit(&after, &retaps, now, ceiling)
+                .map_err(|reasons| self.rejected(reasons))?
+        {
+            ceiling = admission.bound_ns;
+        }
+        after.apply_sets(end).map_err(|error| self.invalid(error))?;
+        self.admit(&after, &retaps, now, ceiling)
             .map(drop)
             .map_err(|reasons| self.rejected(reasons))
     }

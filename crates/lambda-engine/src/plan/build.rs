@@ -894,6 +894,11 @@ impl Plan {
         self.layout.latency()
     }
 
+    /// One full set of control changes, bounded by the parameter ring.
+    pub(crate) fn record_limit(&self) -> usize {
+        self.layout.targets.len().min(crate::runtime::PARAM_RING)
+    }
+
     /// The slot of `target` in this plan, or `None` if the plan has no such
     /// target. Control thread; no allocation.
     pub fn param_slot(&self, target: &ParamRef) -> Option<ParamSlot> {

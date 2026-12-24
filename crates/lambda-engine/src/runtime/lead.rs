@@ -161,6 +161,12 @@ impl Lead {
                 // A wake that comes before the park makes the park return
                 // at once, so no block is missed.
                 Step::Idle => {
+                    // A clockless lead must still make room for control.
+                    // The idle pass immediately after a block must not
+                    // consume a second batch of parameter records.
+                    if !ran {
+                        self.apply_params();
+                    }
                     self.shared.clocked.store(mem::take(&mut ran), Relaxed);
                     thread::park();
                 }
@@ -211,10 +217,10 @@ impl Lead {
             self.pool.wake_helpers();
         }
         self.install_plans();
-        self.apply_params();
         if self.shared.captured.load(Acquire) == self.taken {
             return Step::Idle;
         }
+        self.apply_params();
         self.analysing = self.current.latch_taps(self.analysing);
         self.take_input();
         self.pool.run_block();
@@ -283,7 +289,12 @@ impl Lead {
     /// Applies the queued parameter records of the installed plan.
     fn apply_params(&mut self) {
         let id = self.current.id();
-        while let Ok(&record) = self.rings.params.peek() {
+        // Repeated writes to one slot and concurrent refills can exceed
+        // a full recall. Leave excess records in order for the next block.
+        for _ in 0..self.current.record_limit() {
+            let Ok(&record) = self.rings.params.peek() else {
+                break;
+            };
             match record.plan.cmp(&id) {
                 Ordering::Greater => return,
                 Ordering::Equal => self.current.apply(record.slot, record.value),

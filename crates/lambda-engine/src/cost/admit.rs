@@ -204,15 +204,16 @@ fn lead_ns(records: usize, model: &CostModel, workers: usize) -> u64 {
     (model.records_ns(records, workers)).saturating_add(model.wake_ns(workers))
 }
 
-/// The most parameter records that the lead applies in one block: one for
-/// each strip parameter of `show`, as a scene recall sends them, up to what
-/// the parameter ring holds. Plug-in values go to the workers of the
-/// plug-ins, not to the lead.
+/// The lead takes at most one ring or one slot table per block, whichever
+/// is smaller. Count all potential slots, even if this layout omits a cue.
+/// Plug-in values go to the plug-in workers.
 fn record_count(show: &Show) -> usize {
     let lookup = show.lookup();
     (show.strips())
         .flat_map(|strip| lookup.strip_values(strip.strip_ref()))
         .filter(|(target, _)| !matches!(target, ParamRef::Plugin(..)))
+        .map(|(target, _)| target)
+        .chain(crate::plan::non_strip_params(show))
         .take(PARAM_RING)
         .count()
 }
@@ -745,6 +746,17 @@ mod tests {
             };
             count
         ]]
+    }
+
+    #[test]
+    fn even_a_show_without_strips_prices_its_control_records() {
+        let (show, plan, policy) = setup();
+        let model = CostModel::free(plan.rate, plan.block).with_lead(vec![0], vec![1]);
+        let admitted = admit(&show, &[], &model, &plan, plan.io, &policy, true).unwrap();
+        assert!(
+            admitted.bound_ns >= 6,
+            "generator and talkback alone have six slots"
+        );
     }
 
     #[test]

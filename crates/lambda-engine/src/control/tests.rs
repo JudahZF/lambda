@@ -3891,6 +3891,64 @@ fn a_ramped_recall_with_a_tap_change_that_does_not_fit_is_refused_at_the_start()
     assert!(control.recall_ends.is_empty());
 }
 
+/// The action drops a compensation stage at the start. The stored tap
+/// restores the same cost on another bus at the end, above the new bound.
+#[test]
+fn over_budget_recall_checks_the_end_against_the_cheaper_start() {
+    use lambda_model::{
+        BusId, BusSend, FxInstance, FxKind, MidiAction, Setting, SoftKeyAction, Tap,
+    };
+
+    let (mut show, first) = limited_send();
+    // Seven limiters at 48 kHz need 504 frames, just over one 10 ms stage.
+    for slot in &mut show.channels[0].inserts[1..7] {
+        let limiter = FxInstance::new(FxId::generate(), FxKind::Limiter, Width::Mono);
+        *slot = Some(limiter.id);
+        show.fx.push(limiter);
+    }
+    show.channels[0].sends[0].tap = Tap::PostFader;
+    let mut bus = show.buses[0].clone();
+    bus.id = BusId::generate();
+    let second = ParamRef::Send {
+        from: StripRef::Channel(show.channels[0].id),
+        to: bus.id,
+        param: SendParam::Tap,
+    };
+    show.channels[0]
+        .sends
+        .push(BusSend::new(bus.id, Tap::PreFader));
+    show.buses.push(bus);
+    let values = vec![Setting {
+        target: second,
+        value: ParamValue::Tap(Tap::PostFader),
+    }];
+    let mut stored = scene_of(&mut show, values, Ramp::from_ms(1_000).unwrap());
+    stored
+        .actions
+        .push(SoftKeyAction::Control(MidiAction::SetTo {
+            target: first,
+            value: ParamValue::Tap(Tap::PreFader),
+        }));
+    let id = stored.id;
+    show.scenes.push(stored);
+    // The unknown-op price puts even the cheaper start above budget.
+    let mut config = config(8, None);
+    config.costs =
+        CostModel::measured(config.plan.rate, config.plan.block, HashMap::new(), vec![0]);
+    let mut engine = start(config, show, ()).unwrap();
+    let control = &mut engine.control;
+    let before = control.show().clone();
+    let response = scene(control, SceneRequest::Recall(id), Instant::now());
+    assert!(
+        matches!(response, Response::Rejected(ref rejected) if rejected.reasons[0].limit == Limit::DspBudget),
+        "{response:?}"
+    );
+    assert_eq!(control.show(), &before);
+    assert_eq!(control.revision(), Revision(0));
+    assert!(control.recall_ends.is_empty());
+    assert!(control.undo.is_none());
+}
+
 /// Finding A2: when an end value no longer holds because the show changed
 /// during the ramp (here the tap change's new plan no longer fits), the
 /// other end values still apply, the pointers keep the scene and the host

@@ -153,8 +153,10 @@ call. They match Tunnel `docs/architecture.md` section 10.
   taps, with their mute gains, for as many blocks as the longest
   compensation delay of its sends. A send of a mono or stereo strip into a
   mono or stereo bus reads the delayed samples there, and its own delay
-  rests, also while a new plan's change of the delay crossfades. Its own
-  delay runs while it holds other samples than the tap: a new send that
+  rests even during a single-stage delay crossfade. A chain of stages
+  uses its private delay during a crossfade and until all stages settle
+  and matching samples refill the delay's full capacity. Its own delay
+  also runs while it holds other samples than the tap: a new send that
   rises, a new route, a new pre-fader point.
   While no source of a bus moves, the bus keeps its sources as a list and
   adds them up to 8 in a pass, in source order, so every sum has the bits
@@ -832,9 +834,12 @@ call. They match Tunnel `docs/architecture.md` section 10.
   bug and panics in tests.
 - Admission: the bound of a block has three parts, each at its measured
   price (`cost/admit.rs`).
-  1. One parameter record for each strip parameter of the show, up to the
-     4096 that the ring holds, as a scene recall sends them, and one wake of
-     the pool. The lead applies the records alone, before the workers start.
+  1. One parameter record per potential plan slot, including cues, signal
+     controls and automix, up to the 4096 that the ring holds, and one wake
+     of the pool. Before the workers start, the lead consumes at most the
+     smaller of the installed slot count and ring capacity. Repeated writes
+     and stale records count toward the limit. Excess records stay in order
+     for subsequent blocks.
      Then each worker fetches the state that the lead wrote from the lead's
      cache, so a record costs more with more workers, and the table has its
      price for each worker count. This part does not get shorter with the

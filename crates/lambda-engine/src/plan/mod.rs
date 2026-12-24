@@ -180,7 +180,7 @@ pub use analyser::{
 pub use buffer::{Channels, ChannelsMut, Planar};
 pub use build::Plan;
 pub use layout::Layout;
-pub(crate) use layout::{RackPlan, admit_batched};
+pub(crate) use layout::{RackPlan, admit_batched, non_strip_params};
 pub use meters::{FxCells, MeteredFx, Meters};
 
 /// The batch weight of one layer-0 task, in plain mono channels: a batch

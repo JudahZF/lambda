@@ -1450,6 +1450,17 @@ fn layers(
     layers
 }
 
+/// Non-strip candidates for the slot table and the admission bound.
+pub(crate) fn non_strip_params(show: &Show) -> impl Iterator<Item = ParamRef> + '_ {
+    (CueId::ALL.into_iter())
+        .flat_map(|cue| {
+            std::iter::once(ParamRef::cue_level(cue))
+                .chain(CueParam::ALL.map(|param| ParamRef::cue_param(cue, param)))
+        })
+        .chain(SIGNAL_PARAMS)
+        .chain(show.automix_params())
+}
+
 /// The slot index, the slot targets and the show values: every parameter
 /// of every strip, then the cue buses in `cues`, the generator and
 /// talkback. A fader or mute holds the acting value of its strip, with its
@@ -1557,13 +1568,7 @@ fn slot_table(
     let mut targets = Vec::new();
     let mut values = Vec::new();
     let lookup = show.lookup();
-    let others = (CueId::ALL.into_iter())
-        .flat_map(|cue| {
-            std::iter::once(ParamRef::cue_level(cue))
-                .chain(CueParam::ALL.map(|param| ParamRef::cue_param(cue, param)))
-        })
-        .chain(SIGNAL_PARAMS)
-        .chain(show.automix_params());
+    let others = non_strip_params(show);
     let params = (show.strips())
         .flat_map(|view| lookup.strip_values(view.strip_ref()))
         .chain(others.map(|param| (param, lookup.param(&param))));

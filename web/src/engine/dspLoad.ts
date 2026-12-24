@@ -61,7 +61,7 @@ export function dspOverload(engine: EngineStatus): { silent: boolean; message: s
   if (!Number.isSafeInteger(load.usedNs)) {
     return {
       silent,
-      message: `${effect}: no usable DSP costs for this rate and block size. Measure the DSP costs again in the engine settings.`,
+      message: `${effect}: no usable DSP costs for this rate and block size. Measure the DSP costs again with the lambda-engine calibrate command.`,
     };
   }
   const ms = (ns: number) => `${(ns / 1e6).toFixed(3)} ms`;
@@ -69,6 +69,6 @@ export function dspOverload(engine: EngineStatus): { silent: boolean; message: s
     silent,
     message:
       `${effect}: the show needs ${ms(load.usedNs)} per block, budget ${ms(load.budgetNs)}. ` +
-      "Disable or remove inserts (bypass does not help), or use a larger block or more workers in the engine settings.",
+      "Disable or remove inserts, or increase the block size or worker count in a paired client with engine settings. This web console cannot change them.",
   };
 }
