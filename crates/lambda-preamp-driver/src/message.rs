@@ -122,8 +122,9 @@ pub struct Device {
 }
 
 impl Device {
-    /// Checks the limits of section 03: the texts, the input count, each
-    /// input number once, and the gain spans of each offer.
+    /// Checks the limits of `docs/preamp-drivers.md` section 5.4: the texts,
+    /// the input count, each input number once, and the gain spans of each
+    /// offer.
     ///
     /// # Errors
     ///

@@ -49,7 +49,6 @@ impl Packet {
         Some(packet)
     }
 
-    /// The bytes.
     pub fn bytes(&self) -> &[u8] {
         &self.bytes[..usize::from(self.len)]
     }
@@ -74,34 +73,23 @@ pub mod note {
     pub const SEND: u8 = 0x29;
     /// Assign "Pan/Surround": the V-Pots set the pan.
     pub const PAN: u8 = 0x2a;
-    /// Bank left.
     pub const BANK_LEFT: u8 = 0x2e;
-    /// Bank right.
     pub const BANK_RIGHT: u8 = 0x2f;
-    /// Channel left.
     pub const CHANNEL_LEFT: u8 = 0x30;
-    /// Channel right.
     pub const CHANNEL_RIGHT: u8 = 0x31;
-    /// Flip.
     pub const FLIP: u8 = 0x32;
-    /// Name/Value.
     pub const NAME_VALUE: u8 = 0x34;
     /// F1; F2 to F8 follow.
     pub const F1: u8 = 0x36;
     /// The first of the eight view buttons (MIDI Tracks, Inputs, Audio
     /// Tracks, Audio Instruments, Aux, Busses, Outputs, User).
     pub const VIEW: u8 = 0x3e;
-    /// Shift.
     pub const SHIFT: u8 = 0x46;
-    /// Undo.
     pub const UNDO: u8 = 0x51;
-    /// Rewind.
     pub const REWIND: u8 = 0x5b;
     /// Fast forward.
     pub const FORWARD: u8 = 0x5c;
-    /// Stop.
     pub const STOP: u8 = 0x5d;
-    /// Play.
     pub const PLAY: u8 = 0x5e;
     /// Cursor up.
     pub const UP: u8 = 0x60;
@@ -120,33 +108,23 @@ pub mod note {
 pub enum Input {
     /// A button went down or up, by note.
     Button {
-        /// The note.
         note: u8,
         /// True when pressed.
         down: bool,
     },
     /// Fader 0 to 7, or the master (8), moved to a 14-bit position.
     Fader {
-        /// The fader.
         fader: u8,
         /// The position, 0 to 16383.
         value: u16,
     },
     /// V-Pot 0 to 7 turned this many steps (negative: counter-clockwise).
-    Vpot {
-        /// The V-Pot.
-        vpot: u8,
-        /// The steps.
-        steps: i8,
-    },
+    Vpot { vpot: u8, steps: i8 },
     /// A host connection query: at power-on, and the answer to a device
     /// query. A Logic Control unit waits for the challenge response.
     Query {
-        /// The device ID.
         device: u8,
-        /// The serial number.
         serial: [u8; 7],
-        /// The challenge.
         challenge: [u8; 4],
     },
     /// Another `SysEx` of a unit: a connection confirmation or a version
@@ -269,9 +247,7 @@ pub const fn lamp(note: u8, lamp: Lamp) -> [u8; 3] {
 /// The state of a lamp. A velocity of 1 makes it blink.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lamp {
-    /// Off.
     Off,
-    /// On.
     On,
     /// Blinking: a state that something else holds (a group mute, solo in
     /// place).
@@ -290,7 +266,6 @@ pub const fn ring(vpot: u8, value: u8) -> [u8; 3] {
     [0xb0, 0x30 + vpot, value & 0x7f]
 }
 
-/// The ring modes.
 pub mod ring_mode {
     /// One lamp at the position.
     pub const DOT: u8 = 0x00;

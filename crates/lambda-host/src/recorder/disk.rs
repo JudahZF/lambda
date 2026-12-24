@@ -49,7 +49,6 @@ pub(super) enum Event {
     Answered {
         /// Who asked.
         to: Asker,
-        /// The answer.
         response: Response,
         /// The job changed the folder (a delete, a rename, the last part
         /// of an upload) or failed so: the answer is also the notice.
@@ -375,8 +374,10 @@ pub(super) enum Job {
     /// Remove the part file of an upload that ended without its end: one
     /// that failed, expired or started again.
     Drop(PathBuf),
-    /// Delete `path`.
-    Delete { to: Asker, path: PathBuf },
+    Delete {
+        to: Asker,
+        path: PathBuf,
+    },
     /// Move `from` to `into`, never over a file.
     Rename {
         to: Asker,

@@ -44,7 +44,6 @@ pub struct NetStatus {
 /// Summary of one Tunnel device on the network.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct NetDevice {
-    /// Device name.
     pub name: String,
     /// Hardware or software model name.
     pub model: String,
@@ -55,11 +54,8 @@ pub struct NetDevice {
 /// Summary of one Tunnel source or sink endpoint.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct NetEndpoint {
-    /// Unique endpoint identifier.
     pub id: EndpointKey,
-    /// Source or sink direction.
     pub direction: Direction,
-    /// Human-readable label.
     pub label: String,
     /// Owning device name, when known.
     pub device: Option<String>,
@@ -70,7 +66,6 @@ pub struct NetEndpoint {
 /// Reference to one channel on a Tunnel endpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct NetChannel {
-    /// Endpoint identifier.
     pub endpoint: EndpointKey,
     /// Zero-based channel index.
     pub channel: u16,
@@ -79,9 +74,7 @@ pub struct NetChannel {
 /// A single channel-to-channel Tunnel route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct NetRoute {
-    /// Transmitting channel.
     pub source: NetChannel,
-    /// Receiving channel.
     pub sink: NetChannel,
 }
 
@@ -96,12 +89,9 @@ pub struct NetRouteSpan {
     pub count: NonZeroU16,
 }
 
-/// Route mutation operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RouteOp {
-    /// Add routes.
     Add,
-    /// Remove routes.
     Remove,
 }
 
@@ -133,11 +123,8 @@ pub struct NetworkState {
     pub inputs: EndpointKey,
     /// Endpoint key for Lambda's outputs.
     pub outputs: EndpointKey,
-    /// Discovered Tunnel devices.
     pub devices: Vec<NetDevice>,
-    /// Discovered Tunnel endpoints.
     pub endpoints: Vec<NetEndpoint>,
-    /// Active Tunnel routes.
     pub routes: Vec<NetRoute>,
     /// True while a query or route transaction is in flight.
     pub busy: bool,
@@ -146,7 +133,6 @@ pub struct NetworkState {
 }
 
 impl NetworkState {
-    /// Finds an endpoint by key.
     pub fn endpoint(&self, id: EndpointKey) -> Option<&NetEndpoint> {
         self.endpoints.iter().find(|endpoint| endpoint.id == id)
     }

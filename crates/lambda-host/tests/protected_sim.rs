@@ -1,11 +1,11 @@
 //! Two Lambda engines of one protected group in a simulated Tunnel system,
-//! in virtual time, through the failures of plan phase P5 (architecture
-//! section 8.8, Tunnel spec 03 section 9).
+//! in virtual time, through its failures (architecture section 8.8, Tunnel
+//! spec 03 section 9).
 //!
 //! - The Tunnel master is a device of its own. It sends the signal that
 //!   both engines mix, so neither engine is master-capable or master.
-//! - Each engine is a protected sender with the production [`EngineApp`]
-//!   and its [`Withhold`], the role ([`Redundancy`]) with the Tunnel switch
+//! - Each engine is a protected sender with the production
+//!   [`EngineApp`], the role ([`Redundancy`]) with the Tunnel switch
 //!   receiver and a control client for `ProtectSelect`, and the same show.
 //!   The lead steps right after the app in the same cycle, as in
 //!   `tunnel_sim.rs`. The host is modelled: a control pass every 5 ms of
@@ -24,7 +24,7 @@
 //!
 //! Each receiver checks every presented sample of channels 0 and 1 against
 //! the signal, delayed by the two flows and the engine latency, and records
-//! the step at each cut (the click size that P5 asks for).
+//! the step at each cut (the click size).
 
 use std::collections::VecDeque;
 use std::num::NonZeroU16;
@@ -1138,12 +1138,12 @@ impl Rig {
     }
 }
 
-/// Plan P5, every failure of the main with the show running: a DSP halt
-/// with the process alive (withhold), a takeover with edits on the backup
-/// that the old main follows, a lossless return, the loss of the main's
-/// links, packet loss at one receiver, a blocked switch report, and a kill
-/// of the main. 0 missing samples at every receiver for each, and no step
-/// at a cut beyond the signal's own.
+/// Every failure of the main with the show running: a DSP halt with the
+/// process alive (withhold), a takeover with edits on the backup that the
+/// old main follows, a lossless return, the loss of the main's links,
+/// packet loss at one receiver, a blocked switch report, and a kill of the
+/// main. 0 missing samples at every receiver for each, and no step at a cut
+/// beyond the signal's own.
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -1294,11 +1294,10 @@ fn the_backup_takes_over_with_no_missing_sample() {
     Rig::print_cuts("main killed", from, &cuts);
 }
 
-/// Plan P5, a cycle change of the main engine with the show running: no
-/// switch, and the new session plays within 1 s (the host restarts the
-/// session at its next pass). A kill of the main during a cycle change:
-/// every receiver switches when it arms again, 1 s after the commit
-/// (Tunnel AB-30).
+/// A cycle change of the main engine with the show running: no switch, and
+/// the new session plays within 10 ms (the host restarts the session at its
+/// next pass). A kill of the main during a cycle change: every receiver
+/// switches when it arms again, 1 s after the commit (Tunnel AB-30).
 #[test]
 fn a_cycle_change_does_not_switch_and_a_kill_during_it_does() {
     let mut rig = Rig::new(9);

@@ -32,11 +32,9 @@ const LOST: u64 = 16;
 /// The format of the audio in a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Format {
-    /// The track count.
     pub tracks: u16,
     /// The sample rate in Hz.
     pub rate: u32,
-    /// The sample format.
     pub sample: SampleFormat,
 }
 
@@ -50,7 +48,6 @@ impl Format {
 /// What a file's header says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
-    /// The audio format.
     pub format: Format,
     /// The byte offset of the first sample.
     pub data_offset: u64,
@@ -140,10 +137,6 @@ pub struct Writer {
 
 impl Writer {
     /// Writes the header of an empty file in `format` to `file`.
-    ///
-    /// # Errors
-    ///
-    /// The write failed.
     pub fn new(mut file: File, format: Format) -> io::Result<Self> {
         file.write_all(&header(format, 0, 0))?;
         Ok(Self {
@@ -155,10 +148,6 @@ impl Writer {
     }
 
     /// Adds encoded samples, whole frames.
-    ///
-    /// # Errors
-    ///
-    /// The write failed.
     pub fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.file.write_all(bytes)?;
         self.data_bytes += bytes.len() as u64;
@@ -167,10 +156,6 @@ impl Writer {
 
     /// Writes the header with the sizes of the samples so far, and makes
     /// the file durable up to them.
-    ///
-    /// # Errors
-    ///
-    /// The write failed.
     pub fn update(&mut self) -> io::Result<()> {
         self.file.seek(SeekFrom::Start(0))?;
         let header = header(self.format, self.data_bytes, self.trailer);
@@ -181,10 +166,6 @@ impl Writer {
 
     /// Ends the file: the pad byte of an odd length, a `lost` chunk with
     /// `lost` frames when it lost any, then [`Self::update`].
-    ///
-    /// # Errors
-    ///
-    /// The write failed.
     pub fn finish(mut self, lost: u64) -> io::Result<()> {
         if self.data_bytes & 1 == 1 {
             self.file.write_all(&[0])?;
@@ -412,9 +393,8 @@ mod tests {
         assert_eq!(read.format, format);
     }
 
-    /// Review finding C1: a declared size made the reader allocate up to
-    /// 4 GiB, and a size could send it past the file. Hostile headers now
-    /// end in an error or in a cut size, with no large allocation.
+    /// A declared size can ask for 4 GiB or point past the file. Such a header
+    /// ends in an error or in a cut size, with no large allocation.
     #[test]
     fn hostile_headers_cost_no_memory_and_end() {
         let format = Format {
@@ -448,8 +428,8 @@ mod tests {
         assert_eq!(read.frames, 2);
     }
 
-    /// Review finding C6: a float file passed a NaN or an infinity to the
-    /// engine. It plays 0 there.
+    /// A NaN or an infinity in a float file does not reach the engine: it plays
+    /// 0 there.
     #[test]
     fn a_float_that_is_not_finite_plays_as_zero() {
         let bytes: Vec<u8> = [f32::NAN, f32::INFINITY, 0.5]
@@ -461,8 +441,8 @@ mod tests {
         assert_eq!(out.map(f32::to_bits), [0.0_f32, 0.0, 0.5].map(f32::to_bits));
     }
 
-    /// Review finding C5: a finished take lost its count of lost frames.
-    /// The count stays in the file's `lost` chunk after the audio.
+    /// A finished take's count of lost frames stays in the file's `lost` chunk
+    /// after the audio.
     #[test]
     fn a_take_keeps_its_lost_frames() {
         let path = std::env::temp_dir().join(format!("lambda-lost-{}.wav", uuid::Uuid::now_v7()));

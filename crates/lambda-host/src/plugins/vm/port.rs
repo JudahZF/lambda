@@ -123,7 +123,7 @@ impl VmPort {
 mod tests {
     //! A host process plays the guest: it connects to a real port server, attaches to the
     //! bank once the host has written it, waits on its doorbell and answers each request with
-    //! its input. Correctness only (plan section 11, "Fake guest peer").
+    //! its input. Correctness only.
 
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};

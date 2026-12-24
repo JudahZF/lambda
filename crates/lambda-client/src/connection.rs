@@ -17,12 +17,10 @@ pub const RECONNECT_FIRST: Duration = Duration::from_millis(500);
 pub const RECONNECT_MAX: Duration = Duration::from_secs(5);
 const QUEUE: usize = 128;
 
-/// The state of a [`Connection`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnectionState {
     /// The link is opening, or opening again after a loss.
     Connecting,
-    /// The link is open.
     Connected,
     /// The link failed and does not open again. See [`Connection::failure`].
     Closed,
@@ -152,7 +150,6 @@ impl Connection {
         self.received.try_recv().ok()
     }
 
-    /// The current state.
     pub fn state(&self) -> ConnectionState {
         match self.status.state.load(Ordering::Acquire) {
             CONNECTING => ConnectionState::Connecting,

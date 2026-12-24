@@ -111,7 +111,6 @@ pub(crate) enum Command {
     PluginsCheck(PluginsCheck),
 }
 
-/// `plugins check`.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct PluginsCheck {
     pub folder: PathBuf,

@@ -199,7 +199,6 @@ struct Loaded {
 
 /// The next pass of a looped file, from its start.
 enum Next {
-    /// None.
     None,
     /// Its reader fills it; the real-time side does not have it.
     Staged(Feed),
@@ -418,10 +417,6 @@ pub struct Recorder {
 impl Recorder {
     /// The recorder of the `recordings` folder in `data`; makes the folder
     /// and starts its disk threads.
-    ///
-    /// # Errors
-    ///
-    /// The folder or a disk thread could not be made.
     pub fn start(data: &Path) -> io::Result<Self> {
         let folder = data.join("recordings");
         fs::create_dir_all(&folder)?;
@@ -1544,9 +1539,9 @@ mod tests {
         assert_eq!(stats.played.load(Relaxed), FRAMES as u64);
     }
 
-    /// Review finding C8: the player refused a file at another rate. A
-    /// 24 kHz file of one second plays as one second at 48 kHz, through
-    /// the reader's resampler, and its tone keeps its level.
+    /// A file at another rate plays: a 24 kHz file of one second plays as one
+    /// second at 48 kHz, through the reader's resampler, and its tone keeps its
+    /// level.
     #[test]
     #[allow(clippy::cast_possible_truncation, reason = "a test tone")]
     fn a_file_at_another_rate_plays_resampled() {
@@ -1597,10 +1592,8 @@ mod tests {
         clear(&root);
     }
 
-    /// Review finding C2: one upload slot served every client, so a second
-    /// client's upload of the same name deleted the first one's, and an
-    /// offset past the end overflowed. Each client has its own upload; a
-    /// second upload of a name is refused; a bad offset is out of order.
+    /// Each client has its own upload; a second upload of a name is refused; a
+    /// bad offset is out of order.
     #[test]
     fn an_upload_belongs_to_its_client() {
         let root = root("uploads");
@@ -1633,10 +1626,10 @@ mod tests {
         clear(&root);
     }
 
-    /// Review finding C3: an upload could replace a take that started
-    /// during the transfer. The recorder hands out names in one place: an
-    /// upload of the name that a take writes is refused, and a new take
-    /// does not take a name that an upload makes.
+    /// The recorder hands out names in one place, so an upload cannot replace a
+    /// take that started during the transfer: an upload of the name that a take
+    /// writes is refused, and a new take does not take a name that an upload
+    /// makes.
     #[test]
     fn a_take_and_an_upload_never_share_a_name() {
         let root = root("names");
@@ -1662,9 +1655,9 @@ mod tests {
         clear(&root);
     }
 
-    /// Review finding C4: a session restart ended a recording for good. At
-    /// the same rate it goes on at once in a new part with the gap named;
-    /// at another rate it stops and says why.
+    /// A session restart does not end a recording for good. At the same rate it
+    /// goes on at once in a new part with the gap named; at another rate it
+    /// stops and says why.
     #[test]
     fn a_recording_goes_on_after_a_session_restart() {
         let root = root("restart");
@@ -1693,9 +1686,8 @@ mod tests {
         clear(&root);
     }
 
-    /// Review finding C7: a cue bus's external input or the talkback input
-    /// on a Play track got silence: the player fed only channel sources
-    /// and tie lines.
+    /// The player feeds a cue bus's external input and the talkback input on a
+    /// Play track, not only channel sources and tie lines.
     #[test]
     fn the_player_feeds_the_cue_external_input_and_talkback() {
         let mut show = show();
@@ -1705,11 +1697,11 @@ mod tests {
         assert_eq!(player_reads(&show), 6);
     }
 
-    /// Review findings R14 and C2: a restart of an upload is checked before
-    /// the earlier upload goes, a refused restart leaves the earlier one as
-    /// it was, and an accepted one removes the earlier part file through the
-    /// ordered file worker; the earlier upload's answers do not touch the
-    /// new one. A restart while the last part is with the worker waits.
+    /// A restart of an upload is checked before the earlier upload goes, a
+    /// refused restart leaves the earlier one as it was, and an accepted one
+    /// removes the earlier part file through the ordered file worker; the
+    /// earlier upload's answers do not touch the new one. A restart while the
+    /// last part is with the worker waits.
     #[test]
     fn a_restarted_upload_replaces_the_earlier_one_cleanly() {
         let root = root("restart-upload");
@@ -1735,10 +1727,9 @@ mod tests {
         assert_eq!(recorder.request(ONE, upload(0, 8)), None);
         settle(&mut recorder);
         assert!(part(0).exists());
-        // Review finding C2 (round 5): a restart whose first part is longer
-        // than its file is refused before anything changes: the earlier
-        // upload, its part file and the records stay as they were. So does
-        // a refused empty restart.
+        // A restart whose first part is longer than its file is refused before
+        // anything changes: the earlier upload, its part file and the records stay
+        // as they were. So does a refused empty restart.
         let refused = recorder.request(ONE, upload(0, 2));
         assert_eq!(refused, Some(Response::Failed(Failure::ChunkOrder)));
         let empty = RecorderRequest::Upload {
@@ -1770,8 +1761,8 @@ mod tests {
         clear(&root);
     }
 
-    /// Review finding C3: a new take's name did not count a queued
-    /// rename's new name. Every name source counts, through one function.
+    /// Every name source counts for a new take's name, also a queued rename's
+    /// new name, through one function.
     #[test]
     fn a_new_take_does_not_take_a_queued_rename_name() {
         let root = root("rename-name");
@@ -1806,9 +1797,9 @@ mod tests {
         clear(&root);
     }
 
-    /// Review finding R3: a file with no frames loaded, and with Loop on
-    /// every poll started its pass again on a new reader thread. Load
-    /// refuses it; the file stays listed, so its name stays in use.
+    /// Load refuses a file with no frames: with Loop on, every poll would start
+    /// its pass again on a new reader thread. The file stays listed, so its
+    /// name stays in use.
     #[test]
     fn a_file_with_no_audio_does_not_load() {
         let root = root("no-audio");
@@ -1835,8 +1826,8 @@ mod tests {
         clear(&root);
     }
 
-    /// Review finding D10: an upload of a file with no frames joined the
-    /// folder, a file that Load refuses. The last part's check refuses it.
+    /// The check of an upload's last part refuses a file with no frames, which
+    /// Load would refuse.
     #[test]
     fn an_upload_with_no_audio_is_refused() {
         let root = root("upload-no-audio");
@@ -1874,9 +1865,9 @@ mod tests {
         clear(&root);
     }
 
-    /// Review finding D10: a new session recomputed the loaded file's length
-    /// at its rate and could get 0, a pass that Loop restarts on every poll.
-    /// The player unloads such a file and says why.
+    /// The loaded file's length at a new session's rate can be 0, a pass that
+    /// Loop would restart on every poll. The player unloads such a file and
+    /// says why.
     #[test]
     fn a_file_with_no_frame_at_the_new_rate_unloads() {
         let root = root("no-frame-at-rate");
@@ -1904,18 +1895,18 @@ mod tests {
         clear(&root);
     }
 
-    /// Review finding C1: the loop's hand-over is one transition rule over
-    /// named states. For every state and every Loop and play setting that
-    /// a request makes: only a ready next pass goes to the real-time side,
-    /// Loop off withdraws a staged or handed-over one, Loop on in the last
-    /// block starts again from the start, and a file without Loop stops.
-    /// Locate, Unload and a session restart replace the feed or drop the
-    /// player, so they withdraw the next pass in any state. A feed is one
-    /// pass: Loop off while it reads or plays its tail (`Reading`, `ReadDone`)
-    /// waits, so the pass that plays finishes and nothing follows. In the
-    /// gap where the real-time side started the next pass and the control
-    /// thread has not adopted it (`TookOver`), every request adopts first,
-    /// so Loop off, Pause and Locate act on the pass that plays.
+    /// The loop's hand-over is one transition rule over named states. For every
+    /// state and every Loop and play setting that a request makes: only a ready
+    /// next pass goes to the real-time side, Loop off withdraws a staged or
+    /// handed-over one, Loop on in the last block starts again from the start,
+    /// and a file without Loop stops. Locate, Unload and a session restart
+    /// replace the feed or drop the player, so they withdraw the next pass in
+    /// any state. A feed is one pass: Loop off while it reads or plays its tail
+    /// (`Reading`, `ReadDone`) waits, so the pass that plays finishes and
+    /// nothing follows. In the gap where the real-time side started the next
+    /// pass and the control thread has not adopted it (`TookOver`), every
+    /// request adopts first, so Loop off, Pause and Locate act on the pass that
+    /// plays.
     #[test]
     fn the_loop_hand_over_has_one_rule_for_every_state() {
         use LoopAction::{HandOver, Restart, Stage, Stop, TakeOver, Wait, Withdraw};
@@ -1943,9 +1934,9 @@ mod tests {
         }
     }
 
-    /// Review finding C1: at the seam of a loop, the next pass takes over in
-    /// the block where the feed plays its last frame, with no silent frame,
-    /// when its ring is filled.
+    /// At the seam of a loop, the next pass takes over in the block where the
+    /// feed plays its last frame, with no silent frame, when its ring is
+    /// filled.
     #[test]
     fn a_loop_seam_has_no_silent_frame() {
         let reads = Arc::new(AtomicUsize::new(1));
@@ -1979,9 +1970,9 @@ mod tests {
         assert_eq!(next_stats.played.load(Relaxed), (FRAMES - 10) as u64);
     }
 
-    /// Review finding R13: Loop switched on after the reader read a short
-    /// file to its end only set a flag, and playback stopped at the end.
-    /// The next pass now starts from the start, for as long as Loop is on.
+    /// With Loop switched on after the reader read a short file to its end,
+    /// playback does not stop at the end: the next pass starts from the start,
+    /// for as long as Loop is on.
     #[test]
     fn loop_switched_on_late_plays_the_file_again() {
         let root = root("late-loop");
@@ -2040,10 +2031,9 @@ mod tests {
         clear(&root);
     }
 
-    /// Review finding C3 (round 5): a just-written name left the names in
-    /// use before a listing held it, so a take could take it again. It
-    /// stays reserved until a listing read after the write comes; one that
-    /// was already running does not free it.
+    /// A just-written name stays reserved until a listing read after the write
+    /// comes, so no take takes it again; a listing that was already running
+    /// does not free it.
     #[test]
     fn a_written_name_stays_reserved_until_a_later_listing() {
         let root = root("recent-name");
@@ -2061,10 +2051,9 @@ mod tests {
         clear(&root);
     }
 
-    /// Review finding C1 (round 5): with Loop on, the reader read later
-    /// passes into the feed, so Loop off let the file play on while the
-    /// position stood at the end. A feed is one pass now: Loop off during
-    /// the second pass ends at its end, and the position follows the audio.
+    /// A feed is one pass, so that Loop off does not let the file play on while
+    /// the position stands at the end: Loop off during the second pass ends at
+    /// its end, and the position follows the audio.
     #[test]
     fn loop_off_ends_at_the_end_of_the_pass_that_plays() {
         let root = root("loop-off");
@@ -2138,13 +2127,12 @@ mod tests {
         clear(&root);
     }
 
-    /// Review finding R1 (round 6): in the gap between the real-time side
-    /// starting a loop's next pass and the control thread adopting it, Loop
-    /// off withdrew the pass that played. The start and the withdraw are one
-    /// atomic decision: here the pass starts between the control thread's
-    /// read and its withdraw, the withdraw fails and reports the pass back,
-    /// and the pass plays to its own end. A withdraw that comes first wins:
-    /// the pass never plays.
+    /// The start of a loop's next pass on the real-time side and its withdraw
+    /// by Loop off are one atomic decision, so Loop off never withdraws the
+    /// pass that plays: here the pass starts between the control thread's read
+    /// and its withdraw, the withdraw fails and reports the pass back, and the
+    /// pass plays to its own end. A withdraw that comes first wins: the pass
+    /// never plays.
     #[test]
     fn a_pass_that_started_in_the_gap_plays_to_its_end() {
         let run = |withdraw_first: bool| {
@@ -2196,11 +2184,10 @@ mod tests {
         assert_eq!(run(true), (false, 0, false));
     }
 
-    /// Review finding C2 (pass 7): the loop state read the next pass's
-    /// state before the feed's end. When the real-time side started the
-    /// pass between the two reads, the state was "ended" with a started
-    /// pass, and the poll restarted the file. The end is read first now: a
-    /// pass that starts between the reads is a take-over.
+    /// The loop state reads the feed's end before the next pass's state: a pass
+    /// that the real-time side starts between the two reads is a take-over. In
+    /// the other order the state is "ended" with a started pass, and the poll
+    /// restarts the file.
     #[test]
     fn a_pass_that_starts_between_the_reads_is_taken_over() {
         let reads = Arc::new(AtomicUsize::new(1));
@@ -2258,10 +2245,9 @@ mod tests {
         assert_eq!(player.loop_state(), Some(LoopState::TookOver));
     }
 
-    /// Review finding R1 (pass 7b): Play read the feed's end with its own
-    /// reads, so a pass that the real-time side started between the
-    /// request's adopt and Play's decision restarted the file. Play now
-    /// decides through the loop state: it takes the pass over.
+    /// Play decides through the loop state: it takes over a pass that the
+    /// real-time side starts between the request's adopt and Play's decision,
+    /// and does not restart the file.
     #[test]
     fn play_in_the_gap_takes_the_started_pass_over() {
         let root = root("play-gap");
@@ -2327,10 +2313,10 @@ mod tests {
         clear(&root);
     }
 
-    /// Review finding R2 (pass 7c): paused at the end of the file (a locate
-    /// there), Play resumed the feed that starts at the end and played
-    /// nothing. Such a feed counts as ended: Play starts from frame 0 on the
-    /// first press, with the feed still pending and with it adopted.
+    /// The feed of a player paused at the end of the file (a locate there)
+    /// starts at the end and plays nothing, so it counts as ended: Play starts
+    /// from frame 0 on the first press, with the feed still pending and with it
+    /// adopted.
     #[test]
     fn play_at_the_end_starts_from_the_start() {
         let root = root("play-at-end");

@@ -73,10 +73,13 @@ pub struct AudioCounters {
 /// the engine inputs; the engine outputs feed source endpoint [`OUTPUTS`].
 ///
 /// It marks each cycle that did not carry a rendered engine block as not
-/// rendered: no engine, another block size, a missed block (the lead was
-/// late or a DSP task failed), a stopped engine (a DSP fault, `DspHalted`),
-/// and every cycle while the role does not let the engine send (the `send`
-/// flag of [`EngineApp::new`]), for example a show that is not admitted.
+/// rendered (Tunnel AB-25): no engine, another block size, a missed block
+/// (the lead was late or a DSP task failed), a stopped engine (a DSP fault,
+/// `DspHalted`), and every cycle while the role does not let the engine send
+/// (the `send` flag of [`EngineApp::new`]), for example a show that is not
+/// admitted. The device then sends no packet of a protected flow for that
+/// cycle, so receivers do not play valid silence. A mark has no effect on
+/// other flows.
 pub struct EngineApp {
     io: Option<IoSide>,
     withhold: Box<dyn CycleWithhold>,
@@ -99,8 +102,7 @@ pub struct AppLink {
 }
 
 impl EngineApp {
-    /// A new app with no engine and its link. Allocates every buffer.
-    /// `withhold` marks the cycles that the engine did not render. The
+    /// A new app with no engine and its link. Allocates every buffer. The
     /// redundancy role sets `send` while the engine may send its protected
     /// flows; the app reads it at every cycle.
     pub fn new(withhold: Box<dyn CycleWithhold>, send: Arc<AtomicBool>) -> (Self, AppLink) {
@@ -219,7 +221,6 @@ impl AppLink {
         self.attach.push(io).map_err(|PushError::Full(io)| io)
     }
 
-    /// Reads the app's counters.
     pub fn counters(&self) -> AudioCounters {
         self.shared.counters()
     }
@@ -365,7 +366,7 @@ mod tests {
         app.process(&mut buffers.block(&layout, MediaTime(time), frames));
     }
 
-    /// The gain compensation seam (plan F2): a presentation time maps to
+    /// The gain compensation seam: a presentation time maps to
     /// the engine input frame of that sample. A cycle that the engine
     /// dropped (an overrun) has no frames, so the cycle after it takes the
     /// next frame.

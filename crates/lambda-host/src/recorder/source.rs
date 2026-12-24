@@ -13,7 +13,6 @@ use super::wav::{self, Format};
 /// What the listing and the reader need of a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Info {
-    /// The kind of file.
     pub kind: FileKind,
     /// The audio format, at the file's own rate.
     pub format: Format,
@@ -170,10 +169,6 @@ impl Source {
 
     /// Reads whole frames of `tracks` into `out`, finite samples only.
     /// Returns the frames read: 0 at the end of the file.
-    ///
-    /// # Errors
-    ///
-    /// The file did not read.
     pub fn read(&mut self, out: &mut [f32], tracks: usize) -> io::Result<usize> {
         match self {
             Self::Wav {
@@ -239,8 +234,8 @@ impl Source {
 mod tests {
     use super::*;
 
-    /// Review finding R12: a file that became shorter since the listing
-    /// made the start underflow. It opens at its new end and reads nothing.
+    /// A file that became shorter since the listing opens at its new end and
+    /// reads nothing; the start does not underflow.
     #[test]
     fn a_file_that_became_shorter_opens_at_its_end() {
         let path = std::env::temp_dir().join(format!("lambda-short-{}.wav", uuid::Uuid::now_v7()));

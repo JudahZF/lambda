@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# lambda-vm-install.service (plan section 07): the first install of the user's Windows ISO,
+# lambda-vm-install.service: the first install of the user's Windows ISO,
 # unattended, into $LAMBDA_VM_STATE/base.qcow2. About 30-60 minutes, once.
 #
 # A small FAT stick carries the answer file; Windows Setup prefers it to one on the ISO. The

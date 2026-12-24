@@ -78,10 +78,6 @@ impl Transport for Box<dyn Transport> {
 }
 
 /// The driver of the program, made from the hello's settings.
-///
-/// # Errors
-///
-/// A setting is not valid, or the `ConMon` sockets did not open.
 pub fn from_hello(hello: &HostHello) -> Result<DtDriver<Box<dyn Transport>>, String> {
     let setting = |key| hello.setting(key).unwrap_or("").trim();
     let transport: Box<dyn Transport> = match setting("transport") {

@@ -1,4 +1,4 @@
-//! Where a rack runs (plan section 08): the host's answer to the compiler's runtime query.
+//! Where a rack runs: the host's answer to the compiler's runtime query.
 //!
 //! [`VmView::choose`] is a pure function, so a candidate show that admission refuses
 //! leaves nothing behind. It reads:
@@ -70,9 +70,9 @@ impl VmView {
 
     /// The runtime of the rack `key` with `plugins`.
     ///
-    /// A new rack runs in the VM if every plug-in is a Windows plug-in in the VM catalogue
-    /// (decision 14.4), else on Linux, as before the VM. A rack keeps the runtime that
-    /// `table` has for it, with these changes for a rack of the VM:
+    /// A new rack runs in the VM if every plug-in is a Windows plug-in in the VM
+    /// catalogue, else on Linux. A rack keeps the runtime that `table` has for it, with
+    /// these changes for a rack of the VM:
     ///
     /// - A lane that is open on a live port stays. A rack without such a lane gets the
     ///   epoch of now, so it opens a lane again after a VM start, a dead port or a free

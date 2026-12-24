@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The Lambda VM guest: unattended install of the user's Windows ISO (plan section 07). A local account with
+<!-- The Lambda VM guest: unattended install of the user's Windows ISO. A local account with
      auto-logon, UAC off (the probe needs the real-time class), no network device. -->
 <unattend xmlns="urn:schemas-microsoft-com:unattend" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
   <settings pass="windowsPE">

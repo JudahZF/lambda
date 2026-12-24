@@ -747,7 +747,6 @@ pub enum OscError {
     /// The worker could not use the engine.
     #[error(transparent)]
     Control(#[from] ControlError),
-    /// The OSC worker panicked.
     #[error("the OSC worker panicked")]
     WorkerPanic,
 }
@@ -792,10 +791,6 @@ pub struct OscServer {
 impl OscServer {
     /// Listens on the show's port on all IPv4 interfaces, or does nothing if disabled.
     /// The host must restart the listener when the show's OSC settings change.
-    ///
-    /// # Errors
-    ///
-    /// UDP or the engine connection cannot start.
     pub fn start(settings: OscSettings, hub: &Hub) -> Result<Option<Self>, OscError> {
         if !settings.enabled {
             return Ok(None);
@@ -809,10 +804,6 @@ impl OscServer {
 
     /// Binds an explicit interface and port. Port zero selects an available port.
     /// Use this for loopback tests or a listener restricted to a control interface.
-    ///
-    /// # Errors
-    ///
-    /// UDP or the engine connection cannot start.
     pub fn bind(address: SocketAddr, hub: &Hub) -> Result<Self, OscError> {
         let socket = UdpSocket::bind(address)?;
         socket.set_read_timeout(Some(POLL))?;
@@ -860,10 +851,6 @@ impl OscServer {
     }
 
     /// Stops the listener and waits for the worker. Pending datagrams are discarded.
-    ///
-    /// # Errors
-    ///
-    /// UDP failed, the worker lost the engine, or it panicked.
     pub fn stop(mut self) -> Result<(), OscError> {
         self.finish()
     }

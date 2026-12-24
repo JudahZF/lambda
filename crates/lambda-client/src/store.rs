@@ -78,9 +78,6 @@ pub trait CredentialStore {
     fn load(&self, address: &str) -> io::Result<Option<Credentials>>;
 
     /// Saves the record for `address`, replacing any old one atomically.
-    ///
-    /// # Errors
-    /// The store cannot be written.
     fn save(&self, address: &str, credentials: &Credentials) -> io::Result<()>;
 }
 

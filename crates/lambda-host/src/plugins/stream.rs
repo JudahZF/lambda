@@ -140,7 +140,6 @@ enum Event {
     Hold(ClientId, FxId),
     /// The editor of `fx` closed: nobody holds it.
     Release(FxId),
-    /// A client went.
     Detached(ClientId),
     /// The host stops.
     Quit,
@@ -244,10 +243,6 @@ pub(super) struct EditorStream {
 impl EditorStream {
     /// Linux: starts `streamer` on `display` and the relay. The supervisor's
     /// `shared` holds the window owners.
-    ///
-    /// # Errors
-    ///
-    /// The streamer did not start or the relay could not connect.
     #[cfg(target_os = "linux")]
     pub(super) fn start(
         streamer: &Path,
@@ -303,10 +298,6 @@ impl EditorStream {
     /// Listens for workers at `socket` and starts the relay: each worker
     /// that connects serves the session of its own editor windows. The
     /// supervisor's `shared` holds the window owners.
-    ///
-    /// # Errors
-    ///
-    /// The socket did not bind or a thread did not start.
     #[cfg_attr(
         all(target_os = "linux", not(test)),
         expect(dead_code, reason = "macOS listens for workers; Linux tests it")
@@ -461,7 +452,6 @@ fn stop(child: &mut Child, socket: &Path) {
     let _ = std::fs::remove_file(socket);
 }
 
-/// The relay thread's state.
 struct Relay {
     links: BTreeMap<u64, Link>,
     /// The sessions are the workers' (macOS): greeted only while a client

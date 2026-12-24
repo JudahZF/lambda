@@ -35,7 +35,6 @@ use lambda_preamp_driver::{
 pub const NAME: &str = "example";
 /// The device ID of the simulated box: from its "hardware", not its name.
 pub const DEVICE_ID: &str = "SIM-DT-0001";
-/// The inputs of the box.
 pub const INPUTS: u16 = 16;
 /// The mute of a pad change.
 pub const PAD_MUTE: Duration = Duration::from_millis(100);
@@ -59,7 +58,6 @@ const EXTRA: Record = Record {
 pub struct Record {
     /// The gain, whole dB within [`GAIN_DB`].
     pub gain_db: i32,
-    /// The pad.
     pub pad: bool,
     /// 48 V.
     pub phantom: bool,
@@ -107,9 +105,7 @@ impl Record {
 pub struct Logged {
     /// When it came.
     pub at: Instant,
-    /// The input.
     pub input: u16,
-    /// The record.
     pub record: Record,
     /// True for the driver, false for the second controller.
     pub by_driver: bool,
@@ -364,10 +360,6 @@ impl ExampleDriver {
 
     /// The driver of the program: its own box, made from the settings of
     /// the hello, and the control file in the state directory.
-    ///
-    /// # Errors
-    ///
-    /// A setting that is not valid.
     pub fn from_hello(hello: &HostHello) -> Result<Self, String> {
         let scale = match hello.setting("time-scale").unwrap_or("") {
             "" => 1,

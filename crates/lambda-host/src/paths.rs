@@ -1,22 +1,6 @@
 //! The data directory, its subdirectories and the host settings file.
 //!
-//! | Path | Contents |
-//! | --- | --- |
-//! | `shows/` | The show store: the library, the running show and the user presets |
-//! | `calibration/` | Stored cost tables, one per rate, block and pool size |
-//! | `tls/` | The engine certificate and key |
-//! | `clients/` | Paired client tokens, hashed |
-//! | `remote-clients/` | Desktop remote addresses, bearer tokens and TLS pins |
-//! | `peer-client/` | The token and TLS pin for the other engine of a protected group |
-//! | `control-side` | The side of the protected group in control: `main` or `backup` |
-//! | `tunnel/` | Tunnel device state and endpoint IDs |
-//! | `settings` | Host settings, CBOR |
-//! | `preamps` | The preamp targets that this engine owns, CBOR |
-//! | `drivers` | The preamp drivers that are on, with their package hashes and setting values, CBOR |
-//! | `surface` | The Mackie Control surface: its units and what Rec does, CBOR |
-//! | `preamp-drivers/` | The preamp driver packages, one folder each |
-//! | `preamp-driver-state/` | Each preamp driver's own files, one folder each |
-//! | `preamp-driver-run/` | Each preamp driver's run copy of its package, made and hashed at each start |
+//! docs/architecture.md lists the contents of the directory.
 
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -41,7 +25,6 @@ pub enum DataDir {
     /// `uk.co` / `Quanta Systems` / `Lambda`.
     #[default]
     Default,
-    /// This directory.
     At(PathBuf),
 }
 
@@ -74,21 +57,15 @@ pub enum PathsError {
     /// The platform has no home directory for the default data directory.
     #[error("no home directory for the Lambda data directory")]
     NoHome,
-    /// A file operation failed.
     #[error("{path}: {source}")]
-    Io {
-        /// The file or directory.
-        path: PathBuf,
-        /// The error.
-        source: io::Error,
-    },
+    Io { path: PathBuf, source: io::Error },
     /// The settings file is not a settings document of this version.
     #[error("the settings file is not readable: {0}")]
     Settings(CborError),
 }
 
 /// The paths of one data directory. [`Paths::open`] creates every
-/// directory.
+/// directory but `tls/` and `clients/`, which the server makes private.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Paths {
     root: PathBuf,
@@ -106,10 +83,6 @@ pub struct Paths {
 impl Paths {
     /// Resolves `dir` and creates the data directory and its
     /// subdirectories if needed.
-    ///
-    /// # Errors
-    ///
-    /// No home directory, or a directory could not be created.
     pub fn open(dir: &DataDir) -> Result<Self, PathsError> {
         let root = dir.resolve()?;
         let paths = Self {
@@ -151,17 +124,14 @@ impl Paths {
         Ok(paths)
     }
 
-    /// The data directory.
     pub fn root(&self) -> &Path {
         &self.root
     }
 
-    /// The show store directory.
     pub fn shows(&self) -> &Path {
         &self.shows
     }
 
-    /// The calibration directory.
     pub fn calibration(&self) -> &Path {
         &self.calibration
     }
@@ -215,13 +185,11 @@ impl Paths {
         &self.plugins
     }
 
-    /// The settings file.
     pub fn settings(&self) -> &Path {
         &self.settings
     }
 }
 
-/// The version of the settings document.
 const SETTINGS_VERSION: u16 = 9;
 
 /// Version 1 settings, before explicit Tunnel interfaces.
@@ -452,10 +420,6 @@ impl Settings {
 
     /// Reads the settings file. If there is none, makes new settings with a
     /// new engine ID and writes them.
-    ///
-    /// # Errors
-    ///
-    /// The file cannot be read, decoded or written.
     #[allow(clippy::too_many_lines, reason = "one field per setting")]
     pub fn load(paths: &Paths) -> Result<Self, PathsError> {
         let path = paths.settings();
@@ -566,10 +530,6 @@ impl Settings {
     }
 
     /// Writes the settings file atomically.
-    ///
-    /// # Errors
-    ///
-    /// The file cannot be written.
     pub fn save(&self, paths: &Paths) -> Result<(), PathsError> {
         let encode =
             |interface: tunnel_types::Interface| (u32::from(interface.address), interface.prefix);
@@ -674,7 +634,6 @@ fn migrate(bytes: &[u8]) -> Result<SettingsDocument, CborError> {
     })
 }
 
-/// The role of a role document.
 fn decode_role((side, group, peer): RoleDocument) -> Result<Role, PathsError> {
     let malformed = || PathsError::Settings(CborError::Malformed);
     let group = std::num::NonZeroU16::new(group).ok_or_else(malformed)?;

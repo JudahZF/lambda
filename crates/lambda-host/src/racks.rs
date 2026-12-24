@@ -337,7 +337,7 @@ impl PluginSide {
     }
 
     /// Runs a host-started recompile when the plug-in supervisor asks for one
-    /// ([`crate::plugins::Plugins::follow`]; plan section 08).
+    /// ([`crate::plugins::Plugins::follow`]).
     pub(crate) fn follow(
         &self,
         control: &mut lambda_engine::EngineControl,
@@ -649,10 +649,10 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// Spec (review of 14 November, finding 4): the show refers to version
-    /// 1.0.0 and the supervisor runs 2.0.0 for it. A measurement is learned
-    /// under 2.0.0, and the cost lines of the rack read the 2.0.0 costs: a
-    /// cost stored for 1.0.0 does not show for the newer build.
+    /// The show refers to version 1.0.0 and the supervisor runs 2.0.0 for it. A
+    /// measurement is learned under 2.0.0, and the cost lines of the rack read
+    /// the 2.0.0 costs: a cost stored for 1.0.0 does not show for the newer
+    /// build.
     #[test]
     fn a_measurement_is_learned_under_the_version_that_runs() {
         let root = std::env::temp_dir().join(format!("lambda-versions-{}", uuid::Uuid::now_v7()));

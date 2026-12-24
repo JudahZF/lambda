@@ -287,10 +287,6 @@ pub(crate) async fn read_head<S: AsyncRead + Unpin>(stream: &mut S) -> io::Resul
 }
 
 /// Answers one HTTP request, including content negotiation and cache validation.
-///
-/// # Errors
-///
-/// The write fails.
 pub(crate) async fn answer<S: AsyncWrite + Unpin>(
     stream: &mut S,
     head: &Head,

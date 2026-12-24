@@ -1,8 +1,8 @@
-//! Operator restarts and resets of the VM (plan section 07). The engine never runs as root
-//! and never calls systemctl: it quits QEMU over QMP, and systemd starts the unit again
-//! (`Restart=always`). A VM that does not run gets the request file `recover`, which the
-//! root-owned `lambda-vm-recover.path` takes: it clears the start limit and starts the VM. A
-//! reset first writes `reset`; the unit's start script then makes a new C: drive
+//! Operator restarts and resets of the VM. The engine never runs as root and never calls
+//! systemctl: it quits QEMU over QMP, and systemd starts the unit again (`Restart=always`).
+//! A VM that does not run gets the request file `recover`, which the root-owned
+//! `lambda-vm-recover.path` takes: it clears the start limit and starts the VM. A reset
+//! first writes `reset`; the unit's start script then makes a new C: drive
 //! (`nix/vm-module.nix`, `nix/lambda-vm/start.sh`).
 //!
 //! Not real-time: it runs on the control thread, with short timeouts.

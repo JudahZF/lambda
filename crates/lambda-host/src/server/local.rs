@@ -86,7 +86,6 @@ pub enum LocalError {
     /// The engine could not make a code.
     #[error("the engine could not open pairing")]
     Failed,
-    /// The socket failed.
     #[error("local socket: {0}")]
     Io(#[from] io::Error),
     /// The engine sent a reply that this version does not know.
@@ -116,10 +115,6 @@ pub enum LocalError {
 /// the access of `client`, and returns its code. The engine keeps a live
 /// code for the same access; else it makes a new one for
 /// [`super::PAIRING_LIFETIME`]. The lock after five wrong codes still applies.
-///
-/// # Errors
-///
-/// See [`LocalError`].
 pub fn open_pairing(data_dir: &Path, client: &PairFor) -> Result<OpenPairing, LocalError> {
     let request = match client {
         PairFor::Full => "pair\n".to_owned(),

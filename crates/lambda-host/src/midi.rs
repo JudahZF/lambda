@@ -10,8 +10,7 @@
 //! ([`feedback::HOLD`]).
 //!
 //! A Mackie Control surface ([`mackie`]) has a port pair for each unit,
-//! apart
-//! from the MIDI map ports. The same worker runs it: the input callback
+//! apart from the MIDI map ports. The same worker runs it: the input callback
 //! copies each message into a fixed [`mackie::wire::Packet`], and the
 //! worker turns the surface's state machine into requests and bytes.
 
@@ -54,36 +53,21 @@ pub const LEARN_CAPACITY: usize = 64;
 pub enum MidiEvent {
     /// A controller number and its data value.
     ControlChange {
-        /// The MIDI channel.
         channel: MidiChannel,
-        /// The controller number.
         controller: U7,
-        /// The controller value.
         value: U7,
     },
     /// A note. Velocity zero means release, including Note On with zero velocity.
     Note {
-        /// The MIDI channel.
         channel: MidiChannel,
-        /// The note number.
         note: U7,
         /// The attack velocity, or zero on release.
         velocity: U7,
     },
     /// A program number, 0 to 127, matched by the show's MIDI map.
-    ProgramChange {
-        /// The MIDI channel.
-        channel: MidiChannel,
-        /// The program number.
-        program: U7,
-    },
+    ProgramChange { channel: MidiChannel, program: U7 },
     /// A 14-bit pitch bend, 0 to 16383, as a motor fader sends it.
-    PitchBend {
-        /// The MIDI channel.
-        channel: MidiChannel,
-        /// The value.
-        value: u16,
-    },
+    PitchBend { channel: MidiChannel, value: u16 },
 }
 
 impl MidiEvent {
@@ -234,16 +218,11 @@ pub enum MidiError {
     /// The OS could not start the MIDI thread.
     #[error("could not start MIDI worker: {0}")]
     Thread(#[source] std::io::Error),
-    /// The MIDI worker panicked.
     #[error("the MIDI worker panicked")]
     WorkerPanic,
 }
 
 /// Lists input names without connecting to a port.
-///
-/// # Errors
-///
-/// The MIDI backend or a port's name is not available.
 pub fn input_ports() -> Result<Vec<String>, MidiError> {
     let input = MidiInput::new("Lambda inputs").map_err(backend)?;
     input
@@ -254,10 +233,6 @@ pub fn input_ports() -> Result<Vec<String>, MidiError> {
 }
 
 /// Lists output names without connecting to a port.
-///
-/// # Errors
-///
-/// The MIDI backend or a port's name is not available.
 pub fn output_ports() -> Result<Vec<String>, MidiError> {
     let output = MidiOutput::new("Lambda outputs").map_err(backend)?;
     output
@@ -518,7 +493,6 @@ impl MidiPorts {
         }
     }
 
-    /// Reconnects the ports of surface unit `index`.
     fn reconnect_unit(
         index: usize,
         surface: &mut UnitIo,
@@ -687,10 +661,6 @@ impl MidiPorts {
     }
 
     /// Closes the ports and waits for the worker. Pending MIDI events are discarded.
-    ///
-    /// # Errors
-    ///
-    /// The worker lost its engine connection or panicked.
     pub fn stop(mut self) -> Result<(), MidiError> {
         self.finish()
     }
@@ -716,7 +686,6 @@ fn backend(error: impl std::fmt::Display) -> MidiError {
     MidiError::Backend(error.to_string())
 }
 
-/// The one port of `ports` (with `names`) that has the name `name`.
 fn unique<'a, P>(ports: &'a [P], names: &[String], name: &str) -> Result<&'a P, MidiError> {
     let mut matches = ports.iter().zip(names).filter(|(_, other)| *other == name);
     match (matches.next(), matches.next()) {
@@ -845,7 +814,6 @@ impl SurfaceWorker {
     }
 }
 
-/// The MIDI worker's state.
 struct Worker {
     link: ControlLink,
     /// Input messages, with the index of their input.

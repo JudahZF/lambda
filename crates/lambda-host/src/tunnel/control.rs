@@ -176,8 +176,7 @@ impl TunnelControl {
     }
 }
 
-/// Sends a query through `client` and decodes its reply with `decode`. The
-/// client gives the reply as a tunnel-routing value; lambda-host reads it
+/// Sends a query through `client` and decodes its reply. The client gives the reply as a tunnel-routing value; lambda-host reads it
 /// through its CBOR form, with the tunnel-types record types.
 pub(super) fn query<T: 'static>(
     client: &Client,

@@ -64,7 +64,6 @@ pub enum RemoteError {
     /// TLS failed for a reason other than a pin mismatch.
     #[error("TLS handshake failed")]
     Tls,
-    /// A WebSocket operation failed.
     #[error("WebSocket transport failed")]
     WebSocket,
     /// The peer sent invalid CBOR or an invalid pairing response.
@@ -170,9 +169,6 @@ impl RemoteLink {
     /// Repeat with that code. A saved token and pin bypass pairing thereafter.
     /// `store` holds the token and pin; this call saves them after pairing,
     /// before it returns the link.
-    ///
-    /// # Errors
-    /// Reports address, storage, TLS, pin, transport, timeout, or pairing errors.
     #[allow(
         clippy::needless_pass_by_value,
         reason = "Accept both address strings and SocketAddr values."

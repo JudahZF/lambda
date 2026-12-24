@@ -888,9 +888,8 @@ fn passthrough(grandmaster: Grandmaster) -> Run {
     run
 }
 
-/// The check of plan phase A4: bit-exact audio both ways between GStreamer
-/// and a Lambda host, at the declared latency, with Lambda as the PTP
-/// grandmaster and SAP both ways.
+/// Bit-exact audio both ways between GStreamer and a Lambda host, at the
+/// declared latency, with Lambda as the PTP grandmaster and SAP both ways.
 #[test]
 #[ignore = "needs unprivileged user namespaces and the aes67 dev shell (GStreamer, Python)"]
 fn passthrough_bit_exact_with_lambda_as_grandmaster() {

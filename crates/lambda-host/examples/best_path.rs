@@ -24,14 +24,14 @@
 //! admission is real.
 //!
 //! With `--rack native:NAME` (or `windows:NAME`), the channel gets one rack
-//! with that plug-in after the saturation (product plan section 09, the P2
-//! latency gate). The host starts the plug-in supervisor with the helpers
-//! of `plugins::helper_dir` (`LAMBDA_PLUGIN_HELPERS`), scans the plug-in
-//! folders (`VST3_PATH`, `~/.vst3`), and finds the plug-in by name.
-//! `--plugin-cores LIST` sets the plug-in cores (default: the last core).
-//! The JSON then has a `rack` object: the rack's state, reported latency,
-//! and its misses, faults, fallbacks and replacements during the soak; the
-//! `start_` counts are those before the soak began. The P2 gate plug-in is
+//! with that plug-in after the saturation. The host starts the plug-in
+//! supervisor with the helpers of `plugins::helper_dir`
+//! (`LAMBDA_PLUGIN_HELPERS`), scans the plug-in folders (`VST3_PATH`,
+//! `~/.vst3`), and finds the plug-in by name. `--plugin-cores LIST` sets
+//! the plug-in cores (default: the last core). The JSON then has a `rack`
+//! object: the rack's state, reported latency, and its misses, faults,
+//! fallbacks and replacements during the soak; the `start_` counts are
+//! those before the soak began. The plug-in of the latency gate is
 //! `ZamComp` (zam-plugins), which reports zero latency:
 //!
 //! ```sh

@@ -43,7 +43,6 @@ pub const MAX_PACKAGE_BYTES: u64 = 128 * 1024 * 1024;
 pub struct Package {
     /// The folder name, which is the package name.
     pub name: String,
-    /// The folder.
     pub folder: PathBuf,
     /// The manifest, or why it does not read.
     pub manifest: Result<Manifest, String>,
@@ -95,7 +94,6 @@ pub fn scan(root: &Path) -> Vec<Package> {
         .collect()
 }
 
-/// Reads the package in `folder`, named `name`.
 pub fn read(name: String, folder: PathBuf) -> Package {
     let manifest = manifest(&name, &folder);
     Package {

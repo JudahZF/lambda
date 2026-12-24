@@ -1,7 +1,7 @@
-//! DRAFT (plan F3, decision 12). The draft Phonon backend against a
-//! simulated Phonon on Tunnel's simulated product channel, namespace 6,
-//! which the pinned Tunnel accepts although its registry does not list
-//! it. Two Lambda devices share the Phonon: A owns input 1, B does not.
+//! DRAFT (`docs/preamp-phonon-draft.md`). The draft Phonon backend against
+//! a simulated Phonon on Tunnel's simulated product channel, namespace 6,
+//! which the pinned Tunnel accepts although its registry does not list it.
+//! Two Lambda devices share the Phonon: A owns input 1, B does not.
 //!
 //! The simulated Phonon follows Lambda's draft schema
 //! (`lambda_host::preamp::phonon_draft::messages`) and the rules that the
@@ -602,9 +602,9 @@ fn a_route_change_moves_the_preamp_and_a_returning_phonon_gets_the_push_again() 
     assert_eq!(rig.phonon.sets_from(rig.a.endpoints.inputs, 0), push());
 }
 
-/// Review of plan F1, finding 1: the join pushes no phantom power; the
-/// owner's report gives the difference. An operator's own action switches
-/// it, last after gain, pad and high-pass.
+/// The join pushes no phantom power; the owner's report gives the
+/// difference. An operator's own action switches it, last after gain, pad
+/// and high-pass.
 #[test]
 fn phantom_power_switches_only_on_an_operators_action() {
     let mut rig = Rig::new(14);
@@ -621,12 +621,11 @@ fn phantom_power_switches_only_on_an_operators_action() {
     assert_eq!(rig.a.report(0).unwrap().phantom_differs, None);
 }
 
-/// Review of plan F1, finding 2, on the simulated Phonon: it applies a gain
-/// [`LEAD`] frames after the set and the pad at once. A recall from
-/// 59.6 dB with the pad in to 39.6 dB with the pad out sends the gain
-/// first and the pad only after the Phonon's report of the lower gain, so
-/// the level never rises above both ends. The way there (pad in, gain up)
-/// puts the pad in first.
+/// On the simulated Phonon: it applies a gain [`LEAD`] frames after the set
+/// and the pad at once. A recall from 59.6 dB with the pad in to 39.6 dB
+/// with the pad out sends the gain first and the pad only after the
+/// Phonon's report of the lower gain, so the level never rises above both
+/// ends. The way there (pad in, gain up) puts the pad in first.
 #[test]
 fn a_recall_lowers_the_gain_before_it_takes_the_pad_out() {
     let mut rig = Rig::new(15);
@@ -654,9 +653,9 @@ fn a_recall_lowers_the_gain_before_it_takes_the_pad_out() {
     }
 }
 
-/// Review of plan F1, finding 9: while the Phonon loses every set, the
-/// owner's gain stays not confirmed in the report and goes again with a
-/// back-off; when sets arrive again, it takes.
+/// While the Phonon loses every set, the owner's gain stays not confirmed
+/// in the report and goes again with a back-off; when sets arrive again, it
+/// takes.
 #[test]
 fn a_lost_set_is_sent_again_until_the_phonon_confirms_it() {
     let mut rig = Rig::new(16);
@@ -680,10 +679,9 @@ fn a_lost_set_is_sent_again_until_the_phonon_confirms_it() {
     assert_eq!(rig.a.report(0).unwrap().unconfirmed, []);
 }
 
-/// Review of plan F2, finding 3: malformed Phonon messages (a gain step
-/// from 2000 dB to 0, a state of input 999, bytes that do not decode, a
-/// hello with 60000 inputs) are dropped and counted; no compensation
-/// record comes of them.
+/// Malformed Phonon messages (a gain step from 2000 dB to 0, a state of
+/// input 999, bytes that do not decode, a hello with 60000 inputs) are
+/// dropped and counted; no compensation record comes of them.
 #[test]
 fn malformed_phonon_messages_are_dropped_and_counted() {
     let mut rig = Rig::new(17);
@@ -722,11 +720,11 @@ fn malformed_phonon_messages_are_dropped_and_counted() {
     assert_eq!(rig.b.report(0).unwrap().state, Some(JOINED));
 }
 
-/// Review of plan F2, findings 5 and 10: A and B are one protected pair
-/// with one controller identity; A is in control, B follows. A raises the
-/// gain: B, which follows the show edit, reads the step and compensates
-/// nothing. After a takeover B pushes at once, with no new claim, and the
-/// Phonon takes its value; A, now following, compensates nothing either.
+/// A and B are one protected pair with one controller identity; A is in
+/// control, B follows. A raises the gain: B, which follows the show edit,
+/// reads the step and compensates nothing. After a takeover B pushes at
+/// once, with no new claim, and the Phonon takes its value; A, now
+/// following, compensates nothing either.
 #[test]
 fn a_protected_pair_is_one_owner_through_a_takeover() {
     let mut rig = Rig::with_group(18, NonZeroU16::new(7));

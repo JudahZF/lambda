@@ -272,7 +272,7 @@ const EXAMPLE_MANIFEST: &str = r#"{
   "homepage": "an unknown key is ignored"
 }"#;
 
-/// The manifest of plan section 03 reads, and matches the schema.
+/// The example manifest reads, and matches the schema.
 #[test]
 fn the_plan_manifest_reads_and_matches_the_schema() {
     let manifest = Manifest::parse(EXAMPLE_MANIFEST).unwrap();

@@ -5,7 +5,6 @@
 use minicbor::bytes::ByteVec;
 use sp_protocol::payload::StateRestore;
 
-/// The version of the blob.
 const VERSION: u8 = 1;
 
 /// The blob of a saved state.

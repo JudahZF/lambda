@@ -85,7 +85,6 @@ pub enum Aes67Error {
         "the AES67 PTP port did not start on {address}: {reason} (UDP 319 and 320 need root or CAP_NET_BIND_SERVICE)"
     )]
     Ptp {
-        /// The interface address.
         address: Ipv4Addr,
         /// Why.
         reason: String,
@@ -130,10 +129,6 @@ impl std::fmt::Debug for Aes67Io {
 impl Aes67Io {
     /// Starts the PTP port on `domain`, the SAP thread and the block
     /// thread. No engine is attached yet: the block thread runs nothing.
-    ///
-    /// # Errors
-    ///
-    /// A socket or a thread did not start.
     pub fn start(config: Aes67Config, domain: PtpDomain) -> Result<Self, Aes67Error> {
         let ptp = PtpPort::start(config.interface, config.engine, domain, config.master)?;
         let sap = Sap::start(config.interface.address)?;

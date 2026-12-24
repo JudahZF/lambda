@@ -286,11 +286,11 @@ fn check(blocks: &[RecordedBlock], first: u64, total: u64) -> u64 {
     checked
 }
 
-/// Plan phase P7: samples of all 128 routed channels pass the Tunnel flow into
-/// "Lambda inputs", a passthrough show and the flow from "Lambda outputs"
-/// bit-exact, and arrive at the recorder after the two flow latencies plus
-/// the engine's declared latency. No cycle is skipped, and the adapter
-/// does not allocate in a cycle.
+/// Samples of all 128 routed channels pass the Tunnel flow into "Lambda
+/// inputs", a passthrough show and the flow from "Lambda outputs" bit-exact,
+/// and arrive at the recorder after the two flow latencies plus the engine's
+/// declared latency. No cycle is skipped, and the adapter does not allocate in
+/// a cycle.
 #[test]
 fn routed_pattern_passes_the_engine_intact_at_the_declared_latency() {
     let dir = std::env::temp_dir().join(format!("lambda-tunnel-sim-{}", std::process::id()));

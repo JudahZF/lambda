@@ -189,7 +189,6 @@ pub fn wait_for_clock(host: &Host) -> ClockInfo {
 
 /// A client link to the engine: in-process or remote.
 pub trait Link {
-    /// Sends one message.
     fn send(&self, message: ClientMessage);
     /// Waits for one message. `None` on timeout.
     fn recv_timeout(&self, timeout: Duration) -> Option<EngineMessage>;

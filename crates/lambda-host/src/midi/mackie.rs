@@ -114,7 +114,6 @@ pub enum PotMode {
     /// The pan or balance.
     #[default]
     Pan,
-    /// The trim.
     Trim,
     /// The send to the selected mix.
     Send,
@@ -255,7 +254,6 @@ enum Action {
     Solo(StripRef),
     /// The other source.
     Source(ChannelId),
-    /// A scene request.
     Scene(SceneRequest),
     /// The soft key at this index of the show's keys.
     Key(usize),
@@ -1580,9 +1578,9 @@ mod tests {
         assert!(out.contains(&wire::lamp(note::PAN, Lamp::On).to_vec()));
     }
 
-    /// Review finding H3: one bank runs across an extender left of the main
-    /// unit and one right of it; only the main unit has the master fader
-    /// and the bank buttons, and an extender talks as a Mackie Control XT.
+    /// One bank runs across an extender left of the main unit and one right of
+    /// it; only the main unit has the master fader and the bank buttons, and an
+    /// extender talks as a Mackie Control XT.
     #[test]
     fn extenders_left_and_right_of_the_main_unit_share_one_bank() {
         let mut show = show();
@@ -1644,9 +1642,9 @@ mod tests {
         );
     }
 
-    /// Review finding H2: Rec moved a live channel to source B, which may be
-    /// silent. By default it does nothing and its lamp is off; set to Source
-    /// A/B it acts only on a channel that has a B patch.
+    /// By default Rec does nothing and its lamp is off, because source B of a
+    /// live channel may be silent; set to Source A/B it acts only on a channel
+    /// that has a B patch.
     #[test]
     fn rec_is_off_by_default_and_switches_only_a_channel_with_a_b_patch() {
         let mut show = show();
@@ -1676,9 +1674,9 @@ mod tests {
         assert!(out.contains(&wire::lamp(note::REC + 1, Lamp::On).to_vec()));
     }
 
-    /// Review finding H4: Rude Solo is lit while a strip is soloed on Cue
-    /// A and blinks while solo in place acts; a strip that solo in place
-    /// mutes blinks its Mute lamp, as its own mute is off.
+    /// Rude Solo is lit while a strip is soloed on Cue A and blinks while solo
+    /// in place acts; a strip that solo in place mutes blinks its Mute lamp, as
+    /// its own mute is off.
     #[test]
     fn rude_solo_and_mute_lamps_show_solo_and_solo_in_place() {
         let mut show = show();

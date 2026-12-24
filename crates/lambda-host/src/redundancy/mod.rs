@@ -1,6 +1,5 @@
 //! The redundancy role: two engines of one protected group of Tunnel flows,
-//! one in control and one that follows it (architecture section 8.8,
-//! product plan section 08).
+//! one in control and one that follows it (architecture section 8.8).
 //!
 //! | State | Edits | Protected flows |
 //! | --- | --- | --- |
@@ -87,7 +86,6 @@ pub enum Role {
 /// What the host runs now, for the role.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Health {
-    /// An engine session runs.
     pub running: bool,
     /// Its clock runs.
     pub clock: bool,
@@ -121,7 +119,6 @@ pub type LinkFactory = Box<dyn FnMut() -> Box<dyn PeerLink> + Send>;
 /// way in virtual time.
 pub struct Redundancy {
     group: Option<NonZeroU16>,
-    /// This engine's side.
     side: Side,
     /// The side of the last accepted `ProtectSwitch`.
     selected: Side,
@@ -670,7 +667,6 @@ pub enum PairError {
     /// The directory cannot be read.
     #[error("{0}: {1}")]
     Io(PathBuf, std::io::Error),
-    /// Pairing failed.
     #[error("pairing with the other engine failed: {0}")]
     Remote(#[from] RemoteError),
 }

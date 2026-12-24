@@ -158,9 +158,7 @@ const HIGH_PASS_SLACK: f32 = 0.5;
 /// One preamp target that a backend knows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PreampInfo {
-    /// The physical input.
     pub target: PreampTarget,
-    /// The display name.
     pub name: String,
     /// The engine inputs that it feeds now. A driver backend gives none:
     /// [`Preamps::follow`] joins in the show's link.
@@ -262,9 +260,7 @@ pub trait PreampBackend: Send {
 /// Which backend a slot of [`Preamps`] holds.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BackendKey {
-    /// The fake device.
     Fake,
-    /// The draft Phonon backend.
     PhononDraft,
     /// The preamp driver package of this name.
     Driver(String),
@@ -788,10 +784,10 @@ impl Preamps {
         }
     }
 
-    /// The preamp moves since the last call: the old target and the new
-    /// one. The host moves its owner entries with them as one mapping
-    /// ([`move_owners`]), so that each new target is owned where its
-    /// preamp's old one was (plan decision 5).
+    /// The preamp moves since the last call: the old target and the new one.
+    /// The host moves its owner entries with them as one mapping
+    /// ([`move_owners`]), so that each new target is owned where its preamp's
+    /// old one was.
     pub fn take_moves(&mut self) -> Vec<(PreampTarget, PreampTarget)> {
         std::mem::take(&mut self.moves)
     }
@@ -1211,8 +1207,8 @@ fn open_levels(
 /// Pushes the values of one target that this engine pushes, at `now`: the
 /// show's gain, pad and high-pass, with the changes that lower the level
 /// before those that raise it, and the phantom power of an action. `state`
-/// is the device's last report. Returns the report's unconfirmed values
-/// and phantom difference.
+/// is the device's last report, with the values `current`. Returns the
+/// report's unconfirmed values and phantom difference.
 fn push(
     backend: &mut dyn PreampBackend,
     device: &mut Device,

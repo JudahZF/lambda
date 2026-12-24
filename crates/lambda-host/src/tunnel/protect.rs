@@ -1,11 +1,8 @@
-//! Protected Tunnel flows (Tunnel spec 03 section 9): the three hooks of
-//! the redundancy role (architecture section 8.8) and their Tunnel
-//! adapter.
+//! Protected Tunnel flows (Tunnel spec 03 section 9): two hooks of the
+//! redundancy role (architecture section 8.8) and their Tunnel adapter.
+//! The third is `Block::withhold`, which the audio app
+//! ([`EngineApp`](super::EngineApp)) calls itself.
 //!
-//! - [`CycleWithhold`]: the audio app marks a cycle as not rendered
-//!   (Tunnel AB-25). The device then sends no packet of a protected flow
-//!   for that cycle, so receivers do not play valid silence.
-//!   [`Withhold`] calls `Block::withhold`.
 //! - [`SwitchEvents`]: the device accepted a `ProtectSwitch` for a group and
 //!   a side (Tunnel AB-32). [`TunnelSwitches`] reads them from
 //!   `Device::take_protect_switches`, and asks the master once a second
@@ -14,9 +11,8 @@
 //!   side (Tunnel ROUTE-92), for an operator's hand-over. [`ClientSelect`]
 //!   sends it through a Tunnel control client.
 //!
-//! A standalone engine never withholds ([`withhold`]). The device of a
-//! main or backup engine declares protected send and is not master-capable
-//! (`DeviceConfig::protected_sender`, Tunnel PROF-59).
+//! The device of a main or backup engine declares protected send and is not
+//! master-capable (`DeviceConfig::protected_sender`, Tunnel PROF-59).
 
 use std::collections::VecDeque;
 use std::num::NonZeroU16;
@@ -38,7 +34,6 @@ pub use lambda_protocol::ProtectSide as Side;
 /// moved the receivers of `group` to `side`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProtectSwitch {
-    /// The protected group.
     pub group: NonZeroU16,
     /// The side that the receivers play now.
     pub side: Side,

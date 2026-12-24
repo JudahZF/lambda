@@ -54,15 +54,11 @@ pub enum ConnectError {
 /// Nonblocking transport interface between the desktop UI and an engine.
 pub trait EngineLink: Send {
     /// Enqueues a client protocol message.
-    ///
-    /// # Errors
-    /// Returns [`LinkClosed`] if the underlying channel is closed.
     fn send(&mut self, message: ClientMessage) -> Result<(), LinkClosed>;
 
     /// Polls one inbound engine message without blocking.
     fn poll(&mut self) -> Option<EngineMessage>;
 
-    /// Current transport state.
     fn state(&self) -> LinkState;
 
     /// Last transport or pairing failure, if any.

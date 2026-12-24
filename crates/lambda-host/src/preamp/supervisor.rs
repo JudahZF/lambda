@@ -99,7 +99,6 @@ pub type Newest = (Option<wire::Values>, Option<u64>, Option<u64>);
 /// What the reader thread hands to the control thread.
 #[derive(Debug, Default)]
 pub struct Mailbox {
-    /// The driver's hello.
     pub hello: Option<wire::DriverHello>,
     /// New or changed boxes, in order, each ID once.
     pub devices: Vec<wire::Device>,
@@ -397,9 +396,7 @@ fn reap(mut child: Child, wait: Duration) {
 /// scan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Launch {
-    /// The package name.
     pub name: String,
-    /// The package folder.
     pub folder: PathBuf,
     /// The driver's own directory, outside the package.
     pub state_dir: PathBuf,
@@ -515,14 +512,19 @@ enum Phase {
         gate: Arc<AtomicU8>,
     },
     /// The process runs; `hello` once the driver answered.
-    Running { process: Process, hello: bool },
+    Running {
+        process: Process,
+        hello: bool,
+    },
     /// It stopped; it starts again at `retry`.
-    Waiting { retry: Instant, reason: String },
+    Waiting {
+        retry: Instant,
+        reason: String,
+    },
     /// It stopped for good, until the operator starts it.
     Stopped(String),
     /// The package changed since it was turned on.
     Changed,
-    /// Turned off.
     Off,
 }
 
@@ -1173,11 +1175,10 @@ mod tests {
         })
     }
 
-    /// Plan section 04, limits: a flood of states keeps one entry for
-    /// each input, the newest, so memory is bounded and no final value is
-    /// lost; a state of an input that the driver did not announce, inputs
-    /// over 128, and a box past 64 are dropped and counted; a message over
-    /// 64 KiB ends the reader with the reason.
+    /// A flood of states keeps one entry for each input, the newest, so memory
+    /// is bounded and no final value is lost; a state of an input that the
+    /// driver did not announce, inputs over 128, and a box past 64 are dropped
+    /// and counted; a message over 64 KiB ends the reader with the reason.
     #[test]
     #[allow(clippy::float_cmp, reason = "the gains are whole numbers")]
     fn the_reader_keeps_the_newest_state_of_each_input_and_the_limits() {

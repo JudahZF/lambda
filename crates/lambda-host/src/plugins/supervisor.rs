@@ -271,7 +271,6 @@ pub(super) struct Shared {
     pub(super) scanned: bool,
     /// Scans asked for, the first at start included.
     pub(super) requested: u64,
-    /// Scans that ended.
     pub(super) completed: u64,
     /// Messages for the operator, oldest first.
     pub(super) notes: Vec<String>,
@@ -383,7 +382,6 @@ struct Plugin {
     failed: FailedReads,
     /// True once every parameter of the instance was read.
     complete: bool,
-    /// The editor window.
     editor: Editor,
     /// What the operator asked for the window: open (or to the front), or
     /// close. It starts when the worker's pipe is free.
@@ -624,7 +622,6 @@ fn attach(
     Ok(session)
 }
 
-/// A running rack.
 struct Rack {
     id: RackId,
     wire: u8,
@@ -658,7 +655,6 @@ struct VmRack {
     port: u32,
 }
 
-/// The supervisor thread's state.
 pub(super) struct Supervisor {
     config: SupervisorConfig,
     shared: Arc<Mutex<Shared>>,
@@ -1078,8 +1074,8 @@ impl Supervisor {
         if rack.given_up {
             return;
         }
-        // A VM rack waits for a program that an install runs in the VM (decision 14.3),
-        // and for a VM that is not ready: it tries no replacement then.
+        // A VM rack waits for a program that an install runs in the VM, and for a VM
+        // that is not ready: it tries no replacement then.
         #[cfg(target_os = "linux")]
         if rack.vm.is_some()
             && !(self.vm.as_ref()).is_some_and(|vm| vm.running == 0 && vm.ready(now))
@@ -1415,8 +1411,8 @@ impl Supervisor {
             }
             #[cfg(target_os = "linux")]
             if rack.vm.is_some() {
-                // A VM rack waits for a program that an install runs in the VM
-                // (decision 14.3), and for a VM that is not ready.
+                // A VM rack waits for a program that an install runs in the VM, and for a
+                // VM that is not ready.
                 if (self.vm.as_ref()).is_some_and(|vm| vm.running == 0 && vm.ready(now))
                     && let Err(error) = self.start_vm_rack(rack)
                 {
@@ -2163,7 +2159,6 @@ pub(super) fn request(
     }
 }
 
-/// The VM racks (plan sections 07 and 08).
 #[cfg(target_os = "linux")]
 impl Supervisor {
     /// Opens a VM rack: a free port, the agent's confirmation that no worker maps it, and
@@ -3123,9 +3118,9 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// Finding K3: a refused read is tried again until [`READ_TRIES`]
-    /// refusals, then the parameter is unread, so adoption does not end
-    /// with a value missing and nobody told; a later read clears it.
+    /// A refused read is tried again until [`READ_TRIES`] refusals, then the
+    /// parameter is unread, so adoption does not end with a value missing and
+    /// nobody told; a later read clears it.
     #[test]
     fn a_refused_read_retries_then_lists_the_parameter_as_unread() {
         let id = PluginParamId(4);

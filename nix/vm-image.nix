@@ -1,9 +1,9 @@
-# The D: image of the Windows plug-in VM (plan section 07): a read-only ISO that each Lambda
+# The D: image of the Windows plug-in VM: a read-only ISO that each Lambda
 # release builds. It holds the agent, the worker and the scanner, the IVSHMEM and virtio-serial
 # drivers, and the guest scripts. Nix never contains Windows itself.
 #
 # `passthru.imageId` is the ID that the agent reports from `\lambda\image-id.txt`. The module
-# gives the same ID to the engine, which compares them (the update check of section 07).
+# gives the same ID to the engine, which compares them.
 {
   lib,
   runCommand,

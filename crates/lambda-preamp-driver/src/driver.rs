@@ -3,51 +3,14 @@
 //!
 //! The crate owns the order of reads and writes, the checks before a write
 //! and every message. The author's code only finds boxes, reads inputs and
-//! writes one value. What the crate enforces (plan section 03):
+//! writes one value. `docs/preamp-drivers.md` lists each rule with its
+//! reason: section 3.1 what the crate enforces, section 3.2 what the author
+//! must still do right. A driver that breaks a rule of section 3.2 can harm
+//! equipment or hearing.
 //!
-//! - The host's hello must list this crate's protocol number. If it does
-//!   not, the driver answers with its own hello, says why on its error
-//!   output and exits with a failure, before it makes the driver: it
-//!   writes to no box.
-//! - Standard input is read on a thread of its own. That thread applies
-//!   each message to the shared inbox at the moment that it decodes it,
-//!   under one lock: the role, the void of an `InControl`, a new set (with
-//!   its arrival time) and the replacement of an older one. The check just
-//!   before a write (in control, not voided, not replaced, not expired) and
-//!   the write itself are made under that same lock, so no decoded message
-//!   can be missed. The limit that remains: a message that is still in the
-//!   pipe (sent by the host, not yet read) is not seen.
-//! - No write before the first `InControl` that is true. Each `InControl`,
-//!   also a repeated one, voids every set that is not written yet.
-//! - A newer set for the same input and kind of value replaces one that
-//!   waits. A set that is not written is void 2 s after it arrived.
-//! - The sets of one input go one after the other. After a write, the next
-//!   write for that input starts only after a read that shows the written
-//!   value, or after more than the box's longest mute from the write.
-//! - After the driver starts, no write to a box until more than the box's
-//!   longest mute has passed.
-//! - Each write comes after a read of the input, made just before it.
-//! - Each input state carries `done`: every set for the input with a
-//!   number up to it is over (written and shown by a read, or its turn
-//!   timed out, or dropped). It is taken at the same moment as the read.
-//! - A device message when a box is found or changes; a state of each
-//!   input within 1 s of its announcement and then about every second;
-//!   a state at once after a write; "does not answer" when a read fails;
-//!   the empty state about every second while the driver knows no box.
-//!   The periodic reads use [`Driver::read_all`] when the driver has it.
-//!
-//! What the author must still do right:
-//!
-//! - [`Driver::read`] and [`Driver::read_all`] read the box. They never
-//!   answer from the driver's own copy of a set or from the echo of a
-//!   write.
-//! - For a box that writes a whole record, [`Driver::write`] sends
-//!   `read.with(value)`: every other field as the read just before gave it.
-//! - A device ID comes from the hardware and does not change when the box
-//!   is renamed. A boot number comes from the box, or there is none.
-//! - [`Found::longest_mute`] is longer than any mute of the box.
-//! - A read or write returns in well under a second, so that each input
-//!   gets a state at least every 5 s.
+//! Standard input is read on a thread of its own, which applies each message
+//! to the shared inbox under one lock. The check just before a write and the
+//! write itself hold that same lock, so no decoded message can be missed.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -858,11 +821,11 @@ mod tests {
         core.driver.writes
     }
 
-    /// Review finding 5: the check before a write sees every message that
-    /// the input thread decoded before it, also one whose wake-up has not
-    /// reached the serving thread. An `InControl` false decoded during the
-    /// read stops the write of the waiting 48 V on; a newer 48 V off
-    /// decoded then replaces it, and only the off is written.
+    /// The check before a write sees every message that the input thread
+    /// decoded before it, also one whose wake-up has not reached the serving
+    /// thread. An `InControl` false decoded during the read stops the write of
+    /// the waiting 48 V on; a newer 48 V off decoded then replaces it, and only
+    /// the off is written.
     #[test]
     fn a_message_decoded_during_the_read_is_in_the_check() {
         assert_eq!(writes_with(HostMessage::InControl(false)), []);

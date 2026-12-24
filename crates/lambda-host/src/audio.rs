@@ -59,13 +59,10 @@ pub(crate) fn aes67_format(rate: SampleRate) -> (BlockFrames, IoChannels) {
 pub struct ClockInfo {
     /// The clock source, as a show names it.
     pub source: ClockSource,
-    /// The backend kind.
     pub backend: BackendKind,
     /// The device's display name.
     pub device: String,
-    /// The system rate.
     pub rate: SampleRate,
-    /// The block size.
     pub block: BlockFrames,
     /// The I/O channels that the engine gets.
     pub io: IoChannels,
@@ -126,10 +123,8 @@ pub enum ClockFailure {
     BlockChanged(u32),
 }
 
-/// The counters of a clock.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ClockCounters {
-    /// Blocks delivered.
     pub blocks: u64,
     /// Device xruns or overloads.
     pub xruns: u64,
@@ -156,12 +151,7 @@ pub enum ClockError {
         .clock.hz(),
         .show.hz()
     )]
-    RateMismatch {
-        /// The clock rate.
-        clock: SampleRate,
-        /// The show rate.
-        show: SampleRate,
-    },
+    RateMismatch { clock: SampleRate, show: SampleRate },
     /// The device block size is outside `1..=MAX_BLOCK_FRAMES`.
     #[error("the device block size is {0} frames; Lambda runs 1 to 1024")]
     UnsupportedBlock(u32),
@@ -216,10 +206,6 @@ pub trait Clock: Send {
     fn workgroup(&self) -> Option<Arc<Workgroup>>;
 
     /// Gives the engine's I/O side to the clock and starts the blocks.
-    ///
-    /// # Errors
-    ///
-    /// The clock could not start.
     fn start(&mut self, io: IoSide) -> Result<(), ClockError>;
 
     /// Reads the counters. Control thread, about once a second.
@@ -252,11 +238,8 @@ impl From<quanta_audio_io::Error> for ClockError {
 pub struct StoredDevice {
     /// The stable device UID.
     pub uid: String,
-    /// The display name.
     pub name: String,
-    /// The input channels in the layout.
     pub inputs: u16,
-    /// The output channels in the layout.
     pub outputs: u16,
 }
 
@@ -399,10 +382,6 @@ impl DeviceClock {
     /// `extras`.
     ///
     /// DSP threads share an owned workgroup for their whole life.
-    ///
-    /// # Errors
-    ///
-    /// The device is missing, has an unsupported format, or did not open.
     pub fn open(
         name: &str,
         rate: SampleRate,

@@ -4,7 +4,8 @@ Phase V0 of the Windows plug-in VM asks one question: can a Windows guest answer
 rack lane at 32 frames and 96 kHz inside the window that the reference show gives its
 channel racks? This harness builds that guest by hand and measures it.
 
-It is not the product VM (phase V3 builds that in `nix/`). It has two VM ports, the
+It is not the product VM, which is in `nix/` (`vm-module.nix`, `vm-image.nix`, `lambda-vm/`).
+The harness is also the VM of the only two tests with a real Windows worker (below). It has two VM ports, the
 layout for devbox, no network device and no display window.
 
 ## What runs
@@ -19,7 +20,7 @@ layout for devbox, no network device and no display window.
 ## Use
 
 Tools: `nix shell nixpkgs#qemu nixpkgs#mtools nixpkgs#dosfstools nixpkgs#unzip nixpkgs#openssl`.
-Superposition's binaries come from its `windows-vm` branch:
+Build Superposition's binaries from the revision that `Cargo.toml` pins:
 
 ```sh
 cargo build --release -p vm-probe -p sp-ivshmem                      # Linux
@@ -38,6 +39,18 @@ tools/vm-v0/vm.sh stop
 
 After a change to the guest scripts or the probe: `vm.sh payload`, then restart the VM.
 `guest/logon.cmd` copies the newer payload from the stick at each logon.
+
+## Agent mode
+
+With `V0_MODE=agent` the guest runs the product's agent in place of the probe, with the
+Windows worker and scanner from `SP_WINDOWS_BIN` and the VST3 bundles in `V0_VST3`. Two
+ignored tests need it, with the Lambda Test FX plug-in installed. `LAMBDA_TEST_VM_DIR` names
+the VM's directory:
+
+```sh
+cargo test -p lambda-host vm::e2e -- --ignored --nocapture
+cargo test -p lambda-host --test plugins_vm -- --ignored
+```
 
 ## The V0a boot entry
 

@@ -31,11 +31,11 @@ use lambda_protocol::{
 };
 use support::{DataRoot, TestClient, in_private_jack};
 
-/// Plan P2, "Done when": `DriverSetting`, `DriverOn` and `StartDriver`
-/// from a remote client; a gain set by the client is confirmed through the
-/// driver process and reads back in the host report; the operator's 48 V
-/// switches the box; a move to a spare moves this host's owner entry, and
-/// the spare gets gain and pad but no 48 V.
+/// `DriverSetting`, `DriverOn` and `StartDriver` from a remote client; a
+/// gain set by the client is confirmed through the driver process and reads
+/// back in the host report; the operator's 48 V switches the box; a move to
+/// a spare moves this host's owner entry, and the spare gets gain and pad
+/// but no 48 V.
 #[test]
 fn a_remote_client_drives_a_driver_preamp_and_moves_it_to_a_spare() {
     in_private_jack(

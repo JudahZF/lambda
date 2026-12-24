@@ -1,6 +1,7 @@
-//! The rules for a driver (plan section 03), each as a scripted session of
-//! the harness with the example driver in this process. The clock runs 10
-//! times faster than real time: the 2 s of a 48 V mute pass in 200 ms.
+//! The rules for a driver (`docs/preamp-drivers.md` section 3), each as a
+//! scripted session of the harness with the example driver in this process.
+//! The clock runs 10 times faster than real time: the 2 s of a 48 V mute
+//! pass in 200 ms.
 
 #![allow(clippy::float_cmp, reason = "the box's gains are whole dB")]
 
@@ -394,11 +395,11 @@ fn every_announced_input_gets_a_state_within_1_s_and_again_within_5_s() {
     session.close().unwrap();
 }
 
-/// Review finding 1: a state's `done` answers the set numbers. A set is in
-/// it only once a read shows its value: during the 2 s mute of a 48 V on,
-/// every state shows 48 V off and leaves the on out. A set that is dropped
-/// (expired before its write, or voided by an `InControl`) is in it with
-/// the box's own value, so the host sends again.
+/// A state's `done` answers the set numbers. A set is in it only once a
+/// read shows its value: during the 2 s mute of a 48 V on, every state
+/// shows 48 V off and leaves the on out. A set that is dropped (expired
+/// before its write, or voided by an `InControl`) is in it with the box's
+/// own value, so the host sends again.
 #[test]
 fn a_states_done_counts_a_set_only_after_a_read_shows_it_or_it_was_dropped() {
     let shared = new_box();
@@ -453,9 +454,9 @@ fn a_states_done_counts_a_set_only_after_a_read_shows_it_or_it_was_dropped() {
     session.close().unwrap();
 }
 
-/// Plan section 03 (review finding 15): a box that answers one request
-/// with all its inputs is read in one call for each poll of its 16
-/// inputs; without that, the crate reads each input alone.
+/// A box that answers one request with all its inputs is read in one call
+/// for each poll of its 16 inputs; without that, the crate reads each input
+/// alone.
 #[test]
 fn a_poll_of_16_inputs_is_one_call_of_read_all() {
     let shared = new_box();
@@ -485,8 +486,8 @@ fn a_poll_of_16_inputs_is_one_call_of_read_all() {
     session.close().unwrap();
 }
 
-/// Review finding 13: a driver whose `make` fails ends with its own error,
-/// in words that say so, not as a message that does not match the schema.
+/// A driver whose `make` fails ends with its own error, in words that say
+/// so, not as a message that does not match the schema.
 #[test]
 fn a_driver_that_cannot_start_ends_with_the_reason() {
     let mut session = Session::in_process(NAME, "test", CLOCK, |_| {
@@ -502,9 +503,9 @@ fn a_driver_that_cannot_start_ends_with_the_reason() {
     );
 }
 
-/// Review finding 14: a host whose hello does not list the crate's
-/// protocol gets the driver's hello, and the driver ends with that reason
-/// before it makes the driver: no box is written.
+/// A host whose hello does not list the crate's protocol gets the driver's
+/// hello, and the driver ends with that reason before it makes the driver:
+/// no box is written.
 #[test]
 fn a_host_without_the_protocol_gets_a_hello_and_the_driver_ends() {
     let shared = new_box();

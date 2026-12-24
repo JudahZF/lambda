@@ -250,7 +250,7 @@ fn print_notes(host: &Host, shown: &mut usize) {
 }
 
 /// Prints the qualification table, and the plug-in cores (Linux) or the
-/// worker cap (macOS). Other systems run no plug-ins.
+/// worker cap (macOS).
 fn print_plugins(plugins: &PluginSettings) {
     if !cfg!(unix) {
         return;
