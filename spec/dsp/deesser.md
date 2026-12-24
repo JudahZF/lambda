@@ -17,9 +17,7 @@ key").
 ## Parameters
 
 All parameters are continuous. The logarithmic taper describes the control
-mapping, not the smoothing domain. IDs 1 and 2 keep their stub meanings. ID 3
-is the maximum attenuation, now named `amount_db` rather than the unshipped
-stub's `range_db`. IDs 4–6 are new.
+mapping, not the smoothing domain. ID 3 is the maximum attenuation.
 
 | ID | key | name | unit | min | max | default | taper | kind | smoothing |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -35,14 +33,10 @@ IDs have no effect. Multiple parameter writes before a frame apply together
 on that frame. An amount of zero gives unity audio gain, but the detector
 continues to run.
 
-A parameter write starts a ramp from its current value, including a write
-during another ramp. The ramp has N = 960 frames at 48 kHz and N = 1920 frames
-at 96 kHz. Let `v0` be the current value and `vt` the new target. The reference
-stores `step = (vt − v0) / N` in f32. At each of the next N−1 frames it adds
-`step` to the stored value. On frame N it assigns `vt` exactly. It then keeps
-that value. All six ramps advance once per frame, before detector processing.
-The filter and time coefficients are recomputed from the new smoothed
-parameters on each frame of a relevant ramp. Filter state is not cleared.
+The ramps follow [README.md](README.md), "Exact ramp rule", and advance before
+detector processing. The filter and time coefficients are recomputed from the
+new smoothed parameters on each frame of a relevant ramp. Filter state is not
+cleared.
 
 ## Signal flow
 
@@ -69,7 +63,7 @@ the gain-reduction meter.
 
 ### External key
 
-*Added 28 November 2026.* `DeEsser` takes an external key
+`DeEsser` takes an external key
 (`FxKind::takes_key`); the common rules are in [dynamics.md](dynamics.md),
 "External key". With key channels, step 2 filters each key channel `e_c[n]`
 (1 or 2 channels) with band-pass state `c` in place of the input channel,
@@ -88,7 +82,7 @@ Let Fs be 48000 or 96000 Hz. Audio samples, parameters, filter states,
 coefficients, detector power, and attenuation states are f32 in the reference.
 Band-pass design and exponential coefficient design use f64 and round once
 when stored as f32. The formulas below show the operation order. The reference
-does not explicitly use fused multiply-add. A Qubit implementation MAY use
+does not explicitly use fused multiply-add. A second implementation MAY use
 another numeric representation if it meets the vector tolerances.
 
 Define `F(x) = 0` when `abs(x) < 1e−20`, otherwise `F(x) = x`. This flush
@@ -217,7 +211,7 @@ It is not the requested attenuation or a running maximum across calls.
 
 ## Meters
 
-*Added 9 November 2026* (PC only until Qubit adopts it). This value adds to
+PC only: the Qubit engine, now removed, did not have it. This value adds to
 `gain_reduction_db()`; it does not change it or the audio.
 
 | ID | key | name | unit | read | group |

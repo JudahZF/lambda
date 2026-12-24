@@ -1,22 +1,13 @@
 # Dynamics
 
-Status: **implemented reference**, 3 October 2026. Kernels:
-`Compressor` (wire code 5), `Gate` (6), and `Expander` (7), in
-`crates/lambda-dsp/src/fx/dynamics.rs`.
+Status: **implemented reference**, 3 October 2026; the PC-only features below
+are a **draft**. Kernels: `Compressor` (wire code 5), `Gate` (6), `Expander`
+(7) and `DualExpander` (18), in `crates/lambda-dsp/src/fx/dynamics.rs`.
 
-**Added 7 November 2026** (status: draft, PC only until Qubit adopts it):
-the compressor `type` parameter (ID 10) with the RMS, slow opto and punch
-types; the gate key filter (IDs 7 and 8); and the `DualExpander` kernel
-(wire code 18). Compressor type Peak and gate key filter Off are the
-original behaviour, bit-identical. Qubit runs Compressor, Gate and Expander
-from the baseline. The additions change the contract that the Qubit RTL
-follows: each one is marked "Added 7 November 2026" below. None of them
-uses oversampling or look-ahead.
-
-**Added 10 November 2026** (status: draft, PC only until Qubit adopts it):
-the external key (section "External key" under Signal flow) for the
-compressor, the gate, the expander and the dual expander, and key listen.
-Without an external key every kernel is bit-identical to before.
+| Feature | Second implementation |
+| --- | --- |
+| Compressor of type Peak, Gate with key filter Off, Expander | The Qubit RTL ran them. The role stopped and that RTL is removed ([README.md](README.md)) |
+| Compressor types RMS, Slow opto and Punch; the gate key filter; `DualExpander`; the external key and key listen; the meter values | None: PC only |
 
 ## Purpose
 
@@ -33,12 +24,10 @@ Range Compressor Design—A Tutorial and Analysis*, JAES 60(6), 2012. This docum
 including the equations below, is the normative contract. The detector operates
 **after** the static gain computer. It smooths a dB control value, not the audio
 waveform and not a linear-amplitude envelope. There is no look-ahead or
-automatic make-up gain. *Added 10 November 2026:* the detector path can read
-an external key in place of the audio (see "External key"); the gain path
-always acts on the audio.
+automatic make-up gain. The detector path can read an external key in place of
+the audio (see "External key"); the gain path always acts on the audio.
 
-*Added 7 November 2026.* The compressor has four detector types, for channel
-use: Peak (the original), RMS (a 10 ms mean-square key), Slow opto (the
+The compressor has four detector types, for channel use: Peak, RMS (a 10 ms mean-square key), Slow opto (the
 mean-square key, a soft knee of at least 12 dB and a two-stage,
 program-dependent release) and Punch (the peak key with an auto release that
 is fast after short peaks and slower after long reduction, for drums and
@@ -56,13 +45,8 @@ range. The caller validates them. An unknown ID MUST have no effect. Toggle
 values are exactly 0 or 1. A Log taper is a UI mapping; it does not change the
 parameter's units or the smoothing domain.
 
-`Ramp` means a per-frame, 20 ms linear ramp. Its length is
-`N = round(0.020 * fs)`: 960 frames at 48 kHz, 1920 at 96 kHz. A change starts
-from the current value. The first following frame uses the first step. The Nth
-frame uses the exact target. A new target during a ramp restarts a full N-frame
-ramp from the current value. The reference stores the current value, target and
-step in `f32`; intermediate values advance by addition, and the last frame
-assigns the target. Reset jumps to all targets.
+`Ramp` means the 20 ms ramp of [README.md](README.md), "Exact ramp rule". Reset
+jumps to all targets.
 
 Attack and release do not have parameter ramps. A change replaces their
 coefficient before the next frame, without clearing detector state. Their
@@ -82,7 +66,7 @@ listed explicitly.
 | 7 | `mix_percent` | Mix | % | 0 | 100 | 100 | Linear | Continuous | Ramp in percent |
 | 8 | `key_hp_enabled` | Key high-pass | None | 0 | 1 | 0 | Linear | Toggle | Ramp the key blend from 0 to 1 |
 | 9 | `key_hp_freq_hz` | Key high-pass frequency | Hz | 20 | 2000 | 80 | Log | Continuous | Ramp filter coefficient b; not Hz |
-| 10 | `type` | Type | None | 0 | 3 | 0 | Linear | Choice: Peak, RMS, Slow opto, Punch | None; immediate (added 7 November 2026) |
+| 10 | `type` | Type | None | 0 | 3 | 0 | Linear | Choice: Peak, RMS, Slow opto, Punch | None; immediate |
 
 IDs 8–9 are in group `Key filter`, index 1. The other IDs have no group.
 
@@ -91,7 +75,7 @@ key from raw input to filtered input over 20 ms. Changing its frequency computes
 a new coefficient immediately and ramps that coefficient over 20 ms. Neither
 change clears filter history. This is a single-pole filter (6 dB/octave).
 
-*Added 7 November 2026.* A `type` change takes effect before the next frame.
+A `type` change takes effect before the next frame.
 It replaces the detector release coefficient and the release-memory
 coefficients. It clears no state: the mean-square key and the release memory
 run in every type (see Equations), so a type change at a settled level does
@@ -114,9 +98,8 @@ not step the gain. The attack and release parameters apply in every type:
 | 4 | `hold_ms` | Hold | ms | 0 | 2000 | 60 | Linear | Continuous | Ramp in ms; timer snapshots the current value |
 | 5 | `release_ms` | Release | ms | 5 | 4000 | 120 | Log | Continuous | None; immediate time coefficient |
 | 6 | `hysteresis_db` | Hysteresis | dB | 0 | 24 | 3 | Linear | Continuous | Ramp in dB |
-
-| 7 | `key_filter` | Key filter | None | 0 | 3 | 0 | Linear | Choice: Off, High-pass, Low-pass, Band-pass | None; immediate (added 7 November 2026) |
-| 8 | `key_freq_hz` | Key filter frequency | Hz | 20 | 20000 | 1000 | Log | Continuous | Ramp the warped frequency g; not Hz (added 7 November 2026) |
+| 7 | `key_filter` | Key filter | None | 0 | 3 | 0 | Linear | Choice: Off, High-pass, Low-pass, Band-pass | None; immediate |
+| 8 | `key_freq_hz` | Key filter frequency | Hz | 20 | 20000 | 1000 | Log | Continuous | Ramp the warped frequency g; not Hz |
 
 IDs 7–8 are in group `Key filter`, index 1. The other IDs have no group.
 
@@ -125,7 +108,7 @@ IDs 7–8 are in group `Key filter`, index 1. The other IDs have no group.
 already counting down. A qualifying sample reloads it from the current smoothed
 hold value.
 
-*Added 7 November 2026.* The key filter is a 12 dB/octave state-variable
+The key filter is a 12 dB/octave state-variable
 filter on the detector path only. `key_freq_hz` is the high-pass or low-pass
 corner (-3 dB) or the band-pass centre (0 dB, one octave wide between its
 -3 dB points). The filter runs in every mode, including Off, so a mode change
@@ -149,9 +132,7 @@ it. The same convention applies to the gate.
 
 ### Dual-threshold expander
 
-*Added 7 November 2026.* Kind `DualExpander`, wire code 18. Operators see
-it as `Source Expander` (renamed 28 November 2026; the wire code, IDs and
-keys did not change).
+Kind `DualExpander`, wire code 18. Operators see it as `Source Expander`.
 
 | ID | Key | Name | Unit | Min | Max | Default | Taper | Kind | Smoothing |
 | --- | --- | --- | --- | ---: | ---: | ---: | --- | --- | --- |
@@ -185,11 +166,18 @@ per channel. A parameter update takes effect before the following frame.
 ### Compressor
 
 1. Advance key coefficient and key blend. Update one high-pass history per
-   channel. Blend each channel's raw and filtered key samples.
-2. Rectify the key samples. Take their maximum magnitude. Convert it to dB.
+   channel. Blend each channel's raw and filtered key samples. Update the
+   mean square of each channel's blended samples, in every type.
+2. Types Peak and Punch: rectify the key samples and take their maximum
+   magnitude. Types RMS and Slow opto: take the largest mean square. Convert
+   it to dB.
 3. Advance threshold, ratio and knee. Compute the instantaneous desired
-   reduction from the compressor curve.
-4. Run the shared decoupled detector on that nonnegative reduction.
+   reduction from the compressor curve. Slow opto uses a knee of at least
+   12 dB.
+4. Run the shared decoupled detector on that nonnegative reduction. Slow opto
+   and Punch also update the release memory from the instantaneous desired
+   reduction and combine it with the detector output. Peak and RMS copy the
+   detector output into the memory.
 5. Advance make-up gain and mix. Convert the smoothed reduction and make-up
    gain to one linear wet gain. Mix dry and wet gains.
 6. Apply the same gain to all original audio channels. The high-pass does not
@@ -198,9 +186,11 @@ per channel. A parameter update takes effect before the following frame.
 
 ### Gate
 
-1. Rectify raw input channels. Take their maximum magnitude. Convert it to dB.
+1. Advance the key frequency ramp once. Update one key filter state per channel
+   from the raw input. Rectify the selected key (raw for Off, else the filter
+   output). Take the maximum magnitude. Convert it to dB.
 2. Advance threshold, range, hold and hysteresis. Update the gate state and hold
-   timer using this raw level.
+   timer using this level.
 3. Select a desired lift of range dB for open, or zero dB for closed. Run the
    shared decoupled detector on the lift, with both states limited to range.
 4. Subtract the smoothed lift from range. Clamp negative reduction to zero.
@@ -209,7 +199,8 @@ per channel. A parameter update takes effect before the following frame.
 
 ### Expander
 
-1. Rectify raw input channels. Take their maximum magnitude. Convert it to dB.
+1. Rectify the key channels: the raw input, or the external key. Take their
+   maximum magnitude. Convert it to dB.
 2. Advance range, threshold and ratio. Compute the instantaneous desired
    reduction from the expander curve. Limit it to range.
 3. Subtract that desired reduction from range to obtain desired lift. Run the
@@ -218,24 +209,7 @@ per channel. A parameter update takes effect before the following frame.
 5. Convert reduction to a linear gain. Apply it to all audio channels.
 6. Accumulate the largest applied reduction in the block for the meter.
 
-### Changes to the compressor and gate flow
-
-*Added 7 November 2026.*
-
-- Compressor, after step 1: update the per-channel mean square of the blended
-  key samples, in every type. In step 2, types RMS and Slow opto use the
-  largest mean square as the level; Peak and Punch use the peak, as before.
-  In step 3, Slow opto uses a knee of at least 12 dB. In step 4, Slow opto and
-  Punch also update the release memory from the instantaneous desired
-  reduction and combine it with the detector output. Peak and RMS copy the
-  detector output into the memory.
-- Gate, step 1: advance the key frequency ramp once per frame. Update one key
-  filter state per channel from the raw input. Rectify the selected key
-  (raw for Off, else the filter output), take the maximum and convert it to dB.
-
 ### Dual-threshold expander
-
-*Added 7 November 2026.*
 
 1. Advance both key frequency ramps. Per channel, update the high-pass from
    the raw input, then the low-pass from the high-pass output if the
@@ -255,10 +229,9 @@ per channel. A parameter update takes effect before the following frame.
 
 ### External key
 
-*Added 10 November 2026.* Compressor, Gate, Expander and DualExpander take an
-external key (`FxKind::takes_key`); so do CharacterCompressor
-([character.md](character.md)) and, from 28 November 2026, DeEsser
-([deesser.md](deesser.md)), DynamicEq and Multiband
+Compressor, Gate, Expander and DualExpander take an external key
+(`FxKind::takes_key`); so do CharacterCompressor
+([character.md](character.md)), DeEsser ([deesser.md](deesser.md)), DynamicEq and Multiband
 ([multiband.md](multiband.md)), with the rules below. A compressor keyed from an announcer is a
 ducker: there is no separate ducker kind. `Kernel::process_keyed` gives the
 kernel the audio channels (in place, as `process`), the key channels
@@ -270,7 +243,7 @@ kernel the audio channels (in place, as `process`), the key channels
   expander key filters, the rectifier), it reads the key sample `e_c[n]` of
   key channel c. Without key channels, `e_c[n] = x_c[n]` and the kernel is
   bit-identical to `process`. The gain path, the gain law, the mix and the
-  flush act on the audio `x_c[n]` as before.
+  flush act on the audio `x_c[n]`.
 - **Key width.** The key has 1 or 2 channels, whatever the width of the
   instance. The key filters keep one state per key channel (each kernel
   keeps two). The level is `v[n] = max_c(abs(key_c[n]))` over the key
@@ -295,7 +268,7 @@ kernel the audio channels (in place, as `process`), the key channels
 
 ### Linked groups
 
-*Added 14 November 2026.* On a surround bus the engine runs one instance as
+On a surround bus the engine runs one instance as
 several kernels, one per channel group (`base.md`, "Bus formats"): a
 stereo kernel per left and right pair, a mono kernel for C and one for
 LFE, each with the same parameters. For a kind that takes a key (`FxKind::takes_key`), every
@@ -311,9 +284,7 @@ reduction meter is the first group's.
 Dynamics kinds that do not take a key (limiter, transient shaper) run
 their groups **unlinked** on a surround bus in this version: each group
 reacts only to its own channels. A linked detector for them needs a key
-input that they do not have. The de-esser, the dynamic EQ and the
-multiband compressor take a key from 28 November 2026, so their groups
-are linked by the rule above.
+input that they do not have.
 
 ## Equations
 
@@ -321,10 +292,10 @@ are linked by the rule above.
 
 `fs` is 48000 or 96000 Hz. `x_c[n]` is the original sample of channel c at
 frame n. Audio and gain-computer arithmetic use `f32`. Coefficients are computed
-in `f64`, then stored in `f32`. **Exception:** the two detector states (and,
-added 7 November 2026, the compressor release memory) use `f64` to avoid a
-large steady-state rounding error at long time constants. Qubit MAY
-use a different numeric representation if it meets the vector tolerances.
+in `f64`, then stored in `f32`. **Exception:** the two detector states and
+the compressor release memory use `f64` to avoid a
+large steady-state rounding error at long time constants. A second
+implementation MAY use a different numeric representation if it meets the vector tolerances.
 
 The magnitude floor is `F = 1e-20`. For key samples `k_c[n]`,
 
@@ -338,7 +309,8 @@ and `10^(x / 20)`) use the shared degree-5 minimax `fast_gain_to_db` and
 `fast_db_to_gain` polynomials (`math.rs`, within 1.2e-4 dB and 1e-5 dB of
 exact binary64 over the audio range, exact at `1.0 <-> 0 dB`, and monotonic).
 
-Compressor keys are defined below. Gate and expander use `k_c[n] = x_c[n]`.
+The compressor, gate and dual-expander keys are defined below. The expander
+uses `k_c[n] = x_c[n]`.
 The floor prevents infinities in curve arithmetic. Samples above nominal full
 scale are not clipped. Inputs MUST be finite.
 
@@ -411,14 +383,14 @@ settles. A positive range at reset can cause an opening transient even at r=1.
 
 ### Compressor types
 
-*Added 7 November 2026.* Let `t` be the `type` value. The mean square runs in
+Let `t` be the `type` value. The mean square runs in
 every type. With the blended key samples `k_c[n]` of the key high-pass
 section, and `beta_M = -expm1(-1000 / (10 * fs))` computed in `f64` and rounded
 to `f32` (a 10 ms time constant), the reference computes in `f32`:
 
 ```text
 m_c[n] = flush(m_c[n-1] + beta_M * (k_c[n]^2 - m_c[n-1]))   // m_c starts at 0
-L[n] = 20 * log10(max(v[n], F))          // t = Peak or Punch, as before
+L[n] = 20 * log10(max(v[n], F))          // t = Peak or Punch
 L[n] = 10 * log10(max(max_c(m_c[n]), F)) // t = RMS or Slow opto
 ```
 
@@ -427,7 +399,7 @@ constant levels is the same in all types. For a sine, the RMS level is
 3.0103 dB below the peak level.
 
 The knee width is `W[n]` for Peak, RMS and Punch, and `max(W[n], 12)` for
-Slow opto. The gain computer gives `D_comp[n]` as before. The detector of the
+Slow opto. The gain computer gives `D_comp[n]`. The detector of the
 shared section runs on `D_comp[n]` with attack A and the fast release
 `R_f = R` for Peak, RMS and Slow opto, and `R_f = R / 4` for Punch. Its output
 is `B_f[n]`.
@@ -465,31 +437,19 @@ is driven from `D_comp`, not from `B_f`, so its discharge is exactly one pole.
 
 ### Key state-variable filter
 
-*Added 7 November 2026.* The gate key filter and both dual-expander key
-filters use this topology-preserving-transform state-variable filter
-(Zavalishin, *The Art of VA Filter Design*, 2012). For target frequency f,
+The gate key filter and both dual-expander key filters use the TPT section of
+[eq.md](eq.md), "Shared TPT SVF section", in `f32`. For target frequency f,
 compute `g = tan(pi * f / fs)` in `f64` and round it to `f32`. The smoother
-ramps g. Each frame, compute in `f32` from the current smoothed g and the
-damping k:
+ramps g. Each frame, compute the coefficients in `f32` from the current
+smoothed g and the damping k. The outputs are
 
 ```text
-a1 = 1 / (1 + g * (g + k))
-a2 = g * a1
-a3 = g * a2
-```
-
-Per channel, with states `s1` and `s2` starting at zero:
-
-```text
-v3 = x - s2
-v1 = a1 * s1 + a2 * v3
-v2 = s2 + a2 * s1 + a3 * v3
-s1 = flush(2 * v1 - s1)
-s2 = flush(2 * v2 - s2)
 low  = v2
 band = k * v1                       // unity gain at the centre
 high = x - k * v1 - v2
 ```
+
+with both states flushed after each frame.
 
 High-pass and low-pass use `k = sqrt(2)` (Q = 0.7071, Butterworth): -3.0103 dB
 at f. Band-pass uses `k = 1/sqrt(2)` (Q = 1.4142): 0 dB at f and -3.0103 dB at
@@ -503,7 +463,7 @@ Gate key per channel: `x_c` for Off, `high` for High-pass, `low` for Low-pass,
 
 ### Dual-threshold curve
 
-*Added 7 November 2026.* Let `T_u`, `r_u`, `r_l` be the smoothed upper
+Let `T_u`, `r_u`, `r_l` be the smoothed upper
 threshold and ratios, and `T_l = min(lower_threshold_db[n], T_u)`. With the
 knee function K above:
 
@@ -667,8 +627,7 @@ partition; a meter maximum is necessarily scoped to the requested block.
 
 ## Meters
 
-*Added 9 November 2026* (PC only until Qubit adopts it). These values add to
-`gain_reduction_db()`; they do not change it or the audio.
+These values add to `gain_reduction_db()`; they do not change it or the audio.
 
 | Kind | ID | key | name | unit | read | group |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -677,8 +636,7 @@ partition; a meter maximum is necessarily scoped to the requested block.
 
 - `detector_db` is `max(L[n])` over the frames of the last block, in dBFS:
   the level that the gain computer, the gate state or the dual-slope curve
-  reads. With an external key it reads the key in use (added 10 November
-  2026). For the compressor it is the peak key level (types Peak and Punch)
+  reads. With an external key it reads the key in use. For the compressor it is the peak key level (types Peak and Punch)
   or the mean-square key level (types RMS and Slow opto), after the key
   high-pass blend. For the gate and the dual expander it is the level of the
   selected key. For the expander it is the linked input peak. Silence reads
@@ -696,12 +654,7 @@ check them.
 
 ## Latency
 
-| Kind | 48 kHz | 96 kHz |
-| --- | ---: | ---: |
-| Compressor | 0 frames | 0 frames |
-| Gate | 0 frames | 0 frames |
-| Expander | 0 frames | 0 frames |
-| DualExpander | 0 frames | 0 frames |
+All kinds: 0 frames at 48 and 96 kHz.
 
 There is no sample delay, look-ahead or block buffering. A sample affects the
 control and gain applied to that same sample. Envelope response time is not
@@ -720,12 +673,12 @@ The compressor has separate high-pass histories for left and right. Filtering
 and key blending occur **before** maximum selection. Neither left nor right
 has priority. Swapping channels MUST swap outputs without changing reduction.
 
-*Added 7 November 2026.* The compressor keeps one mean square per channel and
+The compressor keeps one mean square per channel and
 takes the maximum of the two. It has one release memory. The gate and the
 dual expander keep one key filter state per channel and filter before the
 maximum. The dual expander has one open state and hold timer.
 
-*Added 10 November 2026.* With an external key, "channel" in this section
+With an external key, "channel" in this section
 means key channel: the link takes the maximum over the key channels, and the
 same gain still goes to every audio channel. A mono key on a stereo instance
 drives both sides; a stereo key on a mono instance reads the larger side.
@@ -738,7 +691,7 @@ histories, sets detector P=E=0, closes the gate and clears its timer. The meter
 is zero until another block is processed. Attack/release coefficients retain
 the currently selected times. Frequency and enable targets are retained.
 
-*Added 7 November 2026.* Reset also clears the compressor mean squares and
+Reset also clears the compressor mean squares and
 release memory, the key filter states, and the dual-expander open state and
 timer. It keeps the compressor type, the gate key mode and the dual-expander
 key toggles. Warm-up: add `12 * 10 ms` for the mean-square key, and for Slow
@@ -790,11 +743,6 @@ Parameter setters occur at the same absolute frame positions in every run.
 | Long release | Expander T=-40, r=2, range=60, A=50 ms, R=4000 ms; settled L=-20 then L=-50 for 40 s | Settled reduction 10 dB within 0.02 dB |
 | Meter | Compare each block's reported reduction with the maximum of one-frame reference reductions over the same frames | Within 0.05 dB; reset reports exactly zero |
 | Reset and partition | Identical input and parameter schedule, block sizes 1, 17, 512, 1024; active ramps, hold and filter history | PC audio bit-identical; reset replays from the stated initial state; unknown IDs have no effect |
-
-*Added 7 November 2026:*
-
-| Check | Stimulus and parameter points | Required tolerance |
-| --- | --- | --- |
 | Type static curve | Compressor T=-20, r=4, W=0, A=1, R=10; constant L; types RMS, Slow opto, Punch | Same reduction as Peak (0 and 7.5 dB at -30 and -10 dBFS); Slow opto at L=T gives 1.125 dB (12 dB knee); within 0.2 dB |
 | RMS level | Type RMS, T=-20, r=4, W=0, R=1000; 1 kHz sine at -10 dBFS peak | Reduction `0.75 * (10 - 3.0103)` dB within 0.1 dB; type Peak gives 7.5 dB |
 | Slow opto release | T=-20, r=4, W=0, A=1, R=50; 3 s at -4 dBFS (12 dB), then -60 dBFS | The ratio of reduction at 800 ms to 300 ms after the step is `exp(-1)` within 0.005; at 300 ms it is between `6*exp(-0.6)` and `6*exp(-0.5)` dB; after a 20 ms burst it is below 0.15 of that |
@@ -807,8 +755,8 @@ Parameter setters occur at the same absolute frame positions in every run.
 | Dual key filters | T_u=-30, T_l=-40, r_l=10, range 40, hold 0; 0.1 peak sine | High-pass 1 kHz: 100 Hz expands fully, 5 kHz passes; low-pass 1 kHz: 10 kHz expands fully, 100 Hz passes; within 0.2 dB |
 | Stability | Gate key filter at 20 Hz and 20 kHz, all modes; uniform noise of peak 4 for 3 s | All outputs and filter states finite |
 
-*Added 10 November 2026* (external key; the `lambda-dsp` tests check these,
-the reference vectors do not hold keyed cases):
+External key (the `lambda-dsp` tests check these; the reference vectors do not
+hold keyed cases):
 
 | Check | Stimulus and parameter points | Required tolerance |
 | --- | --- | --- |
@@ -820,7 +768,7 @@ the reference vectors do not hold keyed cases):
 | Listen | Each kind, a listen output | The listen output is the filtered key of each frame; the audio is bit-identical with and without listen |
 | Partition | Block sizes 1 and 1024 with the same key | Audio bit-identical |
 
-For a Qubit implementation, compare complete transient and parameter-ramp
+For a second implementation, compare complete transient and parameter-ramp
 vectors, not only static endpoints. Per audio sample, require
 `abs(y_test - y_reference) <= 1e-5 + 2e-3 * abs(y_reference)`.
 For nonzero constant inputs, applied reduction MUST also agree within 0.05 dB
@@ -830,11 +778,4 @@ least 0.01 dB away from thresholds to avoid that ambiguity. Timer duration and
 explicit latency have no extra-frame tolerance. P and E MAY use fixed-point
 state; all public outputs, response times and meter checks still apply.
 
-The focused Rust tests use tighter static tolerances (0.02 dB). They cover the
-curves, both time constants for all three kernels, hold, hysteresis, stereo max
-link, make-up and parallel gain, dry mix, key DC and cutoff, reset/partition,
-block metering, state flush, long release and closure after a range decrease
-with a 4 s release. They also cover the additions in the table above, and the
-stereo link, reset/partition and meter checks for each compressor type, the
-gate key filter and the dual expander. Kernel processing, parameter changes, reset and meter reads
-use no heap allocation, lock, I/O or blocking call.
+The unit tests are in `fx/dynamics.rs`; their static tolerance is 0.02 dB.

@@ -2,8 +2,8 @@
 
 Status: **draft, PC only**, 28 November 2026. Kernel:
 `crates/lambda-dsp/src/fx/harmoniser.rs`. FX kind: `Harmoniser` (wire code
-30), family Modulation. This follows the conventions and real-time rules
-in [README.md](README.md). Qubit does not run this kind yet.
+30). This follows the conventions and real-time rules
+in [README.md](README.md).
 
 ## Purpose
 
@@ -172,13 +172,13 @@ input.
 | `fixed_intervals-*` | Impulse and sine; Fixed: voice 1 +5, voice 2 −7, voice 3 −12 at −6 dB, voice 4 unison at −6 dB | As above |
 | `autokey_d4-sine_long` | 294 Hz sine (D4) of peak 0.25, 3 200 frames at 48 kHz; Mix 100 %: voice 1 moves from +4 to +3 semitones at the first voiced decision | As above |
 
-The kernel tests also check, at both rates: in C major, +2 steps from C4
-is E4, from D4 is F4, −2 from C4 is A3, a D4 10 cents flat gives an F4 10
-cents flat, and in G major +2 from B4 is D5 (each with at least 40 % of the
-zero-crossing periods within 1 cent of the expected pitch, and the meter at
-the input note); Fixed moves by semitones plus detune; Fixed unison with no
-detune is a bit-exact copy delayed by the voice delay plus 15 ms; voices at
-−inf dB leave exactly the dry part of the mix; a hard-left voice leaves the
-right channel exactly 0; block splits do not change the output; four
-voices on loud noise stay finite and below 5; and reset gives the output
-of a fresh instance.
+A second implementation also meets these, at both rates:
+
+| Property | Limit |
+| --- | --- |
+| Scale steps, C major | +2 from C4 is E4, +2 from D4 is F4, −2 from C4 is A3; in G major +2 from B4 is D5. At least 40 % of the zero-crossing periods are within 1 cent of the expected pitch |
+| Input 10 cents flat | The harmony is 10 cents flat |
+| Fixed unison, no detune | A bit-exact copy delayed by the voice delay plus 15 ms |
+| Four voices on loud noise | Finite and below 5 |
+
+The other checks are the unit tests of `harmoniser.rs`.

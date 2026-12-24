@@ -3,8 +3,7 @@
 Status: **draft, PC only**, 7 November 2026. Kernels in
 `crates/lambda-dsp/src/fx/enhancer/`: `TransientShaper` (FX wire code 19,
 `transient.rs`) and `BassEnhancer` (FX wire code 26, `bass.rs`; operators
-see it as `Sub Synth`, renamed 28 November 2026). Qubit does
-not run these kinds yet. The requirements in [README.md](README.md) also
+see it as `Sub Synth`). The requirements in [README.md](README.md) also
 apply.
 
 Both kernels have zero latency and are exact at their defaults: the output
@@ -31,10 +30,7 @@ room and the decay; a negative sustain tightens it.
 | 4 | `output_db` | Output | dB | -24 | 12 | 0 | linear | continuous | 20 ms, linear in dB |
 | 5 | `mix_percent` | Mix | % | 0 | 100 | 100 | linear | continuous | 20 ms, linear in percent |
 
-Ramps use the shared `Smoother`: `R = round(0.020 * Fs)` frames (960 at
-48 kHz, 1920 at 96 kHz), one step per frame, and the last frame assigns the
-target. All smoothers advance once per frame, before the channels are
-processed. During an output ramp, `g_out = 10^(O/20)` is computed from the
+Ramps follow [README.md](README.md), "Exact ramp rule", with `R` = N. During an output ramp, `g_out = 10^(O/20)` is computed from the
 ramped dB value each frame. A change of attack time does not clear the
 followers.
 
@@ -143,9 +139,9 @@ Vectors: `spec/vectors/transient_shaper.cbor`, both rates and widths.
 | Onset window | 0 then 0.25 from 10 ms; attack +12, attack time 5 ms | Applied gain 12/e dB ± 0.5 dB one attack time after the step; 0 ± 0.05 dB over the last 64 frames (250 ms later). |
 | Automation | Constant levels -40/-10/-40/-20 dBFS; live targets attack +12, sustain -12, output -6, mix 70 at frame 0; attack -12 and attack time 5 ms at frame R/2 | General agreement, blocks cut at commands. |
 
-The kernel tests also check: the sustain growth on a decaying 1 kHz tone
-(more than 3 dB between 50 ms and 200 ms, both signs), linked stereo, block
-independence with 7-frame blocks, and that state flushes to zero in silence.
+On a decaying 1 kHz tone, sustain changes the gain by more than 3 dB between
+50 ms and 200 ms, in both signs. The other checks are the unit tests of
+`transient.rs`.
 
 ## Bass enhancer (Sub Synth)
 

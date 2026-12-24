@@ -2,9 +2,8 @@
 
 Status: **draft, PC only**, 7 November 2026. Kernel:
 `crates/lambda-dsp/src/fx/rotary.rs`. FX kind: `Rotary` (wire code 25),
-shown to operators as `Rotary 122` (renamed 28 November 2026).
+shown to operators as `Rotary 122`.
 This follows the conventions and real-time rules in [README.md](README.md).
-Qubit does not run this kind yet.
 
 ## Purpose
 
@@ -37,8 +36,7 @@ caller precondition.
 IDs 3–4 are in group `Horn` (index 1) and IDs 5–6 in group `Drum` (index
 2). The other IDs have no group.
 
-Ramps follow the README rule (`R = round(Fs * 20 / 1000)` frames, the last
-frame lands on the target). Used ramp values are clamped: mix and spread to
+Ramps follow [README.md](README.md), "Exact ramp rule". Used ramp values are clamped: mix and spread to
 `[0, 1]`, balance to `[-1, 1]`.
 
 The rotor rates are fixed:
@@ -78,20 +76,8 @@ mic angles and Doppler delays use `f64`. `f32(v)` is one rounding from
 ### Crossover
 
 The crossover uses the TPT state-variable section of [eq.md](eq.md) with
-`k = sqrt(2)` (Butterworth) and `g = tan(pi * min(800, 0.49*Fs) / Fs)`:
-
-```text
-a1 = 1 / (1 + g * (g + k))
-a2 = g * a1
-a3 = g * a2
-v3 = in - ic2
-v1 = a1 * ic1 + a2 * v3
-v2 = ic2 + a2 * ic1 + a3 * v3
-ic1 = flush64(2*v1 - ic1)
-ic2 = flush64(2*v2 - ic2)
-low-pass output  = v2
-high-pass output = in - k*v1 - v2
-```
+`k = sqrt(2)` (Butterworth) and `g = tan(pi * min(800, 0.49*Fs) / Fs)`, its
+`low_pass` and `high_pass` outputs, and `flush64` on both states.
 
 `flush64(v)` is 0 if `|v| < 1e-20`, else `v`. Two low-pass sections in
 series make the low band and two high-pass sections in series make the high
@@ -235,14 +221,14 @@ input, except where an event list says otherwise.
 | `fast_wide-*` | Impulse and sine; Fast, spread 100 % | As above |
 | `spin_up-sine` | 1 kHz sine, 100 ms; spread 100 %; reset at Slow, then Fast at frame 0 without reset | As above |
 
-The kernel tests also check, at both rates: each speed's settled rotor
-rates (within 1e-9 Hz) and the angle turned in one second (within 1e-6
-turns); the four time constants (63.2 % of the step after `round(tau*Fs)`
-frames, within 1e-6); Stop brings both rotors to rest and holds their
-angles; the crossover sum is flat within 0.01 dB from 40 Hz to 15 kHz and
-each band is −6.02 ± 0.05 dB at 800 Hz; with a constant input, the drum
-alone and both mics together give a gain curve from 0.35 to 0.5 that
-repeats at the Fast drum rate; mono output is the mean of the two mics;
-mix 0 is bit-exact dry; block splits do not change the output; 3 s of
-full-scale noise at the extremes stays finite and bounded; and reset gives
-the output of a fresh instance.
+A second implementation also meets these, at both rates:
+
+| Property | Limit |
+| --- | --- |
+| Settled rotor rate | Within 1e-9 Hz of the table; the angle turned in one second within 1e-6 turns |
+| Rotor time constants | 63.2 % of the step after `round(tau*Fs)` frames, within 1e-6 |
+| Stop | Both rotors come to rest and hold their angles |
+| Crossover | The sum is flat within 0.01 dB from 40 Hz to 15 kHz; each band is −6.02 ± 0.05 dB at 800 Hz |
+| Constant input | The drum alone and both mics give a gain from 0.35 to 0.5 that repeats at the Fast drum rate |
+
+The other checks are the unit tests of `rotary.rs`.

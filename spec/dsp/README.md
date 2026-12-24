@@ -2,12 +2,11 @@
 
 Status: **draft**, 3 October 2026.
 
-A DSP spec is the contract for one kernel. Two implementations follow it:
+A DSP spec is the contract for one kernel. The PC kernels in `crates/lambda-dsp` are the reference implementation. A second implementation (FPGA, fixed point) follows the same spec.
 
-- the PC kernels in `crates/lambda-dsp` (the first implementation and the reference), and
-- the Qubit RTL of the Lambda Mixer role (the second implementation).
+`tools/lambda-vectors` renders reference vectors from the PC kernels. A second implementation runs the same inputs and compares the outputs against the tolerances in each spec. Vectors are per kernel, not per engine, so engine latency does not change them.
 
-`tools/lambda-vectors` renders reference vectors from the PC kernels. Qubit tests run the same inputs and compare the outputs against the tolerances in each spec. Vectors are per kernel, not per engine, so engine latency does not change them. Reverb, delay and the kinds from code 13 on have specs and vectors, but Qubit does not run them yet. The operator sees each kind by its `FxKind::name`; the documents name kinds by their wire names.
+The Lambda Mixer role on Qubit was a second implementation. It stopped at round 3 on 5 November 2026. Its simulation used `base`, `eq_band`, `hp_lp`, `eq4`, `eq8`, `compressor`, `gate`, `expander`, `deesser` and `tone_saturation`; its dynamics, de-esser and saturation engines are removed, and its base strip and EQ remain. No second implementation has run the other files, which today only detect changes of the PC kernels. The operator sees each kind by its `FxKind::name`; the documents name kinds by their wire names.
 
 The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as in RFC 2119 and RFC 8174.
 
@@ -69,16 +68,34 @@ These follow `docs/architecture.md` section 3.
 - Parameter IDs and keys are stable. A new parameter gets a new ID; a removed ID is never reused. Keys are `snake_case` and end in the unit where there is one (`freq_hz`, `threshold_db`, `attack_ms`).
 - Gain reduction for meters is a positive number of dB: the largest reduction in the last block.
 - Meter values (`Kernel::METERS`, `FxKind::meters`) describe what a kernel does, for views. Each has an ID and a key, stable as parameter IDs and keys are, a unit from the parameter units, and a read mode. After each block the kernel gives one value per entry (`Kernel::meters`). The engine combines the blocks between two reads: `max` keeps the largest value, `last` keeps the value of the last block. A meter value MUST NOT change the audio: a kernel computes it from state that the audio path already has, at most one comparison or copy per frame. A kind has at most `MAX_METERS` (4) values. A kind with none has no Meters section.
-- Unless the spec says otherwise, a continuous parameter change ramps linearly over 20 ms (`PARAM_RAMP_MS`), per sample, and the ramp ends exactly on the target.
+- Unless the spec says otherwise, a continuous parameter change ramps linearly over 20 ms (`PARAM_RAMP_MS`), as below.
+
+### Exact ramp rule
+
+All ramps use the shared `Smoother`. A ramp has `N = round(0.020 Fs)` frames:
+960 at 48 kHz, 1920 at 96 kHz. There is no exponential time constant.
+
+On every accepted `set_param`, including a repeated target, the affected
+smoother stores the target `t`, sets `remaining = N`, and sets
+`step = (t − current) / N`. These operations use binary32 arithmetic.
+Before each frame:
+
+1. If `remaining > 1`, decrement it and set `current = current + step`.
+2. If `remaining == 1`, set `current = t` exactly and set `remaining = 0`.
+3. If it is zero, keep `current` unchanged.
+
+So the first frame after a change uses the first step, and a new target
+during a ramp restarts a full N-frame ramp from the current value. Smoothers
+advance once per frame, not once per channel or block. Creation and `reset`
+have settled smoothers at their targets.
 
 ## External key
 
-*Added 10 November 2026.* A dynamics kind may take an external key: its
+A dynamics kind may take an external key: its
 detector reads key channels that the engine gives (read only, 1 or 2
 channels) in place of its own input, and its gain acts on its own input.
 `FxKind::takes_key` names the kinds: Compressor, Gate, Expander, DeEsser,
-DynamicEq, Multiband, DualExpander and CharacterCompressor (DeEsser,
-DynamicEq and Multiband added 28 November 2026). The kernel spec of each
+DynamicEq, Multiband, DualExpander and CharacterCompressor. The kernel spec of each
 says what its key filter does with the key; [dynamics.md](dynamics.md), "External key", has the common
 rules. A kernel that takes no key has no keyed call, and the keyed call
 without key channels is bit-identical to `process`.

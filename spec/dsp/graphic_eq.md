@@ -4,7 +4,7 @@ Status: **draft, PC only**, 7 November 2026; the curve choice (ID 33) is a
 **draft**, 28 November 2026. Kernel:
 `crates/lambda-dsp/src/fx/graphic_eq.rs`. FX kind: `GraphicEq` (wire code
 13). This follows the conventions and real-time rules in
-[README.md](README.md). Qubit does not run this kind yet.
+[README.md](README.md).
 
 ## Purpose
 
@@ -62,18 +62,13 @@ index `n`. The output trim (ID 32) and the curve (ID 33) have no group.
 | 32 | `output_db` | Output | dB | −12 | +12 | 0 | linear | continuous | 20 ms, linear dB | — |
 | 33 | `curve` | Curve | none | 0 | 3 | 0 | linear | choice: 0 `Constant Q`, 1 `Proportional Q`, 2 `Digi-Q`, 3 `Hybrid` | None; settled bands redesign at once, ramping bands on their next frame | — |
 
-All ramps use the shared `Smoother`, as in [eq.md](eq.md) ("Exact ramp
-rule"): `N = round(0.020 Fs)` frames (960 at 48 kHz, 1920 at 96 kHz), linear
-in dB, the last step lands exactly on the target, and a new target restarts a
-full ramp from the current value. Each band has its own gain smoother. The
-output trim has one smoother. Smoothers advance once per frame, not once per
-channel.
+All ramps follow [README.md](README.md), "Exact ramp rule", linear in dB. Each band
+has its own gain smoother. The output trim has one smoother.
 
 The curve has no smoothing. A valid curve value redesigns the cached
 coefficients of every band from its current gain value at once; band state
 is kept. A curve change with a band away from 0 dB can click. The kernel
-ignores a curve value other than 0 to 3. ID 33 was appended on 28 November
-2026; at its default `Constant Q` the kernel is unchanged, bit for bit.
+ignores a curve value other than 0, 1, 2 and 3.
 
 ## Signal flow
 
@@ -218,10 +213,7 @@ compensate. The kernel does not correct the interaction.
 
 ## Latency
 
-| System rate | Latency |
-| --- | --- |
-| 48 000 Hz | 0 frames |
-| 96 000 Hz | 0 frames |
+0 frames at 48 and 96 kHz.
 
 The IIR group delay is part of the response, not a pipeline delay.
 
@@ -252,26 +244,8 @@ Vectors are in `spec/vectors/graphic_eq.cbor`. All checks apply at both rates.
 | Flat transparency | Defaults; all stimuli; any block size | PC output equals the input bit for bit. Other implementations: absolute error ≤ 2e-6 per sample. |
 | Shaped points | `smile` (bands 1–7 and 28–31 at +6 dB, 8–11 at +3 dB, 21–24 at −3 dB) and `alternate_plus12_minus12` (odd bands +12 dB, even bands −12 dB, output −6 dB); impulse and sine | Per sample: `abs(e) ≤ 5e-5 + 5e-5 abs(r)` |
 | Settled response | Mono 0.1-amplitude sine, reset at targets, discard 50 ms, measure the next 50 ms power ratio: band 18 at +12 dB at 1 000 Hz; bands 18 and 19 at +12 dB at 1 120 Hz; band 28 at −12 dB at 10 000 Hz | +12 dB, +12.04 dB, −12 dB; error ≤ 0.05 dB |
-| Automation | Band 18 at +3 dB, reset. At frame 0 set band 1 +12, band 10 −12, band 18 +6, band 31 +12 and output −6 dB; at frame `Fs/100` set band 10 to 0 and band 18 to −6. Sine sweep | Per sample: `abs(e) ≤ 5e-5 + 5e-5 abs(r)`. PC reference; the Qubit coefficient schedule agreement of eq.md applies before this is a Qubit pass/fail vector. |
+| Automation | Band 18 at +3 dB, reset. At frame 0 set band 1 +12, band 10 −12, band 18 +6, band 31 +12 and output −6 dB; at frame `Fs/100` set band 10 to 0 and band 18 to −6. Sine sweep | Per sample: `abs(e) ≤ 5e-5 + 5e-5 abs(r)`. PC reference; the coefficient schedule agreement of eq.md applies before this is a pass/fail vector for another implementation. |
+| Curves (no vectors) | Band 18 at ±3, 6 and ±12 dB; the response at the next band centre, against constant Q at the same gain | The gain at the centre is the band gain for every curve; Digi-Q leaks less at 3 and 12 dB; proportional Q leaks more at 3 dB, less at 12 dB and the same at 6 dB; Hybrid is proportional Q for a boost and Digi-Q for a cut |
 
-The kernel tests also check: the centre series; G at the centre and G/2 at
-±1/6 octave for 1 kHz and 10 kHz bands against the RBJ formula; the
-interaction table above; the cascade sum rule against a rendered sine;
-output trim value and ramp; block-size invariance (1, 19, 127, 1 024 frames)
-with ramps on and off; mono equal to stereo left; a silent right channel;
-an exact dry path after a band ramps back to 0 dB; finite output with all
-bands at ±12 dB and loud noise for 3 s; and reset. For the curves: every
-curve gives G at the centre for ±3 and ±12 dB, and a rendered sine one
-third-octave away agrees with the response within 0.05 dB; relative to
-constant Q at the same gain, the next-centre leakage of Digi-Q is lower at
-3 and 12 dB, that of proportional Q is higher at 3 dB, lower at 12 dB and
-equal at 6 dB, and Hybrid equals proportional Q for a boost and Digi-Q for
-a cut; choosing `Constant Q` is bit-identical to the default, and a curve
-set after reset gives the same output as one set before.
-
-## Calibration cost
-
-The settled cost grows with the number of bands that are not at 0 dB. The
-worst case is all 31 bands ramping at once (a scene recall), because each
-ramping band designs new coefficients every frame (one `pow` and one division
-per band). Admission MUST use that cost.
+The other checks (the RBJ formula, the interaction table, the cascade sum) are
+the unit tests of `graphic_eq.rs`.

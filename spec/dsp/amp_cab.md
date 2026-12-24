@@ -1,9 +1,9 @@
 # Amp + Cab
 
 Status: **draft, PC only**, 28 November 2026. Kernel:
-`crates/lambda-dsp/src/fx/amp_cab.rs`. FX kind: `AmpCab` (wire code 31),
-family Colour. This follows the conventions and real-time rules in
-[README.md](README.md). Qubit does not run this kind yet.
+`crates/lambda-dsp/src/fx/amp_cab.rs`. FX kind: `AmpCab` (wire code
+31). This follows the conventions and real-time rules in
+[README.md](README.md).
 
 ## Purpose
 
@@ -208,16 +208,13 @@ input, except where an event list says otherwise.
 The bound follows the valve preamp: `tanh` of the platform maths library
 differs in the last bits.
 
-The kernel tests also check, at both rates and widths: mix 0 is the input
-delayed by exactly 32 frames for every amp and cab; with the cab off the
-fully wet impulse peaks at frame 32, and with a cab it peaks no sooner
-with only the half-band pre-ring (below 2 % of the peak) before it; the
-harmonic distortion of a 500 Hz sine of peak 0.1 rises from drive 0 to 18
-to 36 dB for every amp; Crunch adds a second harmonic above 2 % at 24 dB
-and Clean at 0 dB keeps the third below 0.1 %; each cab is more than 6 dB
-down at 7 kHz against Off and the four cabs differ by more than 1.5 dB at
-one of 60, 110, 650, 2 200 and 7 000 Hz; the bass, mid, treble and
-presence controls move their bands by about their gain; the meter reads
-the driven peak within 0.05 dB and about −400 dB in silence; full drive
-with every boost on loud noise stays finite and below 100; block splits
-do not change the output; and reset gives the output of a fresh instance.
+A second implementation also meets these, at both rates:
+
+| Property | Limit |
+| --- | --- |
+| Harmonics | Crunch at 24 dB: second harmonic above 2 %; Clean at 0 dB: third below 0.1 %; the distortion of a 500 Hz sine of peak 0.1 rises from drive 0 to 18 to 36 dB for every amp |
+| Cabinets | Each is more than 6 dB down at 7 kHz against Off |
+| Impulse, fully wet | Peak at frame 32 with the cab off, no sooner with a cab; the pre-ring before it is below 2 % of the peak |
+| Full drive, every boost, loud noise | Finite and below 100 |
+
+The other checks are the unit tests of `amp_cab.rs`.

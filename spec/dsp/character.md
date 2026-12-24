@@ -2,7 +2,7 @@
 
 Status: **draft, PC only**, 7 November 2026. Kernel:
 `crates/lambda-dsp/src/fx/character.rs`, `CharacterCompressor`, FX wire code
-17. Qubit does not run this kind yet. The requirements in
+17. The requirements in
 [README.md](README.md) also apply.
 
 ## Purpose
@@ -11,8 +11,7 @@ One compressor kind with a `model` choice. Each model is a circuit family:
 VCA 160, VU 60, Console Bus, FET 76, Opto 2A, Blue Opto, Vari-Mu 67 and Stress VCA. A model
 selects fixed traits: detector, topology (feed-forward or feedback), knee,
 ratio and time rules, a two-stage release, and a harmonic colour shaper.
-The labels are Lambda display names (renamed 28 November 2026; the
-choice indices did not change). All models share one signal path, so the controls, the meter and the
+The labels are Lambda display names. All models share one signal path, so the controls, the meter and the
 latency are the same for every model. The models are named after circuit
 families only. They do not emulate any product.
 
@@ -28,11 +27,7 @@ rates. A dry path with the same delay gives parallel compression.
 Values MUST be finite and inside their ranges. Toggles are exactly 0 or 1.
 A choice is a whole-number index. An unknown ID MUST have no effect.
 
-`Ramp` means the shared 20 ms linear ramp (`Smoother`, `PARAM_RAMP_MS`):
-`R = round(0.020 * Fs)` frames, 960 at 48 kHz and 1920 at 96 kHz. A new
-target, also an equal one, starts a full ramp from the current value. The
-last frame of a ramp lands exactly on the target. Smoothers advance once per
-frame, before either channel is processed.
+`Ramp` means the ramp of [README.md](README.md), "Exact ramp rule".
 
 | ID | key | name | unit | min | max | default | taper | kind | smoothing |
 | --- | --- | --- | --- | ---: | ---: | ---: | --- | --- | --- |
@@ -126,12 +121,12 @@ high-pass never changes the audio.
 
 ### External key
 
-*Added 10 November 2026* (PC only). The character compressor takes an
+The character compressor takes an
 external key (`FxKind::takes_key`) under the rules of
 [dynamics.md](dynamics.md), "External key": with key channels, step 2 reads
 the key channels in place of the audio `x`, with one key high-pass state per
 key channel, and `p` is the largest key magnitude over the key channels.
-Steps 6 to 8 act on the audio as before. The gain of key frame n acts on
+Steps 6 to 8 act on the audio. The gain of key frame n acts on
 audio frame n, which reaches the output 32 frames later, as for its own key.
 Without key channels the kernel is bit-identical to `process`. Listen writes
 the blended key of step 2, one listen channel per key channel. The latency
@@ -145,7 +140,7 @@ stays 32 frames.
 sums are binary32. Coefficients are computed in binary64 and stored as
 binary32. **Exception:** the two follower states and its output are binary64,
 so the slow stage still moves at time constants of many seconds; the time
-steps are the stored binary32 values, widened. Qubit MAY use other number
+steps are the stored binary32 values, widened. A second implementation MAY use other number
 formats if it meets the vector tolerances.
 
 `F(v) = 0 if abs(v) < 1e-20, else v`. Flush every detector state, both
@@ -349,7 +344,7 @@ zero.
 
 ## Meters
 
-*Added 9 November 2026.* This value adds to `gain_reduction_db()`; it does
+This value adds to `gain_reduction_db()`; it does
 not change it or the audio.
 
 | ID | key | name | unit | read | group |
@@ -404,7 +399,7 @@ attack time. Static vectors settle for 0.15 s. Spectrum vectors discard
 File: `spec/vectors/character_compressor.cbor`. Unlisted parameters are at
 their defaults. Each case sets its targets and resets before frame 0, except
 the automation events. Check codes are in
-[vector-format.md](../../tools/lambda-vectors/vector-format.md).
+[the format document](../vectors/README.md).
 
 Every case carries the general checks: per sample
 `abs(e) <= 5e-5 + 2e-3 * abs(y_ref)`, per plane
@@ -422,12 +417,5 @@ Startup samples are included.
 | `opto_tube-colour100_1khz` | 48 kHz, mono | Blue Opto, 1:1, colour 100; 1 kHz sine, peak 0.25 | after 4096 frames, over a 20 ms coherent window, amplitudes at 1, 2, 3 and 5 kHz agree with the reference within 0.5 dB |
 | `automation` | both, both | at frame 0: T -30, 8:1, auto on, make-up 6, colour 60, mix 70, key high-pass on at 300 Hz; at half the ramp: model FET 76, T -24; levels stimulus | general checks only |
 
-The kernel tests also check, at both rates: the static points above; the
-VCA 160 and Console Bus (stepped) time constants; the FET 76 loop time constant; the
-two-stage release after long and short holds for Opto 2A and VCA auto; the
-detector ballistics; colour 0 as an exact delay for models 0 to 6; odd-only
-harmonics for VCA 160, VU 60 and Console Bus and even harmonics for FET 76, Blue Opto and
-Vari-Mu 67 at colour 100; the Vari-Mu 67 colour rise with gain reduction; no DC
-from a biased shaper; fixed latency for all models; block-split and reset
-invariance; stereo link; and finite output with loud noise at every
-extreme and with model changes.
+The other checks (detector ballistics, two-stage release, harmonics of each
+model) are the unit tests of `character.rs`.

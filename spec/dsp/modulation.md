@@ -3,7 +3,7 @@
 Status: **draft, PC only**, 7 November 2026. Kernels:
 `crates/lambda-dsp/src/fx/modulation/` (`chorus.rs`, `flanger.rs`,
 `phaser.rs`, shared parts in `mod.rs`). FX kinds: `Chorus` (wire code 21),
-`Flanger` (22), `Phaser` (23). Qubit does not run these kinds yet. This
+`Flanger` (22), `Phaser` (23). This
 document follows the conventions and real-time rules in
 [README.md](README.md).
 
@@ -30,14 +30,10 @@ delayed.
 
 Descriptor tapers describe the control mapping, not the smoothing domain.
 A choice uses a whole-number index. Unknown IDs MUST have no effect. Values
-inside the descriptor range are a caller precondition. `stereo_phase_deg` uses
-`Unit::Degrees` (changed from `Unit::None` on 9 November 2026; the key
-and IDs are the same).
+inside the descriptor range are a caller precondition.
 
-"Ramp" means the 20 ms linear ramp of [README.md](README.md): `R =
-round(Fs * 20 / 1000)` frames (960 at 48 kHz, 1920 at 96 kHz), per frame,
-ending exactly on the target. A new target starts a full ramp from the
-current value. "Immediate" means the new value applies from the next frame,
+"Ramp" means the ramp of [README.md](README.md), "Exact ramp rule", with `R` = N
+frames. "Immediate" means the new value applies from the next frame,
 with no ramp.
 
 ### Chorus
@@ -206,19 +202,10 @@ Both channels' lines are allocated in mono too. Let `w` be the write index.
 write. A read happens before the frame's write. A write stores
 `flush(value)` at `w`, then `w = (w + 1) mod L`.
 
-A read at delay `D` (in `f64` frames) clamps `D` to `[2, D_max]`, then:
-
-```text
-k = floor(D);  u = f32(D - k)
-if u == 0: return y(k)
-c1 = 0.5 * (y(k+1) - y(k-1))
-c2 = y(k-1) - 2.5*y(k) + 2*y(k+1) - 0.5*y(k+2)
-c3 = 0.5 * (y(k+2) - y(k-1)) + 1.5 * (y(k) - y(k+1))
-return ((c3*u + c2)*u + c1)*u + y(k)
-```
-
-This is the 4-point, third-order Catmull-Rom (Hermite) interpolator.
-`y(k-1)` is the newer neighbour. The floor of 2 frames keeps `y(k-1)` a
+A read at delay `D` (in `f64` frames) clamps `D` to `[2, D_max]`. With
+`k = floor(D)` and `u = f32(D - k)` it returns `y(k)` if `u == 0`, else
+`hermite(y(k-1), y(k), y(k+1), y(k+2), u)` of [pitch.md](pitch.md), "Delay
+line". `y(k-1)` is the newer neighbour. The floor of 2 frames keeps `y(k-1)` a
 stored sample. Every model keeps its delay at or above 0.1 ms (4.8 frames
 at 48 kHz) before the clamp, so the clamp only guards against rounding. The
 LFO moves the delay by less than 0.26 frames per frame at every setting
@@ -459,11 +446,8 @@ a sample error of about 1.3e-5 on the 1 kHz test sine. They do not hide a
 different LFO phase, step rounding, offset or interpolation formula, which
 give errors near the signal level.
 
-The kernel tests in `lambda-dsp` also check: the LFO period and start
-phase; exact whole-delay and straight-line interpolation; the random LFO
-range and continuity; the rest delays and model gains; the flanger comb
-notches at 500 and 1500 Hz; the phaser notches for 4, 8 and 12 stages
-(residual below 1e-3 of the input RMS); the right channel equal to the left
-shifted by the stereo offset (within 1e-3 on a 0.5-peak sine); 2 s of
-full-scale noise at the feedback limits; block-split invariance; and reset
-equal to a fresh instance.
+A second implementation also meets these: the flanger comb has its notches at
+500 and 1500 Hz with the 1 ms rest delay; the phaser notches of 4, 8 and 12
+stages leave below 1e-3 of the input RMS; and the right channel is the left
+shifted by the stereo offset, within 1e-3 on a 0.5-peak sine. The other checks
+are the unit tests of `modulation/`.

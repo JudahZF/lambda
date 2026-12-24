@@ -2,10 +2,8 @@
 
 Status: **draft, PC only**, 7 November 2026. Kernel:
 `crates/lambda-dsp/src/fx/console_eq.rs`. FX kind: `ConsoleEq` (wire code
-14). Operators see it as `Inductor 73` (renamed 28 November 2026; the wire
-code, IDs and keys did not change). This follows the conventions and
-real-time rules in [README.md](README.md). Qubit does not run this kind
-yet.
+14). Operators see it as `Inductor 73`. This follows the conventions and
+real-time rules in [README.md](README.md).
 
 ## Purpose
 
@@ -39,10 +37,8 @@ The descriptors group the bands: `High-pass` (index 1) holds ID 1, `Low`
 (index 2) IDs 2–3, `Mid` (index 3) IDs 4–6 and `High` (index 4) ID 7.
 Drive and output (IDs 8–9) have no group.
 
-All ramps use the shared `Smoother` and the exact ramp rule of
-[eq.md](eq.md): `N = round(0.020 Fs)` frames, linear, the last step lands
-exactly on the target, and a new target restarts a full ramp from the
-current value. A choice step does not switch coefficients at once: it ramps.
+All ramps follow [README.md](README.md), "Exact ramp rule". A choice step does not
+switch coefficients at once: it ramps.
 
 Choice commands:
 
@@ -269,22 +265,8 @@ response and spectrum cases are mono only.
 | Latency | 1e-4 impulse at frame 0, drive 0 and 24 dB | Largest output at frame 32; a silent right channel stays silent. |
 | Settled response | Mono 0.1-amplitude sine, reset at targets, discard 50 ms, measure the next 50 ms power ratio: mid 1.6 kHz +12 dB at 1 600 Hz; mid 3.2 kHz −12 dB High Q at 3 200 Hz; high-pass 160 Hz at 160 Hz; high +16 dB at 12 000 Hz | +12 dB, −12 dB, −3.0103 dB, +8 dB; error ≤ 0.05 dB |
 | Drive spectrum | Mono 0.25-peak 1 kHz sine, drive 6, 12 and 24 dB; discard 4096 frames, measure 0.1 s | Amplitudes at 1, 3, 5 and 7 kHz within 0.5 dB of the reference, as saturation.md. Harmonics below −80 dBc are exempt. |
-| Automation | Mid +3 dB, drive 3 dB, reset. At frame 0 set high-pass 80 Hz, low 35 Hz +10, mid 4.8 kHz −8 High Q, high +6, drive 12, output −3; at `Fs/100` set low Off, mid 360 Hz, drive 0. Sine sweep | The driven-point bounds. PC reference; the Qubit coefficient schedule agreement of eq.md applies before this is a Qubit pass/fail vector. |
+| Automation | Mid +3 dB, drive 3 dB, reset. At frame 0 set high-pass 80 Hz, low 35 Hz +10, mid 4.8 kHz −8 High Q, high +6, drive 12, output −3; at `Fs/100` set low Off, mid 360 Hz, drive 0. Sine sweep | The driven-point bounds. PC reference; the coefficient schedule agreement of eq.md applies before this is a pass/fail vector for another implementation. |
 
-The kernel tests also check: exact delayed transparency at the defaults for
-any block split; the mid bell against an RBJ bell with the Q law for all six
-centres; both shelves against RBJ shelves with the Q law, and low shelf Off;
-the third-order Butterworth formula for all four corners; unity small-signal
-gain at drive 0, 12 and 24 dB; a latency of 32 at every drive; a third
-harmonic that rises with drive and no even harmonics; block-size invariance
-(1, 19, 127, 1 024 frames) under automation of every parameter; mono equal
-to stereo left; a silent right channel; the exact delayed dry path after all
-stages ramp back to flat; finite, bounded output at all extremes with loud
-noise for 3 s; and reset.
-
-## Calibration cost
-
-The transformer stage runs at every setting: two folded 32-tap FIR sums (16
-multiplies each) and two `tanh` per channel and frame. The worst case is
-every stage active and ramping (one `tan`, `pow` and division per band per
-frame). Admission MUST use that cost.
+The other checks (the bells and shelves against RBJ with the Q laws, the
+Butterworth corners, unity small-signal gain at every drive, odd harmonics
+only) are the unit tests of `console_eq.rs`.

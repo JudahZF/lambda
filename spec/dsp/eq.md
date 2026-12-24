@@ -3,7 +3,7 @@
 Status: **reference contract**, 3 October 2026; `Eq12` is a **draft, PC
 only**, 28 November 2026. Kernel:
 `crates/lambda-dsp/src/fx/eq.rs`. FX kinds: `EqBand` (1), `HpLp` (2),
-`Eq4` (3), `Eq8` (4), and `Eq12` (28). Qubit does not run `Eq12` yet.
+`Eq4` (3), `Eq8` (4), and `Eq12` (28).
 
 ## Purpose
 
@@ -81,26 +81,10 @@ flat bell, so `Eq12` is transparent.
 `HpLp` is active at its default settings. It does not have an internal enable
 parameter. Insert bypass is outside this kernel.
 
-### Exact ramp rule
+### Ramps
 
-All ramps use the shared `Smoother`. A ramp has `N = round(0.020 Fs)` frames:
-960 at 48 kHz, 1920 at 96 kHz. There is no exponential time constant.
-
-On every accepted `set_param`, including a repeated target, the affected
-smoother stores the target `t`, sets `remaining = N`, and sets
-`step = (t − current) / N`. These operations use binary32 arithmetic.
-Before filtering each frame:
-
-1. If `remaining > 1`, decrement it and set `current = current + step`.
-2. If `remaining == 1`, set `current = t` exactly and set `remaining = 0`.
-3. If it is zero, keep `current` unchanged.
-
-A new target during a ramp restarts a full N-frame ramp from the current
-value. A parameter command takes effect before the next frame processed.
-Smoothers advance once per frame, not once per channel or band-processing
-block. When several parameters are set before that frame, all of their new
-ramps start on that frame. Shape changes set all three shape-weight targets
-as one operation.
+All ramps follow [README.md](README.md), "Exact ramp rule". Shape changes set all
+three shape-weight targets as one operation.
 
 For a band shape, keep three smoothers in Bell/Low shelf/High shelf order.
 They start at `[1, 0, 0]`. Selecting a shape sets its weight target to one
@@ -154,7 +138,7 @@ on the size of a `process` call. The grid counts processed frames from each
 ramp start or reset, not input block edges. Splitting the same input and
 parameter events into different valid block sizes gives identical PC output.
 
-Qubit MAY design coefficients in control software and load its active/shadow
+A second implementation MAY design coefficients in control software and load its active/shadow
 banks on a coarser clock. It does not need per-sample `tan`, power, square-root,
 or division operations in its audio datapath. Its coefficient update schedule
 MUST use audio frame offsets, not input block edges. FPGA transients need not
@@ -162,11 +146,11 @@ match the PC waveform sample for sample. They MUST meet the finite-state and
 peak bounds below and reach the specified response after the final target
 coefficients are installed and the signal has settled.
 
-**Qubit agreement gate:** before generating FPGA morph or sweep vectors,
-Lambda and Qubit MUST agree on the bank-update schedule, the maximum delay
+**Agreement gate:** before generating FPGA morph or sweep vectors, both sides
+MUST agree on the bank-update schedule, the maximum delay
 from the end of a parameter ramp to installation of its final coefficients,
 and the signal warm-up at each settled checkpoint. Record these in the vector
-metadata. This spec does not claim that Qubit has accepted such a schedule.
+metadata. No such schedule has been agreed.
 Do not generate FPGA per-sample transient pass/fail vectors from the PC output.
 
 ## Equations
@@ -183,7 +167,7 @@ At 10 Hz and 96 kHz, direct-form biquad coefficients cause near-cancellation
 in the denominator. The TPT state coordinates avoid that direct form;
 binary64 state and coefficients also keep low-frequency, high-Q error well
 below the 0.05 dB response tolerance. They leave more margin during fast
-frequency and shape changes. Qubit MAY use a different number format, but
+frequency and shape changes. A second implementation MAY use a different number format, but
 MUST meet the same response and vector tolerances. It MUST NOT replace this
 with a binary32 direct-form biquad and assume that it is equivalent.
 
@@ -434,13 +418,7 @@ steady-state sine checks so a recurrence error cannot hide in design math.
 
 ## Latency
 
-| Kind | 48 kHz | 96 kHz |
-| --- | --- | --- |
-| EqBand | 0 frames | 0 frames |
-| HpLp | 0 frames | 0 frames |
-| Eq4 | 0 frames | 0 frames |
-| Eq8 | 0 frames | 0 frames |
-| Eq12 | 0 frames | 0 frames |
+All kinds: 0 frames at 48 and 96 kHz.
 
 These are added pipeline delays. IIR phase and group delay remain part of
 the specified filter response. They are not separate alignment delay values.
@@ -511,23 +489,4 @@ parameters, not a transient coefficient snapshot. Vector metadata MUST mark
 these segments explicitly. Transient segments check only the listed finite,
 peak, silence, and enable requirements, not waveform residuals.
 
-## Calibration cost
-
-P3 `lambda-engine calibrate` MUST measure each EQ kind at the requested rate,
-width and block size with all its design smoothers moving, as well as settled
-processing. Use overlapping shape weights and continuously retarget frequency,
-gain and Q for every Eq4/Eq8/Eq12 band. For HpLp, move frequency, mode and order
-together. A scene fade can retarget every block and keep every EQ on this
-expensive path for the whole fade. Admission MUST use the higher measured
-p99 cost, not the settled-only cost. Shared A/√A calculations reduce morph
-cost but do not remove this requirement. Calibration is engine work, not a
-kernel API change.
-
-The CPU tests check frequency response, rendered low-frequency accuracy,
-series order, descriptor defaults, flat transparency, ramp/block determinism,
-mono/stereo equality, channel separation, reset, flush, and the stated sweep
-output and state bounds. The engine's allocation-checking
-allocator test covers the no-allocation rule. The EQ kernels themselves use
-fixed-size arrays and no allocation in creation, processing, parameter
-changes, or reset. Golden-vector file rendering belongs to
-`tools/lambda-vectors`; this module supplies the kernels and the equations.
+The other checks are the unit tests of `eq.rs`.

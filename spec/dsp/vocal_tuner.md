@@ -3,9 +3,9 @@
 Status: **draft, PC only**, 28 November 2026. Kernel:
 `crates/lambda-dsp/src/fx/vocal_tuner.rs`, with the shared pitch detector
 and scales in `crates/lambda-dsp/src/fx/pitch_detect.rs` and the shifter in
-`crates/lambda-dsp/src/fx/pitch.rs`. FX kind: `VocalTuner` (wire code 29),
-family Modulation. This follows the conventions and real-time rules in
-[README.md](README.md). Qubit does not run this kind yet.
+`crates/lambda-dsp/src/fx/pitch.rs`. FX kind: `VocalTuner` (wire code 29).
+This follows the conventions and real-time rules in
+[README.md](README.md).
 
 ## Purpose
 
@@ -41,7 +41,7 @@ caller precondition. No parameter has a group.
 | 8 | `mix_percent` | Mix | % | 0 | 100 | 100 | Linear | continuous | Divide by 100; 20 ms linear ramp of the wet fraction |
 
 A choice value is rounded to the nearest index and clamped to the labels.
-Ramps follow the README rule (`R = round(Fs * 20 / 1000)` frames). Used
+Ramps follow [README.md](README.md), "Exact ramp rule". Used
 ramp values of Amount and Mix are clamped to `[0, 1]`.
 
 ## Signal flow
@@ -290,15 +290,15 @@ The bound of 1e-3 covers rounding in the difference sums: a second
 implementation that follows the order above decides on the same frames
 with the same notes.
 
-The kernel tests also check, at both rates: 24 log-spaced sines from 72 Hz
-to 990 Hz, alone and with a second harmonic 1.5 times as loud, read within
-2 cents; noise and a sine 86 dB below full scale are unvoiced; a 450 Hz and a 430 Hz
-sine come out at 440 Hz (at least 40 % of the zero-crossing periods within
-2.5 cents) with the meters at the detected note, A4 and the correction; in
-C major a C# 10 cents sharp goes to D and 10 cents flat goes to C; Gridder
-settles more than 50 ms before Natural at the default Speed; Amount 0 is a
-bit-exact copy delayed 10 ms and Mix 0 is bit-exact dry; noise is a
-bit-exact delayed copy with zero meters; the correction returns to exactly
-0 and the shifter holds again after the voice stops; block splits do not
-change the output or the meters; and reset gives the output of a fresh
-instance.
+A second implementation also meets these, at both rates:
+
+| Property | Limit |
+| --- | --- |
+| Pitch detector | 24 log-spaced sines from 72 Hz to 990 Hz, alone and with a second harmonic 1.5 times as loud, read within 2 cents |
+| Unvoiced | Noise, and a sine 86 dB below full scale |
+| Correction | 450 Hz and 430 Hz sines come out at 440 Hz: at least 40 % of the zero-crossing periods within 2.5 cents |
+| Scale, C major | A C# 10 cents sharp goes to D, 10 cents flat goes to C |
+| Amount 0 | A bit-exact copy delayed 10 ms; the same for noise |
+| Gridder | Settles more than 50 ms before Natural at the default Speed |
+
+The other checks are the unit tests of `vocal_tuner.rs`.

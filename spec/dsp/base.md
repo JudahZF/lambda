@@ -10,8 +10,8 @@ The base operations provide trim, per-side polarity, whole-sample alignment
 delay (and the longer bus delay), ramped mute, fader, mono pan, stereo
 balance, sends, ordered summing and sample peak meters. The engine calls the operations directly so it can put
 inserts and meter taps between them. `Base` is a convenience composition without
-inserts or sends, not a replacement for the engine's tap schedule. Both the PC
-and Qubit implementations MUST follow the sample equations and control timing
+inserts or sends, not a replacement for the engine's tap schedule. Every
+implementation MUST follow the sample equations and control timing
 below. Finite audio above nominal full scale is permitted; there is no limiter.
 
 ## Parameters
@@ -42,7 +42,7 @@ The direct operations do not have FX parameter IDs. Their controls are:
 | --- | --- | --- | --- |
 | `GainStage` | `set_gain_db(dB)` | -inf..+24 dB; creation chooses its settled initial gain | 10 ms linear gain |
 | `Polarity` | `Normal` / `Inverted` | default normal | immediate sign change |
-| `AlignmentDelay` | `set_delay_samples(n)` | Channel alignment, PC engine (340 ms ring): 0..16320 at 48 kHz, 0..32640 at 96 kHz; Qubit role (10 ms ring): 0..480 at 48 kHz, 0..960 at 96 kHz. Bus delay (680 ms ring): 0..32640 at 48 kHz, 0..65280 at 96 kHz. Default 0 | 5 ms linear tap crossfade |
+| `AlignmentDelay` | `set_delay_samples(n)` | Channel alignment, PC engine (340 ms ring): 0..16320 at 48 kHz, 0..32640 at 96 kHz; an engine that states no maximum (10 ms ring): 0..480 at 48 kHz, 0..960 at 96 kHz. Bus delay (680 ms ring): 0..32640 at 48 kHz, 0..65280 at 96 kHz. Default 0 | 5 ms linear tap crossfade |
 | `Mute` | `set_muted(bool)` | default false | 5 ms linear gain |
 | `StereoImage` | `set_mode(mode)`, `set_width(w)` | mode L/R, R/L, mono, L/L, R/R or M/S, default L/R; `w` 0..1, default 1 | mode: 5 ms linear crossfade, queued as the alignment delay; width: 20 ms linear |
 | `Pan` | `set_position(p)` | -1..+1; default 0 | 20 ms linear position |
@@ -106,9 +106,7 @@ The engine's bus order is:
 place; it has no stereo mode or width. Its mono case stops
 before applying pan because an in-place mono slice cannot become stereo.
 The pan position still advances once per mono frame. Its stereo case applies
-balance, without crossfeed. `Base::process_mono_to_stereo` implements these same
-steps for a mono input and writes, rather than adds, two output buffers. It
-MUST only be used on a mono-configured `Base`.
+balance, without crossfeed.
 
 `Base::meter` measures the post-fader, pre-pan sample for each source side.
 Other fixed taps use independent `PeakMeter` objects placed by the engine.
@@ -200,8 +198,7 @@ The Base millisecond control becomes
 The channel maximum belongs to the engine, and the engine states it in its
 capabilities (`Capabilities` key 15, in ms; see `spec/protocol.cddl`). The
 PC engine and `Base` run 340 ms (`MAX_ALIGNMENT_MS`). An engine that does
-not state a maximum runs 10 ms: the Qubit role keeps 10 ms and its memory
-size. An engine clamps a larger show value to its own maximum. For every
+not state a maximum runs 10 ms. An engine clamps a larger show value to its own maximum. For every
 value up to 10 ms, both maximums give the same samples, so a show made
 for 10 ms sounds the same on both. The PC helper `delay_samples(rate, delay_ms, max_ms)`
 implements this rule for both the executor and the compiler. It maps NaN to
@@ -386,7 +383,7 @@ sample peak. Reset also clears both peaks.
 **The requested alignment offset is separate from fixed FX latency.** Unlike
 an FX kind, alignment delay is intentionally variable: its settled signal
 offset is `D` frames, up to the channel maximum (16320 frames at 48 kHz and
-32640 at 96 kHz on the PC engine; 480 and 960 on the Qubit role). During a crossfade
+32640 at 96 kHz on the PC engine; 480 and 960 on an engine that states no maximum). During a crossfade
 there are two taps and no single group delay. `Base::latency` reports no fixed
 algorithmic latency.
 
@@ -418,7 +415,7 @@ Meters are independent per side, with no maximum-of-stereo linkage.
 ## Engine signal widths
 
 These are the width rules of the PC engine compiler
-(`crates/lambda-engine/src/plan`). A Qubit engine MUST follow the same rules.
+(`crates/lambda-engine/src/plan`). Every engine MUST follow the same rules.
 A channel is mono or stereo. A bus has a format ([Bus formats](#bus-formats)):
 mono, stereo, or one of the formats with more than two channels, whose rules
 are in that section. This section holds for mono and stereo buses. A stereo
@@ -594,7 +591,7 @@ neither is in scenes.
 
 ## Engine switches
 
-*Added 25 November 2026.* No parameter change of an engine strip, send or
+No parameter change of an engine strip, send or
 the cue bus steps the audio. Gains, positions, the stereo mode, delays and
 the insert bypass have their own ramps or crossfades above. Each switch
 below fades with the 5 ms length `Nfade` of the alignment tap crossfade
@@ -649,7 +646,6 @@ of an engine block; an engine without blocks uses the next frame.
 
 ## Bus formats
 
-*Added 14 November 2026 (faults and console features plan, package E1).*
 A bus has a format. A channel stays mono or stereo, and an FX kernel stays
 mono or stereo. A bus of any format is one object: one ID, one trim,
 polarity, delay, mute and fader, one place in scenes, layers, DCA groups and
@@ -888,7 +884,7 @@ passes, it does not run (the worker ABI has two channels).
 format's order (at most 12).
 
 **Capabilities.** An engine states the formats that it runs. An engine that
-states none runs mono and stereo, as the Qubit role. A show with a bus in
+states none runs mono and stereo. A show with a bus in
 a format that the engine does not run is not admitted; it is never folded
 silently.
 
@@ -933,7 +929,7 @@ control side, as a ramp of a strip fader steps `d_s`.
 
 ## Engine meters
 
-These are the meter points of the PC engine. A Qubit engine that has a meter
+These are the meter points of the PC engine. Another engine that has a meter
 MUST measure it at the same point. Every meter is a `PeakMeter` per side
 (section Peak meter). The engine keeps the largest peak of the blocks between
 two reads, and a meter frame gives it in dBFS, `20 log10(P)`; a zero peak is
@@ -1047,17 +1043,13 @@ rack's dry signal delayed to the declared latency: `g` goes to 0 while every
 plug-in of the rack is bypassed. The bypass of a single plug-in is the
 plug-in's own: the worker receives it as an event.
 
-Before 13 November 2026 the PC engine selected `d` at once (decision 1 of
-the faults and console features plan). Only the 10 ms after a toggle
-differ.
-
 ## Structure changes
 
 A structure change (an FX enabled, disabled, added, removed or moved; a
 strip added or removed; a width change; a send, an output patch entry or
 a side-chain key added, removed or changed; a pre-fader point) makes a
 new plan (a change of a bus's format is a width change). The PC engine
-makes it click-free with the rules below; a Qubit
+makes it click-free with the rules below; another
 engine SHOULD follow them.
 
 - **Inserts with no latency.** A new instance of a kind with no latency

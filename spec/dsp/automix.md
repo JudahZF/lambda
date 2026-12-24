@@ -1,7 +1,6 @@
 # Automatic microphone mixer (automix)
 
-Status: **reference contract**, 25 November 2026; the NOM mode, the chair
-and the monitor rule 26 November 2026. Implementation:
+Status: **reference contract**, 26 November 2026. Implementation:
 `crates/lambda-dsp/src/automix.rs` (the kernel) and the engine compiler
 `crates/lambda-engine/src/plan` (where it acts and how a group runs). It has
 no FX wire code: it is a stage of the channel strip, not an insert. Vectors:
@@ -279,8 +278,7 @@ it once per 16 frames by `ρ^16`.
 
 ## Engine placement
 
-These rules are the engine's, not the kernel's; the Qubit role follows them
-too.
+These rules are the engine's, not the kernel's. Every engine follows them.
 
 - **Where it acts.** On a member channel, after the inserts and before the
   mute and fader. So the fader still sets the mix level. By default the

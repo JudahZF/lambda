@@ -17,15 +17,12 @@ and optional faint clock noise colour the record path. Tape models a tape
 echo: wow and flutter move the playback position, and saturation, a head
 bump and high-frequency loss colour the record path. The analogue record
 path applies on every trip through the line, so repeats get darker and
-softer. Age sets how worn the analogue character is. Delay is a PC effect;
-the current Qubit baseline does not advertise it.
+softer. Age sets how worn the analogue character is.
 
 ## Parameters
 
-IDs 1–4 retain the keys from the initial catalogue. IDs 5–9 came next.
-IDs 10–12 (7 November 2026) add the characters. At their defaults (Digital)
-the output is bit-identical to the kernel without them, whatever the age
-and noise values.
+IDs 10–12 are the characters. With Digital, the default, the age and noise
+values do not change one output bit.
 Descriptor tapers describe the control mapping, not the smoothing domain.
 A toggle uses 0 for off and 1 for on. A choice uses a whole-number index.
 Unknown parameter IDs MUST have no effect. Values inside the descriptor
@@ -46,8 +43,7 @@ range are a caller precondition.
 | 11 | `age_percent` | Age | % | 0 | 100 | 25 | Linear | continuous | Ramp in percent for 20 ms; the analogue design follows every 32 frames |
 | 12 | `noise` | Noise | none | 0 | 1 | 0 | Linear | toggle | None; applies on the next frame; only with an analogue character |
 
-`tempo_bpm` uses `Unit::Bpm` (changed from `Unit::None` on 9 November
-2026; the key and ID are the same). It takes any value in range. There is no clock input, tap detector, or
+`tempo_bpm` takes any value in range. There is no clock input, tap detector, or
 transport phase in this kernel. The host can supply a measured tempo
 through parameter 6. Sync computes an interval, not a grid-aligned onset.
 
@@ -121,23 +117,10 @@ Tap positions never slew. The crossfade fraction is computed from integer
 elapsed frames in `f64`, then rounded once to `f32`. The reference uses
 ordinary multiply and add operations, not an explicit fused multiply-add.
 
-The time crossfade and other parameter ramps last
-`R = round(Fs * 20 / 1000)` frames: 960 frames at 48 kHz and 1920 frames at
-96 kHz. The following ramp rule applies to feedback, filter poles,
-high-pass amount, ping-pong fraction and wet fraction, not to time.
-When a target `t` changes, save the current raw ramp value `v0`, compute
-`s = (t - v0) / R` in `f32`, and set the remaining count to `R`.
-At the beginning of each audio frame:
-
-- If the count is greater than 1, add `s` to the current value and
-  decrement the count.
-- If the count is 1, assign exactly `t` and set the count to 0.
-- If the count is 0, retain the current value.
-
-Thus the first affected sample uses one step, not `v0`. A new target during
-one of these ramps restarts a full `R`-frame ramp from the current raw
-value, even when the target is unchanged. Used ramp outputs MUST be
-clamped: feedback to `[0, 0.95]`, and both poles, high-pass amount,
+The time crossfade and the parameter ramps last `R = N` frames. Feedback,
+the filter poles, the high-pass amount, the ping-pong fraction and the wet
+fraction follow [README.md](README.md), "Exact ramp rule"; time does not. Used
+ramp outputs MUST be clamped: feedback to `[0, 0.95]`, and both poles, high-pass amount,
 ping-pong fraction, and wet fraction to `[0, 1]`. These clamps do not
 overwrite the raw smoother state. They guard against accumulated rounding
 near an endpoint. Time changes use the distinct pending rule below.
