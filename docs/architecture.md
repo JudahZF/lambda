@@ -3270,7 +3270,7 @@ rack's fallback at once, and the first pass after the scan applies the
 switch. The scan keeps the private display, which running Windows
 workers use. After it, `PluginRequest::Catalog` answers the new
 catalogue. Plug-ins in the Windows VM install through
-`Plugins::install_in_vm` (below); there is no other remote installer in v1.
+`HostRequest::VmInstall` (below); there is no other remote installer in v1.
 
 **Workers.** A rack's plug-ins split into segments, runs of one platform.
 Each segment has one worker process (native, or the Windows worker under
@@ -4289,7 +4289,7 @@ are **virtual devices in the patch**, not a new kind of patch entry:
   that the loaded file has and the patch reads (the control thread gives
   the highest one to the real-time side at each pass), and the recorder
   tracks of the take that runs. A player track that stops being in use
-  goes silent in the plan once. A new show's starter (`NewShow`) is sized
+  goes silent in the plan once. A new show's starter (`ShowRequest::New`) is sized
   from the clock's channels.
 - **Patch.** The operator patches a bus, the cue bus, a direct output
   at any tap or a tie line (an input straight, section 5) to recorder
