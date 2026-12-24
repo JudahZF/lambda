@@ -33,8 +33,8 @@ export function App() {
     }
   }, [screenLocked]);
   const [dims, setDims] = React.useState(() => ({
-    w: typeof window !== "undefined" ? window.innerWidth : 1920,
-    h: typeof window !== "undefined" ? window.innerHeight : 1080,
+    w: window.innerWidth,
+    h: window.innerHeight,
     contentH: 868,
   }));
 

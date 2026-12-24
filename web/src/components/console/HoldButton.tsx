@@ -1,21 +1,20 @@
 import * as React from "react";
 import { cn } from "@/lib/utils";
 
+const HOLD_MS = 1000;
+
 export interface HoldButtonProps {
   label: string;
   active: boolean;
   disabled?: boolean;
   disabledReason?: string;
   title?: string;
-  holdMs?: number;
   onTrigger: () => void;
-  onShortPress?: () => void;
-  className?: string;
 }
 
 /**
  * Safety HoldButton (ui-design.md §5 — 48V Phantom Power & Unlock guard):
- * - Requires continuous pointer hold for `holdMs` (default 1000 ms) while pointer stays inside bounds.
+ * - Requires continuous pointer hold for `HOLD_MS` while pointer stays inside bounds.
  * - Cancels immediately if pointer slides out of bounds OR if `disabled` flips true mid-hold.
  * - Keyboard Space/Enter is explicitly blocked (a key never switches 48V).
  */
@@ -25,10 +24,7 @@ export function HoldButton({
   disabled = false,
   disabledReason,
   title,
-  holdMs = 1000,
   onTrigger,
-  onShortPress,
-  className,
 }: HoldButtonProps) {
   const btnRef = React.useRef<HTMLButtonElement>(null);
   const fillRef = React.useRef<HTMLDivElement>(null);
@@ -36,7 +32,6 @@ export function HoldButton({
     pointerId: number;
     startMs: number;
     rafId: number | null;
-    triggered: boolean;
   } | null>(null);
   const [hint, setHint] = React.useState(false);
 
@@ -64,17 +59,16 @@ export function HoldButton({
     e.preventDefault();
     btnRef.current?.setPointerCapture?.(e.pointerId);
     const startMs = performance.now();
-    const rec = { pointerId: e.pointerId, startMs, rafId: null as number | null, triggered: false };
+    const rec = { pointerId: e.pointerId, startMs, rafId: null as number | null };
     stateRef.current = rec;
 
     const tick = (now: number) => {
       if (stateRef.current !== rec) return;
-      const frac = Math.min(1, (now - rec.startMs) / holdMs);
+      const frac = Math.min(1, (now - rec.startMs) / HOLD_MS);
       if (fillRef.current) {
         fillRef.current.style.transform = `scaleX(${frac.toFixed(4)})`;
       }
       if (frac >= 1) {
-        rec.triggered = true;
         resetProgress();
         onTrigger();
         return;
@@ -102,18 +96,9 @@ export function HoldButton({
   const handlePointerUp = (e: React.PointerEvent<HTMLButtonElement>) => {
     const s = stateRef.current;
     if (!s || s.pointerId !== e.pointerId) return;
-    const wasTriggered = s.triggered;
     resetProgress();
-    try {
-      btnRef.current?.releasePointerCapture(e.pointerId);
-    } catch {
-      // ignore
-    }
-    if (!wasTriggered) {
-      setHint(true);
-      onShortPress?.();
-      window.setTimeout(() => setHint(false), 3000);
-    }
+    setHint(true);
+    window.setTimeout(() => setHint(false), 3000);
   };
 
   return (
@@ -122,7 +107,7 @@ export function HoldButton({
         ref={btnRef}
         type="button"
         disabled={disabled}
-        title={disabled ? disabledReason : (title ?? `Hold for ${Math.round(holdMs / 100) / 10} s`)}
+        title={disabled ? disabledReason : (title ?? "Hold for 1 s")}
         aria-pressed={active}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
@@ -141,8 +126,7 @@ export function HoldButton({
           active
             ? "bg-fault text-background font-semibold border-fault"
             : "bg-hover-fill text-ink border-hairline",
-          disabled && "opacity-40 cursor-default",
-          className
+          disabled && "opacity-40 cursor-default"
         )}
       >
         <div

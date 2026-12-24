@@ -76,7 +76,6 @@ export function SoftKeyBar() {
                   : "default"
               }
               onClick={() => triggerSoftKey(sk)}
-              data-live-control="true"
               className="shrink-0 px-3"
             >
               {sk.label}
@@ -103,7 +102,6 @@ export function SoftKeyBar() {
           variant="outline"
           onClick={() => lambdaStore.stepNextScene(-1)}
           aria-label="Previous scene"
-          data-live-control="true"
           className="h-[3.25rem]"
         >
           <ChevronLeft className="w-5 h-5" />
@@ -113,7 +111,6 @@ export function SoftKeyBar() {
           variant="outline"
           onClick={() => lambdaStore.stepNextScene(1)}
           aria-label="Next scene"
-          data-live-control="true"
           className="h-[3.25rem]"
         >
           <ChevronRight className="w-5 h-5" />
@@ -125,7 +122,6 @@ export function SoftKeyBar() {
             variant="outline"
             disabled={goPending}
             onClick={() => lambdaStore.undoRecall()}
-            data-live-control="true"
           >
             Undo
           </Button>
@@ -136,7 +132,6 @@ export function SoftKeyBar() {
           variant="primary"
           disabled={!demo || goPending || !nextScene}
           onClick={() => lambdaStore.goScene()}
-          data-live-control="true"
           className="px-5 font-semibold"
         >
           {goPending ? "…" : "Go"}
@@ -183,7 +178,6 @@ export function NameBar({ containerWidth }: { containerWidth: number }) {
             onClick={() => activeDcaSpillId ? lambdaStore.setPage(page - 1) : lambdaStore.setLayer(activeLayerIndex - 1)}
             disabled={activeDcaSpillId ? page === 0 : activeLayerIndex === 0}
             aria-label={activeDcaSpillId ? "Previous spill page" : "Previous layer"}
-            data-live-control="true"
             className="w-12 h-12 rounded-[6px] border border-hairline bg-surface text-ink hover:bg-hover-fill disabled:opacity-35 cursor-pointer flex items-center justify-center"
           >
             <ChevronLeft className="w-4 h-4" />
@@ -193,7 +187,6 @@ export function NameBar({ containerWidth }: { containerWidth: number }) {
             onClick={() => activeDcaSpillId ? lambdaStore.setPage(page + 1) : lambdaStore.setLayer(activeLayerIndex + 1)}
             disabled={activeDcaSpillId ? page >= totalPages - 1 : activeLayerIndex >= layers.length - 1}
             aria-label={activeDcaSpillId ? "Next spill page" : "Next layer"}
-            data-live-control="true"
             className="w-12 h-12 rounded-[6px] border border-hairline bg-surface text-ink hover:bg-hover-fill disabled:opacity-35 cursor-pointer flex items-center justify-center"
           >
             <ChevronRight className="w-4 h-4" />

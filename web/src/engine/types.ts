@@ -53,18 +53,15 @@ export interface FxInstance {
   id: string;
   kind: FxKind;
   name: string;
-  vendor?: string;
   state: FxState;
   bypassed: boolean;
   disabled: boolean;
-  uncompensated: boolean;
   latencySamples: number;
   eqBands?: EqBand[];
   dynamics?: DynamicsParams;
   mixPct?: number;
   decaySec?: number;
   delayMs?: number;
-  editorOpen?: boolean;
 }
 
 export interface PreampState {
@@ -119,13 +116,11 @@ export interface Strip {
   sends: BusSend[];
   dcaIds: string[];
   muteGroupIds: string[];
-  automixGroupId?: string;
   canSend?: boolean;
-  rejectedReason?: string;
 }
 
 export type StripPreset = Pick<Strip, "kind" | "trimDb" | "polarity" | "delayMs" | "pan"> & {
-  inserts: (Omit<FxInstance, "id" | "editorOpen"> | null)[];
+  inserts: (Omit<FxInstance, "id"> | null)[];
 };
 
 export interface DcaGroup {
@@ -164,7 +159,7 @@ export interface SceneItem {
 export interface SoftKey {
   id: string;
   label: string;
-  action: "mute-group" | "dca-spill" | "tap-tempo" | "talkback" | "clear-solo" | "scene-go";
+  action: "mute-group" | "dca-spill" | "tap-tempo" | "clear-solo" | "scene-go";
   targetId?: string;
   active?: boolean;
 }
@@ -179,7 +174,6 @@ export interface PatchRoute {
 
 export interface OutputRoute {
   id: string;
-  outputCh: number;
   outputLabel: string;
   sourceName: string;
   sourceKind: "bus" | "cue" | "direct" | "tie";
@@ -203,15 +197,12 @@ export interface CueBusState {
   exclusiveSolo: boolean;
   sipArmed: boolean;
   inputPriority: boolean;
-  outputDelayMs: number;
-  idleSource: string;
 }
 
 export interface SafetyStates {
   sipCue: CueId | null;
   generatorOn: boolean;
   generatorKind: "sine" | "pink" | "white";
-  generatorDb: number;
   talkbackOn: boolean;
   talkbackLatched: boolean;
   soundcheckOn: boolean;
@@ -239,7 +230,6 @@ export interface EngineStatus {
   runningLoad: DspUse | null;
   /** What the show needs when the DSP budget keeps it from running; null: it does not. */
   refusedLoad: DspUse | null;
-  budgetBasis: "measured" | "estimate";
   access: "full" | "mix" | "view";
   faultBanner: string | null;
 }
@@ -253,12 +243,6 @@ export type ActiveOverlay =
   | { kind: "remove-insert"; stripId: string; slotIndex: number; fxId: string }
   | { kind: "screen" }
   | { kind: "fx-picker"; stripId: string; slotIndex: number }
-  | { kind: "strip-settings"; stripId: string }
-  | { kind: "add-channels" }
-  | { kind: "add-bus" }
-  | { kind: "generator" }
-  | { kind: "talkback" }
-  | { kind: "lock-pin" }
   | {
       kind: "numpad";
       allowOff?: boolean;
@@ -273,7 +257,6 @@ export type ActiveOverlay =
 
 export interface ShowState {
   name: string;
-  revision: number;
   strips: Strip[];
   dcas: DcaGroup[];
   muteGroups: MuteGroup[];
@@ -283,7 +266,6 @@ export interface ShowState {
   page: number;
   editLayers: boolean;
   selectedStripId: string;
-  selectedStripIds: string[];
   selectedInsertIndex: number;
   activeMixBusId: string | null;
   activeDcaSpillId: string | null;

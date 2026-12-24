@@ -22,7 +22,6 @@ function makeStandardInserts(stripId: string, idx: number): (FxInstance | null)[
     state: idx % 3 === 2 ? "bypassed" : "ready",
     bypassed: idx % 3 === 2,
     disabled: false,
-    uncompensated: false,
     latencySamples: 0,
     dynamics: { thresholdDb: -38, ratio: 4, attackMs: 1.2, releaseMs: 140, makeupDb: 0, kneeDb: 2, mixPct: 100 },
   };
@@ -33,7 +32,6 @@ function makeStandardInserts(stripId: string, idx: number): (FxInstance | null)[
     state: "ready",
     bypassed: false,
     disabled: false,
-    uncompensated: false,
     latencySamples: 0,
     eqBands: makeDefaultEq(idx),
   };
@@ -44,7 +42,6 @@ function makeStandardInserts(stripId: string, idx: number): (FxInstance | null)[
     state: "ready",
     bypassed: false,
     disabled: false,
-    uncompensated: false,
     latencySamples: 0,
     dynamics: { thresholdDb: -18, ratio: 3.5, attackMs: 8, releaseMs: 95, makeupDb: 2.5, kneeDb: 4, mixPct: 100 },
   };
@@ -53,13 +50,10 @@ function makeStandardInserts(stripId: string, idx: number): (FxInstance | null)[
       id: `${stripId}-vst`,
       kind: "plugin",
       name: idx === 8 ? "Pro-Q 4" : idx === 4 ? "1176 Rev E" : "SSL G-Bus",
-      vendor: idx === 8 ? "FabFilter" : "Universal Audio",
       state: "ready",
       bypassed: false,
       disabled: false,
-      uncompensated: false,
       latencySamples: 64,
-      editorOpen: false,
     };
   }
   return slots;
@@ -160,7 +154,6 @@ export function createDemoShow(): ShowState {
       ],
       dcaIds: def.dcaIds,
       muteGroupIds: def.muteGroupIds,
-      automixGroupId: i >= 8 && i <= 10 ? "amx-1" : undefined,
       canSend: true,
     };
   });
@@ -195,7 +188,6 @@ export function createDemoShow(): ShowState {
               state: "ready",
               bypassed: false,
               disabled: false,
-              uncompensated: false,
               latencySamples: 0,
               mixPct: 100,
               ...(b.id === "bus-fx1" ? { decaySec: 2.4 } : { delayMs: 375 }),
@@ -216,7 +208,6 @@ export function createDemoShow(): ShowState {
               state: "ready",
               bypassed: false,
               disabled: false,
-              uncompensated: false,
               latencySamples: 0,
               eqBands: makeDefaultEq(i + 20),
             },
@@ -228,7 +219,6 @@ export function createDemoShow(): ShowState {
                   state: "ready",
                   bypassed: false,
                   disabled: false,
-                  uncompensated: false,
                   latencySamples: 64,
                   dynamics: { thresholdDb: -1.5, ratio: 20, attackMs: 0.5, releaseMs: 65, makeupDb: 0, kneeDb: 0, mixPct: 100 },
                 }
@@ -250,7 +240,6 @@ export function createDemoShow(): ShowState {
 
   return {
     name: "Quanta Live — Main Hall",
-    revision: 42,
     strips: allStrips,
     dcas: [
       { id: "dca-1", name: "Drums", color: "amber", faderDb: 0.0, mute: false, memberIds: ["ch-1", "ch-2", "ch-3", "ch-4", "ch-5", "ch-15"] },
@@ -286,7 +275,6 @@ export function createDemoShow(): ShowState {
     page: 0,
     editLayers: false,
     selectedStripId: "ch-9",
-    selectedStripIds: ["ch-9"],
     selectedInsertIndex: 1,
     activeMixBusId: null,
     activeDcaSpillId: null,
@@ -302,8 +290,6 @@ export function createDemoShow(): ShowState {
       exclusiveSolo: true,
       sipArmed: false,
       inputPriority: true,
-      outputDelayMs: 0,
-      idleSource: "Main L/R",
     },
     cueB: {
       levelDb: -8.0,
@@ -314,8 +300,6 @@ export function createDemoShow(): ShowState {
       exclusiveSolo: true,
       sipArmed: false,
       inputPriority: false,
-      outputDelayMs: 0,
-      idleSource: "None",
     },
     scenes: [
       {
@@ -396,12 +380,12 @@ export function createDemoShow(): ShowState {
       });
     })(),
     patchOutputs: [
-      { id: "po-1", outputCh: 1, outputLabel: "Out 1–2 (PA L/R)", sourceName: "Main L/R", sourceKind: "bus", groupName: "PA Main", fixedLatencyUs: 2000 },
-      { id: "po-2", outputCh: 3, outputLabel: "Out 3–4 (Wedge 1)", sourceName: "Mon 1 Vox", sourceKind: "bus", groupName: "Monitors", fixedLatencyUs: 1500 },
-      { id: "po-3", outputCh: 5, outputLabel: "Out 5–6 (Drum Fill)", sourceName: "Mon 2 Drums", sourceKind: "bus", groupName: "Monitors", fixedLatencyUs: 1500 },
-      { id: "po-4", outputCh: 7, outputLabel: "Out 7–8 (IEM Band)", sourceName: "Mon 3 Band", sourceKind: "bus", groupName: "Monitors", fixedLatencyUs: 1500 },
-      { id: "po-5", outputCh: 9, outputLabel: "Out 9–10 (FOH Phones)", sourceName: "Cue A", sourceKind: "cue", groupName: "Default", fixedLatencyUs: null },
-      { id: "po-6", outputCh: 11, outputLabel: "Out 11 (Rec Split)", sourceName: "In 1 (Tie)", sourceKind: "tie", groupName: "Unaligned", fixedLatencyUs: null },
+      { id: "po-1", outputLabel: "Out 1–2 (PA L/R)", sourceName: "Main L/R", sourceKind: "bus", groupName: "PA Main", fixedLatencyUs: 2000 },
+      { id: "po-2", outputLabel: "Out 3–4 (Wedge 1)", sourceName: "Mon 1 Vox", sourceKind: "bus", groupName: "Monitors", fixedLatencyUs: 1500 },
+      { id: "po-3", outputLabel: "Out 5–6 (Drum Fill)", sourceName: "Mon 2 Drums", sourceKind: "bus", groupName: "Monitors", fixedLatencyUs: 1500 },
+      { id: "po-4", outputLabel: "Out 7–8 (IEM Band)", sourceName: "Mon 3 Band", sourceKind: "bus", groupName: "Monitors", fixedLatencyUs: 1500 },
+      { id: "po-5", outputLabel: "Out 9–10 (FOH Phones)", sourceName: "Cue A", sourceKind: "cue", groupName: "Default", fixedLatencyUs: null },
+      { id: "po-6", outputLabel: "Out 11 (Rec Split)", sourceName: "In 1 (Tie)", sourceKind: "tie", groupName: "Unaligned", fixedLatencyUs: null },
     ],
     recorderTracks: channels.slice(0, 12).map((c, idx) => ({
       id: idx + 1,
@@ -413,7 +397,6 @@ export function createDemoShow(): ShowState {
       sipCue: null,
       generatorOn: false,
       generatorKind: "pink",
-      generatorDb: -24,
       talkbackOn: false,
       talkbackLatched: false,
       soundcheckOn: false,
@@ -424,21 +407,20 @@ export function createDemoShow(): ShowState {
       mode: "demo",
       connection: "connected",
       engineName: "Lambda PC Engine",
-      address: typeof window !== "undefined" ? window.location.host || "127.0.0.1:5190" : "127.0.0.1:5190",
+      address: window.location.host || "127.0.0.1:5190",
       sampleRateHz: 48000,
       blockFrames: 64,
       latencyMs: 1.8,
       dspLoadPct: 18,
       runningLoad: null,
       refusedLoad: null,
-      budgetBasis: "measured",
       access: "full",
       faultBanner: null,
     },
     displayScale: 1.0,
     pendingScaleRevert: null,
     screenLocked: false,
-    touchKeyboardEnabled: typeof window !== "undefined" && "__TAURI_INTERNALS__" in window,
+    touchKeyboardEnabled: "__TAURI_INTERNALS__" in window,
     touchKeyboardTarget: null,
     clipboard: null,
     activeVerb: null,

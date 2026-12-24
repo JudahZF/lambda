@@ -220,7 +220,6 @@ export function TopBar() {
               type="button"
               role="tab"
               aria-selected={active}
-              data-live-control="true"
               onClick={() => lambdaStore.setScreen(tab.id)}
               className={cn(
                 "h-[3rem] min-w-[3rem] px-3 rounded-[6px] text-[0.9375rem] font-medium whitespace-nowrap cursor-pointer shrink-0",
@@ -241,7 +240,6 @@ export function TopBar() {
           size="row"
           variant={activeVerb === "copy" ? "primary" : "outline"}
           onClick={() => lambdaStore.setVerb("copy")}
-          data-live-control="true"
         >
           Copy
         </Button>
@@ -252,7 +250,6 @@ export function TopBar() {
           disabledReason="Copy strip processing first"
           onDisabledPress={(r) => lambdaStore.showHint(r)}
           onClick={() => lambdaStore.setVerb("paste")}
-          data-live-control="true"
         >
           Paste
         </Button>
@@ -260,7 +257,6 @@ export function TopBar() {
           size="row"
           variant={activeVerb === "reset" ? "warn" : "outline"}
           onClick={() => lambdaStore.setVerb("reset")}
-          data-live-control="true"
         >
           Reset
         </Button>
@@ -269,7 +265,6 @@ export function TopBar() {
           variant="outline"
           onClick={() => lambdaStore.setOverlay({ kind: "screen" })}
           title="Screen scale and surface lock"
-          data-live-control="true"
         >
           <Monitor className="w-4 h-4" />
           <span>Screen</span>
@@ -280,7 +275,6 @@ export function TopBar() {
           onClick={() => lambdaStore.setScreenLocked(true)}
           title="Lock screen"
           aria-label="Lock screen"
-          data-live-control="true"
         >
           <Lock className="w-4 h-4" />
         </Button>

@@ -135,7 +135,8 @@ it("clears solos without erasing clip history", () => {
   render(<SoftKeyBar />);
   fireEvent.click(screen.getByText("Clear Solo"));
   expect(lambdaStore.getStrip("ch-1")?.soloA).toBe("off");
-  expect(meterBus.hasAnyClip()).toBe(true);
+  const sample = { peakL: 0, peakR: 0, holdL: 0, holdR: 0, grDb: 0, clipped: false };
+  expect(meterBus.read("ch-1", sample).clipped).toBe(true);
   meterBus.clearAllClips();
 });
 

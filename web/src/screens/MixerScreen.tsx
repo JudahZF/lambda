@@ -174,7 +174,6 @@ const MixerColumn = React.memo(function MixerColumn({
                 e.stopPropagation();
                 if (mixBus) lambdaStore.addSendToBus(strip.id, mixBus.id);
               }}
-              data-live-control="true"
             >
               + Send
             </Button>
@@ -186,7 +185,6 @@ const MixerColumn = React.memo(function MixerColumn({
                 pressed={send.on}
                 onPressedChange={() => mixBus && lambdaStore.toggleSendOn(strip.id, mixBus.id)}
                 className="flex-1 px-0 text-[0.8125rem]"
-                data-live-control="true"
               >
                 {send.on ? "Send on" : "Send off"}
               </Toggle>
@@ -214,7 +212,6 @@ const MixerColumn = React.memo(function MixerColumn({
         pressed={soloLit}
         onPressedChange={() => lambdaStore.toggleSolo(strip.id)}
         onClick={(e) => e.stopPropagation()}
-        data-live-control="true"
         className="w-full mb-1 shrink-0"
       >
         {sipActive
@@ -234,7 +231,6 @@ const MixerColumn = React.memo(function MixerColumn({
         causedTone={!muteInfo.ownMute && muteInfo.causedBy ? "warn" : null}
         onPressedChange={() => lambdaStore.toggleMute(strip.id)}
         onClick={(e) => e.stopPropagation()}
-        data-live-control="true"
         className="w-full mb-1 shrink-0 truncate"
       >
         {muteInfo.ownMute
@@ -269,7 +265,6 @@ const MixerColumn = React.memo(function MixerColumn({
 
       {/* Fader + Neutral Meter zone (guaranteed >= 40% of column height!) */}
       <div
-        data-fader-zone="true"
         className="flex-1 min-h-0 flex items-stretch justify-center gap-1 pt-1"
       >
         <StripFader strip={strip} bus={mixBus} muted={muteInfo.muted} showScale={pinned} />
@@ -350,11 +345,6 @@ function CueColumn() {
     if (!press || press.pointerId !== e.pointerId) return;
     talkPressRef.current = null;
     clearTalkTimer();
-    try {
-      e.currentTarget.releasePointerCapture?.(e.pointerId);
-    } catch {
-      // ignore
-    }
     if (!press.startedNew) return;
     const isOn = lambdaStore.getState().safety.talkbackOn;
     if (!talkHeldRef.current && isOn) {
@@ -372,11 +362,6 @@ function CueColumn() {
     talkPressRef.current = null;
     clearTalkTimer();
     talkHeldRef.current = false;
-    try {
-      e.currentTarget.releasePointerCapture?.(e.pointerId);
-    } catch {
-      // ignore
-    }
     // Never latch on cancel / lost pointer capture: always turn Talkback off cleanly
     if (press.startedNew) {
       lambdaStore.setTalkback(false, false);
@@ -441,7 +426,6 @@ function CueColumn() {
         variant={soloCount > 0 ? "infoTint" : "outline"}
         disabled={soloCount === 0}
         onClick={() => lambdaStore.clearSolos()}
-        data-live-control="true"
         className="w-full mb-1 shrink-0"
       >
         Clear solo
@@ -453,7 +437,6 @@ function CueColumn() {
           tone="warn"
           pressed={cue.dim}
           onPressedChange={() => lambdaStore.toggleCueDim()}
-          data-live-control="true"
           className="px-1"
         >
           Dim
@@ -466,7 +449,6 @@ function CueColumn() {
           onLostPointerCapture={handleTalkCancel}
           onKeyDown={handleTalkKeyDown}
           aria-pressed={safety.talkbackOn}
-          data-live-control="true"
           className={cn(
             "h-[3rem] rounded-[6px] border font-medium text-[0.875rem] cursor-pointer console-keycap touch-none",
             safety.talkbackOn
@@ -482,7 +464,6 @@ function CueColumn() {
         size="row"
         variant="outline"
         onClick={() => lambdaStore.setOverlay({ kind: "monitor" })}
-        data-live-control="true"
         className="w-full mb-1 shrink-0"
       >
         <SlidersHorizontal className="w-4 h-4 shrink-0" />
@@ -491,7 +472,6 @@ function CueColumn() {
 
       {/* Cue Level Fader + Stereo Cue Meter (>= 40% height) */}
       <div
-        data-fader-zone="true"
         className="flex-1 min-h-0 flex items-stretch justify-center gap-1 pt-1"
       >
         <Fader
@@ -542,7 +522,6 @@ export function MixerScreen({ containerWidth }: { containerWidth: number }) {
                 size="control"
                 variant={active ? "primary" : "default"}
                 onClick={() => lambdaStore.setLayer(idx)}
-                data-live-control="true"
                 className="w-full font-semibold text-[1.0625rem]"
               >
                 {layer.letter}
@@ -594,7 +573,6 @@ export function MixerScreen({ containerWidth }: { containerWidth: number }) {
             size="row"
             variant="outline"
             onClick={() => lambdaStore.cycleLayerSize()}
-            data-live-control="true"
             className="w-full px-1 font-mono text-[0.8125rem]"
           >
             {layerSize} cols

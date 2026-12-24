@@ -188,19 +188,8 @@ class LambdaStore {
     else this.emitAll();
   }
 
-  selectStrip(stripId: string, multi = false): void {
-    this.update((s) => {
-      if (multi) {
-        const has = s.selectedStripIds.includes(stripId);
-        const nextIds = has
-          ? s.selectedStripIds.length > 1
-            ? s.selectedStripIds.filter((id) => id !== stripId)
-            : s.selectedStripIds
-          : [...s.selectedStripIds, stripId];
-        return { ...s, selectedStripId: stripId, selectedStripIds: nextIds };
-      }
-      return { ...s, selectedStripId: stripId, selectedStripIds: [stripId] };
-    });
+  selectStrip(stripId: string): void {
+    this.update((s) => ({ ...s, selectedStripId: stripId }));
   }
 
   selectInsert(slotIndex: number): void {
@@ -300,7 +289,6 @@ class LambdaStore {
     this.update(
       (s) => ({
         ...s,
-        revision: s.revision + 1,
         strips: s.strips.map((st) => (st.id === stripId ? { ...st, faderDb: clamped } : st)),
       }),
       stripId
@@ -313,7 +301,6 @@ class LambdaStore {
     this.update(
       (s) => ({
         ...s,
-        revision: s.revision + 1,
         strips: s.strips.map((st) => {
           if (st.id !== stripId) return st;
           return {
@@ -334,7 +321,6 @@ class LambdaStore {
     this.update(
       (s) => ({
         ...s,
-        revision: s.revision + 1,
         strips: s.strips.map((st) => {
           if (st.id !== stripId) return st;
           return {
@@ -405,7 +391,6 @@ class LambdaStore {
     this.update(
       (s) => ({
         ...s,
-        revision: s.revision + 1,
         strips: s.strips.map((st) => (st.id === stripId ? { ...st, mute: !st.mute } : st)),
       }),
       stripId
@@ -635,7 +620,6 @@ class LambdaStore {
             state: "ready",
             bypassed: false,
             disabled: false,
-            uncompensated: false,
             latencySamples: kind === "plugin" ? 64 : 0,
             ...defaultProcessing(kind),
           };
@@ -905,7 +889,6 @@ class LambdaStore {
     this.update(
       (s) => ({
         ...s,
-        revision: s.revision + 1,
         strips: s.strips.map((st) => st.id === stripId ? result : st),
       }),
       stripId
@@ -1034,17 +1017,12 @@ export const lambdaStore = new LambdaStore();
 export function useShowState<T>(selector: (s: ShowState) => T): T {
   return useSyncExternalStore(
     lambdaStore.subscribe,
-    () => selector(lambdaStore.getState()),
     () => selector(lambdaStore.getState())
   );
 }
 
 export function useScreen(): ScreenId {
-  return useSyncExternalStore(
-    lambdaStore.subscribe,
-    lambdaStore.getScreen,
-    lambdaStore.getScreen
-  );
+  return useSyncExternalStore(lambdaStore.subscribe, lambdaStore.getScreen);
 }
 
 export function useStrip(stripId: string): Strip | undefined {
@@ -1054,7 +1032,6 @@ export function useStrip(stripId: string): Strip | undefined {
   );
   return useSyncExternalStore(
     subscribe,
-    () => lambdaStore.getStrip(stripId),
     () => lambdaStore.getStrip(stripId)
   );
 }

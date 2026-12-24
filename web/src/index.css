@@ -47,32 +47,10 @@
   --color-info: #3b82f6;
   --color-info-tint: #111c2d;
 
-  /* shadcn semantic aliases mapped 1:1 to Quanta tokens */
   --color-background: var(--color-base);
-  --color-foreground: var(--color-ink);
-  --color-card: var(--color-surface);
-  --color-card-foreground: var(--color-ink);
-  --color-popover: var(--color-surface);
-  --color-popover-foreground: var(--color-ink);
-  --color-primary: var(--color-accent);
-  --color-primary-foreground: var(--color-accent-ink);
-  --color-secondary: var(--color-hover-fill);
-  --color-secondary-foreground: var(--color-ink);
-  --color-muted: var(--color-segment-off);
-  --color-muted-foreground: var(--color-ink-dim);
-  --color-destructive: var(--color-fault);
-  --color-destructive-foreground: var(--color-ink);
-  --color-border: var(--color-hairline);
-  --color-input: var(--color-hairline);
-  --color-ring: var(--color-accent);
 
   --font-sans: "Inter", system-ui, -apple-system, sans-serif;
   --font-mono: "IBM Plex Mono", ui-monospace, Menlo, monospace;
-
-  --radius-chip: 4px;
-  --radius-control: 6px;
-  --radius-tile: 8px;
-  --radius-card: 10px;
 }
 
 :root {
@@ -104,10 +82,6 @@ body,
   -webkit-touch-callout: none;
   -webkit-user-select: none;
   user-select: none;
-}
-
-.tabular-nums {
-  font-variant-numeric: tabular-nums;
 }
 
 /* Tactile console surface helpers (no transitions on live show controls) */

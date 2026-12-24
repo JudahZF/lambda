@@ -1,7 +1,4 @@
-/**
- * Canonical Quanta interface tokens (1:1 parity with sp-ui::design::tokens & lambda-ui::theme).
- * Every colour used by Canvas renderers and WCAG verification tests resolves through this table.
- */
+/** Quanta interface tokens. `index.css` holds the same values for Tailwind. */
 export const TOKENS = {
   base: "#0A0A0A",
   surface: "#111111",
@@ -22,8 +19,6 @@ export const TOKENS = {
   infoTint: "#111C2D",
 } as const;
 
-export type TokenName = keyof typeof TOKENS;
-
 /** 8 calibrated EQ band colours for interactive parametric EQ nodes & curves. */
 export const EQ_BAND_COLORS = [
   "#60A5FA", // HPF / Low cut
@@ -36,7 +31,7 @@ export const EQ_BAND_COLORS = [
   "#F87171", // LPF / High cut
 ] as const;
 
-/** Strip scribble colours (matches lambda-model::Colour). */
+/** Strip scribble colours. */
 export const STRIP_COLORS: Record<string, { bar: string; tint: string; label: string }> = {
   slate: { bar: "#64748B", tint: "#141820", label: "Slate" },
   blue: { bar: "#346BF1", tint: "#101A33", label: "Blue" },
@@ -50,16 +45,9 @@ export const STRIP_COLORS: Record<string, { bar: string; tint: string; label: st
 
 /** Fixed layout constants in rem-equivalent base pixels (at 100% scale = 1920x1080). */
 export const LAYOUT = {
-  TOP_BAR: 64,
-  SOFT_KEY_BAR: 64,
-  NAME_BAR: 84,
   LAYER_RAIL: 96,
   MIN_COLUMN: 108,
   PINNED_COLUMN: 132,
-  CONTROL: 52,
-  ROW: 48,
-  TARGET: 48,
-  FADER_MIN_SHARE: 0.4,
   CLIP_THRESHOLD_DB: -0.1,
   METER_FAULT_DB: -3.0,
 } as const;
@@ -73,7 +61,7 @@ export function scaleFits(scale: DisplayScale, windowWidth: number): boolean {
   return windowWidth / scale >= 1920;
 }
 
-/** WCAG 2.1 relative luminance & contrast ratio (replaces sp-ui / lambda-ui theme contrast tests). */
+/** WCAG 2.1 relative luminance & contrast ratio. */
 export function hexToRgb(hex: string): [number, number, number] {
   const clean = hex.replace("#", "");
   return [

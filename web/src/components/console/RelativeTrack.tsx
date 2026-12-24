@@ -99,11 +99,6 @@ export function RelativeTrack({
     if (!d || d.pointerId !== e.pointerId) return;
     dragRef.current = null;
     setDraggingVal(null);
-    try {
-      trackRef.current?.releasePointerCapture?.(e.pointerId);
-    } catch {
-      // ignore
-    }
     // Only commit when actually dragged past deadband (a plain tap never submits)
     if (d.moved) {
       onChange(d.latestValue);
@@ -115,11 +110,6 @@ export function RelativeTrack({
     if (!d || d.pointerId !== e.pointerId) return;
     dragRef.current = null;
     setDraggingVal(null);
-    try {
-      trackRef.current?.releasePointerCapture?.(e.pointerId);
-    } catch {
-      // ignore
-    }
   };
 
   const activeVal = draggingVal ?? showValue;

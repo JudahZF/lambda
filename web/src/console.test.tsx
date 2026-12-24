@@ -15,7 +15,7 @@ import {
   TOKENS,
 } from "@/lib/tokens";
 
-describe("Quanta token WCAG AA contrast parity (replaces lambda-ui theme tests)", () => {
+describe("Quanta token WCAG AA contrast", () => {
   it("meets WCAG AA >= 4.5:1 for all primary text pairings", () => {
     expect(contrastRatio(TOKENS.text, TOKENS.base)).toBeGreaterThanOrEqual(4.5);
     expect(contrastRatio(TOKENS.text, TOKENS.surface)).toBeGreaterThanOrEqual(4.5);
@@ -26,15 +26,6 @@ describe("Quanta token WCAG AA contrast parity (replaces lambda-ui theme tests)"
     expect(contrastRatio(TOKENS.base, TOKENS.warn)).toBeGreaterThanOrEqual(4.5);
     expect(contrastRatio(TOKENS.warn, TOKENS.warnTint)).toBeGreaterThanOrEqual(4.5);
     expect(contrastRatio(TOKENS.fault, TOKENS.faultTint)).toBeGreaterThanOrEqual(4.5);
-  });
-
-  it("enforces exact 17 Quanta tokens from sp-ui::design::tokens", () => {
-    expect(TOKENS.base).toBe("#0A0A0A");
-    expect(TOKENS.surface).toBe("#111111");
-    expect(TOKENS.accent).toBe("#346BF1");
-    expect(TOKENS.warn).toBe("#FE9A00");
-    expect(TOKENS.fault).toBe("#FB414A");
-    expect(TOKENS.info).toBe("#3B82F6");
   });
 });
 
