@@ -188,7 +188,8 @@ pub enum StartError {
 }
 
 /// Starts an engine, even when the saved show does not fit the active backend.
-/// A show that does not fit stays on the control side; the runtime runs silence.
+/// A saved show over its DSP budget plays with its excess visible in the
+/// capabilities. Other failures keep the show on the control side and run silence.
 /// [`EngineControl::unadmitted`] gives the reasons. A fitting transaction or
 /// show load installs the real plan. No startup autosave replaces the saved show.
 /// Control thread; allocates and makes a new run ID.
@@ -243,7 +244,10 @@ fn start_inner<H: WorkerHooks>(
         &mut layout,
         &config.costs,
         clock,
-        config.policy,
+        cost::Schedule {
+            policy: config.policy,
+            previous_ns: if strict { 0 } else { u64::MAX },
+        },
         config.aes67,
         config.racks.as_ref().map(|racks| &racks.rules),
     );

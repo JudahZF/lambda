@@ -357,13 +357,12 @@ fn calibration_is_stored_and_reused() {
 }
 
 /// A stored cost table that is far too high (as on the first Mac run)
-/// refuses the show; `MeasureCosts` measures a new table, replaces the
-/// stored one and starts a session that admits the show.
+/// warns without muting. `MeasureCosts` replaces it with a new table.
 #[test]
 #[ignore = "requires jackd; starts a private dummy server, never the user's server"]
-fn measuring_again_replaces_a_wrong_table_and_admits_the_show() {
+fn measuring_again_replaces_a_wrong_table_and_clears_the_warning() {
     in_private_jack(
-        "measuring_again_replaces_a_wrong_table_and_admits_the_show",
+        "measuring_again_replaces_a_wrong_table_and_clears_the_warning",
         "remeasure",
         |server| {
             let (_jack, device) = Jackd::start(server, SampleRate::Hz96000);
@@ -413,12 +412,24 @@ fn measuring_again_replaces_a_wrong_table_and_admits_the_show() {
             let host = Host::start(data.config(Calibration::IfMissing)).unwrap();
             wait_for_clock(&host);
             assert_eq!(host.status().costs, CostSource::Stored);
-            assert!(
-                host.status()
-                    .unadmitted
-                    .is_some_and(|reasons| !reasons.is_empty()),
-                "the wrong table refuses the show"
-            );
+            assert!(host.status().unadmitted.is_none());
+            let over_budget = || {
+                let link = host.attach();
+                link.send(ClientMessage::Hello(ClientHello {
+                    version: PROTOCOL_VERSION,
+                    token: None,
+                }))
+                .unwrap();
+                wait_for("the DSP load", || {
+                    match link.recv_timeout(Duration::from_millis(100)).unwrap() {
+                        Some(EngineMessage::Capabilities(cap)) => {
+                            Some(cap.budget.load.used_ns > cap.budget.load.budget_ns)
+                        }
+                        _ => None,
+                    }
+                })
+            };
+            assert!(over_budget());
             let (mut client, _) = TestClient::hello(host.attach());
             let answer = client.request(Request::Host(HostRequest::MeasureCosts));
             assert_eq!(answer, Response::Done);
@@ -433,6 +444,7 @@ fn measuring_again_replaces_a_wrong_table_and_admits_the_show() {
                     .is_none_or(|reasons| reasons.is_empty()),
                 "the new table admits the show"
             );
+            assert!(!over_budget());
             assert_ne!(fs::read(&table).unwrap(), wrong, "the stored table is new");
             host.shutdown();
         },

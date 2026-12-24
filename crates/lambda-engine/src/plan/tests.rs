@@ -705,7 +705,7 @@ fn admit(
         budget: BudgetPercent::DEFAULT,
     };
     let io = layout.config().io;
-    admit_batched(show, layout, model, io, policy, true, None).expect("the show fits")
+    admit_batched(show, layout, model, io, policy.into(), true, None).expect("the show fits")
 }
 
 /// A plan for `workers` with batches.
@@ -804,16 +804,40 @@ fn batches_go_where_the_budget_has_no_room_for_them() {
             budget: BudgetPercent::DEFAULT,
         };
         let mut alone = layout();
-        let expected = admit_layout(&show, &mut alone, &model, config.io, policy, true, None);
+        let expected = admit_layout(
+            &show,
+            &mut alone,
+            &model,
+            config.io,
+            policy.into(),
+            true,
+            None,
+        );
         let mut batched = layout();
-        let admitted = admit_batched(&show, &mut batched, &model, config.io, policy, true, None);
+        let admitted = admit_batched(
+            &show,
+            &mut batched,
+            &model,
+            config.io,
+            policy.into(),
+            true,
+            None,
+        );
         assert_eq!(admitted, expected, "a batch changes admission at {ns} ns");
         if admitted.is_ok() {
             let has_batches = !batches(&batched).is_empty();
             seen[usize::from(has_batches)] = true;
             // The layout that runs fits the budget by itself.
-            admit_layout(&show, &mut batched, &model, config.io, policy, true, None)
-                .expect("the layout that runs fits");
+            admit_layout(
+                &show,
+                &mut batched,
+                &model,
+                config.io,
+                policy.into(),
+                true,
+                None,
+            )
+            .expect("the layout that runs fits");
         } else {
             assert!(batches(&batched).is_empty());
         }

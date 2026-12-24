@@ -26,8 +26,8 @@ use std::num::NonZeroU16;
 use lambda_dsp::{BusFormat, FxKind, Width};
 use lambda_model::BusProfile;
 
-pub(crate) use admit::admit_layout;
 pub use admit::{Admission, admit, clock_io};
+pub(crate) use admit::{Schedule, admit_layout};
 pub use calibrate::calibrate;
 pub use model::{CalibrationError, CostModel};
 

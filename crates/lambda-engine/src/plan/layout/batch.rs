@@ -10,7 +10,7 @@ use lambda_model::Show;
 use lambda_protocol::Reason;
 
 use super::{Job, Layout, Plans, job_cost};
-use crate::cost::{Admission, CostModel, Policy, TaskCost, WorkerChoice, admit_layout};
+use crate::cost::{Admission, CostModel, Policy, Schedule, TaskCost, WorkerChoice, admit_layout};
 use crate::plan::IoChannels;
 use crate::rack::RackRules;
 
@@ -43,14 +43,15 @@ pub(crate) fn admit_batched(
     layout: &mut Layout,
     model: &CostModel,
     clock: IoChannels,
-    policy: Policy,
+    limits: Schedule,
     aes67: bool,
     rules: Option<&RackRules>,
 ) -> Result<Admission, Vec<Reason>> {
     let admit = |layout: &mut Layout, policy| {
         admit_layout(show, layout, model, clock, policy, aes67, rules)
     };
-    let admission = admit(layout, policy)?;
+    let admission = admit(layout, limits)?;
+    let policy = limits.policy;
     let chosen = Policy {
         pool: u16::try_from(admission.workers)
             .ok()
@@ -61,7 +62,7 @@ pub(crate) fn admit_batched(
     };
     // The last tasks of a layer decide how evenly its workers end. So there
     // is a small batch for each worker at the end, and if that does not fit,
-    // every batch is small.
+    // every batch is small. Above budget a batch must not raise the bound.
     let halves = if admission.workers == 1 {
         [0, 0]
     } else {
@@ -72,13 +73,21 @@ pub(crate) fn admit_batched(
             return Ok(admission);
         };
         let alone = layout.replace_tasks(batched);
-        if admit(layout, chosen).is_ok() {
+        if admit(
+            layout,
+            Schedule {
+                policy: chosen,
+                previous_ns: admission.bound_ns,
+            },
+        )
+        .is_ok()
+        {
             return Ok(admission);
         }
         layout.replace_tasks(alone);
     }
     // The window of each rack follows the tasks that run.
-    admit(layout, policy)
+    admit(layout, limits)
 }
 
 impl Layout {

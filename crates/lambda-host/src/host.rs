@@ -41,7 +41,7 @@
 //! show, and the host tries the clock again every [`CHECK_INTERVAL`]. An
 //! empty show takes the rate of the clock. Clockless sessions use zero DSP
 //! cost: only structural caps apply. Opening a clock checks the measured
-//! budget; a stored show that does not fit runs as silence and reports
+//! budget. An over-budget show plays with a warning. Other failures run silence and report
 //! `unadmitted`. Every new session has a new run ID; attached clients get a
 //! new engine hello and capabilities and must subscribe again.
 //!
@@ -1041,6 +1041,13 @@ impl Session {
         }
         if clock.is_some() {
             context.last_live = Some(plan);
+            let dsp = engine.control.capabilities().budget.load;
+            if dsp.used_ns > dsp.budget_ns {
+                eprintln!(
+                    "Warning: saved show exceeds the DSP budget ({} ns per block, budget {} ns). Audio may drop out. Increase the buffer size or reduce processing.",
+                    dsp.used_ns, dsp.budget_ns
+                );
+            }
         }
         let status = HostStatus {
             clock: clock_status,

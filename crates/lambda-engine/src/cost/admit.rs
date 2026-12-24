@@ -86,7 +86,39 @@ pub fn admit(
     policy: &Policy,
     aes67: bool,
 ) -> Result<Admission, Vec<Reason>> {
-    let mut reasons = check_caps(show, *plan, clock, BUS_PROFILES, BUS_FORMATS, aes67);
+    schedule(show, costs, model, *plan, clock, (*policy).into(), aes67)
+}
+
+/// A running show can keep its previous bound while the operator trims it.
+/// Always report the configured budget, even when this exception applies.
+#[derive(Clone, Copy)]
+pub(crate) struct Schedule {
+    pub policy: Policy,
+    pub previous_ns: u64,
+}
+
+impl From<Policy> for Schedule {
+    fn from(policy: Policy) -> Self {
+        Self {
+            policy,
+            previous_ns: 0,
+        }
+    }
+}
+
+fn schedule(
+    show: &Show,
+    costs: &[Vec<TaskCost>],
+    model: &CostModel,
+    plan: PlanConfig,
+    clock: IoChannels,
+    Schedule {
+        policy,
+        previous_ns,
+    }: Schedule,
+    aes67: bool,
+) -> Result<Admission, Vec<Reason>> {
+    let mut reasons = check_caps(show, plan, clock, BUS_PROFILES, BUS_FORMATS, aes67);
     let budget_ns = u64::try_from(plan.period().as_nanos() * u128::from(policy.budget.get()) / 100)
         .unwrap_or(u64::MAX);
     let layers = layer_costs(costs, model);
@@ -94,7 +126,7 @@ pub fn admit(
     let compatible = model.rate() == plan.rate && model.block() == plan.block;
     let pool = usize::from(policy.pool.get());
     let mut smallest = u64::MAX;
-    let mut chosen = None;
+    let mut chosen: Option<Admission> = None;
     for workers in 1..=pool {
         let bound_ns = if compatible {
             bound(&layers, records, model, workers)
@@ -102,8 +134,12 @@ pub fn admit(
             u64::MAX
         };
         smallest = smallest.min(bound_ns);
-        if bound_ns <= budget_ns
-            && chosen.is_none()
+        // Prefer the fewest workers that fit. If none fit, keep the
+        // fastest eligible schedule. A mismatched or saturated cost
+        // table has no usable bound, even at a saved show's first start.
+        if bound_ns < u64::MAX
+            && bound_ns <= budget_ns.max(previous_ns)
+            && chosen.is_none_or(|best| best.bound_ns > budget_ns && bound_ns < best.bound_ns)
             && (policy.workers == WorkerChoice::Fewest || workers == pool)
         {
             chosen = Some(Admission {
@@ -215,7 +251,7 @@ fn layer_costs(costs: &[Vec<TaskCost>], model: &CostModel) -> Vec<Vec<u64>> {
 /// plug-ins per rack, platform qualification, worker window or plug-in
 /// cost, worker processes, VM ports, plug-in cores. A rack's window is one
 /// block period less the schedule bound up to the end of its layer, at the
-/// admitted worker count; it is checked only when the DSP budget fits.
+/// chosen worker count, including for an over-budget running show.
 /// Admission stores it in the rack's plan ([`RackPlan::window`]): the
 /// lane's read deadline uses the same value.
 ///
@@ -247,12 +283,12 @@ pub(crate) fn admit_layout(
     layout: &mut Layout,
     model: &CostModel,
     clock: IoChannels,
-    policy: Policy,
+    limits: Schedule,
     aes67: bool,
     rules: Option<&RackRules>,
 ) -> Result<Admission, Vec<Reason>> {
     let plan = layout.config();
-    let admitted = admit(show, layout.costs(), model, plan, clock, &policy, aes67);
+    let admitted = schedule(show, layout.costs(), model, *plan, clock, limits, aes67);
     let Some(rules) = rules.filter(|_| !layout.racks.is_empty()) else {
         return admitted;
     };
@@ -792,6 +828,23 @@ mod tests {
                 .workers,
             3
         );
+        // The fastest schedule for a saved show can also be inside the pool.
+        let saved = schedule(
+            &show,
+            &tasks(24),
+            &model,
+            plan,
+            plan.io,
+            Schedule {
+                policy,
+                previous_ns: u64::MAX,
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(saved.workers, 3);
+        assert_eq!(saved.bound_ns, 810_000);
+        assert_eq!(saved.budget_ns, 700_000);
         policy.workers = WorkerChoice::All;
         assert!(admit(&show, &tasks(8), &model, &plan, plan.io, &policy, true).is_err());
     }

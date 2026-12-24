@@ -553,7 +553,7 @@ impl EngineControl {
             .and_then(|()| after.apply_sets(start))
             .and_then(|()| after.apply_sets(end))
             .map_err(|error| self.invalid(error))?;
-        self.admit(&after, &retaps, now)
+        self.admit(&after, &retaps, now, self.admission.bound_ns)
             .map(drop)
             .map_err(|reasons| self.rejected(reasons))
     }

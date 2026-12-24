@@ -867,9 +867,13 @@ call. They match Tunnel `docs/architecture.md` section 10.
   the first clock start with that format and stores it (section 8.3). A live
   clock uses the built-in estimate only with `Calibration::Never`, which is
   for tests. Clockless sessions use a zero-cost model and enforce structural
-  caps only. When the clock opens, admission checks the measured budget; a
-  stored show that does not fit plays silence and the host reports its
-  reasons.
+  caps only. When the clock opens, a saved show above the measured budget
+  plays with the lowest eligible schedule bound. The host warns of possible
+  dropouts and the console shows a warning while the bound exceeds the budget.
+  Edits may keep or reduce that bound until it fits. A replacement show and
+  strict starts must fit the normal budget. An incompatible calibration,
+  a hard limit or a rack refusal still leaves the saved show silent with
+  reasons. Batching may not raise an over-budget bound.
 - The price of an op is that of its costliest block: every ramp of the op
   moves on every frame, because a scene recall can move every control of
   a show at once. So the moving paths of the base strip run in blocks, as

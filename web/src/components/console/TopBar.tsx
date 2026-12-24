@@ -1,6 +1,7 @@
 import { Lock, Monitor, SlidersHorizontal } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { StatusPill } from "@/components/ui/primitives";
+import { dspOverload } from "@/engine/dspLoad";
 import { isDemo, lambdaStore, useScreen, useShowState } from "@/engine/store";
 import type { ScreenId } from "@/engine/types";
 import { STRIP_COLORS } from "@/lib/tokens";
@@ -291,12 +292,14 @@ export function TopBar() {
 /** Optional fault banner + pending scale revert prompt under the top bar. */
 export function SystemBanners() {
   const editLayers = useShowState((s) => s.editLayers);
-  const faultBanner = useShowState((s) => s.engine.faultBanner);
+  const engine = useShowState((s) => s.engine);
+  const { faultBanner } = engine;
+  const overload = dspOverload(engine);
   const pendingScale = useShowState((s) => s.pendingScaleRevert);
   const hintToast = useShowState((s) => s.hintToast);
   const activeVerb = useShowState((s) => s.activeVerb);
 
-  if (!faultBanner && !pendingScale && !hintToast && !activeVerb && !editLayers) return null;
+  if (!faultBanner && !overload && !pendingScale && !hintToast && !activeVerb && !editLayers) return null;
 
   return (
     <div className="shrink-0 flex flex-col">
@@ -310,6 +313,26 @@ export function SystemBanners() {
           <Button size="row" variant="fault" onClick={() => lambdaStore.setScreen("setup")}>
             Open Setup
           </Button>
+        </div>
+      )}
+
+      {overload && (
+        <div
+          role="alert"
+          data-testid="dsp-overload"
+          className={cn(
+            "min-h-[3.5rem] px-4 py-1.5 border-b flex items-center gap-2.5 text-[0.9375rem] leading-snug",
+            overload.silent ? "bg-fault-tint border-fault" : "bg-warn-tint border-warn"
+          )}
+        >
+          <span
+            aria-hidden="true"
+            className={cn("w-2.5 h-2.5 rounded-full shrink-0", overload.silent ? "bg-fault" : "bg-warn")}
+          />
+          <span className={cn("font-semibold shrink-0", overload.silent ? "text-fault" : "text-warn")}>
+            {overload.silent ? "DSP budget" : "DSP over budget"}
+          </span>
+          <span className="min-w-0 text-ink">{overload.message}</span>
         </div>
       )}
 
