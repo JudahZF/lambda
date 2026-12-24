@@ -21,7 +21,6 @@ pub mod midi;
 pub mod osc;
 pub mod paths;
 pub mod plugin_settings;
-#[cfg(unix)]
 pub mod plugins;
 pub mod preamp;
 mod racks;

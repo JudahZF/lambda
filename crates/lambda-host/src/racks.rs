@@ -21,7 +21,6 @@ use crate::plugin_settings::{CostKey, LearnedCost, PluginSettings};
 
 /// The plug-in supervisor and the settings it runs racks with, if any.
 pub(crate) struct PluginSide {
-    #[cfg(unix)]
     supervisor: Option<crate::plugins::PluginHost>,
     /// The plug-in settings, while the host runs racks. A host settings
     /// change replaces them; the next session uses them.
@@ -50,24 +49,12 @@ impl PluginSide {
     /// that mask: the supervisor, the lead, the DSP helpers and the JACK
     /// process thread, which libjack starts. So only the workers, which the
     /// supervisor pins, run there. macOS has no plug-in cores.
-    ///
-    /// # Errors
-    ///
-    /// The plug-in settings cannot be read, or the thread did not start.
-    #[cfg_attr(
-        not(unix),
-        expect(
-            clippy::unnecessary_wraps,
-            reason = "only Linux and macOS can fail to start"
-        )
-    )]
     pub(crate) fn start(
         helpers: Option<PathBuf>,
         folders: Option<Vec<PathBuf>>,
         window_cap: Option<Duration>,
         paths: &Paths,
     ) -> Result<Self, PathsError> {
-        #[cfg(unix)]
         if let Some(helpers) = helpers {
             let settings = PluginSettings::load(paths)?;
             #[cfg(target_os = "linux")]
@@ -97,9 +84,7 @@ impl PluginSide {
                 learned: HashSet::new(),
             });
         }
-        let _ = (helpers, folders, window_cap, paths);
         Ok(Self {
-            #[cfg(unix)]
             supervisor: None,
             settings: None,
             #[cfg(test)]
@@ -115,7 +100,6 @@ impl PluginSide {
     #[cfg(test)]
     pub(crate) fn fake(settings: PluginSettings) -> Self {
         Self {
-            #[cfg(unix)]
             supervisor: None,
             settings: Some(settings),
             fake: Some(lambda_engine::rack::fake::FakeRacks::new()),
@@ -317,7 +301,6 @@ impl PluginSide {
                 editors: None,
             });
         }
-        #[cfg(unix)]
         if let Some(supervisor) = &self.supervisor {
             let handle = supervisor.handle();
             // The window stream shows a plug-in's editor in the clients: on
@@ -344,19 +327,14 @@ impl PluginSide {
         now: std::time::Instant,
         out: &mut Vec<lambda_engine::control::Outgoing>,
     ) {
-        #[cfg(unix)]
         if let Some(supervisor) = &self.supervisor {
             (supervisor.handle()).follow(|| control.recompile_racks(now, out).is_ok());
         }
-        #[cfg(not(unix))]
-        let _ = (control, now, out);
     }
 
     /// Why plug-ins do not run, for the host report, or `None`: they run,
     /// or the host runs no plug-in supervisor.
-    #[cfg_attr(not(unix), expect(clippy::unused_self, reason = "no plug-ins"))]
     pub(crate) fn unavailable(&self) -> Option<String> {
-        #[cfg(unix)]
         if let Some(supervisor) = &self.supervisor {
             return supervisor.handle().unavailable();
         }
@@ -419,12 +397,7 @@ impl PluginSide {
 
     /// Asks for a new plug-in scan. Returns the scan count at which it
     /// ended, or `None` when the host runs no plug-ins.
-    #[cfg_attr(
-        not(unix),
-        expect(clippy::unused_self, reason = "only Linux and macOS have a supervisor")
-    )]
     pub(crate) fn rescan(&self) -> Option<u64> {
-        #[cfg(unix)]
         if let Some(supervisor) = &self.supervisor {
             return Some(supervisor.handle().rescan());
         }
@@ -432,12 +405,7 @@ impl PluginSide {
     }
 
     /// The plug-in scans that ended. 0 when the host runs no plug-ins.
-    #[cfg_attr(
-        not(unix),
-        expect(clippy::unused_self, reason = "only Linux and macOS have a supervisor")
-    )]
     pub(crate) fn scans(&self) -> u64 {
-        #[cfg(unix)]
         if let Some(supervisor) = &self.supervisor {
             return supervisor.handle().scans();
         }
@@ -445,7 +413,6 @@ impl PluginSide {
     }
 
     /// The supervisor's handle, for its notes.
-    #[cfg(unix)]
     pub(crate) fn handle(&self) -> Option<crate::plugins::Plugins> {
         self.supervisor
             .as_ref()
@@ -453,15 +420,9 @@ impl PluginSide {
     }
 
     /// The control loop's side of the streamed editor.
-    #[cfg_attr(
-        not(unix),
-        expect(clippy::unused_self, reason = "no plug-ins, so no streamed editor")
-    )]
     pub(crate) fn editors(&self) -> Editors {
-        #[cfg(unix)]
         let plugins = self.handle();
         Editors {
-            #[cfg(unix)]
             stream: (plugins.as_ref()).and_then(|plugins| plugins.stream().cloned()),
             #[cfg(target_os = "linux")]
             screen: (plugins.as_ref()).and_then(|plugins| plugins.vm_screen().cloned()),
@@ -477,7 +438,6 @@ impl PluginSide {
 /// has a relay of its own, on a host with a VM.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Editors {
-    #[cfg(unix)]
     stream: Option<crate::plugins::StreamHandle>,
     #[cfg(target_os = "linux")]
     screen: Option<crate::plugins::ScreenHandle>,
@@ -487,26 +447,16 @@ impl Editors {
     /// Takes a `Picture`, `StopPicture` or `Input` request of `client`.
     /// Returns the answer to send now, or `None` when it comes from
     /// [`Editors::take`].
-    #[cfg_attr(
-        not(unix),
-        expect(
-            clippy::unused_self,
-            clippy::unnecessary_wraps,
-            reason = "no plug-ins, so no streamed editor"
-        )
-    )]
     pub(crate) fn request(
         &self,
         client: ClientId,
         id: RequestId,
         request: PluginRequest,
     ) -> Option<Response> {
-        #[cfg(unix)]
         if let Some(stream) = &self.stream {
             stream.request(client, id, request);
             return None;
         }
-        let _ = (client, id, request);
         Some(Response::Failed(Failure::Unsupported))
     }
 
@@ -536,38 +486,21 @@ impl Editors {
     }
 
     /// `client` opened the editor of `fx`: it holds it now.
-    #[cfg_attr(
-        not(unix),
-        expect(clippy::unused_self, reason = "no plug-ins, so no streamed editor")
-    )]
     pub(crate) fn hold(&self, client: ClientId, fx: FxId) {
-        #[cfg(unix)]
         if let Some(stream) = &self.stream {
             stream.hold(client, fx);
         }
-        let _ = (client, fx);
     }
 
     /// The editor of `fx` closed: nobody holds it.
-    #[cfg_attr(
-        not(unix),
-        expect(clippy::unused_self, reason = "no plug-ins, so no streamed editor")
-    )]
     pub(crate) fn release(&self, fx: FxId) {
-        #[cfg(unix)]
         if let Some(stream) = &self.stream {
             stream.release(fx);
         }
-        let _ = fx;
     }
 
     /// `client` went.
-    #[cfg_attr(
-        not(unix),
-        expect(clippy::unused_self, reason = "no plug-ins, so no streamed editor")
-    )]
     pub(crate) fn detached(&self, client: ClientId) {
-        #[cfg(unix)]
         if let Some(stream) = &self.stream {
             stream.detached(client);
         }
@@ -575,18 +508,11 @@ impl Editors {
         if let Some(screen) = &self.screen {
             screen.detached(client);
         }
-        let _ = client;
     }
 
     /// The answers that are ready: the client, its request and the answer.
-    #[cfg_attr(
-        not(unix),
-        expect(clippy::unused_self, reason = "no plug-ins, so no streamed editor")
-    )]
     pub(crate) fn take(&self) -> Vec<(ClientId, RequestId, Response)> {
-        #[cfg_attr(not(unix), expect(unused_mut, reason = "no relay"))]
         let mut answers = Vec::new();
-        #[cfg(unix)]
         answers.extend(
             self.stream
                 .iter()

@@ -134,7 +134,6 @@ use super::lane::LaneShared;
 use super::live::{self, Feedback};
 use super::runtime::{Pass, Table, VmView};
 use super::state;
-#[cfg(unix)]
 use super::stream::Owner;
 #[cfg(target_os = "linux")]
 use super::vm::{VmConfig, VmHost};
@@ -299,11 +298,9 @@ pub(super) struct Shared {
     /// take.
     pub(super) states: Vec<(FxId, Vec<u8>)>,
     /// The worker and slot of each running instance, for the window stream.
-    #[cfg(unix)]
     pub(super) owners: Vec<Owner>,
     /// The instances whose open editor the window stream cannot picture:
     /// the supervisor shows each on the engine's screen.
-    #[cfg(unix)]
     pub(super) unpictured: Vec<FxId>,
 }
 
@@ -320,9 +317,7 @@ impl Default for Shared {
             edits: BTreeMap::new(),
             taken: BTreeMap::new(),
             states: Vec::new(),
-            #[cfg(unix)]
             owners: Vec::new(),
-            #[cfg(unix)]
             unpictured: Vec::new(),
             vm: VmView::default(),
             recompile: false,
@@ -681,7 +676,6 @@ pub(super) struct Supervisor {
     #[cfg(target_os = "linux")]
     vm_waiting: bool,
     /// True when a worker started or stopped, so the owners change.
-    #[cfg(unix)]
     owners_changed: bool,
     /// The workers keep their editor windows off the desktop and stream
     /// them (macOS).
@@ -784,7 +778,6 @@ impl Supervisor {
             vm,
             #[cfg(target_os = "linux")]
             vm_waiting: false,
-            #[cfg(unix)]
             owners_changed: false,
             #[cfg(target_os = "macos")]
             hidden_editors,
@@ -937,10 +930,7 @@ impl Supervisor {
                     }
                     drop(shared);
                     self.stop_rack(rack);
-                    #[cfg(unix)]
-                    {
-                        self.owners_changed = true;
-                    }
+                    self.owners_changed = true;
                 }
             }
             Command::Value(fx, param, value) => self.set_value(fx, param, value),
@@ -1031,9 +1021,7 @@ impl Supervisor {
         self.retire(now);
         // An editor that the stream cannot picture shows on the engine's
         // screen, as without a stream.
-        #[cfg(unix)]
         let unpictured = std::mem::take(&mut lock(&self.shared).unpictured);
-        #[cfg(unix)]
         for fx in unpictured {
             let shared = Arc::clone(&self.shared);
             if let Some((rack, _, _)) = self.find(fx)
@@ -1064,7 +1052,6 @@ impl Supervisor {
             read_metadata(&self.shared, rack, deadline);
         }
         self.racks = racks;
-        #[cfg(unix)]
         if std::mem::take(&mut self.owners_changed) {
             lock(&self.shared).owners = owners(&self.racks);
         }
@@ -1611,10 +1598,7 @@ impl Supervisor {
         rack.shared.installed.fetch_add(1, Ordering::AcqRel);
         refresh(&mut rack.plugins);
         publish(&self.shared, &rack.plugins);
-        #[cfg(unix)]
-        {
-            self.owners_changed = true;
-        }
+        self.owners_changed = true;
     }
 
     /// Stops the workers of `segments`: it closes their control pipes, and
@@ -1692,10 +1676,7 @@ impl Supervisor {
         rack.recovery.publish_replacement(replacement, generation);
         refresh(&mut rack.plugins[slots]);
         publish(&self.shared, &rack.plugins);
-        #[cfg(unix)]
-        {
-            self.owners_changed = true;
-        }
+        self.owners_changed = true;
         Ok(())
     }
 
@@ -1731,10 +1712,7 @@ impl Supervisor {
         let slots = segment.slots.clone();
         refresh(&mut rack.plugins[slots]);
         publish(&self.shared, &rack.plugins);
-        #[cfg(unix)]
-        {
-            self.owners_changed = true;
-        }
+        self.owners_changed = true;
         let segment = &mut rack.segments[index];
         let (name, start) = (segment.bank_name(), segment.slots.start);
         let upstream = &mut rack.segments[index - 1];
@@ -2690,7 +2668,6 @@ fn next_editor_request(
 
 /// The worker and slot of each instance of `racks` that runs on this host,
 /// for the window stream.
-#[cfg(unix)]
 fn owners(racks: &[Rack]) -> Vec<Owner> {
     let mut owners = Vec::new();
     // A VM worker's process ID is the guest's, and its windows are on the VM screen.

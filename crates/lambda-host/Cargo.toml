@@ -47,18 +47,6 @@ sha2 = "0.11.0"
 # The player: sample-rate conversion on its reader thread, and FLAC files.
 rubato = { version = "5.0.1", default-features = false }
 claxon = "0.4.3"
-
-[target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1.1", features = ["thread"] }
-# Windows plug-ins under Wine (Linux only).
-sp-wine.workspace = true
-# The parts of an installer for the VM's agent, whose protocol is text lines.
-base64 = "0.22"
-# The Windows plug-in VM (Linux only): the port server's peer and the guest agent's protocol.
-sp-ivshmem.workspace = true
-sp-vm-agent.workspace = true
-
-[target.'cfg(unix)'.dependencies]
 # geteuid for the local socket's peer check, and non-blocking opens for driver packages.
 rustix = { version = "1.1", features = ["fs", "process"] }
 # The plug-in supervisor (Linux and macOS).
@@ -73,6 +61,16 @@ miniz_oxide.workspace = true
 # The JSON report of the plug-in check.
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1", features = ["thread"] }
+# Windows plug-ins under Wine (Linux only).
+sp-wine.workspace = true
+# The parts of an installer for the VM's agent, whose protocol is text lines.
+base64 = "0.22"
+# The Windows plug-in VM (Linux only): the port server's peer and the guest agent's protocol.
+sp-ivshmem.workspace = true
+sp-vm-agent.workspace = true
 
 [dev-dependencies]
 assert_no_alloc = "1.1.2"

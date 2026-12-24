@@ -220,6 +220,8 @@ fn assert_hello(link: &RemoteLink, engine: EngineId) -> Access {
 /// The pin is the actual certificate digest; raw credentials remain only on the client.
 #[test]
 fn first_pairing_saves_pin_and_only_hashed_server_tokens() {
+    use std::os::unix::fs::PermissionsExt;
+
     let fixture = Fixture::new();
     let link = fixture.pair();
     assert_eq!(
@@ -241,26 +243,22 @@ fn first_pairing_saves_pin_and_only_hashed_server_tokens() {
     assert_eq!(hashes.len(), 1);
     assert_eq!(hashes[0].len(), 32);
     assert_ne!(hashes[0].as_slice(), &credentials[1..33]);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            std::fs::metadata(fixture.credential_file())
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
-        assert_eq!(
-            std::fs::metadata(fixture.config.data_dir.join("tls/identity.der"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
-    }
+    assert_eq!(
+        std::fs::metadata(fixture.credential_file())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(
+        std::fs::metadata(fixture.config.data_dir.join("tls/identity.der"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
 }
 
 /// Reconnecting never requests another code and keeps its original certificate pin.

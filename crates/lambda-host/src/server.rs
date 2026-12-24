@@ -1,7 +1,6 @@
 //! TLS WebSocket control server. Pairing precedes the Lambda hello on `/pair`.
 //! See `docs/remote-control.md` for the wire format and trust rules.
 
-#[cfg(unix)]
 pub mod local;
 mod web;
 pub(crate) mod wire;
@@ -559,7 +558,6 @@ impl Server {
     ///
     /// # Errors
     /// Another engine listens there, or the socket could not be bound.
-    #[cfg(unix)]
     pub fn listen_local(&mut self) -> Result<(), ServerError> {
         let path = self.data_dir.join(local::SOCKET_NAME);
         let listener = local::bind(&path)?;

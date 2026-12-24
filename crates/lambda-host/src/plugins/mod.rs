@@ -33,11 +33,9 @@ mod catalog;
 pub mod check;
 mod lane;
 mod live;
-#[cfg(unix)]
 mod picture;
 mod runtime;
 mod state;
-#[cfg(unix)]
 mod stream;
 mod supervisor;
 #[cfg(target_os = "linux")]
@@ -66,7 +64,6 @@ use lambda_protocol::{Failure, VmRequest};
 use sp_shared_memory_os::{MonotonicClock, RackRecoverySignal, SharedMemoryRegion};
 
 pub use crate::plugin_settings::PluginSettings;
-#[cfg(unix)]
 pub use stream::{Answer, StreamHandle};
 pub use supervisor::{RESTART_LIMIT, RESTART_WINDOW, SupervisorConfig, helper_dir};
 
@@ -91,7 +88,6 @@ pub struct PluginHost {
     thread: Option<JoinHandle<()>>,
     /// The window stream's relay and its source, which
     /// [`PluginHost::drop`] stops first.
-    #[cfg(unix)]
     stream: Option<stream::EditorStream>,
     /// The display of the plug-in windows, which outlives the workers.
     #[cfg(target_os = "linux")]
@@ -156,11 +152,9 @@ impl PluginHost {
                 lanes: Arc::default(),
                 window_cap,
                 helpers,
-                #[cfg(unix)]
                 stream: stream.as_ref().map(stream::EditorStream::handle),
             },
             thread: Some(thread),
-            #[cfg(unix)]
             stream,
             #[cfg(target_os = "linux")]
             _display: display,
@@ -177,7 +171,6 @@ impl PluginHost {
 
 impl Drop for PluginHost {
     fn drop(&mut self) {
-        #[cfg(unix)]
         drop(self.stream.take());
         let _ = self.handle.commands.send(Command::Stop);
         if let Some(thread) = self.thread.take() {
@@ -230,7 +223,6 @@ pub struct Plugins {
     /// [`SupervisorConfig::window_cap`].
     window_cap: Option<Duration>,
     /// The window stream's relay, when editors stream.
-    #[cfg(unix)]
     stream: Option<StreamHandle>,
 }
 
@@ -430,7 +422,6 @@ impl Plugins {
     }
 
     /// The window stream's relay, when the host streams editors.
-    #[cfg(unix)]
     pub fn stream(&self) -> Option<&StreamHandle> {
         self.stream.as_ref()
     }
@@ -803,7 +794,6 @@ mod tests {
             lanes: Arc::default(),
             window_cap: None,
             helpers: std::path::PathBuf::new(),
-            #[cfg(unix)]
             stream: None,
         };
         (plugins, supervisor)

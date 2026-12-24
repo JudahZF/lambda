@@ -682,6 +682,8 @@ pub enum PairError {
 /// The settings give no other engine, the caller is not the owner of the
 /// credential directory, or pairing failed.
 pub fn pair_peer(paths: &Paths, settings: &Settings, code: PairingCode) -> Result<(), PairError> {
+    use std::os::unix::fs::MetadataExt;
+
     let Role::Protected {
         peer: Some(peer), ..
     } = &settings.role
@@ -689,15 +691,11 @@ pub fn pair_peer(paths: &Paths, settings: &Settings, code: PairingCode) -> Resul
         return Err(PairError::NoPeer);
     };
     let store = paths.peer_client();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let owner = std::fs::metadata(store)
-            .map_err(|error| PairError::Io(store.to_owned(), error))?
-            .uid();
-        if owner != rustix::process::geteuid().as_raw() {
-            return Err(PairError::OtherUser(store.to_owned()));
-        }
+    let owner = std::fs::metadata(store)
+        .map_err(|error| PairError::Io(store.to_owned(), error))?
+        .uid();
+    if owner != rustix::process::geteuid().as_raw() {
+        return Err(PairError::OtherUser(store.to_owned()));
     }
     RemoteLink::connect(
         peer,

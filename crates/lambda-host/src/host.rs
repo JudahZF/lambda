@@ -375,7 +375,6 @@ pub struct Host {
     paths: Paths,
     settings: Settings,
     tunnel: Arc<Mutex<Option<Arc<Mutex<TunnelIo>>>>>,
-    #[cfg(unix)]
     plugins: Option<crate::plugins::Plugins>,
 }
 
@@ -452,14 +451,12 @@ impl Host {
             recorder: Recorder::start(paths.root())?,
             measure_again: false,
         };
-        #[cfg(unix)]
         let plugins = context.plugins.handle();
         let editors = context.plugins.editors();
         let clock = context.open_clock(&show);
         let session = Session::start(&mut context, show, clock, 0)?;
         let (hub, inbox) = Inbox::new();
         // The window stream's answers go out as soon as they are ready.
-        #[cfg(unix)]
         if let Some(stream) = (plugins.as_ref()).and_then(crate::plugins::Plugins::stream) {
             stream.wake_with(hub.waker());
         }
@@ -528,13 +525,11 @@ impl Host {
             paths,
             settings,
             tunnel,
-            #[cfg(unix)]
             plugins,
         })
     }
 
     /// The plug-in supervisor, if [`HostConfig::plugins`] started one.
-    #[cfg(unix)]
     pub fn plugins(&self) -> Option<&crate::plugins::Plugins> {
         self.plugins.as_ref()
     }

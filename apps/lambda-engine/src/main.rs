@@ -134,16 +134,12 @@ fn run(command: cli::Command) -> Result<()> {
                 rendered.frames, rendered.channels, rendered.latency
             );
         }
-        #[cfg(unix)]
         cli::Command::PluginsCheck(options) => plugins_check(&options)?,
-        #[cfg(not(unix))]
-        cli::Command::PluginsCheck(_) => return Err("plug-ins run on Linux and macOS only".into()),
     }
     Ok(())
 }
 
 /// `plugins check`: runs the check, prints the table and writes the report.
-#[cfg(unix)]
 fn plugins_check(options: &cli::PluginsCheck) -> Result<()> {
     use lambda_host::plugins::check::{self, CheckConfig};
 
@@ -238,23 +234,17 @@ fn save_plugin_settings(options: &cli::Serve) -> Result<PluginSettings> {
 
 /// Prints the plug-in supervisor's messages after the first `shown`.
 fn print_notes(host: &Host, shown: &mut usize) {
-    #[cfg(unix)]
     if let Some(plugins) = host.plugins() {
         for note in plugins.notes(*shown) {
             println!("Plug-ins: {note}.");
             *shown += 1;
         }
     }
-    #[cfg(not(unix))]
-    let _ = (host, shown);
 }
 
 /// Prints the qualification table, and the plug-in cores (Linux) or the
 /// worker cap (macOS).
 fn print_plugins(plugins: &PluginSettings) {
-    if !cfg!(unix) {
-        return;
-    }
     print!(
         "{}",
         TableText {
@@ -404,7 +394,6 @@ fn serve(options: cli::Serve) -> Result<()> {
     let host = Host::start(HostConfig {
         data: options.data,
         calibration: Calibration::IfMissing,
-        #[cfg(unix)]
         plugins: Some(lambda_host::plugins::helper_dir()),
         fake_preamps: options
             .fake_preamps

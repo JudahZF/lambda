@@ -7,8 +7,6 @@
 //! `LambdaTestFx.vst3` and `ZamComp.vst3`; on Linux also Xvfb and the window
 //! streamer for the editor). The checked folder holds links to those
 //! bundles and one broken bundle, so the scan visits nothing else.
-#![cfg(unix)]
-
 use std::path::PathBuf;
 use std::time::Duration;
 
