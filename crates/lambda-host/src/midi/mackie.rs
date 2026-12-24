@@ -1379,7 +1379,6 @@ mod tests {
     /// holds it, does not echo the hand after the release, and follows a
     /// change from elsewhere at once.
     #[test]
-    #[allow(clippy::float_cmp, reason = "the level is the taper of the data")]
     fn a_fader_sets_its_level_and_the_motor_follows_without_echo() {
         let mut show = show();
         let mut surface = surface(&[false], RecButton::Off);

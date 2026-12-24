@@ -15,7 +15,6 @@
 #![cfg(target_os = "linux")]
 
 // Not every shared helper is used here.
-#[allow(dead_code)]
 mod support;
 
 use std::ffi::OsString;

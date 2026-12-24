@@ -6,6 +6,8 @@
 //! workspace forbids the `unsafe` call that sets it. So each test runs its
 //! body in a child test process that gets the variable.
 
+#![allow(dead_code, reason = "each test binary uses a part of this module")]
+
 use std::collections::VecDeque;
 use std::env;
 use std::fs::{self, File};

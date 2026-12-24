@@ -6,7 +6,6 @@
 //! child process with a JACK server name that does not exist, so no test
 //! touches the user's audio server.
 
-#[allow(dead_code, reason = "this test starts no private jackd")]
 mod support;
 
 use std::net::Ipv4Addr;

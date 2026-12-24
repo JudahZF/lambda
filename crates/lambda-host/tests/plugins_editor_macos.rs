@@ -24,7 +24,6 @@
 //! The supervisor scans only a folder with a link to that one plug-in.
 #![cfg(target_os = "macos")]
 
-#[allow(dead_code, reason = "this test starts no private jackd")]
 mod support;
 
 use std::num::NonZeroU16;

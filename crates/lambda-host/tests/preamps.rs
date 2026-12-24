@@ -6,7 +6,6 @@
 
 #![allow(clippy::float_cmp, reason = "the fake device's values are exact")]
 
-#[allow(dead_code, reason = "this test starts no private jackd")]
 mod support;
 
 use std::net::{Ipv4Addr, SocketAddr};

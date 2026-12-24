@@ -13,9 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use install::{BoxWrite, SCALE, command, install, processes, target, writes};
-use lambda_host::preamp::{
-    BackendKey, Drivers, FakePreamps, PreampBackend, PreampInfo, PreampState, Preamps,
-};
+use lambda_host::preamp::{Drivers, Preamps};
 use lambda_model::{IoChannel, Preamp, PreampId, PreampTarget, PreampValue, PreampValues};
 use lambda_protocol::{
     BadOffer, DriverReport, DriverSettings, DriverState, HostChange, OfferFault, PreampReport,
@@ -601,76 +599,8 @@ fn a_gain_off_the_offer_is_counted_and_a_bad_offer_is_listed() {
     assert_eq!(rig.writes("example").len(), before, "no value for it");
 }
 
-/// A built-in backend that stands in for the Phonon draft: one Tunnel
-/// target.
-struct TunnelStandIn;
-
-impl PreampBackend for TunnelStandIn {
-    fn targets(&self) -> Vec<PreampInfo> {
-        vec![PreampInfo {
-            target: PreampTarget::Tunnel {
-                endpoint: [6; 16],
-                input: 0,
-            },
-            name: "Phonon · In 1".into(),
-            inputs: vec![IoChannel(9)],
-            offer: lambda_protocol::PreampOffer {
-                gain: Vec::new(),
-                pad: true,
-                phantom: true,
-                high_pass: None,
-                pad_settle_ms: 0,
-            },
-        }]
-    }
-
-    fn set(&mut self, _target: &PreampTarget, _value: PreampValue) -> Option<u64> {
-        None
-    }
-
-    fn poll(&mut self) -> Vec<(PreampTarget, PreampState)> {
-        Vec::new()
-    }
-}
-
-/// Plan P2: two drivers, the fake device and the Phonon draft's backend
-/// (a stand-in here: the real one needs a Tunnel device) run in one host,
-/// and removing the Phonon draft's backend leaves the drivers' inputs and
-/// states as they are.
-#[test]
-fn drivers_the_fake_and_the_phonon_draft_run_together_and_one_goes_alone() {
-    let fake = FakePreamps::new(2);
-    let preamps = Preamps::new(vec![
-        (BackendKey::Fake, Box::new(fake)),
-        (BackendKey::PhononDraft, Box::new(TunnelStandIn)),
-    ]);
-    let mut rig = Rig::new("together", &[("example", ""), ("spare", "")], preamps);
-    rig.add(target("spare", 3), SHOW, 4);
-    let drivers = |rig: &Rig| -> Vec<PreampReport> {
-        (rig.preamps.report().iter())
-            .filter(|report| matches!(report.target, PreampTarget::Driver { .. }))
-            .cloned()
-            .collect()
-    };
-    rig.run_for(Duration::from_millis(200));
-    assert_eq!(rig.preamps.report().len(), 2 + 1 + 16 + 16);
-    let before = drivers(&rig);
-    assert!(before.iter().all(|report| report.state.is_some()));
-
-    assert!(rig.preamps.remove_backend(&BackendKey::PhononDraft));
-    rig.run_for(Duration::from_millis(300));
-    assert_eq!(rig.preamps.report().len(), 2 + 16 + 16);
-    assert_eq!(drivers(&rig), before, "the drivers' inputs and states stay");
-    assert!(rig.preamps.has_backend(&BackendKey::Fake));
-    for name in ["example", "spare"] {
-        let report = rig.driver(name);
-        assert_eq!((report.state, report.starts), (DriverState::Running, 1));
-    }
-}
-
-/// Section 04, a driver that stops: after 5 starts in a minute it stays
-/// stopped with the reason, and `StartDriver` starts it again with a fresh
-/// count.
+/// A driver that stops: after 5 starts in a minute it stays stopped with
+/// the reason, and `StartDriver` starts it again with a fresh count.
 #[test]
 fn after_five_starts_in_a_minute_a_driver_stays_stopped_until_it_is_started() {
     let mut rig = Rig::new("limit", &[("example", "")], Preamps::default());

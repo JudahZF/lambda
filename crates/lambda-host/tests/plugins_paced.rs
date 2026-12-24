@@ -19,7 +19,6 @@
 //! bundles. On Linux the workers are not pinned to plug-in cores.
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
-#[allow(dead_code, reason = "this test starts no private jackd")]
 mod support;
 
 use std::num::NonZeroU16;

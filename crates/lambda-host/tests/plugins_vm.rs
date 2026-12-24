@@ -9,7 +9,6 @@
 //! it ran there.
 #![cfg(target_os = "linux")]
 
-#[allow(dead_code)]
 mod support;
 
 use std::ffi::OsString;

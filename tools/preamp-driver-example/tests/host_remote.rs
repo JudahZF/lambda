@@ -5,11 +5,8 @@
 //! a child process with a JACK server name that does not exist, so no test
 //! touches the user's audio server.
 
-#![allow(clippy::float_cmp, reason = "the box's gains are whole dB")]
-
 #[allow(dead_code, reason = "this test needs no control line")]
 mod install;
-#[allow(dead_code, reason = "this test starts no private jackd")]
 #[path = "../../../crates/lambda-host/tests/support/mod.rs"]
 mod support;
 

@@ -2201,10 +2201,6 @@ impl Supervisor {
         });
     }
 
-    #[allow(
-        clippy::type_complexity,
-        reason = "a lane, its port and the supervisor's handles to its banks"
-    )]
     fn open_vm_lane(
         &mut self,
         id: RackId,
