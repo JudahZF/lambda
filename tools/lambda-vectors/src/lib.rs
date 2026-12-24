@@ -21,7 +21,6 @@ use data::Bundle;
 pub struct RenderedFile {
     /// The file name within the vector directory.
     pub name: String,
-    /// The exact file contents.
     pub bytes: Vec<u8>,
 }
 
@@ -40,15 +39,11 @@ pub enum Error {
     /// A case cannot be represented by a 32-bit frame count.
     #[error("vector has too many frames")]
     TooManyFrames,
-    /// A CBOR record could not be encoded.
     #[error("CBOR encoding failed: {0}")]
     Encoding(String),
-    /// A file operation failed.
     #[error("{path}: {source}")]
     Io {
-        /// The file or directory involved.
         path: PathBuf,
-        /// The operating system error.
         #[source]
         source: std::io::Error,
     },
@@ -59,9 +54,6 @@ pub enum Error {
 
 /// Renders every kind, the base operations, the signal generator, the bus
 /// formats, the automixer and the preamp model without writing to disk.
-///
-/// # Errors
-/// Returns an error if a built-in case or its encoding is invalid.
 pub fn render() -> Result<Vec<RenderedFile>, Error> {
     let mut bundles = vec![base::render()?, base::render_channel_delay()?];
     for kind in lambda_dsp::FxKind::KERNELS {
@@ -71,14 +63,10 @@ pub fn render() -> Result<Vec<RenderedFile>, Error> {
     bundles.push(surround::render()?);
     bundles.push(automix::render()?);
     bundles.push(preamp_model::render()?);
-    let mut files = Vec::with_capacity(bundles.len() + 1);
+    let mut files = Vec::with_capacity(bundles.len());
     for (name, mut bundle) in bundles {
         files.push(encode(&name, &mut bundle)?);
     }
-    files.push(RenderedFile {
-        name: "README.md".to_owned(),
-        bytes: include_bytes!("../vector-format.md").to_vec(),
-    });
     Ok(files)
 }
 
@@ -92,9 +80,6 @@ fn encode(name: &str, bundle: &mut Bundle) -> Result<RenderedFile, Error> {
 }
 
 /// Writes the current reference files to `directory`. Leaves unrelated files alone.
-///
-/// # Errors
-/// Returns a render error or the first file error.
 pub fn generate(directory: &Path) -> Result<Vec<RenderedFile>, Error> {
     let files = render()?;
     fs::create_dir_all(directory).map_err(|source| Error::Io {
@@ -108,10 +93,8 @@ pub fn generate(directory: &Path) -> Result<Vec<RenderedFile>, Error> {
     Ok(files)
 }
 
-/// Regenerates in memory and checks every byte, including the format document.
-///
-/// # Errors
-/// Returns an error for a missing, changed or unexpected CBOR file. Does not write.
+/// Regenerates in memory and checks every byte. A missing, changed or
+/// unexpected CBOR file is an error. Does not write.
 pub fn check(directory: &Path) -> Result<(), Error> {
     let files = render()?;
     for file in &files {
@@ -206,11 +189,7 @@ mod tests {
 
     #[test]
     fn reference_traces_satisfy_declared_measurements() {
-        for file in render().expect("render files").into_iter().filter(|file| {
-            Path::new(&file.name)
-                .extension()
-                .is_some_and(|extension| extension == "cbor")
-        }) {
+        for file in render().expect("render files") {
             let bundle: Bundle = minicbor::decode(&file.bytes).expect("decode reference bundle");
             for case in &bundle.cases {
                 // The generator has no input; its checks are sample checks.
@@ -355,7 +334,7 @@ mod tests {
 
     /// The committed bytes come from `x86_64` Linux. Kernels call the
     /// platform maths library, so other platforms differ in the last bits
-    /// (`vector-format.md`).
+    /// (`spec/vectors/README.md`).
     #[test]
     #[cfg_attr(
         not(all(target_os = "linux", target_arch = "x86_64")),
@@ -390,7 +369,7 @@ mod tests {
         let first = render().expect("first render");
         let second = render().expect("second render");
         assert_eq!(first, second);
-        assert_eq!(first.len(), lambda_dsp::FxKind::KERNELS.len() + 7);
+        assert_eq!(first.len(), lambda_dsp::FxKind::KERNELS.len() + 6);
         let size: usize = first.iter().map(|file| file.bytes.len()).sum();
         // About 300 kB per kind keeps the set reviewable.
         assert!(size <= 12_000_000, "reference set is {size} bytes");
@@ -415,11 +394,7 @@ mod tests {
                 .map(|sample| sample.to_bits())
                 .collect::<Vec<_>>()
         );
-        for file in render().expect("render files").into_iter().filter(|file| {
-            Path::new(&file.name)
-                .extension()
-                .is_some_and(|extension| extension == "cbor")
-        }) {
+        for file in render().expect("render files") {
             let mut decoder = minicbor::Decoder::new(&file.bytes);
             let bundle: Bundle = decoder.decode().expect("decode complete CBOR map");
             assert_eq!(decoder.position(), file.bytes.len());

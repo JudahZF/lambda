@@ -57,7 +57,6 @@ pub(super) fn points(kind: FxKind) -> Vec<(&'static str, Vec<(u16, f32)>)> {
     points
 }
 
-/// The checks for a case at `changes`.
 pub(super) fn checks(_kind: FxKind, _changes: &[(u16, f32)]) -> Vec<Check> {
     vec![
         Check::SampleError {
