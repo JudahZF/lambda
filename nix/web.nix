@@ -4,26 +4,34 @@
   lib,
   stdenvNoCC,
   nodejs_22,
-  pnpm,
+  # The version that `packageManager` in web/package.json pins: another one tries to download it,
+  # and the sandbox has no network.
+  pnpm_11,
+  fetchPnpmDeps,
+  pnpmConfigHook,
 }:
 let
   manifest = lib.importTOML ../Cargo.toml;
 in
-stdenvNoCC.mkDerivation {
+stdenvNoCC.mkDerivation (finalAttrs: {
   pname = "lambda-web";
   inherit (manifest.workspace.package) version;
   src = ../web;
   nativeBuildInputs = [
     nodejs_22
-    pnpm
+    pnpm_11
+    pnpmConfigHook
   ];
+  # Update the hash when web/pnpm-lock.yaml changes.
+  pnpmDeps = fetchPnpmDeps {
+    inherit (finalAttrs) pname version src;
+    pnpm = pnpm_11;
+    fetcherVersion = 4;
+    hash = "sha256-mjHiktAqvpOh+l5junJ69erXwBqi5az1rD6WZfmF82g=";
+  };
   buildPhase = ''
     runHook preBuild
-    if [ -d dist ] && [ -f dist/index.html ]; then
-      echo "Using prebuilt web/dist bundle"
-    else
-      pnpm build
-    fi
+    pnpm build
     runHook postBuild
   '';
   installPhase = ''
@@ -32,4 +40,4 @@ stdenvNoCC.mkDerivation {
     cp -r dist/. $out/
     runHook postInstall
   '';
-}
+})
