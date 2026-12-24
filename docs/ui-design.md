@@ -964,7 +964,7 @@ layer: 12 layer columns, Main and Cue fit a 1920 px window at 100 %, a
 - On a main bus that the show meters (§5a, Loudness), one line with the
   short-term loudness (`S -23.4`, LUFS, in mono) and, for a stereo bus, a
   correlation bar from -1 to +1 (the warn colour under 0).
-- The processing block, 104 px high on every column (decision 5). On top,
+- The processing block, 104 px high on every column. On top,
   the EQ picture, 48 px: the response curve of the strip's EQ, as in the
   EQ view, over a 0 dB line, with the FX's name at the top left. The EQ is the
   first EQ or graphic EQ that is not a high and low pass filter, else the
@@ -2810,7 +2810,7 @@ read-only; "Change in the Patch matrix" opens the matrix.
 
 ## 6b. Scenes
 
-Scene recall stays on this screen (decision 7).
+Scene recall stays on this screen.
 
 Layout. A column at the left (320 px) with the transport and the list,
 and at the right the tabs of the selected scene (Scene, Scope, Tools,
