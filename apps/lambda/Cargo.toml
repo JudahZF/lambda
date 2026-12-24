@@ -14,8 +14,6 @@ lambda-client.workspace = true
 lambda-host.workspace = true
 lambda-model.workspace = true
 lambda-protocol.workspace = true
-pollster = "0.4"
-rfd = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "3.0.0-alpha.6", features = ["gtk4"] }
