@@ -1,29 +1,10 @@
 # Lambda UI design
 
-Status: implemented 6 November 2026; mix mode (§4.1), the verbs (§3.1),
-names, the layer drag and the effect views (§5.1) 9 November 2026; the
-Meters screen, the clip latch and the cue and output meters (§5a), DCA and
-mute groups (§4.2), the cue monitor controls (§4), the preset library
-(§5.2), Go, Undo recall, scene notes and the scene lock (§6b), and soft
-keys, the keyboard map, typed values (§3.2, §3.3) and the DCA spill (§4.3)
-10 November 2026; the selection of many strips (§3.4) and the routing
-overview (§6a) 10 November 2026; the insert menu, the IN button and the
-drag of an FX (§5.3) 10 November 2026; the mixer bank (§4: the column
-head, the source row, the processing block, the Solo key) and the scene
-block of the soft key bar (§3.2) 30 November 2026; settings safety (§2.2:
-two steps, result lines, reasons on a press), the Setup rail, sub-tabs
-and cards (§6) and the Screen panel (§3) 30 November 2026; text and
-number entry on glass (§3.3: the number pad, number fields, the PIN pad,
-the on-screen keyboard) and the guard's Cancel and time (§2.2) 30
-November 2026. It
-replaces the Quanta Bench style (one monospace face, hairline columns,
-inverted selection). The style is
-Superposition's (`../superposition/docs/ui-design.md`), after T3 Code's
-dark theme. The layout of the strip page follows the processing view of a
-console such as the A&H Avantis.
-
-The code is in `crates/lambda-ui/src/`: `theme/` (tokens, fonts, painted
-primitives), `app.rs` (top bar, banners, name bar), and `screens/`.
+The operator UI of Lambda. The React client in `web/` implements it; its
+comments cite the section numbers here. The style is Superposition's
+(`../superposition/docs/ui-design.md`), after T3 Code's dark theme. The
+layout of the strip page follows the processing view of a console such as
+the A&H Avantis.
 
 ## 1. Decisions
 
@@ -56,8 +37,7 @@ primitives), `app.rs` (top bar, banners, name bar), and `screens/`.
 
 ## 2. Tokens
 
-`theme/mod.rs` is the only source of colours, sizes, radii and fonts. Its
-test checks that every text pairing that the UI draws meets WCAG AA. Dim
+Every text pairing that the UI draws meets WCAG AA. Dim
 text is not drawn on the hover fill or the grey chip fill, where it fails.
 
 Radii: 4 px chips and tracks, 6 px controls and slots, 8 px name tiles and
@@ -94,22 +74,19 @@ sizes, the sizes above. There is no mouse density and no touch mode. On a
 15.6-inch 1920 × 1080 screen one pixel is 0.18 mm, so at 100 % a button
 is 9.4 mm high and a capital of body text is 2.1 mm. The smallest window
 that the UI supports is 1920 × 1080 layout pixels. This UI has no phone
-layout: a phone UI is a separate product. A window under 1920 × 1080
-gets the same layouts; the rules below for narrower windows (from
-1024 px) stay as they are, and nobody tunes or checks them.
+layout: a phone UI is a separate product. Below 1920 × 1080 layout pixels
+the layout is unsupported.
 
 - Every control that acts during a show is at least 48 × 48 px
   (`TARGET`). A control drawn smaller (a chip that a click opens, a typed
   reading, the preamp gain reading, an IN button) takes the pointer in at
-  least 48 × 48 px around its centre (`theme::hit`); a control that lays
-  out smaller grows to it (`theme::least`). `tests/touch.rs` walks every
-  screen and popover of a show and checks this.
+  least 48 × 48 px around its centre; a control that lays
+  out smaller grows to it.
 - A mixer column folds its insert slots to one summary row (§4), and the
   mixer pages its columns when they do not fit at 108 px (§4).
 - **The fader has the largest share of a column**: every fader that the
   mixer shows (strips, Main, Cue, the sends of a mix, a DCA spill, the
-  personal mix) has at least 40 % of its column's height
-  (`strip::FADER_SHARE`). Its room comes from the controls over it: PFL
+  personal mix) has at least 40 % of its column's height. Its room comes from the controls over it: PFL
   and AFL share one row; a column has no Mix button (the name tile's Mix
   chip is the one way into a mix); in a mix a column folds its input
   meter and its insert summary, and a send's Remove, LCR share and
@@ -122,11 +99,11 @@ gets the same layouts; the rules below for narrower windows (from
 - A popover stays 12 px inside the window, and above the soft key bar
   and the name bar while that leaves it 480 px; it is as tall as that
   room lets it be, and its contents scroll when they are taller, from
-  the frame after the one that found them too tall (`widgets::popover`).
+  the frame after the one that found them too tall.
   A list in a popover takes a share of that room
-  (`widgets::popover_room`: the soft key editor's key list and target
+  (the soft key editor's key list and target
   lists); a list on a Setup page takes the free height of the page
-  (`widgets::free_height`: the MIDI targets of a new binding).
+  (the MIDI targets of a new binding).
   A long list in a popover (the Monitor popover's 40 solo-safe switches)
   is a sub-list that scrolls, with the important switches above it.
   While the on-screen keyboard shows (§3.3), a popover moves up above
@@ -163,18 +140,18 @@ gets the same layouts; the rules below for narrower windows (from
 - A banner is two lines high and its message wraps to two lines, so it
   is not cut.
 
-The display scale (`DisplayScale`, in the top bar's Screen panel, §3) is
+The display scale (in the top bar's Screen panel, §3) is
 the only size control: 85 %, 100 % (the default), 120 %, 150 % or
-200 %. It is the zoom of the egui context, so the text and every control
+200 %. The text and every control
 grow together, and the layout has the window's size divided by the scale.
 Every size in this document is in layout pixels. The Screen panel shows
 every step and takes only those that leave at least 1920 layout pixels
-of window width (`DisplayScale::fits`): on a 1920 px window 85 and
+of window width: on a 1920 px window 85 and
 100 %; 120, 150 and 200 % are faint, with the line "120 %, 150 % and
 200 % need a wider window."; on a 3840 px window every step. A scale that leaves less (a stored value of an older
 version, or a narrower window) falls back to 100 % with no error. After a change a prompt asks "Keep this size?"
 with Keep and Go back; with no answer in 10 s, or on Esc, it goes back to
-the scale before the change (`setup::scale_prompt`). On a 1920 × 1080
+the scale before the change. On a 1920 × 1080
 screen:
 
 | Scale | Layout | Buttons | Capital of body text | The mixer |
@@ -186,10 +163,7 @@ screen:
 200 % lays out as 1920 × 1080). The
 desktop app keeps the choice in `ui-display-scale` in its data directory,
 the web client in the browser's `localStorage`; a stored word of an
-older version, such as `120 %`, still loads. A stored touch mode of an
-older version (`ui-touch-mode`, `lambda-ui:touch-mode`) has no meaning and
-stays unread. egui's own zoom keys (Ctrl with +, - or 0) are off, so the
-scale of Setup is the one zoom of the UI. A streamed plug-in editor keeps
+older version, such as `120 %`, still loads. A streamed plug-in editor keeps
 whole screen pixels at every scale (§5, the plug-in card).
 
 ### 2.2 States and actions
@@ -201,7 +175,7 @@ States read from across a dark room, in words or shape and colour:
   (info), a lit pick. A lit `Text` toggle (A, B, On) fills grey.
 - **A strip that a mute group or solo in place mutes**, and not its own
   Mute, says so in its Mute button: `Muted · Toms`, or `Muted · SIP`, in
-  the warn tint with a warn border (`widgets::caused_at`), never the solid
+  the warn tint with a warn border, never the solid
   fill of its own Mute. Its name tile has the same words in a tinted chip
   (the group's name alone where the tile is narrow); its own Mute is a
   solid `Mute` chip, a solo a solid `PFL` or `AFL` chip. A tile flag shows
@@ -211,8 +185,7 @@ States read from across a dark room, in words or shape and colour:
 - **Safety states come first.** Solo in place, the generator, talkback
   (held or latched) and the virtual soundcheck each show their mark and
   their one action (Disarm, Turn off, Return to live) whole, first in
-  the top bar, before any other state or item gets room
-  (`signals::safety_row`). On one row they keep their full words and the
+  the top bar, before any other state or item gets room. On one row they keep their full words and the
   bar folds its other items first; on a narrow bar's second row they take
   short words (`SIP Cue B`, `Generator on`, `Soundcheck`) when the full
   ones do not fit, and when even those do not, one "N warnings" switch
@@ -220,8 +193,8 @@ States read from across a dark room, in words or shape and colour:
   shows its red dot and time in the first row; a recall fault and the
   show recovery are banners, whole width, with Details when the message
   does not fit; the lock covers the whole UI. Nothing of a safety state is
-  ever cut or off screen, from 1024 px up.
-- **One grammar for a switch** (`widgets::toggle`): off has a fill, a
+  ever cut or off screen.
+- **One grammar for a switch**: off has a fill, a
   visible border and full-strength text; on fills with its colour;
   disabled is faint text in a faint outline with no fill, its reason on
   hover and on a press (below), and a
@@ -229,12 +202,11 @@ States read from across a dark room, in words or shape and colour:
 - **A disabled control gives its reason on a press.** A finger has no
   hover. A press on a disabled shared control (an action, a button, a
   switch, a choice, a list row, a picker) shows its hover text as a line
-  of text beside it for 4 s (`widgets::Hint`, `widgets::reason_line`);
+  of text beside it for 4 s;
   `hint` is the hover text of every control, and `why` is a reason that
   only a disabled control gives. A mixer tile that shows a short state
   word (`Byp`, `N/A`) shows the long one in the same line on a press.
-- **One look for every exclusive choice** (`widgets::choice`,
-  `widgets::segmented`, `widgets::tabs`): parts side by side with every
+- **One look for every exclusive choice**: parts side by side with every
   word, the picked one filled with the accent: a send's tap `Pre | Post`
   (so it never reads like the Mute above it), a channel's `A | B`, ramp
   times, modes, formats, units and the tabs inside a screen. A white fill
@@ -242,29 +214,28 @@ States read from across a dark room, in words or shape and colour:
 - **Scales are signed**: the fader marks read `+10`, `0`, `-10`, `-20`,
   `-40`, `-60` and the meter marks `0`, `-6`, `-12`, `-20`, `-40`, so a
   fader mark never reads as the meter's dBFS beside it.
-- **A typed value is read as meant or not at all**
-  (`widgets::read_value`): a number with a unit of its scale (before a
+- **A typed value is read as meant or not at all**: a number with a unit of its scale (before a
   space or not), `2k`, `1k2` and `2 kHz` for hertz, a pan side before or
   after the number (`L30`, `30 L`); an unknown unit, a thousands comma
   (`1,500`), a side with a sign (`L-30`) or a second number shows "Cannot
   read". The number pad refuses a value outside the control's range,
   with the range in words (`300 is out of range: 0 to 254.`).
-- **Actions** (`widgets::action`) are small buttons, one look per kind on
-  every screen (`ActionKind::of`, from the label's first word): quiet
+- **Actions** are small buttons, one look per kind on
+  every screen (from the label's first word): quiet
   (a hairline border on the base fill), primary (Recall, Store, Record,
   Stop: the accent fill) and danger (Remove, Delete, Revoke, Forget: fault
   text and border; while it waits for its second click, the fault fill).
   The two-step confirmation keeps the look of the action it confirms.
-- **Every destructive action takes two steps** (`widgets::two_step`): an
+- **Every destructive action takes two steps**: an
   action whose label starts with a danger word, and Restart VM and Reset
   pairing. The first tap arms it and shows its confirm label (`Confirm
   remove`) with Cancel beside it, so a finger has a way out; the second
   tap acts. Cancel, Esc, another section of Setup, another armed action,
-  or 10 s with no second tap (`widgets::ARMED_TIME`) disarms it. It is
+  or 10 s with no second tap disarms it. It is
   one widget for every guard. Where the action stops the audio or takes
   something out of the show (Restart the engine, a rate change, Restart
   VM, Remove from show, Remove surface, Reset pairing), a line next to it
-  says what it does before the first tap (`widgets::guard_note`); while it
+  says what it does before the first tap; while it
   is armed the line reads "Tap again to confirm." first, in the fault
   colour. A label names no key: `Cancel`, not `Cancel  Esc`; Esc still
   works (below).
@@ -290,7 +261,7 @@ misses, underruns, a waiting transaction), then the engine pill (`PC ·
 Online`, `Connecting`, `Offline`), and at the right end "Screen", which
 opens the Screen panel.
 
-The Screen panel (`screens/screen.rs`) holds what belongs to this screen
+The Screen panel holds what belongs to this screen
 and not to the show: the display scale (§2.1) with its "Keep this
 size?" prompt; "Lock this screen" and "Set a PIN…" (the surface lock,
 §3.3; "Set a PIN…" opens the PIN pad of the next lock); and every
@@ -388,7 +359,7 @@ empty.
 ### 3.1 Copy, Paste and Reset
 
 As the verb keys of a console: a click on Copy, Paste or Reset in the top
-bar arms the verb (`View::verb`, UI state), and the next click on a target
+bar arms the verb (UI state), and the next click on a target
 does the verb in place of the target's usual action. The armed verb's
 button is lit, and the words beside it say what to click (`Paste EQ 4 from
 Vox insert 2: click insert positions`); with no verb armed they name the
@@ -407,10 +378,10 @@ The targets:
   header. That is every insert, and for a channel its trim, polarity,
   stereo mode and width (stereo to stereo only), alignment and pan. Not its
   name, colour, fader, mute, solo, sends or patch.
-- A strip's sends: its Mix button (column, tile chip, bus page), for Copy
+- A strip's sends: its Mix button (tile chip, bus page), for Copy
   and Paste. Every send, with level, pan, tap and on.
 
-The clipboard (`View::clipboard`) holds values, not the source's IDs, so it
+The clipboard holds values, not the source's IDs, so it
 works after the source is gone. It lasts for the session. Copy in the
 insert menu (§5.3) fills the same clipboard. An insert and a
 strip's processing are held as the model's preset types (`PresetFx`,
@@ -443,7 +414,7 @@ Each action shows one line as the notice: `Copied EQ 4 from Vox insert 2`,
 
 ### 3.2 Soft keys
 
-The code is in `screens/softkeys.rs`. The show keeps up to 24 soft keys
+The show keeps up to 24 soft keys
 (`Show::soft_keys`, architecture §6), so every UI on the engine has the
 same ones. A key has a label, an optional colour and one action:
 
@@ -468,7 +439,7 @@ same ones. A key has a label, an optional colour and one action:
 
 The soft key bar sits over the name bar on every screen, while the show
 has a key. It does not fold on a 1920 × 1080 window, at 100 % or 85 %.
-Under a window height of 900 px (`softkeys::FOLD_HEIGHT`) it folds: a "Soft keys" switch in the top bar
+Under a window height of 900 px it folds: a "Soft keys" switch in the top bar
 (in the screen menu when the bar has one row) shows or hides it, so the
 faders keep their travel. At its left, over the layer rail, "Soft keys…" opens the
 editor; the keys follow from the first column, in order, each at most a
@@ -487,7 +458,7 @@ holds the scene block, and the keys end before it:
 - ‹ and ›: the previous or the following scene becomes the next one (the
   Previous and Next requests); no recall.
 - Go, 112 px, filled in the success colour while it acts: the Scenes
-  screen's Go (`scenes::go`), with its rule (`scenes::can_go`): the link
+  screen's Go, with its rule: the link
   is up, the show has a next scene and no scene request waits. It needs
   no second click, as on Scenes. A Go soft key uses the same rule.
 
@@ -568,12 +539,12 @@ and the mixer's arrow keys do not act (§5.1).
 
 Space does nothing: a stray press must not change the show.
 
-In a browser (`apps/lambda-web`), the browser can keep some function keys
+In a browser, the browser can keep some function keys
 for itself: F5 reloads the page, F11 is full screen and F12 opens the
 developer tools, and Shift with them can do the same. Every soft key is on
 the bar, so the pointer reaches each one.
 
-**The number pad** (`theme::pad`) is the one way to type a number, for
+**The number pad** is the one way to type a number, for
 a finger, a mouse and a keyboard. A click or a tap on a fader's level (a
 strip, send, DCA or cue column), on a slider's reading, on the reading of
 the touch-and-slide fader of a knob or a value box (§5.1), or on a
@@ -610,7 +581,7 @@ double-click or two quick taps on a fader's track do nothing, so a strip
 at Off cannot jump to unity. A send that does not exist yet opens no
 pad.
 
-**Number fields** (`widgets::number`): every whole number of a form or a
+**Number fields**: every whole number of a form or a
 Setup page is "− value +": two step buttons 52 × 48 px and the value
 between them, one field with dividers. − and + step by the field's step
 (1 for counts, ports, channels, PTP priority and domain, the scene
@@ -624,7 +595,7 @@ step it, and Enter or a typed character opens the pad with that
 character. Enter on the pad of "Move cue to place" also moves the cue,
 as Enter in the old field did.
 
-**The on-screen keyboard** (`theme::keyboard`) is for a console with no
+**The on-screen keyboard** is for a console with no
 hardware keyboard. It is a panel docked at the foot of the window, over
 the soft key bar and the name bar, 12 px inside the window:
 
@@ -645,13 +616,10 @@ the soft key bar and the name bar, 12 px inside the window:
   accent tint and the letters show as capitals. "123" shows the digits
   and the signs that names and addresses need (`@ # % & ( ) - _ / . , :
   ; ' " + = ! ?`), and "ABC" goes back.
-- A key gives the field egui's own input events in the next frame (the
-  text, Backspace, the arrows, Enter), so every text field
-  (`widgets::text_field`, the one text field of the UI) takes them with
-  no code of its own; a press on the panel does not take the focus from
+- A key gives the field the same input events as a hardware keyboard (the
+  text, Backspace, the arrows, Enter); a press on the panel does not take the focus from
   the field.
-- The program around the app turns it on or off (`View::keyboard`, as
-  it sets the display scale): on in the desktop app, off in the web
+- The program around the app turns it on or off: on in the desktop app, off in the web
   client, because a browser on a touch device brings its own keyboard.
   The number pad and the PIN pad are always on.
 
@@ -665,16 +633,14 @@ range. A control with no travel (a very short window) does not move.
 
 **Many touches.** Each fader (a strip, a send in a mix, a DCA, a main
 bus, the cue level, the strip page's mix column) takes the touch that
-starts on it and follows that finger until it lifts (`touch_drag`), so
-several faders move at the same time. egui also turns the first touch
-into the pointer; a fader that holds a touch ignores the pointer, so a
-touch counts once. A mouse drag works as a finger does.
+starts on it and follows that finger until it lifts, so
+several faders move at the same time. A mouse drag works as a finger does.
 
 **Access and lock.** The UI follows this client's access
 (`docs/remote-control.md`, "Client access"). View only: every control is
 off, a "View only" banner shows, and a pointer that rests over the screen
 gets the reason. Mix: only the Mixer, Meters and Connect screens show, and
-the Mixer screen is the personal mix (`screens/personal.rs`), in mix mode
+the Mixer screen is the personal mix, in mix mode
 on one of the client's buses (§4.1): a column for each strip that can send
 to the bus, with the send's On, its pan (stereo or LCR bus) and its level
 on the fader, with the source's meter at the send's tap (pre-fader or
@@ -694,7 +660,7 @@ storage, or a file beside the host's settings). With groups, the first
 pages hold a fader for each group, paged as the sources are, at its
 loudest member's send level with the meter of its loudest member now,
 at that member's send tap. A
-move sets its members' sends in one request (`personal::group_move`),
+move sets its members' sends in one request,
 and the client keeps no level between moves. The group's level is the
 level of its loudest member that is above Off; a move by d dB moves every
 member that is above Off by d dB, each clamped to the range of a send; a
@@ -722,7 +688,7 @@ that the audio is not affected: no pointer, key or soft key reaches it,
 meters run on, and Unlock takes the PIN or, without one, two presses. It
 guards against a stray touch, not an attacker.
 
-**The PIN pad** (`pad::pin_pad`): a PIN is digits only, at most 8. The
+**The PIN pad**: a PIN is digits only, at most 8. The
 lock dialog and "Set a PIN…" in the Screen panel have the same pad: a
 row of dots (one circle for each digit of the PIN, filled for each digit
 in; never the digits), then 1 to 9, Backspace, 0 and the confirm key
@@ -731,8 +697,7 @@ types digits, Backspace and Enter (the confirm key) into it. A wrong PIN
 clears the dots and says "Wrong PIN. Try again." in the warn colour
 until the next digit; the screen stays locked. Set with no digits sets no
 PIN, so Unlock then takes two presses. As the PIN can only come from the
-pad, a screen with no keyboard is never locked out
-(`tests/entry.rs`).
+pad, a screen with no keyboard is never locked out.
 
 **Connect.** Two columns of cards, as on Setup: "Engine" (the engine
 that the session talks to, its state, this client's access and why a
@@ -746,10 +711,10 @@ Setup › Clients.
 
 ### 3.4 Selection of many strips
 
-`View::selected` is the primary strip: the strip page, the effect views,
+One strip is the primary strip: the strip page, the effect views,
 the keys and the routing view's "Why is it silent?" use it, as with one
 selection. Left and Right, the strip page's previous and next, and a click
-on the Meters screen select one strip alone. `View::extra` holds the other selected strips and groups.
+on the Meters screen select one strip alone.
 The selection is UI state for the session and is not shared; a gang that
 stays and that every client shares is a show object (§3.5).
 
@@ -886,27 +851,16 @@ pan, fader and Mute. With no mix, or a channel mix, it shows the first
 main bus. A strip shows once in the section: when two columns name it,
 the second one does not show.
 
-**Narrow windows** (`mixer::layout`; the name bar and the soft key bar
-use the same layout, so the tiles line up). A layer column is at least
-108 px wide (`mixer::MIN_COLUMN`). The breakpoints follow from the width:
-
-1. The layer's columns fit beside the whole main section: the layout
-   above (a 1600 px desktop, every layer size).
-2. Else the main section folds to its first and last columns (by
-   default the first main bus and the cue column); its other columns page
-   after the layer's columns (a 1024 px tablet).
-3. Else, when even that leaves room for fewer than two columns, nothing
-   is pinned: the layer's columns, the main buses and the cue column all
-   page. No window of 1024 px or more gets this step.
-
+**Paging.** The name bar and the soft key bar use the same layout as the
+columns, so the tiles line up. A layer column is at least 108 px wide.
 Columns that do not fit show page by page, as many on each page (16
 columns that fit 13 show as two pages of 8). At the foot of the layer rail,
 over Edit, `1–8 of 16` says which show, over the page buttons ‹ and ›
-(`View::page`, UI state; it stays when the layer changes). The page
+(UI state; it stays when the layer changes). The page
 follows the selection: each time the selected strip changes (a click on a
 tile, Left or Right, a surface's Select, a soft key), the page that holds
 its column shows, so the column that the fader and mute keys act on is in
-view (`mixer::follow_selection`). The operator can page away after. With nothing
+view. The operator can page away after.
 "+ Add…" at the rail's foot holds "+ Add
 bus", and "+ DCA" and "+ Mute group", which add one group each with the
 next free name (`DCA 1`, `Mute 1`); no column gives it height, so the
@@ -919,7 +873,7 @@ talkback act on it, and the rest of the column shows it. Then the solo
 state (`No solo`, `Solo · 2`, `No solo · SIP armed` in the warn tone,
 `SIP · 2` in the fault tone while solo in place mutes channels); "Solo key
 sends" over a choice of two, `PFL | AFL`, which sets what a strip's Solo
-key sends (`View::solo_key`, UI state of this client as the cue bus is,
+key sends (UI state of this client as the cue bus is,
 PFL at the start; not in the show, not in the protocol); Clear solo (one
 `ClearSolo` request); Dim; Talk; "Monitor…" (a popover with every
 other setting of the cue bus, in sections with a heading each, every
@@ -967,7 +921,7 @@ send from every channel, group and FX return that sends to no main bus,
 and "Patch outputs" patches it to the first free outputs. Both are on, and
 everything goes in one transaction. For an FX return, "Effect" offers None
 or each FX kind of the reverb and delay and the modulation and pitch
-families (`FxKind::family`) that the engine runs. Each has a mix
+families that the engine runs. Each has a mix
 parameter (`mix_percent` in the catalogue). With an effect, the one transaction adds
 the bus, named after the effect (`Reverb`, then `Reverb 2`), the effect in
 its first insert at 100 % mix, and the send to each main bus. Then the new
@@ -978,7 +932,7 @@ mono or stereo main through the fold; any main from a mono or stereo bus),
 and "Send strips to it" leaves out a group or FX return of another surround
 format. A dim line in the form names the buses left out, before Add. The
 source picker, Paste sends and a ganged send move offer no such send
-either (`edits::can_send`).
+either.
 
 A strip that a DCA, a mute group or solo in place mutes says so in its
 Mute key, in the warn tint (`Muted · Band`, or `Band` where the long words
@@ -1011,9 +965,8 @@ layer: 12 layer columns, Main and Cue fit a 1920 px window at 100 %, a
   short-term loudness (`S -23.4`, LUFS, in mono) and, for a stereo bus, a
   correlation bar from -1 to +1 (the warn colour under 0).
 - The processing block, 104 px high on every column (decision 5). On top,
-  the EQ picture, 48 px: the response curve of the strip's EQ, drawn with
-  the curve code of the EQ view (`fx::small`, the `lambda_dsp` response)
-  over a 0 dB line, with the FX's name at the top left. The EQ is the
+  the EQ picture, 48 px: the response curve of the strip's EQ, as in the
+  EQ view, over a 0 dB line, with the FX's name at the top left. The EQ is the
   first EQ or graphic EQ that is not a high and low pass filter, else the
   first filter. A tap opens the strip page on it: one tap from the mixer to
   the EQ. With no EQ the place shows a dashed "+ FX" that opens the FX
@@ -1064,10 +1017,7 @@ layer: 12 layer columns, Main and Cue fit a 1920 px window at 100 %, a
 Every selected strip has the accent ring (§3.4). The keyboard's fader and
 mute keys act on the primary, and on the other selected strips with it;
 Left and Right select one strip, as a click does. A click on the card's
-free space selects it; a double-click opens it. A column narrower than
-96 px (no supported window has one) keeps three fader marks (`+10`, `0`,
-`20`) by the track, leaves out the meter scale and the pan reading, and
-shortens "No input" to "None".
+free space selects it; a double-click opens it.
 
 A DCA spill, a group mix and layer edit mode use the same column: a
 spilled member is a strip column; in a group mix the Member switch takes
@@ -1086,8 +1036,7 @@ Plug-in. At its foot, "From library…" opens the FX presets (§5.2).
 
 As the Mix key of a console: Mix on a bus puts the sends to that bus on the
 faders; Mix on a channel puts that channel's sends on the bus faders. Mix
-is on the name tiles (the `Mix` button) and on the strip page of a bus. One mix is active at a time. It is UI state
-(`View::mix`), not show state. Mix on the active mix, "End mix" in the top
+is on the name tiles (the `Mix` button) and on the strip page of a bus. One mix is active at a time. It is UI state, not show state. Mix on the active mix, "End mix" in the top
 bar, or Esc with no overlay open and nothing armed (no two-step action, no
 verb) ends it. A change of
 layer or screen keeps it; the removal of its strip ends it. Turning a mix on
@@ -1136,10 +1085,8 @@ in place of the level meter: the level (or `Send off`) after a `Pre`
 first; the column shows the tap), or `No send` in dim. A strip that cannot send shows
 nothing there.
 
-A narrow column (under 96 px) keeps On and Pre, on a row each, and leaves
-out the `send` word. A column has no Remove: remove a send in the strip
-page's mix column or mix picker, or on the bus page. A tile under 108 px leaves out its `Mix`
-button.
+A column has no Remove: remove a send in the strip
+page's mix column or mix picker, or on the bus page.
 
 ### 4.2 DCA and mute groups
 
@@ -1166,7 +1113,7 @@ and `MG1` on for mute groups.
   and on the lower line the DCA level and `M` while muted, or `Mute group`
   and `On`. A double-click opens its settings.
 
-Mix on a group makes it the active group mix (`View::group_mix`, UI state;
+Mix on a group makes it the active group mix (UI state;
 it ends a bus or channel mix, and the other way round). The top bar shows
 `Mix · Drums` in the group's colour, then "End mix"; Esc ends it too.
 While it is active, every strip column shows one switch in place of its
@@ -1185,8 +1132,7 @@ Down, and the layer cell, step the pages. Empty columns of a spill are
 dashed and inert. The top bar says `Spill · Drums` in the DCA's colour,
 then "End spill". Esc ends it (after the verb, before the mix, §3), as do
 End spill, Spill again, a layer button of the rail (which then shows), and
-Edit. The layer that showed before comes back. A spill is UI state
-(`View::spill`), not show state; it ends when its DCA is removed. Mix
+Edit. The layer that showed before comes back. A spill is UI state, not show state; it ends when its DCA is removed. Mix
 mode works on the spilled columns as on a layer.
 
 ### 4.4 Generator and talkback
@@ -1220,15 +1166,13 @@ place armed` in the warn colour, and while it mutes channels `Cue A: solo
 in place · 5 channels muted` in the fault colour, then "Disarm", for each
 cue bus and whatever cue bus this screen uses. A test tone is never on,
 and the mix is never muted for a solo, without a word on the screen. As for every top
-
 bar action, a click outside an open popover first closes it.
 
 ### 4.5 Automix
 
 The automixer (`spec/dsp/automix.md`) keeps a group of microphones at the
-level of one open microphone. Its view is the Automix popover
-(`screens/automix.rs`, 25 November 2026; NOM, chair and the monitor
-switch 26 November 2026), top to bottom, the show-time controls first:
+level of one open microphone. Its view is the Automix popover,
+top to bottom, the show-time controls first:
 
 - The title `Automix` and how many members are open (`2 open of 5`); a tab
   per group by name and "+ New group" (`Automix 1` on; at most 4 groups).
@@ -1316,8 +1260,7 @@ strip as preset…" (§5.2), "Name strips…" and Remove.
 Under the header, the reasons of a rejection that names the strip.
 
 The input card of a channel starts with its preamp part
-(`screens/preamp.rs`; architecture
-§8.10). It shows the remote preamp of the input of the active source (A
+(architecture §8.10). It shows the remote preamp of the input of the active source (A
 or B, the one in use; a stereo channel, the preamp of each side when the
 two sides have different preamps, `Preamp L` and `Preamp R`): the host report
 says which inputs each known target feeds, a driver preamp's link names
@@ -1369,16 +1312,14 @@ by default (UI state for the session; the show has no link); a click
 turns it to `Link`, off. While linked, a change to one preamp moves the
 other in the same transaction: the gain by the same change, to the other
 preamp's nearest value (a pair that differs keeps its difference), Pad
-and HPF to the same value. 48V acts on a press held for 1 s, and the
-button fills as the press goes on; a shorter press shows "Hold for 1 s"
-beside it for 3 s. The held press of 48V sends one phantom edit
-for each preamp, each as a transaction of its own. A preamp that the
+and HPF to the same value. The held press of 48V then sends one phantom
+edit for each preamp, each as a transaction of its own. A preamp that the
 operator cannot change does not follow. A
 driver target's name is the driver's title, then the host's name of the
 target (`Allen & Heath DT · DT168 · Input 3`). 48V needs a
 press held for one second: the button fills from the left as the press
-goes on, and only then sends; a click alone does nothing, and a key never
-holds it. The press counts only while the pointer stays on the button: a
+goes on, and only then sends; a shorter press shows "Hold for 1 s" beside
+it for 3 s, and a key never holds it. The press counts only while the pointer stays on the button: a
 drag off it, or a touch that slides off, cancels the press and its
 progress until the release. The held press sends one phantom edit as a
 transaction of its own, the only change that makes the host switch
@@ -1427,8 +1368,7 @@ state word. An insert block with an FX has the IN button, the insert
 menu and the drag (§5.3).
 
 **Card.** The selected block opens its card, with a caret on the card's
-top edge that points up at the block. `View::insert` selects the block:
-`None` is the input card. A second click on the open insert's block, or
+top edge that points up at the block. A second click on the open insert's block, or
 a click on the input block, shows the input card (the second click of a
 double-click does not). The title row of an insert card: the FX's name,
 `Insert 5 · Ch 1` in the dim token, then the FX's own actions (§5.1),
@@ -1476,7 +1416,7 @@ sources: each strip that sends to it, with On, Pre fader, Remove (two
 steps), the level, the pan when the bus is stereo or LCR, and the
 surround controls. A click on a source's name selects that strip.
 
-**Surround sends** (`screens/surround.rs`). A send to an LCR bus adds
+**Surround sends**. A send to an LCR bus adds
 "Centre share" (0 to 100 %) under its pan. A send to a surround bus has a
 position pad: the loudspeakers of the format from above (the front at the
 top, the ear layer on the outer ring, the height layer inside it), the
@@ -1487,7 +1427,7 @@ LFE; off by default). With follow pan on a post-fader send from a channel,
 a dim line says the send follows the channel, and the controls set the
 channel's position; otherwise the send's own.
 
-**Object** (`screens/object.rs`), on a channel, at the foot of its input
+**Object**, on a channel, at the foot of its input
 card: the channel's direct outputs (`Direct out, post-fader: Out
 7`; with none, a dim line points to the Patch screen), then, when the show
 has renderers, a row of toggles, None and each renderer by name, one lit;
@@ -1501,7 +1441,7 @@ no renderer, a dim line points to Setup. The pad and Distance send
 parameter sets.
 
 "Delay unit" picks ms, m, ft or samples (one lit) for the channel alignment
-and the bus delay: one choice for both, in `View::delay`. The show always
+and the bus delay: one choice for both. The show always
 holds ms. Metres and feet are the distance that sound travels in the
 delay, at c = 331.3 + 0.606·T m/s; with m or ft, "Air temperature" (-20 to
 50 °C, whole degrees, 20 °C at first) follows the pick. Samples are whole
@@ -1521,8 +1461,7 @@ in Setup); while the rack has counted misses, faults, fallbacks or
 replacements, a small warning mark `!` stands before the state, with the
 counts as its hover text and description (`1 misses · 1 replacements`).
 The rack's warnings stay on the page: a rack that does not run, and one
-that starts, recovers or plays its fallback. A plug-in's page
-(`screens/plugin.rs`) has, in order:
+that starts, recovers or plays its fallback. A plug-in's page has, in order:
 
 - when the engine shows editors on its screen (`EditorMode::Screen`: a
   macOS engine whose window stream did not start) and the plug-in has one, "Open editor" (the primary button of the
@@ -1573,8 +1512,7 @@ that starts, recovers or plays its fallback. A plug-in's page
   bypass. When the plug-in's own bypass is on, a warning note says so, with
   "Turn off".
 
-**Streamed editor** (`EditorMode::Stream`, Linux and macOS;
-`screens/plugin/editor.rs`). On macOS the plug-in's window stays off the
+**Streamed editor** (`EditorMode::Stream`, Linux and macOS). On macOS the plug-in's window stays off the
 engine's desktop while it streams.
 The card has no tabs and no editor buttons: it shows the plug-in's
 editor. When the card opens on a plug-in whose editor is closed (or whose
@@ -1630,10 +1568,10 @@ When the engine could not read some values of the running plug-in
 (`PluginLive::unread`), a warn line on the plug-in page says so: "3 values
 of Comp could not be read; a scene will not store them."
 
-**Mix column** (`editor::mix_column`). It always shows, with the input
+**Mix column**. It always shows, with the input
 card and with an insert card, and holds the strip's part in the mix that
-is being mixed (`View::mix`, §4.1), and nothing about other buses. It is
-the lower part of the strip's mixer column (`strip::mix_part`), with
+is being mixed (§4.1), and nothing about other buses. It is
+the lower part of the strip's mixer column, with
 the same rules, at 150 px: Mute and Solo, then, as the strip's role
 in the mix is:
 
@@ -1650,36 +1588,33 @@ in the mix is:
 The column does not fold as the mixer's columns do in a short window. A
 group mix shows the Member switch. Its head is a picker that names the
 mix ("Own fader", or `Mix · Drums wedge`) in the mix's colour line at the
-card's top. A click opens the mix picker (`Overlay::MixPicker`): "Own
+card's top. A click opens the mix picker: "Own
 fader" (no mix), then every bus with what this strip sends to it
 (`Send`, `Send off`, `No send`, or why it cannot send), the current one
-marked. A pick sets `View::mix` (a group mix ends) and stays on the strip
+marked. A pick sets the mix (a group mix ends) and stays on the strip
 page; the mixer and the top bar follow. While a bus that the strip sends
 to is the mix, "Remove send to Drums wedge", then "Confirm remove",
 removes that send. A strip that is a bus works the same: its own fader
 when it is the mix or no mix is on, its send to the mix bus when it can
 send to it, `No send` when the mix bus feeds it.
 
-**Pinned column** (`editor::pinned_column`). On a page 1440 px wide or
-wider, the first strip of the mixer's main section (`mixer::pinned`, §4.1)
+**Pinned column**. On a page 1440 px wide or
+wider, the first strip of the mixer's main section (§4)
 that is not this strip shows in a second column at the right of the mix
-column: its number and name (`M1 Main`), then its lower part
-(`strip::mix_part`) as the mixer's main section draws it. A narrower page
+column: its number and name (`M1 Main`), then its lower part as the mixer's main section draws it. A narrower page
 does not show it: the card keeps the room.
 
 The channel's direct outputs and its object (renderer, number, position,
-distance; `screens/object.rs`) are at the foot of its input card.
+distance) are at the foot of its input card.
 
 ### 5.1 Effect views
 
-The code is in `screens/fx.rs` and `screens/fx/`. The insert popout shows
-one view for each family of FX kinds. `FxKind::family` in `lambda-dsp` is
-the one source of the families; the FX picker and the add-bus form use it
-too.
+The insert popout shows one view for each family of FX kinds. The FX picker
+and the add-bus form use the same families.
 
 | Family | Kinds | View |
 | --- | --- | --- |
-| EQ | EQ band, HP/LP filter, 4-band EQ, 8-band EQ, 12-band EQ, console EQ, dynamic EQ | Response with a node and a fill per band, analyser; a block per band under it (the console EQ: its face; the 12-band EQ on a tablet: a bank of bands at a time) |
+| EQ | EQ band, HP/LP filter, 4-band EQ, 8-band EQ, 12-band EQ, console EQ, dynamic EQ | Response with a node and a fill per band, analyser; a block per band under it (the console EQ: its face) |
 | Graphic EQ | Graphic EQ | Fader bank over the response, analyser; Flat and the Curve choice over it; an Output block |
 | Dynamics | Compressor, gate, expander, dual-threshold expander, de-esser, character compressor, transient shaper, limiter | Transfer curve and the history strip on top, blocks under; the character compressor has one face per model with its curve and history under or beside it; the transient shaper has its hit display |
 | Multiband | Multiband compressor | Band map and the selected band's transfer curve; a block per band under them |
@@ -1690,7 +1625,7 @@ too.
 
 The layout is a console's processing screen (after the A&H SQ, Avantis
 and dLive PEQ, dynamics and Dyn8 screens), the same for every built-in
-view (`screens/fx.rs`, `frame`): the display on top (a graph, a curve and
+view: the display on top (a graph, a curve and
 its history, or a display drawn from the values), the meter column at
 its right, and under them one **block** per band or section, all in
 view at once; there is no band choice. The display is the editor. Each
@@ -1699,10 +1634,7 @@ cap, so a large window has a large graph), and sets
 by a drag on the graph what the graph shows: an EQ band's frequency and
 gain, a threshold, a crossover. The controls are small and sit close to
 what they change. No view of an EQ, a dynamics kind or a small effect
-scrolls at 1280 × 800 or on a 1024 × 768 tablet (on a
-channel with a remote preamp, whose rows stand over the blocks, the tablet
-view can scroll); the 8-band EQ's eight blocks take one dense row there,
-and the 12-band EQ's blocks show a bank of six.
+scrolls.
 
 Every view's actions are in the card's title row (§5), after the name:
 Bypass, Disable (one `SetFxDisabled` transaction), Library (the presets
@@ -1727,7 +1659,7 @@ States read in words in a row over the history strip (out of every plot):
 a gate's `Open` (success dot) or `Closed` (faint dot), the detector level
 (`Detector -30.0 dB`), a limiter's detected peak.
 
-**Blocks** (`screens/fx/blocks.rs`). What a graph does not set, and
+**Blocks**. What a graph does not set, and
 everything that it sets too, is in blocks. A band's block has the band's
 name in its band's colour (`Band 1`, the console EQ's `Low`), its `In`
 switch in its title row (lit while the band acts: an EQ band's
@@ -1735,8 +1667,8 @@ switch in its title row (lit while the band acts: an EQ band's
 shelf, high-pass, low-pass, each named on hover and for screen readers),
 its value boxes, and for a band with a dynamic gain (a dynamic EQ or
 multiband band) a bar of its gain change now, 0 dB in the middle (a cut
-down, a boost up), with its reading. The band colours (`value_box::BANDS`,
-eight that read as text on the dark surfaces; a cutting filter is green)
+down, a boost up), with its reading. The band colours (eight that read
+as text on the dark surfaces; a cutting filter is green)
 tie a block to its node and its fill in the graph: a click on either
 selects the band (a 2 px border, a stronger fill; a larger node with a
 light ring), and a pointer over one lights the other. A section with no
@@ -1749,8 +1681,7 @@ is out, a delay's tempo and division while Sync is off and its time
 while Sync is on) is dim and says so on hover; it still takes a change.
 A block's layout is kept while its blocks and width stay. The blocks of a row share its width; a block puts its
 value boxes in as many columns as hold their whole names. Where the
-blocks would take too much height (a dynamic EQ at 1280 × 800, every
-dense view on a tablet), the boxes are two lines (the name over the
+blocks would take too much height, the boxes are two lines (the name over the
 reading) in more columns; a band's gain change bar moves into its title
 row, or into a row of its own under the title where the title row has no
 room (it always shows); a narrow band block's title is its number (as
@@ -1767,25 +1698,20 @@ or `Level`, `Time`, `Filter`, each part of the catalogue, such as
 hover; it still takes a change.
 
 **One click rule** for every control of an effect editor: a **double
-click resets** (a value box, a knob, a fader, a graph node); a click with
-no drag on a value box, or on a knob's reading window, types a value, as
-Enter does with the focus; Ctrl-click (Cmd-click) resets too. Every
-control types in the same card under it (`value_box::typing_card`). A
-click starts a wait for a second click; a press elsewhere in that time
-cancels it, so the card never opens during another drag. The wheel and
+click resets** (a value box, a knob, a fader, a graph node); Ctrl-click
+(Cmd-click) resets too. The wheel and
 the arrow keys move every control the same way (a value box, a knob, a
 graphic EQ fader, an EQ node's Q). Each parameter has one pending value:
 the value that any of its controls sent last, by any way (a notch, a
 key, a drag, a reset, a typed value, a graph handle, the touch slide, a
 ratio button or lamp, Flat), holds until the show has it
-(`rotary::pending`, read with the show's value by the view; at most 3 s,
-for a refused or lost change); each new change replaces it. So a slow link loses no notch and nothing snaps back, and the graph
+(at most 3 s, for a refused or lost change); each new change replaces it. So a slow link loses no notch and nothing snaps back, and the graph
 draws that value too. A stepped control moves one step a notch (a
 trackpad's small travel adds up to a step). A reset sends the
 parameter's default, also on a face knob whose travel (its model's part
 of the range) does not reach it.
 
-- A continuous parameter is a **value box** (`theme::value_box`), the one
+- A continuous parameter is a **value box**, the one
   value control of every effect editor: a row with the name at its left,
   the reading at its right in mono, and a 2 px level bar along its foot in
   its band's colour (the accent outside a band), from the low end or from
@@ -1820,8 +1746,7 @@ of the range) does not reach it.
   cut half-way to the next handle, so the nearer handle takes a touch;
   the distortion's ratio lamps and the FET's ratio buttons each take their
   own pitch. A face knob's fader closes when the model changes.
-- **Faces** (`screens/fx/face.rs`, `theme/hardware.rs`,
-  `theme/knob.rs`). The character compressor and the console EQ have a
+- **Faces.** The character compressor and the console EQ have a
   hardware-style face that follows the classic unit of its circuit
   family: its control arrangement, proportions, panel finish, knob,
   switch and meter types and places, legend style. It is Lambda's own
@@ -1890,10 +1815,9 @@ of the range) does not reach it.
   keeps its model's proportions at the card's width, its knobs up to
   120 px, centred in their cells, and is never narrower than its model
   choice in one row (520 px); a face goes beside its live part only where
-  it stays roomy there, and then takes the whole height. A knob's typing
-  card opens over its window, so the controls under it stay in view. A face that is
-  not roomy (a touch screen, or where the roomy face and a readable live
-  part do not both fit, as at 1280 × 800) is compact: its main part in
+  it stays roomy there, and then takes the whole height. A face that is
+  not roomy (where the roomy face and a readable live
+  part do not both fit) is compact: its main part in
   one row across the width, the original's meter at its side, the knobs
   smaller (primary knobs at least 40 px on a touch screen, larger than the
   strip's 30 px, each taking a finger in 40 px), a one-row name plate; the
@@ -1903,7 +1827,7 @@ of the range) does not reach it.
   strip. A face that leaves 240 px of the width at the whole height, or a
   tall face (the vari-mu) that gets more room so, has it beside; else it
   is under the face, 40 % of the height (160 px at least), with a history
-  plot of 100 px at least (the plot itself, its rows under it apart) (on a tablet the face's rows give the room).
+  plot of 100 px at least (the plot itself, its rows under it apart).
   The history always shows; a transfer curve under 110 px goes,
   and one under 130 px has no `In · Out` words and no depth handle on the
   threshold's. A face button's words never wrap. The console EQ's face is
@@ -1914,7 +1838,7 @@ of the range) does not reach it.
   and the selected band's title is underlined in its colour. The graph
   follows a face's knob while it is dragged or turned.
 
-  The Valve Preamp and the Amp + Cab (`face::colour_view`) have no curve:
+  The Valve Preamp and the Amp + Cab have no curve:
   the history strip is under the face, or beside it where the face leaves
   240 px of the width; the meters are at the right. As the character
   compressor's face, the face takes what a history plot of 100 px leaves,
@@ -1941,8 +1865,8 @@ Graphs have the base fill, a hairline border and grid, and labels in mono
 is 2 px in the text colour, dim when bypassed. A handle is a 7 px circle
 with its number or letter (an EQ band's in its band's colour, a ring when
 the band is out: off, or its frequency choice is Off); a read-only view
-keeps in and out true and only has no hover and no drag. The curves come from the kernels (`Response`,
-`Transfer`) and are computed only when a value changes; only the live
+keeps in and out true and only has no hover and no drag. The curves follow the kernels
+(`spec/dsp`) and are computed only when a value changes; only the live
 parts move: the meters, the detector dot and current point, the
 analyser, the dynamics history, a dynamic EQ's live curve and the
 delay's lit repeats. Each live part has its words or a legend, so it
@@ -1951,8 +1875,7 @@ meters that the open view asks for: a closed view costs nothing.
 
 - **EQ.** Gain axis ±24 dB, lines every 6 dB. The graph takes the width
   less the meter column, and all the height that the blocks under it
-  leave (the blocks go dense to leave it at least 200 px, 160 px on a
-  tablet). A label that would touch the one before it is left out. Under the
+  leave (the blocks go dense to leave it at least 200 px). A label that would touch the one before it is left out. Under the
   whole response (2 px, the text colour) each band's own response is a
   line in its colour and a fill between it and 0 dB (stronger for the
   selected band; cached as one mesh while the curves stay). A band's node
@@ -1967,13 +1890,7 @@ meters that the open view asks for: a closed view costs nothing.
   (frequency, gain and Q); Ctrl-click or Cmd-click resets its frequency
   and gain. Under the graph, a block per band (its shapes, frequency,
   gain and Q; a dynamic EQ's threshold, ratio, range, attack and release
-  too) and an `Output` block for the controls of every band. Where the
-  blocks of more than eight bands do not fit under a graph of most of its
-  least height (the 12-band EQ on a 1024 × 768 tablet), they show a bank
-  at a time: six bands (else four, else three), with a bank switch at
-  their left (`1–6`, `7–12`). The bank follows the selected band, so a
-  click on a node shows its block, and a bank button selects its first
-  band. The graph always has every node. The dynamic
+  too) and an `Output` block for the controls of every band. The graph always has every node. The dynamic
   EQ adds its full-range response as a dim line, each band's gain change
   as a warn bar from its node and in its block, and, while a band moves
   by 0.05 dB or more, the live response (each band's gain plus its
@@ -2000,7 +1917,7 @@ meters that the open view asks for: a closed view costs nothing.
   20 dB and a dashed unity line, as high as the blocks leave (at most half
   the width). The threshold is a dashed line across the graph that drags
   across (it stops over the axis words), the knee a light accent band
-  around it. The history strip (`screens/fx/history.rs`, kept in the UI
+  around it. The history strip (kept in the UI
   from the meter frames while the view is open) is a plot of its own: the
   last 5 s of the input level as a shaded area and the output as a line on
   its level axis (-72 to +6 dBFS, words in a margin at its left), the gain
@@ -2042,11 +1959,10 @@ meters that the open view asks for: a closed view costs nothing.
   goes off when the view closes. A key that the engine uses late shows
   `Key late by 1.5 ms: its tap has more latency than this insert` in the
   warn colour.
-- **Displays from the values** (`screens/fx/display.rs`), for the kinds
+- **Displays from the values**, for the kinds
   whose kernel has no curve, as large as the EQ graph and laid out as it
   is (the display and the meters, the controls under them; at least 60 px
-  high where many controls leave little, as the pitch shifter's two
-  voices at 1280 × 800). Each draws the parameters as the kernel uses
+  high where many controls leave little). Each draws the parameters as the kernel uses
   them, says its values in words (axis labels; at a handle while it drags,
   its name and value) and has an accessible description, one sentence
   with the values. A handle drags its one parameter, one request a frame;
@@ -2128,7 +2044,7 @@ meters that the open view asks for: a closed view costs nothing.
     its level is off, with the note that it sings while the input is
     voiced (`V1 +2 → E4`); the mode, the key and the input note at the top
     right (`AutoKey in C Major · In C4`). The notes follow the kernel's
-    scale rules (`lambda_dsp::fx::pitch_detect`, `spec/dsp/harmoniser.md`).
+    scale rules (`spec/dsp/harmoniser.md`).
     No handles.
   - The reverbs, the LFO effects and the Rotary 122 have no live picture
     beyond their meters: the engine does not send an LFO's or a rotor's
@@ -2173,10 +2089,9 @@ meters that the open view asks for: a closed view costs nothing.
   `Crossovers` block and an `Output` block (knee, output). A click on a
   region or a block selects the band.
 
-While a view shows, it asks the mirror for its meters in each frame
-(`Mirror::watch`): the detail meters of its FX, and for the EQ and graphic
+While a view shows, it asks for its meters: the detail meters of its FX, and for the EQ and graphic
 EQ views, while the analyser is on, the spectra into the insert and out of
-it (`SpectrumTap::Fx`); while Listen is on, key listen (`Mirror::listen`).
+it (`SpectrumTap::Fx`); while Listen is on, key listen.
 The session subscribes again when that changes, and
 after a frame with no view it subscribes without them. A subscription
 replaces the last one, so each one also holds the strips, the cue and
@@ -2186,7 +2101,7 @@ older than 0.5 s shows as none.
 
 ### 5.2 Library
 
-The code is in `screens/library.rs`. The engine keeps the presets, shared
+The engine keeps the presets, shared
 by every show on it (architecture §8.6): the factory presets, which are
 read-only, and the user presets (`docs/remote-control.md`, Presets). A
 library popover asks for its list when it opens (`PresetRequest::List`
@@ -2206,8 +2121,7 @@ factory preset, `Factory` at the right. It scrolls past 240 px.
   instance's kind. A click on a row selects it and applies it at once,
   the values and the bypass, so the operator hears it: on the same kind
   these are parameter sets only. The popover stays. Revert puts back the
-  settings that the instance had when the popover opened (kept in
-  `View::library` while it is open); it is enabled while they differ.
+  settings that the instance had when the popover opened; it is enabled while they differ.
   Closing the popover keeps what is applied. A plug-in's library shows
   only presets of the same plug-in (the same class ID on the same
   platform; a version change keeps them), and says how many it hides. A
@@ -2255,10 +2169,6 @@ factory preset, `Factory` at the right. It scrolls past 240 px.
 
 ### 5.3 Inserts: states, IN, the menu and the drag
 
-The code is in `screens/inserts.rs` (the menu, the scene popover and the
-drag, for the mixer slots and the strip page blocks), `screens/editor.rs`
-(the blocks) and `screens/strip.rs` (the slots and `SlotState`).
-
 A tile (a mixer slot or a strip page block) shows the first state that
 applies: Rejected or Missing (fault), Disabled, Not running (a
 placeholder, including a plug-in on a surround bus), No runtime (a
@@ -2282,19 +2192,14 @@ FX rule, §6b) has a `Safe` chip in warn before the dot; `S` on a narrow
 block and on a mixer slot.
 
 **IN.** A strip page block with an FX that is not disabled has an IN
-button at its bottom right, 28 by 22 px (the toggle height). One click
+button at its bottom right, 28 by 22 px. One click
 bypasses the FX, or puts it back in: a parameter set (`FxBypass`), as
 Bypass on the page. It does not select the block, and two fast clicks on
 it do not open a plug-in's window.
 
-**Narrow blocks.** The nine blocks fit at a 1280 px window (54 px inside
-a block). On a narrow block these give way, in order: the word or the
-gain reduction in the last row, when it does not fit beside IN (the dot
-and the outline still say the state); on a block with the small curve, the
-reading, for the name; `Insert 3`, which becomes `3` when the safe mark
-and the menu button need its room. The name stays; where the kind's name
-does not fit, the block shows its short name (`Comp`, `EQ 4`, `HP/LP`, as a
-console's strip prints it), never a cut one. A plug-in keeps its own name.
+Where the kind's name does not fit, a block shows its short name (`Comp`,
+`EQ 4`, `HP/LP`, as a console's strip prints it), never a cut one. A plug-in
+keeps its own name.
 
 **The menu.** A secondary click or a long press (touch) on a tile, or the
 menu button `…` (22 px, at the top right of the selected block), opens the
@@ -2343,7 +2248,7 @@ An empty position's menu has Add FX… and, with an FX copied, Paste FX. An
 action closes the menu; Esc and a click outside close it too.
 
 **The drag.** A press on a tile with an FX that moves 6 px or more is a
-drag (egui's click distance), so a tap, a double-click and a long press
+drag, so a tap, a double-click and a long press
 stay what they are. No drag starts while a popover is open. Over a target,
 the position has the accent ring and says what the drop does:
 
@@ -2362,13 +2267,13 @@ then fades in (architecture §5.1).
 
 **The channel step.** A step to another strip (previous and next on the
 strip page, a name tile, Left and Right) keeps the selected insert
-position (`View::insert`): the page opens the same position of the new
+position: the page opens the same position of the new
 strip, its FX or the empty view. An open plug-in window stays with its own
 FX.
 
 ## 5a. Meters
 
-The Meters screen (`screens/meters.rs`, the tab after Strip) shows every
+The Meters screen (the tab after Strip) shows every
 meter at once, in sections: Loudness (when the engine has the meters of
 the metered taps, `Capabilities::loudness`), Channels, Buses, Outputs and
 Cue. Each section
@@ -2385,7 +2290,7 @@ across the bar.
 
 - Channels and Buses, in show order, numbered as on the mixer (`01`, `M1`,
   `B1`). A strip's meter reads the tap of the tap choice over the
-  sections: Input, Pre fader or Post fader (the default; `View::meters`,
+  sections: Input, Pre fader or Post fader (the default;
   UI state). Beside it, a 3 px bar falls from the top in warn: the
   largest gain reduction of the strip's running inserts, 0 to 24 dB. A
   click on a strip's cell selects it; a double-click opens it on the strip
@@ -2396,7 +2301,7 @@ across the bar.
   (`Capabilities::meters`).
 - A show with no channels and no buses shows one line: `Nothing to meter:
   the show has no channels and no buses.`
-- Loudness (`screens/loudness.rs`). One row of actions: `Target: -23 LUFS`
+- Loudness. One row of actions: `Target: -23 LUFS`
   and `True-peak limit: -1 dBTP` each step to the next mark (none, then
   -23, -24, -18, -16 and -14 LUFS; none, then -1, -2 and -3 dBTP; one
   `SetLoudnessMarks`), and `Meter 02 Vox · Post fader` adds the selected
@@ -2429,7 +2334,7 @@ line, on the mixer column over the fader, on the name bar tile in place
 of the level (not while the tile shows its send in a mix), and on the cue
 column. It stays until the operator clears
 it: a click on it clears that meter, and "Clear clips" (here and in the
-cue column) clears all. The latches are UI state (`View::meters`): each
+cue column) clears all. The latches are UI state: each
 client has its own. The mirror keeps the time of each meter's latest over
 and the view the time of each clear, so a meter is latched while its
 latest over is after its latest clear.
@@ -2442,19 +2347,16 @@ so, it also subscribes to the cue and output meters, on every screen; an
 engine without them gets no such request, and the UI shows no cue or
 output meter. With `Capabilities::loudness` it subscribes to the meters of
 the metered taps (`Subscribe::loudness`) on every screen, and to the
-goniometer of the selected tap while the Meters screen shows it
-(`Mirror::watch_goniometer`, as `Mirror::watch`).
+goniometer of the selected tap while the Meters screen shows it.
 
 ## 6. Setup
 
 Five sections on a rail at the left (Show, Audio, Control, Engine,
 Clients), as the mixer's layer rail: each a button 176 px wide and
-`CONTROL` high, the shown one filled with the accent. Each section has a
-row of sub-tabs (`setup::Page`), and each sub-tab is a page of cards of
-at most 620 px (`theme::CARD`), in columns from the left
-(`widgets::card_columns`, `widgets::titled_card`). With the content of
-the picture tool's fixture no page scrolls at 1920 × 1080; a page with
-more scrolls on its own, not as one long Setup. The pages and their
+52 px high, the shown one filled with the accent. Each section has a
+row of sub-tabs, and each sub-tab is a page of cards of
+at most 620 px, in columns from the left. A page with more content scrolls on
+its own, not as one long Setup. The pages and their
 cards, in order:
 
 - Show (the default): Running show (the running show); Library (the show
@@ -2518,8 +2420,7 @@ with one line of what it holds, and Create needs a second click: the new
 show replaces the running show. The library lists the stored shows; for
 the selected one it has Load and Delete (each needs a second click),
 Rename and "Export…"; then "Import…" and Refresh. Export keeps the stored
-show as a file on this device (a save dialog on the desktop, a download
-in a browser); Import sends a show file to the library. The UI reads the
+show as a file on this device (a download); Import sends a show file to the library. The UI reads the
 file first and says at once when it is not a show or is from a newer
 build; a file whose ID or name the library has needs a second click, with
 the reason. A line shows the progress in KB and then the result, in the
@@ -2551,7 +2452,7 @@ names of the open device. The block size is a control only for a local
 device that takes one; for JACK, Tunnel and AES67 it is read-only and says
 who sets it.
 
-Audio › Preamps (`screens/setup/preamps.rs`), when the host knows a
+Audio › Preamps, when the host knows a
 preamp target or the show holds a preamp (else one line says that there
 is none): each target with its inputs
 (`In 3`) and `Offline` when its device does not answer; then Owner, a
@@ -2585,7 +2486,7 @@ a preamp with a link moves only to a driver target); a click sends
 `MovePreamp`. With no owner, a dim line says that this engine
 changes no preamp.
 
-Object renderers (`screens/setup/renderers.rs`), under OSC: each renderer
+Object renderers, under OSC: each renderer
 of the show with its address, port and protocol (`192.0.2.10:4001 ·
 ADM-OSC`), then the host report's counters (`Sent 1200`, or in warn
 `Sent 1200 · 3 errors · Connection refused (os error 111)`; `Nothing
@@ -2636,7 +2537,7 @@ after it. With none: "None stored: admission does not count plug-in
 CPU." One line of help: an imported cost can refuse a show, and clearing
 one starts a new session; a learned cost only warns.
 
-Preamp drivers (`screens/setup/drivers.rs`), in Audio under the preamps: each installed driver
+Preamp drivers, in Audio under the preamps: each installed driver
 of the host report with its title, then its name and version (`ah-dt
 0.1.0`), a state with a dot (Off, Starting, Running, Stopped, "Cannot run")
 and its action. Above the list, one dim line: "A driver is a program that
@@ -2696,7 +2597,7 @@ pointer, wheel and keys, with the positions in screen pixels. The client
 that shows the screen holds it; another client sees the picture and
 "Take control". "Hide screen" ends the pictures. One dim line says how
 to install: the operator drops an installer (`.exe` or `.msi`) on the
-window while Setup shows; the UI has no file dialog (section 7). The
+window while Setup shows. The
 session sends the file to the engine, the line becomes "Sending NAME: X
 of Y MB", and the installer then runs on the VM screen. A drop while an
 upload is in progress gives the notice "An installer is already being
@@ -2762,11 +2663,7 @@ and B while the mode is on, and that a scene stored then keeps the live
 source. The per-channel `A | B` choice of the input list stays; a change
 there while the mode is on shows in the panel.
 
-The list puts the inputs beside the outputs where both fit. On a narrower
-screen (a tablet) it is one column that scrolls only down: the
-inputs, then the outputs, direct outputs, tie lines and alignment groups.
-There each channel's row wraps: its name, width and `A | B` choice, then
-`Source A` and `Source B`, each with its picker.
+The list puts the inputs beside the outputs.
 
 A surround bus in the output list shows its format (`5.1`) and, under its
 row, each output it feeds by its channel's name: `Out 1 Main L · Out 2
@@ -2849,7 +2746,7 @@ patches Out 4 off`; past three, a count),
 with Apply and Cancel (Esc cancels too). Apply takes the path of a click:
 an output patch that replaces a source still names it and waits for
 Replace. A range that does not fit from the first cross point says so,
-and Apply is disabled. Mouse mode keeps its direct click and drag.
+and Apply is disabled. A mouse click or drag patches directly.
 
 A selection names what it acts on, not a place in the grid: the
 channel's source A or B, or the output source, and the I/O channel, with
@@ -2864,13 +2761,12 @@ as stale after a structural change that the bar did not show.
 
 ### Routing
 
-The code is in `screens/routing.rs`. The routing overview is the third
+The routing overview is the third
 view of the Patch screen, as it shows patching of a kind, and the tabs
 have room for it. It fills the screen and scrolls on its own.
 
 Over the grid, "Why is it silent?" says in words the first thing that
-stops the primary selected strip's sound on its way to an output
-(`routing::sound`), beside a warn dot, or where it goes beside a success
+stops the primary selected strip's sound on its way to an output, beside a warn dot, or where it goes beside a success
 dot (`Vox: Reaches Out 1–2 through Main`). In path order: no input
 patched to a channel's active source; muted, and by what (its own Mute,
 a DCA, a mute group); its fader or a DCA fader at off (with no live
@@ -2914,8 +2810,7 @@ read-only; "Change in the Patch matrix" opens the matrix.
 
 ## 6b. Scenes
 
-The code is in `screens/scenes.rs`, `screens/scene_tools.rs` and
-`screens/cue_lists.rs`. Scene recall stays on this screen (decision 7).
+Scene recall stays on this screen (decision 7).
 
 Layout. A column at the left (320 px) with the transport and the list,
 and at the right the tabs of the selected scene (Scene, Scope, Tools,
@@ -2947,7 +2842,7 @@ recall. Undo recall is on only while the engine can undo
 recall go back too and that scene actions stay. It needs no second
 click: a recall of the same scene does the recall again. Under them, while
 a ramp runs, `Ramp · 2.4 s left` in the accent (from when this client saw
-the recall or its undo commit, `Mirror::ramp_ends`), and while the host
+the recall or its undo commit), and while the host
 reports a recall fault, a warn line: `Scene 12 Interval: 3 values did not
 change. The notice names them.`
 
@@ -3102,14 +2997,14 @@ second click. Each cue is a row of fixed columns, so each control stays
 in its place whatever the names: its place, a number field (`12.5`, free
 text), a name field (its hint is the scene's name), the scene (cut with
 an ellipsis), Up, Down and Remove with a second click (`Confirm
-remove`). On a narrow screen the rows scroll across. Up and Down move a
+remove`). Up and Down move a
 cue by touch as by mouse; "Move to…" opens a line under the row, `Move
 cue 5 to place [12] of 30`, Move (or Enter) and Cancel, for a long list. Each change is
 one `PutCueList` edit.
 
 ## 6c. Recorder
 
-The code is in `screens/recorder.rs`. The screen shows the state that the
+The screen shows the state that the
 engine's host sends (architecture §8.11); without it, "This engine has no
 recorder." Two columns of cards, as on Setup: "Recorder" (with the
 virtual soundcheck under it) and "Player" (with its files, each with its
@@ -3186,11 +3081,8 @@ an I/O channel names them so.
   MIDI map binds the same actions).
 - A keyboard map of the operator's own.
 - Remote preamps: identify, a link of two preamps stored in the show,
-  and the two
-  values (analogue gain and digital compensation) that gain compensation
-  will show (architecture §10).
-- Gangs stored in the show (the selection of many is UI state), and
-  ganged pan, Pre and inserts.
+  and the two values (analogue gain and digital compensation) of gain
+  compensation (architecture §8.10).
 - A drag of an FX between strips on the strip page (the mixer has it), a
   drop that shifts the inserts after it, and the disabled head of the
   plug-in page.
