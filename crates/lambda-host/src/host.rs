@@ -1,61 +1,18 @@
 //! `Host`: starts one engine with its clock, the control loop and the DSP
 //! lead thread, and restarts them when the clock fails or changes.
 //!
-//! # Threads
+//! `docs/architecture.md` has the rules: section 8.1 the threads, 8.2 the
+//! control loop and the host requests, 8.3 the sessions and clocks, and 8.4
+//! the DSP faults and the host report.
 //!
-//! - The control thread runs [`EngineControl`] and the client [`Inbox`].
-//!   It answers each request, then sends the ordered `out` list, calls
+//! - The control thread runs [`EngineControl`] and the client [`Inbox`]. It
+//!   answers each request, then sends the ordered `out` list, calls
 //!   [`EngineControl::tick`] every [`TICK`], and checks the clock every
-//!   [`CHECK_INTERVAL`].
-//! - The lead thread runs [`Lead::run`] at the helpers' real-time priority
-//!   and joins the device workgroup, if there is one.
+//!   [`CHECK_INTERVAL`]. It owns the MIDI and OSC workers ([`MidiPorts`],
+//!   [`OscServer`]), which are clients of the hub.
+//! - The lead thread runs [`Lead::run`] at the helpers' real-time priority.
 //! - The clock's I/O thread (the device callback, the Tunnel network
 //!   thread or the AES67 block thread) runs the engine's I/O side.
-//! - The MIDI and OSC workers ([`MidiPorts`], [`OscServer`]) are clients
-//!   of the hub. The control thread owns them: it starts MIDI on the
-//!   inputs and outputs in the settings and reconnects them every
-//!   [`RECONNECT_INTERVAL`], and starts or restarts OSC when the show's OSC
-//!   settings change. Both send feedback from their own threads.
-//! - A `HostRequest::Devices` lists the devices on a short-lived thread, so
-//!   the control thread does not wait for the device layer. The plug-in
-//!   supervisor scans on its own thread.
-//!
-//! # Host requests
-//!
-//! The control thread answers `Request::Host` itself, before the
-//! redundancy role and the engine, also while the engine is down and while
-//! the role follows. A settings change is checked as the command line
-//! checks it ([`crate::options::change`]), saved, then applied: MIDI ports
-//! open again at once; a change that the running clock uses starts a new
-//! session, as [`Host::restart`] does. A new device list goes to the
-//! engine, which sends new capabilities when the backends changed.
-//!
-//! # Sessions
-//!
-//! One engine run is a session. The host stops the session and starts a
-//! new one with the current show when the clock fails, the device changes
-//! its block size, the show selects another clock or another rate
-//! ([`EngineControl::restart`]), or [`Host::restart`] asks for it. If the
-//! clock cannot open, or runs at another rate than the show, the session
-//! runs without a clock at the show's rate: clients can still edit the
-//! show, and the host tries the clock again every [`CHECK_INTERVAL`]. An
-//! empty show takes the rate of the clock. Clockless sessions use zero DSP
-//! cost: only structural caps apply. Opening a clock checks the measured
-//! budget. An over-budget show plays with a warning. Other failures run silence and report
-//! `unadmitted`. Every new session has a new run ID; attached clients get a
-//! new engine hello and capabilities and must subscribe again.
-//!
-//! # DSP faults
-//!
-//! A panic in a DSP task stops the lead. The engine stays down for
-//! [`FAULT_BACKOFF`], doubled at each later fault up to
-//! [`FAULT_BACKOFF_MAX`], then restarts. A fault more than
-//! [`FAULT_WINDOW`] after the last one starts again at [`FAULT_BACKOFF`].
-//! After [`FAULT_LIMIT`] faults within [`FAULT_WINDOW`], the engine stays
-//! down until [`Host::restart`]. [`HostStatus::fault`] tells why. Clients
-//! receive a protocol host report after each hello and when it changes,
-//! including while the engine is down. MIDI learn uses protocol messages
-//! only for clients whose current subscription enables MIDI.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;

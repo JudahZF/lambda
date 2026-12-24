@@ -1,43 +1,15 @@
 //! Scene requests: store, update, scope, safes, recall, Go, Next,
 //! Previous, `SetNext` and Undo, and the undo record.
 //!
+//! `docs/architecture.md` section 6 has the rules: a recall is one change
+//! ([`EngineControl::run_recall`]), or changes nothing; the undo record is
+//! kept only after its commit; the end of a ramped recall
+//! ([`EngineControl::end_recall`]) applies what still holds. Section 8.8,
+//! "Recalls", has the state that goes to an engine that follows
+//! ([`EngineControl::recall_state`]).
+//!
 //! A Go that names a scene recalls only that scene: when the next scene
 //! is another one, it fails with `NotNext` and changes nothing.
-//!
-//! A recall (by `Recall` or `Go`, from any client, MIDI or OSC) is one
-//! change ([`EngineControl::run_recall`]): the edits of its preamp gain and
-//! pad (`Show::plan_preamp_recall`), strip names and colours
-//! (`Show::plan_name_recall`) and DCA and mute group membership
-//! (`Show::plan_member_recall`), then one `SetScenePointers` edit (the
-//! scene is the last scene, the scene after it the next scene, and `undo`
-//! is set), with the parameter sets that change at the start. The engine
-//! checks and admits it as a whole, also the tap changes of its end, and
-//! commits it, or changes nothing. Only then does it keep the undo record:
-//! in memory, the values that the recall changed as they were just before
-//! it, and the pointers before it. Undo is a recall of that record on the
-//! same path, over the scene's ramp time. One level: a new recall replaces
-//! the record, and a committed Undo uses it up.
-//!
-//! Each strip whose membership changes glides to its new acting fader over
-//! the ramp (`groups::Glides`). A name edit reaches every client as any
-//! remote rename does: a name field that the operator types in keeps its
-//! text until it commits.
-//!
-//! The end of a ramped recall ([`EngineControl::end_recall`]) applies what
-//! still holds. A value that the show no longer accepts, or a tap change
-//! whose new plan the engine no longer admits, stays as it is and goes to
-//! the recall fault of the host report; the pointers keep the scene.
-//!
-//! The state of a recall outside the show (the ends that wait, the glides
-//! and mute holds, the undo record) goes by reference with the delta of
-//! each change that starts or ends a recall, with a whole show and with a
-//! subscription's answer ([`EngineControl::recall_state`], made in
-//! `commit`). An engine that follows takes it in
-//! place of its own, so it can finish a running recall and undo the last
-//! one when it takes over (architecture section 8.8, "Recalls").
-//!
-//! Store and Update write a new body to the engine's store; a recall reads
-//! the body from there (architecture section 6, "Scenes by reference").
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};

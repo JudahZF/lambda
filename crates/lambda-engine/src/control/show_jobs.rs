@@ -1,39 +1,15 @@
 //! Show requests that read or write a whole show: Save, Save as, a show or
 //! autosave load, the last chunk of a show upload, and the autosave list.
-//! Their file work (encode, write, read, decode, validate, hash) runs on
-//! the storage thread ([`Job`]), so a large show never stalls the control
-//! loop. The control thread hands the job over at the request, and in a
-//! later tick takes its result, commits what it changes (Save as, a load)
+//! Their file work runs on the storage thread ([`Job`]), so a large show never
+//! stalls the control loop. The control thread hands the job over at the
+//! request, and in a later tick takes its result, commits what it changes
 //! and answers the request then ([`EngineControl::handle_request`]).
 //!
-//! Rules:
-//!
-//! - A Save that comes while a Save runs waits. When the running one ends,
-//!   one more Save stores the show as it is then and answers every Save
-//!   that waited: each asked to store the show as of its request, and the
-//!   later show holds that.
-//! - Other jobs run in order. A client that left loses only its answer: the
-//!   job still ends, and a load or a Save as still commits.
-//! - A job that commits acts only on the show that it was asked for: its
-//!   [`ShowInstance`]. A load, a new show, a followed snapshot and a change
-//!   of the follow state start a new instance. A late completion for an
-//!   instance that no longer runs changes nothing and fails with
-//!   `ShowChanged`. Each job kind is bound so:
-//!   - Save: to its content, the show document taken at the request. It
-//!     stores that show under that show's ID, whatever runs when it ends.
-//!   - Saves that wait for a running Save: to their instance. The one more
-//!     Save stores the show only for those whose instance still runs.
-//!   - Save as: its file to its content; its commit (the new ID and name)
-//!     to its instance. When that instance is gone, the copy is removed.
-//!   - A show or autosave load: to its instance.
-//!   - An upload: to its own bytes. It stores the client's file in the
-//!     library and does not touch the running show.
-//!   - The autosave list: to nothing; it changes nothing.
-//!   - A scene capture (`scene_jobs`): to its instance, then to the heads
-//!     of its scenes.
-//! - A request with no request ID ([`EngineControl::handle`]: tests, the
-//!   offline runner, the host itself) runs its job at once on the caller's
-//!   thread, as does every job while no storage thread runs.
+//! `docs/architecture.md` section 6 has the rules: the Saves that wait, the
+//! order, a client that left, and the [`ShowInstance`] that each job kind is
+//! bound to. A request with no request ID ([`EngineControl::handle`]: tests,
+//! the offline runner, the host itself) runs its job at once on the caller's
+//! thread, as does every job while no storage thread runs.
 
 use std::collections::HashMap;
 use std::time::Instant;

@@ -12,84 +12,26 @@
 //! from [`super::PluginHost`], which also runs the window stream on it
 //! ([`super::stream`]).
 //!
-//! # A rack
+//! `docs/architecture.md` section 8.9 has the rules:
 //!
-//! A rack's plug-ins split into segments: runs of one platform. Each
-//! segment has one worker process and a bank pair. The host publishes to
-//! the first segment only; each worker forwards the block to the next
-//! segment's bank (`ControlOperation::Rechain`). Workers start last to
-//! first, so a worker links onward before anything links to it.
-//!
-//! Racks that wait for their workers start together
-//! ([`Supervisor::start_racks`]): the supervisor starts their worker
-//! processes, then a thread of each rack waits for its workers and
-//! configures them, so the workers of different racks load their plug-ins
-//! at the same time. A rack that closes ends its workers and does not wait
-//! for them ([`Supervisor::retire`]).
-//!
-//! # Replacement
-//!
-//! A miss or a fault closes the lane's gate, and the lane asks for a quiet
-//! bank (`RackRecoverySignal`). When the lane is quiet, the supervisor
-//! stops the first segment's worker, resets the other bank, starts a new
-//! worker there with the plug-ins' last states and values, and hands the
-//! bank to the lane. When the lane has switched, it resets the old bank.
-//! A later segment whose link failed (`chain_link_failures`) is replaced
-//! the same way, and its upstream worker is pointed at the new bank.
-//!
-//! A rack gets at most [`RESTART_LIMIT`] replacements in
-//! [`RESTART_WINDOW`]; after that it stays in its fallback until it is
-//! opened again. A worker failure of a one-plug-in segment counts against
-//! that plug-in in the persistent quarantine.
-//!
-//! # Slots that are off
-//!
-//! A disabled plug-in of a rack is a slot that is off: the worker loads it,
-//! passes audio through it and does no processing. The engine asks for the
-//! slots through its lane ([`LaneShared::wanted`]); every pass the
-//! supervisor applies a new request with `DeactivateSlot` or `ActivateSlot`
-//! and then sets [`LaneShared::running`]. While a slot is off, its values
-//! and its state wait here: a value written to an inactive slot reaches the
-//! plug-in in a process call with 0 frames at the activation, which a
-//! plug-in can ignore. A slot that comes on gets its state (if a new one
-//! came), then the values, after the activation.
-//!
-//! Every request gets an answer. While a scan runs, and for good after a
-//! rack used up its restarts, the supervisor cannot apply one: it sets
-//! [`LaneShared::unserved`] and the lane answers `Unavailable`, so the
-//! engine plays its fallback at once instead of holding its strip down.
-//!
-//! # Live state
-//!
-//! For each running plug-in the supervisor reads the live parameter
-//! metadata (flags and display text, `ControlOperation::ParameterMetadata`),
-//! at most [`METADATA_BUDGET`] per pass: every parameter after a worker
-//! starts, then each parameter whose value changed. When every parameter of
-//! a started instance was read, the values that the show does not hold go
-//! to the control thread as window edits ([`Shared::edits`]), so the show
-//! knows every value that a scene stores. Every [`FEEDBACK_POLL`] it reads
-//! the bank's parameter feedback, the values that the plug-in changed
-//! itself ([`super::live`]); a window edit goes to the control thread.
-//!
-//! Some plug-ins show a written value (in the value and the text that they
-//! report) only after they played it. So a written parameter is read once
-//! more after the plug-in played two more blocks ([`live::settled`]).
-//!
-//! # Editors
-//!
-//! An editor request (`OpenNativeEditor`, `FocusNativeEditor`,
-//! `CloseNativeEditor`) runs with the worker client's non-blocking pair
-//! (`begin_request`, `poll_request`), so a slow plug-in window never stalls
-//! this thread. While it runs, the worker's pipe is busy: values and states
-//! for that worker wait and go after it. An open window is checked every
-//! [`EDITOR_POLL`] (the preview poll says whether it is open), so a window
-//! that the operator closes reads closed. When a window closes, the
-//! supervisor saves the plug-in's state for the control thread
-//! ([`Shared::states`]) if the show holds one. A window dies with its
-//! worker. A request that the worker does not answer stops that worker
-//! without blame in the quarantine, so the rack gets a new one. The worker
-//! and slot of each running instance ([`Shared::owners`]) let the window
-//! stream map a window to its instance.
+//! - "Workers": the segments of a rack, the start of racks together
+//!   ([`Supervisor::start_racks`]) and their end ([`Supervisor::retire`]).
+//!   Workers start last to first, so a worker links onward before anything
+//!   links to it.
+//! - "Replacement": [`RESTART_LIMIT`] replacements in [`RESTART_WINDOW`], and
+//!   what counts for the quarantine.
+//! - "Slots that are off": the supervisor compares [`LaneShared::wanted`] with
+//!   [`LaneShared::running`] every pass. Every request gets an answer: while a
+//!   scan runs, and for good after a rack used up its restarts, it sets
+//!   [`LaneShared::unserved`], so the engine plays its fallback at once and
+//!   does not hold its strip down.
+//! - "Live state" and "Window edits": at most [`METADATA_BUDGET`] of metadata
+//!   reads per pass, the parameter feedback every [`FEEDBACK_POLL`], and the
+//!   news for the control thread ([`Shared::edits`]).
+//! - "Editors": a request runs with the worker client's non-blocking pair, so
+//!   a slow plug-in window never stalls this thread. [`Shared::states`] holds
+//!   the state of a window that closed, and [`Shared::owners`] lets the window
+//!   stream map a window to its instance.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::Range;

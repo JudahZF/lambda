@@ -1,47 +1,21 @@
 //! The supervisor of one preamp driver: its process, the threads that read
-//! and write its pipes and drain its error output, the limits of plan
-//! section 04, silence, restarts, and the boxes that it announced.
+//! and write its pipes and drain its error output, the limits, silence,
+//! restarts, and the boxes that it announced.
 //!
-//! **Threads.** Each process has a reader, a writer and an error thread.
-//! The reader merges what it reads into a [`Mailbox`]: the newest state of
-//! each input, each new or changed box, the driver's hello, the time of
-//! the last message and a count of what it dropped. So a flood of states
-//! keeps only the newest of each input, its memory is bounded by the
-//! inputs that the driver announced, and the control thread only takes
-//! the mailbox, under a lock that the reader holds for a merge only. The
-//! writer takes messages from a queue of [`QUEUE`]. The error thread logs
-//! each line of the error output with the driver's name, cut to
-//! [`LOG_LINE`] bytes. No call of the control thread waits for the driver:
-//! a stop drops the queue (so the writer closes the driver's input) and
+//! `docs/preamp-drivers.md` sections 4 to 6 have the rules and the numbers,
+//! and `docs/architecture.md` section 8.10, "Preamp drivers", the threads.
+//!
+//! No call of the control thread waits for the driver. It takes the
+//! [`Mailbox`] under a lock that the reader holds for a merge only, and a stop
 //! hands the child to a thread that waits [`STOP_WAIT`], then kills it and
-//! reaps it. A process is stopped and reaped on every path: a start that
-//! is left while its thread runs (a stop, a new setting) is handed to a
-//! thread that waits for it and stops what it gives, and a process that
-//! drops without a stop stops then.
+//! reaps it. A process is stopped and reaped on every path: a start that is
+//! left while its thread runs (a stop, a new setting) is handed to a thread
+//! that waits for it and stops what it gives, and a process that drops without
+//! a stop stops then.
 //!
-//! **Limits.** A message over 64 KiB, or one that is not CBOR, ends the
-//! reader with the reason, and the driver stops. A message of a known kind
-//! that does not match the schema is dropped and counted. At most 64 boxes
-//! for a driver in total, across its processes, and 128 inputs a box are
-//! taken; more are left out and counted, as is a state of an input that
-//! the driver did not announce. A start forgets the boxes that the show
-//! does not name. Names are cut to 128 bytes.
-//!
-//! **Numbers.** Each set carries the next number of the supervisor, which
-//! rises across the driver's processes; each state carries the driver's
-//! `done` to the preamp part ([`PreampState::done`]).
-//!
-//! **Silence.** An input with no state for [`OFFLINE`] reads Offline. A
-//! driver that sends nothing for [`SILENCE`] is stopped as one that
-//! stopped: what waited in its pipe dies with it.
-//!
-//! **Restarts.** A driver that stops starts again after a back-off from
-//! [`FIRST_BACKOFF`] to [`LAST_BACKOFF`]. After [`RESTART_LIMIT`] starts in
-//! [`RESTART_WINDOW`] it stays stopped until the operator starts it. Each
-//! start, on a thread of its own, copies the package to a fresh run copy,
-//! hashes the copy and runs the program of the copy: a package that
-//! changed since the operator turned it on does not run, and what runs is
-//! what was hashed ([`package::copy_for_run`]).
+//! Each start copies the package to a fresh run copy, hashes the copy and runs
+//! the program of the copy: what runs is what was hashed
+//! ([`package::copy_for_run`]).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{ErrorKind, Read};

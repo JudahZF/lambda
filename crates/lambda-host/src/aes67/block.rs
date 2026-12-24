@@ -1,36 +1,13 @@
 //! The block thread: the AES67 clock of the engine.
 //!
-//! The thread runs one block of B frames (1 ms: 48 or 96 at the show
-//! rate) at each block boundary of the PTP media clock. The block of media
-//! time n runs when it has passed, at media time n + B. Then the thread:
-//!
-//! 1. takes the datagrams of each received stream from its socket into
-//!    its receiver,
-//! 2. reads the frames for n to n + B − 1 from each receiver, whose
-//!    latency is the receive delay D: the source frames n − D to
-//!    n − D + B − 1,
-//! 3. runs the engine's [`IoSide`] once,
-//! 4. gives the engine outputs to each send's packetiser with media time
-//!    n, and sends the packets.
-//!
-//! The engine's I/O side gives back the outputs of the block before (one
-//! block of engine latency). So the source frame with media time t comes
-//! out of a send with RTP media time t + D + B, plus the DSP latency of
-//! the alignment group of the send's outputs (architecture section 5,
-//! "Alignment groups"; the capabilities give each group's latency, and
-//! the declared latency, `EngineControl::latency`, is the largest). A send
-//! whose outputs are in two groups does not run. A received frame has a
-//! margin of D − P
-//! after the end of its packet (packet time P), whatever the sender's
-//! packet phase. A send's packets leave when their last frame has passed,
-//! as from any AES67 sender; 125 µs packets leave in bursts of eight.
-//!
-//! Without PTP lock (the mapping is not valid) the thread runs the engine
-//! on silence every 1 ms of the monotonic clock and sends nothing. At
-//! lock, after a step of the timeline, or after it falls more than
-//! [`CATCH_UP`] blocks behind, it starts again at the next boundary: it
-//! clears the receivers and the partial packets, and ramps the outputs
-//! up over [`RAMP_MS`]. Holdover keeps the mapping valid, so audio runs on.
+//! The thread runs one block of B frames (1 ms: 48 or 96 at the show rate) at
+//! each block boundary of the PTP media clock: it takes the datagrams of each
+//! received stream, reads the frames of the block from each receiver, runs
+//! the engine's [`IoSide`] once, and gives the outputs to each send's
+//! packetiser. `docs/architecture.md` section 8.5, "Block thread" and "Lock",
+//! has the media times, the receive margin, and what the thread does without
+//! PTP lock, after a step or a stall ([`CATCH_UP`]) and at the start
+//! ([`RAMP_MS`]). 125 µs packets leave in bursts of eight.
 //!
 //! The control thread builds every stream and hands it over through a
 //! ring ([`BlockLink`]); the thread gives back what it replaces through a

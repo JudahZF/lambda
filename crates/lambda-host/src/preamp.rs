@@ -5,12 +5,16 @@
 //! offers and which engine inputs it feeds now. It takes values and
 //! reports the devices' true state, at once or later. [`Preamps`] holds
 //! several backends at once, each under a [`BackendKey`] and with its own
-//! device states: the fake device, the Phonon draft and each preamp driver
-//! that is on ([`drivers`]). A backend is added and removed without a
-//! change to the others. [`Preamps`] runs on the control thread. On each
-//! pass it polls every backend first, then reads the targets and routes,
+//! device states: the fake device ([`FakePreamps`]), the Phonon draft
+//! ([`PhononDraft`]) and each preamp driver that is on
+//! ([`drivers::DriverBackend`]). [`Preamps`] runs on the control thread. On
+//! each pass it polls every backend first, then reads the targets and routes,
 //! checks every offer and report, pushes the values of each target that
 //! this engine owns, and builds the host report part.
+//!
+//! `docs/architecture.md` section 8.10 has the rules of the owner, the checked
+//! offers and reports, driver targets and gain compensation. The rules that
+//! protect hearing and equipment stay here too:
 //!
 //! **Confirmation.** A backend that numbers its requests (a driver:
 //! [`PreampBackend::set`] gives the number) confirms a value only with a
@@ -21,91 +25,35 @@
 //! but shows another value says that the request is over without effect
 //! (dropped, or written and not taken): the host sends it again at once,
 //! not after its back-off. A report without a `done` confirms no numbered
-//! request: a driver that does not number keeps its values "not
-//! confirmed". A backend that does not number (the fake device, the
-//! Phonon draft) confirms a value with any report that shows it.
-//!
-//! **Owner.** A protected pair is one owner. The pair owns a target when
-//! the device names this controller's identity as its holder, or names no
-//! holder and the host settings name the target
-//! (`HostChange::PreampOwner`). Only the engine of the pair that is in
-//! control pushes, and only to a target that its own settings name.
-//! Without an owner setting the host changes no device. A preamp that
-//! moves to another target (`Edit::MovePreamp`) takes this host's owner
-//! entry with it: the moves of one pass apply at once, as one mapping
-//! ([`move_owners`]).
-//!
-//! **Offers.** Each offer is checked before use
-//! ([`lambda_protocol::PreampOffer::check`]). A target with a bad offer is
-//! left out of the report and takes no value; a driver's is listed with
-//! its fault ([`Preamps::driver_faults`]).
+//! request. A backend that does not number confirms a value with any report
+//! that shows it.
 //!
 //! **Gain, pad and high-pass** follow the show. A value counts as pushed
-//! only when the device's report shows it (or the device's nearest offered
-//! value); until then the host sends it again with a back-off from
-//! [`CONFIRM_WAIT`] to [`MAX_BACKOFF`], and the report lists it as not
-//! confirmed after [`CONFIRM_WAIT`]. When the wanted value changes while an
-//! earlier one is not confirmed, the host sends the new value, also when
-//! the device's report already shows it: a driver replaces the value that
-//! waits with it. When several values change, the ones that lower the level
-//! go first ([`lambda_model::LevelChange`]); the ones that raise it wait
-//! until the device has confirmed those and, after a pad change, for the
-//! offer's `pad_settle_ms`. A replacement is ordered as any change: its
-//! level change counts against both the device's value and the value that
-//! it replaces, so it raises if it raises against either, and a
-//! replacement that raises waits as any raising change. A raising request
-//! that waits in a driver while a lowering change must go first is
-//! cancelled with the device's own value, which lowers or keeps the level.
-//! A device that does not confirm keeps the raising change unsent.
+//! only when it is confirmed; until then the host sends it again with a
+//! back-off from [`CONFIRM_WAIT`] to [`MAX_BACKOFF`]. When several values
+//! change, the ones that lower the level go first
+//! ([`lambda_model::LevelChange`]); the ones that raise it wait until the
+//! device has confirmed those and, after a pad change, for the offer's
+//! `pad_settle_ms`. A replacement is ordered as any change: its level change
+//! counts against both the device's value and the value that it replaces, so
+//! it raises if it raises against either. A raising request that waits in a
+//! driver while a lowering change must go first is cancelled with the device's
+//! own value, which lowers or keeps the level. A device that does not confirm
+//! keeps the raising change unsent.
 //!
 //! **Phantom power** changes a device only for an operator's own phantom
 //! edit ([`Preamps::phantom_action`]) while this engine pushes the target
-//! that the preamp had when the operator made the edit,
-//! and for the re-push to a device that rebooted of the phantom state that
-//! this engine had confirmed on it in this run. A reboot needs a boot
-//! number from the device ([`PreampState::boot`]): a device without one
-//! never gets phantom power again from the host. An action stays in force
-//! for [`PHANTOM_WINDOW`] while it is not confirmed, and ends when the
-//! backend voids what waits ([`PreampState::voided`]: a driver that
-//! stopped), when the preamp moves or its link changes, and when this
-//! engine stops pushing the target (an ownership or role change). An
-//! action whose preamp is on another target by the time of the pass is
-//! dropped, and the report gives the difference. Every other way the show's phantom power comes to differ from
-//! the device's (a show load, a recall, an ownership change, a takeover, a
-//! new target, a move, a route change, an engine start, a driver that
-//! starts again) changes nothing: the report gives the difference
-//! (`PreampReport::phantom_differs`). Phantom on waits for gain, pad and
-//! high-pass to be confirmed; phantom off goes at once.
-//!
-//! **Gain compensation** (plan F2). When another controller steps the
-//! gain of a target, the backend reports the step with the engine input
-//! frame of its first sample ([`GainStep`]). An engine whose pair does not
-//! own the target keeps the opposite gain as an offset for each engine
-//! input that the target feeds, and the lead applies it from that frame
-//! ([`lambda_engine::runtime::InputGain`]). An offset stays within the
-//! device's gain span. The offsets are outside the show. Each is 0 at
-//! engine start; it clears when the device reports a new boot or a restore
-//! step, when the engine input gets another source (a route change, in the
-//! pass that sees it), and on [`Preamps::clear`]. A link outage keeps it:
-//! the device did not change its gain. An engine restart loses them. A
-//! driver reports no step, so a driver target gets no compensation.
-//!
-//! **Driver targets.** A driver does not know where its audio arrives: the
-//! engine inputs of a `PreampTarget::Driver` are the link of the show's
-//! preamp on it, which [`Preamps::follow`] joins in.
-//!
-//! **Hostile reports.** Every report is checked against the target's
-//! offer, and every number in it must be finite whatever the offer
-//! offers; a report that is not finite or is outside the offer is dropped and
-//! counted (`CompensationReport::rejected`, or the driver's `dropped`). A
-//! driver's gain that is in range but not an offered value is kept, shown
-//! as the box reports it, and counted as a fault of the driver
-//! (`off_offer`).
-//!
-//! The backends are [`FakePreamps`], for tests and for the development
-//! option `--fake-preamps N`, [`PhononDraft`], against the draft Phonon
-//! schema ([`phonon_draft`]), and [`drivers::DriverBackend`], one for each
-//! preamp driver package that runs. Core Audio is later work.
+//! that the preamp had when the operator made the edit, and for the re-push to
+//! a device that rebooted of the phantom state that this engine had confirmed
+//! on it in this run. A device without a boot number ([`PreampState::boot`])
+//! never gets phantom power again from the host. An action stays in force for
+//! [`PHANTOM_WINDOW`] while it is not confirmed, and ends when the backend
+//! voids what waits ([`PreampState::voided`]), when the preamp moves or its
+//! link changes, and when this engine stops pushing the target. Every other
+//! way the show's phantom power comes to differ from the device's changes
+//! nothing: the report gives the difference (`PreampReport::phantom_differs`).
+//! Phantom on waits for gain, pad and high-pass to be confirmed; phantom off
+//! goes at once.
 
 pub mod drivers;
 mod fake;
