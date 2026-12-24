@@ -4,8 +4,8 @@
 //! Transport (proven in P, the DT Preamp Control V1.21 app): each [`Request`] body goes to
 //! one device, by Dante device name, through Audinate's `conmon_client_send_control_message`
 //! with vendor ID [`VENDOR_ID`] (`FUN_14000d780`). The app reads replies from `ConMon` messages
-//! whose vendor ID is [`VENDOR_ID`] (`FUN_14000d210`). The `ConMon` wire format is Audinate's
-//! and not in this crate.
+//! whose vendor ID is [`VENDOR_ID`] (`FUN_14000d210`). [`conmon`](crate::conmon) is the
+//! packet.
 //!
 //! On the DT (D, controller firmware V1.4 for the 1604 and 1608 boards) the Brooklyn-II module
 //! hands the body to the controller over SPI (Audinate host-interface packet type 2), and
