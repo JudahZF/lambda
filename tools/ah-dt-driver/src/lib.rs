@@ -267,11 +267,6 @@ impl SimDt {
         }
     }
 
-    /// One channel's settings now.
-    pub fn channel(&self, channel: u8) -> Option<Preamp> {
-        self.channels.get(usize::from(channel)).copied()
-    }
-
     /// The DT goes off the network (`false`) or comes back.
     pub const fn set_present(&mut self, present: bool) {
         self.present = present;

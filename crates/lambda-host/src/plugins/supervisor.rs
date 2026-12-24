@@ -954,10 +954,8 @@ impl Supervisor {
             }
             Command::Editor(fx, open) => {
                 let shared = Arc::clone(&self.shared);
-                if let Some((rack, _, _)) = self.find(fx)
-                    && let Some(plugin) = rack.plugins.iter_mut().find(|plugin| plugin.fx == fx)
-                {
-                    plugin.want = Some(open);
+                if let Some((rack, index, _, _)) = self.find(fx) {
+                    rack.plugins[index].want = Some(open);
                     publish(&shared, &rack.plugins);
                 }
             }
@@ -1024,8 +1022,8 @@ impl Supervisor {
         let unpictured = std::mem::take(&mut lock(&self.shared).unpictured);
         for fx in unpictured {
             let shared = Arc::clone(&self.shared);
-            if let Some((rack, _, _)) = self.find(fx)
-                && let Some(plugin) = rack.plugins.iter_mut().find(|plugin| plugin.fx == fx)
+            if let Some((rack, index, _, _)) = self.find(fx)
+                && let Some(plugin) = rack.plugins.get_mut(index)
                 && plugin.editor == Editor::Open
             {
                 plugin.on_screen = true;
@@ -1895,8 +1893,8 @@ impl Supervisor {
         })
     }
 
-    /// The rack, segment and local slot of `fx`.
-    fn find(&mut self, fx: FxId) -> Option<(&mut Rack, usize, usize)> {
+    /// The rack, plug-in index, segment and local slot of `fx`.
+    fn find(&mut self, fx: FxId) -> Option<(&mut Rack, usize, usize, usize)> {
         let rack = self
             .racks
             .iter_mut()
@@ -1911,20 +1909,15 @@ impl Supervisor {
             Some(segment) => (segment, index - rack.segments[segment].slots.start),
             None => (usize::MAX, index),
         };
-        Some((rack, segment, local))
+        Some((rack, index, segment, local))
     }
 
     /// Writes a committed value. A busy pipe keeps it for later.
     fn set_value(&mut self, fx: FxId, param: PluginParamId, value: f32) {
         let shared = Arc::clone(&self.shared);
-        let Some((rack, segment, local)) = self.find(fx) else {
+        let Some((rack, index, segment, local)) = self.find(fx) else {
             return;
         };
-        let index = rack
-            .plugins
-            .iter()
-            .position(|plugin| plugin.fx == fx)
-            .unwrap_or(0);
         let plugin = &mut rack.plugins[index];
         // This value is newer than news of the parameter that came after
         // the control thread sent it (the handle removed the news before
@@ -1949,14 +1942,9 @@ impl Supervisor {
     }
 
     fn set_state(&mut self, fx: FxId, blob: Vec<u8>) {
-        let Some((rack, segment, local)) = self.find(fx) else {
+        let Some((rack, index, segment, local)) = self.find(fx) else {
             return;
         };
-        let index = rack
-            .plugins
-            .iter()
-            .position(|plugin| plugin.fx == fx)
-            .unwrap_or(0);
         let plugin = &rack.plugins[index];
         let busy = plugin.off
             || (rack.segments.get(segment)).is_some_and(|segment| segment.request.is_some());
@@ -1987,7 +1975,7 @@ impl Supervisor {
     }
 
     fn save_state(&mut self, fx: FxId) -> Option<Vec<u8>> {
-        let (rack, segment, local) = self.find(fx)?;
+        let (rack, index, segment, local) = self.find(fx)?;
         let segment = rack.segments.get_mut(segment)?;
         let session = segment
             .session
@@ -1995,7 +1983,6 @@ impl Supervisor {
             .filter(|_| segment.request.is_none())?;
         let state = session.client_mut().capture_state(slot(local).ok()?).ok()?;
         let blob = state::encode(&state);
-        let index = rack.plugins.iter().position(|plugin| plugin.fx == fx)?;
         rack.plugins[index].state.clone_from(&blob);
         Some(blob)
     }

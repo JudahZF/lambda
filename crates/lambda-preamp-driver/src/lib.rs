@@ -15,6 +15,8 @@
 //! The crate depends on no other Lambda crate: its types are its own, and
 //! the host maps them.
 
+#![warn(missing_docs)]
+
 mod clock;
 pub mod driver;
 mod frame;
@@ -24,7 +26,7 @@ mod message;
 
 pub use clock::Clock;
 pub use driver::{Driver, Found, MUTE_MARGIN, POLL_EVERY, SET_LIFE, run, serve};
-pub use frame::{Error, read_frame, read_message, write_frame, write_message};
+pub use frame::{Error, read_frame, write_frame, write_message};
 pub use manifest::{
     MANIFEST_FILE, MAX_NAME_BYTES, MAX_SETTINGS, Manifest, ManifestError, Platform, Setting,
 };

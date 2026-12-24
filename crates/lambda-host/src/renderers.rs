@@ -434,13 +434,6 @@ impl Renderers {
             .clone()
     }
 
-    /// True while the worker has not exited.
-    pub fn is_running(&self) -> bool {
-        self.worker
-            .as_ref()
-            .is_some_and(|worker| !worker.is_finished())
-    }
-
     /// Stops the worker and waits for it.
     pub fn stop(mut self) -> Result<(), RendererError> {
         self.finish()

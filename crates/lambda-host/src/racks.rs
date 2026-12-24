@@ -233,27 +233,25 @@ impl PluginSide {
                 learned_ns: learned.map(nanos),
             });
         }
-        let (hops, floor) = match rack.runtime {
-            lambda_protocol::RuntimeKind::Linux => {
-                let platforms: Vec<_> = plugins
-                    .iter()
-                    .map(|(_, _, data)| data.plugin.platform)
-                    .collect();
-                let hops = platforms
-                    .windows(2)
-                    .filter(|pair| pair[0] != pair[1])
-                    .count();
-                let floor = if hops > 0 {
-                    rules.mixed_floor(plan.block)
-                } else {
-                    platforms
-                        .first()
-                        .and_then(|platform| rules.floor(*platform, plan.block))
-                };
-                (hops, floor)
-            }
-            lambda_protocol::RuntimeKind::Vm => (0, rules.vm_floor(plan.block)),
-            lambda_protocol::RuntimeKind::None(_) => (0, None),
+        let (hops, floor) = if vm {
+            (0, rules.vm_floor(plan.block))
+        } else {
+            let platforms: Vec<_> = plugins
+                .iter()
+                .map(|(_, _, data)| data.plugin.platform)
+                .collect();
+            let hops = platforms
+                .windows(2)
+                .filter(|pair| pair[0] != pair[1])
+                .count();
+            let floor = if hops > 0 {
+                rules.mixed_floor(plan.block)
+            } else {
+                platforms
+                    .first()
+                    .and_then(|platform| rules.floor(*platform, plan.block))
+            };
+            (hops, floor)
         };
         rack.need_ns = match floor {
             Some(floor) if !rack.costs.is_empty() => {

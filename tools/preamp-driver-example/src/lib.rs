@@ -46,8 +46,9 @@ pub const GAIN_DB: (i32, i32) = (5, 60);
 /// when its input closes: a test of a host that must kill it.
 pub const STAY_FILE: &str = "test-stay-on-close";
 
-/// The record of every extra box's input (`boxes N`): it takes no write.
-const EXTRA: Record = Record {
+/// The record of an input at start. An extra box (`boxes N`) keeps it: it
+/// takes no write.
+const START: Record = Record {
     gain_db: 20,
     pad: false,
     phantom: false,
@@ -151,16 +152,11 @@ impl SimBox {
     /// A box with every input at +20 dB, pad out, 48 V off. With
     /// `boot_number` it reports boot number 1.
     pub fn new(clock: Clock, boot_number: bool) -> Self {
-        let record = Record {
-            gain_db: 20,
-            pad: false,
-            phantom: false,
-        };
         Self {
             clock,
             slots: vec![
                 Slot {
-                    now: record,
+                    now: START,
                     next: None
                 };
                 usize::from(INPUTS)
@@ -270,11 +266,6 @@ impl SimBox {
     /// The writes that the box took, in order.
     pub fn writes(&self) -> &[Logged] {
         &self.writes
-    }
-
-    /// The boot number, if the box has one.
-    pub const fn boot(&self) -> Option<u64> {
-        self.boot
     }
 
     /// The box goes away (`false`: no read or write answers, and the driver
@@ -554,7 +545,7 @@ impl Driver for ExampleDriver {
 
     fn read(&mut self, device: &str, input: u16) -> Result<Values, String> {
         if device != DEVICE_ID {
-            return Ok(EXTRA.values());
+            return Ok(START.values());
         }
         let slow = self.sim().slow.filter(|(slow, _)| *slow == input);
         if let Some((_, delay)) = slow {
@@ -568,7 +559,7 @@ impl Driver for ExampleDriver {
 
     fn read_all(&mut self, device: &str) -> Option<Result<Vec<(u16, Values)>, String>> {
         if device != DEVICE_ID {
-            return Some(Ok(vec![(0, EXTRA.values())]));
+            return Some(Ok(vec![(0, START.values())]));
         }
         let mut sim = self.sim();
         if !sim.whole {

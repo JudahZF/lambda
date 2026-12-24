@@ -71,8 +71,6 @@ pub struct Paths {
     root: PathBuf,
     shows: PathBuf,
     calibration: PathBuf,
-    tls: PathBuf,
-    clients: PathBuf,
     remote_clients: PathBuf,
     peer_client: PathBuf,
     tunnel: PathBuf,
@@ -88,8 +86,6 @@ impl Paths {
         let paths = Self {
             shows: root.join("shows"),
             calibration: root.join("calibration"),
-            tls: root.join("tls"),
-            clients: root.join("clients"),
             remote_clients: root.join("remote-clients"),
             peer_client: root.join("peer-client"),
             tunnel: root.join("tunnel"),
@@ -109,8 +105,6 @@ impl Paths {
         for dir in [
             &paths.shows,
             &paths.calibration,
-            &paths.tls,
-            &paths.clients,
             &paths.remote_clients,
             &paths.peer_client,
             &paths.tunnel,
@@ -164,17 +158,6 @@ impl Paths {
         self.root.join("control-side")
     }
 
-    /// The TLS directory: certificate and key.
-    pub fn tls(&self) -> &Path {
-        &self.tls
-    }
-
-    /// The paired clients directory.
-    pub fn clients(&self) -> &Path {
-        &self.clients
-    }
-
-    /// The Tunnel state directory.
     pub fn tunnel(&self) -> &Path {
         &self.tunnel
     }

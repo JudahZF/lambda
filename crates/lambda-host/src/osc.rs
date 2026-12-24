@@ -112,11 +112,11 @@ fn key_of(target: &ParamRef) -> Option<(&'static str, Arg)> {
     Some((key, *arg))
 }
 
+type DcaKey = fn(DcaId) -> ParamRef;
+type MuteKey = fn(MuteGroupId) -> ParamRef;
 /// The group parameters by key: the key after the group's address, the
 /// parameter that it names on a DCA and on a mute group. Both directions
 /// use this table, as [`KEYS`] for strips.
-type DcaKey = fn(DcaId) -> ParamRef;
-type MuteKey = fn(MuteGroupId) -> ParamRef;
 const GROUP_KEYS: [(&str, Option<DcaKey>, Option<MuteKey>); 3] = [
     ("fader", Some(ParamRef::DcaFader), None),
     ("mute", Some(ParamRef::DcaMute), None),

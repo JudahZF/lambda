@@ -427,10 +427,7 @@ pub struct RoleOptions {
 }
 
 impl RoleOptions {
-    /// The role flags. Each takes a value.
-    pub const FLAGS: [&str; 3] = ["--role", "--group", "--peer"];
-
-    /// Takes one of [`Self::FLAGS`] and its value.
+    /// Takes `--role`, `--group` or `--peer` and its value.
     ///
     /// # Errors
     /// The flag is given twice, is not a role flag, or its value is

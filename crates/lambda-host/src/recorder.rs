@@ -502,7 +502,7 @@ impl Recorder {
     /// The real-time side is gone: the take ends (a recording that the
     /// operator did not stop waits to go on), the player pauses.
     fn lose_session(&mut self) {
-        let Some(links) = self.links.take() else {
+        let (Some(links), Some(rate)) = (self.links.take(), self.rate) else {
             return;
         };
         drop(links);
@@ -516,7 +516,7 @@ impl Recorder {
                     part: take.part.saturating_add(1),
                     stopped: take.file,
                     since: take.progress,
-                    rate: self.rate.unwrap_or(0),
+                    rate,
                 });
                 self.notice = Some(
                     "The audio session restarts: the recording goes on in a new file when the \
@@ -714,16 +714,16 @@ impl Recorder {
         Ok(())
     }
 
-    /// Refuses a file that the folder does not have, or that a queued
-    /// delete or rename changes.
-    fn listed(&self, name: &str) -> Result<(), String> {
-        if !self.files.iter().any(|file| file.name == name) {
-            return Err(format!("No recording is named {name}"));
-        }
+    /// The file `name`. Refuses a file that the folder does not have, or that
+    /// a queued delete or rename changes.
+    fn listed(&self, name: &str) -> Result<&RecordingFile, String> {
+        let file = (self.files.iter())
+            .find(|file| file.name == name)
+            .ok_or_else(|| format!("No recording is named {name}"))?;
         if self.changing.iter().any(|changing| changing == name) {
             return Err(format!("{name} is being deleted or renamed"));
         }
-        Ok(())
+        Ok(file)
     }
 
     /// True if the take that runs writes the file `name`.
@@ -925,7 +925,6 @@ impl Recorder {
         base: &str,
         part: u32,
     ) -> Result<(), String> {
-        let rate = self.rate.unwrap_or(0);
         let file = if part == 1 {
             format!("{base}.wav")
         } else {
@@ -936,8 +935,9 @@ impl Recorder {
         if self.taken(&file, part > 1, None) {
             return Err(format!("A file named {file} is in use"));
         }
-        let links = (self.links.as_mut())
+        let (links, rate) = (self.links.as_mut())
             .filter(|links| links.attached())
+            .zip(self.rate)
             .ok_or("No audio clock runs: the recorder records only with a clock")?;
         let samples = usize::from(tracks) * rate as usize * RECORD_SECONDS;
         let (producer, consumer) = RingBuffer::new(samples);
@@ -986,11 +986,7 @@ impl Recorder {
     }
 
     fn load(&mut self, name: &str) -> Result<Option<Job>, String> {
-        self.listed(name)?;
-        let file = (self.files.iter())
-            .find(|file| file.name == name)
-            .cloned()
-            .ok_or_else(|| format!("No recording is named {name}"))?;
+        let file = self.listed(name)?.clone();
         if file.tracks > PLAYER_TRACKS {
             return Err(format!(
                 "{name} has {} tracks; the player has {PLAYER_TRACKS}",

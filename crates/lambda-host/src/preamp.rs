@@ -1079,15 +1079,7 @@ fn push_show(
             device.phantom = Some((true, now));
         }
         follow_phantom(device, &state, current, show_values.phantom, now);
-        let report = push(
-            backend,
-            device,
-            info,
-            &preamp.target,
-            show_values,
-            &state,
-            now,
-        );
+        let report = push(backend, device, info, show_values, &state, current, now);
         wanted.insert(preamp.target.clone(), report);
     }
     // A target that the show does not name keeps nothing of a push: a
@@ -1213,15 +1205,12 @@ fn push(
     backend: &mut dyn PreampBackend,
     device: &mut Device,
     info: &PreampInfo,
-    target: &PreampTarget,
     show: PreampValues,
     state: &PreampState,
+    current: PreampValues,
     now: Instant,
 ) -> (Vec<PreampValue>, Option<bool>) {
-    let offer = &info.offer;
-    let Some(current) = state.values else {
-        return (Vec::new(), None);
-    };
+    let PreampInfo { target, offer, .. } = info;
     let open = open_levels(device, offer, show, state, current, now);
     let settle = Duration::from_millis(u64::from(offer.pad_settle_ms));
     let settling = device

@@ -763,9 +763,6 @@ impl Supervisor {
             }
             *hello = true;
         }
-        if !*hello && (!devices.is_empty() || !newest.is_empty()) {
-            fault.get_or_insert("the driver sent a message before its hello".into());
-        }
         let silence = SILENCE / self.scale;
         if heard.is_none_or(|heard| now.saturating_duration_since(heard) >= silence) {
             fault.get_or_insert(format!(

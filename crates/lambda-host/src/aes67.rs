@@ -33,7 +33,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lambda_engine::runtime::IoSide;
-use lambda_model::{AES67_CHANNELS, Aes67, PacketTime, PtpDomain, SampleRate, Show, StreamId};
+use lambda_model::{AES67_CHANNELS, PacketTime, PtpDomain, SampleRate, Show, StreamId};
 use lambda_protocol::{
     Aes67Report, Aes67Telemetry, ClockIdentity, EngineId, FoundStream, PtpState, RefClock,
     StreamCounters, StreamEncoding, StreamReport, StreamState,
@@ -381,26 +381,6 @@ impl Aes67Io {
             }
         }
         self.sap.announce(announce);
-    }
-}
-
-/// The AES67 report of a show whose AES67 I/O does not run: PTP unlocked,
-/// nothing found, every stream waiting.
-pub fn idle_report(aes67: &Aes67) -> Aes67Report {
-    Aes67Report {
-        ptp: PtpState::Unlocked,
-        grandmaster: None,
-        found: Vec::new(),
-        streams: aes67
-            .receives
-            .iter()
-            .map(|receive| receive.id)
-            .chain(aes67.sends.iter().map(|send| send.id))
-            .map(|stream| StreamReport {
-                stream,
-                state: StreamState::Waiting,
-            })
-            .collect(),
     }
 }
 
