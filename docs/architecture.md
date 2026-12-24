@@ -874,6 +874,11 @@ call. They match Tunnel `docs/architecture.md` section 10.
   a stored table of another version does not load, and the host measures
   again.
 
+Admission prices each delay stage past the first as one bus input op per
+channel, the smallest measured op that holds a delay line. This is
+conservative: 64 outputs at 100 ms measured 0.95 ms per block in a debug
+build against 2.6 ms admitted.
+
 ### 5.1 Plug-in racks
 
 VST3 plug-ins run in Superposition's worker processes, outside the engine.
@@ -1148,6 +1153,12 @@ VST3 plug-ins run in Superposition's worker processes, outside the engine.
   fake's own clock like the supervisor: the newest request applies after
   its wait also when the engine stops asking. The fake can answer that it
   cannot switch now (`FakeRack::set_switch_unavailable`).
+
+Measured on 10 December 2026 (Ryzen 5 9600X, 64 frames at 48 kHz, no
+plug-in cores): a worker's block took 4 to 6 µs (99th percentile, mostly the
+wake), and 360,000 blocks at 32 frames had no miss. The host's own cost of a
+plug-in slot is 180 ns for one gain slot at 32 frames and 1.26 µs for eight
+(411 ns and 3.17 µs before the control path changed).
 
 ### 5.2 Meters and the analyser
 
@@ -3884,6 +3895,10 @@ generation.
 - *Clocks.* The guest's ticks are its own (QPC). A VM worker writes its
   claim and completion ticks anchored at the host's publication tick
   (`MonotonicClock::slot_tick`); the host's deadline decides late or fault.
+
+Measured on the same machine: 200 value writes and a state save take 2 ms
+(4 ms under Wine), one state save 0.06 ms (4.3 ms when the control thread
+polled), and the display text after a write 0.08 ms.
 
 ### 8.10 Remote preamps
 

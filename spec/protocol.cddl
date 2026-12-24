@@ -2377,8 +2377,9 @@ edit = [0, channel, u32]                      ; AddChannel: channel, at
      / [45, scene-pointers]                   ; SetScenePointers
      / [48, dca, u32]                         ; AddDca: group, at
      / [49, mute-group, u32]                  ; AddMuteGroup: group, at
-     / [50, group-ref]                        ; RemoveGroup: also its MIDI bindings and
-                                              ; layer columns; scene bodies keep values
+     / [50, group-ref]                        ; RemoveGroup: also its MIDI bindings,
+                                              ; layer columns, soft keys and scene actions;
+                                              ; scene bodies keep values
      / [51, group-ref, u32]                   ; MoveGroup: group, to (in the order of its kind)
      / [52, group-ref, strip-ref, bool]       ; SetMember: true adds, false removes; no plan
      / [53, group-ref, tstr]                  ; RenameGroup

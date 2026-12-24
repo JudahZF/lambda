@@ -1,7 +1,7 @@
 //! Surround buses in the offline engine (`spec/dsp/base.md`, "Bus
 //! formats"): the panner on a send into an N-channel bus, the LFE level,
-//! the fold to stereo on the cue bus and into a stereo bus, and linked
-//! dynamics groups.
+//! the fold to stereo on the cue bus and into a stereo bus, linked dynamics
+//! groups, and the same output for any worker count.
 
 #![allow(clippy::float_cmp, reason = "the spec names exact gains")]
 
@@ -364,6 +364,54 @@ fn a_compressor_on_a_surround_bus_links_its_groups() {
         (left - back).abs() < 1e-5,
         "same gain on L and Rs: {left} {back}"
     );
+}
+
+/// A surround show renders bit-identically for 1, 2 and 8 workers.
+#[test]
+fn renders_are_the_same_for_any_worker_count() {
+    let renders: Vec<Planar> = [1, 2, 8]
+        .into_iter()
+        .map(|workers| {
+            let (mut show, _, bus) = show(Width::Stereo, BusFormat::Surround714);
+            show.channels[0].position = Position {
+                azimuth: 70.0,
+                elevation: 20.0,
+                divergence: 40.0,
+                centre: 50.0,
+                spread: 45.0,
+            };
+            show.channels[0].sends[0].lfe_db = -10.0;
+            let stereo = BusId::generate();
+            show.buses[0]
+                .sends
+                .push(BusSend::new(stereo, Tap::PostFader));
+            show.buses.push(Bus::new(
+                stereo,
+                BusPreset::Group,
+                BusFormat::Stereo,
+                BusProfile::In32,
+            ));
+            show.patch.outputs.push(OutputPatch {
+                source: OutputSource::Bus(stereo),
+                output: IoChannel(12),
+                group: None,
+            });
+            let _ = bus;
+            render(show, workers, 8, input)
+        })
+        .collect();
+    for render in &renders[1..] {
+        for k in 0..usize::from(OUTPUTS) {
+            assert!(
+                render
+                    .channel(k)
+                    .iter()
+                    .zip(renders[0].channel(k))
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "output {k}"
+            );
+        }
+    }
 }
 
 /// A metered tap on a 5.1 bus meters its fold to stereo: a mono source at C
