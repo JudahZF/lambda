@@ -66,11 +66,11 @@ microseconds; the rows replace the default table. serve prints the table in use.
 then counts them, and a rack that they do not fit is refused. --plugin-costs-force
 imports a report of another machine too; its costs are marked foreign. A plug-in that
 runs alone in a rack gets a learned cost from the running engine: it is advisory, never
-refuses a show, and the host warns when it does not fit. Clear costs in Setup, Plug-ins.
+refuses a show, and the host warns when it does not fit.
 Install plug-ins from the console or over SSH: on Linux into ~/.vst3 of the engine's
 user or the Wine prefix in the data directory, on macOS into /Library/Audio/Plug-Ins/VST3
 or ~/Library/Audio/Plug-Ins/VST3. Then restart serve. These options are saved too.
---web DIR serves the web client (a directory with index.html and its WebAssembly build)
+--web DIR serves the web client (the bundle of nix build .#lambda-web)
 on the control port: open https://HOST:PORT/ in a browser. It is not saved.
 --fake-preamps N is a development option: N fake remote preamps (Phonon's ranges) on
 the first N inputs, so that the preamp controls can be tried with no hardware. It is
