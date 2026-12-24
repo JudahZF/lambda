@@ -1,6 +1,6 @@
-//! Every FX kind and its fixed facts: wire codes, names, families, which
-//! kinds take a key or report gain reduction, and the Qubit baseline.
-//! [`FxKind::params`] and [`FxKind::meters`] are in `fx/mod.rs`.
+//! Every FX kind and its fixed facts: wire codes, names, and which kinds
+//! take a key or report gain reduction. [`FxKind::params`] and
+//! [`FxKind::meters`] are in `fx/mod.rs`.
 //!
 //! [`FxKind::Plugin`] has no kernel in `lambda-dsp`: an engine hosts it (a
 //! VST3 rack). Its parameters belong to each instance, not to this
@@ -53,11 +53,9 @@ pub enum FxKind {
     DualExpander = 18,
     /// A transient shaper: attack and sustain gain.
     TransientShaper = 19,
-    /// A gated reverb.
     GatedReverb = 20,
     /// Chorus, ensemble, dimension and doubler models.
     Chorus = 21,
-    /// Flanger.
     Flanger = 22,
     /// Phaser with 4, 8 or 12 stages.
     Phaser = 23,
@@ -77,59 +75,6 @@ pub enum FxKind {
     Harmoniser = 30,
     /// A guitar and bass amplifier with a cabinet.
     AmpCab = 31,
-}
-
-/// A family of FX kinds: kinds that an operator finds together and that a
-/// UI shows with the same kind of view. [`FxKind::family`] is the one
-/// source.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum FxFamily {
-    /// Parametric and filter EQs, with a frequency response.
-    Eq,
-    /// The graphic EQ: a fader for each band.
-    GraphicEq,
-    /// Single-band dynamics: compressors, gates, expanders, the de-esser,
-    /// the transient shaper and the limiter.
-    Dynamics,
-    /// The multiband compressor.
-    Multiband,
-    /// Reverbs and delays.
-    Time,
-    /// Modulation and pitch: chorus, flanger, phaser, pitch shifter,
-    /// rotary speaker, vocal tuner and harmoniser.
-    Modulation,
-    /// Tone and colour: saturation, bass enhancement and the amp.
-    Colour,
-    /// A hosted plug-in.
-    Plugin,
-}
-
-impl FxFamily {
-    /// Every family, in the order that a UI lists them.
-    pub const ALL: [Self; 8] = [
-        Self::Eq,
-        Self::GraphicEq,
-        Self::Dynamics,
-        Self::Multiband,
-        Self::Time,
-        Self::Modulation,
-        Self::Colour,
-        Self::Plugin,
-    ];
-
-    /// The name shown to operators.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Eq => "EQ",
-            Self::GraphicEq => "Graphic EQ",
-            Self::Dynamics => "Dynamics",
-            Self::Multiband => "Multiband",
-            Self::Time => "Reverb and delay",
-            Self::Modulation => "Modulation and pitch",
-            Self::Colour => "Tone and colour",
-            Self::Plugin => "Plug-in",
-        }
-    }
 }
 
 impl FxKind {
@@ -203,7 +148,6 @@ impl FxKind {
         Self::AmpCab,
     ];
 
-    /// The name shown to operators.
     pub const fn name(self) -> &'static str {
         match self {
             Self::EqBand => "EQ band",
@@ -237,39 +181,6 @@ impl FxKind {
             Self::VocalTuner => "Vocal Tuner",
             Self::Harmoniser => "Harmoniser",
             Self::AmpCab => "Amp + Cab",
-        }
-    }
-
-    /// The family of the kind.
-    pub const fn family(self) -> FxFamily {
-        match self {
-            Self::EqBand
-            | Self::HpLp
-            | Self::Eq4
-            | Self::Eq8
-            | Self::Eq12
-            | Self::ConsoleEq
-            | Self::DynamicEq => FxFamily::Eq,
-            Self::GraphicEq => FxFamily::GraphicEq,
-            Self::Compressor
-            | Self::Gate
-            | Self::Expander
-            | Self::DualExpander
-            | Self::DeEsser
-            | Self::CharacterCompressor
-            | Self::TransientShaper
-            | Self::Limiter => FxFamily::Dynamics,
-            Self::Multiband => FxFamily::Multiband,
-            Self::Reverb | Self::GatedReverb | Self::Delay => FxFamily::Time,
-            Self::Chorus
-            | Self::Flanger
-            | Self::Phaser
-            | Self::PitchShift
-            | Self::Rotary
-            | Self::VocalTuner
-            | Self::Harmoniser => FxFamily::Modulation,
-            Self::ToneSaturation | Self::BassEnhancer | Self::AmpCab => FxFamily::Colour,
-            Self::Plugin => FxFamily::Plugin,
         }
     }
 
@@ -313,14 +224,6 @@ impl FxKind {
                 | Self::CharacterCompressor
                 | Self::DualExpander
         )
-    }
-
-    /// True if the kind is in the Qubit FX baseline: the kinds up to
-    /// [`FxKind::ToneSaturation`]. Qubit does not run reverb, delay,
-    /// plug-ins or the kinds from code 13 on; the Qubit role decides when
-    /// it adopts them.
-    pub const fn in_qubit_baseline(self) -> bool {
-        (self as u16) <= Self::ToneSaturation as u16
     }
 }
 
@@ -378,16 +281,6 @@ mod tests {
             assert_eq!(FxKind::try_from(u16::from(kind)), Ok(kind));
         }
         assert_eq!(FxKind::try_from(0), Err(UnknownFxKind(0)));
-    }
-
-    #[test]
-    fn qubit_baseline_ends_at_tone_saturation() {
-        let inside: Vec<FxKind> = FxKind::ALL
-            .into_iter()
-            .filter(|kind| kind.in_qubit_baseline())
-            .collect();
-        assert_eq!(inside, FxKind::KERNELS[..9]);
-        assert_eq!(inside.last(), Some(&FxKind::ToneSaturation));
     }
 
     /// Every descriptor list (each FX kind and the base strip) is well formed.

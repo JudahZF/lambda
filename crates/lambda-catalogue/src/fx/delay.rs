@@ -2,8 +2,7 @@
 
 use crate::{ParamDesc, Unit};
 
-/// The note division choices of the tempo sync.
-pub const DIVISIONS: &[&str] = &[
+const DIVISIONS: &[&str] = &[
     "1/2",
     "dotted 1/4",
     "1/4",
@@ -20,13 +19,11 @@ pub const DIVISIONS: &[&str] = &[
 pub const MAX_TIME_MS: f32 = 2_000.0;
 /// A low-pass at this value is off.
 pub const LOW_PASS_OFF_HZ: f32 = 20_000.0;
-/// The character choices.
-pub const CHARACTERS: &[&str] = &["Digital", "BBD Echo", "Tape Echo"];
+const CHARACTERS: &[&str] = &["Digital", "BBD Echo", "Tape Echo"];
 /// The age of a new delay, in percent.
 pub const DEFAULT_AGE_PERCENT: f32 = 25.0;
 
-/// The parameters of [`FxKind::Delay`](crate::FxKind::Delay).
-pub const DELAY_PARAMS: &[ParamDesc] = &[
+pub(crate) const DELAY_PARAMS: &[ParamDesc] = &[
     ParamDesc::log(1, "time_ms", "Time", Unit::Ms, 1.0, MAX_TIME_MS, 350.0),
     ParamDesc::linear(
         2,

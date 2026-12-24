@@ -2,8 +2,7 @@
 
 use crate::{ParamDesc, Unit};
 
-/// The parameters of [`FxKind::TransientShaper`](crate::FxKind::TransientShaper).
-pub const TRANSIENT_SHAPER_PARAMS: &[ParamDesc] = &[
+pub(crate) const TRANSIENT_SHAPER_PARAMS: &[ParamDesc] = &[
     ParamDesc::linear(1, "attack_db", "Attack", Unit::Db, -24.0, 24.0, 0.0),
     ParamDesc::linear(2, "sustain_db", "Sustain", Unit::Db, -24.0, 24.0, 0.0),
     ParamDesc::log(

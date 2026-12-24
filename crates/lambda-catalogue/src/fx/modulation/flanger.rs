@@ -4,13 +4,11 @@ use crate::{ParamDesc, Unit};
 
 use super::SHAPES;
 
-/// The model choices.
-pub const MODELS: &[&str] = &["Soft", "Vintage", "Through-zero"];
+const MODELS: &[&str] = &["Soft", "Vintage", "Through-zero"];
 /// The largest manual delay, in milliseconds.
 pub const MAX_MANUAL_MS: f32 = 10.0;
 
-/// The parameters of [`FxKind::Flanger`](crate::FxKind::Flanger).
-pub const FLANGER_PARAMS: &[ParamDesc] = &[
+pub(crate) const FLANGER_PARAMS: &[ParamDesc] = &[
     ParamDesc::choice(1, "model", "Model", MODELS, 1),
     ParamDesc::log(2, "rate_hz", "Rate", Unit::Hz, 0.02, 10.0, 0.25),
     ParamDesc::linear(3, "depth_percent", "Depth", Unit::Percent, 0.0, 100.0, 70.0),

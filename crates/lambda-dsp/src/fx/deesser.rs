@@ -68,20 +68,6 @@ fn wanted_reduction_db(level_db: f32, threshold_db: f32, amount_db: f32) -> f32 
     (level_db - threshold_db).clamp(0.0, amount_db)
 }
 
-/// The settled static curve of a [`DeEsser`].
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct DeEsserCurve {
-    threshold: f32,
-    amount: f32,
-}
-
-impl DeEsserCurve {
-    /// The output level for a band RMS level of `input_db`, both in dBFS.
-    pub(crate) fn output_db(self, input_db: f32) -> f32 {
-        input_db - wanted_reduction_db(input_db, self.threshold, self.amount)
-    }
-}
-
 /// A linked wideband de-esser with a band-pass RMS detector.
 #[derive(Debug)]
 pub struct DeEsser {
@@ -105,12 +91,132 @@ pub struct DeEsser {
 }
 
 impl DeEsser {
-    /// One block, keyed from `key` or from the audio. See
-    /// [`Kernel::process_keyed`]. The listen output is the band-passed key.
+    /// One chunk of [`Self::run`] while no control moves, with the same bits.
+    /// The controls are constants of the loops, not one value per frame.
+    fn run_settled(
+        &mut self,
+        channels: &mut [&mut [f32]],
+        key: Option<&[&[f32]]>,
+        listen: &mut Option<&mut [&mut [f32]]>,
+        start: usize,
+        len: usize,
+        quiet: f64,
+    ) {
+        let (threshold, amount) = (self.threshold.value(), self.amount.value());
+        let (attack, release) = (self.attack_coefficient, self.release_coefficient);
+        let (band, kept) = (self.coefficients, self.power_coefficient);
+        let mut keys = KeyChunk::read(channels, key, start, len);
+        let mut band_power = [0.0_f32; CHUNK];
+        let mut last = self.band_power;
+        for (i, band_power) in band_power[..len].iter_mut().enumerate() {
+            let mut power = 0.0_f32;
+            for (samples, state) in keys.channels_mut().iter_mut().zip(&mut self.bands) {
+                samples[i] = state.process(samples[i], band);
+                power = power.max(samples[i] * samples[i]);
+            }
+            last = flush_predicted(kept * last + (1.0 - kept) * power);
+            *band_power = last;
+        }
+        self.band_power = last;
+        keys.listen(listen, start);
+        let mut desired = [0.0_f32; CHUNK];
+        for (desired, &power) in desired[..len].iter_mut().zip(&band_power) {
+            let wanted = wanted_reduction_db(0.5 * fast_level_db(power), threshold, amount);
+            let loud = power > 0.0 && f64::from(power) >= quiet;
+            *desired = if loud { wanted } else { 0.0 };
+        }
+        let mut reduction = [0.0_f32; CHUNK];
+        let (mut most, mut loudest) = (self.block_reduction_db, self.block_power);
+        for i in 0..len {
+            reduction[i] = self.follow(desired[i], attack, release, amount);
+            most = most.max(reduction[i]);
+            loudest = loudest.max(band_power[i]);
+        }
+        (self.block_reduction_db, self.block_power) = (most, loudest);
+        apply_reduction(channels, start, &reduction[..len]);
+    }
+
+    /// One frame of the reduction: it follows `desired` dB with the attack
+    /// or the release coefficient. Returns the new reduction.
+    fn follow(&mut self, desired: f32, attack: f32, release: f32, amount: f32) -> f32 {
+        let coefficient = if desired > self.reduction_db {
+            attack
+        } else {
+            release
+        };
+        let next = desired + coefficient * (self.reduction_db - desired);
+        // `next.clamp(0.0, amount)`, with the common case as a branch that the
+        // predictor learns, off the dependency chain. In `0..=amount` the
+        // clamp returns `next` and cannot panic.
+        let next = if (0.0..=amount).contains(&next) {
+            next
+        } else {
+            cold_path();
+            next.clamp(0.0, amount)
+        };
+        self.reduction_db = flush_predicted(next);
+        self.reduction_db
+    }
+}
+
+impl Kernel for DeEsser {
+    const PARAMS: &'static [ParamDesc] = crate::FxKind::DeEsser.params();
+
+    const METERS: &'static [MeterDesc] = crate::FxKind::DeEsser.meters();
+
+    fn latency(_rate: SampleRate) -> u32 {
+        0
+    }
+
+    fn new(config: &KernelConfig) -> Self {
+        let rate = config.rate();
+        let frequency = Self::PARAMS[0].default;
+        let threshold = Self::PARAMS[1].default;
+        let amount = Self::PARAMS[2].default;
+        let q = Self::PARAMS[3].default;
+        let attack = Self::PARAMS[4].default;
+        let release = Self::PARAMS[5].default;
+        Self {
+            rate,
+            frequency: Smoother::new(frequency, rate, PARAM_RAMP_MS),
+            q: Smoother::new(q, rate, PARAM_RAMP_MS),
+            threshold: Smoother::new(threshold, rate, PARAM_RAMP_MS),
+            amount: Smoother::new(amount, rate, PARAM_RAMP_MS),
+            attack: Smoother::new(attack, rate, PARAM_RAMP_MS),
+            release: Smoother::new(release, rate, PARAM_RAMP_MS),
+            coefficients: BandCoefficients::new(rate, frequency, q),
+            bands: [BandState::default(); 2],
+            power_coefficient: time_coefficient(rate, DETECTOR_MS),
+            attack_coefficient: time_coefficient(rate, attack),
+            release_coefficient: time_coefficient(rate, release),
+            band_power: 0.0,
+            reduction_db: 0.0,
+            block_reduction_db: 0.0,
+            block_power: 0.0,
+        }
+    }
+
+    fn set_param(&mut self, id: ParamId, value: f32) {
+        match id.0 {
+            1 => self.frequency.set_target(value),
+            2 => self.threshold.set_target(value),
+            3 => self.amount.set_target(value),
+            4 => self.q.set_target(value),
+            5 => self.attack.set_target(value),
+            6 => self.release.set_target(value),
+            _ => {}
+        }
+    }
+
+    fn process(&mut self, channels: &mut [&mut [f32]]) {
+        self.process_keyed(channels, None, None);
+    }
+
+    /// The listen output is the band-passed key.
     /// Each chunk runs in stages: the ramps and coefficients, the band
     /// filter and its power (serial), the wanted reduction, the reduction
     /// (serial) and the gain.
-    fn run(
+    fn process_keyed(
         &mut self,
         channels: &mut [&mut [f32]],
         key: Option<&[&[f32]]>,
@@ -208,144 +314,6 @@ impl DeEsser {
             self.block_reduction_db = largest(self.block_reduction_db, &reduction[..len]);
             apply_reduction(channels, start, &reduction[..len]);
         }
-    }
-
-    /// One chunk of [`Self::run`] while no control moves, with the same bits.
-    /// The controls are constants of the loops, not one value per frame.
-    fn run_settled(
-        &mut self,
-        channels: &mut [&mut [f32]],
-        key: Option<&[&[f32]]>,
-        listen: &mut Option<&mut [&mut [f32]]>,
-        start: usize,
-        len: usize,
-        quiet: f64,
-    ) {
-        let (threshold, amount) = (self.threshold.value(), self.amount.value());
-        let (attack, release) = (self.attack_coefficient, self.release_coefficient);
-        let (band, kept) = (self.coefficients, self.power_coefficient);
-        let mut keys = KeyChunk::read(channels, key, start, len);
-        let mut band_power = [0.0_f32; CHUNK];
-        let mut last = self.band_power;
-        for (i, band_power) in band_power[..len].iter_mut().enumerate() {
-            let mut power = 0.0_f32;
-            for (samples, state) in keys.channels_mut().iter_mut().zip(&mut self.bands) {
-                samples[i] = state.process(samples[i], band);
-                power = power.max(samples[i] * samples[i]);
-            }
-            last = flush_predicted(kept * last + (1.0 - kept) * power);
-            *band_power = last;
-        }
-        self.band_power = last;
-        keys.listen(listen, start);
-        let mut desired = [0.0_f32; CHUNK];
-        for (desired, &power) in desired[..len].iter_mut().zip(&band_power) {
-            let wanted = wanted_reduction_db(0.5 * fast_level_db(power), threshold, amount);
-            let loud = power > 0.0 && f64::from(power) >= quiet;
-            *desired = if loud { wanted } else { 0.0 };
-        }
-        let mut reduction = [0.0_f32; CHUNK];
-        let (mut most, mut loudest) = (self.block_reduction_db, self.block_power);
-        for i in 0..len {
-            reduction[i] = self.follow(desired[i], attack, release, amount);
-            most = most.max(reduction[i]);
-            loudest = loudest.max(band_power[i]);
-        }
-        (self.block_reduction_db, self.block_power) = (most, loudest);
-        apply_reduction(channels, start, &reduction[..len]);
-    }
-
-    /// One frame of the reduction: it follows `desired` dB with the attack
-    /// or the release coefficient. Returns the new reduction.
-    fn follow(&mut self, desired: f32, attack: f32, release: f32, amount: f32) -> f32 {
-        let coefficient = if desired > self.reduction_db {
-            attack
-        } else {
-            release
-        };
-        let next = desired + coefficient * (self.reduction_db - desired);
-        // `next.clamp(0.0, amount)`, with the common case as a branch that the
-        // predictor learns, off the dependency chain. In `0..=amount` the
-        // clamp returns `next` and cannot panic.
-        let next = if (0.0..=amount).contains(&next) {
-            next
-        } else {
-            cold_path();
-            next.clamp(0.0, amount)
-        };
-        self.reduction_db = flush_predicted(next);
-        self.reduction_db
-    }
-
-    /// The settled static curve.
-    pub(crate) fn transfer(&self) -> DeEsserCurve {
-        DeEsserCurve {
-            threshold: self.threshold.value(),
-            amount: self.amount.value(),
-        }
-    }
-}
-
-impl Kernel for DeEsser {
-    const PARAMS: &'static [ParamDesc] = lambda_catalogue::fx::deesser::DE_ESSER_PARAMS;
-
-    const METERS: &'static [MeterDesc] = lambda_catalogue::fx::deesser::DE_ESSER_METERS;
-
-    fn latency(_rate: SampleRate) -> u32 {
-        0
-    }
-
-    fn new(config: &KernelConfig) -> Self {
-        let rate = config.rate();
-        let frequency = Self::PARAMS[0].default;
-        let threshold = Self::PARAMS[1].default;
-        let amount = Self::PARAMS[2].default;
-        let q = Self::PARAMS[3].default;
-        let attack = Self::PARAMS[4].default;
-        let release = Self::PARAMS[5].default;
-        Self {
-            rate,
-            frequency: Smoother::new(frequency, rate, PARAM_RAMP_MS),
-            q: Smoother::new(q, rate, PARAM_RAMP_MS),
-            threshold: Smoother::new(threshold, rate, PARAM_RAMP_MS),
-            amount: Smoother::new(amount, rate, PARAM_RAMP_MS),
-            attack: Smoother::new(attack, rate, PARAM_RAMP_MS),
-            release: Smoother::new(release, rate, PARAM_RAMP_MS),
-            coefficients: BandCoefficients::new(rate, frequency, q),
-            bands: [BandState::default(); 2],
-            power_coefficient: time_coefficient(rate, DETECTOR_MS),
-            attack_coefficient: time_coefficient(rate, attack),
-            release_coefficient: time_coefficient(rate, release),
-            band_power: 0.0,
-            reduction_db: 0.0,
-            block_reduction_db: 0.0,
-            block_power: 0.0,
-        }
-    }
-
-    fn set_param(&mut self, id: ParamId, value: f32) {
-        match id.0 {
-            1 => self.frequency.set_target(value),
-            2 => self.threshold.set_target(value),
-            3 => self.amount.set_target(value),
-            4 => self.q.set_target(value),
-            5 => self.attack.set_target(value),
-            6 => self.release.set_target(value),
-            _ => {}
-        }
-    }
-
-    fn process(&mut self, channels: &mut [&mut [f32]]) {
-        self.run(channels, None, None);
-    }
-
-    fn process_keyed(
-        &mut self,
-        channels: &mut [&mut [f32]],
-        key: Option<&[&[f32]]>,
-        listen: Option<&mut [&mut [f32]]>,
-    ) {
-        self.run(channels, key, listen);
     }
 
     fn reset(&mut self) {

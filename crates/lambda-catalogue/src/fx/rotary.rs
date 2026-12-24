@@ -5,8 +5,7 @@ use crate::{ParamDesc, Unit};
 /// The speed choices.
 pub const SPEEDS: &[&str] = &["Slow", "Fast", "Stop"];
 
-/// The parameters of [`FxKind::Rotary`](crate::FxKind::Rotary).
-pub const ROTARY_PARAMS: &[ParamDesc] = &[
+pub(crate) const ROTARY_PARAMS: &[ParamDesc] = &[
     ParamDesc::linear(1, "mix_percent", "Mix", Unit::Percent, 0.0, 100.0, 100.0),
     ParamDesc::choice(2, "speed", "Speed", SPEEDS, 0),
     ParamDesc::log(

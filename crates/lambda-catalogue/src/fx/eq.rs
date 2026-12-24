@@ -2,8 +2,7 @@
 
 use crate::{ParamDesc, Unit};
 
-/// The shapes of an EQ band.
-pub const SHAPES: &[&str] = &["Bell", "Low shelf", "High shelf"];
+pub(crate) const SHAPES: &[&str] = &["Bell", "Low shelf", "High shelf"];
 /// The shapes of an `Eq12` band: the three band shapes, then two cuts.
 const CUT_SHAPES: &[&str] = &["Bell", "Low shelf", "High shelf", "High-pass", "Low-pass"];
 /// The Q of a new EQ band.
@@ -47,8 +46,7 @@ macro_rules! band_params {
     };
 }
 
-/// The parameters of [`FxKind::EqBand`](crate::FxKind::EqBand).
-pub const EQ_BAND_PARAMS: &[ParamDesc] = &[
+pub(crate) const EQ_BAND_PARAMS: &[ParamDesc] = &[
     ParamDesc::choice(1, "shape", "Shape", SHAPES, 0),
     ParamDesc::log(2, "freq_hz", "Frequency", Unit::Hz, 20.0, 20_000.0, 1_000.0),
     ParamDesc::linear(3, "gain_db", "Gain", Unit::Db, -18.0, 18.0, 0.0),
@@ -56,12 +54,10 @@ pub const EQ_BAND_PARAMS: &[ParamDesc] = &[
     ParamDesc::toggle(5, "enabled", "Enabled", true),
 ];
 
-/// The parameters of [`FxKind::Eq4`](crate::FxKind::Eq4).
-pub const EQ4_PARAMS: &[ParamDesc] =
+pub(crate) const EQ4_PARAMS: &[ParamDesc] =
     band_params![SHAPES; (1, 120.0), (2, 480.0), (3, 2_000.0), (4, 8_500.0)];
 
-/// The parameters of [`FxKind::Eq8`](crate::FxKind::Eq8).
-pub const EQ8_PARAMS: &[ParamDesc] = band_params![
+pub(crate) const EQ8_PARAMS: &[ParamDesc] = band_params![
     SHAPES;
     (1, 60.0),
     (2, 120.0),
@@ -73,8 +69,7 @@ pub const EQ8_PARAMS: &[ParamDesc] = band_params![
     (8, 8_000.0),
 ];
 
-/// The parameters of [`FxKind::Eq12`](crate::FxKind::Eq12).
-pub const EQ12_PARAMS: &[ParamDesc] = band_params![
+pub(crate) const EQ12_PARAMS: &[ParamDesc] = band_params![
     CUT_SHAPES;
     (1, 40.0),
     (2, 63.0),
@@ -90,8 +85,7 @@ pub const EQ12_PARAMS: &[ParamDesc] = band_params![
     (12, 8_000.0),
 ];
 
-/// The parameters of [`FxKind::HpLp`](crate::FxKind::HpLp).
-pub const HP_LP_PARAMS: &[ParamDesc] = &[
+pub(crate) const HP_LP_PARAMS: &[ParamDesc] = &[
     ParamDesc::choice(1, "mode", "Mode", &["High-pass", "Low-pass"], 0),
     ParamDesc::choice(2, "slope", "Slope", &["12 dB/oct", "24 dB/oct"], 0),
     ParamDesc::log(3, "freq_hz", "Frequency", Unit::Hz, 10.0, 20_000.0, 80.0),

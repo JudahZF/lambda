@@ -289,7 +289,7 @@ fn half_spread_turns(spread: f32) -> f64 {
 }
 
 impl Kernel for Rotary {
-    const PARAMS: &'static [ParamDesc] = lambda_catalogue::fx::rotary::ROTARY_PARAMS;
+    const PARAMS: &'static [ParamDesc] = crate::FxKind::Rotary.params();
 
     fn latency(_rate: SampleRate) -> u32 {
         0

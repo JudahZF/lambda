@@ -17,20 +17,8 @@ use crate::{
 
 use super::block::{FRAMES, fill};
 use super::pitch::{DelayLine, Places, Shifter, Taps, fill_pan, mix_run, mono_input};
-use super::pitch_detect::{
-    DORIAN, MAJOR, MINOR, MIXOLYDIAN, PENTATONIC_MAJOR, PENTATONIC_MINOR, PitchDetector,
-    nearest_note, scale_step,
-};
+use super::pitch_detect::{PitchDetector, SCALES, nearest_note, scale_step};
 
-/// The pitch classes of each `scale` choice.
-const SCALE_NOTES: [&[i32]; 6] = [
-    MAJOR,
-    MINOR,
-    PENTATONIC_MAJOR,
-    PENTATONIC_MINOR,
-    DORIAN,
-    MIXOLYDIAN,
-];
 /// The tap sweep window, as in `PitchShift`.
 const WINDOW_MS: f64 = 30.0;
 /// `AutoKey` harmonises the root in octave 4 until the first voiced estimate.
@@ -102,7 +90,6 @@ pub struct Harmoniser {
 impl Harmoniser {
     /// Sets the sweep step and hold of voice `index` from its interval, the
     /// mode, the scale and the input note.
-    #[allow(clippy::float_cmp, reason = "a hold is for an exact zero shift")]
     fn update_shift(&mut self, index: usize) {
         let note = self.note.unwrap_or(self.root + FIRST_OCTAVE_NOTE);
         let voice = &mut self.voices[index];
@@ -173,9 +160,9 @@ impl Harmoniser {
 }
 
 impl Kernel for Harmoniser {
-    const PARAMS: &'static [ParamDesc] = lambda_catalogue::fx::harmoniser::HARMONISER_PARAMS;
+    const PARAMS: &'static [ParamDesc] = crate::FxKind::Harmoniser.params();
 
-    const METERS: &'static [MeterDesc] = lambda_catalogue::fx::harmoniser::HARMONISER_METERS;
+    const METERS: &'static [MeterDesc] = crate::FxKind::Harmoniser.meters();
 
     fn latency(_rate: SampleRate) -> u32 {
         0
@@ -201,7 +188,7 @@ impl Kernel for Harmoniser {
             taps: Taps::IDLE,
             fixed: false,
             root: 0,
-            scale: MAJOR,
+            scale: SCALES[1],
             mix: Smoother::new(0.0, rate, PARAM_RAMP_MS),
             note: None,
             detected_midi: 0.0,
@@ -229,7 +216,7 @@ impl Kernel for Harmoniser {
                 self.update_shifts();
             }
             3 => {
-                self.scale = SCALE_NOTES[value.round().clamp(0.0, 5.0) as usize];
+                self.scale = SCALES[1 + value.round().clamp(0.0, 5.0) as usize];
                 self.update_shifts();
             }
             4 => self.mix.set_target(value / 100.0),

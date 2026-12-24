@@ -122,15 +122,11 @@ macro_rules! multiband_params {
     };
 }
 
-/// The parameters of [`FxKind::DynamicEq`](crate::FxKind::DynamicEq).
-pub const DYNAMIC_EQ_PARAMS: &[ParamDesc] =
+pub(crate) const DYNAMIC_EQ_PARAMS: &[ParamDesc] =
     dynamic_eq_params![(1, 120.0), (2, 480.0), (3, 2_000.0), (4, 8_500.0),];
 
-/// The meter values of [`FxKind::DynamicEq`](crate::FxKind::DynamicEq).
-pub const DYNAMIC_EQ_METERS: &[MeterDesc] = BAND_CHANGES;
+pub(crate) const DYNAMIC_EQ_METERS: &[MeterDesc] = BAND_CHANGES;
 
-/// The parameters of [`FxKind::Multiband`](crate::FxKind::Multiband).
-pub const MULTIBAND_PARAMS: &[ParamDesc] = multiband_params![1, 2, 3, 4];
+pub(crate) const MULTIBAND_PARAMS: &[ParamDesc] = multiband_params![1, 2, 3, 4];
 
-/// The meter values of [`FxKind::Multiband`](crate::FxKind::Multiband).
-pub const MULTIBAND_METERS: &[MeterDesc] = BAND_CHANGES;
+pub(crate) const MULTIBAND_METERS: &[MeterDesc] = BAND_CHANGES;

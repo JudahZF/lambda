@@ -20,7 +20,7 @@ pub mod limiter;
 pub mod modulation;
 pub mod multiband;
 pub mod pitch;
-pub mod pitch_detect;
+mod pitch_detect;
 pub mod reverb;
 pub mod rotary;
 pub mod saturation;
@@ -100,7 +100,6 @@ macro_rules! kernels {
             }
         }
 
-        /// The descriptors of each kernel are the catalogue's.
         #[cfg(test)]
         #[test]
         fn kernels_use_the_catalogue_descriptors() {
@@ -122,7 +121,6 @@ macro_rules! kernels {
                 Some(Self { config: *config, state })
             }
 
-            /// The kind of this instance.
             pub fn kind(&self) -> FxKind {
                 match self.state {
                     $(State::$kind(_) => FxKind::$kind),+
@@ -309,7 +307,7 @@ mod tests {
 
     /// Meter lists follow the spec rules: at most `MAX_METERS` values,
     /// unique IDs and keys, and each group is a group of the kind's
-    /// parameters. A dynamics kind with a transfer curve has a detector
+    /// parameters. A dynamics kind with one static curve has a detector
     /// level, so a view can place it on the curve.
     #[test]
     fn meter_lists_follow_the_catalogue_rules() {
@@ -336,45 +334,17 @@ mod tests {
                 }
             }
             let has_detector = meters.contains(&crate::MeterDesc::DETECTOR);
-            let curve = crate::Transfer::new(kind, [], SampleRate::Hz48000).is_some();
-            assert_eq!(
-                has_detector,
-                curve && kind != FxKind::Multiband,
-                "{}",
-                kind.name()
+            let has_static_curve = matches!(
+                kind,
+                FxKind::Compressor
+                    | FxKind::Gate
+                    | FxKind::Expander
+                    | FxKind::DualExpander
+                    | FxKind::CharacterCompressor
+                    | FxKind::DeEsser
+                    | FxKind::Limiter
             );
-        }
-    }
-
-    /// Every family has a kind and every kind one family; the families of
-    /// the curve views hold exactly the kinds that have their curve, and
-    /// only the plug-in kind is in the plug-in family.
-    #[test]
-    fn families_cover_every_kind() {
-        use crate::{FxFamily, Response, Transfer};
-        for family in FxFamily::ALL {
-            assert!(
-                FxKind::ALL.iter().any(|kind| kind.family() == family),
-                "{family:?} has no kind"
-            );
-        }
-        let rate = SampleRate::Hz48000;
-        for kind in FxKind::ALL {
-            let response = Response::new(kind, [], rate).is_some();
-            let bands = Transfer::new(kind, [], rate).map(|transfer| transfer.band_count());
-            let transfer = bands.is_some();
-            match kind.family() {
-                FxFamily::Eq | FxFamily::GraphicEq => assert!(response, "{kind:?}"),
-                FxFamily::Dynamics => {
-                    assert!(transfer || kind == FxKind::TransientShaper, "{kind:?}");
-                    assert!(kind.reports_gain_reduction(), "{kind:?}");
-                }
-                FxFamily::Multiband => assert!(bands > Some(1), "{kind:?}"),
-                FxFamily::Time | FxFamily::Modulation | FxFamily::Colour => {
-                    assert!(!response && !transfer, "{kind:?}");
-                }
-                FxFamily::Plugin => assert_eq!(kind, FxKind::Plugin),
-            }
+            assert_eq!(has_detector, has_static_curve, "{}", kind.name());
         }
     }
 

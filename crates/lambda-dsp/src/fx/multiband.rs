@@ -4,21 +4,18 @@ use std::f64::consts::SQRT_2;
 use std::ops::Range;
 
 use super::dynamics::{CHUNK, CurveMode, GainComputer, KeyFrame, PeakDetector, ramp, write_listen};
-use super::eq::{Coefficients, Design, Shape, flush_state, tangent};
-use crate::curve::{Band as ResponseBand, Biquad, Response};
+use super::eq::{Design, Shape, flush_state, tangent};
 use crate::math::{fast_db_to_gain, fast_level_db, fast_level_db_lanes, largest};
 use crate::{
     Kernel, KernelConfig, MeterDesc, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother,
-    db_to_gain, flush_subnormal, gain_to_db,
+    flush_subnormal,
 };
 
 /// The number of bands in each kind.
 pub(crate) const BANDS: usize = 4;
-/// The descriptors per dynamic EQ band.
 const DYNAMIC_EQ_BAND_PARAMS: usize = 10;
 /// The shared descriptors of the multiband compressor, before the bands.
 const MULTIBAND_SHARED_PARAMS: usize = 5;
-/// The descriptors per multiband compressor band.
 const MULTIBAND_BAND_PARAMS: usize = 6;
 
 /// The frames of the dynamic EQ control grid: a band redesigns its EQ
@@ -361,30 +358,9 @@ pub struct DynamicEq {
     reduction: f32,
 }
 
-impl DynamicEq {
-    /// Adds every band to a settled response: at its static gain, or with
-    /// `full_range` at its static gain plus its dynamic range, the total
-    /// that `DynamicBand::tick` reaches at the full move.
-    pub(crate) fn add_response(&mut self, response: &mut Response, full_range: bool) {
-        for band in &mut self.bands {
-            if full_range {
-                band.update_eq(band.gain.value() + band.range.value());
-            }
-            let enabled = f64::from(band.enabled.value().clamp(0.0, 1.0));
-            response.push(ResponseBand {
-                freq_hz: band.frequency.value(),
-                sections: [
-                    Biquad::from(Coefficients::from(band.eq)).wet(enabled),
-                    Biquad::UNITY,
-                ],
-            });
-        }
-    }
-}
-
 impl Kernel for DynamicEq {
-    const PARAMS: &'static [ParamDesc] = lambda_catalogue::fx::multiband::DYNAMIC_EQ_PARAMS;
-    const METERS: &'static [MeterDesc] = lambda_catalogue::fx::multiband::DYNAMIC_EQ_METERS;
+    const PARAMS: &'static [ParamDesc] = crate::FxKind::DynamicEq.params();
+    const METERS: &'static [MeterDesc] = crate::FxKind::DynamicEq.meters();
 
     fn latency(_rate: SampleRate) -> u32 {
         0
@@ -758,60 +734,11 @@ impl CompressorBand {
         }
     }
 
-    /// The settled static law of the band, for a knee of `knee` dB.
-    fn law(&self, knee: f32) -> BandLaw {
-        BandLaw {
-            computer: GainComputer {
-                threshold: self.threshold.value(),
-                ratio: self.ratio.value(),
-                knee,
-                mode: CurveMode::Compress,
-            },
-            gain_db: self.gain.value(),
-            bypass: self.bypass.value().clamp(0.0, 1.0),
-        }
-    }
-
     fn reset(&mut self) {
         for smoother in self.smoothers() {
             smoother.jump(smoother.target());
         }
         self.change_db = 0.0;
-    }
-}
-
-/// The linear gain of a multiband band: the band gain less the reduction,
-/// mixed with unity by the bypass weight. [`CompressorBand::gains`] has the
-/// same law with `fast_db_to_gain`.
-fn band_gain(gain_db: f32, reduction_db: f32, bypass: f32) -> f32 {
-    let wet = db_to_gain(gain_db - reduction_db);
-    bypass + (1.0 - bypass) * wet
-}
-
-/// The settled static law of one multiband band.
-#[derive(Clone, Copy, Debug)]
-struct BandLaw {
-    computer: GainComputer,
-    gain_db: f32,
-    bypass: f32,
-}
-
-/// The settled static curves of the multiband compressor.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct MultibandCurve {
-    bands: [BandLaw; BANDS],
-    output: f32,
-    pub(crate) crossovers_hz: [f32; 3],
-}
-
-impl MultibandCurve {
-    /// The output level of `band` for a band level of `input_db`, both in
-    /// dBFS, with the output trim.
-    pub(crate) fn output_db(&self, band: usize, input_db: f32) -> Option<f32> {
-        let law = self.bands.get(band)?;
-        let reduction = law.computer.reduction_db(input_db);
-        let gain = band_gain(law.gain_db, reduction, law.bypass) * self.output;
-        Some(input_db + gain_to_db(gain))
     }
 }
 
@@ -835,16 +762,6 @@ pub struct Multiband {
 }
 
 impl Multiband {
-    /// The settled static curves of every band.
-    pub(crate) fn transfer(&self) -> MultibandCurve {
-        let knee = self.knee.value();
-        MultibandCurve {
-            bands: self.bands.each_ref().map(|band| band.law(knee)),
-            output: db_to_gain(self.output.value()),
-            crossovers_hz: self.crossovers.each_ref().map(Smoother::value),
-        }
-    }
-
     fn update_splits(&mut self) {
         self.splits = SplitCoefficients::new(
             self.crossovers.each_ref().map(Smoother::value),
@@ -894,8 +811,8 @@ impl Multiband {
 }
 
 impl Kernel for Multiband {
-    const PARAMS: &'static [ParamDesc] = lambda_catalogue::fx::multiband::MULTIBAND_PARAMS;
-    const METERS: &'static [MeterDesc] = lambda_catalogue::fx::multiband::MULTIBAND_METERS;
+    const PARAMS: &'static [ParamDesc] = crate::FxKind::Multiband.params();
+    const METERS: &'static [MeterDesc] = crate::FxKind::Multiband.meters();
 
     fn latency(_rate: SampleRate) -> u32 {
         0
@@ -1073,7 +990,6 @@ impl Kernel for Multiband {
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
-    clippy::cast_sign_loss,
     clippy::float_cmp,
     reason = "tests use bounded frame counts and check exact replay and dry samples"
 )]
@@ -1082,8 +998,8 @@ mod tests {
 
     use super::*;
     use crate::fx::eq::{Eq4, EqBand};
-    use crate::kernel::testing::assert_passes_through;
     use crate::{MAX_BLOCK_FRAMES, Width};
+    use crate::{db_to_gain, gain_to_db, kernel::testing::assert_passes_through};
 
     fn config(rate: SampleRate, width: Width) -> KernelConfig {
         KernelConfig::new(rate, width, MAX_BLOCK_FRAMES).expect("valid block size")

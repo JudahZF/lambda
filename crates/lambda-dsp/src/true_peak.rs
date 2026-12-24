@@ -200,7 +200,6 @@ impl TruePeak {
 #[cfg(test)]
 #[allow(
     clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
     clippy::float_cmp,
     reason = "test signals are short; silence is an exact reading"
 )]
@@ -262,8 +261,8 @@ mod tests {
     }
 
     /// A reset starts from silence: a 0.9 transient after the last read,
-    /// then a reset and silence, reads no peak (before the fix the held
-    /// maximum kept the transient, -0.92 dBTP). A transient right before
+    /// then a reset and silence, reads no peak: the held maximum must not
+    /// keep the transient (-0.92 dBTP). A transient right before
     /// the reset leaves only the ringing of its points after the reset,
     /// below -12 dBTP.
     #[test]

@@ -317,11 +317,6 @@ impl Group {
         }
     }
 
-    /// The mode.
-    pub const fn mode(&self) -> Mode {
-        self.mode
-    }
-
     /// Sets the NOM threshold, dB below the loudest member (clamped to
     /// [`THRESHOLD_DB`]). NaN is ignored.
     pub fn set_threshold_db(&mut self, db: f32) {

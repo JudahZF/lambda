@@ -251,7 +251,7 @@ impl Chorus {
 }
 
 impl Kernel for Chorus {
-    const PARAMS: &'static [ParamDesc] = lambda_catalogue::fx::modulation::chorus::CHORUS_PARAMS;
+    const PARAMS: &'static [ParamDesc] = crate::FxKind::Chorus.params();
 
     fn latency(_rate: SampleRate) -> u32 {
         0
@@ -373,12 +373,7 @@ impl Kernel for Chorus {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::float_cmp,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "tests check exact values and use small frame counts"
-)]
+#[allow(clippy::float_cmp, reason = "tests check exact values")]
 mod tests {
     use lambda_catalogue::fx::modulation::HIGH_CUT_OFF_HZ;
 

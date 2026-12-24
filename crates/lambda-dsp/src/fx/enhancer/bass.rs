@@ -205,7 +205,6 @@ fn flush_envelope(value: f64) -> f64 {
 /// dry signal. Both come from the mid signal and go to every channel.
 #[derive(Debug)]
 pub struct BassEnhancer {
-    channel_count: usize,
     rate_hz: f64,
     frequency: Smoother,
     sub: Smoother,
@@ -219,7 +218,7 @@ pub struct BassEnhancer {
 }
 
 impl Kernel for BassEnhancer {
-    const PARAMS: &'static [ParamDesc] = lambda_catalogue::fx::enhancer::bass::BASS_ENHANCER_PARAMS;
+    const PARAMS: &'static [ParamDesc] = crate::FxKind::BassEnhancer.params();
 
     fn latency(_rate: SampleRate) -> u32 {
         0
@@ -232,7 +231,6 @@ impl Kernel for BassEnhancer {
         let gain =
             |index: usize| Smoother::new(db_to_gain(params[index].default), rate, PARAM_RAMP_MS);
         Self {
-            channel_count: config.width().channels(),
             rate_hz,
             frequency: Smoother::new(params[0].default, rate, PARAM_RAMP_MS),
             sub: gain(1),
@@ -262,7 +260,6 @@ impl Kernel for BassEnhancer {
         reason = "audio is f32; the generator runs in f64"
     )]
     fn process(&mut self, channels: &mut [&mut [f32]]) {
-        let channels = &mut channels[..self.channel_count];
         let frames = channels[0].len();
         let (rumble, release) = (self.rumble, self.release);
         let generator = &mut self.generator;
@@ -328,12 +325,7 @@ impl Kernel for BassEnhancer {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
-    clippy::float_cmp,
-    reason = "bounded test indices and exact comparisons check the DSP contract"
-)]
+#[allow(clippy::cast_possible_truncation, reason = "test signals are f32")]
 mod tests {
     use super::super::testing::{amplitude, kernel, process_mono, sine, whole_and_split};
     use super::*;

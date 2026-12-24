@@ -597,7 +597,7 @@ struct Controls {
 }
 
 impl Kernel for Delay {
-    const PARAMS: &'static [ParamDesc] = lambda_catalogue::fx::delay::DELAY_PARAMS;
+    const PARAMS: &'static [ParamDesc] = crate::FxKind::Delay.params();
 
     fn latency(_rate: SampleRate) -> u32 {
         0

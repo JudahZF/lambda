@@ -376,7 +376,6 @@ mod testing {
             .all(|(x, y)| x.to_bits() == y.to_bits())
     }
 
-    /// The RMS of `samples`.
     pub(super) fn rms(samples: &[f32]) -> f64 {
         (samples.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>() / samples.len() as f64).sqrt()
     }

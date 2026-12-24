@@ -5,7 +5,8 @@ mod batch;
 use std::f64::consts::{PI, SQRT_2};
 use std::ops::Range;
 
-use crate::curve::{Band as ResponseBand, Biquad, Response};
+#[cfg(test)]
+use crate::curve::{Biquad, Response};
 use crate::fx::batch::{Batch, Signals};
 use crate::{
     Kernel, KernelConfig, PARAM_RAMP_MS, ParamDesc, ParamId, SUBNORMAL_FLOOR, SampleRate, Smoother,
@@ -120,6 +121,7 @@ impl From<Design> for Coefficients {
 
 /// The exact transfer function of the realised `a1`, `a2`, `a3` and output
 /// mix: the state-space form of [`FilterState::tick`].
+#[cfg(test)]
 impl From<Coefficients> for Biquad {
     fn from(c: Coefficients) -> Self {
         let m11 = 2.0 * c.a1 - 1.0;
@@ -1258,12 +1260,10 @@ impl<const S: usize> Band<S> {
 
     /// The settled response: the section mixed with the dry input by the
     /// enable weight, as in [`band_sample`].
-    fn response(&self) -> ResponseBand {
+    #[cfg(test)]
+    fn response(&self) -> Biquad {
         let enabled = f64::from(self.enabled.value().clamp(0.0, 1.0));
-        ResponseBand {
-            freq_hz: self.frequency.value(),
-            sections: [Biquad::from(self.coefficients).wet(enabled), Biquad::UNITY],
-        }
+        Biquad::from(self.coefficients).wet(enabled)
     }
 
     fn reset(&mut self) {
@@ -1312,6 +1312,7 @@ macro_rules! equalizer {
             bands: [Band<$shapes>; $count],
         }
 
+        #[cfg(test)]
         impl $name {
             /// Adds every band, in series order, to a settled response.
             pub(crate) fn add_response(&self, response: &mut Response) {
@@ -1388,7 +1389,7 @@ equalizer!(
     "One bell, low-shelf or high-shelf EQ band.",
     1,
     3,
-    lambda_catalogue::fx::eq::EQ_BAND_PARAMS,
+    crate::FxKind::EqBand.params(),
     false
 );
 
@@ -1397,7 +1398,7 @@ equalizer!(
     "Four independent EQ bands in series, in band-number order.",
     4,
     3,
-    lambda_catalogue::fx::eq::EQ4_PARAMS,
+    crate::FxKind::Eq4.params(),
     true
 );
 
@@ -1406,7 +1407,7 @@ equalizer!(
     "Eight independent EQ bands in series, in band-number order.",
     8,
     3,
-    lambda_catalogue::fx::eq::EQ8_PARAMS,
+    crate::FxKind::Eq8.params(),
     true
 );
 
@@ -1416,7 +1417,7 @@ equalizer!(
      is a bell, a shelf, or a 12 dB/oct high-pass or low-pass.",
     12,
     5,
-    lambda_catalogue::fx::eq::EQ12_PARAMS,
+    crate::FxKind::Eq12.params(),
     true
 );
 
@@ -1436,15 +1437,11 @@ pub struct HpLp {
 impl HpLp {
     /// Adds the settled response: the first section, then the second mixed
     /// in by the order weight, as in `process`.
+    #[cfg(test)]
     pub(crate) fn add_response(&self, response: &mut Response) {
         let fourth_order = f64::from(self.fourth_order_mix.value().clamp(0.0, 1.0));
-        response.push(ResponseBand {
-            freq_hz: self.frequency.value(),
-            sections: [
-                Biquad::from(self.coefficients[0]),
-                Biquad::from(self.coefficients[1]).wet(fourth_order),
-            ],
-        });
+        response.push(Biquad::from(self.coefficients[0]));
+        response.push(Biquad::from(self.coefficients[1]).wet(fourth_order));
     }
 
     fn update_coefficients(&mut self) {
@@ -1515,7 +1512,7 @@ impl HpLp {
 }
 
 impl Kernel for HpLp {
-    const PARAMS: &'static [ParamDesc] = lambda_catalogue::fx::eq::HP_LP_PARAMS;
+    const PARAMS: &'static [ParamDesc] = crate::FxKind::HpLp.params();
 
     fn latency(_rate: SampleRate) -> u32 {
         0

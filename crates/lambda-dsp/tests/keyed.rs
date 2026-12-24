@@ -2,11 +2,7 @@
 //! "External key"): the detector reads the key, the gain acts on the audio,
 //! and without a key every kernel is bit-identical to `process`.
 
-#![allow(
-    clippy::cast_precision_loss,
-    clippy::float_cmp,
-    reason = "tests use bounded frame counts and check exact replay"
-)]
+#![allow(clippy::cast_precision_loss, reason = "tests use bounded frame counts")]
 
 use lambda_dsp::{
     Fx, FxKind, KernelConfig, MAX_BLOCK_FRAMES, MAX_METERS, ParamId, SampleRate, Width, db_to_gain,

@@ -518,10 +518,6 @@ impl AlignmentDelay {
     /// progress: at most [`CHUNK`], and at most the frames that the fade
     /// has left. Each tap is read for the whole chunk first, so the blend
     /// is a loop over slices with no ring state.
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "audio samples use f32 precision"
-    )]
     fn fade(&mut self, samples: &mut [f32]) {
         let frames = samples.len();
         let (mut old, mut new) = ([0.0; CHUNK], [0.0; CHUNK]);
@@ -645,7 +641,6 @@ impl AlignmentDelay {
     }
 }
 
-/// The pair that `mode` makes of `left` and `right`.
 fn stereo_pair(mode: StereoMode, left: f32, right: f32) -> [f32; 2] {
     match mode {
         StereoMode::LeftRight => [left, right],
@@ -1262,9 +1257,7 @@ pub fn gain_into(source: &[f32], gain: f32, destination: &mut [f32]) -> f32 {
 /// The settled gains of a strip after its pre-fader tap.
 #[derive(Clone, Copy, Debug)]
 pub struct StripGains {
-    /// The mute gain.
     pub mute: f32,
-    /// The fader gain.
     pub fader: f32,
 }
 
@@ -1386,14 +1379,13 @@ impl PeakMeter {
         std::mem::replace(&mut self.peaks, [0.0; MAX_BUS_CHANNELS])
     }
 
-    /// Clears every accumulated peak.
     pub fn reset(&mut self) {
         self.peaks.fill(0.0);
     }
 }
 
 /// A base strip convenience kernel without inserts or sends.
-/// Mono in-place processing stays unpanned; use `process_mono_to_stereo` to pan.
+/// Mono in-place processing stays unpanned.
 #[derive(Debug)]
 pub struct Base {
     config: KernelConfig,
@@ -1426,24 +1418,6 @@ impl Base {
         let sample = flush_subnormal(sample * fader);
         self.meter.peaks[side] = self.meter.peaks[side].max(sample.abs());
         sample
-    }
-
-    /// Processes a mono strip into equal-length stereo output buffers, replacing
-    /// their contents. The strip must have been configured as mono.
-    pub fn process_mono_to_stereo(&mut self, input: &[f32], left: &mut [f32], right: &mut [f32]) {
-        debug_assert_eq!(self.config.width(), Width::Mono);
-        debug_assert_eq!(input.len(), left.len());
-        debug_assert_eq!(input.len(), right.len());
-        debug_assert!(!input.is_empty() && input.len() <= self.config.max_frames());
-        for ((&input, left), right) in input.iter().zip(left).zip(right) {
-            let trim = self.trim.next_gain();
-            let mute = self.mute.next_gain();
-            let fader = self.fader.next_gain();
-            let sample = self.strip_sample(0, input, trim, mute, fader);
-            let [left_gain, right_gain] = self.pan.next_gains(Width::Mono);
-            *left = flush_subnormal(sample * left_gain);
-            *right = flush_subnormal(sample * right_gain);
-        }
     }
 }
 
@@ -1967,7 +1941,7 @@ mod tests {
     }
 
     #[test]
-    fn stereo_polarity_is_independent_and_mono_expansion_has_the_pan_law() {
+    fn stereo_polarity_is_independent() {
         let config = KernelConfig::new(SampleRate::Hz48000, Width::Stereo, 16).unwrap();
         let mut base = Base::new(&config);
         base.set_param(ParamId(7), 1.0);
@@ -1976,13 +1950,6 @@ mod tests {
         base.process(&mut [&mut left, &mut right]);
         assert_eq!(left, [0.5; 2]);
         assert_eq!(right, [-0.25; 2]);
-        let config = KernelConfig::new(SampleRate::Hz48000, Width::Mono, 16).unwrap();
-        let mut base = Base::new(&config);
-        base.process_mono_to_stereo(&[1.0, -1.0], &mut left, &mut right);
-        let centre = std::f32::consts::FRAC_1_SQRT_2;
-        assert_eq!(left, [centre, -centre]);
-        assert_eq!(right, left);
-        assert_eq!(base.meter.read_and_reset(), [1.0, 0.0]);
     }
 
     #[test]

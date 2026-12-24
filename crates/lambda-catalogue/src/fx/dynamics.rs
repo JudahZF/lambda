@@ -4,7 +4,7 @@ use crate::{MeterDesc, MeterId, MeterRead, ParamDesc, Unit};
 
 /// The meter of the gate's state: 1 while open (also during hold), 0
 /// while closed, at the last frame of the block.
-pub const GATE_OPEN: MeterDesc = MeterDesc {
+const GATE_OPEN: MeterDesc = MeterDesc {
     id: MeterId(2),
     key: "open",
     name: "Open",
@@ -13,8 +13,7 @@ pub const GATE_OPEN: MeterDesc = MeterDesc {
     group: None,
 };
 
-/// The parameters of [`FxKind::Compressor`](crate::FxKind::Compressor).
-pub const COMPRESSOR_PARAMS: &[ParamDesc] = &[
+pub(crate) const COMPRESSOR_PARAMS: &[ParamDesc] = &[
     ParamDesc::linear(1, "threshold_db", "Threshold", Unit::Db, -60.0, 0.0, -18.0),
     ParamDesc::log(2, "ratio", "Ratio", Unit::Ratio, 1.0, 20.0, 4.0),
     ParamDesc::log(3, "attack_ms", "Attack", Unit::Ms, 0.1, 100.0, 10.0),
@@ -42,11 +41,9 @@ pub const COMPRESSOR_PARAMS: &[ParamDesc] = &[
     ),
 ];
 
-/// The meter values of [`FxKind::Compressor`](crate::FxKind::Compressor).
-pub const COMPRESSOR_METERS: &[MeterDesc] = &[MeterDesc::DETECTOR];
+pub(crate) const COMPRESSOR_METERS: &[MeterDesc] = &[MeterDesc::DETECTOR];
 
-/// The parameters of [`FxKind::Gate`](crate::FxKind::Gate).
-pub const GATE_PARAMS: &[ParamDesc] = &[
+pub(crate) const GATE_PARAMS: &[ParamDesc] = &[
     ParamDesc::linear(1, "threshold_db", "Threshold", Unit::Db, -80.0, 0.0, -36.0),
     ParamDesc::linear(2, "range_db", "Range", Unit::Db, 0.0, 80.0, 18.0),
     ParamDesc::log(3, "attack_ms", "Attack", Unit::Ms, 0.05, 50.0, 4.0),
@@ -73,11 +70,9 @@ pub const GATE_PARAMS: &[ParamDesc] = &[
     .in_group("Key filter", 1),
 ];
 
-/// The meter values of [`FxKind::Gate`](crate::FxKind::Gate).
-pub const GATE_METERS: &[MeterDesc] = &[MeterDesc::DETECTOR, GATE_OPEN];
+pub(crate) const GATE_METERS: &[MeterDesc] = &[MeterDesc::DETECTOR, GATE_OPEN];
 
-/// The parameters of [`FxKind::Expander`](crate::FxKind::Expander).
-pub const EXPANDER_PARAMS: &[ParamDesc] = &[
+pub(crate) const EXPANDER_PARAMS: &[ParamDesc] = &[
     ParamDesc::linear(1, "threshold_db", "Threshold", Unit::Db, -80.0, 0.0, -40.0),
     ParamDesc::log(2, "ratio", "Ratio", Unit::Ratio, 1.0, 8.0, 2.0),
     ParamDesc::linear(3, "range_db", "Range", Unit::Db, 0.0, 60.0, 20.0),
@@ -85,11 +80,9 @@ pub const EXPANDER_PARAMS: &[ParamDesc] = &[
     ParamDesc::log(5, "release_ms", "Release", Unit::Ms, 5.0, 4_000.0, 150.0),
 ];
 
-/// The meter values of [`FxKind::Expander`](crate::FxKind::Expander).
-pub const EXPANDER_METERS: &[MeterDesc] = &[MeterDesc::DETECTOR];
+pub(crate) const EXPANDER_METERS: &[MeterDesc] = &[MeterDesc::DETECTOR];
 
-/// The parameters of [`FxKind::DualExpander`](crate::FxKind::DualExpander).
-pub const DUAL_EXPANDER_PARAMS: &[ParamDesc] = &[
+pub(crate) const DUAL_EXPANDER_PARAMS: &[ParamDesc] = &[
     ParamDesc::linear(
         1,
         "upper_threshold_db",
@@ -138,5 +131,4 @@ pub const DUAL_EXPANDER_PARAMS: &[ParamDesc] = &[
     .in_group("Key filter", 1),
 ];
 
-/// The meter values of [`FxKind::DualExpander`](crate::FxKind::DualExpander).
-pub const DUAL_EXPANDER_METERS: &[MeterDesc] = &[MeterDesc::DETECTOR];
+pub(crate) const DUAL_EXPANDER_METERS: &[MeterDesc] = &[MeterDesc::DETECTOR];

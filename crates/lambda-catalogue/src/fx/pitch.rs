@@ -50,8 +50,7 @@ macro_rules! voice_params {
     };
 }
 
-/// The parameters of [`FxKind::PitchShift`](crate::FxKind::PitchShift).
-pub const PITCH_SHIFT_PARAMS: &[ParamDesc] = voice_params![
+pub(crate) const PITCH_SHIFT_PARAMS: &[ParamDesc] = voice_params![
     (16, "a", "A", 9.0, 0.0, -60.0),
     (32, "b", "B", -9.0, 10.0, 60.0),
 ];

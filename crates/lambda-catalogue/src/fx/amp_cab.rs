@@ -2,13 +2,10 @@
 
 use crate::{MeterDesc, MeterId, MeterRead, ParamDesc, Unit};
 
-/// The amplifier choices.
-pub const AMPS: &[&str] = &["Clean", "Crunch", "Lead", "Bass"];
-/// The cabinet choices.
-pub const CABS: &[&str] = &["Off", "1x12 Open", "2x12 Brit", "4x12 Stack", "4x10 Bass"];
+const AMPS: &[&str] = &["Clean", "Crunch", "Lead", "Bass"];
+const CABS: &[&str] = &["Off", "1x12 Open", "2x12 Brit", "4x12 Stack", "4x10 Bass"];
 
-/// The parameters of [`FxKind::AmpCab`](crate::FxKind::AmpCab).
-pub const AMP_CAB_PARAMS: &[ParamDesc] = &[
+pub(crate) const AMP_CAB_PARAMS: &[ParamDesc] = &[
     ParamDesc::choice(1, "amp", "Amp", AMPS, 1),
     ParamDesc::linear(2, "drive_db", "Drive", Unit::Db, 0.0, 36.0, 12.0),
     ParamDesc::linear(3, "bass_db", "Bass", Unit::Db, -12.0, 12.0, 0.0),
@@ -20,8 +17,7 @@ pub const AMP_CAB_PARAMS: &[ParamDesc] = &[
     ParamDesc::linear(9, "mix_percent", "Mix", Unit::Percent, 0.0, 100.0, 100.0),
 ];
 
-/// The meter values of [`FxKind::AmpCab`](crate::FxKind::AmpCab).
-pub const AMP_CAB_METERS: &[MeterDesc] = &[MeterDesc {
+pub(crate) const AMP_CAB_METERS: &[MeterDesc] = &[MeterDesc {
     id: MeterId(1),
     key: "drive_level_db",
     name: "Drive level",

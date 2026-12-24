@@ -2,15 +2,13 @@
 
 use crate::{ParamDesc, Unit};
 
-/// The model choices.
-pub const MODELS: &[&str] = &["Classic", "Panned", "Heavy"];
+const MODELS: &[&str] = &["Classic", "Panned", "Heavy"];
 /// The longest pre-delay, in milliseconds.
 pub const MAX_PREDELAY_MS: f32 = 100.0;
 /// A low-pass at this value is off.
 pub const LOW_PASS_OFF_HZ: f32 = 20_000.0;
 
-/// The parameters of [`FxKind::GatedReverb`](crate::FxKind::GatedReverb).
-pub const GATED_REVERB_PARAMS: &[ParamDesc] = &[
+pub(crate) const GATED_REVERB_PARAMS: &[ParamDesc] = &[
     ParamDesc::choice(1, "model", "Model", MODELS, 0),
     ParamDesc::linear(
         2,

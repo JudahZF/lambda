@@ -1,14 +1,11 @@
 //! Lambda DSP kernels.
 //!
-//! - [`FxKind`] lists the FX kinds, with wire codes and parameters;
-//!   [`FxFamily`] groups them for views and pickers. Both are in
+//! - [`FxKind`] lists the FX kinds, with wire codes and parameters. It is in
 //!   `lambda-catalogue`, which this crate re-exports; [`FxLatency`] adds the
 //!   kernel latency of each kind.
 //! - [`Kernel`] is the contract for one kernel. [`Fx`] holds an instance of
 //!   any FX kind; [`base::Base`] is the base strip kernel.
-//! - [`Response`] and [`Transfer`] are the settled frequency response and
-//!   static transfer curve of a filter or dynamics kind, for views.
-//!   [`FxKind::meters`] describes the meter values that a kernel publishes
+//! - [`FxKind::meters`] describes the meter values that a kernel publishes
 //!   for views ([`Fx::meters`]).
 //! - Shared helpers: [`SampleRate`], [`Width`], [`KernelConfig`],
 //!   [`Smoother`], [`db_to_gain`], [`gain_to_db`], [`flush_subnormal`].
@@ -16,7 +13,7 @@
 //!   (`spec/dsp/preamp_model.md`).
 //! - [`generator::Generator`] is the signal generator: sine, white or pink
 //!   noise.
-//! - [`automix::Member`] and [`automix::Sum`] are the gain-sharing
+//! - [`automix::Member`] and [`automix::Group`] are the gain-sharing
 //!   automixer of a group of channels (`spec/dsp/automix.md`).
 //! - [`loudness::Loudness`], [`true_peak::TruePeak`] and
 //!   [`correlation::Correlation`] are the meters of the metered taps, for the
@@ -31,6 +28,7 @@
 pub mod automix;
 pub mod base;
 pub mod correlation;
+#[cfg(test)]
 mod curve;
 pub mod fx;
 pub mod generator;
@@ -43,13 +41,11 @@ mod smooth;
 pub mod surround;
 pub mod true_peak;
 
-pub use curve::{Response, Transfer};
 pub use fx::{Fx, FxLatency};
 pub use kernel::{Kernel, KernelConfig, MAX_BLOCK_FRAMES};
 pub use lambda_catalogue::{
-    BusFormat, FxFamily, FxKind, MAX_BUS_CHANNELS, MAX_METERS, MeterDesc, MeterId, MeterRead,
-    ParamDesc, ParamGroup, ParamId, ParamKind, SampleRate, Taper, Unit, UnknownFxKind,
-    UnsupportedRate, Width,
+    BusFormat, FxKind, MAX_BUS_CHANNELS, MAX_METERS, MeterDesc, MeterId, MeterRead, ParamDesc,
+    ParamGroup, ParamId, ParamKind, SampleRate, Taper, Unit, UnknownFxKind, UnsupportedRate, Width,
 };
 pub use math::{SUBNORMAL_FLOOR, db_to_gain, flush_subnormal, gain_to_db};
 pub use smooth::{Blend, Crossfade, PARAM_RAMP_MS, Smoother};

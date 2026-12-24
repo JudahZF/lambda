@@ -15,7 +15,6 @@ pub const DEFAULT_SPREAD_DEG: f32 = 30.0;
 /// The format of a bus: its channel count and order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum BusFormat {
-    /// One channel.
     Mono,
     /// L R.
     Stereo,
@@ -49,7 +48,6 @@ pub enum Side {
 pub struct Speaker {
     /// The short label, for example `Ls`.
     pub label: &'static str,
-    /// Its side.
     pub side: Side,
     /// Azimuth in degrees, positive to the right. 0 for LFE.
     pub azimuth: f64,
@@ -143,7 +141,6 @@ impl BusFormat {
         }
     }
 
-    /// The channel count.
     pub const fn channels(self) -> usize {
         self.speakers().len()
     }

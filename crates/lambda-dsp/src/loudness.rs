@@ -383,11 +383,6 @@ impl Loudness {
         }
     }
 
-    /// True while blocks reach the integrated loudness and the range.
-    pub fn running(&self) -> bool {
-        self.running
-    }
-
     /// Starts or stops the integration, from the next frame. Momentary and
     /// short-term loudness run on while it is stopped; the integrated
     /// loudness and the range hold. After a start, a window counts once
@@ -734,10 +729,10 @@ mod tests {
             .collect()
     }
 
-    /// The reviewer's case: 49.5 % of the gating blocks at -50.09 LUFS,
+    /// 49.5 % of the gating blocks at -50.09 LUFS,
     /// 49.5 % at -50.01 and 1 % at -20.50. The relative gate is -50.0475,
     /// so block by block the -50.01 blocks count and I is about -37.3; a
-    /// gate by whole 0.1 LU bins read about -20.5. The histogram reads the
+    /// gate by whole 0.1 LU bins would read about -20.5. The histogram reads the
     /// reference within 0.001 LU.
     #[test]
     fn gating_is_block_by_block_on_the_adversarial_case() {
@@ -832,8 +827,8 @@ mod tests {
 
     /// A reset starts the gating windows empty: after 10.05 s at
     /// -10 dBFS, a reset and 450 ms at -40 dBFS, the first gating block
-    /// holds only the new audio (before the fix it held 300 ms of the old
-    /// and read about -11.25 LUFS): the block in which the reset falls does
+    /// holds only the new audio (300 ms of the old audio in it would read
+    /// about -11.25 LUFS): the block in which the reset falls does
     /// not count, so the first gating block is the 400 ms after it.
     /// Momentary loudness shows the signal on. The filters keep their
     /// state, so the first block also holds the K-weighting's response to

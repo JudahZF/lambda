@@ -6,8 +6,7 @@ use crate::{ParamDesc, Unit};
 pub const OUTPUT_ID: u16 = 32;
 /// The parameter ID of the curve choice.
 pub const CURVE_ID: u16 = 33;
-/// The band curve choices.
-pub const CURVES: &[&str] = &["Constant Q", "Proportional Q", "Digi-Q", "Hybrid"];
+const CURVES: &[&str] = &["Constant Q", "Proportional Q", "Digi-Q", "Hybrid"];
 
 macro_rules! graphic_params {
     ($(($id:literal, $key:literal, $name:literal)),+ $(,)?) => {
@@ -27,8 +26,7 @@ macro_rules! graphic_params {
     };
 }
 
-/// The parameters of [`FxKind::GraphicEq`](crate::FxKind::GraphicEq).
-pub const GRAPHIC_EQ_PARAMS: &[ParamDesc] = graphic_params![
+pub(crate) const GRAPHIC_EQ_PARAMS: &[ParamDesc] = graphic_params![
     (1, "20hz", "20 Hz"),
     (2, "25hz", "25 Hz"),
     (3, "31_5hz", "31.5 Hz"),

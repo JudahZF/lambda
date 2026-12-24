@@ -144,7 +144,7 @@ impl Flanger {
 }
 
 impl Kernel for Flanger {
-    const PARAMS: &'static [ParamDesc] = lambda_catalogue::fx::modulation::flanger::FLANGER_PARAMS;
+    const PARAMS: &'static [ParamDesc] = crate::FxKind::Flanger.params();
 
     fn latency(_rate: SampleRate) -> u32 {
         0
@@ -225,12 +225,6 @@ impl Kernel for Flanger {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::float_cmp,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "tests check exact values and use small frame counts"
-)]
 mod tests {
     use super::super::testing::{awkward_input, make, noise, render, rms, same_bits, sine};
     use super::*;

@@ -2,8 +2,7 @@
 
 use crate::{ParamDesc, Unit};
 
-/// The parameters of [`FxKind::BassEnhancer`](crate::FxKind::BassEnhancer).
-pub const BASS_ENHANCER_PARAMS: &[ParamDesc] = &[
+pub(crate) const BASS_ENHANCER_PARAMS: &[ParamDesc] = &[
     ParamDesc::log(1, "freq_hz", "Frequency", Unit::Hz, 30.0, 250.0, 100.0),
     ParamDesc::linear(
         2,

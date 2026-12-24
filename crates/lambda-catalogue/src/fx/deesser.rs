@@ -2,8 +2,7 @@
 
 use crate::{MeterDesc, ParamDesc, Unit};
 
-/// The parameters of [`FxKind::DeEsser`](crate::FxKind::DeEsser).
-pub const DE_ESSER_PARAMS: &[ParamDesc] = &[
+pub(crate) const DE_ESSER_PARAMS: &[ParamDesc] = &[
     ParamDesc::log(
         1,
         "freq_hz",
@@ -20,5 +19,4 @@ pub const DE_ESSER_PARAMS: &[ParamDesc] = &[
     ParamDesc::log(6, "release_ms", "Release", Unit::Ms, 5.0, 1_000.0, 80.0),
 ];
 
-/// The meter values of [`FxKind::DeEsser`](crate::FxKind::DeEsser).
-pub const DE_ESSER_METERS: &[MeterDesc] = &[MeterDesc::DETECTOR];
+pub(crate) const DE_ESSER_METERS: &[MeterDesc] = &[MeterDesc::DETECTOR];

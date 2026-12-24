@@ -47,39 +47,6 @@ impl PreampModelKind {
         }
     }
 
-    /// The model of a value of parameter 1, or `None` if it is not a
-    /// whole number from 0 to 3.
-    pub fn from_number(value: f32) -> Option<Self> {
-        if value.fract() != 0.0 || !(0.0..=3.0).contains(&value) {
-            return None;
-        }
-        #[allow(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "a whole number from 0 to 3"
-        )]
-        Self::from_code(value as u8)
-    }
-
-    /// The keys of the parameters of [`PARAMS`] that the model reads, after
-    /// `model` and `in` (spec table "A model reads only its own").
-    pub const fn reads(self) -> &'static [&'static str] {
-        match self {
-            Self::Off => &[],
-            Self::DualValve => &[
-                "drive_db",
-                "stage_one",
-                "stage_two",
-                "bias_percent",
-                "hi_drive",
-                "hf_db",
-                "output_db",
-            ],
-            Self::TubeStage => &["drive_db", "voice", "output_db"],
-            Self::Transformer => &["drive_db", "hf_db", "output_db"],
-        }
-    }
-
     /// The value of parameter 1: 0 to 3.
     pub const fn code(self) -> u8 {
         match self {

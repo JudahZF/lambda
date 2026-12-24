@@ -279,12 +279,12 @@ mod tests {
     }
 
     /// The largest error of the fast conversions against f64 references,
-    /// over every `f32` in the audio range. Spec: below 0.0005 dB.
+    /// over a dense grid of `f32` in the audio range. Spec: below 0.0005 dB.
     #[test]
     fn fast_conversions_are_accurate_and_monotonic() {
         let mut worst_gain_db = 0.0_f64;
         let mut last = f32::NEG_INFINITY;
-        // Every f32 gain from 1e-8 to 1e3: about 2.5e8 values.
+        // Every 7th f32 gain from 1e-8 to 1e3.
         let (first, end) = (1e-8_f32.to_bits(), 1e3_f32.to_bits());
         for bits in (first..=end).step_by(7) {
             let gain = f32::from_bits(bits);

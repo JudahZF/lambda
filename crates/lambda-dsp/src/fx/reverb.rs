@@ -774,7 +774,7 @@ fn hadamard(values: &mut [f32; LINES]) {
 }
 
 impl Kernel for Reverb {
-    const PARAMS: &'static [ParamDesc] = lambda_catalogue::fx::reverb::REVERB_PARAMS;
+    const PARAMS: &'static [ParamDesc] = crate::FxKind::Reverb.params();
 
     fn latency(_rate: SampleRate) -> u32 {
         0
@@ -980,9 +980,6 @@ mod tests {
                 render(&mut reverb, &mut audio, 1024);
                 let measured = measured_rt60(&audio[0], rate);
                 let target = f64::from(decay_ms) * 0.001;
-                println!(
-                    "RT60 {rate:?}, mode={mode}, target={target:.3} s, measured={measured:.3} s"
-                );
                 assert!(
                     (measured / target - 1.0).abs() <= 0.15,
                     "rate={rate:?}, mode={mode}, target={target}, measured={measured}"
@@ -1247,7 +1244,6 @@ mod tests {
                     right_energy += right * right;
                 }
                 let correlation = cross / (left_energy * right_energy).sqrt();
-                println!("Stereo correlation {rate:?}, mode={mode}, r={correlation:.4}");
                 assert!(correlation.abs() < 0.35, "{rate:?}, {mode}, {correlation}");
                 reverb.set_param(ParamId(7), 0.0);
                 reverb.reset();
@@ -1318,27 +1314,28 @@ mod tests {
         }
     }
 
+    /// The share of the energy of an impulse response in its first 30 ms.
+    fn early_fraction(rate: SampleRate, mode: f32, early: f32) -> f64 {
+        let mut reverb = configured(rate, Width::Mono, &[(1, mode), (2, 0.0), (11, early)]);
+        let mut audio = impulse(rate, 3, Width::Mono);
+        render(&mut reverb, &mut audio, 1024);
+        let energy = |samples: &[f32]| {
+            samples
+                .iter()
+                .map(|&sample| f64::from(sample).powi(2))
+                .sum::<f64>()
+        };
+        let early_end = 3 * rate.hz() as usize / 100;
+        energy(&audio[0][..early_end]) / energy(&audio[0])
+    }
+
     /// Ambience is a short space: most of its energy is in the early
     /// reflections. Hall is not.
     #[test]
     fn ambience_energy_is_mostly_early() {
         for rate in SampleRate::ALL {
-            let early_fraction = |mode: f32| {
-                let mut reverb = configured(rate, Width::Mono, &[(1, mode), (2, 0.0)]);
-                let mut audio = impulse(rate, 3, Width::Mono);
-                render(&mut reverb, &mut audio, 1024);
-                let energy = |samples: &[f32]| {
-                    samples
-                        .iter()
-                        .map(|&sample| f64::from(sample).powi(2))
-                        .sum::<f64>()
-                };
-                let early_end = 3 * rate.hz() as usize / 100;
-                energy(&audio[0][..early_end]) / energy(&audio[0])
-            };
-            let ambience = early_fraction(4.0);
-            let hall = early_fraction(1.0);
-            println!("Early energy {rate:?}: ambience={ambience:.3}, hall={hall:.3}");
+            let ambience = early_fraction(rate, 4.0, 0.0);
+            let hall = early_fraction(rate, 1.0, 0.0);
             assert!(ambience > 0.5, "{rate:?}, {ambience}");
             assert!(hall < 0.1, "{rate:?}, {hall}");
         }
@@ -1400,18 +1397,12 @@ mod tests {
             let db = |cut: &[f32], hz: f64| {
                 10.0 * (band_energy(cut, hz, rate) / band_energy(&plain, hz, rate)).log10()
             };
-            println!(
-                "Wet cuts {rate:?}: low cut {:.1} dB at 50 Hz, {:.1} dB at 8 kHz; \
-                 high cut {:.1} dB at 50 Hz, {:.1} dB at 8 kHz",
-                db(&low_cut, 50.0),
-                db(&low_cut, 8_000.0),
-                db(&high_cut, 50.0),
-                db(&high_cut, 8_000.0)
-            );
-            assert!(db(&low_cut, 50.0) < -12.0, "{rate:?}");
-            assert!(db(&low_cut, 8_000.0).abs() < 0.5, "{rate:?}");
-            assert!(db(&high_cut, 8_000.0) < -12.0, "{rate:?}");
-            assert!(db(&high_cut, 50.0).abs() < 0.5, "{rate:?}");
+            let [low_cut_bass, low_cut_treble] = [50.0, 8_000.0].map(|hz| db(&low_cut, hz));
+            let [high_cut_bass, high_cut_treble] = [50.0, 8_000.0].map(|hz| db(&high_cut, hz));
+            assert!(low_cut_bass < -12.0, "{rate:?}: {low_cut_bass} dB");
+            assert!(low_cut_treble.abs() < 0.5, "{rate:?}: {low_cut_treble} dB");
+            assert!(high_cut_treble < -12.0, "{rate:?}: {high_cut_treble} dB");
+            assert!(high_cut_bass.abs() < 0.5, "{rate:?}: {high_cut_bass} dB");
         }
     }
 
@@ -1457,26 +1448,12 @@ mod tests {
     #[test]
     fn reverb_early_reflections_add_early_energy() {
         for rate in SampleRate::ALL {
-            let early_fraction = |mode: f32, early: f32| {
-                let mut reverb = configured(rate, Width::Mono, &[(1, mode), (2, 0.0), (11, early)]);
-                let mut audio = impulse(rate, 3, Width::Mono);
-                render(&mut reverb, &mut audio, 1024);
-                let energy = |samples: &[f32]| {
-                    samples
-                        .iter()
-                        .map(|&sample| f64::from(sample).powi(2))
-                        .sum::<f64>()
-                };
-                let early_end = 3 * rate.hz() as usize / 100;
-                energy(&audio[0][..early_end]) / energy(&audio[0])
-            };
             for mode in [0.0, 1.0, 2.0, 3.0] {
-                let none = early_fraction(mode, 0.0);
-                let full = early_fraction(mode, 100.0);
-                println!("Early energy {rate:?}, mode={mode}: 0% {none:.3}, 100% {full:.3}");
+                let none = early_fraction(rate, mode, 0.0);
+                let full = early_fraction(rate, mode, 100.0);
                 assert!(full > none + 0.05, "{rate:?} mode {mode}: {none} {full}");
             }
-            assert!(early_fraction(4.0, 100.0) > early_fraction(4.0, 0.0));
+            assert!(early_fraction(rate, 4.0, 100.0) > early_fraction(rate, 4.0, 0.0));
         }
     }
 
@@ -1505,8 +1482,10 @@ mod tests {
                 band_energy(tail, 60.0, rate) / band_energy(tail, 4_000.0, rate)
             };
             let (short, unity, long) = (late_bass(0.5), late_bass(1.0), late_bass(2.0));
-            println!("Late 60 Hz / 4 kHz {rate:?}: {short:.3e} {unity:.3e} {long:.3e}");
-            assert!(short < unity && unity < long, "{rate:?}");
+            assert!(
+                short < unity && unity < long,
+                "{rate:?}: {short:.3e} {unity:.3e} {long:.3e}"
+            );
         }
     }
 }

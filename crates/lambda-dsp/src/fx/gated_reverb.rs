@@ -292,7 +292,7 @@ struct Controls {
 }
 
 impl Kernel for GatedReverb {
-    const PARAMS: &'static [ParamDesc] = lambda_catalogue::fx::gated_reverb::GATED_REVERB_PARAMS;
+    const PARAMS: &'static [ParamDesc] = crate::FxKind::GatedReverb.params();
 
     fn latency(_rate: SampleRate) -> u32 {
         0
@@ -403,9 +403,7 @@ impl Kernel for GatedReverb {
 
 #[cfg(test)]
 #[allow(
-    clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
-    clippy::cast_sign_loss,
     clippy::float_cmp,
     reason = "test frame counts are small; the gate envelope has exact endpoints"
 )]
