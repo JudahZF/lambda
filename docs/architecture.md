@@ -212,21 +212,11 @@ call. They match Tunnel `docs/architecture.md` section 10.
   (`Edit::SetBusFormat`), keeps the strip's ID in the model but rebuilds
   its path: its strip state, sends, kernels (with
   the show's values) and rack start again at the new width. A change of
-  structure does not click (`spec/dsp/base.md`, "Structure changes"):
-  - **Inserts with no latency.** A new instance on a strip that does not
-    fade starts dry and crosses to wet over 10 ms (the bypass crossfade).
-    One that the new plan leaves out (removed, disabled, or now a
-    placeholder) crosses to dry first, and the new plan waits 10 ms.
-  - **The strip fade.** `Plan::build` (control thread) marks the strips
-    of the plan before that the change affects: a strip that does not
-    carry (removed, or a width change), a strip where an FX with latency
-    or a plug-in comes or goes or an FX moves, a strip with a delay (bus
-    source, cue source) that keeps its identity but changes its
-    `Compensation` stage count, so that it starts empty, a strip with a
-    send that changes what it reads, between the pre-insert tap and the
-    tap after the inserts (the bus's pre-fader point, or the send's tap in
-    a new plan), and a strip with a carried
-    instance whose side-chain key comes, goes or does not carry. The lead
+  structure does not click. `spec/dsp/base.md` ("Structure changes") has the
+  signal rules: inserts with no latency, the strip fade, new and removed
+  paths, and new key delays. The PC engine runs them so:
+  - **The strip fade.** `Plan::build` (control thread) marks the
+    strips of the plan before that the change affects. The lead
     holds the new plan and asks the plan before to fade those strips down:
     the 5 ms mute ramp after the inserts and the bus delay, on every tap
     after them, on the key listen of their instances, and on the
@@ -242,22 +232,10 @@ call. They match Tunnel `docs/architecture.md` section 10.
     that affects no strip, send or output installs at once, as before.
     Before the first block (or with no clock) the lead installs at once:
     nothing plays.
-  - **New and removed paths.** A new bus source (a new send, or one
-    whose delay starts empty) and a new output patch entry fade up over
-    5 ms at the input of their delay, so the delay fills with silence and
-    the first sample that leaves it does not step, whatever the delay. A
-    send that the new plan leaves out closes its 5 ms gate (after its
-    delay) before the plan installs. An output entry that the new plan
-    leaves out (unpatched, or the output takes a new source) fades out
-    over 5 ms at the input of its delay, and the plan installs once the
-    delay holds only silence; the new source fades in. So does an entry
-    that stays but whose delay changes its stage count: it fades out and
-    in on its own, and its strip does not fade for it, so no other output
-    of the strip moves. A cue entry fades on its copy into the output
-    block.
-  - **Keys.** A new key delay in a running engine starts empty; until it
-    is full, the keyed instance's detector reads its own input, as with no
-    key, not the silence of the empty delay. Then it reads the key.
+  - **New and removed paths.** An output entry that stays but whose delay
+    changes its stage count fades out and in on its own. Its strip does not
+    fade for it, so no other output of the strip moves. A cue entry fades on
+    its copy into the output block.
   - **Key listen.** The listen of an instance follows its strip's fade
     and, through the key tap, the key strip's fade. An instance with no
     latency that goes crosses to dry, and its listen fades with that
@@ -358,29 +336,12 @@ call. They match Tunnel `docs/architecture.md` section 10.
   stage that it built. Between two models, In and every other value are
   real-time crossfades and ramps. Admission prices one
   `Op::PreampModel(width)` per channel whose model is on.
-- **Click-free switches** (`spec/dsp/base.md`, "Engine switches"). No
-  parameter steps the audio. Trim, fader, mute, pan, send level, pan,
-  on/off and LFE level, positions, width, delays, bypass, cue level, dim,
-  cue mono and PFL trim ramp; the stereo mode crossfades. The switches
-  that have no ramp of their own fade over 5 ms, the length of the mute
-  ramp and the tap crossfade, with no allocation in the run path:
-  - the source side (A/B) of a channel crossfades the old input into the
-    new one, also to or from a side with no patch (silence);
-  - polarity crossfades the old sign into the new one, through zero;
-  - a change of send tap or follow pan dips the send: its route gate
-    closes, the send takes the new route with an empty delay, and the gate
-    opens when the delay is full;
-  - a solo that starts fades in at the input of its cue delay (which starts
-    empty), one that ends fades out and runs until its delay is silent, a
-    change between PFL and AFL fades out and in, and the idle source
-    crossfades with the solos; a change of the idle source (an edit, so a
-    new plan) closes the old source's gate in the handover, and the new
-    source's gate opens from zero when its delay is full;
-  - key listen crossfades with the solos and the idle source, in and out;
-    the instance's strip writes its key until the fade-out ends;
-  - the external input of a cue bus opens and closes over 5 ms, and solo
-    in place mutes and releases through the strips' mute ramps; the cue
-    output delay crossfades its taps over 5 ms.
+- **Click-free switches.** No parameter steps the audio.
+  `spec/dsp/base.md` ("Engine switches") has the rule of each switch that
+  has no ramp of its own: they fade over 5 ms, with no allocation in the run
+  path. A change of a cue bus's idle source is an edit, so a new plan: the
+  old source's gate closes in the handover. An instance's strip writes its
+  key until the fade-out of a key listen ends.
 
   A preamp pad is not a plan parameter (section 8.10). A direct output tap,
   a pre-fader point and an input patch are structure: they go through a
@@ -2740,56 +2701,18 @@ time. With no learn subscriber, it drops the messages. MIDI learn works the
 same on every link, local or remote. The desktop UI always subscribes with
 `midi` set.
 
-**OSC.** The show's `OscSettings` turn the UDP listener on or off and set
-its port. The host restarts the listener when the settings change. Every
-base parameter of a channel and a bus, the DCA fader and mute, the mute
-group switch, the cue level and monitor values (dim, dim level, mono, PFL
-trim), the scene steps (`/lambda/scene/go`, `next`, `previous`, `undo`) and
-clear solo (`/lambda/solo/clear`) have an address. Strips and groups have a
-numbered form (their position, which changes when the list changes) and a
-UUID form. See [osc.md](osc.md).
+**OSC and object renderers.** The show's `OscSettings` turn the UDP listener
+on or off and set its port; the host restarts the listener when they change.
+[osc.md](osc.md) is the contract of the addresses, of the feedback to
+subscribers and of the positions that the host sends to object renderers.
+The object sender (`renderers::Renderers`) runs for the life of the host.
+Both take their values from the show deltas, on their own threads, so
+nothing is sent from the control thread or the audio path. Object edits need
+no plan: object positions drive no audio here.
 
-**OSC feedback.** A sender asks for feedback with `/lambda/subscribe`. The
-listener then sends every change of an addressable value, as the OSC
-message that sets it, to the sender's IP address and the port that the
-message names (default: its source port), for 60 s; a new subscribe
-renews the time and sends every current value again, and
-`/lambda/unsubscribe` ends it. At most 8 subscribers; another subscribe is
-ignored. The listener never sends to an address that did not subscribe.
-The values come from the show deltas that the worker follows; they include
-the numbers of the next and the last scene (`/lambda/scene/pointer/next`
-and `last`). To each subscriber it sends at most one message per address
-each 20 ms (the latest value) and at most 4 datagrams at once, then one
-each 2 ms (500 a second), so a burst does not flood a small device. Sending happens on the
-worker's thread.
-
-**Object renderers.** Lambda renders no objects: a channel's audio leaves
-on a direct output, and the host sends the channel's position to an
-outside renderer, a second kind of OSC destination that the show sets
-(not a subscriber). The show lists at most 16 renderers (show key 64: ID,
-name, protocol, IP address, UDP port); a channel names at most one object
-of one renderer (channel key 37), and no two channels name one object.
-While a channel names an object it has the position parameters with no
-surround send, and the distance. The object sender (`renderers::Renderers`)
-is one more hub client on its own thread for the life of the host, as the
-OSC listener is: it follows the show deltas and sends, per object, one
-ADM-OSC v1.0 bundle (`/adm/obj/<n>/aed`, azimuth negated because ADM is
-positive to the left, and `/name` after a rename) on one connected,
-non-blocking UDP socket per renderer. It sends every present position once
-when a renderer is added or moved, a channel gets an object, or an engine
-starts, then each change; a set with a ramp moves linearly as the engine
-moves the audio, with the target last. The pace is the feedback's: one
-bundle per object each 20 ms, at most 4 datagrams at once per renderer,
-then one each 2 ms. No send runs on the control thread or the audio path,
-and none blocks. A failed send is counted; the host report (key 51) gives
-per renderer the datagrams sent, the errors and the last error, read at
-the 1 s check. The host does no name lookup. The engine declares the
-protocols in capabilities key 62. Object edits need no plan: object
-positions drive no audio here. See [osc.md](osc.md), "Object renderers".
-
-The MIDI and OSC workers are ordinary hub clients: each sends a hello,
-subscribes to a show snapshot and follows deltas. They stop before the
-engine stops.
+The MIDI, OSC and object workers are ordinary hub clients: each sends a
+hello, subscribes to a show snapshot and follows deltas. The MIDI and OSC
+workers stop before the engine stops.
 
 ### 8.6 Data directory
 
@@ -3470,9 +3393,8 @@ control thread (the block count, the largest time, the 99th percentile
 to 2 µs, the window). The lane gives one time for the whole first
 segment, not one for each plug-in. Only the compatibility check reads
 this histogram. The lane also gives each time to the engine
-(`Read::Ready::time`), which keeps its own per-period histogram for the
-rack report and the measured cost (section 5.1, "Report" and "Plug-in
-cost").
+(`Read::Ready::time`), which keeps its own per-period histogram (section
+5.1, "Report").
 
 **Replacement.** A miss or a fault closes the lane's gate, and the lane asks
 for a quiet bank. When it is quiet, the supervisor kills the first
@@ -3536,15 +3458,13 @@ that it applied: for each slot that changes it sends `DeactivateSlot`, or
 one did: the restore above) and the values that changed while it was off
 (every value after a state or a new worker), so the values reach an
 active slot (the rule of the values above). Then it writes
-`LaneShared::running`. A request whose mask equals what the slots run (a
-switch reversed before its answer) changes no slot and is answered at
-once. The engine publishes no block meanwhile, so a stalled
-`setActive` is no miss; a switch that takes longer than the engine's
-switch wait (250 ms) plays the rack's fallback until it is done. A worker whose pipe runs an editor request waits
-for the next pass. A slot that goes off asks its open window to close. A
-command that fails stops the worker: its replacement starts with the
-asked slots. While a plug-in is off, `set_value` and `set_state` keep the
-value and the state for the activation and send nothing.
+`LaneShared::running`. A request whose mask equals what the slots run
+changes no slot and is answered at once. The engine publishes no block
+meanwhile, for at most its switch wait. A worker whose pipe runs an editor
+request waits for the next pass. A slot that goes off asks its open window
+to close. A command that fails stops the worker: its replacement starts with
+the asked slots. While a plug-in is off, `set_value` and `set_state` keep
+the value and the state for the activation and send nothing.
 
 **Live state** (`plugins::live`). After a worker starts, the supervisor
 reads each parameter's live metadata from the running instance
@@ -3813,32 +3733,28 @@ plug-in costs, keyed by class ID, version, platform, block size and rate
   host report and the plug-in page say where they came from.
 - **Learned** (`LearnedCost`): at each check of the session, the host
   takes the engine's measurement of each rack that holds one plug-in
-  (`EngineControl::rack_measurements`, after 20 000 timed blocks) and
-  learns it under the version that the supervisor runs for the show's
-  reference (`Plugins::versions`), then saves the file. A learned cost
-  is advisory: it never refuses a show. It follows later measurements:
-  each session keeps its newest measurement, and the cost is the lowest
-  of the last 5 sessions (`LEARNED_SESSIONS`), so one loaded run does not
-  stick. It cannot be checked against the load that the machine had, so it
-  warns and does not refuse. Version 2 costs load as learned: a version 2
-  file cannot tell an import from a measurement, and a learned cost keeps
-  the show playing.
+  (`EngineControl::rack_measurements`) and learns it under the version that
+  the supervisor runs for the show's reference (`Plugins::versions`), then
+  saves the file. A learned cost is advisory: it never refuses a show. It
+  follows later measurements: each session keeps its newest measurement, and
+  the cost is the lowest of the last 5 sessions (`LEARNED_SESSIONS`), so one
+  loaded run does not stick. It cannot be checked against the load that the
+  machine had, so it warns and does not refuse. Version 2 costs load as
+  learned: a version 2 file cannot tell an import from a measurement, and a
+  learned cost keeps the show playing.
 
 The host fills each rack report with the stored costs of its enabled
 plug-ins (`RackReport::costs`: imported, foreign, learned) and the time
 that the rack needs with all of them, the larger of the two of a plug-in
-(`RackReport::need_ns`: (segments − 1) × hop margin + floor + Σ cost ×
-1.25). The plug-in page warns when that is above the window ("measured
-450 µs of a 600 µs window") and when this machine learned more than the
-imported cost. Clients read every stored cost in the host settings
-(`PluginLimits::costs`); `HostRequest::ClearPluginCosts` clears the costs
-of one class ID, or of all, and starts a new session when an imported cost
-went. A refusal by an imported cost says where to clear it (Setup,
-Engine, Plug-ins).
+(`RackReport::need_ns`: the sum of section 5.1). The plug-in page warns when
+that is above the window ("measured 450 µs of a 600 µs window") and when
+this machine learned more than the imported cost. Clients read every stored
+cost in the host settings (`PluginLimits::costs`);
+`HostRequest::ClearPluginCosts` clears the costs of one class ID, or of all,
+and starts a new session when an imported cost went. A refusal by an
+imported cost says where to clear it (Setup, Engine, Plug-ins).
 
-`lambda-engine serve` prints the count of each kind. The host report
-names the plug-ins with no imported cost in each rack
-(`RackReport::unmeasured`).
+`lambda-engine serve` prints the count of each kind.
 
 **Compatibility check** (`plugins::check`, `lambda-engine plugins check
 DIR`). It needs no audio device and opens no window on the desktop. It
