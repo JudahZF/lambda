@@ -70,7 +70,7 @@
         kind = machine.succeed(
             f"curl -sk -o /dev/null -w '%{{content_type}}' https://localhost:5190{m.group(1)}"
         )
-        assert kind in ("text/javascript", "application/javascript"), kind
+        assert kind.split(";")[0] in ("text/javascript", "application/javascript"), kind
 
     with subtest("pair prints a code over the local socket"):
         machine.succeed("test \"$(stat -c '%U %a' /var/lib/lambda/local.sock)\" = 'lambda 600'")
