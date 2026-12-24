@@ -41,7 +41,7 @@ use lambda_engine::plan::{BlockFrames, IoChannels, PlanConfig};
 use lambda_engine::runtime::Lead;
 use lambda_engine::{DEFAULT_HISTORY, EngineConfig, EngineControl};
 use lambda_host::redundancy::{Health, LinkState, Master, PeerLink, Redundancy, Role};
-use lambda_host::tunnel::protect::{ClientSelect, Side, TunnelSwitches, Withhold};
+use lambda_host::tunnel::protect::{ClientSelect, Side, TunnelSwitches};
 use lambda_host::tunnel::{self, AppLink, Endpoints, EngineApp, TunnelControl};
 use lambda_host::{DataDir, Paths};
 use lambda_model::{
@@ -711,7 +711,7 @@ impl Rig {
             let started = start_engine(engine, plan(BLOCK), show.clone());
             total = 2 * flow + u64::from(started.control.latency());
             let sends = Arc::new(AtomicBool::new(false));
-            let (app, mut link) = EngineApp::new(Box::new(Withhold), Arc::clone(&sends));
+            let (app, mut link) = EngineApp::new(Arc::clone(&sends));
             assert!(link.attach(started.io).is_ok());
             let lead = Arc::new(Mutex::new(Some(started.lead)));
             let address = 2 + u8::try_from(n).unwrap();
@@ -960,21 +960,6 @@ impl Drop for Rig {
 /// Every receiver, for the checks of one case.
 const ALL: [usize; 2] = [0, 1];
 
-/// 24-bit full scale, for steps in dBFS.
-const FULL_SCALE: f64 = 8_388_608.0;
-
-/// Samples in milliseconds.
-#[expect(clippy::cast_precision_loss, reason = "test durations are short")]
-fn ms(samples: u64) -> f64 {
-    samples as f64 / MS as f64
-}
-
-/// A step in dB below full scale.
-#[expect(clippy::cast_precision_loss, reason = "a step is below 2^24")]
-fn dbfs(step: i64) -> f64 {
-    20.0 * (step as f64 / FULL_SCALE).log10()
-}
-
 impl Rig {
     /// Runs until both engines are ready, one in control and one following
     /// it, and the engine in control has the follower's ready status.
@@ -1043,6 +1028,14 @@ impl Rig {
         })
     }
 
+    /// [`Rig::assert_one_cut`] to the backup, at most 2 ms after the main
+    /// failed at `from`.
+    fn assert_quick_cut(&self, from: u64) {
+        for cut in self.assert_one_cut(from, Heard::Backup) {
+            assert!(cut.at <= from + 2 * MS, "a cut at {cut:?}, from {from}");
+        }
+    }
+
     /// Runs until the backup is in control and the main follows it or is
     /// dead. Returns how long it took.
     fn takeover(&mut self) -> Duration {
@@ -1061,7 +1054,7 @@ impl Rig {
     /// receiver cuts to it with 0 missing samples. The main must have
     /// played for a moment: a return does not check the slot that it cuts
     /// at (Tunnel AB-31).
-    fn return_to_main(&mut self, edit: &str) -> [Cut; 2] {
+    fn return_to_main(&mut self, edit: &str) {
         self.ready();
         self.run(Duration::from_secs(1));
         assert!(matches!(
@@ -1082,12 +1075,7 @@ impl Rig {
         );
         assert_eq!(self.main().name(), edit, "no edit is lost");
         assert_eq!(self.backup().name(), edit);
-        let cuts = self.assert_one_cut(from, Heard::Main);
-        println!(
-            "P5 return ({edit}): the main has the last edit; 0 missing samples; cuts at {:?} samples after the hand-over",
-            cuts.map(|cut| cut.at - from)
-        );
-        cuts
+        self.assert_one_cut(from, Heard::Main);
     }
 
     /// Cuts or restores every link of the main: its Tunnel path and the
@@ -1126,16 +1114,6 @@ impl Rig {
             .net()
             .set_link(self.sim.host(from), self.sim.host(to), Path::A, impairment);
     }
-
-    fn print_cuts(case: &str, from: u64, cuts: &[Cut; 2]) {
-        let at = cuts.map(|cut| cut.at - from);
-        let step = cuts.iter().map(|cut| cut.step).max().unwrap_or(0);
-        println!(
-            "P5 {case}: 0 missing samples; cuts at {at:?} samples after the failure; \
-             largest step at the cut {step} ({:.1} dBFS), the signal's own step, no added click",
-            dbfs(step)
-        );
-    }
 }
 
 /// Every failure of the main with the show running: a DSP halt with the
@@ -1161,11 +1139,9 @@ fn the_backup_takes_over_with_no_missing_sample() {
         main.control.stop();
         main.halted = true;
     }
-    let took = rig.takeover();
-    println!("P5 DSP halt: the backup in control {took:?} after the halt");
+    rig.takeover();
     rig.run(Duration::from_secs(1));
-    let cuts = rig.assert_one_cut(from, Heard::Backup);
-    Rig::print_cuts("DSP halt", from, &cuts);
+    rig.assert_quick_cut(from);
     assert!(matches!(
         rig.rename(Side::Backup, "Edited on the backup"),
         Response::Accepted(_)
@@ -1194,14 +1170,10 @@ fn the_backup_takes_over_with_no_missing_sample() {
     let from = rig.media_now();
     rig.main_link(false);
     rig.run(Duration::from_secs(1));
-    let cuts = rig.assert_one_cut(from, Heard::Backup);
-    Rig::print_cuts("main links lost", from, &cuts);
+    rig.assert_quick_cut(from);
     assert_eq!(rig.backup().state(), RedundancyState::InControl);
     rig.main_link(true);
     let took = rig.takeover();
-    println!(
-        "P5 main links lost: the old main follows {took:?} after its link came back (side repair)"
-    );
     assert!(took <= CHECK + PASS * 4, "{took:?}");
     rig.return_to_main("After the link loss");
 
@@ -1216,11 +1188,6 @@ fn the_backup_takes_over_with_no_missing_sample() {
     let spread = cuts[1].at.abs_diff(cuts[0].at);
     assert!(cuts[0].at <= cuts[1].at, "the lossy receiver cut first");
     assert!(spread <= 100 * MS, "spread {spread} samples");
-    Rig::print_cuts("loss at one receiver", from, &cuts);
-    println!(
-        "P5 loss at one receiver: every receiver on the backup {spread} samples ({:.2} ms) after the first cut",
-        ms(spread)
-    );
     rig.takeover();
     rig.lossy(main, rig.receivers[0], false);
     rig.return_to_main("After the packet loss");
@@ -1261,10 +1228,6 @@ fn the_backup_takes_over_with_no_missing_sample() {
         rig.states(),
         (RedundancyState::InControl, RedundancyState::Following)
     );
-    println!(
-        "P5 blocked report: split mix shown {shown} samples ({:.1} ms) after the cut; no engine switched",
-        ms(shown)
-    );
     rig.lossy(main, rig.receivers[0], false);
     rig.lossy(rig.receivers[0], rig.master, false);
     rig.takeover();
@@ -1277,21 +1240,15 @@ fn the_backup_takes_over_with_no_missing_sample() {
     // device die at once.
     rig.run(Duration::from_secs(1));
     let from = rig.media_now();
-    let killed = rig.now();
     rig.kill_main();
     let took = rig.takeover();
     assert!(matches!(
         rig.rename(Side::Backup, "After the kill"),
         Response::Accepted(_)
     ));
-    println!(
-        "P5 main killed: the backup accepts edits {:?} after the kill",
-        rig.now() - killed
-    );
     assert!(took <= Duration::from_millis(50), "{took:?}");
     rig.run(Duration::from_secs(1));
-    let cuts = rig.assert_one_cut(from, Heard::Backup);
-    Rig::print_cuts("main killed", from, &cuts);
+    rig.assert_quick_cut(from);
 }
 
 /// A cycle change of the main engine with the show running: no switch, and
@@ -1308,10 +1265,7 @@ fn a_cycle_change_does_not_switch_and_a_kill_during_it_does() {
     let narrow = rig
         .endpoints
         .map(|endpoints| op(NARROW, 0, endpoints.inputs, 100, 1));
-    for (case, kind) in [
-        ("to 6 frames", RouteOpKind::Add),
-        ("back to 12", RouteOpKind::Remove),
-    ] {
+    for kind in [RouteOpKind::Add, RouteOpKind::Remove] {
         let from = rig.media_now();
         let ops = narrow.map(|op| RouteOp { kind, ..op }).to_vec();
         let t = rig.txn(|client| client.route(ops.clone())).at.0;
@@ -1334,20 +1288,8 @@ fn a_cycle_change_does_not_switch_and_a_kill_during_it_does() {
                 .unwrap_or_else(|| panic!("receiver {n} never played again: {audio:?}"))
                 .0;
             let gap = resumed - t;
-            assert!(gap < SECOND, "receiver {n} played {gap} samples after T");
-            println!(
-                "P5 cycle change {case}: no switch; receiver {n} silent from T, plays {gap} samples ({:.1} ms) after T; then {:?}",
-                ms(gap),
-                audio.last().map(|a| a.1)
-            );
+            assert!(gap <= 10 * MS, "receiver {n} played {gap} samples after T");
         }
-        let latencies = (rig.main().control.latency(), rig.backup().control.latency());
-        println!(
-            "P5 cycle change {case}: latency main {} backup {}; backup {:?}",
-            latencies.0,
-            latencies.1,
-            rig.backup().role.report().map(|r| r.not_ready)
-        );
         for n in ALL {
             let state = rig.sim.status(rig.receivers[n]).protection[0];
             assert!(
@@ -1388,10 +1330,6 @@ fn a_cycle_change_does_not_switch_and_a_kill_during_it_does() {
         assert!(
             (SECOND..=SECOND + SECOND / 100).contains(&after),
             "receiver {n}: {after}"
-        );
-        println!(
-            "P5 kill during a cycle change: receiver {n} switches {after} samples ({:.1} ms) after T, silent before by design (disarmed)",
-            ms(after)
         );
     }
     assert_eq!(rig.backup().state(), RedundancyState::InControl);

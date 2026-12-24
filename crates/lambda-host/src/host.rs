@@ -2864,10 +2864,7 @@ mod tests {
         source.config.capabilities.packet_times = vec![PacketTime::N24];
         source.app = Box::new(TestPattern::new(0, None));
         let source = sim.add_device(source).unwrap();
-        let (app, link) = EngineApp::new(
-            Box::new(crate::tunnel::protect::NoWithhold),
-            Arc::new(AtomicBool::new(true)),
-        );
+        let (app, link) = EngineApp::new(Arc::new(AtomicBool::new(true)));
         let mut lambda = SimDeviceSpec::host("Lambda", [10, 0, 0, 2]);
         lambda.config.endpoints = endpoints.decls();
         lambda.config.capabilities.packet_times = vec![PacketTime::N24];
@@ -3023,8 +3020,8 @@ mod tests {
                 &settings,
                 &paths,
                 crate::redundancy::Master {
-                    switches: Box::new(crate::tunnel::protect::NoSwitches),
-                    select: Box::new(crate::tunnel::protect::NoSelect),
+                    switches: Box::new(crate::tunnel::protect::DeviceSwitches(Arc::default())),
+                    select: Box::new(crate::tunnel::protect::DeviceSelect(Arc::default())),
                 },
                 Arc::new(AtomicBool::new(false)),
                 Instant::now(),

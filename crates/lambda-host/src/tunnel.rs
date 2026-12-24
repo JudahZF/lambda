@@ -139,7 +139,7 @@ impl TunnelIo {
         if matches!(role, crate::redundancy::Role::Protected { .. }) {
             device_config = device_config.protected_sender();
         }
-        let (app, link) = EngineApp::new(protect::withhold(role), send);
+        let (app, link) = EngineApp::new(send);
         let mut device = Device::start(device_config, dir, Box::new(app))?;
         // A new device gives its switches once; an empty channel stands in.
         let switches = device
