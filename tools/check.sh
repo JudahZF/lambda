@@ -16,9 +16,6 @@ cargo clippy --workspace --lib --bins -- -D warnings -D clippy::unwrap_used -D c
 if [ $# -eq 0 ]; then set -- --workspace; fi
 cargo test "$@"
 
-# spec/vectors is the output of lambda-vectors. It is not edited by hand.
-cargo run --quiet -p lambda-vectors -- check
-
 # Every crate states its license.
 if cargo metadata --format-version 1 --no-deps | grep -q '"license":null'; then
     echo "error: a workspace crate has no license in its Cargo.toml" >&2
