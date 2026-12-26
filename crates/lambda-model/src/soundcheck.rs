@@ -110,15 +110,6 @@ impl Show {
             .collect()
     }
 
-    /// True if "all channels to `side`" is done: some channel switches to
-    /// it ([`Show::switches_to`]), and every one of them is on `side`.
-    pub fn all_on(&self, side: SourceSide) -> bool {
-        let mut switched = (self.channels.iter())
-            .filter(|channel| self.switches_to(channel, side))
-            .peekable();
-        switched.peek().is_some() && switched.all(|channel| channel.source == side)
-    }
-
     /// The B patch of each channel that Start switches to B, in channel
     /// order, with the number of inputs it takes (1 or 2, from the
     /// channel's width): what the panel shows and a Start request names, so
@@ -218,11 +209,10 @@ mod tests {
     use crate::show::ClockSource;
     use crate::softkey::SoftKeyAction;
 
-    /// Finding R7: "all channels to B" skipped a channel with no B patch
-    /// in the UI, but the scene action and the surface key switched every
-    /// channel to silence. [`Show::all_to`] is their one rule: it skips a
-    /// channel with no patch on that side and one that stays live, and
-    /// gives none during a virtual soundcheck, as no scene action does.
+    /// [`Show::all_to`] is the one rule of "all channels to B" for the UI, the
+    /// scene action and the surface key, so none switches a channel to silence:
+    /// it skips a channel with no patch on that side and one that stays live,
+    /// and gives none during a virtual soundcheck, as no scene action does.
     #[test]
     fn all_channels_to_b_skips_no_patch_and_stay_live() {
         let mut show = Show::new(
@@ -258,13 +248,13 @@ mod tests {
             (crate::StateRef::default(), SceneCounts::default()),
         );
         scene.actions = vec![SoftKeyAction::AllSources(SourceSide::B)];
-        assert_eq!(targets(show.scene_action_sets(&scene)), [kick]);
+        assert_eq!(targets(show.scene_action_values(&scene)), [kick]);
         show.soundcheck.before = Some(Vec::new());
         assert!(show.all_to(SourceSide::A).is_empty());
         scene.actions = vec![SoftKeyAction::Control(MidiAction::SetTo {
             target: kick,
             value: ParamValue::Source(SourceSide::B),
         })];
-        assert!(show.scene_action_sets(&scene).is_empty());
+        assert!(show.scene_action_values(&scene).is_empty());
     }
 }

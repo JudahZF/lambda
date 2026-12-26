@@ -1,4 +1,4 @@
-//! Plug-in racks: the engine side of hosted VST3 plug-ins (owner: rack).
+//! Plug-in racks: the engine side of hosted VST3 plug-ins.
 //!
 //! A **rack** is a contiguous run of [`FxKind::Plugin`](lambda_dsp::FxKind)
 //! inserts on one strip. Worker processes outside the engine run its
@@ -6,40 +6,18 @@
 //! rack, which the host makes ([`RackHost::open`]). This module has no OS
 //! code.
 //!
-//! # Disabled plug-ins
-//!
-//! A disabled plug-in stays in its rack as a slot that is off, while
-//! another plug-in of the rack is enabled: the rack keeps its workers, its
-//! lane and its latency. A disable or an enable fades the strip down; the
-//! new plan's rack then turns the slot off or on with
-//! [`RackLane::switch`], publishes nothing until the workers run the new
-//! slots, and holds the strip down until the new path is full.
-//!
-//! The hold has a limit: [`SWITCH_WAIT`] of blocks. Past it, or at once
-//! when the host answers [`Switch::Unavailable`], the strip comes back up
-//! and the rack plays its fallback
-//! ([`RackFault::Switch`](lambda_protocol::RackFault)) until the workers
-//! run the show's slots. Silence is never the end state.
+//! `docs/architecture.md` section 5.1 has the rules of the latency, the
+//! bypass, the runtime ([`RackRuntime`]), the slots that are off
+//! ([`RackLane::switch`], [`SWITCH_WAIT`]) and the admission ([`RackRules`]).
 //!
 //! # One block
 //!
 //! The strip task reaches the rack in insert order. It reads the rack
 //! output of the last block ([`RackLane::read`]), then publishes this
-//! block's input ([`RackLane::publish`]). It touches only memory. After the
-//! layer of the strip ends, the thread that completes the layer wakes the
-//! rack's workers once ([`RackLane::wake`], from
-//! [`Program::layer_done`](crate::exec::Program::layer_done)). So the worker
-//! has from that wake to the read in the same layer of the next block.
-//!
-//! # Latency
-//!
-//! A rack declares one block plus its reserve: the sum of the latency
-//! reserves of its plug-ins. The compiler compensates it like other FX
-//! latency. The rack delays the wet output by the reserve minus the latency
-//! that the plug-ins report, so a change inside the reserve is silent. A
-//! report above the reserve sends the rack to its fallback
-//! ([`RackFault::Latency`](lambda_protocol::RackFault)) until the reserve
-//! covers it again.
+//! block's input ([`RackLane::publish`]) and wakes the rack's workers once
+//! ([`RackLane::wake`]). It touches only memory, and the wake does not block.
+//! So the worker has from that wake to the read in the same layer of the next
+//! block.
 //!
 //! # Failure
 //!
@@ -55,40 +33,6 @@
 //! - After a new worker, wet audio returns after [`WET_RECOVERY_BLOCKS`]
 //!   valid blocks, with a short fade in.
 //! - A fault stays in its rack: other outputs do not change.
-//!
-//! The engine counts misses, faults, fallbacks and replacements per rack;
-//! [`EngineControl::racks`](crate::EngineControl::racks) gives them to the
-//! host report.
-//!
-//! # Runtime
-//!
-//! When the compiler groups a rack, it asks the host where the rack runs
-//! ([`RackHost::runtime`], with the rack's [`RackKey`] and plug-ins). The
-//! answer is a [`RackRuntime`]: on Linux (native and Wine segments), in the
-//! Windows plug-in VM, or nowhere ([`RuntimeKind::None`], with the reason).
-//! A rack with no runtime gets no lane and plays its fallback; it never
-//! refuses a show. A rack carries over a recompile only when its runtime
-//! kind and epoch are unchanged: a new epoch opens a new lane.
-//!
-//! # Admission
-//!
-//! [`RackRules`] holds what the host qualified. A show is refused (with a
-//! reason) when it breaks the worker ABI limits ([`MAX_RACKS`],
-//! [`MAX_RACK_PLUGINS`], [`MAX_RACK_FRAMES`]), when a rack's platform (or
-//! the VM) is not qualified at the block size, when a rack's worker window
-//! is below `(segments − 1) × hop margin + floor`, when it needs more Linux
-//! worker processes than the cap, when it has more VM racks than live VM
-//! ports, or when a Linux rack has no plug-in core. A rack with no runtime
-//! counts only for the ABI limits.
-//!
-//! Plug-in CPU counts only where the operator imported a measured cost
-//! ([`RackRules::costs`]): a rack needs `(segments − 1) × hop margin +
-//! floor + Σ cost × 1.25` ([`COST_MARGIN_PERCENT`]), else it is refused
-//! ([`lambda_protocol::Limit::PluginCost`]). A plug-in with no such cost
-//! adds nothing; the rack report lists it as not measured. A cost that the
-//! host learned from a running rack is advisory: the host does not pass it
-//! here. A cost is looked up under the version that the host runs for the
-//! show's reference ([`RackRules::versions`]), not the show's version.
 
 pub mod fake;
 
@@ -194,13 +138,12 @@ pub enum Switch {
 ///
 /// Every method is real-time: no allocation, no lock, no blocking call
 /// (architecture section 4). The engine never calls two methods of one lane
-/// at the same time: `read`, `publish` and `fresh_worker` run in the strip
-/// task, and `wake` runs after the strip's layer ends.
+/// at the same time: `read`, `publish`, `wake` and `fresh_worker` run in the
+/// strip task.
 ///
 /// # For the host
 ///
-/// Implement it with the Superposition per-lane crate (product plan
-/// section 04):
+/// Implement it with the Superposition per-lane crate:
 ///
 /// - [`RackLane::publish`] is the lane's non-blocking publish: copy `input`
 ///   into the request slot of the live bank, set the host read deadline
@@ -454,7 +397,6 @@ pub struct PluginCost {
     pub vm: bool,
     /// The block size.
     pub block: BlockFrames,
-    /// The rate.
     pub rate: SampleRate,
     /// The 99th percentile of the worker's time for one block.
     pub time: Duration,

@@ -6,5 +6,4 @@ pub mod phaser;
 
 /// A high cut at this value bypasses the low-pass.
 pub const HIGH_CUT_OFF_HZ: f32 = 20_000.0;
-/// The shapes of a periodic LFO.
-pub const SHAPES: &[&str] = &["Sine", "Triangle"];
+pub(crate) const SHAPES: &[&str] = &["Sine", "Triangle"];

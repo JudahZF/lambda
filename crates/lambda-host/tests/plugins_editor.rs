@@ -18,7 +18,6 @@
 //! the native helpers, so it prepares no Wine prefix.
 #![cfg(target_os = "linux")]
 
-#[allow(dead_code, reason = "not every shared helper is used here")]
 mod support;
 
 use std::path::{Path, PathBuf};

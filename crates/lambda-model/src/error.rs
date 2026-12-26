@@ -41,7 +41,6 @@ pub enum ModelError {
     #[error("{strip:?} has {count} insert positions, not {}", crate::STRIP_INSERTS)]
     #[n(3)]
     InsertCount {
-        /// The strip.
         #[n(0)]
         strip: StripRef,
         /// Its number of insert positions.
@@ -93,7 +92,6 @@ pub enum ModelError {
         /// The parameter.
         #[n(0)]
         target: ParamRef,
-        /// The value.
         #[cbor(n(1), with = "crate::cbor::float")]
         value: f32,
     },
@@ -105,7 +103,6 @@ pub enum ModelError {
     #[error("{scene:?} stores {target:?}, which scenes do not store")]
     #[n(13)]
     NotSceneParam {
-        /// The scene.
         #[n(0)]
         scene: SceneId,
         /// The parameter.
@@ -117,7 +114,6 @@ pub enum ModelError {
     #[error("{template:?} position {position}: parameter {param} is unknown or out of range")]
     #[n(14)]
     TemplateParam {
-        /// The template.
         #[n(0)]
         template: TemplateId,
         /// The insert position.
@@ -131,7 +127,6 @@ pub enum ModelError {
     #[error("{template:?} has {positions} insert positions, too many")]
     #[n(15)]
     TemplateTooLong {
-        /// The template.
         #[n(0)]
         template: TemplateId,
         /// Its insert positions.
@@ -146,7 +141,6 @@ pub enum ModelError {
     #[error("{bus:?} needs {needed} input connections, its profile has {available}")]
     #[n(17)]
     BusFanIn {
-        /// The bus.
         #[n(0)]
         bus: BusId,
         /// The mono connections that its sends need.
@@ -163,7 +157,6 @@ pub enum ModelError {
         /// The sending strip.
         #[n(0)]
         from: StripRef,
-        /// The bus.
         #[n(1)]
         to: BusId,
     },
@@ -171,10 +164,8 @@ pub enum ModelError {
     #[error("{channel:?} source {side:?} is patched twice")]
     #[n(19)]
     DuplicateInputPatch {
-        /// The channel.
         #[n(0)]
         channel: ChannelId,
-        /// The side.
         #[n(1)]
         side: SourceSide,
     },
@@ -191,10 +182,8 @@ pub enum ModelError {
     #[error("{scene:?} has number {number}, which another scene has")]
     #[n(22)]
     DuplicateSceneNumber {
-        /// The scene.
         #[n(0)]
         scene: SceneId,
-        /// The number.
         #[n(1)]
         number: u16,
     },
@@ -217,10 +206,8 @@ pub enum ModelError {
     #[error("{from:?} has no send to {to:?}")]
     #[n(25)]
     NoSuchSend {
-        /// The strip.
         #[n(0)]
         from: StripRef,
-        /// The bus.
         #[n(1)]
         to: BusId,
     },
@@ -228,7 +215,6 @@ pub enum ModelError {
     #[error("{scene:?} stores {target:?} more than once")]
     #[n(26)]
     DuplicateSetting {
-        /// The scene.
         #[n(0)]
         scene: SceneId,
         /// The repeated parameter.
@@ -313,7 +299,6 @@ pub enum ModelError {
     #[error("{template:?} position {position} holds a plug-in")]
     #[n(36)]
     TemplatePlugin {
-        /// The template.
         #[n(0)]
         template: TemplateId,
         /// The insert position.
@@ -324,7 +309,6 @@ pub enum ModelError {
     #[error("{layer:?} has {columns} columns")]
     #[n(37)]
     LayerColumns {
-        /// The layer.
         #[n(0)]
         layer: LayerId,
         /// Its column count.
@@ -352,10 +336,8 @@ pub enum ModelError {
     #[error("{group:?} lists {strip:?} more than once")]
     #[n(48)]
     DuplicateMember {
-        /// The group.
         #[n(0)]
         group: GroupRef,
-        /// The strip.
         #[n(1)]
         strip: StripRef,
     },
@@ -474,7 +456,6 @@ pub enum ModelError {
     #[error("two channels name object {number} of renderer {renderer:?}")]
     #[n(133)]
     ObjectTaken {
-        /// The renderer.
         #[n(0)]
         renderer: RendererId,
         /// The object number.
@@ -519,7 +500,6 @@ pub enum ModelError {
     #[error("{scene:?} stores the name or the groups of {strip:?} more than once")]
     #[n(150)]
     DuplicateStripSetting {
-        /// The scene.
         #[n(0)]
         scene: SceneId,
         /// The repeated strip.

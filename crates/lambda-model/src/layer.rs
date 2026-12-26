@@ -74,16 +74,13 @@ impl Layer {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Encode, Decode)]
 #[cbor(flat)]
 pub enum LayerItem {
-    /// A channel.
     #[n(0)]
     Channel(#[n(0)] ChannelId),
-    /// A bus.
     #[n(1)]
     Bus(#[n(0)] BusId),
     /// A DCA group.
     #[n(2)]
     Dca(#[n(0)] DcaId),
-    /// A mute group.
     #[n(3)]
     MuteGroup(#[n(0)] MuteGroupId),
 }
@@ -132,10 +129,8 @@ impl From<GroupRef> for LayerItem {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
 #[cbor(flat)]
 pub enum MainColumn {
-    /// A channel.
     #[n(0)]
     Channel(#[n(0)] ChannelId),
-    /// A bus.
     #[n(1)]
     Bus(#[n(0)] BusId),
     /// The cue column of the surface's cue bus.

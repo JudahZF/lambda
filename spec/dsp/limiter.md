@@ -1,9 +1,8 @@
 # Limiter
 
-Status: **draft, PC only**, 10 November 2026; true-peak mode 14 November
-2026; mode change by frame 14 November 2026. Kernel:
-`crates/lambda-dsp/src/fx/limiter.rs`, `Limiter`, FX wire code 27. Qubit
-does not run this kind yet. The requirements in [README.md](README.md) also
+Status: **draft, PC only**, 14 November 2026. Kernel:
+`crates/lambda-dsp/src/fx/limiter.rs`, `Limiter`, FX wire code 27. The
+requirements in [README.md](README.md) also
 apply.
 
 ## Purpose
@@ -36,11 +35,7 @@ for a smooth attack.
 Values MUST be finite and inside their ranges. An unknown ID MUST have no
 effect.
 
-`Ramp` means the shared 20 ms linear ramp (`Smoother`, `PARAM_RAMP_MS`):
-`N = round(0.020 * fs)` frames, 960 at 48 kHz and 1920 at 96 kHz. A new
-target starts a full ramp from the current value. The last frame of a ramp
-lands exactly on the target. The smoother advances once per frame, before
-either channel.
+`Ramp` means the ramp of [README.md](README.md), "Exact ramp rule".
 
 | ID | key | name | unit | min | max | default | taper | kind | smoothing |
 | --- | --- | --- | --- | ---: | ---: | ---: | --- | --- | --- |
@@ -62,9 +57,7 @@ No parameter has a group.
   A change replaces the coefficient before the next frame and keeps the
   state.
 - `detect` selects what the gain computer reads. **Sample** (0, the
-  default) is the sample-peak limiter of this spec as it was on
-  10 November 2026: its audio is bit-identical to that version, and every
-  vector of that version still holds. **True peak** (1) adds the
+  default) is a sample-peak limiter. **True peak** (1) adds the
   oversampled detector of "True-peak detector". A value of 0.5 or more is
   True peak.
 
@@ -240,9 +233,8 @@ gain that the sliding minimum or the release already hold:
   once, so the window takes the true-peak gains of the D frames before it
   as an early attack: the first guarded frame leaves the delay after a
   full window of W frames, and the gain falls as an attack ramp, with no
-  step. (Before this rule the first delayed guard applied to a frame
-  already in the delay, after only `W - D` frames of the ramp: 0.23 dB in
-  one frame at 48 kHz.)
+  step. A guard on a frame already in the delay would have only `W - D`
+  frames of the ramp: a step of 0.23 dB at 48 kHz.
 - True peak to Sample: the true-peak frames in the delay keep their guard,
   and the detector runs D more frames for those whose points were not
   computed yet. The window still holds the lower true-peak gains; they
@@ -333,8 +325,8 @@ O = min(I + D, C)
 
 unity slope with the drive gain up to the input level `C - D`, and flat at
 the ceiling above it. The settled kernel level is within 0.001 dB of the
-curve. This is the `lambda_dsp::Transfer` law of the kind. Its input axis
-is the input level before the drive, the level of the `detector_db` meter.
+curve. The input level is before the drive, the level of the `detector_db`
+meter.
 
 ## Meters
 
@@ -439,16 +431,7 @@ sample it MUST also meet
 `abs(y_test - y_reference) <= 1e-5 + 2e-3 * abs(y_reference)`, and the
 pass-through and latency cases are exact.
 
-The vector file lists `detect` in the initial parameters of every case (0
-in each case of the 10 November version, whose audio is unchanged) and has
+The vector file lists `detect` in the initial parameters of every case and has
 the point `true_peak` (`detect` = 1) with its impulse and sine cases.
 
-The focused Rust tests cover the ceiling on each worst-case stimulus at both
-rates, mono and stereo, for block sizes 1, 7, 64 and 1024 (asserted on every
-sample); the latency; pass-through; the static curve against
-`Transfer`; the release time; stereo linking; 1-frame and 1024-frame
-blocks; reset; subnormal-free state after a long silence; the meters; the
-true-peak margin; the inter-sample peaks that Sample mode leaves; mode
-changes; and the gain step at a mode change.
-Processing, parameter changes, reset and meter reads use no heap
-allocation, lock, I/O or blocking call.
+The other checks are the unit tests of `limiter.rs`.

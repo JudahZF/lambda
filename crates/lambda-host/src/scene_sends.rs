@@ -112,9 +112,9 @@ mod tests {
 
     use super::SceneSender;
 
-    /// Finding S3: an OSC message of a scene reaches its target once, as
-    /// typed; a MIDI message to an output that is not open does not go, and
-    /// says why, so the recall fault can name it.
+    /// An OSC message of a scene reaches its target once, as typed; a MIDI
+    /// message to an output that is not open does not go, and says why, so the
+    /// recall fault can name it.
     #[test]
     fn a_scene_message_reaches_its_target_or_says_why_not() {
         let target = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();

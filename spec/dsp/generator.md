@@ -214,10 +214,7 @@ one dim stage; there is no second stage.
 
 ## Latency
 
-| Operation | At 48 kHz | At 96 kHz |
-| --- | --- | --- |
-| Generator | 0 frames | 0 frames |
-| Talkback | 0 frames | 0 frames |
+Generator and talkback: 0 frames at 48 and 96 kHz.
 
 ## Stereo behaviour
 

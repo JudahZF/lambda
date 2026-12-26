@@ -10,9 +10,7 @@ pub struct ParamId(pub u16);
 pub enum Unit {
     /// Decibels. A minimum of `f32::NEG_INFINITY` means off.
     Db,
-    /// Hertz.
     Hz,
-    /// Milliseconds.
     Ms,
     /// A ratio such as a compression ratio: 4.0 means 4:1.
     Ratio,
@@ -22,7 +20,6 @@ pub enum Unit {
     Semitones,
     /// Cents of pitch: 100 is one semitone.
     Cents,
-    /// Beats per minute.
     Bpm,
     /// Degrees of phase: 360 is one turn.
     Degrees,
@@ -64,24 +61,17 @@ pub enum ParamKind {
 /// The description of one parameter of a kernel.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ParamDesc {
-    /// The stable ID.
     pub id: ParamId,
     /// A stable `snake_case` key, unique within the kind. Ends in the unit
     /// where there is one, for example `freq_hz` or `threshold_db`.
     pub key: &'static str,
-    /// The name shown to operators.
     pub name: &'static str,
-    /// The unit of the value.
     pub unit: Unit,
-    /// The lowest value.
     pub min: f32,
-    /// The highest value.
     pub max: f32,
     /// The value of a new instance.
     pub default: f32,
-    /// The UI mapping.
     pub taper: Taper,
-    /// The value domain.
     pub kind: ParamKind,
     /// The part of the kind that owns the parameter, or `None` for a
     /// parameter of the whole kind.
@@ -144,7 +134,6 @@ impl ParamDesc {
         }
     }
 
-    /// An on/off parameter.
     pub const fn toggle(id: u16, key: &'static str, name: &'static str, default_on: bool) -> Self {
         Self {
             id: ParamId(id),

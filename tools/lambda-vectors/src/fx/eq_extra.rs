@@ -78,7 +78,6 @@ pub(super) fn points(kind: FxKind) -> Vec<(&'static str, Vec<(u16, f32)>)> {
     }
 }
 
-/// The checks for a case at `changes`.
 pub(super) fn checks(kind: FxKind, changes: &[(u16, f32)]) -> Vec<Check> {
     let flat = changes.iter().all(|&(_, value)| value == 0.0);
     match kind {

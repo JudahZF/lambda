@@ -22,11 +22,6 @@ pub struct Credentials {
 }
 
 impl Credentials {
-    /// SHA-256 of the engine's DER leaf certificate.
-    pub const fn certificate_pin(&self) -> [u8; 32] {
-        self.pin
-    }
-
     /// The version 1 record: byte `1`, the 32-byte token, the 32-byte pin.
     /// It holds a secret: keep it private.
     pub fn to_bytes(&self) -> [u8; RECORD_BYTES] {
@@ -78,9 +73,6 @@ pub trait CredentialStore {
     fn load(&self, address: &str) -> io::Result<Option<Credentials>>;
 
     /// Saves the record for `address`, replacing any old one atomically.
-    ///
-    /// # Errors
-    /// The store cannot be written.
     fn save(&self, address: &str, credentials: &Credentials) -> io::Result<()>;
 }
 
@@ -110,13 +102,8 @@ impl FileStore {
 impl CredentialStore for FileStore {
     fn load(&self, address: &str) -> io::Result<Option<Credentials>> {
         wire::secure_directory(&self.directory)?;
-        let path = self.path(address);
-        match std::fs::metadata(&path) {
-            Ok(metadata) if metadata.len() != RECORD_BYTES as u64 => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid credential record",
-            )),
-            Ok(_) => Credentials::from_bytes(&std::fs::read(path)?).map(Some),
+        match std::fs::read(self.path(address)) {
+            Ok(record) => Credentials::from_bytes(&record).map(Some),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
         }

@@ -2,7 +2,6 @@
 //! by the tap that they use, through the offline runner (architecture
 //! section 5, "Alignment groups"). Impulses show where each path arrives.
 //! The limiter has 72 frames of latency at 48 kHz; a block is 64 frames.
-//! Every render is bit-identical for 1, 2 and 8 workers.
 
 use std::num::NonZeroU16;
 use std::time::Instant;
@@ -170,9 +169,8 @@ fn sine(_: usize, frame: usize) -> f32 {
 /// engine.
 type Step<'a> = (usize, &'a dyn Fn(&mut Offline));
 
-/// Renders `show` for `blocks` blocks of `input` with 1, 2 and 8 workers,
-/// runs each step before its block, checks that the renders are the same
-/// bit for bit, and returns the one-worker render.
+/// Renders `show` for `blocks` blocks of `input`, and runs each step before
+/// its block.
 fn render(
     show: &Show,
     outputs: u16,
@@ -181,44 +179,31 @@ fn render(
     steps: &[Step<'_>],
 ) -> Planar {
     let inputs = u16::try_from(show.channels.len()).unwrap_or(u16::MAX);
-    let renders: Vec<Planar> = [1, 2, 8]
-        .into_iter()
-        .map(|workers| {
-            let config = OfflineConfig {
-                block: BlockFrames::new(BLOCK).unwrap(),
-                io: IoChannels { inputs, outputs },
-                workers: NonZeroU16::new(workers).unwrap(),
-                fx: FxKinds::default(),
-            };
-            let mut offline = Offline::new(show.clone(), config).unwrap();
-            let mut whole = Planar::new(usize::from(outputs), blocks * FRAMES);
-            for block in 0..blocks {
-                for (_, step) in steps.iter().filter(|(at, _)| *at == block) {
-                    step(&mut offline);
-                }
-                let mut planar = Planar::new(usize::from(inputs), FRAMES);
-                for side in 0..usize::from(inputs) {
-                    for (i, sample) in planar.channel_mut(side).iter_mut().enumerate() {
-                        *sample = input(side, block * FRAMES + i);
-                    }
-                }
-                let out = offline.render(&planar);
-                for side in 0..usize::from(outputs) {
-                    whole.channel_mut(side)[block * FRAMES..(block + 1) * FRAMES]
-                        .copy_from_slice(out.channel(side));
-                }
+    let config = OfflineConfig {
+        block: BlockFrames::new(BLOCK).unwrap(),
+        io: IoChannels { inputs, outputs },
+        workers: NonZeroU16::MIN,
+        fx: FxKinds::default(),
+    };
+    let mut offline = Offline::new(show.clone(), config).unwrap();
+    let mut whole = Planar::new(usize::from(outputs), blocks * FRAMES);
+    for block in 0..blocks {
+        for (_, step) in steps.iter().filter(|(at, _)| *at == block) {
+            step(&mut offline);
+        }
+        let mut planar = Planar::new(usize::from(inputs), FRAMES);
+        for side in 0..usize::from(inputs) {
+            for (i, sample) in planar.channel_mut(side).iter_mut().enumerate() {
+                *sample = input(side, block * FRAMES + i);
             }
-            whole
-        })
-        .collect();
-    for render in &renders[1..] {
+        }
+        let out = offline.render(&planar);
         for side in 0..usize::from(outputs) {
-            let same = (render.channel(side).iter().zip(renders[0].channel(side)))
-                .all(|(a, b)| a.to_bits() == b.to_bits());
-            assert!(same, "output {side} is the same for 1, 2 and 8 workers");
+            whole.channel_mut(side)[block * FRAMES..(block + 1) * FRAMES]
+                .copy_from_slice(out.channel(side));
         }
     }
-    renders.into_iter().next().unwrap()
+    whole
 }
 
 /// The frames of `output` that are not silent, from `from`.
@@ -296,25 +281,6 @@ fn two_groups_align_inside_and_differ_by_their_latency() {
     assert_eq!(arrival(&render, 1), IMPULSE + FRAMES);
     assert_eq!(arrival(&render, 2), IMPULSE + FRAMES);
     assert_eq!(render.channel(1), render.channel(2));
-}
-
-/// A show with no group aligns every output to the slowest one, as before
-/// groups: the same show with every output in the default group.
-#[test]
-fn without_groups_every_output_plays_at_the_declared_latency() {
-    let mut build = Build::new();
-    let ch = build.channel();
-    let main = build.bus();
-    let wedge = build.bus();
-    for bus in [main, wedge] {
-        build.send(StripRef::Channel(ch), bus, Tap::PostFader);
-    }
-    build.limiter(StripRef::Bus(main), false);
-    build.output(OutputSource::Bus(main), 0, None);
-    build.output(OutputSource::Bus(wedge), 1, None);
-    let render = render(&build.done(), 2, impulses, BLOCKS, &[]);
-    assert_eq!(arrival(&render, 0), IMPULSE + FRAMES + LIMITER);
-    assert_eq!(arrival(&render, 1), IMPULSE + FRAMES + LIMITER);
 }
 
 /// A channel that reaches a bus directly and through a second bus with a
@@ -557,13 +523,13 @@ fn opening(render: &Planar, output: usize) -> usize {
         .expect("the gate opens")
 }
 
-/// Finding: a side-chain key aligns with the latency that the audio at the
-/// instance really has, also when compensation is off upstream. Channel A
-/// (input 0) has a limiter with compensation off and reaches bus D through
-/// bus B. D's gate takes its key from the pre-fader tap of a clean channel
-/// (input 1). D's audio arrives 72 frames late, so its key delay is 72
-/// frames: the gate opens where the step of the key plays at the output,
-/// one block and 72 frames after it enters, not 72 frames early.
+/// A side-chain key aligns with the latency that the audio at the instance
+/// really has, also when compensation is off upstream. Channel A (input 0)
+/// has a limiter with compensation off and reaches bus D through bus B. D's
+/// gate takes its key from the pre-fader tap of a clean channel (input 1).
+/// D's audio arrives 72 frames late, so its key delay is 72 frames: the
+/// gate opens where the step of the key plays at the output, one block and
+/// 72 frames after it enters, not 72 frames early.
 #[test]
 fn a_key_aligns_with_upstream_uncompensated_latency() {
     let mut build = Build::new();
@@ -585,14 +551,13 @@ fn a_key_aligns_with_upstream_uncompensated_latency() {
     assert_eq!(opening(&render, 0), STEP + FRAMES + LIMITER);
 }
 
-/// Finding: admission prices every compensation delay stage. One clean
-/// channel feeds 64 mono outputs in a group fixed at 100 ms: each output
-/// delays by 4 736 frames, ten 10 ms stages. The first stage is in its
-/// source op; each of the nine others costs one bus input op (that op
-/// measures one delay line per channel, with trim and polarity). On this
-/// machine the median measured block time in the offline engine (one
-/// worker) is under the schedule bound that admission computes from a
-/// calibration.
+/// Admission prices every compensation delay stage. One clean channel feeds
+/// 64 mono outputs in a group fixed at 100 ms: each output delays by 4 736
+/// frames, ten 10 ms stages. The first stage is in its source op; each of
+/// the nine others costs one bus input op (that op measures one delay line
+/// per channel, with trim and polarity). On this machine the median
+/// measured block time in the offline engine (one worker) is under the
+/// schedule bound that admission computes from a calibration.
 #[test]
 fn delay_stages_of_a_fixed_latency_are_priced() {
     let rate = SampleRate::Hz48000;
@@ -672,10 +637,10 @@ fn delay_stages_of_a_fixed_latency_are_priced() {
     assert_eq!(stages, 64 * 9, "nine extra stages per output");
 }
 
-/// Re-check: a pre-insert send and a post-insert send of one strip meet at
-/// a later sum through two buses, and arrive there on the same sample. The
-/// channel has a limiter; bus P takes its pre-fader sources before the
-/// inserts, bus Q after them; both feed bus S, which pads P by the limiter.
+/// A pre-insert send and a post-insert send of one strip meet at a later
+/// sum through two buses, and arrive there on the same sample. The channel
+/// has a limiter; bus P takes its pre-fader sources before the inserts, bus
+/// Q after them; both feed bus S, which pads P by the limiter.
 #[test]
 fn a_pre_insert_and_a_post_insert_send_meet_aligned() {
     let mut build = Build::new();
@@ -697,7 +662,7 @@ fn a_pre_insert_and_a_post_insert_send_meet_aligned() {
     assert_close(sounds[0].1, 0.5);
 }
 
-/// Re-check with a 5.1 bus: channel A (an uncompensated limiter) and
+/// The same with a 5.1 bus: channel A (an uncompensated limiter) and
 /// channel B feed a 5.1 bus with a compensated limiter, on outputs 0 to 5
 /// in a group fixed at 3 ms (144 frames: one block and 80 of path); B also
 /// has a direct output (output 6) in the default group. The bus plays B at

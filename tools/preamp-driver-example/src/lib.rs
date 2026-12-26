@@ -35,7 +35,6 @@ use lambda_preamp_driver::{
 pub const NAME: &str = "example";
 /// The device ID of the simulated box: from its "hardware", not its name.
 pub const DEVICE_ID: &str = "SIM-DT-0001";
-/// The inputs of the box.
 pub const INPUTS: u16 = 16;
 /// The mute of a pad change.
 pub const PAD_MUTE: Duration = Duration::from_millis(100);
@@ -47,8 +46,9 @@ pub const GAIN_DB: (i32, i32) = (5, 60);
 /// when its input closes: a test of a host that must kill it.
 pub const STAY_FILE: &str = "test-stay-on-close";
 
-/// The record of every extra box's input (`boxes N`): it takes no write.
-const EXTRA: Record = Record {
+/// The record of an input at start. An extra box (`boxes N`) keeps it: it
+/// takes no write.
+const START: Record = Record {
     gain_db: 20,
     pad: false,
     phantom: false,
@@ -59,7 +59,6 @@ const EXTRA: Record = Record {
 pub struct Record {
     /// The gain, whole dB within [`GAIN_DB`].
     pub gain_db: i32,
-    /// The pad.
     pub pad: bool,
     /// 48 V.
     pub phantom: bool,
@@ -107,9 +106,7 @@ impl Record {
 pub struct Logged {
     /// When it came.
     pub at: Instant,
-    /// The input.
     pub input: u16,
-    /// The record.
     pub record: Record,
     /// True for the driver, false for the second controller.
     pub by_driver: bool,
@@ -155,16 +152,11 @@ impl SimBox {
     /// A box with every input at +20 dB, pad out, 48 V off. With
     /// `boot_number` it reports boot number 1.
     pub fn new(clock: Clock, boot_number: bool) -> Self {
-        let record = Record {
-            gain_db: 20,
-            pad: false,
-            phantom: false,
-        };
         Self {
             clock,
             slots: vec![
                 Slot {
-                    now: record,
+                    now: START,
                     next: None
                 };
                 usize::from(INPUTS)
@@ -276,11 +268,6 @@ impl SimBox {
         &self.writes
     }
 
-    /// The boot number, if the box has one.
-    pub const fn boot(&self) -> Option<u64> {
-        self.boot
-    }
-
     /// The box goes away (`false`: no read or write answers, and the driver
     /// does not find it) or comes back.
     pub const fn set_present(&mut self, present: bool) {
@@ -364,10 +351,6 @@ impl ExampleDriver {
 
     /// The driver of the program: its own box, made from the settings of
     /// the hello, and the control file in the state directory.
-    ///
-    /// # Errors
-    ///
-    /// A setting that is not valid.
     pub fn from_hello(hello: &HostHello) -> Result<Self, String> {
         let scale = match hello.setting("time-scale").unwrap_or("") {
             "" => 1,
@@ -562,7 +545,7 @@ impl Driver for ExampleDriver {
 
     fn read(&mut self, device: &str, input: u16) -> Result<Values, String> {
         if device != DEVICE_ID {
-            return Ok(EXTRA.values());
+            return Ok(START.values());
         }
         let slow = self.sim().slow.filter(|(slow, _)| *slow == input);
         if let Some((_, delay)) = slow {
@@ -576,7 +559,7 @@ impl Driver for ExampleDriver {
 
     fn read_all(&mut self, device: &str) -> Option<Result<Vec<(u16, Values)>, String>> {
         if device != DEVICE_ID {
-            return Some(Ok(vec![(0, EXTRA.values())]));
+            return Some(Ok(vec![(0, START.values())]));
         }
         let mut sim = self.sim();
         if !sim.whole {

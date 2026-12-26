@@ -14,25 +14,19 @@ pub struct MeterId(pub u16);
 /// How the engine combines the values of the blocks between two reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MeterRead {
-    /// The largest value.
     Max,
-    /// The value of the last block.
     Last,
 }
 
 /// The description of one meter value of a kernel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct MeterDesc {
-    /// The stable ID.
     pub id: MeterId,
     /// A stable `snake_case` key, unique within the kind. Ends in the unit
     /// where there is one, for example `detector_db`.
     pub key: &'static str,
-    /// The name shown to operators.
     pub name: &'static str,
-    /// The unit of the value.
     pub unit: Unit,
-    /// How the engine combines blocks.
     pub read: MeterRead,
     /// The part of the kind that the value belongs to, as in the parameter
     /// list, or `None` for the whole kind.

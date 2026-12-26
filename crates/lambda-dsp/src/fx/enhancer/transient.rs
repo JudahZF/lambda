@@ -46,7 +46,6 @@ fn shortfall(low: f32, high: f32) -> f32 {
 /// two followers sets the gain, so the gain does not depend on the level.
 #[derive(Debug)]
 pub struct TransientShaper {
-    channel_count: usize,
     rate: SampleRate,
     attack: Smoother,
     sustain: Smoother,
@@ -67,8 +66,7 @@ pub struct TransientShaper {
 }
 
 impl Kernel for TransientShaper {
-    const PARAMS: &'static [ParamDesc] =
-        lambda_catalogue::fx::enhancer::transient::TRANSIENT_SHAPER_PARAMS;
+    const PARAMS: &'static [ParamDesc] = crate::FxKind::TransientShaper.params();
 
     fn latency(_rate: SampleRate) -> u32 {
         0
@@ -78,7 +76,6 @@ impl Kernel for TransientShaper {
         let rate = config.rate();
         let params = Self::PARAMS;
         Self {
-            channel_count: config.width().channels(),
             rate,
             attack: Smoother::new(params[0].default, rate, PARAM_RAMP_MS),
             sustain: Smoother::new(params[1].default, rate, PARAM_RAMP_MS),
@@ -111,7 +108,7 @@ impl Kernel for TransientShaper {
     fn process(&mut self, channels: &mut [&mut [f32]]) {
         let mut reduction = 0.0_f32;
         for frame in 0..channels[0].len() {
-            let level = channels[..self.channel_count]
+            let level = channels
                 .iter()
                 .fold(0.0_f32, |level, channel| level.max(channel[frame].abs()));
             let fast = self.fast.tick(level, self.fast_attack, self.fast_release);
@@ -132,7 +129,7 @@ impl Kernel for TransientShaper {
             reduction = reduction.max(-shape_db);
             let shape_gain = self.shape_gain.get(shape_db, fast_db_to_gain);
             let gain = (1.0 - mix) + mix * self.output_gain * shape_gain;
-            for channel in &mut channels[..self.channel_count] {
+            for channel in channels.iter_mut() {
                 channel[frame] *= gain;
             }
         }

@@ -1,5 +1,5 @@
 //! Serves the web client from an engine on loopback, for work on the web
-//! client (`apps/lambda-web`): the host, the TLS server on 127.0.0.1 with
+//! client (`web/`): the host, the TLS server on 127.0.0.1 with
 //! the web files, no DNS-SD, and each pairing code on stdout.
 //!
 //! ```sh

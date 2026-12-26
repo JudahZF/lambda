@@ -9,7 +9,7 @@ pub const PARAM_RAMP_MS: f32 = 20.0;
 ///
 /// A new target starts a new ramp of the full ramp time from the current
 /// value. The last step lands exactly on the target. Linear ramps end in a
-/// known number of frames, so the PC kernels and the Qubit RTL can match
+/// known number of frames, so another implementation can match
 /// them exactly. A kernel spec says which domain (dB, linear gain, Hz) it
 /// ramps in.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -75,12 +75,10 @@ impl Smoother {
         self.remaining = 0;
     }
 
-    /// The current value.
     pub fn value(&self) -> f32 {
         self.value
     }
 
-    /// The target value.
     pub fn target(&self) -> f32 {
         self.target
     }

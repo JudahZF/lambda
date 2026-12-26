@@ -1,12 +1,7 @@
 /**
- * High-performance zero-React-re-render Meter & Telemetry Bus.
- *
- * - Pre-allocated Float32Arrays store live peak/RMS/GR/RTA values outside React.
- * - One global requestAnimationFrame scheduler updates all subscribed DOM/Canvas renderers
- *   with authentic console ballistics (1.5 s peak hold, 20 dB/s release, -0.1 dBFS clip latch).
- * - Automatically pauses while document.hidden is true and skips frames when nothing changed.
- * - Tracks clip latches for EVERY channel including off-bank strips.
- * - Also supports imperative remote fader position callbacks (zero React commits at 60 Hz).
+ * Meter values and the frame loop that draws them, outside React so that a meter frame
+ * never renders a component. Ballistics: 1.5 s peak hold, 20 dB/s release, and a clip latch
+ * at -0.1 dBFS, also for strips that are not on screen.
  */
 
 import { LAYOUT } from "@/lib/tokens";
@@ -67,17 +62,15 @@ class MeterBus {
   private demoTimer: number | null = null;
 
   constructor() {
-    if (typeof document !== "undefined") {
-      document.addEventListener("visibilitychange", () => {
-        if (document.hidden && this.rafId !== null) {
-          cancelAnimationFrame(this.rafId);
-          this.rafId = null;
-        } else if (!document.hidden && this.listeners.size > 0 && this.rafId === null) {
-          this.lastFrameMs = performance.now();
-          this.rafId = requestAnimationFrame(this.tick);
-        }
-      });
-    }
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden && this.rafId !== null) {
+        cancelAnimationFrame(this.rafId);
+        this.rafId = null;
+      } else if (!document.hidden && this.listeners.size > 0 && this.rafId === null) {
+        this.lastFrameMs = performance.now();
+        this.rafId = requestAnimationFrame(this.tick);
+      }
+    });
   }
 
   slotOf(id: string): number {
@@ -131,13 +124,6 @@ class MeterBus {
     return out;
   }
 
-  hasAnyClip(): boolean {
-    for (let i = 0; i < this.nextSlot; i++) {
-      if (this.clipped[i] === 1) return true;
-    }
-    return false;
-  }
-
   clearAllClips(): void {
     this.clipped.fill(0);
     this.dirty = true;
@@ -188,7 +174,8 @@ class MeterBus {
     if (this.demoTimer !== null) return;
     let phase = 0;
     const step = () => {
-      if (typeof document !== "undefined" && document.hidden) return;
+      // The timer can fire after a test has removed its document.
+      if (typeof document === "undefined" || document.hidden) return;
       phase += 0.14;
       let sumEnergy = 0;
       for (let i = 0; i < stripIds.length; i++) {
@@ -253,7 +240,7 @@ class MeterBus {
 
   private ensureLoop(): void {
     if (this.rafId !== null || this.listeners.size === 0) return;
-    if (typeof window === "undefined" || (typeof document !== "undefined" && document.hidden)) return;
+    if (document.hidden) return;
     this.lastFrameMs = performance.now();
     this.rafId = requestAnimationFrame(this.tick);
   }

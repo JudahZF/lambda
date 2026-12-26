@@ -99,16 +99,6 @@ pub fn write_frame(writer: &mut impl Write, bytes: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
-/// Reads one message. `None`: a kind that is not known, which the reader
-/// ignores.
-///
-/// # Errors
-///
-/// As [`read_frame`] and [`Message::decode`].
-pub fn read_message<M: Message>(reader: &mut impl Read) -> Result<Option<M>, Error> {
-    M::decode(&read_frame(reader)?)
-}
-
 /// Writes one message.
 ///
 /// # Errors

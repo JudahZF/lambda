@@ -42,7 +42,6 @@ use crate::template::ChannelTemplate;
 /// One insert position of a strip. CDDL `insert-slot`: `[strip, index]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
 pub struct InsertSlot {
-    /// The strip.
     #[n(0)]
     pub strip: StripRef,
     /// The 0-based position in signal order.
@@ -50,7 +49,7 @@ pub struct InsertSlot {
     pub index: u8,
 }
 
-/// A structural edit. CDDL `edit`.
+/// A structural edit. CDDL `edit`, which says which edits need a new plan.
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 #[cbor(flat)]
 pub enum Edit {
@@ -65,13 +64,12 @@ pub enum Edit {
         at: u32,
     },
     /// Removes a channel, its FX instances, its patch and every reference
-    /// to them in scenes, safes and the MIDI map.
+    /// to them (see [`Show::apply`]).
     #[n(1)]
     RemoveChannel(#[n(0)] ChannelId),
     /// Moves a channel to position `to` of the channel order.
     #[n(2)]
     MoveChannel {
-        /// The channel.
         #[n(0)]
         channel: ChannelId,
         /// The new position, below the channel count.
@@ -81,7 +79,6 @@ pub enum Edit {
     /// Adds a bus at position `at` of the bus order.
     #[n(3)]
     AddBus {
-        /// The bus.
         #[n(0)]
         bus: Bus,
         /// The position, 0 to the bus count.
@@ -89,41 +86,34 @@ pub enum Edit {
         at: u32,
     },
     /// Removes a bus, its FX instances, every send to it, its patch, and
-    /// every reference to them in the cue bus, scenes, safes, the MIDI
-    /// map and the destinations of the generator and talkback.
+    /// every reference to them (see [`Show::apply`]), also in the cue bus and
+    /// the destinations of the generator and talkback.
     #[n(4)]
     RemoveBus(#[n(0)] BusId),
     /// Moves a bus to position `to` of the bus order.
     #[n(5)]
     MoveBus {
-        /// The bus.
         #[n(0)]
         bus: BusId,
         /// The new position, below the bus count.
         #[n(1)]
         to: u32,
     },
-    /// Renames a strip.
     #[n(6)]
     RenameStrip {
-        /// The strip.
         #[n(0)]
         strip: StripRef,
-        /// The new name.
         #[n(1)]
         name: String,
     },
     /// Sets the colour of a strip.
     #[n(7)]
     SetColour {
-        /// The strip.
         #[n(0)]
         strip: StripRef,
-        /// The new colour.
         #[n(1)]
         colour: Colour,
     },
-    /// Renames the show.
     #[n(8)]
     RenameShow(#[n(0)] String),
     /// Creates an FX instance in an empty insert position.
@@ -136,8 +126,8 @@ pub enum Edit {
         #[n(1)]
         slot: InsertSlot,
     },
-    /// Removes an FX instance and every reference to it in scenes and the
-    /// MIDI map.
+    /// Removes an FX instance and every reference to it (see
+    /// [`Show::apply`]).
     #[n(10)]
     RemoveFx(#[n(0)] FxId),
     /// Moves an FX instance to an insert position, on the same strip or
@@ -159,28 +149,24 @@ pub enum Edit {
         /// The sending strip.
         #[n(0)]
         from: StripRef,
-        /// The send.
         #[n(1)]
         send: BusSend,
     },
-    /// Removes the send from a strip to a bus, and every reference to it
-    /// in scenes and the MIDI map.
+    /// Removes the send from a strip to a bus, and every reference to it (see
+    /// [`Show::apply`]).
     #[n(13)]
     RemoveSend {
         /// The sending strip.
         #[n(0)]
         from: StripRef,
-        /// The bus.
         #[n(1)]
         to: BusId,
     },
     /// Sets the input profile of a bus.
     #[n(14)]
     SetBusProfile {
-        /// The bus.
         #[n(0)]
         bus: BusId,
-        /// The new profile.
         #[n(1)]
         profile: BusProfile,
     },
@@ -190,10 +176,8 @@ pub enum Edit {
     /// Removes the patch of a channel side, if there is one.
     #[n(16)]
     UnpatchInput {
-        /// The channel.
         #[n(0)]
         channel: ChannelId,
-        /// The side.
         #[n(1)]
         side: SourceSide,
     },
@@ -218,7 +202,6 @@ pub enum Edit {
     /// Sets the system rate.
     #[n(20)]
     SetRate(#[cbor(n(0), with = "crate::cbor::rate")] SampleRate),
-    /// Sets the clock source.
     #[n(21)]
     SetClock(#[n(0)] ClockSource),
     /// Adds a channel template, or replaces the one with the same ID.
@@ -235,13 +218,11 @@ pub enum Edit {
     /// pointers to it. A locked scene cannot be removed.
     #[n(25)]
     RemoveScene(#[n(0)] SceneId),
-    /// Sets the recall safes.
     #[n(26)]
     SetSafes(#[n(0)] RecallScope),
     /// Replaces the MIDI map.
     #[n(27)]
     SetMidiMap(#[n(0)] MidiMap),
-    /// Sets the OSC settings.
     #[n(28)]
     SetOsc(#[n(0)] OscSettings),
     /// Adds an AES67 receive, or replaces the one with the same ID.
@@ -282,13 +263,11 @@ pub enum Edit {
     /// Adds a layer at the end, or replaces the one with the same ID.
     #[n(35)]
     PutLayer(#[n(0)] Layer),
-    /// Removes a layer.
     #[n(36)]
     RemoveLayer(#[n(0)] LayerId),
     /// Moves a layer to position `to` of the layer order.
     #[n(37)]
     MoveLayer {
-        /// The layer.
         #[n(0)]
         layer: LayerId,
         /// The new position.
@@ -307,10 +286,8 @@ pub enum Edit {
     /// same width changes nothing.
     #[n(39)]
     SetWidth {
-        /// The strip.
         #[n(0)]
         strip: StripRef,
-        /// The new width.
         #[cbor(n(1), with = "crate::cbor::width")]
         width: Width,
     },
@@ -326,10 +303,8 @@ pub enum Edit {
     /// strip fade. The same format changes nothing.
     #[n(113)]
     SetBusFormat {
-        /// The bus.
         #[n(0)]
         bus: BusId,
-        /// The new format.
         #[cbor(n(1), with = "crate::cbor::bus_format")]
         format: BusFormat,
     },
@@ -337,10 +312,8 @@ pub enum Edit {
     /// buffers and the compensation of the bus's sources.
     #[n(40)]
     SetPreFaderPoint {
-        /// The bus.
         #[n(0)]
         bus: BusId,
-        /// The new point.
         #[n(1)]
         point: PreFaderPoint,
     },
@@ -361,21 +334,19 @@ pub enum Edit {
     /// Adds a mute group at position `at` of the mute group order.
     #[n(49)]
     AddMuteGroup {
-        /// The group.
         #[n(0)]
         group: MuteGroup,
         /// The position, 0 to the mute group count.
         #[n(1)]
         at: u32,
     },
-    /// Removes a DCA group or a mute group, and every reference to it in
-    /// scenes, the MIDI map and the layers.
+    /// Removes a DCA group or a mute group, and every reference to it (see
+    /// [`Show::apply`]).
     #[n(50)]
     RemoveGroup(#[n(0)] GroupRef),
     /// Moves a group to position `to` of the order of its kind.
     #[n(51)]
     MoveGroup {
-        /// The group.
         #[n(0)]
         group: GroupRef,
         /// The new position, below the count of its kind.
@@ -386,23 +357,18 @@ pub enum Edit {
     /// (or is not) a member stays so.
     #[n(52)]
     SetMember {
-        /// The group.
         #[n(0)]
         group: GroupRef,
-        /// The strip.
         #[n(1)]
         strip: StripRef,
         /// True to add, false to remove.
         #[n(2)]
         member: bool,
     },
-    /// Renames a group.
     #[n(53)]
     RenameGroup {
-        /// The group.
         #[n(0)]
         group: GroupRef,
-        /// The new name.
         #[n(1)]
         name: String,
     },
@@ -412,7 +378,6 @@ pub enum Edit {
         /// The group.
         #[n(0)]
         dca: DcaId,
-        /// The new colour.
         #[n(1)]
         colour: Colour,
     },
@@ -423,14 +388,13 @@ pub enum Edit {
         #[n(0)] SoloMode,
         #[cbor(n(1), skip_if = "crate::cue::is_cue_a")] CueId,
     ),
-    /// Sets the side-chain key of an FX instance, or clears it (`None`:
-    /// the instance keys from its own input). A new plan.
+    /// Sets the side-chain key of an FX instance, or clears it (`None`: the
+    /// instance keys from its own input).
     #[n(56)]
     SetKey {
         /// The FX instance.
         #[n(0)]
         fx: FxId,
-        /// The key.
         #[n(1)]
         key: Option<KeySource>,
     },
@@ -438,45 +402,40 @@ pub enum Edit {
     /// or the key with the same ID, which leaves its old place.
     #[n(58)]
     PutSoftKey {
-        /// The key.
         #[n(0)]
         key: SoftKey,
         /// The position, 0 to the count of the other keys.
         #[n(1)]
         at: u32,
     },
-    /// Removes a soft key.
     #[n(59)]
     RemoveSoftKey(#[n(0)] SoftKeyId),
     /// Moves a soft key to position `to` of the soft key order.
     #[n(60)]
     MoveSoftKey {
-        /// The key.
         #[n(0)]
         key: SoftKeyId,
         /// The new position, below the soft key count.
         #[n(1)]
         to: u32,
     },
-    /// Makes a bus a destination of the generator or of talkback, or not.
-    /// A bus that already is (or is not) one stays so. A new plan.
+    /// Makes a bus a destination of the generator or of talkback, or not. A
+    /// bus that already is (or is not) one stays so.
     #[n(61)]
     SetSignalBus {
         /// The generator or talkback.
         #[n(0)]
         signal: Signal,
-        /// The bus.
         #[n(1)]
         bus: BusId,
         /// True to add, false to remove.
         #[n(2)]
         on: bool,
     },
-    /// Sets the backend input of talkback, or none. A new plan.
+    /// Sets the backend input of talkback, or none.
     #[n(62)]
     SetTalkbackInput(#[n(0)] Option<IoChannel>),
-    /// Sets whether the cue bus is dimmed while talkback is on. No new
-    /// plan.
+    /// Sets whether the cue bus is dimmed while talkback is on.
     #[n(63)]
     SetTalkbackDim(#[n(0)] bool),
     /// Disables an FX instance, or enables it. A disabled instance keeps
@@ -492,9 +451,9 @@ pub enum Edit {
         disabled: bool,
     },
     /// Copies the current values of an FX instance (bypass, parameters,
-    /// plug-in values) into scenes. An empty list means every scene that
-    /// is not locked; a named scene that is locked refuses the edit
-    /// ([`ModelError::SceneLocked`]). Scopes do not change. No new plan.
+    /// plug-in values) into scenes. An empty list means every scene that is
+    /// not locked; a named scene that is locked refuses the edit
+    /// ([`ModelError::SceneLocked`]). Scopes do not change.
     #[n(69)]
     UpdateFxInScenes {
         /// The FX instance.
@@ -516,48 +475,42 @@ pub enum Edit {
         #[n(1)]
         on: bool,
     },
-    /// Sets the loudness marks: the target and the true-peak limit. No new
-    /// plan.
+    /// Sets the loudness marks: the target and the true-peak limit.
     #[n(73)]
     SetLoudnessMarks(#[n(0)] LoudnessMarks),
-    /// Adds a preamp for a target that no preamp names. No new plan.
+    /// Adds a preamp for a target that no preamp names.
     #[n(90)]
     AddPreamp(#[n(0)] Preamp),
-    /// Sets one value of a preamp. The owner's host pushes it to the
-    /// device. No new plan.
+    /// Sets one value of a preamp. The owner's host pushes it to the device.
     #[n(91)]
     SetPreamp {
-        /// The preamp.
         #[n(0)]
         preamp: PreampId,
-        /// The new value.
         #[n(1)]
         value: PreampValue,
     },
-    /// Removes a preamp and its values in every scene. The device keeps
-    /// its state. No new plan.
+    /// Removes a preamp and every reference to it (see [`Show::apply`]). The
+    /// device keeps its state.
     #[n(92)]
     RemovePreamp(#[n(0)] PreampId),
     /// Adds an output alignment group at the end of the group order. A
     /// new plan (it changes no output until an output names it).
     #[n(80)]
     AddAlignmentGroup(#[n(0)] AlignmentGroup),
-    /// Renames an alignment group. No new plan.
+    /// Renames an alignment group.
     #[n(81)]
     RenameAlignmentGroup {
-        /// The group.
         #[n(0)]
         group: AlignmentGroupId,
-        /// The new name.
         #[n(1)]
         name: String,
     },
-    /// Removes an alignment group. The outputs that named it return to
-    /// the default group. A new plan.
+    /// Removes an alignment group. The outputs that named it return to the
+    /// default group.
     #[n(82)]
     RemoveAlignmentGroup(#[n(0)] AlignmentGroupId),
     /// Puts the output patch entry that starts at `output` in an alignment
-    /// group, or in the default group (`None`). A new plan.
+    /// group, or in the default group (`None`).
     #[n(83)]
     SetOutputGroup {
         /// The first output channel of the entry.
@@ -568,7 +521,7 @@ pub enum Edit {
         group: Option<AlignmentGroupId>,
     },
     /// Sets the fixed latency of an alignment group (`None`: the default
-    /// group), in µs, or makes it automatic (`None`). A new plan.
+    /// group), in µs, or makes it automatic (`None`).
     #[n(84)]
     SetGroupLatency {
         /// The group, or `None` for the default group.
@@ -578,8 +531,8 @@ pub enum Edit {
         #[n(1)]
         fixed_us: Option<u32>,
     },
-    /// Leaves the latency of an FX instance out of the alignment, or puts
-    /// it back. The instance still delays its own audio. A new plan.
+    /// Leaves the latency of an FX instance out of the alignment, or puts it
+    /// back. The instance still delays its own audio.
     #[n(85)]
     SetFxUncompensated {
         /// The FX instance.
@@ -589,12 +542,11 @@ pub enum Edit {
         #[n(1)]
         uncompensated: bool,
     },
-    /// Adds an object renderer at the end of the renderer list. No new
-    /// plan.
+    /// Adds an object renderer at the end of the renderer list.
     #[n(134)]
     AddRenderer(#[n(0)] Renderer),
-    /// Replaces the renderer with the same ID: its name, protocol,
-    /// address and port. Its objects stay. No new plan.
+    /// Replaces the renderer with the same ID: its name, protocol, address
+    /// and port. Its objects stay.
     #[n(135)]
     SetRenderer(#[n(0)] Renderer),
     /// Removes a renderer. Each channel that names one of its objects
@@ -609,7 +561,6 @@ pub enum Edit {
     /// bus. No new plan: object positions drive no audio in Lambda.
     #[n(137)]
     SetChannelObject {
-        /// The channel.
         #[n(0)]
         channel: ChannelId,
         /// The object, or `None`.
@@ -618,65 +569,58 @@ pub enum Edit {
     },
     /// Sets the engine inputs that a driver preamp feeds: the complete new
     /// list, each input once. Only a driver preamp has a link, and no two
-    /// preamps link to one input. No new plan.
+    /// preamps link to one input.
     #[n(147)]
     SetPreampLink {
-        /// The preamp.
         #[n(0)]
         preamp: PreampId,
         /// The engine inputs; empty for none.
         #[n(1)]
         link: Vec<IoChannel>,
     },
-    /// Moves a preamp to another target, for example a spare box in place
-    /// of a broken one. Its ID, values, link and scene values stay. Refused
-    /// when another preamp names the target, and for a link on a target
-    /// that is not a driver's. No new plan.
+    /// Moves a preamp to another target, for example a spare box in place of
+    /// a broken one. Its ID, values, link and scene values stay. Refused when
+    /// another preamp names the target, and for a link on a target that is
+    /// not a driver's.
     #[n(148)]
     MovePreamp {
-        /// The preamp.
         #[n(0)]
         preamp: PreampId,
-        /// The new target.
         #[n(1)]
         target: PreampTarget,
     },
-    /// Adds an automix group at the end of the automix order. A new plan.
+    /// Adds an automix group at the end of the automix order.
     #[n(149)]
     AddAutomixGroup(#[n(0)] AutomixGroup),
     /// Removes an automix group, and every reference to it and to its
-    /// members' values in scenes, the MIDI map and the soft keys. Its
-    /// members pass at unity again. A new plan.
+    /// members' values (see [`Show::apply`]). Its members pass at unity
+    /// again.
     #[n(150)]
     RemoveAutomixGroup(#[n(0)] AutomixGroupId),
-    /// Renames an automix group. No new plan.
+    /// Renames an automix group.
     #[n(151)]
     RenameAutomixGroup {
-        /// The group.
         #[n(0)]
         group: AutomixGroupId,
-        /// The new name.
         #[n(1)]
         name: String,
     },
     /// Makes a channel a member of an automix group, or not. A channel in
-    /// another group moves, with its weight and bypass; one that leaves
-    /// loses them, and the references to them go. A channel that already is
-    /// (or is not) a member stays so. A new plan.
+    /// another group moves, with its weight and bypass; one that leaves loses
+    /// them, and the references to them go. A channel that already is (or is
+    /// not) a member stays so.
     #[n(152)]
     SetAutomixMember {
-        /// The group.
         #[n(0)]
         group: AutomixGroupId,
-        /// The channel.
         #[n(1)]
         channel: ChannelId,
         /// True to add, false to remove.
         #[n(2)]
         member: bool,
     },
-    /// Sets the external input of a cue bus: the first of two backend
-    /// inputs, or none. A new plan.
+    /// Sets the external input of a cue bus: the first of two backend inputs,
+    /// or none.
     #[n(153)]
     SetCueExternal {
         /// The cue bus.
@@ -687,10 +631,9 @@ pub enum Edit {
         input: Option<IoChannel>,
     },
     /// Makes a channel solo-safe, or not: solo in place never mutes a
-    /// solo-safe channel. No new plan.
+    /// solo-safe channel.
     #[n(154)]
     SetSoloSafe {
-        /// The channel.
         #[n(0)]
         channel: ChannelId,
         /// True for solo-safe.
@@ -698,59 +641,54 @@ pub enum Edit {
         safe: bool,
     },
     /// Adds a gang at the end, or replaces the gang with its ID: its name,
-    /// colour, members, links and suspension. No new plan.
+    /// colour, members, links and suspension.
     #[n(155)]
     PutGang(#[n(0)] Gang),
-    /// Removes a gang. Its members stay as they are. No new plan.
+    /// Removes a gang. Its members stay as they are.
     #[n(156)]
     RemoveGang(#[n(0)] GangId),
     /// Marks a channel to stay live in a virtual soundcheck, or not: Start
-    /// leaves a channel that stays live on its source. No new plan.
+    /// leaves a channel that stays live on its source.
     #[n(157)]
     SetStaysLive {
-        /// The channel.
         #[n(0)]
         channel: ChannelId,
         /// True to stay live.
         #[n(1)]
         live: bool,
     },
-    /// Turns the virtual soundcheck on, with the source of each channel
-    /// from just before, or off. The engine makes it for
-    /// `Request::Soundcheck`, with the source sets of the change. No new
-    /// plan.
+    /// Turns the virtual soundcheck on, with the source of each channel from
+    /// just before, or off. The engine makes it for `Request::Soundcheck`,
+    /// with the source sets of the change.
     #[n(158)]
     SetSoundcheck(#[n(0)] Option<Vec<KeptSource>>),
     /// Sets the mode of an automix group and its "Automix the monitor
     /// sends too" switch. A new plan; the members' strips fade for it.
     #[n(159)]
     SetAutomixSetup {
-        /// The group.
         #[n(0)]
         group: AutomixGroupId,
-        /// The mode.
         #[n(1)]
         mode: AutomixMode,
         /// True if the members' pre-fader taps have the automix gain.
         #[n(2)]
         monitors: bool,
     },
-    /// Adds a cue list, at the end, or replaces the list with its ID. When
-    /// it is the active list, the pointers keep only its cues and the next
-    /// scene is the scene of the next cue. No new plan.
+    /// Adds a cue list, at the end, or replaces the list with its ID. When it
+    /// is the active list, the pointers keep only its cues and the next scene
+    /// is the scene of the next cue.
     #[n(160)]
     PutCueList(#[n(0)] CueList),
     /// Removes a cue list. When it is the active list, scene numbers lead
-    /// again. No new plan.
+    /// again.
     #[n(161)]
     RemoveCueList(#[n(0)] CueListId),
     /// Sets the OSC targets that scenes send to. A scene that sends to a
-    /// target that is gone fails validation, so remove its send first. No
-    /// new plan.
+    /// target that is gone fails validation, so remove its send first.
     #[n(162)]
     SetOscTargets(#[n(0)] Vec<OscTarget>),
-    /// Sets the main section of surfaces ([`crate::Layers::main`]).
-    /// `None` makes it automatic again. No new plan.
+    /// Sets the main section of surfaces ([`crate::Layers::main`]). `None`
+    /// makes it automatic again.
     #[n(163)]
     SetMainColumns(#[n(0)] Option<Vec<MainColumn>>),
 }
@@ -902,11 +840,16 @@ impl Show {
     /// Applies a transaction: every edit in order, then a full validation.
     /// Either the whole transaction applies or none of it: the show is
     /// unchanged on error. Before the validation, the references to the
-    /// position parameters (and the distance) of each channel that no
-    /// longer has them go: scene values, MIDI bindings and soft keys. So
-    /// no edit fails because a channel's last surround send or its
-    /// renderer object went. The result depends only on the show and the
-    /// edits, so every copy that applies the same edits stays equal.
+    /// position parameters (and the distance) of each channel that no longer
+    /// has them go: MIDI bindings and soft keys. So no edit fails because a
+    /// channel's last surround send or its renderer object went. The result
+    /// depends only on the show and the edits, so every copy that applies the
+    /// same edits stays equal.
+    ///
+    /// An edit that removes an object removes the references to it in scopes,
+    /// safes, scene actions, the MIDI map, the soft keys and the layers. The
+    /// scene bodies keep their values: a recall skips a value whose object
+    /// went.
     ///
     /// # Errors
     ///
@@ -921,10 +864,6 @@ impl Show {
     /// As [`Show::apply`], with no copy of the show: on error the show is
     /// part-way through the edits. Only for a copy that the caller drops
     /// on error, such as a candidate show.
-    ///
-    /// # Errors
-    ///
-    /// As [`Show::apply`].
     pub fn apply_in_place(&mut self, edits: &[Edit]) -> Result<(), ModelError> {
         for edit in edits {
             self.apply_edit(edit)?;

@@ -90,7 +90,6 @@ fn records(message: &[u8], size: usize) -> Option<(u16, Vec<&[u8]>)> {
 pub struct RxChannel {
     /// The channel number, from 1.
     pub number: u16,
-    /// Its name.
     pub name: String,
     /// The two texts of its subscription: the transmit channel and the
     /// transmit device, in the inferred order.
@@ -147,10 +146,6 @@ pub struct Device {
 }
 
 /// The Dante devices that answer an mDNS browse within `wait`.
-///
-/// # Errors
-///
-/// mDNS did not start.
 pub fn discover(wait: Duration) -> Result<Vec<Device>, String> {
     let mdns = mdns_sd::ServiceDaemon::new().map_err(|error| format!("mDNS: {error}"))?;
     let events = mdns
@@ -187,10 +182,6 @@ pub struct Client {
 
 impl Client {
     /// A client on a free UDP port.
-    ///
-    /// # Errors
-    ///
-    /// The socket did not open.
     pub fn open() -> Result<Self, String> {
         let socket = UdpSocket::bind("0.0.0.0:0").map_err(|error| error.to_string())?;
         Ok(Self {
@@ -227,10 +218,6 @@ impl Client {
     }
 
     /// Every receive channel of the device at `to`, page by page.
-    ///
-    /// # Errors
-    ///
-    /// A page did not come, or did not decode.
     pub fn rx_channels(&mut self, to: SocketAddr) -> Result<Vec<RxChannel>, String> {
         let mut channels = Vec::new();
         loop {
@@ -247,10 +234,6 @@ impl Client {
 
     /// The names of the transmit channels of the device at `to`, each to its
     /// number: default names and labels.
-    ///
-    /// # Errors
-    ///
-    /// A reply did not come, or did not decode.
     pub fn tx_names(&mut self, to: SocketAddr) -> Result<HashMap<String, u16>, String> {
         let mut names = HashMap::new();
         let mut seen = 0;

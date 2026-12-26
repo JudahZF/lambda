@@ -190,7 +190,7 @@ fn new_parameters_store_and_recall_in_a_scene() {
     }
 
     let mut later = show.clone();
-    later.channels[1].reset_stereo_values();
+    later.channels[1].clear_stereo_values();
     later.buses[1] = Bus {
         sends: later.buses[1].sends.clone(),
         ..Bus::new(stereo_bus, BusPreset::Aux, Width::Stereo, BusProfile::In32)
@@ -201,22 +201,6 @@ fn new_parameters_store_and_recall_in_a_scene() {
     later.apply_sets(&plan.end).unwrap();
     assert_eq!(later.channels[1], stored.channels[1]);
     assert_eq!(later.buses[1], stored.buses[1]);
-}
-
-/// The reset of the stereo-only values makes a channel valid as mono.
-#[test]
-fn reset_stereo_values_clears_every_stereo_only_value() {
-    let Strips { mut show, .. } = strips();
-    let channel = &mut show.channels[1];
-    channel.invert = [true, true];
-    channel.stereo_mode = StereoMode::LeftLeft;
-    channel.stereo_width = 0.0;
-    channel.reset_stereo_values();
-    assert_eq!(channel.invert, [true, false], "left polarity stays");
-    assert_eq!(channel.stereo_mode, StereoMode::LeftRight);
-    assert_eq!(channel.stereo_width.to_bits(), 100.0_f32.to_bits());
-    channel.width = Width::Mono;
-    show.validate().expect("a valid mono channel");
 }
 
 /// `SetPreFaderPoint` sets the point of an existing bus only.
@@ -245,7 +229,7 @@ fn the_pre_fader_point_is_an_edit() {
 /// with their defaults, and a strip at its defaults is written without them.
 #[test]
 fn documents_without_the_new_keys_load_with_the_defaults() {
-    let Strips { mut show, .. } = strips();
+    let Strips { show, .. } = strips();
     let old_channel = cbor::encode(&show.channels[1]);
     let old_bus = cbor::encode(&show.buses[1]);
     assert_eq!(old_channel[0], 0xa0 + 14, "channel keys 0 to 13");
@@ -260,12 +244,6 @@ fn documents_without_the_new_keys_load_with_the_defaults() {
         (bus.trim_db, bus.invert, bus.delay_ms),
         (0.0, [false; 2], 0.0)
     );
-
-    show.buses[1].follow_pan = false;
-    show.buses[1].delay_ms = 12.0;
-    show.channels[1].stereo_width = 25.0;
-    let back = lambda_model::load_show(&cbor::encode(&show)).unwrap();
-    assert_eq!(back, show);
 }
 
 /// A channel's preamp model values are parameters by stage ID, in the

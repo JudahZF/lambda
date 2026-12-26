@@ -2,8 +2,7 @@
 
 use crate::{MeterDesc, ParamDesc, Unit};
 
-/// The circuit model choices.
-pub const MODEL_LABELS: &[&str] = &[
+const MODEL_LABELS: &[&str] = &[
     "VCA 160",
     "VU 60",
     "Console Bus",
@@ -14,8 +13,7 @@ pub const MODEL_LABELS: &[&str] = &[
     "Stress VCA",
 ];
 
-/// The parameters of [`FxKind::CharacterCompressor`](crate::FxKind::CharacterCompressor).
-pub const CHARACTER_COMPRESSOR_PARAMS: &[ParamDesc] = &[
+pub(crate) const CHARACTER_COMPRESSOR_PARAMS: &[ParamDesc] = &[
     ParamDesc::choice(1, "model", "Model", MODEL_LABELS, 0),
     ParamDesc::linear(2, "threshold_db", "Threshold", Unit::Db, -60.0, 0.0, -18.0),
     ParamDesc::log(3, "ratio", "Ratio", Unit::Ratio, 1.0, 20.0, 4.0),
@@ -46,5 +44,4 @@ pub const CHARACTER_COMPRESSOR_PARAMS: &[ParamDesc] = &[
     .in_group("Key filter", 1),
 ];
 
-/// The meter values of [`FxKind::CharacterCompressor`](crate::FxKind::CharacterCompressor).
-pub const CHARACTER_COMPRESSOR_METERS: &[MeterDesc] = &[MeterDesc::DETECTOR];
+pub(crate) const CHARACTER_COMPRESSOR_METERS: &[MeterDesc] = &[MeterDesc::DETECTOR];

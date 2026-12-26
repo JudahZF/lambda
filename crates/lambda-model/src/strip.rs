@@ -152,7 +152,6 @@ pub const STRIP_INSERTS: u8 = 8;
 /// A strip colour, 8 bits per component. CDDL `colour`: `0xRRGGBB`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Colour {
-    /// Red.
     pub r: u8,
     /// Green.
     pub g: u8,
@@ -184,11 +183,9 @@ impl<'b, C> Decode<'b, C> for Colour {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Encode, Decode)]
 #[cbor(index_only)]
 pub enum SourceSide {
-    /// Source A.
     #[default]
     #[n(0)]
     A,
-    /// Source B.
     #[n(1)]
     B,
 }
@@ -262,7 +259,6 @@ pub enum BusPreset {
 }
 
 impl BusPreset {
-    /// The name of a new bus with this preset.
     pub const fn default_name(self) -> &'static str {
         match self {
             Self::Main => "Main",
@@ -423,15 +419,6 @@ impl Channel {
     pub fn preamp_model_on(&self) -> bool {
         let model = &crate::PREAMP_PARAMS[0];
         self.preamp.value(model) != 0.0
-    }
-
-    /// Resets the values that only a stereo channel uses: right polarity,
-    /// stereo mode and stereo width. An edit that makes a channel mono
-    /// calls it, so the channel stays valid.
-    pub fn reset_stereo_values(&mut self) {
-        self.invert[1] = false;
-        self.stereo_mode = StereoMode::LeftRight;
-        self.stereo_width = 100.0;
     }
 
     /// A new channel with empty inserts, no sends and default values.
@@ -616,7 +603,6 @@ pub trait Strip {
     fn inserts(&self) -> &[Option<FxId>];
     /// The insert positions, for change. The count is fixed.
     fn inserts_mut(&mut self) -> &mut [Option<FxId>];
-    /// The sends.
     fn sends(&self) -> &[BusSend];
     /// The sends, for change.
     fn sends_mut(&mut self) -> &mut Vec<BusSend>;
@@ -624,7 +610,6 @@ pub trait Strip {
     fn name(&self) -> &str;
     /// The operator name, for change.
     fn name_mut(&mut self) -> &mut String;
-    /// The colour.
     fn colour(&self) -> Colour;
     /// The colour, for change.
     fn colour_mut(&mut self) -> &mut Colour;

@@ -12,8 +12,8 @@ use lambda_dsp::fx::batch::{batches, process_batch};
 use lambda_dsp::generator::Generator;
 use lambda_dsp::preamp_model::{self, PreampModel};
 use lambda_dsp::{
-    Fx, FxKind, Kernel, KernelConfig, MAX_BLOCK_FRAMES, MAX_METERS, ParamDesc, ParamId, Response,
-    SampleRate, Transfer, Width,
+    Fx, FxKind, Kernel, KernelConfig, MAX_BLOCK_FRAMES, MAX_METERS, ParamDesc, ParamId, SampleRate,
+    Width,
 };
 
 #[global_allocator]
@@ -27,45 +27,6 @@ fn check_parameters(params: &[ParamDesc], mut run: impl FnMut(ParamId, f32, usiz
             for frames in BLOCK_SIZES {
                 assert_no_alloc(|| run(param.id, value, frames));
             }
-        }
-    }
-}
-
-/// A view builds the curves of each visible effect and draws about 200
-/// points of each per frame: building and evaluating do not allocate.
-#[test]
-fn curves_build_and_evaluate_without_allocation() {
-    let params = [
-        (ParamId(18), 2_000.0),
-        (ParamId(19), 6.0),
-        (ParamId(2), 4.0),
-    ];
-    let points = || (0..200_u16).map(|n| 20.0 * 1_000.0_f32.powf(f32::from(n) / 199.0));
-    for kind in FxKind::ALL {
-        for rate in SampleRate::ALL {
-            assert_no_alloc(|| {
-                let responses = [
-                    Response::new(kind, params, rate),
-                    Response::full_range(kind, params, rate),
-                ];
-                for response in responses.iter().flatten() {
-                    for freq_hz in points() {
-                        black_box(response.db(freq_hz));
-                        for band in 0..response.band_count() {
-                            black_box(response.band_db(band, freq_hz));
-                            black_box(response.band_hz(band));
-                        }
-                    }
-                }
-                if let Some(transfer) = Transfer::new(kind, params, rate) {
-                    for level in points() {
-                        for band in 0..transfer.band_count() {
-                            black_box(transfer.output_db(band, -100.0 + level / 200.0));
-                        }
-                    }
-                    black_box(transfer.crossovers_hz());
-                }
-            });
         }
     }
 }
@@ -139,7 +100,6 @@ fn base_strip_controls_process_and_reset_are_allocation_free() {
         for width in Width::ALL {
             let config = KernelConfig::new(rate, width, MAX_BLOCK_FRAMES).unwrap();
             let mut base = Base::new(&config);
-            let input = [0.25; MAX_BLOCK_FRAMES];
             let mut left = [0.0; MAX_BLOCK_FRAMES];
             let mut right = [0.0; MAX_BLOCK_FRAMES];
             check_parameters(Base::PARAMS, |id, value, frames| {
@@ -149,13 +109,6 @@ fn base_strip_controls_process_and_reset_are_allocation_free() {
                 let mut channels = [&mut left[..frames], &mut right[..frames]];
                 base.process(&mut channels[..width.channels()]);
                 black_box(&channels);
-                if width == Width::Mono {
-                    base.process_mono_to_stereo(
-                        &input[..frames],
-                        &mut left[..frames],
-                        &mut right[..frames],
-                    );
-                }
                 black_box(base.meter.read_and_reset());
             });
             assert_no_alloc(|| base.reset());

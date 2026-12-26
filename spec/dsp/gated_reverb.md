@@ -2,7 +2,7 @@
 
 Status: **draft, PC only**, 7 November 2026. Kernel:
 `crates/lambda-dsp/src/fx/gated_reverb.rs`. FX kind: `GatedReverb` (wire
-code 20). Qubit does not run this kind yet. This follows the conventions and
+code 20). This follows the conventions and
 real-time rules in [README.md](README.md). It reuses the delay rings,
 all-pass diffusers and eight-line FDN of [reverb.md](reverb.md).
 
@@ -32,9 +32,7 @@ and Heavy (a larger, longer, brighter tail). The default output is 100% wet.
 
 A high cut of exactly 20000 Hz is off at both rates. A low cut of exactly
 0 Hz is off. The kernel ignores a model value other than 0, 1 or 2, and
-unknown IDs. Ramps follow the README rule: `N = round(0.020*Fs)` frames,
-an `f32` step, the last tick lands on the target, and a new target restarts
-a full ramp from the current value. Creation and reset have settled ramps.
+unknown IDs. Ramps follow [README.md](README.md), "Exact ramp rule".
 
 ## Signal flow
 
@@ -241,12 +239,13 @@ MUST NOT change any output bit, even during ramps and model changes.
 | `below_threshold-minus31db` | -31 dBFS impulse, threshold -30 dB; 80 ms | The gate stays closed: all output is zero |
 | `automation` | Noise burst; density, cuts and predelay move at frame 0; model to Panned and gate 30 ms at 10 ms | Ramps, a live model change and a gate-time change |
 
-The kernel tests also check, at both rates: the exact envelope sequence
-(1 ms attack, `H` open frames, `Rl` fade frames, exact zero) for one hit
-and for two hits 30 ms apart; that -29 and -30 dBFS hits open a -30 dB gate
-and -31 dBFS does not; that Panned puts at least 3 times more energy on the
-left than on the right early in the hold and the reverse late in the hold,
-and reverses on the next hit, while Classic stays within a factor of 2; 5 s
-of full-scale stereo noise at maximum density with the gate held open stays
-finite and below 8.0 for every model; mix 0 is bit-exact dry; block-split
-invariance and reset equivalence.
+A second implementation also meets these, at both rates:
+
+| Property | Limit |
+| --- | --- |
+| Threshold | With a -30 dB threshold, -29 and -30 dBFS hits open the gate and -31 dBFS does not |
+| Panned | Early in the hold the left has at least 3 times the energy of the right, late in the hold the reverse, and the next hit reverses it; Classic stays within a factor of 2 |
+| 5 s of full-scale stereo noise, maximum density, gate held open | Finite and below 8.0 for every model |
+
+The other checks (the exact envelope, 1 ms attack, `H` open frames, `Rl` fade
+frames) are the unit tests of `gated_reverb.rs`.

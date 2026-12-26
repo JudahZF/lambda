@@ -1,5 +1,5 @@
-//! The VM half of the plug-in supervisor (plan sections 05, 07 and 08): the agent link, the
-//! ports and their owners, dead ports, and the persisted VM catalogue.
+//! The VM half of the plug-in supervisor: the agent link, the ports and their owners, dead
+//! ports, and the persisted VM catalogue.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -18,7 +18,7 @@ use super::super::catalog::{self, Entry};
 use super::super::supervisor::{CONTROL_TIMEOUT, RackId};
 use super::{AgentLink, VmPort};
 
-/// An agent without a heartbeat for this long counts as gone (plan section 07).
+/// An agent without a heartbeat for this long counts as gone.
 pub(crate) const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(2);
 /// How often the host tries to reach an agent that is not connected.
 const CONNECT_INTERVAL: Duration = Duration::from_secs(1);
@@ -82,7 +82,6 @@ pub(crate) struct Serviced {
     pub(crate) connected: bool,
     /// The agent went away: the VM stopped or restarted.
     pub(crate) lost: bool,
-    /// The VM catalogue changed.
     pub(crate) catalogue: bool,
     /// Ports whose worker exited by itself.
     pub(crate) exited: Vec<u32>,
@@ -126,7 +125,7 @@ pub(crate) struct VmHost {
     dead: BTreeSet<u32>,
     upload: Option<Upload>,
     /// The programs that run in the guest, from uploads. VM racks play their fallback
-    /// meanwhile (decision 14.3).
+    /// meanwhile.
     pub(crate) running: usize,
 }
 

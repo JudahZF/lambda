@@ -152,7 +152,6 @@ export function TouchKeyboard({
 
   return (
     <div
-      data-touch-keyboard="true"
       className="fixed inset-x-0 bottom-0 z-[60] border-t border-hairline bg-surface p-3 shadow-2xl flex flex-col gap-2"
     >
       <div className="flex items-center gap-3">

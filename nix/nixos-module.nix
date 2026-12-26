@@ -114,7 +114,7 @@ in
       description = "More `lambda-engine serve` options, such as the Tunnel or AES67 interfaces.";
     };
 
-    # Redundancy (product plan section 08, architecture section 8.8): two engines of one protected
+    # Redundancy (architecture section 8.8): two engines of one protected
     # group. The engine in control accepts edits; the other follows it. They change roles when the
     # Tunnel master switches the group. It needs the Tunnel clock.
     redundancy = {
@@ -150,7 +150,7 @@ in
       };
     };
 
-    # Plug-in racks (product plan section 04): Superposition's workers on their own cores.
+    # Plug-in racks: Superposition's workers on their own cores.
     # Install plug-ins over SSH or at the console: native VST3 bundles in
     # <dataDir>/.vst3, Windows ones with their installers in the Wine prefix
     # <dataDir>/plugins/wine. Restart the service after an install. No remote installer in v1.
@@ -267,7 +267,7 @@ in
       };
     };
 
-    # The kernel part of the BIOS and kernel profile (product plan section 06). Phase P0 fixes
+    # The kernel part of the BIOS and kernel profile. Phase P0 fixes
     # the values on the chosen hardware; until then each one is off.
     kernel = {
       isolcpus = mkOption {

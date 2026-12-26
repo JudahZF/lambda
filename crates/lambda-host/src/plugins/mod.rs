@@ -1,6 +1,6 @@
 //! Plug-in hosting (Linux and macOS): VST3 plug-ins in Superposition's
-//! worker processes, native, and on Linux also Windows under Wine (product
-//! plan section 04; architecture sections 5.1 and 8.9).
+//! worker processes, native, and on Linux also Windows under Wine
+//! (architecture sections 5.1 and 8.9).
 //!
 //! [`PluginHost`] owns the supervisor thread ([`supervisor`]) and gives
 //! each engine session a [`Plugins`] handle, the engine's
@@ -33,11 +33,9 @@ mod catalog;
 pub mod check;
 mod lane;
 mod live;
-#[cfg(unix)]
 mod picture;
 mod runtime;
 mod state;
-#[cfg(unix)]
 mod stream;
 mod supervisor;
 #[cfg(target_os = "linux")]
@@ -66,7 +64,6 @@ use lambda_protocol::{Failure, VmRequest};
 use sp_shared_memory_os::{MonotonicClock, RackRecoverySignal, SharedMemoryRegion};
 
 pub use crate::plugin_settings::PluginSettings;
-#[cfg(unix)]
 pub use stream::{Answer, StreamHandle};
 pub use supervisor::{RESTART_LIMIT, RESTART_WINDOW, SupervisorConfig, helper_dir};
 
@@ -91,7 +88,6 @@ pub struct PluginHost {
     thread: Option<JoinHandle<()>>,
     /// The window stream's relay and its source, which
     /// [`PluginHost::drop`] stops first.
-    #[cfg(unix)]
     stream: Option<stream::EditorStream>,
     /// The display of the plug-in windows, which outlives the workers.
     #[cfg(target_os = "linux")]
@@ -106,10 +102,6 @@ impl PluginHost {
     /// meanwhile start when their plug-ins are found. On Linux it first
     /// starts the private display and, when the helper directory has it,
     /// the window streamer on it; a note says when either does not start.
-    ///
-    /// # Errors
-    ///
-    /// The thread did not start.
     pub fn start(config: SupervisorConfig) -> std::io::Result<Self> {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let generations = Arc::new(AtomicU64::new(1));
@@ -160,11 +152,9 @@ impl PluginHost {
                 lanes: Arc::default(),
                 window_cap,
                 helpers,
-                #[cfg(unix)]
                 stream: stream.as_ref().map(stream::EditorStream::handle),
             },
             thread: Some(thread),
-            #[cfg(unix)]
             stream,
             #[cfg(target_os = "linux")]
             _display: display,
@@ -181,7 +171,6 @@ impl PluginHost {
 
 impl Drop for PluginHost {
     fn drop(&mut self) {
-        #[cfg(unix)]
         drop(self.stream.take());
         let _ = self.handle.commands.send(Command::Stop);
         if let Some(thread) = self.thread.take() {
@@ -194,9 +183,7 @@ impl Drop for PluginHost {
 /// to its completion ([`Plugins::take_block_times`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BlockTimes {
-    /// The blocks that completed.
     pub blocks: u64,
-    /// The largest time.
     pub max: Duration,
     /// The 99th percentile, to 2 µs.
     pub p99: Duration,
@@ -204,7 +191,6 @@ pub struct BlockTimes {
     pub window: Duration,
 }
 
-/// An open lane and its strip.
 type OpenLane = (StripRef, Weak<LaneShared>);
 
 /// What the control thread needs for the requests to the VM.
@@ -237,7 +223,6 @@ pub struct Plugins {
     /// [`SupervisorConfig::window_cap`].
     window_cap: Option<Duration>,
     /// The window stream's relay, when editors stream.
-    #[cfg(unix)]
     stream: Option<StreamHandle>,
 }
 
@@ -288,9 +273,9 @@ impl Plugins {
     }
 
     /// Runs the host-started recompile that the supervisor asked for, if any: the VM
-    /// catalogue, the VM generation or a port changed, or a promotion waits (plan section
-    /// 08). The host's control loop calls it every tick. `recompile` compiles the running
-    /// show again and returns false if admission refused it.
+    /// catalogue, the VM generation or a port changed, or a promotion waits. The host's
+    /// control loop calls it every tick. `recompile` compiles the running show again and
+    /// returns false if admission refused it.
     ///
     /// The first try promotes racks from runtime none. A refused try runs again with the
     /// required changes only, which never add load: those racks stay without a runtime.
@@ -343,9 +328,9 @@ impl Plugins {
         lock(&self.shared).vm.report.clone()
     }
 
-    /// Sends an operator's VM restart or reset (plan section 07). It does not wait for the
-    /// VM; [`Self::vm_report`] shows the result. Not real-time: it may wait for QEMU for a
-    /// few seconds.
+    /// Sends an operator's VM restart or reset. It does not wait for the VM;
+    /// [`Self::vm_report`] shows the result. Not real-time: it may wait for QEMU for a few
+    /// seconds.
     ///
     /// # Errors
     ///
@@ -437,7 +422,6 @@ impl Plugins {
     }
 
     /// The window stream's relay, when the host streams editors.
-    #[cfg(unix)]
     pub fn stream(&self) -> Option<&StreamHandle> {
         self.stream.as_ref()
     }
@@ -810,7 +794,6 @@ mod tests {
             lanes: Arc::default(),
             window_cap: None,
             helpers: std::path::PathBuf::new(),
-            #[cfg(unix)]
             stream: None,
         };
         (plugins, supervisor)

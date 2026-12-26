@@ -121,7 +121,6 @@ pub struct Report {
     pub machine: String,
     /// The Superposition revision that this build uses.
     pub superposition: Option<String>,
-    /// The folder that the check scanned.
     pub folder: PathBuf,
     /// The show rate, in hertz.
     pub rate: u32,
@@ -172,11 +171,8 @@ pub struct PluginReport {
 /// A plug-in class.
 #[derive(Clone, Debug, Serialize)]
 pub struct ClassReport {
-    /// The display name.
     pub name: String,
-    /// The vendor.
     pub vendor: String,
-    /// The version.
     pub version: String,
     /// The VST3 class ID.
     pub class_id: String,
@@ -191,7 +187,6 @@ pub struct ScanReport {
     /// `invalid_bundle`, `timed_out`, `crashed`, `sdk_error` or
     /// `invalid_report`; `not_scanned` when the scan has no result.
     pub outcome: String,
-    /// The scanner's detail text.
     pub detail: Option<String>,
     /// True when the bundle is quarantined at the end of its check.
     pub quarantined: bool,
@@ -205,9 +200,7 @@ pub struct ScanReport {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
-    /// The step ran and passed.
     Pass,
-    /// The step ran and failed.
     Fail,
     /// The step did not run; the detail says why.
     Skip,
@@ -216,7 +209,6 @@ pub enum Status {
 /// One step: its status and the reason or the measurement.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Step {
-    /// The result.
     pub status: Status,
     /// Why, or what was measured.
     pub detail: Option<String>,
@@ -252,10 +244,8 @@ impl Step {
 /// The state save.
 #[derive(Clone, Debug, Serialize)]
 pub struct StateReport {
-    /// The step.
     #[serde(flatten)]
     pub step: Step,
-    /// The size of the state.
     pub bytes: Option<usize>,
     /// True when the state is over [`MAX_PLUGIN_STATE_BYTES`]: a show cannot
     /// hold it.
@@ -273,7 +263,6 @@ pub struct StateReport {
 /// work to do.
 #[derive(Clone, Debug, Serialize)]
 pub struct RoundTrip {
-    /// The step.
     #[serde(flatten)]
     pub step: Step,
     /// The parameter that moved, if the plug-in has one.
@@ -295,7 +284,6 @@ pub struct Timing {
     /// The step: it fails when a block misses, faults or gets no time.
     #[serde(flatten)]
     pub step: Step,
-    /// The blocks with a time.
     pub blocks: u64,
     /// The largest time, claim to completion, in microseconds.
     pub max_us: f64,
@@ -332,10 +320,6 @@ impl Paced {
     /// Starts the engine on `show` (2 inputs, 2 outputs, one DSP worker)
     /// with the racks of `host`: native and Windows racks qualified at
     /// `block` with no window floor.
-    ///
-    /// # Errors
-    ///
-    /// The engine did not admit the show.
     pub fn start(host: &Plugins, show: Show, block: BlockFrames) -> Result<Self, String> {
         let rate = show.rate.hz();
         let rules = RackRules {
@@ -408,7 +392,6 @@ impl Paced {
         [&self.outputs[0], &self.outputs[1]]
     }
 
-    /// The block size, in frames.
     pub fn frames(&self) -> usize {
         self.frames
     }
@@ -481,10 +464,6 @@ pub fn superposition_revision() -> Option<String> {
 }
 
 /// Runs the check. `progress` gets each plug-in's entry when it is done.
-///
-/// # Errors
-///
-/// The check could not run: see [`CheckError`].
 pub fn run(
     config: &CheckConfig,
     mut progress: impl FnMut(&PluginReport),

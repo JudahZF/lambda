@@ -26,9 +26,6 @@ pub struct DiscoveredEngine {
 
 /// Browses `_lambda._tcp.local.` for `timeout` and returns the engines that
 /// are still announced at the end. Addresses are IPv4.
-///
-/// # Errors
-/// The DNS-SD responder could not start or browse.
 pub fn discover(timeout: Duration) -> Result<Vec<DiscoveredEngine>, mdns_sd::Error> {
     let daemon = ServiceDaemon::new()?;
     let result = (|| {
@@ -102,9 +99,6 @@ pub struct Browser {
 
 impl Browser {
     /// Starts the browse thread.
-    ///
-    /// # Errors
-    /// The thread could not start.
     pub fn start() -> std::io::Result<Self> {
         let found = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));

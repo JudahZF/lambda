@@ -177,9 +177,6 @@ where
 }
 
 /// Makes a private directory (mode `0700` on Unix).
-///
-/// # Errors
-/// The directory cannot be made or its mode cannot be set.
 pub fn secure_directory(path: &Path) -> io::Result<()> {
     fs::create_dir_all(path)?;
     #[cfg(unix)]
@@ -192,9 +189,6 @@ pub fn secure_directory(path: &Path) -> io::Result<()> {
 
 /// Replaces `path` atomically with a private file (mode `0600` on Unix):
 /// a new file, file sync, rename and parent directory sync.
-///
-/// # Errors
-/// A file operation failed.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path
         .parent()

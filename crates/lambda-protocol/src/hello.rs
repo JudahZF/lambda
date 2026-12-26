@@ -15,10 +15,8 @@ use uuid::Uuid;
 /// `version`: `[major, minor, ? build]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Encode, Decode)]
 pub struct ProtocolVersion {
-    /// Major version.
     #[n(0)]
     pub major: u16,
-    /// Minor version.
     #[n(1)]
     pub minor: u16,
     /// The pre-release build ([`PRERELEASE_BUILD`]). A peer from before
@@ -35,7 +33,6 @@ pub struct ProtocolVersion {
 /// rules apply.
 pub const PRERELEASE_BUILD: u16 = 7;
 
-/// The protocol version of this build.
 pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion {
     major: 1,
     minor: 0,

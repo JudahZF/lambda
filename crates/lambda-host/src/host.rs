@@ -1,61 +1,18 @@
 //! `Host`: starts one engine with its clock, the control loop and the DSP
 //! lead thread, and restarts them when the clock fails or changes.
 //!
-//! # Threads
+//! `docs/architecture.md` has the rules: section 8.1 the threads, 8.2 the
+//! control loop and the host requests, 8.3 the sessions and clocks, and 8.4
+//! the DSP faults and the host report.
 //!
-//! - The control thread runs [`EngineControl`] and the client [`Inbox`].
-//!   It answers each request, then sends the ordered `out` list, calls
+//! - The control thread runs [`EngineControl`] and the client [`Inbox`]. It
+//!   answers each request, then sends the ordered `out` list, calls
 //!   [`EngineControl::tick`] every [`TICK`], and checks the clock every
-//!   [`CHECK_INTERVAL`].
-//! - The lead thread runs [`Lead::run`] at the helpers' real-time priority
-//!   and joins the device workgroup, if there is one.
+//!   [`CHECK_INTERVAL`]. It owns the MIDI and OSC workers ([`MidiPorts`],
+//!   [`OscServer`]), which are clients of the hub.
+//! - The lead thread runs [`Lead::run`] at the helpers' real-time priority.
 //! - The clock's I/O thread (the device callback, the Tunnel network
 //!   thread or the AES67 block thread) runs the engine's I/O side.
-//! - The MIDI and OSC workers ([`MidiPorts`], [`OscServer`]) are clients
-//!   of the hub. The control thread owns them: it starts MIDI on the
-//!   inputs and outputs in the settings and reconnects them every
-//!   [`RECONNECT_INTERVAL`], and starts or restarts OSC when the show's OSC
-//!   settings change. Both send feedback from their own threads.
-//! - A `HostRequest::Devices` lists the devices on a short-lived thread, so
-//!   the control thread does not wait for the device layer. The plug-in
-//!   supervisor scans on its own thread.
-//!
-//! # Host requests
-//!
-//! The control thread answers `Request::Host` itself, before the
-//! redundancy role and the engine, also while the engine is down and while
-//! the role follows. A settings change is checked as the command line
-//! checks it ([`crate::options::change`]), saved, then applied: MIDI ports
-//! open again at once; a change that the running clock uses starts a new
-//! session, as [`Host::restart`] does. A new device list goes to the
-//! engine, which sends new capabilities when the backends changed.
-//!
-//! # Sessions
-//!
-//! One engine run is a session. The host stops the session and starts a
-//! new one with the current show when the clock fails, the device changes
-//! its block size, the show selects another clock or another rate
-//! ([`EngineControl::restart`]), or [`Host::restart`] asks for it. If the
-//! clock cannot open, or runs at another rate than the show, the session
-//! runs without a clock at the show's rate: clients can still edit the
-//! show, and the host tries the clock again every [`CHECK_INTERVAL`]. An
-//! empty show takes the rate of the clock. Clockless sessions use zero DSP
-//! cost: only structural caps apply. Opening a clock checks the measured
-//! budget. An over-budget show plays with a warning. Other failures run silence and report
-//! `unadmitted`. Every new session has a new run ID; attached clients get a
-//! new engine hello and capabilities and must subscribe again.
-//!
-//! # DSP faults
-//!
-//! A panic in a DSP task stops the lead. The engine stays down for
-//! [`FAULT_BACKOFF`], doubled at each later fault up to
-//! [`FAULT_BACKOFF_MAX`], then restarts. A fault more than
-//! [`FAULT_WINDOW`] after the last one starts again at [`FAULT_BACKOFF`].
-//! After [`FAULT_LIMIT`] faults within [`FAULT_WINDOW`], the engine stays
-//! down until [`Host::restart`]. [`HostStatus::fault`] tells why. Clients
-//! receive a protocol host report after each hello and when it changes,
-//! including while the engine is down. MIDI learn uses protocol messages
-//! only for clients whose current subscription enables MIDI.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -149,7 +106,6 @@ pub enum Calibration {
 /// How to start a host.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HostConfig {
-    /// The data directory.
     pub data: DataDir,
     /// When to measure the cost model.
     pub calibration: Calibration,
@@ -195,7 +151,6 @@ pub enum CostSource {
 /// The state of the clock.
 #[derive(Clone, Debug)]
 pub enum ClockStatus {
-    /// The clock runs the engine.
     Running(ClockInfo),
     /// The clock did not open. The engine runs without audio and the host
     /// tries again every [`CHECK_INTERVAL`].
@@ -212,7 +167,6 @@ pub enum ClockStatus {
 pub enum InputStatus<E> {
     /// Off: the settings name no MIDI input, or the show has OSC off.
     Off,
-    /// The input runs.
     Running,
     /// The input did not start, its worker stopped, or a MIDI input is
     /// missing (the host tries again every [`RECONNECT_INTERVAL`]).
@@ -232,9 +186,7 @@ impl<E> Clone for InputStatus<E> {
 /// What the host runs now.
 #[derive(Clone, Debug)]
 pub struct HostStatus {
-    /// The clock.
     pub clock: ClockStatus,
-    /// The run ID of the engine.
     pub run: RunId,
     /// Engine restarts since the host started.
     pub restarts: u64,
@@ -244,9 +196,7 @@ pub struct HostStatus {
     pub latency: u32,
     /// The DSP pool size, with the lead.
     pub workers: u16,
-    /// The priority of the lead thread.
     pub lead: Priority,
-    /// The priority of each pool helper.
     pub helpers: Vec<Priority>,
     /// Where the cost model comes from.
     pub costs: CostSource,
@@ -261,7 +211,6 @@ pub struct HostStatus {
     /// Each unit of the Mackie Control surface, left to right. Empty: the
     /// settings name none.
     pub surface: Vec<lambda_protocol::SurfaceState>,
-    /// The OSC input.
     pub osc: InputStatus<OscError>,
     /// The AES67 state, while the show clock is AES67.
     pub aes67: Option<Aes67Report>,
@@ -347,7 +296,6 @@ pub enum HostError {
     /// The data directory or the settings failed.
     #[error(transparent)]
     Paths(#[from] PathsError),
-    /// The show store failed.
     #[error("the show store failed: {0}")]
     Store(#[from] StoreError),
     /// The engine did not start.
@@ -361,10 +309,7 @@ pub enum HostError {
     Thread(#[from] std::io::Error),
     /// A DSP task panicked. The engine restarts after `retry`.
     #[error("a DSP task failed; the engine restarts in {} s", .retry.as_secs())]
-    DspFault {
-        /// The delay before the restart.
-        retry: Duration,
-    },
+    DspFault { retry: Duration },
     /// DSP tasks panicked [`FAULT_LIMIT`] times within [`FAULT_WINDOW`].
     /// The engine stays down until [`Host::restart`].
     #[error(
@@ -387,7 +332,6 @@ pub struct Host {
     paths: Paths,
     settings: Settings,
     tunnel: Arc<Mutex<Option<Arc<Mutex<TunnelIo>>>>>,
-    #[cfg(unix)]
     plugins: Option<crate::plugins::Plugins>,
 }
 
@@ -403,11 +347,6 @@ impl Host {
     /// running show that does not load: the host runs the newest autosave
     /// generation that loads, or a new show, and reports it
     /// ([`HostStatus::recovery`], [`ShowStore::recover_running`]).
-    ///
-    /// # Errors
-    ///
-    /// The data directory or the settings cannot be read, calibration or
-    /// the engine did not start, or a thread did not start.
     #[allow(clippy::too_many_lines, reason = "one part per host thread and state")]
     pub fn start(config: HostConfig) -> Result<Self, HostError> {
         let HostConfig {
@@ -469,14 +408,12 @@ impl Host {
             recorder: Recorder::start(paths.root())?,
             measure_again: false,
         };
-        #[cfg(unix)]
         let plugins = context.plugins.handle();
         let editors = context.plugins.editors();
         let clock = context.open_clock(&show);
         let session = Session::start(&mut context, show, clock, 0)?;
         let (hub, inbox) = Inbox::new();
         // The window stream's answers go out as soon as they are ready.
-        #[cfg(unix)]
         if let Some(stream) = (plugins.as_ref()).and_then(crate::plugins::Plugins::stream) {
             stream.wake_with(hub.waker());
         }
@@ -545,13 +482,11 @@ impl Host {
             paths,
             settings,
             tunnel,
-            #[cfg(unix)]
             plugins,
         })
     }
 
     /// The plug-in supervisor, if [`HostConfig::plugins`] started one.
-    #[cfg(unix)]
     pub fn plugins(&self) -> Option<&crate::plugins::Plugins> {
         self.plugins.as_ref()
     }
@@ -604,7 +539,6 @@ impl Host {
             .map_err(|error| ClockError::Tunnel(crate::tunnel::TunnelError::Device(error)))
     }
 
-    /// The data directory paths.
     pub fn paths(&self) -> &Paths {
         &self.paths
     }
@@ -944,7 +878,6 @@ struct Session {
 
 /// What a session check found.
 enum Verdict {
-    /// Keep the session.
     Keep,
     /// Start a new session, with this clock if it is already open.
     Restart(Option<Box<dyn Clock>>),
@@ -1181,7 +1114,6 @@ impl Drop for Session {
 
 /// The engine of the control loop.
 enum State {
-    /// A session runs.
     Running(Box<Session>),
     /// No engine runs: the last start failed or the lead stopped. The loop
     /// starts a new session at the first check after `retry`, or only after
@@ -1653,7 +1585,6 @@ impl Inputs {
     }
 }
 
-/// The control thread.
 struct ControlLoop {
     inputs: Inputs,
     context: Context,
@@ -1916,12 +1847,11 @@ impl ControlLoop {
         }
     }
 
-    /// Moves this host's owner entries with the moved preamps (plan
-    /// decision 5): the moves of the pass apply at once, as one mapping
-    /// from old targets to new ones, so a swap leaves each preamp's
-    /// ownership with it. Saves the settings. No value is sent because of a
-    /// move: the next pass pushes the new target's gain, pad and high-pass,
-    /// and never its phantom power.
+    /// Moves this host's owner entries with the moved preamps: the moves of the
+    /// pass apply at once, as one mapping from old targets to new ones, so a
+    /// swap leaves each preamp's ownership with it. Saves the settings. No
+    /// value is sent because of a move: the next pass pushes the new target's
+    /// gain, pad and high-pass, and never its phantom power.
     fn follow_moves(&mut self, show: &[lambda_model::Preamp]) {
         self.preamps.follow_moves(show);
         let moves = self.preamps.take_moves();
@@ -2441,8 +2371,6 @@ fn takes_clock_rate(show: &Show) -> bool {
     show.channels.is_empty() && show.buses.is_empty()
 }
 
-/// The MIDI status after a reconnect of the inputs and the outputs: the
-/// first failure.
 /// Reconnects `midi` and gives the state of its MIDI map ports: off when
 /// the settings name only a surface.
 fn reconnected(midi: &mut MidiPorts) -> InputStatus<MidiError> {
@@ -2893,10 +2821,7 @@ mod tests {
         source.config.capabilities.packet_times = vec![PacketTime::N24];
         source.app = Box::new(TestPattern::new(0, None));
         let source = sim.add_device(source).unwrap();
-        let (app, link) = EngineApp::new(
-            Box::new(crate::tunnel::protect::NoWithhold),
-            Arc::new(AtomicBool::new(true)),
-        );
+        let (app, link) = EngineApp::new(Arc::new(AtomicBool::new(true)));
         let mut lambda = SimDeviceSpec::host("Lambda", [10, 0, 0, 2]);
         lambda.config.endpoints = endpoints.decls();
         lambda.config.capabilities.packet_times = vec![PacketTime::N24];
@@ -3052,8 +2977,8 @@ mod tests {
                 &settings,
                 &paths,
                 crate::redundancy::Master {
-                    switches: Box::new(crate::tunnel::protect::NoSwitches),
-                    select: Box::new(crate::tunnel::protect::NoSelect),
+                    switches: Box::new(crate::tunnel::protect::DeviceSwitches(Arc::default())),
+                    select: Box::new(crate::tunnel::protect::DeviceSelect(Arc::default())),
                 },
                 Arc::new(AtomicBool::new(false)),
                 Instant::now(),
@@ -3212,7 +3137,6 @@ mod tests {
         );
     }
 
-    #[allow(clippy::too_many_lines, reason = "one scenario of report changes")]
     fn host_report_changes() {
         let root = std::env::temp_dir().join(format!("lambda-report-{}", uuid::Uuid::now_v7()));
         let (mut control, mut session, hub, _learn) = test_loop(&root);
@@ -3711,10 +3635,9 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    /// Finding of the first Mac run: a wrong stored table stays until it is
-    /// measured again. With `measure_again` the next start with a clock
-    /// measures and replaces the stored table, once; then the stored one
-    /// serves again.
+    /// A wrong stored table stays until it is measured again. With
+    /// `measure_again` the next start with a clock measures and replaces the
+    /// stored table, once; then the stored one serves again.
     #[test]
     fn measuring_again_replaces_the_stored_table_once() {
         use lambda_engine::plan::IoChannels;
@@ -3947,14 +3870,13 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    /// Spec (architecture 8.9, "Plug-in costs"; review of 14 November,
-    /// finding 2): in a clockless session (64 frames at 48 kHz, a 1333 µs
-    /// window, a 200 µs floor), an imported cost of 1000 µs refuses the
-    /// show with `PluginCost` (200 + 1250 µs); `ClearPluginCosts` answers
-    /// `Done` and starts a new session, which admits the show. A learned
-    /// cost of the same 1000 µs never refuses: the show runs, and the rack
-    /// report gives the learned cost and the 1450 µs that the rack needs,
-    /// above its window, for the warning.
+    /// Spec (architecture 8.9, "Plug-in costs"): in a clockless session (64
+    /// frames at 48 kHz, a 1333 µs window, a 200 µs floor), an imported cost of
+    /// 1000 µs refuses the show with `PluginCost` (200 + 1250 µs);
+    /// `ClearPluginCosts` answers `Done` and starts a new session, which admits
+    /// the show. A learned cost of the same 1000 µs never refuses: the show
+    /// runs, and the rack report gives the learned cost and the 1450 µs that
+    /// the rack needs, above its window, for the warning.
     #[test]
     #[allow(clippy::too_many_lines, reason = "one scenario, step by step")]
     fn a_cleared_imported_cost_lets_the_show_run_and_a_learned_one_only_warns() {
@@ -4407,11 +4329,10 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    /// Review finding 3: a phantom action is bound to the target that its
-    /// preamp had when the operator made the edit. One batch commits 48 V
-    /// on for the preamp on A and then moves it to B (both owned): the
-    /// action does not follow it, 48 V stays off at A and at B, and the
-    /// report gives the difference at B.
+    /// A phantom action is bound to the target that its preamp had when the
+    /// operator made the edit. One batch commits 48 V on for the preamp on A
+    /// and then moves it to B (both owned): the action does not follow it, 48 V
+    /// stays off at A and at B, and the report gives the difference at B.
     #[test]
     fn a_phantom_action_does_not_follow_a_move_to_another_input() {
         without_jack(
@@ -4441,9 +4362,9 @@ mod tests {
         );
     }
 
-    /// Review finding 4: the moves of one transaction move the owner
-    /// entries as one mapping. X on owned A and Y on unowned B swap: X's
-    /// new target B is owned and Y's new target A is not.
+    /// The moves of one transaction move the owner entries as one mapping. X on
+    /// owned A and Y on unowned B swap: X's new target B is owned and Y's new
+    /// target A is not.
     #[test]
     fn a_swap_of_two_preamps_keeps_each_ones_ownership() {
         without_jack(
@@ -4470,11 +4391,10 @@ mod tests {
         );
     }
 
-    /// Review of plan F1, finding 1, through the host's client path: a
-    /// preamp that the show adds with phantom on (as a show load does)
-    /// switches nothing; a phantom edit inside a transaction with other
-    /// edits is refused; a committed transaction of one phantom edit is
-    /// the operator's action, and the device switches.
+    /// Through the host's client path: a preamp that the show adds with phantom
+    /// on (as a show load does) switches nothing; a phantom edit inside a
+    /// transaction with other edits is refused; a committed transaction of one
+    /// phantom edit is the operator's action, and the device switches.
     #[test]
     #[allow(clippy::float_cmp, reason = "the fake device's gains are exact")]
     fn only_a_lone_phantom_transaction_switches_the_device() {
@@ -4567,10 +4487,9 @@ mod tests {
         );
     }
 
-    /// Review of plan F2, finding 8: the draft backend (here a fake in its
-    /// place) gave an offset on the Tunnel clock. When the show leaves the
-    /// Tunnel clock, the pass removes the backend and clears the offset; a
-    /// later step changes no engine input.
+    /// The draft backend (here a fake in its place) gave an offset on the
+    /// Tunnel clock. When the show leaves the Tunnel clock, the pass removes
+    /// the backend and clears the offset; a later step changes no engine input.
     #[test]
     #[allow(clippy::float_cmp, reason = "the fake device's gains are exact")]
     fn the_draft_backend_goes_when_the_show_leaves_the_tunnel_clock() {
@@ -4679,9 +4598,8 @@ mod tests {
         assert!(matches!(recalled, Response::Committed(_)), "{recalled:?}");
     }
 
-    /// Review finding X1: the engine that gave up control could still send
-    /// a scene's messages. A queue that a hand-over left is not sent; the
-    /// recall fault counts what it dropped.
+    /// An engine that gave up control sends no scene messages: a queue that a
+    /// hand-over left is not sent, and the recall fault counts what it dropped.
     #[test]
     fn a_scene_send_queued_before_a_hand_over_is_not_sent_after_it() {
         let root = std::env::temp_dir().join(format!("lambda-sends-{}", uuid::Uuid::now_v7()));
@@ -4701,11 +4619,10 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    /// Review findings H1 and C1: a full queue dropped the oldest
-    /// recall's messages with no word, and a later scene's failed send
-    /// replaced the notice. 65 recalls in one host pass, the last of a
-    /// scene whose MIDI output is not open: one notice names both, and the
-    /// rest go once.
+    /// A full queue says what it drops, and a later scene's failed send does
+    /// not replace that notice. 65 recalls in one host pass, the last of a
+    /// scene whose MIDI output is not open: one notice names both, and the rest
+    /// go once.
     #[test]
     fn a_full_scene_send_queue_names_what_it_dropped() {
         let root = std::env::temp_dir().join(format!("lambda-sends-{}", uuid::Uuid::now_v7()));

@@ -464,10 +464,10 @@ fn edit() -> Request {
     })
 }
 
-/// Plan section 08, "Ready means": a full snapshot plus contiguous deltas,
-/// the same inventory and latency, and valid inputs. Only then does the
-/// follower send its protected flows. Edits on the engine in control reach
-/// the follower's own engine.
+/// Ready (architecture section 8.8): a full snapshot plus contiguous
+/// deltas, the same inventory and latency, and valid inputs. Only then does
+/// the follower send its protected flows. Edits on the engine in control
+/// reach the follower's own engine.
 #[test]
 fn a_follower_follows_and_sends_only_while_ready() {
     let pair = Pair::new(12, 12);
@@ -570,8 +570,8 @@ fn a_follower_with_another_group_latency_is_not_ready() {
     assert!(!pair.backup().sends());
 }
 
-/// An engine that sends no group table (an engine from before alignment
-/// groups) plays every output at its declared latency. With the same
+/// An engine that sends no group table plays every output at its declared
+/// latency. With the same
 /// declared latency the two engines agree; the missing table is not a
 /// latency of 0.
 #[test]
@@ -640,10 +640,10 @@ fn a_gap_or_a_reconnect_takes_a_new_snapshot() {
     assert!(pair.backup().sends());
 }
 
-/// Plan P5, a kill of the main during a cycle change: the backup's own
-/// session restarts with the new cycle while the link is down. The dead
-/// main's capabilities are stale, so the backup sends on; on an open link
-/// the latencies must match again.
+/// A kill of the main during a cycle change: the backup's own session
+/// restarts with the new cycle while the link is down. The dead main's
+/// capabilities are stale, so the backup sends on; on an open link the
+/// latencies must match again.
 #[test]
 fn a_follower_without_a_link_ignores_the_stale_latency() {
     let pair = Pair::new(12, 12);
@@ -704,10 +704,10 @@ fn a_follower_answers_preset_requests() {
     assert!(matches!(answer, Response::PresetList(page) if page.total > 0));
 }
 
-/// Plan section 08, "Edits": the backup accepts edits only after the
-/// master switches the group to it. Loss of the link alone is not a
-/// takeover, and a switch of another group does nothing. With no link,
-/// the backup side takes control at once: receivers stay on it.
+/// The backup accepts edits only after the master switches the group to it.
+/// Loss of the link alone is not a takeover, and a switch of another group
+/// does nothing. With no link, the backup side takes control at once:
+/// receivers stay on it.
 #[test]
 fn edits_wait_for_the_switch_and_link_loss_is_not_one() {
     let pair = Pair::new(12, 12);
@@ -787,9 +787,9 @@ fn edits_wait_for_the_switch_and_link_loss_is_not_one() {
     );
 }
 
-/// Decision of 5 November 2026: after a takeover the old main follows the
-/// engine in control with no operator command. It takes the takeover's
-/// last edit, accepts no edit, and sends only while it is ready.
+/// Architecture section 8.8: after a takeover the old main follows the
+/// engine in control with no operator command. It takes the takeover's last
+/// edit, accepts no edit, and sends only while it is ready.
 #[test]
 fn the_old_main_follows_after_a_takeover_with_no_command() {
     let pair = Pair::new(12, 12);
@@ -832,10 +832,10 @@ fn the_old_main_follows_after_a_takeover_with_no_command() {
     assert_eq!(pair.states(), (Following, InControl));
 }
 
-/// Plan P5, 0 missing samples: receivers play the backup from the switch,
-/// so the backup sends at every pass until it takes control. The main side
-/// stops being in control at the switch, so the backup is not synced for
-/// a pass; a withhold then was silence at every receiver.
+/// 0 missing samples: receivers play the backup from the switch, so the
+/// backup sends at every pass until it takes control. The main side stops
+/// being in control at the switch, so the backup is not synced for a pass;
+/// a withhold then would be silence at every receiver.
 #[test]
 fn a_selected_backup_sends_while_it_takes_control() {
     let pair = Pair::new(12, 12);
@@ -850,9 +850,9 @@ fn a_selected_backup_sends_while_it_takes_control() {
     assert_eq!(pair.states(), (Following, InControl));
 }
 
-/// Decision of 5 November 2026: a return to the main side loses no edit.
-/// The operator's hand-over is refused while the other engine is not
-/// ready, and the engine in control asks the master only once it is.
+/// Architecture section 8.8: a return to the main side loses no edit. The
+/// operator's hand-over is refused while the other engine is not ready, and
+/// the engine in control asks the master only once it is.
 #[test]
 fn a_hand_over_waits_until_the_other_engine_is_ready() {
     let pair = Pair::new(12, 12);
@@ -902,11 +902,11 @@ fn a_hand_over_waits_until_the_other_engine_is_ready() {
     assert!(pair.backup().sends(), "the backup protects the main again");
 }
 
-/// Decision of 5 November 2026: a switch to the main side while the main
-/// is not ready (a master command from elsewhere) leaves edits with the
-/// engine in control. A main that misses an edit claims in vain until it
-/// has it. A main that is not ready stays out and withholds, so receivers
-/// cut back by themselves (Tunnel AB-27).
+/// Architecture section 8.8: a switch to the main side while the main is
+/// not ready (a master command from elsewhere) leaves edits with the engine
+/// in control. A main that misses an edit claims in vain until it has it. A
+/// main that is not ready stays out and withholds, so receivers cut back by
+/// themselves (Tunnel AB-27).
 #[test]
 fn an_early_return_leaves_edits_with_the_engine_in_control() {
     let pair = Pair::new(12, 12);
@@ -964,7 +964,7 @@ fn an_early_return_leaves_edits_with_the_engine_in_control() {
     assert!(pair.main().sends());
 }
 
-/// Decision of 5 November 2026: control goes back and forth with the same
+/// Architecture section 8.8: control goes back and forth with the same
 /// rules each time, and no edit is lost, also an edit that has not yet
 /// reached the other engine when the switch comes.
 #[test]
@@ -1248,10 +1248,10 @@ fn a_follower_is_ready_only_with_every_scene_body() {
     );
 }
 
-/// Review finding 2, the engine in control: a hand-over needs the other
-/// engine's status at the current revision. A status from before the last
-/// commit is stale, so the hand-over is refused until the follower has
-/// the new edit and its states.
+/// The engine in control: a hand-over needs the other engine's status at
+/// the current revision. A status from before the last commit is stale, so
+/// the hand-over is refused until the follower has the new edit and its
+/// states.
 #[test]
 fn a_hand_over_waits_for_a_status_of_the_current_revision() {
     let pair = pair_with_a_channel();
@@ -1269,10 +1269,10 @@ fn a_hand_over_waits_for_a_status_of_the_current_revision() {
     assert_eq!(pair.main().hand_over(), Response::Done);
 }
 
-/// Review finding 2, the engine that takes control: after a hand-over, an
-/// edit that the old main committed before the switch and whose state is
-/// still on its way is applied before the backup takes control, as long as
-/// the old main answers.
+/// The engine that takes control: after a hand-over, an edit that the old
+/// main committed before the switch and whose state is still on its way is
+/// applied before the backup takes control, as long as the old main
+/// answers.
 #[test]
 fn a_released_backup_applies_the_changes_that_wait_before_it_takes_control() {
     let pair = pair_with_a_channel();
@@ -1306,9 +1306,9 @@ fn a_released_backup_applies_the_changes_that_wait_before_it_takes_control() {
     assert_eq!(pair.backup().control.show().fx, fx, "no edit lost");
 }
 
-/// Review finding 2: when the old main is gone (not a hand-over that it
-/// answers), the backup takes control with what it has, and its host
-/// report says how many changes it lost.
+/// When the old main is gone (not a hand-over that it answers), the backup
+/// takes control with what it has, and its host report says how many
+/// changes it lost.
 #[test]
 fn a_backup_that_takes_control_without_the_main_reports_the_lost_changes() {
     let pair = pair_with_a_channel();
@@ -1331,9 +1331,9 @@ fn a_backup_that_takes_control_without_the_main_reports_the_lost_changes() {
     assert_eq!(pair.backup().role.report().unwrap().lost, Some(1));
 }
 
-/// Review finding 7: the changes that wait for a state have a bound and a
-/// deadline. Past either, the follower drops them, says why it is not
-/// ready, and takes a new snapshot that brings it back.
+/// The changes that wait for a state have a bound and a deadline. Past
+/// either, the follower drops them, says why it is not ready, and takes a
+/// new snapshot that brings it back.
 #[test]
 fn changes_that_wait_for_a_state_have_a_bound_and_a_deadline() {
     let pair = pair_with_a_channel();
@@ -1395,14 +1395,14 @@ fn changes_that_wait_for_a_state_have_a_bound_and_a_deadline() {
     assert!(pair.synced(), "a new snapshot brings it back");
 }
 
-/// Review findings: readiness compared only the FX kinds, so a backup
-/// without a plug-in of the show, with another version of it, or with it in
-/// quarantine was ready. Then it saw only a rack in fallback (one that
-/// starts or recovers also passes dry audio), it was not ready for ever for
-/// a placeholder that neither engine has, and ready with a plug-in that
-/// only it has. Each case of the rule, by name; a plug-in in no insert
-/// does not count; until the other engine's catalogue came, the follower
-/// is not synced.
+/// Readiness compares the plug-ins, not only the FX kinds: a backup without
+/// a plug-in of the show, with another version of it, or with it in
+/// quarantine is not ready. A rack that starts or recovers passes dry audio
+/// too, so the rack's state alone does not decide. A placeholder that neither
+/// engine has does not keep the backup out for ever, and a plug-in that only
+/// the backup has does not make it ready. Each case of the rule, by name; a
+/// plug-in in no insert does not count; until the other engine's catalogue
+/// came, the follower is not synced.
 #[test]
 fn a_plugin_that_does_not_play_the_same_way_is_named() {
     use lambda_dsp::Width;
@@ -1499,9 +1499,9 @@ fn a_plugin_that_does_not_play_the_same_way_is_named() {
     );
 }
 
-/// Finding R2: the backup takes over 6 s into a 10 s ramp of a recall on
-/// the main. The recall's delta brought the end of the ramp, so the backup
-/// opens the channel when the ramp ends, 4 s later, as the main would have.
+/// The backup takes over 6 s into a 10 s ramp of a recall on the main. The
+/// recall's delta brings the end of the ramp, so the backup opens the
+/// channel when the ramp ends, 4 s later, as the main would have.
 #[test]
 fn a_backup_that_takes_over_during_a_ramp_finishes_the_recall() {
     use lambda_model::{ChannelParam, ParamRef, ParamSet, ParamValue, Ramp, RecallScope, SceneId};
@@ -1553,10 +1553,10 @@ fn a_backup_that_takes_over_during_a_ramp_finishes_the_recall() {
     assert_eq!(tick(Duration::from_millis(100)), ParamValue::Switch(false));
 }
 
-/// Review finding H5: talkback and solo in place solos that a remote
-/// client of the main held stayed on after a takeover: the backup replays
-/// the switches, but only the main knew the holder and released it when
-/// the client went. The promoted engine releases them at its next tick.
+/// The promoted engine releases, at its next tick, talkback and solo in
+/// place solos that a remote client of the main held: the backup replays
+/// the switches, but only the main knows the holder and releases it when
+/// the client goes.
 #[test]
 fn a_takeover_releases_what_a_client_of_the_old_main_held() {
     use lambda_model::TalkbackParam;
@@ -1608,13 +1608,12 @@ fn a_takeover_releases_what_a_client_of_the_old_main_held() {
     }
 }
 
-/// Review finding H7: a Play track that feeds the show is not protected:
-/// the follower does not play the leader's player. The engine in control
-/// names it in its redundancy report while its player holds a file, the
-/// follower repeats it, and it clears when the player is empty. Review
-/// finding X2: only what plays now counts, so the source B (soundcheck)
-/// patch of a channel on source A keeps a normal show quiet, and a
-/// recorder track is "Rec N".
+/// A Play track that feeds the show is not protected: the follower does not
+/// play the leader's player. The engine in control names it in its
+/// redundancy report while its player holds a file, the follower repeats
+/// it, and it clears when the player is empty. Only what plays now counts,
+/// so the source B (soundcheck) patch of a channel on source A keeps a
+/// normal show quiet, and a recorder track is "Rec N".
 #[test]
 fn playback_that_the_pair_cannot_protect_is_named_while_it_holds() {
     use lambda_model::{IoChannel, OutputPatch, OutputSource, SourceSide, VIRTUAL_BASE};

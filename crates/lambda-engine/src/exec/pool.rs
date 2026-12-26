@@ -254,8 +254,8 @@ impl<P: Program> Pool<P> {
 
     /// Runs one block of the installed program. It wakes the helpers that
     /// the program needs, runs tasks on the calling thread, and returns when
-    /// every task has finished, no helper is in the block and the lead has run
-    /// [`Program::layer_done`] for the last layer. No allocation, no lock.
+    /// every task has finished and no helper is in the block. No allocation,
+    /// no lock.
     ///
     /// # Panics
     ///
@@ -288,9 +288,6 @@ impl<P: Program> Pool<P> {
             // waits only for helpers that are on their way out.
             shared.inside.fetch_or(CLOSED, AcqRel);
             shared.spin_until(|| shared.inside.load(Acquire) & INSIDE_MASK == 0)?;
-            if let Some(last) = program.layers().len().checked_sub(1) {
-                program.layer_done(last);
-            }
             Ok::<_, Aborted>(busy)
         }));
         match outcome {
@@ -438,9 +435,7 @@ impl<P: Program> Shared<P> {
 
     /// Claims and runs tasks in run order until every task of the block is
     /// claimed. A task waits until every task of the earlier layers has
-    /// finished. The worker that finishes the last task of a layer runs
-    /// [`Program::layer_done`] for it, but the lead does it for the last
-    /// layer. Returns the time spent in tasks.
+    /// finished. Returns the time spent in tasks.
     fn run_tasks(&self, program: &P) -> Result<Duration, Aborted> {
         let mut busy = Duration::ZERO;
         // The first task of the layer, counted through the block.
@@ -452,7 +447,7 @@ impl<P: Program> Shared<P> {
             while let Some((_, tasks)) = layers.next_if(|&(_, tasks)| claim >= first + tasks) {
                 first += tasks;
             }
-            let Some(&(layer, tasks)) = layers.peek() else {
+            let Some(&(layer, _)) = layers.peek() else {
                 return Ok(busy);
             };
             if self.finished.load(Acquire) < first {
@@ -466,10 +461,7 @@ impl<P: Program> Shared<P> {
             let end = Instant::now();
             busy += end - now;
             now = end;
-            let last = self.finished.fetch_add(1, AcqRel) + 1 == first + tasks;
-            if last && layer + 1 < program.layers().len() {
-                program.layer_done(layer);
-            }
+            self.finished.fetch_add(1, AcqRel);
         }
     }
 

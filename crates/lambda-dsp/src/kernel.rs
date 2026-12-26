@@ -32,7 +32,6 @@ impl KernelConfig {
         })
     }
 
-    /// The sample rate.
     pub const fn rate(&self) -> SampleRate {
         self.rate
     }

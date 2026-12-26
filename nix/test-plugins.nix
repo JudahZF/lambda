@@ -23,7 +23,6 @@ let
       name,
       plugin,
       windows,
-      makeFlags ? [ ],
     }:
     env.mkDerivation {
       inherit pname;
@@ -47,8 +46,7 @@ let
         "WINDOWS=true"
         "CC=${env.cc.targetPrefix}gcc"
         "CXX=${env.cc.targetPrefix}g++"
-      ]
-      ++ makeFlags;
+      ];
       installPhase = ''
         runHook preInstall
         mkdir -p $out/lib/vst3

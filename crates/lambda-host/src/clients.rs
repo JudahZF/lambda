@@ -31,7 +31,6 @@ pub struct Disconnected;
 /// An event for the control loop.
 #[derive(Debug)]
 pub enum Inbound {
-    /// A client sent a message.
     Message(ClientId, ClientMessage),
     /// A client detached: its handle was dropped or its backlog filled.
     Detached(ClientId),
@@ -172,16 +171,11 @@ pub struct ClientHandle {
 }
 
 impl ClientHandle {
-    /// The client's ID.
     pub fn id(&self) -> ClientId {
         self.id
     }
 
     /// Sends a message to the engine.
-    ///
-    /// # Errors
-    ///
-    /// The control loop has stopped or the client was detached.
     pub fn send(&self, message: ClientMessage) -> Result<(), Disconnected> {
         if !self.connected.load(Ordering::Acquire) {
             return Err(Disconnected);
@@ -263,7 +257,6 @@ impl Inbox {
         })
     }
 
-    /// Makes a hub and its inbox.
     pub fn new() -> (Hub, Self) {
         let (inbound_tx, inbound) = mpsc::channel();
         let (attach_tx, attach) = mpsc::channel();
@@ -334,7 +327,6 @@ impl Inbox {
         }
     }
 
-    /// The clients that are attached now.
     pub fn clients(&self) -> impl Iterator<Item = ClientId> + '_ {
         self.clients.keys().copied()
     }

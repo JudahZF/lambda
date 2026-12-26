@@ -1,64 +1,26 @@
-//! A Mackie Control (MCU) surface: a main unit (8 motor faders and a master
-//! fader, the transport, the assign and view buttons, the displays) and up
-//! to [`lambda_protocol::MAX_EXTENDERS`] extenders (Mackie Control XT: 8
-//! strips each, no master section), left or right of it, each on its own
-//! port pair. Pure: the caller gives the bytes from each unit, the show and
-//! the time, and takes the requests for the engine and the bytes for each
-//! unit. HUI is not supported.
+//! A Mackie Control (MCU) surface: a main unit and up to
+//! [`lambda_protocol::MAX_EXTENDERS`] extenders, each on its own port pair.
+//! Pure: the caller gives the bytes from each unit, the show and the time,
+//! and takes the requests for the engine and the bytes for each unit.
 //!
-//! - **Bank.** The surface has its own place in the show: a layer and the
-//!   column of it on the leftmost strip. One bank runs across the units,
-//!   left to right. Each surface and each UI pages on its own. The layers
-//!   are the show's layers at the show's layer size; a show without layers
-//!   has three: the channels, the buses that are not main buses, and the
-//!   groups (when it has any). Bank left and right move 8 columns, Channel
-//!   left and right one, never past the last full bank of all the strips.
-//!   The view buttons (the eight from MIDI Tracks to User) pick layers A to
-//!   H, and cursor up and down step through every layer. The two-digit
-//!   display shows the layer letter. The master fader is the first main
-//!   bus. Only the main unit has these buttons.
-//! - **Strips.** The top LCD row shows the name. The bottom row shows the
-//!   V-Pot's value, the fader level while the fader is touched or moves or
-//!   Flip is on, and with Name/Value on the V-Pot's parameter. Mute
-//!   switches the strip's own mute; its lamp blinks while a group or solo
-//!   in place mutes the strip and its own mute is off. Solo switches PFL on
-//!   Cue A, the cue bus of MIDI and surfaces. Rec does nothing by default
-//!   ([`RecButton::Off`]); with [`RecButton::Source`] it switches a channel
-//!   that has a source B patch between source A and B, its lamp lit on B.
-//!   Select picks the strip as the mix of Send and Flip, again to clear it.
-//!   A DCA column has its fader and mute, a mute group column its switch on
-//!   Mute. Rude Solo is lit while a strip is soloed on Cue A, and blinks
-//!   while solo in place acts on it.
-//! - **V-Pots.** Pan by default; Track sets them to trim and Send to the
-//!   level of each strip's send to the selected mix. A push centres the pan,
-//!   sets the trim to 0 dB, or switches the send. A preamp gain is not on
-//!   the V-Pots: its steps and its owner live in the host report.
-//! - **Flip** puts the sends of the selected mix on the faders, as the UI's
-//!   mix mode: with a bus selected, each strip's send to it; with a channel
-//!   selected, its send to each bus column. A column without that send
-//!   reads `no snd` and its fader stays at the bottom.
-//! - **Motor faders** follow every level change from any source, at most
-//!   once per [`INTERVAL`]. A fader that the hand touches gets nothing;
-//!   after the release, or [`HOLD`] after the last move of a surface without
-//!   touch, it gets the engine's level only if that differs from where the
-//!   hand left it. So a value from the surface never comes back as a move.
-//! - **Scenes.** Rewind and Fast forward move the next scene, Play is Go for
-//!   the next scene that the timecode display shows (its number), and Undo
-//!   takes back the last recall; Play and Undo are lit when they can act. A
-//!   second Play while a Go waits does nothing, and a Go that the engine
-//!   answers `NotNext` (the next scene moved) does nothing.
-//! - **Soft keys.** F1 to F8 press the show's soft keys 1 to 8, with Shift
-//!   9 to 16, and are lit while their switch is on. A Mix key selects its
-//!   strip and turns Flip on; a Spill key, a Lock key and a group mix do
-//!   nothing here. A Tap tempo key times its presses on the host clock and
-//!   puts every Delay of the show on the tempo.
-//! - **Meters.** The post-fader peak of each strip, as channel pressure.
-//! - **Link.** The host sends the device query (to a Mackie Control and a
-//!   Logic Control unit, or the XT forms for an extender) every [`PING`]
-//!   and answers a Logic Control unit's challenge. A unit is connected while
-//!   it answers within [`SILENCE`], or, if it never answered (some units do
-//!   not), once it sent anything. When it answers after a silence (power
-//!   on), and when its port opens again, the host sends it everything again.
+//! `docs/architecture.md` section 8.5, "Mackie Control surface", has what each
+//! control does and shows. Only here:
+//!
+//! - The view buttons (the eight from MIDI Tracks to User) pick layers A to H.
+//! - A preamp gain is not on the V-Pots: its steps and its owner live in the
+//!   host report.
+//! - A Spill key, a Lock key and a group mix do nothing on this surface.
+//! - Select on the selected mix clears it. With Flip on, a fader without the
+//!   send stays at the bottom.
+//! - Play and Undo are lit when they can act. A soft key is lit while its
+//!   switch is on.
+//! - A fader that the hand touches gets nothing until the release, or
+//!   [`HOLD`] after the last move of a surface without touch. So a value from
+//!   the surface never comes back as a move.
+//! - The host sends the device query (to a Mackie Control and a Logic Control
+//!   unit, or the XT forms for an extender) every [`PING`]. A unit is
+//!   connected while it answers within [`SILENCE`], or, if it never answered
+//!   (some units do not), once it sent anything.
 
 pub mod wire;
 
@@ -114,7 +76,6 @@ pub enum PotMode {
     /// The pan or balance.
     #[default]
     Pan,
-    /// The trim.
     Trim,
     /// The send to the selected mix.
     Send,
@@ -255,7 +216,6 @@ enum Action {
     Solo(StripRef),
     /// The other source.
     Source(ChannelId),
-    /// A scene request.
     Scene(SceneRequest),
     /// The soft key at this index of the show's keys.
     Key(usize),
@@ -1381,7 +1341,6 @@ mod tests {
     /// holds it, does not echo the hand after the release, and follows a
     /// change from elsewhere at once.
     #[test]
-    #[allow(clippy::float_cmp, reason = "the level is the taper of the data")]
     fn a_fader_sets_its_level_and_the_motor_follows_without_echo() {
         let mut show = show();
         let mut surface = surface(&[false], RecButton::Off);
@@ -1580,9 +1539,9 @@ mod tests {
         assert!(out.contains(&wire::lamp(note::PAN, Lamp::On).to_vec()));
     }
 
-    /// Review finding H3: one bank runs across an extender left of the main
-    /// unit and one right of it; only the main unit has the master fader
-    /// and the bank buttons, and an extender talks as a Mackie Control XT.
+    /// One bank runs across an extender left of the main unit and one right of
+    /// it; only the main unit has the master fader and the bank buttons, and an
+    /// extender talks as a Mackie Control XT.
     #[test]
     fn extenders_left_and_right_of_the_main_unit_share_one_bank() {
         let mut show = show();
@@ -1644,9 +1603,9 @@ mod tests {
         );
     }
 
-    /// Review finding H2: Rec moved a live channel to source B, which may be
-    /// silent. By default it does nothing and its lamp is off; set to Source
-    /// A/B it acts only on a channel that has a B patch.
+    /// By default Rec does nothing and its lamp is off, because source B of a
+    /// live channel may be silent; set to Source A/B it acts only on a channel
+    /// that has a B patch.
     #[test]
     fn rec_is_off_by_default_and_switches_only_a_channel_with_a_b_patch() {
         let mut show = show();
@@ -1676,9 +1635,9 @@ mod tests {
         assert!(out.contains(&wire::lamp(note::REC + 1, Lamp::On).to_vec()));
     }
 
-    /// Review finding H4: Rude Solo is lit while a strip is soloed on Cue
-    /// A and blinks while solo in place acts; a strip that solo in place
-    /// mutes blinks its Mute lamp, as its own mute is off.
+    /// Rude Solo is lit while a strip is soloed on Cue A and blinks while solo
+    /// in place acts; a strip that solo in place mutes blinks its Mute lamp, as
+    /// its own mute is off.
     #[test]
     fn rude_solo_and_mute_lamps_show_solo_and_solo_in_place() {
         let mut show = show();

@@ -393,7 +393,6 @@ pub enum RendererError {
     /// The worker could not use the engine.
     #[error(transparent)]
     Control(#[from] ControlError),
-    /// The worker panicked.
     #[error("the object sender panicked")]
     WorkerPanic,
 }
@@ -408,10 +407,6 @@ pub struct Renderers {
 impl Renderers {
     /// Attaches a hub client and starts the worker. It sends nothing until
     /// the show names a renderer and a channel names one of its objects.
-    ///
-    /// # Errors
-    ///
-    /// The engine connection or the thread cannot start.
     pub fn start(hub: &Hub) -> Result<Self, RendererError> {
         // The worker sends no request, so nothing is rejected.
         let link = ControlLink::new(hub, Arc::new(AtomicU64::new(0)))?;
@@ -439,18 +434,7 @@ impl Renderers {
             .clone()
     }
 
-    /// True while the worker has not exited.
-    pub fn is_running(&self) -> bool {
-        self.worker
-            .as_ref()
-            .is_some_and(|worker| !worker.is_finished())
-    }
-
     /// Stops the worker and waits for it.
-    ///
-    /// # Errors
-    ///
-    /// The worker lost the engine, or it panicked.
     pub fn stop(mut self) -> Result<(), RendererError> {
         self.finish()
     }

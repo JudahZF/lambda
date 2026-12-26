@@ -2,8 +2,7 @@
 
 Status: **draft, PC only**, 28 November 2026. Kernel:
 `crates/lambda-dsp/src/preamp_model.rs`, `PreampModel`. It is a stage of
-the channel strip, not an FX kind: it has no wire code. Qubit does not run
-it yet; an engine that does not run it passes the channel's audio through
+the channel strip, not an FX kind: it has no wire code. An engine that does not run it passes the channel's audio through
 with no latency and says so in its capabilities. The requirements in
 [README.md](README.md) also apply.
 
@@ -42,7 +41,7 @@ in and out does not move the channel in time.
 Values MUST be finite and inside their ranges. Toggles are exactly 0 or 1.
 A choice is a whole-number index. An unknown ID MUST have no effect.
 
-`Ramp` is the shared 20 ms linear ramp (`Smoother`, `PARAM_RAMP_MS`).
+`Ramp` is the ramp of [README.md](README.md), "Exact ramp rule".
 
 | ID | key | name | unit | min | max | default | taper | kind | smoothing |
 | --- | --- | --- | --- | ---: | ---: | ---: | --- | --- | --- |

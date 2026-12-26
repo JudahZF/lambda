@@ -2,13 +2,11 @@
 
 use crate::{ParamDesc, Unit};
 
-/// The mode choices.
-pub const MODES: &[&str] = &["Room", "Hall", "Plate 140", "Hall 224", "Ambience"];
+const MODES: &[&str] = &["Room", "Hall", "Plate 140", "Hall 224", "Ambience"];
 /// The high cut at this value or above is off.
 pub const HIGH_CUT_OFF_HZ: f32 = 20_000.0;
 
-/// The parameters of [`FxKind::Reverb`](crate::FxKind::Reverb).
-pub const REVERB_PARAMS: &[ParamDesc] = &[
+pub(crate) const REVERB_PARAMS: &[ParamDesc] = &[
     ParamDesc::choice(1, "mode", "Mode", MODES, 1),
     ParamDesc::linear(2, "predelay_ms", "Pre-delay", Unit::Ms, 0.0, 200.0, 20.0),
     ParamDesc::log(3, "decay_ms", "Decay", Unit::Ms, 200.0, 10_000.0, 1_800.0),

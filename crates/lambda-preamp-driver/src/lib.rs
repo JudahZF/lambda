@@ -5,15 +5,17 @@
 //! driver's standard input and output: one CBOR map after a 4-byte
 //! big-endian length ([`read_frame`], [`write_frame`]), at most
 //! [`MAX_MESSAGE_BYTES`]. The schema is `spec/preamp-driver.cddl`; the
-//! rules are in plan `2026-11-16-lambda-preamp-driver-packages`, section 03.
+//! rules are in `docs/preamp-drivers.md`.
 //!
 //! A driver author implements [`Driver`] and calls [`run`] from `main`.
 //! The crate owns the order of reads and writes, the checks before a write
-//! and the messages ([`driver`] lists what it enforces and what the author
-//! must still do). [`harness`] plays the host in a test.
+//! and the messages. Section 3 of that guide lists what it enforces and what
+//! the author must still do. [`harness`] plays the host in a test.
 //!
 //! The crate depends on no other Lambda crate: its types are its own, and
 //! the host maps them.
+
+#![warn(missing_docs)]
 
 mod clock;
 pub mod driver;
@@ -24,7 +26,7 @@ mod message;
 
 pub use clock::Clock;
 pub use driver::{Driver, Found, MUTE_MARGIN, POLL_EVERY, SET_LIFE, run, serve};
-pub use frame::{Error, read_frame, read_message, write_frame, write_message};
+pub use frame::{Error, read_frame, write_frame, write_message};
 pub use manifest::{
     MANIFEST_FILE, MAX_NAME_BYTES, MAX_SETTINGS, Manifest, ManifestError, Platform, Setting,
 };

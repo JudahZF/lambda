@@ -43,7 +43,6 @@ pub const MAX_PACKAGE_BYTES: u64 = 128 * 1024 * 1024;
 pub struct Package {
     /// The folder name, which is the package name.
     pub name: String,
-    /// The folder.
     pub folder: PathBuf,
     /// The manifest, or why it does not read.
     pub manifest: Result<Manifest, String>,
@@ -95,7 +94,6 @@ pub fn scan(root: &Path) -> Vec<Package> {
         .collect()
 }
 
-/// Reads the package in `folder`, named `name`.
 pub fn read(name: String, folder: PathBuf) -> Package {
     let manifest = manifest(&name, &folder);
     Package {
@@ -244,7 +242,6 @@ fn open_regular(path: &Path, label: &str, limit: u64) -> Result<(File, u64), Str
     Ok((file, meta.len()))
 }
 
-#[cfg(unix)]
 fn open_nonblocking_nofollow(path: &Path) -> std::io::Result<File> {
     use rustix::fs::{Mode, OFlags, open};
     let fd = open(
@@ -254,14 +251,6 @@ fn open_nonblocking_nofollow(path: &Path) -> std::io::Result<File> {
     )
     .map_err(std::io::Error::from)?;
     Ok(File::from(fd))
-}
-
-#[cfg(not(unix))]
-fn open_nonblocking_nofollow(path: &Path) -> std::io::Result<File> {
-    if !fs::symlink_metadata(path)?.is_file() {
-        return Err(std::io::Error::other("not a regular file"));
-    }
-    File::open(path)
 }
 
 /// Opens the regular file `path` and gives its length, if it is at most
@@ -339,14 +328,8 @@ fn copy_entries(
     Ok(())
 }
 
-#[cfg(unix)]
 fn symlink(target: &Path, at: &Path) -> Result<(), String> {
     std::os::unix::fs::symlink(target, at).map_err(|error| error.to_string())
-}
-
-#[cfg(not(unix))]
-fn symlink(_target: &Path, _at: &Path) -> Result<(), String> {
-    Err("a package with links runs on Unix only".into())
 }
 
 /// Adds the entries under `dir` to `entries`: the relative path with `/`

@@ -1,39 +1,15 @@
 //! Show requests that read or write a whole show: Save, Save as, a show or
 //! autosave load, the last chunk of a show upload, and the autosave list.
-//! Their file work (encode, write, read, decode, validate, hash) runs on
-//! the storage thread ([`Job`]), so a large show never stalls the control
-//! loop. The control thread hands the job over at the request, and in a
-//! later tick takes its result, commits what it changes (Save as, a load)
+//! Their file work runs on the storage thread ([`Job`]), so a large show never
+//! stalls the control loop. The control thread hands the job over at the
+//! request, and in a later tick takes its result, commits what it changes
 //! and answers the request then ([`EngineControl::handle_request`]).
 //!
-//! Rules:
-//!
-//! - A Save that comes while a Save runs waits. When the running one ends,
-//!   one more Save stores the show as it is then and answers every Save
-//!   that waited: each asked to store the show as of its request, and the
-//!   later show holds that.
-//! - Other jobs run in order. A client that left loses only its answer: the
-//!   job still ends, and a load or a Save as still commits.
-//! - A job that commits acts only on the show that it was asked for: its
-//!   [`ShowInstance`]. A load, a new show, a followed snapshot and a change
-//!   of the follow state start a new instance. A late completion for an
-//!   instance that no longer runs changes nothing and fails with
-//!   `ShowChanged`. Each job kind is bound so:
-//!   - Save: to its content, the show document taken at the request. It
-//!     stores that show under that show's ID, whatever runs when it ends.
-//!   - Saves that wait for a running Save: to their instance. The one more
-//!     Save stores the show only for those whose instance still runs.
-//!   - Save as: its file to its content; its commit (the new ID and name)
-//!     to its instance. When that instance is gone, the copy is removed.
-//!   - A show or autosave load: to its instance.
-//!   - An upload: to its own bytes. It stores the client's file in the
-//!     library and does not touch the running show.
-//!   - The autosave list: to nothing; it changes nothing.
-//!   - A scene capture (`scene_jobs`): to its instance, then to the heads
-//!     of its scenes.
-//! - A request with no request ID ([`EngineControl::handle`]: tests, the
-//!   offline runner, the host itself) runs its job at once on the caller's
-//!   thread, as does every job while no storage thread runs.
+//! `docs/architecture.md` section 6 has the rules: the Saves that wait, the
+//! order, a client that left, and the [`ShowInstance`] that each job kind is
+//! bound to. A request with no request ID ([`EngineControl::handle`]: tests,
+//! the offline runner, the host itself) runs its job at once on the caller's
+//! thread, as does every job while no storage thread runs.
 
 use std::collections::HashMap;
 use std::time::Instant;
@@ -522,10 +498,10 @@ mod tests {
         (found, longest)
     }
 
-    /// Review finding D4: Save encoded and wrote a large show on the
-    /// control thread, 11 to 72 ms, so faders and MIDI hitched. Now the
-    /// request and every tick while a 500-scene show saves to a slow disk
-    /// take less than 5 ms, and the answer comes in a tick.
+    /// Save does not encode and write a large show on the control thread, where
+    /// it takes 11 to 72 ms and holds up faders and MIDI. The request and every
+    /// tick while a 500-scene show saves to a slow disk take less than 5 ms,
+    /// and the answer comes in a tick.
     #[test]
     fn a_save_of_a_large_show_does_not_stall_the_control_loop() {
         let test = TestStore::new();
@@ -559,10 +535,10 @@ mod tests {
         assert_eq!(test.store.load(id).unwrap().scenes.len(), 500);
     }
 
-    /// Review finding: a preset list read and decoded every preset file on
-    /// the control thread. Now preset requests with a request ID run on
-    /// the storage thread and answer in a later tick, in the order sent:
-    /// a list sees the save before it, and an export comes whole.
+    /// A preset list does not read and decode every preset file on the control
+    /// thread. Preset requests with a request ID run on the storage thread and
+    /// answer in a later tick, in the order sent: a list sees the save before
+    /// it, and an export comes whole.
     #[test]
     fn preset_requests_answer_from_the_storage_thread_in_order() {
         use lambda_model::{FxKind, ParamValues, Preset, PresetBody, PresetFx, PresetId};
@@ -627,8 +603,8 @@ mod tests {
         assert_eq!(lambda_model::PresetFile::load(&chunk.data).unwrap(), [mine]);
     }
 
-    /// Review finding D4: Saves that come while one runs wait, and one more
-    /// Save stores the show as it is when the first ends and answers each.
+    /// Saves that come while one runs wait, and one more Save stores the show
+    /// as it is when the first ends and answers each.
     #[test]
     fn saves_that_come_while_one_runs_share_the_next_save() {
         let test = TestStore::new();
@@ -658,11 +634,11 @@ mod tests {
         assert_eq!(test.store.load(id).unwrap().name, "After");
     }
 
-    /// Review finding R9: a Save as and a waiting Save that a show load
-    /// overtook acted on the loaded show: the Save as renamed it. Now each
-    /// commits only on the show instance that it was asked for; else it
-    /// fails with `ShowChanged`, and the copy of the Save as goes again.
-    /// A Save stores the show that it took at its request.
+    /// A Save as and a waiting Save that a show load overtook do not act on the
+    /// loaded show (the Save as would rename it). Each commits only on the show
+    /// instance that it was asked for; else it fails with `ShowChanged`, and
+    /// the copy of the Save as goes again. A Save stores the show that it took
+    /// at its request.
     #[test]
     fn jobs_for_a_show_that_a_load_replaced_change_nothing() {
         let test = TestStore::new();
@@ -711,10 +687,9 @@ mod tests {
         }
     }
 
-    /// Review finding H8: a Save as that ended after the engine began to
-    /// follow answered `NotInControl` before it removed the copy that it
-    /// stored, so a stray library entry stayed. The copy goes, as for a
-    /// stale Save as.
+    /// A Save as that ends after the engine began to follow answers
+    /// `NotInControl` and removes the copy that it stored, as a stale Save as
+    /// does, so no stray library entry stays.
     #[test]
     fn a_save_as_that_ends_on_a_follower_removes_its_copy() {
         let test = TestStore::new();
@@ -742,8 +717,8 @@ mod tests {
         }
     }
 
-    /// Finding E5: a Save as whose commit the message guard refuses (the
-    /// show grew while the copy was written) removes the copy it stored.
+    /// A Save as whose commit the message guard refuses (the show grew while
+    /// the copy was written) removes the copy it stored.
     #[test]
     fn a_save_as_that_the_guard_refuses_removes_its_copy() {
         let test = TestStore::new();

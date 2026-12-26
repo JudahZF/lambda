@@ -15,7 +15,8 @@ use super::eq::{
     Cached, Coefficients, Design, FilterState, SeriesSection, Shape, run_series, run_series_moving,
     tangent,
 };
-use crate::curve::{Band as ResponseBand, Biquad, Response};
+#[cfg(test)]
+use crate::curve::{Biquad, Response};
 
 /// The number of bands.
 const BANDS: usize = 31;
@@ -38,20 +39,12 @@ enum Curve {
 }
 
 impl Curve {
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "choice value is checked finite and in 0..=3"
-    )]
     fn from_param(value: f32) -> Option<Self> {
-        if !value.is_finite() || !(0.0..=3.0).contains(&value) {
-            return None;
-        }
-        match value.round() as u8 {
-            0 => Some(Self::Constant),
-            1 => Some(Self::Proportional),
-            2 => Some(Self::Narrow),
-            3 => Some(Self::Hybrid),
+        match value {
+            0.0 => Some(Self::Constant),
+            1.0 => Some(Self::Proportional),
+            2.0 => Some(Self::Narrow),
+            3.0 => Some(Self::Hybrid),
             _ => None,
         }
     }
@@ -263,22 +256,20 @@ pub struct GraphicEq {
     output_gain: f32,
 }
 
+#[cfg(test)]
 impl GraphicEq {
     /// Adds the 31 bands, then the output trim, to a settled response. A
     /// flat band's coefficients are the dry path, as when `process` skips it.
     pub(crate) fn add_response(&self, response: &mut Response) {
-        for (index, band) in self.bands.iter().enumerate() {
-            response.push(ResponseBand {
-                freq_hz: centre_hz(index + 1),
-                sections: [Biquad::from(band.coefficients), Biquad::UNITY],
-            });
+        for band in &self.bands {
+            response.push(Biquad::from(band.coefficients));
         }
         response.set_trim(self.output_gain);
     }
 }
 
 impl Kernel for GraphicEq {
-    const PARAMS: &'static [ParamDesc] = lambda_catalogue::fx::graphic_eq::GRAPHIC_EQ_PARAMS;
+    const PARAMS: &'static [ParamDesc] = crate::FxKind::GraphicEq.params();
 
     fn latency(_rate: SampleRate) -> u32 {
         0

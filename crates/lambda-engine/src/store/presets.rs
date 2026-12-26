@@ -94,7 +94,6 @@ pub enum PresetJob {
     Save(Box<Preset>),
     /// [`PresetStore::rename`].
     Rename {
-        /// The preset.
         id: PresetId,
         /// The new name.
         name: String,
@@ -110,7 +109,6 @@ pub enum PresetJob {
 /// What a [`PresetJob`] gave.
 #[derive(Debug)]
 pub enum PresetResult {
-    /// A page of the list.
     List(Result<PresetPage, StoreError>),
     /// A preset, with its states' bytes.
     Get(Result<Box<Preset>, StoreError>),
@@ -154,10 +152,6 @@ impl PresetStore {
     /// name, then ID. A file that is not a valid preset under its own ID
     /// is left out, as in the show library; so are temporary files. Only a
     /// file that is new or changed since the last list is read.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::Io`] if the directory cannot be read.
     pub fn list(&self, filter: PresetFilter, offset: u32) -> Result<PresetPage, StoreError> {
         let user = self.user_entries()?;
         let all: Vec<&PresetEntry> = factory_entries()
@@ -332,10 +326,6 @@ impl PresetStore {
     /// Stores every preset of the preset file `bytes`, each in place of one
     /// with the same ID, and returns how many. A file that does not load
     /// stores none.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::PresetFile`], or the errors of [`Self::save`].
     pub fn import(&self, bytes: &[u8]) -> Result<usize, StoreError> {
         let presets = PresetFile::load(bytes)?;
         for preset in &presets {
@@ -345,10 +335,6 @@ impl PresetStore {
     }
 
     /// Renames the user preset with `id`, atomically.
-    ///
-    /// # Errors
-    ///
-    /// As [`PresetStore::get`] and [`PresetStore::save`].
     pub fn rename(&self, id: PresetId, name: &str) -> Result<(), StoreError> {
         if id.is_factory() {
             return Err(StoreError::ReadOnly(id));
@@ -360,11 +346,6 @@ impl PresetStore {
 
     /// Removes the user preset with `id`: one file removal, then a sync of
     /// the directory.
-    ///
-    /// # Errors
-    ///
-    /// [`StoreError::ReadOnly`], [`StoreError::PresetNotFound`] or
-    /// [`StoreError::Io`].
     pub fn delete(&self, id: PresetId) -> Result<(), StoreError> {
         if id.is_factory() {
             return Err(StoreError::ReadOnly(id));
@@ -616,11 +597,10 @@ mod tests {
         ));
     }
 
-    /// Review finding: every list page read and decoded every preset
-    /// file. Now a list reads only a file that is new or whose length or
-    /// modified time changed; a file that another program changes, adds or
-    /// removes is seen at the next list, and a store write is seen at once
-    /// by every clone of the store.
+    /// A list page does not read and decode every preset file. It reads only a
+    /// file that is new or whose length or modified time changed; a file that
+    /// another program changes, adds or removes is seen at the next list, and a
+    /// store write is seen at once by every clone of the store.
     #[test]
     fn a_list_reads_only_new_or_changed_files() {
         let test = TestStore::new();

@@ -28,7 +28,7 @@ export function copyProcessing(strip: Strip): StripPreset {
   const { kind, trimDb, polarity, delayMs, pan } = strip;
   const inserts = strip.inserts.map((fx) => {
     if (!fx) return null;
-    const { id: _id, editorOpen: _editor, ...settings } = fx;
+    const { id: _id, ...settings } = fx;
     return structuredClone(settings);
   });
   return { kind, trimDb, polarity, delayMs, pan, inserts };

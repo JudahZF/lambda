@@ -70,7 +70,6 @@ export function ActiveOverlays({ windowWidth }: { windowWidth: number }) {
               label="Hold to unlock"
               title="Hold for 1 s to unlock surface"
               active={false}
-              holdMs={1000}
               onTrigger={() => lambdaStore.setScreenLocked(false)}
             />
           </Card>

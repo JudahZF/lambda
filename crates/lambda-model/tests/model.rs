@@ -1585,9 +1585,9 @@ fn no_parameter_set_makes_a_show_longer_than_its_wide_length() {
     assert_eq!(cbor::wide_len(&show), wide, "values do not change it");
 }
 
-/// Metered taps (decision 6 of the console features plan): the main
-/// starters meter main after its fader, a show holds at most 4 taps, each
-/// once, a mark stays in its range, and a removed strip leaves the list.
+/// Metered taps: the main starters meter main after its fader, a show holds
+/// at most 4 taps, each once, a mark stays in its range, and a removed
+/// strip leaves the list.
 #[test]
 fn metered_taps_follow_their_rules() {
     use lambda_model::{Edit, LoudnessMarks, LoudnessTap, MeterTap, ModelError, StripRef};

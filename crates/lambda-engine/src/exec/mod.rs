@@ -8,9 +8,6 @@
 //!   order. A task spins until every task of the earlier layers has
 //!   finished, so it sees their results. A block waits for its tasks and not
 //!   for its helpers: one that wakes late does not hold the others.
-//! - After each layer, [`Program::layer_done`] runs once on the thread that
-//!   finishes the last task of the layer, or on the lead after the last
-//!   layer.
 //! - The program reaches the helpers through a slot that only the lead
 //!   writes, between blocks. [`Pool::install`] gives the old program back,
 //!   so that the caller can free it off the real-time path.
@@ -67,15 +64,6 @@ pub trait Program: Send + Sync + 'static {
     /// Runs one task. Any worker can run any task of the current layer, in
     /// any order. Every task of the earlier layers has finished.
     fn run(&self, task: Task);
-
-    /// Runs once per block after every task of `layer` has finished, on the
-    /// thread that finished the last one, or on the lead after the last layer
-    /// (before [`Pool::run_block`] returns). The next layer may already run on
-    /// other workers. An empty layer before the last one gets no call. It must
-    /// not block, allocate or lock. The default does nothing.
-    fn layer_done(&self, layer: usize) {
-        let _ = layer;
-    }
 }
 
 /// Code that the host runs on each helper thread.

@@ -2,39 +2,22 @@
 //! and Lambda's clients (architecture section 8.9, "Streamed editors").
 //! One session implementation serves both sources of pictures:
 //!
-//! - **Linux.** The workers draw their editor windows on the private Xvfb
-//!   display. [`EditorStream::start`] starts `sp-window-streamer` on that
-//!   display, with its socket in the temporary directory, and connects as
-//!   its one controller. Without the streamer binary, or when it does not
-//!   start, there is no stream: the host shows no editors.
-//! - **macOS.** Each worker streams its own editor windows, which stay off
-//!   the desktop. [`EditorStream::listen`] listens on a socket in the data
-//!   directory, which the supervisor gives the workers; each worker that
-//!   connects serves one session. The relay says hello on a worker's
-//!   session only while a client watches, and hangs up when none does, so
-//!   an idle worker pictures nothing; the worker connects again.
+//! - **Linux.** [`EditorStream::start`] starts `sp-window-streamer` on the
+//!   private Xvfb display and connects as its one controller. Without the
+//!   streamer there is no stream: the host shows no editors.
+//! - **macOS.** [`EditorStream::listen`] listens on a socket in the data
+//!   directory; each worker that connects serves one session of its own
+//!   windows.
 //! - **Threads.** The relay thread (`lambda-editors`) owns each session's
 //!   write side and every window's pixels; a reader thread per session
 //!   decodes its messages. Neither is a real-time thread, and the supervisor
 //!   and the control thread never wait for them: the control thread sends
-//!   [`Event`]s and takes the answers ([`StreamHandle::take`]). The relay
-//!   wakes the control thread when answers wait ([`StreamHandle::wake_with`]),
-//!   so they go out at once, not at its next tick.
-//! - **Windows.** A normal window belongs to the plug-in instance whose
-//!   worker (`_NET_WM_PID`) and slot (`_SUPERPOSITION_SLOT`) it carries
-//!   ([`Owner`]); without a matching worker, the rack index and the slot
-//!   decide when only one instance matches. A pop-up (a menu, a drop-down)
-//!   belongs to the window that it is transient for, else to the editor of
-//!   its process (the one that got the latest input, when that process
-//!   has two), else to the instance that got the latest input. A picture holds the editor window and its
-//!   pop-ups at their place relative to it.
-//! - **Pictures.** A client asks for one picture at a time
-//!   (`PluginRequest::Picture`). The relay answers when something changed,
-//!   at most every [`EDITOR_INTERVAL`], with the tiles that the client has
-//!   not seen ([`super::picture`]).
-//! - **Control.** The client that opened the editor last holds it
-//!   ([`Event::Hold`]): only its input reaches the window. A client that
-//!   goes stops holding.
+//!   [`Event`]s and takes the answers ([`StreamHandle::take`]), and the relay
+//!   wakes it when answers wait ([`StreamHandle::wake_with`]).
+//! - **Pop-ups.** A pop-up (a menu, a drop-down) belongs to the window that it
+//!   is transient for, else to the editor of its process (the one that got the
+//!   latest input, when that process has two), else to the instance that got
+//!   the latest input.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
@@ -140,7 +123,6 @@ enum Event {
     Hold(ClientId, FxId),
     /// The editor of `fx` closed: nobody holds it.
     Release(FxId),
-    /// A client went.
     Detached(ClientId),
     /// The host stops.
     Quit,
@@ -244,10 +226,6 @@ pub(super) struct EditorStream {
 impl EditorStream {
     /// Linux: starts `streamer` on `display` and the relay. The supervisor's
     /// `shared` holds the window owners.
-    ///
-    /// # Errors
-    ///
-    /// The streamer did not start or the relay could not connect.
     #[cfg(target_os = "linux")]
     pub(super) fn start(
         streamer: &Path,
@@ -303,10 +281,6 @@ impl EditorStream {
     /// Listens for workers at `socket` and starts the relay: each worker
     /// that connects serves the session of its own editor windows. The
     /// supervisor's `shared` holds the window owners.
-    ///
-    /// # Errors
-    ///
-    /// The socket did not bind or a thread did not start.
     #[cfg_attr(
         all(target_os = "linux", not(test)),
         expect(dead_code, reason = "macOS listens for workers; Linux tests it")
@@ -461,7 +435,6 @@ fn stop(child: &mut Child, socket: &Path) {
     let _ = std::fs::remove_file(socket);
 }
 
-/// The relay thread's state.
 struct Relay {
     links: BTreeMap<u64, Link>,
     /// The sessions are the workers' (macOS): greeted only while a client

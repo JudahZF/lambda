@@ -179,7 +179,6 @@ pub enum ShowRequest {
     /// Asks for the chunk of a stored show that starts at `offset`.
     #[n(4)]
     Download {
-        /// The show.
         #[n(0)]
         show: ShowId,
         /// The byte offset.
@@ -191,7 +190,6 @@ pub enum ShowRequest {
     /// `starter` for the engine's current I/O channels.
     #[n(5)]
     New {
-        /// The name.
         #[n(0)]
         name: String,
         /// The content.
@@ -202,7 +200,6 @@ pub enum ShowRequest {
     /// stored show with the old ID stays.
     #[n(6)]
     SaveAs {
-        /// The new name.
         #[n(0)]
         name: String,
     },
@@ -217,7 +214,6 @@ pub enum ShowRequest {
         /// The stored show.
         #[n(0)]
         show: ShowId,
-        /// The new name.
         #[n(1)]
         name: String,
     },
@@ -242,13 +238,10 @@ pub enum SceneRequest {
     /// Captures the running show into a new scene.
     #[n(0)]
     Store {
-        /// The ID of the new scene.
         #[n(0)]
         id: SceneId,
-        /// The scene number.
         #[n(1)]
         number: u16,
-        /// The name.
         #[n(2)]
         name: String,
         /// The ramp time.
@@ -268,10 +261,8 @@ pub enum SceneRequest {
     /// Sets the scope of a scene. Its stored values do not change.
     #[n(3)]
     Scope {
-        /// The scene.
         #[n(0)]
         scene: SceneId,
-        /// The new scope.
         #[n(1)]
         scope: RecallScope,
     },
@@ -316,7 +307,6 @@ pub enum SceneRequest {
         /// The scene whose scope is copied.
         #[n(0)]
         from: SceneId,
-        /// The scenes that get it.
         #[n(1)]
         to: SceneSet,
     },
@@ -442,10 +432,8 @@ pub enum Request {
     /// All apply or none.
     #[n(2)]
     Set(#[n(0)] Vec<ParamSet>),
-    /// A show request.
     #[n(3)]
     Show(#[n(0)] ShowRequest),
-    /// A scene request.
     #[n(4)]
     Scene(#[n(0)] SceneRequest),
     /// A plug-in request: the catalogue, a parameter list or a state.

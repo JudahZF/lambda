@@ -1,6 +1,5 @@
-//! A fake preamp device for tests and development: N preamps on the
-//! first N engine inputs, with Phonon's ranges (Phonon 16·8 spec,
-//! section 07) and switches that a test flips.
+//! A fake preamp device for tests and development: N preamps on the first N
+//! engine inputs, with Phonon's ranges and switches that a test flips.
 //!
 //! Its media time is the engine input frame count: a gain step at media
 //! time T is a step at engine input frame T.
@@ -103,7 +102,6 @@ fn boot() -> PreampValues {
     }
 }
 
-/// The fake target of preamp `index`.
 pub fn fake_target(index: u16) -> PreampTarget {
     PreampTarget::Local {
         device: FAKE_DEVICE.into(),

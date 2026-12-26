@@ -1,38 +1,21 @@
 //! Scene actions: what a recall of a scene does besides its values, on the
 //! engine in control.
 //!
-//! An action (`Scene::actions`) is a soft key action that sets a state:
-//! set a parameter to a value that is not a number (a switch or a mute on
-//! or off, a source side, a tap, a solo), clear every solo, or put every
-//! channel on source A or B. An action never sets a level: a scene stores
-//! levels itself, in its scope and with its ramp. Nor does it turn on a
-//! live switch that only a holder may keep on ([`needs_holder`]: talkback,
-//! the signal generator, solo in place), and it changes no recall-safe
-//! control. The actions of a
-//! scene are a small program with an exact meaning: they run in order
-//! against the show as the earlier actions left it, each names its target,
-//! and a scene holds at most one action for each target
-//! ([`action_target`]), so no two actions of a scene oppose. An action
-//! whose value already holds changes nothing. So a second recall of the
-//! scene, or a step back and forth, gives the same show. A toggle cannot be
-//! an action: it flips on each recall. A scene recall or step cannot be one
-//! (no loop), nor can a key of a surface (mix, spill, lock), which has no
-//! surface on the engine, nor soundcheck, which changes what a recall does.
-//! A show from before these rules may hold a toggle or two actions for one
-//! target; it loads without the toggle, and with the last action of each
-//! target (`decode_show`), as a recall ran them.
+//! An action (`Scene::actions`) is a soft key action that sets a state to a
+//! value that is not a number, clears every solo, or puts every channel on
+//! source A or B. It never sets a level, turns on no live switch that only a
+//! holder may keep on ([`needs_holder`]), and changes no recall-safe control.
+//! A toggle, a scene recall or step, a key of a surface and soundcheck cannot
+//! be actions. A scene holds at most one action for each target
+//! ([`action_target`]), so a second recall of the scene gives the same show.
 //!
 //! A send (`Scene::sends`) is a MIDI message on a named MIDI output of the
 //! host, or an OSC message to a named target of the show
-//! ([`Show::osc_targets`]). The host of the engine in control sends it once
-//! after the commit; a port or target that it cannot reach gives the recall
-//! fault, not a refusal of the recall.
+//! ([`Show::osc_targets`]).
 //!
-//! The actions commit in the recall's own change, at its start, with the
-//! gang fan-out and the solo rule that a client's set gets; the sends go
-//! after the commit. Neither is in the recall's undo record: an Undo does
-//! not take them back and runs none. An engine that follows applies the
-//! recall's change as it comes, and sends nothing.
+//! `docs/architecture.md` section 6, "Scene actions" and "MIDI and OSC after
+//! recall", has the rules: the order, the commit, Undo, an engine that
+//! follows, and a show from before these rules (`decode_show`).
 
 use std::net::IpAddr;
 use std::num::NonZeroU16;
@@ -123,10 +106,8 @@ pub enum SceneSend {
         /// The output port, by name (host settings, MIDI outputs).
         #[n(0)]
         port: String,
-        /// The MIDI channel.
         #[n(1)]
         channel: MidiChannel,
-        /// The message.
         #[n(2)]
         message: MidiSend,
     },
@@ -184,7 +165,6 @@ pub enum OscArg {
     /// A 32-bit float.
     #[n(1)]
     Float(#[cbor(n(0), with = "crate::cbor::float")] f32),
-    /// A string.
     #[n(2)]
     Text(#[n(0)] String),
 }
@@ -206,27 +186,18 @@ pub struct OscTarget {
 }
 
 impl Show {
-    /// The OSC target named `name`.
     pub fn osc_target(&self, name: &str) -> Option<&OscTarget> {
         self.osc_targets.iter().find(|target| target.name == name)
     }
 
     /// The parameter sets of the actions of `scene`: each runs in order
     /// against the show as the earlier ones left it (a staged copy), and a
-    /// later set of a target takes the place of an earlier one. A set whose value the
-    /// show holds already goes, so a recall that changes nothing commits
-    /// nothing. An action whose target is gone gives none. "All channels
-    /// to A or B" is [`Show::all_to`]. While the virtual soundcheck is on,
-    /// no action changes a source, as a recall does not change sources
-    /// then.
-    pub fn scene_action_sets(&self, scene: &Scene) -> Vec<ParamSet> {
-        let mut sets = self.scene_action_values(scene);
-        sets.retain(|set| self.known_value(&set.target) != Some(set.value));
-        sets
-    }
-
-    /// The sets of [`Show::scene_action_sets`] before it drops those whose
-    /// value the show holds already: a recall fans them out first.
+    /// later set of a target takes the place of an earlier one. A set whose
+    /// value the show holds already stays: a recall fans the sets out first
+    /// and drops it then. An action whose target is gone gives none. "All
+    /// channels to A or B" is [`Show::all_to`]. While the virtual soundcheck
+    /// is on, no action changes a source, as a recall does not change
+    /// sources then.
     pub fn scene_action_values(&self, scene: &Scene) -> Vec<ParamSet> {
         if scene.actions.is_empty() {
             return Vec::new();

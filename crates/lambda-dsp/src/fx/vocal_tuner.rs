@@ -12,21 +12,8 @@ use crate::{
 use super::block::{FRAMES, fill};
 use super::eq::{Coefficients, Design, FilterState, Shape, tangent};
 use super::pitch::{DelayLine, Places, Shifter, Taps, mix_run, mono_input};
-use super::pitch_detect::{
-    CHROMATIC, DORIAN, MAJOR, MINOR, MIXOLYDIAN, PENTATONIC_MAJOR, PENTATONIC_MINOR, PitchDetector,
-    in_scale, nearest_note,
-};
+use super::pitch_detect::{PitchDetector, SCALES, in_scale, nearest_note};
 
-/// The pitch classes of each `scale` choice.
-const SCALE_NOTES: [&[i32]; 7] = [
-    CHROMATIC,
-    MAJOR,
-    MINOR,
-    PENTATONIC_MAJOR,
-    PENTATONIC_MINOR,
-    DORIAN,
-    MIXOLYDIAN,
-];
 /// The tap sweep window.
 const WINDOW_MS: f64 = 20.0;
 /// A new nearest note must be this much nearer than the held target note.
@@ -156,9 +143,9 @@ impl VocalTuner {
 }
 
 impl Kernel for VocalTuner {
-    const PARAMS: &'static [ParamDesc] = lambda_catalogue::fx::vocal_tuner::VOCAL_TUNER_PARAMS;
+    const PARAMS: &'static [ParamDesc] = crate::FxKind::VocalTuner.params();
 
-    const METERS: &'static [MeterDesc] = lambda_catalogue::fx::vocal_tuner::VOCAL_TUNER_METERS;
+    const METERS: &'static [MeterDesc] = crate::FxKind::VocalTuner.meters();
 
     fn latency(_rate: SampleRate) -> u32 {
         0
@@ -185,7 +172,7 @@ impl Kernel for VocalTuner {
             taps: Taps::IDLE,
             gridder: false,
             root: 0,
-            scale: CHROMATIC,
+            scale: SCALES[0],
             speed_ms: 35.0,
             humanise: 0.2,
             weight: 0.0,
@@ -222,7 +209,7 @@ impl Kernel for VocalTuner {
                 self.update_weight();
             }
             2 => self.root = value.round().clamp(0.0, 11.0) as i32,
-            3 => self.scale = SCALE_NOTES[value.round().clamp(0.0, 6.0) as usize],
+            3 => self.scale = SCALES[value.round().clamp(0.0, 6.0) as usize],
             4 => {
                 self.speed_ms = value.max(1.0);
                 self.update_weight();
@@ -238,7 +225,6 @@ impl Kernel for VocalTuner {
     /// Runs in stages over at most [`FRAMES`] frames: the detector, the
     /// correction and the sweep, then the taps, the formant shelves and the
     /// mix.
-    #[allow(clippy::float_cmp, reason = "the hold is for an exact zero correction")]
     #[allow(
         clippy::cast_possible_truncation,
         reason = "the wet sample is stored in f32"

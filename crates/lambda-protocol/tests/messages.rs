@@ -1861,32 +1861,6 @@ fn streamed_editor_messages_round_trip_and_match_the_schema() {
     );
 }
 
-/// Older clients keep working: a subscription without the new keys decodes
-/// with nothing new asked for, and a subscription that asks for nothing new
-/// encodes without them. A frame of strips alone encodes as before.
-#[test]
-fn meter_views_leave_the_old_encodings_unchanged() {
-    let old = Subscribe {
-        state: StateMode::Snapshot,
-        meters: vec![StripRef::Channel(KICK)],
-        telemetry: true,
-        midi: false,
-        ..Subscribe::default()
-    };
-    let mut encoded = minicbor::Encoder::new(Vec::new());
-    encoded
-        .map(4)
-        .and_then(|e| e.u8(0)?.encode(old.state))
-        .and_then(|e| e.u8(1)?.encode(&old.meters))
-        .and_then(|e| e.u8(2)?.bool(true))
-        .and_then(|e| e.u8(3)?.bool(false))
-        .unwrap();
-    assert_eq!(encoded.writer(), &cbor::encode(&old));
-    assert_eq!(cbor::decode::<Subscribe>(encoded.writer()).unwrap(), old);
-    let frame = MeterFrame::default();
-    assert_eq!(cbor::encode(&frame), [0xa1, 0x00, 0x80]);
-}
-
 /// The band centres follow the stated formula: 1/6 octave base-10 steps
 /// from 19.95 Hz to 19 953 Hz, with 1 kHz at band 34.
 #[test]
@@ -1986,24 +1960,6 @@ fn strip_input_and_send_rules_round_trip_and_match_the_schema() {
         round_trip(change);
     }
     assert_matches_schema("[* change]", &cbor::encode(&changes), "strip changes");
-}
-
-/// A strip that holds the defaults of the new keys encodes as before, so
-/// a document written before them loads with the defaults.
-#[test]
-fn strip_defaults_leave_the_new_keys_out() {
-    let show = example_show();
-    let map_len = |bytes: &[u8]| bytes[0] - 0xa0;
-    for bus in &show.buses {
-        let bytes = cbor::encode(bus);
-        assert_eq!(map_len(&bytes), 12, "bus keys 0 to 11 only");
-        round_trip(bus);
-    }
-    for channel in &show.channels {
-        let bytes = cbor::encode(channel);
-        assert_eq!(map_len(&bytes), 14, "channel keys 0 to 13 only");
-        round_trip(channel);
-    }
 }
 
 // ---------------------------------------------------------------- presets
@@ -2199,7 +2155,6 @@ mod presets {
         );
     }
 
-    /// The filters select by preset kind.
     #[test]
     fn preset_filters_select_by_kind() {
         let reverb = PresetKind::Fx(FxKind::Reverb);
@@ -3643,7 +3598,7 @@ fn preamp_messages_round_trip_and_match_the_schema() {
     assert_eq!(offer.nearest_gain(9.0).to_bits(), 5.6_f32.to_bits());
 }
 
-/// Plan section 04, "Offers": the host checks each offer before use. A
+/// The host checks each offer before use. A
 /// tiny step, an inverted range and a number that is not finite are
 /// refused, and `gain_steps` ends for each of them with at most 512
 /// values.

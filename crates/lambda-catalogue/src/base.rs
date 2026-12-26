@@ -4,8 +4,8 @@
 use crate::{ParamDesc, Unit};
 
 /// The largest alignment delay of a channel on the PC engine, in
-/// milliseconds. An engine states its own maximum in its capabilities; the
-/// Qubit role keeps 10 ms.
+/// milliseconds. An engine states its own maximum in its capabilities; one
+/// that states none runs 10 ms.
 pub const MAX_ALIGNMENT_MS: f32 = 340.0;
 
 /// How a stereo channel reads its two input sides. The code is the wire

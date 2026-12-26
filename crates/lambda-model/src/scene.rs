@@ -7,73 +7,17 @@
 //! ([`SceneData`]). A body names its parameters through a target table
 //! that scenes of the same scope and structure share.
 //!
-//! A scene stores parameter values, send settings, source A/B selection and
-//! insert bypass. It never stores patch, FX allocation or other structure
-//! that needs a new plan. Only a send tap change that moves the alignment
-//! needs one; the engine admits it at the start of the recall, also when
-//! it changes at the end. The model captures scenes and plans recalls; the
-//! engine runs the ramps.
+//! A scene stores values, never structure that needs a new plan. Only a
+//! send tap change that moves the alignment needs one; the engine admits it
+//! at the start of the recall, also when it changes at the end. Phantom
+//! power and the high-pass filter of a preamp are never in a scene. The
+//! model captures scenes and plans recalls; the engine runs the ramps.
 //!
-//! Recall timing: continuous values ramp over the scene's ramp time from
-//! the start. A switch that closes a path (a mute or a mute group that
-//! turns on, a send that turns off) changes at the start, and one that
-//! opens a path changes at the end, so no path sounds during the ramp that
-//! neither scene has open. The one exception is a fade: when a ramped
-//! recall moves the acting level of the path (in dB) toward the switch's
-//! side, up for a path that opens and down for one that closes, the switch
-//! changes at the other end, so the ramp is heard: a fade-in opens at the
-//! start, a fade-out closes at the end. The acting level of a strip mute is
-//! the strip's fader plus the faders of the DCAs that hold the strip, of a
-//! DCA mute its fader, and of a send its level plus the fader of its bus; a
-//! mute group has no level. The rule compares the level before the recall
-//! with the level after it, with the membership after it
-//! ([`Show::plan_recall`]), so a strip whose fader goes up while its DCA
-//! goes down further fades down. Every other discrete value (send tap,
-//! source A/B, polarity, insert bypass) changes at the end.
-//!
-//! The show's scene pointers name the last recalled scene and the next
-//! scene, in number order. A locked scene keeps its scope and values.
-//!
-//! A scene also stores the gain and pad of each preamp (`SceneContent::preamps`)
-//! when its scope holds [`ParamGroup::Preamps`]; a recall changes them by
-//! `SetPreamp` edits ([`Show::plan_preamp_recall`]). A new show's recall
-//! safes hold that group, so no recall moves a preamp until the operator
-//! changes the safes. Phantom power and the high-pass filter are never in
-//! a scene.
-//!
-//! A scene can also store, for each strip, its name and colour
-//! (`SceneContent::names`, [`ParamGroup::Names`]) and its DCA and mute group
-//! membership (`SceneContent::members`, [`ParamGroup::Membership`]). Both groups
-//! are off in every scene from before them and in a new scene. A recall
-//! changes them by `RenameStrip`, `SetColour` and `SetMember` edits
-//! ([`Show::plan_name_recall`], [`Show::plan_member_recall`]), which need
-//! no new plan. A recall safe strip keeps its name and its membership.
-//!
-//! Membership timing: the edits commit at the start of the recall, in one
-//! change with the values that change at the start. The
-//! acting fader of each strip whose groups change does not jump: it moves
-//! from its value just before the recall to its new acting value (its own
-//! fader and its new DCA faders, as they ramp) over the ramp time. A cut
-//! changes all at once. The engine runs this; the show holds the new
-//! membership from the start.
-//!
-//! Mute holds: the membership edits apply at the start, but a group or DCA
-//! mute that turns off waits for the end. So the show during a ramp can
-//! mute a strip that is open before and after (it joins a group that turns
-//! off), or open one that is muted before and after. The invariant: for
-//! every strip, if its acting mute ([`Show::mutes`]) is the same before
-//! and after the recall, it keeps that mute at every moment of the ramp,
-//! whatever the order of its membership edits and its own, group and DCA
-//! switches. [`Show::mute_holds`] gives the strips that the engine holds
-//! for the ramp to keep it. A strip that opens stays muted to the end when
-//! only its new membership opens it, as a switch that opens a path, and
-//! opens at the start when a fade opens it; a strip that closes follows
-//! the timing rule.
-//!
-//! A scope rule names strips or one FX instance. An FX rule decides for its
-//! instance, before the strip rules: with [`ParamGroup::Inserts`] the scope
-//! holds the instance's values (bypass, parameters and plug-in values);
-//! with no group it holds none of them.
+//! The rules are in `docs/architecture.md` section 6: "Recall timing" (which
+//! values change at the start, at the end or over the ramp:
+//! [`Show::plan_recall`]), "Names and membership in scenes", "Membership
+//! timing", "Mute holds" ([`Show::mute_holds`]) and the scope rule for one FX
+//! instance.
 
 use minicbor::decode::{self, Decoder};
 use minicbor::encode::{self, Encoder, Write};
@@ -200,7 +144,6 @@ impl StripSet {
 /// Some parameter groups of some strips. CDDL `scope-rule`.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 pub struct ScopeRule {
-    /// The strips.
     #[n(0)]
     pub strips: StripSet,
     /// The parameter groups.
@@ -262,7 +205,6 @@ pub struct Setting {
     /// The parameter. Always one with a [`ParamGroup`].
     #[n(0)]
     pub target: ParamRef,
-    /// The value.
     #[n(1)]
     pub value: ParamValue,
 }
@@ -326,7 +268,7 @@ pub struct Scene {
     #[cbor(n(13), default, skip_if = "Option::is_none")]
     pub stored: Option<Stored>,
     /// Key 14: the states that a recall of this scene sets besides its
-    /// values, in order, in the recall's change ([`Show::scene_action_sets`]). At
+    /// values, in order, in the recall's change ([`Show::scene_action_values`]). At
     /// most [`MAX_SCENE_ACTIONS`]. Absent while empty.
     #[cbor(n(14), default, skip_if = "Vec::is_empty")]
     pub actions: Vec<SoftKeyAction>,
@@ -384,13 +326,6 @@ impl Stored {
         })
     }
 
-    /// True if the body holds `group` of no strip: [`ParamGroup::Groups`]
-    /// or [`ParamGroup::Preamps`], which only a rule for every strip holds.
-    pub fn holds_shared(&self, group: ParamGroup) -> bool {
-        (self.scope.0.iter())
-            .any(|rule| rule.strips == StripSet::All && rule.groups.contains(group))
-    }
-
     /// Whether the body holds the values of the FX instance `fx` on
     /// `owner`: its FX rule decides, else the Inserts of its strip.
     pub fn holds_fx(&self, fx: FxId, owner: Option<StripRef>) -> bool {
@@ -418,7 +353,6 @@ pub struct SceneCounts {
     /// The stored values.
     #[n(0)]
     pub values: u32,
-    /// The preamps.
     #[n(1)]
     pub preamps: u32,
     /// The strips whose name and colour it holds.
@@ -455,7 +389,6 @@ pub struct SceneContent {
 }
 
 impl SceneContent {
-    /// The counts of this content.
     pub fn counts(&self) -> SceneCounts {
         let count = |len: usize| u32::try_from(len).unwrap_or(u32::MAX);
         SceneCounts {
@@ -658,7 +591,6 @@ pub struct SceneReader<'a, S: ?Sized> {
 }
 
 impl<'a, S: SceneStore + ?Sized> SceneReader<'a, S> {
-    /// A reader of `store`.
     pub fn new(store: &'a S) -> Self {
         Self {
             store,
@@ -1225,10 +1157,6 @@ impl Show {
     /// A scene that stores the current values within `scope`, with its
     /// body in this show's own scene data (the document form). The engine
     /// writes bodies to its store instead. The scene is not added.
-    ///
-    /// # Errors
-    ///
-    /// As [`SceneContent::write`].
     pub fn capture_scene(
         &mut self,
         id: SceneId,

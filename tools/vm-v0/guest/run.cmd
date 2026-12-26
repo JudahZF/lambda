@@ -9,5 +9,5 @@ start "port1" /b C:\lambda-v0\vm-probe.exe guest --port 1 --cpu 2
 goto :eof
 :agent
 if exist C:\lambda-v0\vst3 xcopy /y /e /q /i C:\lambda-v0\vst3 "C:\Program Files\Common Files\VST3" >nul
-start "agent" /b C:\lambda-v0\sp-vm-agent.exe --worker C:\lambda-v0\sp-plugin-worker.exe --scanner C:\lambda-v0\sp-plugin-scanner.exe --image-id C:\lambda-v0\image-id.txt
+start "agent" /b C:\lambda-v0\sp-vm-agent.exe
 echo lambda-v0: agent started

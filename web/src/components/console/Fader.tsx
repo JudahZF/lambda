@@ -29,10 +29,9 @@ export interface FaderProps {
 }
 
 /**
- * Zero-React-commit multi-touch PointerEvent console fader:
+ * Multi-touch console fader:
  * - Captures pointerId & target at pointerdown (multi-fader safe).
  * - Relative drag + lateral >= 120 px fine-drag (or Shift).
- * - Uses GPU-composited `translate3d` (zero `style.bottom` layout thrashing) during drag & remote sync.
  * - Commits to React state only on pointerup / pointercancel / lostpointercapture / keyboard / wheel.
  */
 export const Fader = React.memo(function Fader({
@@ -123,7 +122,7 @@ export const Fader = React.memo(function Fader({
     return () => el.removeEventListener("wheel", onWheel);
   }, []);
 
-  // Subscribe to imperative remote/MIDI fader moves (zero React re-renders)
+  // Subscribe to imperative remote/MIDI fader moves
   React.useEffect(() => {
     return meterBus.subscribeRemoteFader(stripId, (remoteDb) => {
       if (!dragRef.current) applyVisual(remoteDb);
@@ -169,7 +168,6 @@ export const Fader = React.memo(function Fader({
     const nextPos = Math.max(0, Math.min(1, d.startPos + deltaPos));
     const nextDb = faderPosToDb(nextPos);
     d.lastDb = nextDb;
-    // Imperative DOM + wire coalescer ONLY — zero React commits during drag!
     applyVisual(nextDb);
     d.onDragLive?.(nextDb);
   };
@@ -179,11 +177,6 @@ export const Fader = React.memo(function Fader({
     if (!d || d.pointerId !== e.pointerId) return;
     dragRef.current = null;
     setDragging(false);
-    try {
-      trackRef.current?.releasePointerCapture?.(e.pointerId);
-    } catch {
-      // ignore
-    }
     d.onCommit(d.lastDb);
   };
 
@@ -241,7 +234,6 @@ export const Fader = React.memo(function Fader({
           aria-valuenow={Number.isFinite(valueDb) ? Math.round(valueDb * 10) / 10 : -90}
           aria-valuetext={`${formatDb(valueDb)} dB`}
           aria-disabled={disabled || inert}
-          data-fader-track="true"
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={finishDrag}

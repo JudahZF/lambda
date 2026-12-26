@@ -33,7 +33,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lambda_engine::runtime::IoSide;
-use lambda_model::{AES67_CHANNELS, Aes67, PacketTime, PtpDomain, SampleRate, Show, StreamId};
+use lambda_model::{AES67_CHANNELS, PacketTime, PtpDomain, SampleRate, Show, StreamId};
 use lambda_protocol::{
     Aes67Report, Aes67Telemetry, ClockIdentity, EngineId, FoundStream, PtpState, RefClock,
     StreamCounters, StreamEncoding, StreamReport, StreamState,
@@ -85,7 +85,6 @@ pub enum Aes67Error {
         "the AES67 PTP port did not start on {address}: {reason} (UDP 319 and 320 need root or CAP_NET_BIND_SERVICE)"
     )]
     Ptp {
-        /// The interface address.
         address: Ipv4Addr,
         /// Why.
         reason: String,
@@ -130,10 +129,6 @@ impl std::fmt::Debug for Aes67Io {
 impl Aes67Io {
     /// Starts the PTP port on `domain`, the SAP thread and the block
     /// thread. No engine is attached yet: the block thread runs nothing.
-    ///
-    /// # Errors
-    ///
-    /// A socket or a thread did not start.
     pub fn start(config: Aes67Config, domain: PtpDomain) -> Result<Self, Aes67Error> {
         let ptp = PtpPort::start(config.interface, config.engine, domain, config.master)?;
         let sap = Sap::start(config.interface.address)?;
@@ -386,26 +381,6 @@ impl Aes67Io {
             }
         }
         self.sap.announce(announce);
-    }
-}
-
-/// The AES67 report of a show whose AES67 I/O does not run: PTP unlocked,
-/// nothing found, every stream waiting.
-pub fn idle_report(aes67: &Aes67) -> Aes67Report {
-    Aes67Report {
-        ptp: PtpState::Unlocked,
-        grandmaster: None,
-        found: Vec::new(),
-        streams: aes67
-            .receives
-            .iter()
-            .map(|receive| receive.id)
-            .chain(aes67.sends.iter().map(|send| send.id))
-            .map(|stream| StreamReport {
-                stream,
-                state: StreamState::Waiting,
-            })
-            .collect(),
     }
 }
 

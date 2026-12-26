@@ -989,8 +989,8 @@ fn hello_checks_major_version_and_host_authorization() {
             .reason,
         RefusalReason::Unauthorized
     );
-    // Another major version, and (review finding) another pre-release
-    // build: a client of the build before would fail later at a decode.
+    // Another major version, and another pre-release build: a client of the
+    // build before fails later at a decode.
     let other_major = ProtocolVersion {
         major: PROTOCOL_VERSION.major + 1,
         ..PROTOCOL_VERSION
@@ -1082,6 +1082,40 @@ fn show_library_requests_and_shutdown_autosave_use_the_store() {
     engine.control.shutdown();
     assert_eq!(store.load_running().unwrap(), Some(original));
     std::fs::remove_dir_all(path).unwrap();
+}
+
+/// An uploaded document holds its states' bytes, or names only states that
+/// the engine has; the stored file then holds the bytes. Else the upload is
+/// refused and nothing is stored.
+#[test]
+fn an_uploaded_show_without_its_state_bytes_is_refused() {
+    let test = crate::store::test_support::TestStore::new();
+    let mut show = empty_show();
+    plugin_on_channel(&mut show, PluginState::new(vec![3; 1000]));
+    let bytes = show.states_mut().next().unwrap().detach().unwrap();
+    let document = lambda_model::cbor::encode(&show);
+    let mut engine = start(config(8, Some(test.store.clone())), empty_show(), ()).unwrap();
+    let upload = |control: &mut EngineControl| {
+        let chunk = Chunk {
+            offset: 0,
+            total: document.len() as u64,
+            data: document.clone(),
+        };
+        request(
+            control,
+            Request::Show(ShowRequest::Upload(chunk)),
+            Instant::now(),
+        )
+    };
+    assert_eq!(
+        upload(&mut engine.control),
+        Response::Failed(Failure::StateNotFound)
+    );
+    assert!(test.store.list().unwrap().is_empty());
+    engine.control.put_state(bytes.to_vec());
+    assert_eq!(upload(&mut engine.control), Response::Done);
+    let stored = test.store.load(show.id).unwrap();
+    assert_eq!(stored.states().next().unwrap().bytes(), Some(&bytes));
 }
 
 /// `New`, `SaveAs`, `Delete` and `Rename`: what each changes in the
@@ -1396,15 +1430,10 @@ fn installing_a_graph_keeps_active_ramps_at_their_current_value() {
             .process_planar(&[&input, &input], &mut [&mut left, &mut right]);
         assert_eq!(engine.lead.step(), Step::Ran);
     }
-    let meters = engine
-        .control
-        .plans
-        .back()
-        .unwrap()
-        .meters()
-        .read(&[StripRef::Channel(id)]);
+    let meters = engine.control.plans.back().unwrap().meters().read_all();
+    let meters = (meters.iter().find(|m| m.strip == StripRef::Channel(id))).expect("metered");
     assert!(
-        (meters[0].post_fader[0] + 10.0).abs() < 0.01,
+        (meters.post_fader[0] + 10.0).abs() < 0.01,
         "a plan install must not apply the final 0 dB target halfway through the ramp"
     );
     assert_eq!(engine.control.show().channels[0].fader_db, 0.0);
@@ -2841,10 +2870,10 @@ fn plugin_on_channel(show: &mut Show, state: PluginState) -> FxId {
     id
 }
 
-/// Review finding 1: a show with five different 16 MiB states (more than
-/// the recent store holds) loads, starts and is followed with every state:
-/// a state that a change names is kept from the moment it enters the
-/// store, so none is dropped before the show names it.
+/// A show with five different 16 MiB states (more than the recent store
+/// holds) loads, starts and is followed with every state: a state that a
+/// change names is kept from the moment it enters the store, so none is
+/// dropped before the show names it.
 #[test]
 fn every_state_of_a_large_show_stays_on_load_start_and_follow() {
     let test = crate::store::test_support::TestStore::new();
@@ -2907,9 +2936,9 @@ fn engine_without_store() -> Engine {
     engine(empty_show(), 8)
 }
 
-/// Review finding 3: a reference names bytes by hash and size. An edit
-/// that names an uploaded state with another size fails, so no follower
-/// is left with a reference that it cannot fetch.
+/// A reference names bytes by hash and size. An edit that names an uploaded
+/// state with another size fails, so no follower is left with a reference
+/// that it cannot fetch.
 #[test]
 fn a_reference_with_the_wrong_size_is_refused() {
     use lambda_model::{FxInstance, InsertSlot, PluginRef, StateRef};
@@ -2962,10 +2991,9 @@ fn a_reference_with_the_wrong_size_is_refused() {
     ));
 }
 
-/// Review finding 4: the guard bounds the snapshot for every later value
-/// change. Plug-in values that enter at half precision and then all change
-/// to values that need single precision never make the snapshot pass one
-/// message.
+/// The guard bounds the snapshot for every later value change. Plug-in
+/// values that enter at half precision and then all change to values that
+/// need single precision never make the snapshot pass one message.
 #[test]
 fn widening_every_value_never_makes_the_show_unsendable() {
     use lambda_model::PluginParamId;
@@ -3010,10 +3038,9 @@ fn widening_every_value_never_makes_the_show_unsendable() {
     );
 }
 
-/// Review finding 5: Save As passes the same guard as every other commit,
-/// and a show's name is bounded. A name that would make the show too
-/// large for one message, or that is over the text limit, changes nothing
-/// and stores nothing.
+/// Save As passes the same guard as every other commit, and a show's name
+/// is bounded. A name that would make the show too large for one message,
+/// or that is over the text limit, changes nothing and stores nothing.
 #[test]
 fn save_as_passes_the_message_guard_and_the_text_limit() {
     let test = crate::store::test_support::TestStore::new();
@@ -3052,9 +3079,9 @@ fn save_as_passes_the_message_guard_and_the_text_limit() {
     ));
 }
 
-/// Review finding 9: partial uploads share one budget, and an upload that
-/// stops expires. A refused or expired upload gets a clear failure, and
-/// its share goes to the next upload.
+/// Partial uploads share one budget, and an upload that stops expires. A
+/// refused or expired upload gets a clear failure, and its share goes to
+/// the next upload.
 #[test]
 fn partial_uploads_share_one_budget_and_expire() {
     let mut engine = engine_without_store();
@@ -3223,9 +3250,9 @@ fn wide(peaks: [f32; 2]) -> [f32; lambda_dsp::MAX_BUS_CHANNELS] {
     out
 }
 
-/// Council finding: a Go that names the scene on its button recalls that
-/// scene or none. When the next scene moved (another client, a cue, an
-/// earlier Go), it fails with `NotNext` and changes nothing.
+/// A Go that names the scene on its button recalls that scene or none. When
+/// the next scene moved (another client, a cue, an earlier Go), it fails
+/// with `NotNext` and changes nothing.
 #[test]
 fn go_with_a_stale_scene_recalls_nothing() {
     let now = Instant::now();
@@ -3264,9 +3291,9 @@ fn scene_of(show: &mut Show, values: Vec<lambda_model::Setting>, ramp: Ramp) -> 
     )
 }
 
-/// Council finding: a ramped recall that the engine refuses changes
-/// nothing: a running ramp of a value in the scene keeps running, and no
-/// switch of the scene waits for the end of its ramp.
+/// A ramped recall that the engine refuses changes nothing: a running ramp
+/// of a value in the scene keeps running, and no switch of the scene waits
+/// for the end of its ramp.
 #[test]
 fn a_refused_ramped_recall_keeps_running_ramps_and_schedules_nothing() {
     use lambda_model::{PluginParamId, Setting};
@@ -3318,9 +3345,9 @@ fn a_refused_ramped_recall_keeps_running_ramps_and_schedules_nothing() {
     assert!(control.recall_ends.is_empty(), "no switch waits");
 }
 
-/// Council finding: a plug-in value that the show does not hold is not
-/// 0.0. A recall sets a stored 0.0 (it is not "already current"), and a
-/// stored value jumps there with no ramp from an invented start.
+/// A plug-in value that the show does not hold is not 0.0. A recall sets a
+/// stored 0.0 (it is not "already current"), and a stored value jumps there
+/// with no ramp from an invented start.
 #[test]
 fn a_recall_never_takes_an_unknown_plug_in_value_as_zero() {
     use lambda_model::{PluginParamId, Setting};
@@ -3378,12 +3405,10 @@ fn costly(control: &mut EngineControl) {
     );
 }
 
-/// Finding: a refused paste still changed live processing, as its
-/// parameter sets went apart from its transaction. `Request::Changes` is
-/// admitted as a whole: a refusal changes nothing. Review finding E1: an
-/// admission committed two deltas, so a takeover between them showed half
-/// a paste. It commits one combined delta, and an engine that follows
-/// applies it as one revision.
+/// `Request::Changes` is admitted as a whole: a refused paste changes
+/// nothing, its parameter sets included. An admission commits one combined
+/// delta, which an engine that follows applies as one revision, so no
+/// takeover shows half a paste.
 #[test]
 fn a_combined_change_commits_its_sets_with_its_edits_or_not_at_all() {
     let ch = channel("Kept");
@@ -3441,13 +3466,10 @@ fn a_combined_change_commits_its_sets_with_its_edits_or_not_at_all() {
     assert_eq!(follower.control.show(), engine.control.show());
 }
 
-/// Finding: a send tap change that moves the alignment needs a new plan.
-/// When that plan did not build, the old plan took the tap and the set
-/// answered `Committed`. Now the set is refused with the reasons, and
-/// nothing changes.
-/// A channel with a limiter (it has latency) that sends pre-fader to a
-/// mono aux whose pre-fader point is before the inserts, and the send's
-/// tap: a change of the tap moves the alignment, so it needs a new plan.
+/// A channel with a limiter (it has latency) that sends pre-fader
+/// to a mono aux whose pre-fader point is before the inserts, and the
+/// send's tap: a change of the tap moves the alignment, so it needs a new
+/// plan.
 fn limited_send() -> (Show, ParamRef) {
     let mut show = show_with_channel(channel("Limited"));
     let limiter =
@@ -3474,6 +3496,9 @@ fn limited_send() -> (Show, ParamRef) {
     (show, tap)
 }
 
+/// A send tap change that moves the alignment needs a new plan. When that
+/// plan does not build, the set is refused with the reasons, and nothing
+/// changes.
 #[test]
 fn a_tap_change_whose_plan_does_not_build_is_refused() {
     let (show, target) = limited_send();
@@ -3821,11 +3846,10 @@ fn a_format_1_show_with_inline_scenes_loads_recalls_and_saves() {
     );
 }
 
-/// Finding A1: a recall was two commits, the values and then the edits
-/// and pointers. When the second failed, the values and the undo record
-/// stayed. Now the message guard refuses the whole recall (here its
-/// rename), and the values, the pointers, the ramps, the waiting switches
-/// and the undo record stay as they were.
+/// A recall is one commit of the values, the edits and the pointers. The
+/// message guard refuses the whole recall (here its rename), and the
+/// values, the pointers, the ramps, the waiting switches and the undo
+/// record stay as they were.
 #[test]
 fn a_recall_that_is_refused_in_part_changes_nothing() {
     let now = Instant::now();
@@ -3858,9 +3882,9 @@ fn a_recall_that_is_refused_in_part_changes_nothing() {
     assert!(control.undo.is_none(), "no undo record");
 }
 
-/// Finding A2: a ramped recall whose end changes a tap that needs a new
-/// plan is admitted at the start. When that plan does not fit, the recall
-/// is refused at once, not dropped at the end of the ramp.
+/// A ramped recall whose end changes a tap that needs a new plan is
+/// admitted at the start. When that plan does not fit, the recall is
+/// refused at once, not dropped at the end of the ramp.
 #[test]
 fn a_ramped_recall_with_a_tap_change_that_does_not_fit_is_refused_at_the_start() {
     use lambda_model::Setting;
@@ -3949,10 +3973,10 @@ fn over_budget_recall_checks_the_end_against_the_cheaper_start() {
     assert!(control.undo.is_none());
 }
 
-/// Finding A2: when an end value no longer holds because the show changed
-/// during the ramp (here the tap change's new plan no longer fits), the
-/// other end values still apply, the pointers keep the scene and the host
-/// report names the scene and the value that did not change.
+/// When an end value no longer holds because the show changed during the
+/// ramp (here the tap change's new plan no longer fits), the other end
+/// values still apply, the pointers keep the scene and the host report
+/// names the scene and the value that did not change.
 #[test]
 fn an_end_value_that_no_longer_fits_is_reported_and_the_others_apply() {
     use lambda_model::Setting;
@@ -3998,8 +4022,8 @@ fn an_end_value_that_no_longer_fits_is_reported_and_the_others_apply() {
     assert_eq!(control.show().pointers.last, Some(id));
 }
 
-/// Review finding H1: a ramp-end fault in the tick after a drain replaced
-/// the drain's notice before the host published it. It joins it.
+/// A ramp-end fault in the tick after a drain joins the drain's notice,
+/// which the host has not published yet, and does not replace it.
 #[test]
 fn a_ramp_end_fault_keeps_the_unsent_messages_of_the_drain() {
     use lambda_model::Setting;
@@ -4033,10 +4057,10 @@ fn a_ramp_end_fault_keeps_the_unsent_messages_of_the_drain() {
     );
 }
 
-/// Finding A4: a ramped recall takes a strip out of a mute group and turns
-/// the group on. The strip is open before and after, so it stays open
-/// during the ramp: the glide starts from the show before the recall, and
-/// the group's mute acts on the membership after it.
+/// A ramped recall takes a strip out of a mute group and turns the group
+/// on. The strip is open before and after, so it stays open during the
+/// ramp: the glide starts from the show before the recall, and the group's
+/// mute acts on the membership after it.
 #[test]
 fn a_strip_that_leaves_a_mute_group_that_turns_on_stays_open() {
     let now = Instant::now();
@@ -4077,8 +4101,8 @@ fn a_strip_that_leaves_a_mute_group_that_turns_on_stays_open() {
     assert!(!control.show().acting_mute(strip));
 }
 
-/// Finding A1: a recall of values, a name and membership is one revision,
-/// and its Undo is one revision that gives back the show as it was.
+/// A recall of values, a name and membership is one revision, and its Undo
+/// is one revision that gives back the show as it was.
 #[test]
 fn a_recall_and_its_undo_are_one_revision_each() {
     let now = Instant::now();
@@ -4154,11 +4178,10 @@ fn a_new_show_forgets_the_clients_that_held_solos() {
     assert_eq!(held, Solo::Pfl, "the host's solo stays");
 }
 
-/// Review finding E2: the engine in control counts each scene body and
-/// shared target table once, but the engine that follows counted the table
-/// once for each scene, so a show that the leader admitted put the
-/// follower in `Diverged`. Both use one budget: 20 scenes that share one
-/// 8 MiB table hold 8 MiB of tables, not 160 MiB.
+/// The engine in control and the engine that follows count each scene body
+/// and shared target table once. With two budgets, a show that the leader
+/// admits puts the follower in `Diverged`. Here 20 scenes that share one 8
+/// MiB table hold 8 MiB of tables, not 160 MiB.
 #[test]
 fn scenes_that_share_a_target_table_count_it_once_on_both_engines() {
     let mut engine = engine_without_store();
@@ -4224,12 +4247,12 @@ fn sources(control: &EngineControl) -> Vec<SourceSide> {
     control.show().channels.iter().map(|ch| ch.source).collect()
 }
 
-/// Finding K4: the virtual soundcheck is a mode. Start switches the
-/// channels with a B patch that do not stay live, in one change, and keeps
-/// every source from before; a client that subscribes again sees the mode;
-/// Return to live puts back exactly the sources from before, also over a
-/// change by hand (not "all to A": Click stays on B). An engine that
-/// starts with a show in the mode starts on live inputs.
+/// The virtual soundcheck is a mode. Start switches the channels with a B
+/// patch that do not stay live, in one change, and keeps every source from
+/// before; a client that subscribes again sees the mode; Return to live
+/// puts back exactly the sources from before, also over a change by hand
+/// (not "all to A": Click stays on B). An engine that starts with a show in
+/// the mode starts on live inputs.
 #[test]
 fn a_virtual_soundcheck_returns_to_the_sources_from_before() {
     use SourceSide::{A, B};
@@ -4277,9 +4300,9 @@ fn a_virtual_soundcheck_returns_to_the_sources_from_before() {
     assert!(!restarted.control.show().soundcheck.is_on());
 }
 
-/// Finding K4: while the mode is on, a scene recall leaves source A and B
-/// as they are, so it brings no microphone back to playback or the other
-/// way; a scene stored in the mode keeps the live source.
+/// While the mode is on, a scene recall leaves source A and B as they are,
+/// so it brings no microphone back to playback or the other way; a scene
+/// stored in the mode keeps the live source.
 #[test]
 fn a_recall_in_a_virtual_soundcheck_keeps_the_sources() {
     use SourceSide::{A, B};
@@ -4326,10 +4349,10 @@ fn a_recall_in_a_virtual_soundcheck_keeps_the_sources() {
     assert_eq!(sources(control)[0], A, "the scene stored the live source");
 }
 
-/// Finding R7: a ramped recall from before the virtual soundcheck kept its
-/// source switch waiting for the ramp's end, and it fired during the mode.
-/// Start drops it, the recall fault names it, and Talk (which stays live)
-/// keeps its live input.
+/// A ramped recall from before the virtual soundcheck has a source switch
+/// that waits for the ramp's end and must not fire during the mode. Start
+/// drops it, the recall fault names it, and Talk (which stays live) keeps
+/// its live input.
 #[test]
 fn a_waiting_source_switch_does_not_fire_in_a_virtual_soundcheck() {
     use SourceSide::{A, B};
@@ -4416,10 +4439,10 @@ fn follow_deltas(
     }
 }
 
-/// Finding R2: the recall state travels with the recall's delta. An engine
-/// that follows holds the end of the ramp and applies none of it, also when
-/// it is due. One that takes over 6 s into the 10 s ramp applies the end
-/// 4 s later, and Undo works there.
+/// The recall state travels with the recall's delta. An engine that follows
+/// holds the end of the ramp and applies none of it, also when it is due.
+/// One that takes over 6 s into the 10 s ramp applies the end 4 s later,
+/// and Undo works there.
 #[test]
 fn an_engine_that_takes_over_during_a_ramp_finishes_the_recall_and_can_undo_it() {
     let now = Instant::now();
@@ -4457,8 +4480,8 @@ fn an_engine_that_takes_over_during_a_ramp_finishes_the_recall_and_can_undo_it()
     assert_eq!(fader_db(control), 0.0, "the undo record came too");
 }
 
-/// Finding R2: a snapshot 6 s into a 10 s ramp carries the recall state
-/// with 4 s left, so an engine that starts to follow then can finish it.
+/// A snapshot 6 s into a 10 s ramp carries the recall state with 4 s left,
+/// so an engine that starts to follow then can finish it.
 #[test]
 fn a_snapshot_during_a_ramp_carries_its_end() {
     let now = Instant::now();
@@ -4560,10 +4583,10 @@ fn recall_on(pair: &mut (Engine, Engine), id: SceneId, now: Instant) {
     follow_deltas(&pair.0.control, &mut pair.1.control, start, now);
 }
 
-/// Finding R3: a strip that joins a mute group which turns off in the same
-/// ramped recall is open before and after, so it stays open for the ramp
-/// (the engine holds it: `Show::mute_holds`). An operator's mute of the
-/// strip during the ramp still acts at once.
+/// A strip that joins a mute group which turns off in the same ramped
+/// recall is open before and after, so it stays open for the ramp (the
+/// engine holds it: `Show::mute_holds`). An operator's mute of the strip
+/// during the ramp still acts at once.
 #[test]
 fn a_strip_that_joins_a_mute_group_that_turns_off_stays_open() {
     let now = Instant::now();
@@ -4597,8 +4620,8 @@ fn a_strip_that_joins_a_mute_group_that_turns_off_stays_open() {
     );
 }
 
-/// Finding H1: a request that does not commit (invalid, stale or refused)
-/// ends no hold, on either engine: the mute that is heard stays.
+/// A request that does not commit (invalid, stale or refused) ends no hold,
+/// on either engine: the mute that is heard stays.
 #[test]
 fn a_request_that_does_not_commit_keeps_the_hold_on_both_engines() {
     let now = Instant::now();
@@ -4639,9 +4662,8 @@ fn a_request_that_does_not_commit_keeps_the_hold_on_both_engines() {
     }
 }
 
-/// Finding H1: the hold rule reads the change as it commits, after gang
-/// fan-out: a ganged mate's mute mutes the held strip at once, on both
-/// engines.
+/// The hold rule reads the change as it commits, after gang fan-out: a
+/// ganged mate's mute mutes the held strip at once, on both engines.
 #[test]
 fn a_ganged_mates_mute_ends_the_hold() {
     let now = Instant::now();
@@ -4681,9 +4703,9 @@ fn a_ganged_mates_mute_ends_the_hold() {
     }
 }
 
-/// Finding H1: removing the group that mutes a held strip, and taking a
-/// held strip out of the solo safe set while solo in place mutes the
-/// others, change what mutes it: each ends the hold on both engines.
+/// Removing the group that mutes a held strip, and taking a held strip out
+/// of the solo safe set while solo in place mutes the others, change what
+/// mutes it: each ends the hold on both engines.
 #[test]
 fn removing_its_group_or_its_solo_safe_ends_a_hold() {
     let now = Instant::now();
@@ -4732,8 +4754,7 @@ fn removing_its_group_or_its_solo_safe_ends_a_hold() {
     }
 }
 
-/// Finding H1: a scene action that mutes a held strip acts at once, on
-/// both engines.
+/// A scene action that mutes a held strip acts at once, on both engines.
 #[test]
 fn a_scene_actions_mute_on_a_held_strip_acts_at_once() {
     let now = Instant::now();
@@ -4756,8 +4777,8 @@ fn a_scene_actions_mute_on_a_held_strip_acts_at_once() {
     }
 }
 
-/// Finding H2: a structural edit during a ramped recall builds a plan that
-/// starts from the acting state: the held mute and the gliding fader.
+/// A structural edit during a ramped recall builds a plan that starts from
+/// the acting state: the held mute and the gliding fader.
 #[test]
 fn a_new_plan_during_a_ramp_keeps_the_holds_and_glides() {
     let now = Instant::now();
@@ -4783,8 +4804,8 @@ fn a_new_plan_during_a_ramp_keeps_the_holds_and_glides() {
     assert_eq!(plan.installed_value(&fader), Some(ParamValue::Number(-5.0)));
 }
 
-/// Finding H2: an engine that starts to follow halfway through a ramped
-/// recall plays the held mute and the gliding fader at once.
+/// An engine that starts to follow halfway through a ramped recall plays
+/// the held mute and the gliding fader at once.
 #[test]
 fn a_follower_that_subscribes_during_a_ramp_plays_the_holds_at_once() {
     let now = Instant::now();
@@ -4809,14 +4830,14 @@ fn a_follower_that_subscribes_during_a_ramp_plays_the_holds_at_once() {
     control.follow(Change::Show(snapshot), Some((recall, at)), at, &mut vec![]);
     let mute = groups::gain_param(strip, false);
     let fader = groups::gain_param(strip, true);
-    // Finding E2: the plan installs with them, from its first block.
+    // The plan installs with them, from its first block.
     let plan = control.plans.back().unwrap();
     assert_eq!(plan.installed_value(&mute), Some(ParamValue::Switch(false)));
     assert_eq!(plan.installed_value(&fader), Some(ParamValue::Number(-5.0)));
 }
 
-/// Finding H3: a Save as during a ramped recall commits a whole show; it
-/// names the recall state, so the engine that follows keeps the end.
+/// A Save as during a ramped recall commits a whole show; it names the
+/// recall state, so the engine that follows keeps the end.
 #[test]
 fn a_save_as_during_a_ramp_keeps_the_followers_recall() {
     let test = crate::store::test_support::TestStore::new();
@@ -4842,9 +4863,9 @@ fn a_save_as_during_a_ramp_keeps_the_followers_recall() {
     assert_eq!(switch(control, mute), ParamValue::Switch(false), "the end");
 }
 
-/// Finding H3: two recall ends due in one tick commit one at a time, and
-/// the delta of the first names the second as still to come: an engine
-/// that takes over between them applies the second.
+/// Two recall ends due in one tick commit one at a time, and the delta of
+/// the first names the second as still to come: an engine that takes over
+/// between them applies the second.
 #[test]
 fn two_ends_in_one_tick_each_name_what_is_still_to_come() {
     let now = Instant::now();
@@ -4902,9 +4923,9 @@ fn ramp_length(ramp: Ramp) -> Duration {
     Duration::from_millis(u64::from(ramp.ms()))
 }
 
-/// Finding H4: the recall state goes by reference, so the delta of a full
-/// recall of a 128-channel, 48-bus show fits a message whose limit is just
-/// its own size, and an engine that follows gets it all.
+/// The recall state goes by reference, so the delta of a full recall of a
+/// 128-channel, 48-bus show fits a message whose limit is just its own
+/// size, and an engine that follows gets it all.
 #[test]
 fn a_full_recall_at_the_message_limit_still_syncs_a_follower() {
     let now = Instant::now();
@@ -4967,10 +4988,10 @@ fn a_full_recall_at_the_message_limit_still_syncs_a_follower() {
     );
 }
 
-/// Finding P2: "all channels to B" is one request that the engine decides
-/// when it commits. During a virtual soundcheck it changes nothing and
-/// says why; after Return to live it switches the channels with a B patch
-/// that do not stay live.
+/// "all channels to B" is one request that the engine decides when it
+/// commits. During a virtual soundcheck it changes nothing and says why;
+/// after Return to live it switches the channels with a B patch that do not
+/// stay live.
 #[test]
 fn all_sources_is_decided_by_the_engine() {
     use SourceSide::{A, B};
@@ -4996,9 +5017,9 @@ fn all_sources_is_decided_by_the_engine() {
     );
 }
 
-/// Finding E1: a load during a ramped recall installs the loaded show's
-/// own values, also for a strip ID that both shows have: no hold or glide
-/// of the show before reaches the new plan.
+/// A load during a ramped recall installs the loaded show's own values,
+/// also for a strip ID that both shows have: no hold or glide of the show
+/// before reaches the new plan.
 #[test]
 fn a_load_during_a_ramp_installs_the_loaded_values() {
     let now = Instant::now();
@@ -5020,8 +5041,8 @@ fn a_load_during_a_ramp_installs_the_loaded_values() {
     assert!(!held(control, strip, at));
 }
 
-/// Finding E2: a followed change that the follower refuses leaves its
-/// recall state and the values that wait for its plan as they were.
+/// A followed change that the follower refuses leaves its recall state and
+/// the values that wait for its plan as they were.
 #[test]
 fn a_refused_followed_change_keeps_the_followers_recall() {
     let now = Instant::now();
@@ -5045,9 +5066,9 @@ fn a_refused_followed_change_keeps_the_followers_recall() {
     assert!(held(follower, strip, at));
 }
 
-/// Finding E3: a second recall ends the holds of the first on the leader;
-/// the follower, which takes the new state, sends the strip's acting mute
-/// too, so no hold stays there.
+/// A second recall ends the holds of the first on the leader; the follower,
+/// which takes the new state, sends the strip's acting mute too, so no hold
+/// stays there.
 #[test]
 fn a_second_recall_leaves_no_stale_hold_on_the_follower() {
     let now = Instant::now();
@@ -5082,9 +5103,9 @@ fn a_second_recall_leaves_no_stale_hold_on_the_follower() {
     }
 }
 
-/// Finding E4: a cut scene stored with a microphone open and the action
-/// "mute it" commits its action in the recall's own change: no delta ever
-/// opens the microphone, also on a second recall.
+/// A cut scene stored with a microphone open and the action "mute it"
+/// commits its action in the recall's own change: no delta ever opens the
+/// microphone, also on a second recall.
 #[test]
 fn a_scene_action_commits_with_its_recall() {
     let now = Instant::now();
@@ -5123,9 +5144,8 @@ fn a_scene_action_commits_with_its_recall() {
     assert_eq!(switch(control, mute), ParamValue::Switch(true));
 }
 
-/// Finding G1: the operator's hand wins over a glide. A fader pulled to Off
-/// during a membership glide is at Off in the plan at once, on both
-/// engines.
+/// The operator's hand wins over a glide. A fader pulled to Off during a
+/// membership glide is at Off in the plan at once, on both engines.
 #[test]
 fn a_fader_set_during_a_glide_ends_the_glide() {
     let now = Instant::now();
@@ -5147,8 +5167,8 @@ fn a_fader_set_during_a_glide_ends_the_glide() {
     }
 }
 
-/// Finding G1: a cut recall during a glide cuts: the strip's fader goes to
-/// its new acting value at once.
+/// A cut recall during a glide cuts: the strip's fader goes to its new
+/// acting value at once.
 #[test]
 fn a_cut_recall_during_a_glide_cuts() {
     let now = Instant::now();
@@ -5177,10 +5197,10 @@ fn a_cut_recall_during_a_glide_cuts() {
     }
 }
 
-/// Finding G2: a second recall keeps a strip held open with the same mute
-/// but another owner (it moves from one mute group that turns off to
-/// another). The follower takes the new hold's basis from the show after
-/// that commit, so it keeps the hold as the leader does.
+/// A second recall keeps a strip held open with the same mute but another
+/// owner (it moves from one mute group that turns off to another). The
+/// follower takes the new hold's basis from the show after that commit, so
+/// it keeps the hold as the leader does.
 #[test]
 fn a_follower_keeps_a_hold_that_a_second_recall_owns_again() {
     use lambda_model::{MuteGroup, MuteGroupId};
@@ -5236,9 +5256,9 @@ fn a_follower_keeps_a_hold_that_a_second_recall_owns_again() {
     }
 }
 
-/// Finding G3: a scene's action gets what a client's set gets: its mute of
-/// a ganged channel mutes the mate, and its solo in "One solo" mode clears
-/// the other solo.
+/// A scene's action gets what a client's set gets: its mute of a ganged
+/// channel mutes the mate, and its solo in "One solo" mode clears the other
+/// solo.
 #[test]
 fn a_scene_action_fans_out_as_a_clients_set() {
     let now = Instant::now();
@@ -5292,8 +5312,8 @@ fn a_scene_action_fans_out_as_a_clients_set() {
     assert_eq!(mate_solo, lambda_model::Solo::Off, "one solo");
 }
 
-/// Finding G4: an action whose value equals a value that the ramped scene
-/// changes at its end applies at the start: the action takes the target.
+/// An action whose value equals a value that the ramped scene changes at
+/// its end applies at the start: the action takes the target.
 #[test]
 fn an_action_that_matches_a_delayed_scene_value_applies_at_the_start() {
     let now = Instant::now();
@@ -5323,8 +5343,8 @@ fn an_action_that_matches_a_delayed_scene_value_applies_at_the_start() {
     assert!(control.recall_ends.is_empty(), "nothing waits");
 }
 
-/// Finding G5: Undo leaves an action's effect, also when the scene stores
-/// the action's target too.
+/// Undo leaves an action's effect, also when the scene stores the action's
+/// target too.
 #[test]
 fn undo_leaves_an_actions_effect() {
     let now = Instant::now();
@@ -5363,9 +5383,9 @@ fn undo_leaves_an_actions_effect() {
     assert_eq!(switch(control, mute), on, "and leaves the action");
 }
 
-/// Finding S3: Start names the channels that its panel showed. When
-/// another client gave a channel a B patch since, the engine's list
-/// differs: Start is refused and nothing changes.
+/// Start names the channels that its panel showed. When another client gave
+/// a channel a B patch since, the engine's list differs: Start is refused
+/// and nothing changes.
 #[test]
 fn a_soundcheck_start_refuses_a_list_that_changed() {
     let (show, ids) = soundcheck_show();
@@ -5450,10 +5470,10 @@ fn ganged_action(values: &[(usize, ChannelParam, ParamValue)], ramp: Ramp) -> (S
     (show, id)
 }
 
-/// Finding A2: an action governs its gang mates too, whatever their
-/// values: (a) a ramped scene that opens the muted mate at its end leaves
-/// it muted; (b) with Vox muted already, the open mate mutes at the start;
-/// (c) Undo of a cut leaves the action's effect on both.
+/// An action governs its gang mates too, whatever their values: (a) a
+/// ramped scene that opens the muted mate at its end leaves it muted; (b)
+/// with Vox muted already, the open mate mutes at the start; (c) Undo of a
+/// cut leaves the action's effect on both.
 #[test]
 fn an_action_governs_its_gang_mates() {
     use ChannelParam::Mute;
@@ -5488,8 +5508,8 @@ fn an_action_governs_its_gang_mates() {
     assert_eq!((mute(&c.control, 0), mute(&c.control, 1)), (on, on), "(c)");
 }
 
-/// Finding A1: an action on one channel's source governs that source
-/// only: the scene's stored source of another channel still recalls.
+/// An action on one channel's source governs that source only: the scene's
+/// stored source of another channel still recalls.
 #[test]
 fn a_source_action_leaves_the_other_stored_sources() {
     let now = Instant::now();
@@ -5518,9 +5538,9 @@ fn a_source_action_leaves_the_other_stored_sources() {
     }
 }
 
-/// Finding A3: a cut during a membership glide ends the glide also when
-/// the cut's stored fader and membership hold already (it sets nothing):
-/// the plan's fader is at the acting value at once.
+/// A cut during a membership glide ends the glide also when the cut's
+/// stored fader and membership hold already (it sets nothing): the plan's
+/// fader is at the acting value at once.
 #[test]
 fn a_cut_that_sets_nothing_still_ends_the_glide() {
     let now = Instant::now();
@@ -5559,9 +5579,9 @@ fn a_cut_that_sets_nothing_still_ends_the_glide() {
     assert_eq!(waiting(control, fader), Some(ParamValue::Number(-10.0)));
 }
 
-/// Finding E1 (pass 7b): an action governs what an earlier recall left in
-/// flight for its targets: a ten-second recall's pending unmute of a gang
-/// mate does not fire after a scene whose action mutes the gang.
+/// An action governs what an earlier recall left in flight for its targets:
+/// a ten-second recall's pending unmute of a gang mate does not fire after
+/// a scene whose action mutes the gang.
 #[test]
 fn an_action_ends_an_earlier_recalls_pending_end_of_a_gang_mate() {
     use ChannelParam::Mute;
@@ -5593,8 +5613,8 @@ fn an_action_ends_an_earlier_recalls_pending_end_of_a_gang_mate() {
     );
 }
 
-/// Finding E2 (pass 7b): a solo action governs its own solo, and the other
-/// solos of its cue bus only in "One solo" mode: not the other cue bus.
+/// A solo action governs its own solo, and the other solos of its cue bus
+/// only in "One solo" mode: not the other cue bus.
 #[test]
 fn a_solo_action_governs_only_its_cue_bus_in_one_solo_mode() {
     let mut show = show_with_channel(channel("Vox"));
@@ -5630,10 +5650,10 @@ fn a_solo_action_governs_only_its_cue_bus_in_one_solo_mode() {
     );
 }
 
-/// Finding F1 (pass 7c): the soundcheck's drop of a waiting source switch
-/// writes the recall fault by the one rule: after the host published an
-/// earlier fault, the drop starts a new one, and a send failure of the same
-/// pass joins it instead of replacing it.
+/// The soundcheck's drop of a waiting source switch writes the recall fault
+/// by the one rule: after the host published an earlier fault, the drop
+/// starts a new one, and a send failure of the same pass joins it instead
+/// of replacing it.
 #[test]
 fn a_dropped_source_switch_and_an_unsent_message_share_one_notice() {
     use SourceSide::{A, B};
@@ -5663,9 +5683,8 @@ fn a_dropped_source_switch_and_an_unsent_message_share_one_notice() {
     assert_eq!((targets, fault.unsent.len()), (vec![talk], 1));
 }
 
-/// Finding F2 (pass 7c): a joined recall fault names the scene of its
-/// sets: the newer scene's sets replace those of another scene, and the
-/// unsent words of both stay.
+/// A joined recall fault names the scene of its sets: the newer scene's
+/// sets replace those of another scene, and the unsent words of both stay.
 #[test]
 fn a_joined_recall_fault_names_the_scene_of_its_sets() {
     let mut engine = engine(show_with_channel(channel("Vox")), 8);
@@ -5685,9 +5704,9 @@ fn a_joined_recall_fault_names_the_scene_of_its_sets() {
     assert_eq!(joined.unsent.len(), 2);
 }
 
-/// Finding S1 (round 7): Start names the B source of each channel that its
-/// panel showed. When another client moves Kick's B patch to another input
-/// under the open panel, the channels are the same but Start is refused.
+/// Start names the B source of each channel that its panel showed. When
+/// another client moves Kick's B patch to another input under the open
+/// panel, the channels are the same but Start is refused.
 #[test]
 fn a_soundcheck_start_refuses_a_moved_b_source() {
     let (show, ids) = soundcheck_show();
@@ -5716,9 +5735,9 @@ fn a_soundcheck_start_refuses_a_moved_b_source() {
     assert!(!control.show().soundcheck.is_on());
 }
 
-/// Finding D4 (pass 8): Start names how many inputs each B source takes.
-/// When another client makes Kick stereo under the open panel, its first
-/// B input is the same but it takes two: Start is refused.
+/// Start names how many inputs each B source takes. When another client
+/// makes Kick stereo under the open panel, its first B input is the same
+/// but it takes two: Start is refused.
 #[test]
 fn a_soundcheck_start_refuses_a_channel_made_stereo() {
     let (mut show, ids) = soundcheck_show();
@@ -5752,9 +5771,9 @@ fn a_soundcheck_start_refuses_a_channel_made_stereo() {
     assert!(!control.show().soundcheck.is_on());
 }
 
-/// Finding K1: no recall changes a recall-safe control, and nor does a
-/// scene action: "Mute Vox" mutes Vox, but its gang fan-out leaves the
-/// mate, which is safe for Fader/Mute, as it was.
+/// No recall changes a recall-safe control, and nor does a scene action:
+/// "Mute Vox" mutes Vox, but its gang fan-out leaves the mate, which is
+/// safe for Fader/Mute, as it was.
 #[test]
 fn a_scene_action_leaves_a_recall_safe_control() {
     let now = Instant::now();
@@ -5772,8 +5791,8 @@ fn a_scene_action_leaves_a_recall_safe_control() {
     assert_eq!(switch(control, mutes[1]), ParamValue::Switch(false), "safe");
 }
 
-/// Finding K2: a recall clears only a recall fault that the host has
-/// shown: an unsent message of the scene before stays for the operator.
+/// A recall clears only a recall fault that the host has shown: an unsent
+/// message of the scene before stays for the operator.
 #[test]
 fn a_recall_keeps_an_unpublished_recall_fault() {
     let now = Instant::now();
@@ -5787,9 +5806,9 @@ fn a_recall_keeps_an_unpublished_recall_fault() {
     assert_eq!(fault.unsent.len(), 1);
 }
 
-/// Finding K3: what a scene's action sets is the scene's. With solo in
-/// place armed, a client solos Vox, then a scene's action solos Vox too:
-/// when the client goes, Vox stays soloed.
+/// What a scene's action sets is the scene's. With solo in place armed, a
+/// client solos Vox, then a scene's action solos Vox too: when the client
+/// goes, Vox stays soloed.
 #[test]
 fn a_solo_that_a_scene_action_set_outlives_the_client() {
     let now = Instant::now();
@@ -5823,8 +5842,8 @@ fn a_solo_that_a_scene_action_set_outlives_the_client() {
     assert_eq!(control.show().solo(CueId::A, vox), lambda_model::Solo::Pfl);
 }
 
-/// Finding K4 (a): an operator's DCA membership edit of a gliding strip
-/// ends its glide: the fader goes to its new acting value at once.
+/// An operator's DCA membership edit of a gliding strip ends its glide: the
+/// fader goes to its new acting value at once.
 #[test]
 fn a_membership_edit_ends_a_glide() {
     let now = Instant::now();
@@ -5851,10 +5870,10 @@ fn a_membership_edit_ends_a_glide() {
     assert_eq!(waiting(control, fader), Some(ParamValue::Number(-30.0)));
 }
 
-/// Finding K4 (b): a glide belongs to the recall that started it. A second,
-/// shorter ramped recall that sets the gliding strip's fader starts the
-/// glide again from where it is, so at the end of the second ramp the
-/// fader is at its acting value, not still blending.
+/// A glide belongs to the recall that started it. A second, shorter ramped
+/// recall that sets the gliding strip's fader starts the glide again from
+/// where it is, so at the end of the second ramp the fader is at its acting
+/// value, not still blending.
 #[test]
 fn a_later_recall_of_a_gliding_strips_level_ends_with_its_own_ramp() {
     let now = Instant::now();
@@ -5884,8 +5903,8 @@ fn a_later_recall_of_a_gliding_strips_level_ends_with_its_own_ramp() {
     assert_eq!(waiting(control, fader), Some(ParamValue::Number(-16.0)));
 }
 
-/// Finding D1 (pass 8): removing a DCA ends the glides of its members
-/// only: removing an empty DCA leaves a running glide.
+/// Removing a DCA ends the glides of its members only: removing an empty
+/// DCA leaves a running glide.
 #[test]
 fn removing_an_empty_dca_keeps_a_glide() {
     let now = Instant::now();
@@ -5908,9 +5927,9 @@ fn removing_an_empty_dca_keeps_a_glide() {
     assert!(control.glides.faders().any(|gliding| gliding == strip));
 }
 
-/// Finding D2 (pass 8): a later ramped recall that stores a gliding
-/// strip's fader at the value it has (so it sets nothing for it) still
-/// starts the glide again over its own ramp.
+/// A later ramped recall that stores a gliding strip's fader at the value
+/// it has (so it sets nothing for it) still starts the glide again over its
+/// own ramp.
 #[test]
 fn a_later_recall_that_stores_the_same_level_restarts_the_glide() {
     let now = Instant::now();
@@ -5941,9 +5960,8 @@ fn a_later_recall_that_stores_the_same_level_restarts_the_glide() {
     assert_eq!(waiting(control, fader), Some(ParamValue::Number(-10.0)));
 }
 
-/// Finding E2 (round 8): an action on a recall-safe control does nothing,
-/// with its gang fan-out: the scene's own stored value of the mate still
-/// recalls.
+/// An action on a recall-safe control does nothing, with its gang fan-out:
+/// the scene's own stored value of the mate still recalls.
 #[test]
 fn an_action_on_a_safe_control_leaves_its_gang_mate_to_the_scene() {
     use ChannelParam::Mute;

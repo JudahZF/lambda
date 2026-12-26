@@ -49,7 +49,6 @@ pub(super) enum Event {
     Answered {
         /// Who asked.
         to: Asker,
-        /// The answer.
         response: Response,
         /// The job changed the folder (a delete, a rename, the last part
         /// of an upload) or failed so: the answer is also the notice.
@@ -63,16 +62,8 @@ pub(super) enum Event {
 
 /// The free bytes on the disk of `path`, if the system says.
 pub(super) fn free_bytes(path: &Path) -> Option<u64> {
-    #[cfg(unix)]
-    {
-        let stat = rustix::fs::statvfs(path).ok()?;
-        Some(stat.f_bavail.saturating_mul(stat.f_frsize))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        None
-    }
+    let stat = rustix::fs::statvfs(path).ok()?;
+    Some(stat.f_bavail.saturating_mul(stat.f_frsize))
 }
 
 /// Moves `from` to `to`, never over a file that is there.
@@ -375,8 +366,10 @@ pub(super) enum Job {
     /// Remove the part file of an upload that ended without its end: one
     /// that failed, expired or started again.
     Drop(PathBuf),
-    /// Delete `path`.
-    Delete { to: Asker, path: PathBuf },
+    Delete {
+        to: Asker,
+        path: PathBuf,
+    },
     /// Move `from` to `into`, never over a file.
     Rename {
         to: Asker,

@@ -58,7 +58,7 @@ impl Phaser {
 }
 
 impl Kernel for Phaser {
-    const PARAMS: &'static [ParamDesc] = lambda_catalogue::fx::modulation::phaser::PHASER_PARAMS;
+    const PARAMS: &'static [ParamDesc] = crate::FxKind::Phaser.params();
 
     fn latency(_rate: SampleRate) -> u32 {
         0
@@ -186,12 +186,6 @@ impl Kernel for Phaser {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss,
-    reason = "tests use small frame and stage counts"
-)]
 mod tests {
     use super::super::testing::{awkward_input, make, noise, render, rms, same_bits, sine};
     use super::*;

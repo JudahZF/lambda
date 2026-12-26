@@ -150,7 +150,6 @@ impl Default for PreampValues {
 }
 
 impl PreampValues {
-    /// The values with `value` set.
     #[must_use]
     pub const fn with(mut self, value: PreampValue) -> Self {
         match value {
@@ -170,7 +169,6 @@ pub enum PreampValue {
     /// The gain in dB.
     #[n(0)]
     Gain(#[cbor(n(0), with = "crate::cbor::float")] f32),
-    /// The pad.
     #[n(1)]
     Pad(#[n(0)] bool),
     /// Phantom power.
@@ -292,10 +290,6 @@ impl RecallScope {
 
 impl Show {
     /// The preamp with `id`.
-    ///
-    /// # Errors
-    ///
-    /// [`ModelError::NotFound`].
     pub fn preamp(&self, id: PreampId) -> Result<&Preamp, ModelError> {
         self.preamps
             .iter()
@@ -349,7 +343,6 @@ impl Show {
         edits
     }
 
-    /// Sets one value of a preamp.
     pub(crate) fn set_preamp(
         &mut self,
         id: PreampId,
@@ -364,7 +357,6 @@ impl Show {
         Ok(())
     }
 
-    /// Sets the link of a preamp.
     pub(crate) fn set_preamp_link(
         &mut self,
         id: PreampId,

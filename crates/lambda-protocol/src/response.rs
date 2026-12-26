@@ -381,7 +381,6 @@ pub enum Response {
     /// has one entry per change, in order; for a read it is empty.
     #[n(15)]
     HostSettings {
-        /// The settings.
         #[n(0)]
         settings: Box<crate::HostSettings>,
         /// When each change takes effect.
@@ -392,7 +391,6 @@ pub enum Response {
     /// changed.
     #[n(16)]
     HostRefused(#[n(0)] String),
-    /// One page of a preset list.
     #[n(17)]
     PresetList(#[n(0)] crate::PresetPage),
     /// One preset, with its content: the export.

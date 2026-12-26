@@ -6,7 +6,6 @@
 //! child process with a JACK server name that does not exist, so no test
 //! touches the user's audio server.
 
-#[allow(dead_code, reason = "this test starts no private jackd")]
 mod support;
 
 use std::net::Ipv4Addr;
@@ -114,11 +113,11 @@ fn show_name<L: support::Link>(client: &mut TestClient<L>) -> String {
     subscribed.snapshot.unwrap().name
 }
 
-/// Architecture section 8.8 and plan section 08, end to end on the
-/// network link: the two engines pair with each other, the backup follows
-/// the main's edits, reports its state, refuses client edits with
-/// `NotInControl`, the main refuses a hand-over to a backup that is not
-/// ready, and the loss of the main is not a takeover.
+/// Architecture section 8.8, end to end on the network link: the two
+/// engines pair with each other, the backup follows the main's edits,
+/// reports its state, refuses client edits with `NotInControl`, the main
+/// refuses a hand-over to a backup that is not ready, and the loss of the
+/// main is not a takeover.
 #[test]
 fn a_backup_host_follows_its_main_over_the_network() {
     in_private_jack(

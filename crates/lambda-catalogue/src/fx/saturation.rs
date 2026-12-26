@@ -2,11 +2,9 @@
 
 use crate::{ParamDesc, Unit};
 
-/// The stage choices.
-pub const STAGES: &[&str] = &["Single Triode", "Dual Stage"];
+const STAGES: &[&str] = &["Single Triode", "Dual Stage"];
 
-/// The parameters of [`FxKind::ToneSaturation`](crate::FxKind::ToneSaturation).
-pub const TONE_SATURATION_PARAMS: &[ParamDesc] = &[
+pub(crate) const TONE_SATURATION_PARAMS: &[ParamDesc] = &[
     ParamDesc::linear(1, "drive_db", "Drive", Unit::Db, 0.0, 24.0, 0.0).in_group("Stage 1", 1),
     ParamDesc::linear(2, "bass_db", "Bass", Unit::Db, -12.0, 12.0, 0.0).in_group("Tone", 2),
     ParamDesc::linear(3, "treble_db", "Treble", Unit::Db, -12.0, 12.0, 0.0).in_group("Tone", 2),

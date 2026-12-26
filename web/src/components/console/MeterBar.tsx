@@ -15,13 +15,12 @@ export interface MeterBarProps {
   stripId: string;
   stereo?: boolean;
   showScale?: boolean;
-  showClipLatch?: boolean;
   showGr?: boolean;
   className?: string;
 }
 
 /**
- * 100% GPU-composited neutral console meter bar (zero layout thrash, zero React commits):
+ * Console meter bar, drawn from the meter bus outside React:
  * - Nominal fill: Instrument White (#F5F5F5) via `scaleY`
  * - Over -3 dBFS: Fault Crimson (#FB414A) via `scaleY`
  * - Peak hold lamp: Console Amber (#FE9A00) via `translate3d` (cached height via ResizeObserver)
@@ -31,7 +30,6 @@ export const MeterBar = React.memo(function MeterBar({
   stripId,
   stereo = false,
   showScale = false,
-  showClipLatch = true,
   showGr = false,
   className,
 }: MeterBarProps) {
@@ -97,38 +95,36 @@ export const MeterBar = React.memo(function MeterBar({
       resize.disconnect();
       unsubscribe();
     };
-  }, [stripId, stereo, showGr, showClipLatch]);
+  }, [stripId, stereo, showGr]);
 
   const faultBottomPct = meterDbToNorm(LAYOUT.METER_FAULT_DB) * 100;
 
   return (
     <div className={cn("flex flex-col items-center h-full min-h-0 select-none", className)}>
-      {showClipLatch && (
-        <div className="mb-1 w-full h-12 shrink-0">
-          <button
-            ref={clipRef}
-            type="button"
-            data-clipped="false"
-            onClick={(e) => {
+      <div className="mb-1 w-full h-12 shrink-0">
+        <button
+          ref={clipRef}
+          type="button"
+          data-clipped="false"
+          onClick={(e) => {
+            e.stopPropagation();
+            meterBus.clearClip(stripId);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
               e.stopPropagation();
-              meterBus.clearClip(stripId);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" || e.key === " ") {
-                e.stopPropagation();
-              }
-            }}
-            title="Clip latch (-0.1 dBFS). Click to clear."
-            className="group h-full w-full min-w-12 flex items-center justify-center gap-1 cursor-pointer bg-transparent border-0 p-0"
-            aria-label={`Clear clip latch for ${stripId}`}
-          >
-            <span className="block w-6 h-2 rounded-[2px] bg-segment-off group-data-[clipped=true]:bg-fault" />
-            {showGr && (
-              <span className="font-mono text-[10px] leading-none text-ink-dim">GR</span>
-            )}
-          </button>
-        </div>
-      )}
+            }
+          }}
+          title="Clip latch (-0.1 dBFS). Click to clear."
+          className="group h-full w-full min-w-12 flex items-center justify-center gap-1 cursor-pointer bg-transparent border-0 p-0"
+          aria-label={`Clear clip latch for ${stripId}`}
+        >
+          <span className="block w-6 h-2 rounded-[2px] bg-segment-off group-data-[clipped=true]:bg-fault" />
+          {showGr && (
+            <span className="font-mono text-[10px] leading-none text-ink-dim">GR</span>
+          )}
+        </button>
+      </div>
 
       <div ref={trackWrapRef} className="flex-1 min-h-0 flex items-stretch gap-[2px]">
         <div

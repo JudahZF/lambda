@@ -76,10 +76,8 @@ pub enum RefClock {
     /// IEEE 1588-2008 PTP.
     #[n(0)]
     Ptp {
-        /// The grandmaster.
         #[n(0)]
         grandmaster: ClockIdentity,
-        /// The domain.
         #[n(1)]
         domain: PtpDomain,
     },

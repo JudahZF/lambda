@@ -48,9 +48,6 @@ pub struct DesktopConnector {
 
 impl DesktopConnector {
     /// Reads saved addresses before the GUI starts.
-    ///
-    /// # Errors
-    /// A directory or saved address record cannot be read.
     pub fn new(hub: Hub, directory: PathBuf) -> io::Result<Self> {
         fs::create_dir_all(&directory)?;
         let mut saved = Vec::new();

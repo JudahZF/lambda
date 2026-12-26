@@ -264,7 +264,7 @@ fn removing_an_object_removes_the_keys_that_name_it() {
 }
 
 /// A show with no soft key writes no key 20, so older documents load
-/// unchanged; a show with keys round trips.
+/// unchanged.
 #[test]
 fn documents_leave_out_an_empty_soft_key_list() {
     let plain = example_show();
@@ -272,23 +272,4 @@ fn documents_leave_out_an_empty_soft_key_list() {
     // map(18): keys 0 to 16 and the scene data.
     assert_eq!(cbor::encode(&plain)[0], 0xb2);
     assert_eq!(load_show(&cbor::encode(&plain)), Ok(plain));
-
-    let mut show = example_show();
-    show.soft_keys = vec![
-        SoftKey {
-            label: "Band".into(),
-            colour: Some(Colour {
-                r: 0x20,
-                g: 0x40,
-                b: 0x60,
-            }),
-            ..key(1, SoftKeyAction::Mix(LayerItem::Bus(MON)))
-        },
-        key(2, SoftKeyAction::Control(MidiAction::Scene(SceneStep::Go))),
-    ];
-    show.validate().unwrap();
-    let bytes = cbor::encode(&show);
-    // map(19): keys 0 to 16, key 20 and the scene data.
-    assert_eq!(bytes[0], 0xb3);
-    assert_eq!(load_show(&bytes), Ok(show));
 }

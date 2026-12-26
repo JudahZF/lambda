@@ -126,11 +126,11 @@ impl FxCells {
         }
     }
 
-    fn new(fx: MeteredFx) -> Self {
+    fn new(fx: MeteredFx, channels: usize) -> Self {
         let meters = if fx.kernel { fx.kind.meters() } else { &[] };
         Self {
             id: fx.id,
-            channels: fx.channels.clamp(1, MAX_BUS_CHANNELS),
+            channels,
             meters,
             reduction: AtomicU32::new(0),
             reports_reduction: fx.kind.reports_gain_reduction(),
@@ -156,11 +156,7 @@ impl FxCells {
 pub struct MeteredFx {
     /// The instance.
     pub id: FxId,
-    /// Its kind.
     pub kind: FxKind,
-    /// The channel count of its strip: its input and output meters have
-    /// one peak per channel.
-    pub channels: usize,
     /// True if a kernel runs it, so it has kernel meter values.
     pub kernel: bool,
 }
@@ -192,12 +188,17 @@ impl Meters {
     ) -> Self {
         let strips: Box<[StripCells]> = strips
             .into_iter()
-            .map(|(strip, channels, fx, automix)| StripCells {
-                strip,
-                channels: channels.clamp(1, MAX_BUS_CHANNELS),
-                taps: Default::default(),
-                fx: fx.into_iter().map(FxCells::new).collect(),
-                automix: automix.then(|| (AtomicU32::new(0), AtomicBool::new(false))),
+            .map(|(strip, channels, fx, automix)| {
+                let channels = channels.clamp(1, MAX_BUS_CHANNELS);
+                StripCells {
+                    strip,
+                    channels,
+                    taps: Default::default(),
+                    fx: (fx.into_iter())
+                        .map(|fx| FxCells::new(fx, channels))
+                        .collect(),
+                    automix: automix.then(|| (AtomicU32::new(0), AtomicBool::new(false))),
+                }
             })
             .collect();
         let index = strips
@@ -293,22 +294,13 @@ impl Meters {
         }
     }
 
-    /// Reads and resets every strip, including strips without subscribers.
-    /// Control thread; allocates. Filter the returned frame per client.
+    /// Reads and resets the cells of every strip, also of one without
+    /// subscribers, as protocol meters (dBFS peaks). The gain reduction lists
+    /// only the FX instances whose kind reports it, so not a plug-in. Control
+    /// thread only, so that no peak is lost; allocates. Filter the returned
+    /// frame per client.
     pub fn read_all(&self) -> Vec<StripMeters> {
-        let strips: Vec<_> = self.strips.iter().map(|cells| cells.strip).collect();
-        self.read(&strips)
-    }
-
-    /// Reads and resets the cells of `strips`, in that order, as protocol
-    /// meters (dBFS peaks). Skips a strip that the plan does not meter. The
-    /// gain reduction lists only the FX instances whose kind reports it, so
-    /// not a plug-in. Control thread only, so that no peak is lost;
-    /// allocates.
-    pub fn read(&self, strips: &[StripRef]) -> Vec<StripMeters> {
-        strips
-            .iter()
-            .filter_map(|strip| self.strips.get(self.index(*strip)?))
+        (self.strips.iter())
             .map(|cells| {
                 let sides = cells.channels;
                 let tap = |tap: MeterTap| -> Vec<f32> {
@@ -432,7 +424,7 @@ mod tests {
             .map(|k| 1.0 / f32::from(u8::try_from(k).unwrap()))
             .collect();
         meters.peak(index, MeterTap::PreFader, wide(&peaks));
-        let read = meters.read(&[strip]);
+        let read = meters.read_all();
         assert_eq!(read[0].pre_fader.len(), 12);
         assert_eq!(read[0].pre_fader[11], gain_to_db(peaks[11]));
     }
@@ -454,12 +446,7 @@ mod tests {
                 strip,
                 1,
                 (inserts.iter())
-                    .map(|&(id, kind, kernel)| MeteredFx {
-                        id,
-                        kind,
-                        channels: 1,
-                        kernel,
-                    })
+                    .map(|&(id, kind, kernel)| MeteredFx { id, kind, kernel })
                     .collect(),
                 false,
             )],
@@ -471,12 +458,12 @@ mod tests {
         meters.peak(index, MeterTap::PostFader, wide(&[0.125, f32::NAN]));
         meters.fx(index, 1).expect("the FX").reduction(6.0);
 
-        let first = meters.read(&[strip]);
+        let first = meters.read_all();
         assert_eq!(first[0].post_fader, [gain_to_db(0.5)]);
         assert_eq!(first[0].input, [f32::NEG_INFINITY]);
         assert_eq!(first[0].reduction, [FxReduction { fx, db: 6.0 }]);
 
-        let second = meters.read(&[strip]);
+        let second = meters.read_all();
         assert_eq!(second[0].post_fader, [f32::NEG_INFINITY]);
         assert_eq!(second[0].reduction, [FxReduction { fx, db: 0.0 }]);
     }
@@ -500,7 +487,6 @@ mod tests {
                 vec![MeteredFx {
                     id: gate,
                     kind: FxKind::Gate,
-                    channels: 1,
                     kernel: true,
                 }],
                 false,

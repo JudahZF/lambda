@@ -4,7 +4,7 @@
 //! stereo channels with the template inserts (HPF, gate, 4-band EQ,
 //! compressor), 8 aux buses, 2 groups into main, a reverb return and a
 //! delay return into main, a matrix fed by main, and the cue bus with two
-//! soloed strips. The test proves two things:
+//! soloed strips. The tests prove three things:
 //!
 //! - The output is bit-identical with 1, 2 and 8 workers (architecture
 //!   section 5).
@@ -37,7 +37,6 @@ use lambda_model::{
 use lambda_protocol::{EngineMessage, MeterTap, Request, SpectrumTap, Subscribe};
 
 /// The hash of the reference render, per `(target_os, target_arch)`.
-/// (Refresh the `macos`/`aarch64` hash on Apple Silicon after DSP spec updates.)
 const GOLDEN: &[(&str, &str, u64)] = &[("linux", "x86_64", 0x2bc0_b683_87c7_5432)];
 
 const MONO_CHANNELS: u16 = 32;

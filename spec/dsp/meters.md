@@ -4,8 +4,8 @@ Status: **draft, PC only**, 14 November 2026. Code:
 `crates/lambda-dsp/src/loudness.rs` (`Loudness`, `KWeighting`),
 `crates/lambda-dsp/src/true_peak.rs` (`TruePeak`, the annex 2 table) and
 `crates/lambda-dsp/src/correlation.rs` (`Correlation`). The engine side is
-in `docs/architecture.md` section 5.2, "Metered taps". The Qubit role does
-not offer these meters; its capabilities leave out key 20.
+in `docs/architecture.md` section 5.2, "Metered taps". An engine
+that does not offer these meters leaves out key 20 of its capabilities.
 
 ## Purpose
 
@@ -64,8 +64,7 @@ y[n] = b0 x[n] + b1 x[n-1] + b2 x[n-2] - a1 y[n-1] - a2 y[n-2]
 The numerator `[1, -2, 1]` of the table gives the high pass a pass-band
 gain of its `a0`: +0.0433 dB at 48 kHz, but +0.0217 dB at 96 kHz. The
 factor `g` keeps the gain of the 48 kHz table at every rate, so a 96 kHz
-meter reads programme as a 48 kHz meter does. (Before 14 November 2026 the
-96 kHz meter used `b = [1, -2, 1]` and read 0.022 LU low.)
+meter reads programme as a 48 kHz meter does.
 
 The prototype values are those that reproduce the 48 kHz table of
 BS.1770-4 (as in the open-source libebur128). At 48 kHz they give the
@@ -136,11 +135,10 @@ BS.1770-4 on an input whose every gating block moved by at most 0.001 LU
 (half a bin). **Error bound:** where no gating block lies within 0.001 LU
 of `G_r`, `I` is within 0.001 LU of block-by-block gating on the exact
 blocks. A block within 0.001 LU of the gate can fall on the other side of
-it, as the rounding of any implementation can; a whole bin can no longer
-fall on the wrong side (the bins of the earlier 0.1 LU histogram took or
-dropped every block of the bin from its mean, and a case with half the
-blocks at -50.09 and half at -50.01 LUFS read -20.5 LUFS in place of
--37.3). The `lambda-dsp` tests compare the histogram with a plain list of
+it, as the rounding of any implementation can. Wide bins fail here: with
+0.1 LU bins a case with half the blocks at -50.09 and half at -50.01 LUFS
+reads -20.5 LUFS in place of -37.3, because a whole bin falls on the wrong
+side of the gate. The `lambda-dsp` tests compare the histogram with a plain list of
 blocks on that case and on random level sequences.
 
 A gating block at or above +61.072 LUFS is over range: `I` (and LRA, for
@@ -287,7 +285,7 @@ The tests in the three files check, with generated signals:
 | K-weighting away from 1 kHz | Sine at 100 Hz, 1 kHz and 10 kHz through the filter, both rates | The prototype's gain at the warped frequency (the table at 48 kHz) within 0.002 dB |
 | Gating | Gating blocks: 49.5 % at -50.09, 49.5 % at -50.01, 1 % at -20.50 LUFS; 40 random level sequences | I within 0.001 LU of block-by-block gating; I and LRA equal to block-by-block gating on the bin centres within 1e-9, and within 0.001 (I) and 0.002 LU (LRA) of the exact blocks when no block is within 0.001 LU of a gate |
 | Loud and over range | 20 s at +45 dBFS, then 20 s at +35 dBFS; then 1 s at +70 dBFS | LRA 10 ±0.1 LU; then I and LRA `+inf` |
-| Reset and start | 10.05 s at -10 dBFS, reset, 450 ms at -40 dBFS; 2.05 s at -10 dBFS stopped, start, 1 s at -40 dBFS | I within 0.1 LU of -40 (before the fix: -11.25 after the reset) |
+| Reset and start | 10.05 s at -10 dBFS, reset, 450 ms at -40 dBFS; 2.05 s at -10 dBFS stopped, start, 1 s at -40 dBFS | I within 0.1 LU of -40 |
 | True peak | Sine at fs/4, 45° of phase, both rates | 3.01 ±0.2 dB over the sample peak |
 | True peak at 96 kHz | Sine of peak 0.5 at fs/4 and 45°, and at 20 kHz over 64 phases, after 200 samples | 0.045 ±0.005 dB over the peak; 20 kHz at worst 0.12 dB under, and 96 kHz no worse than 48 kHz |
 | True-peak reset | 0.1 for 50 samples, a read, a 0.9 impulse 100 or 1 samples before a reset, then silence | Held maximum `-inf`; below -12 dBTP |
@@ -306,5 +304,4 @@ peak: phases 1 and 2, 1/8 of a sample from the crest, have a gain of about
 +0.21 dB at fs/4); from the first sample, with the start edge, it reads
 3.09 dB over the sample peak at 48 kHz. A 20 kHz sine reads at worst
 0.108 dB under its peak at 48 kHz and 0.019 dB under at 96 kHz, over 64
-phases. (An earlier text gave 2.84 dB for the fs/4 sine; that was the
-geometry of the points alone, not a measurement.)
+phases.

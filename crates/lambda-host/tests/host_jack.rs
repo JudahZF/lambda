@@ -202,44 +202,6 @@ fn jack_clock_passes_audio_at_the_declared_latency() {
     );
 }
 
-/// A lost JACK server fails the stream. The host keeps the engine without a
-/// clock, opens a new server with the same name when it appears, and greets
-/// the client again with a new run ID.
-#[test]
-#[ignore = "requires jackd; starts a private dummy server, never the user's server"]
-fn host_restarts_when_the_jack_server_returns() {
-    in_private_jack(
-        "host_restarts_when_the_jack_server_returns",
-        "restart",
-        |server| {
-            let (jack, _) = Jackd::start(server, SampleRate::Hz96000);
-            let data = DataRoot::new();
-            let host = Host::start(data.config(Calibration::Never)).unwrap();
-            wait_for_clock(&host);
-            let (mut client, first) = TestClient::hello(host.attach());
-
-            drop(jack);
-            wait_for("the host to lose the clock", || {
-                let status = host.status();
-                matches!(status.clock, ClockStatus::Waiting { .. }).then_some(())
-            });
-
-            let (_jack, _) = Jackd::start(server, SampleRate::Hz96000);
-            let status = wait_for("the host to restart on the new server", || {
-                let status = host.status();
-                let blocks = status.counters.blocks;
-                (running_clock(&host).is_some() && status.run != first && blocks > 0)
-                    .then_some(status)
-            });
-            client.expect(|message| match message {
-                EngineMessage::Hello(hello) if hello.run == status.run => Some(()),
-                _ => None,
-            });
-            host.shutdown();
-        },
-    );
-}
-
 /// A show rate change commits and restarts the engine. On a server at the
 /// old rate, the engine waits without a clock and names the rate mismatch,
 /// with no restart loop. A server at the new rate then runs it, and the

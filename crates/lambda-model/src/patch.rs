@@ -47,7 +47,6 @@ pub struct InputPatch {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
 #[cbor(flat)]
 pub enum OutputSource {
-    /// A bus.
     #[n(0)]
     Bus(#[n(0)] BusId),
     /// A cue bus (stereo). Cue A is `[1]` in the document, as before Cue B.
@@ -57,7 +56,6 @@ pub enum OutputSource {
     /// panned.
     #[n(2)]
     Direct {
-        /// The channel.
         #[n(0)]
         channel: ChannelId,
         /// Where the output takes the channel's signal.
@@ -170,10 +168,6 @@ pub struct Patch {
 
 impl Patch {
     /// The alignment group `id`.
-    ///
-    /// # Errors
-    ///
-    /// [`crate::ModelError::NotFound`] if the patch has no such group.
     pub fn group(&self, id: AlignmentGroupId) -> Result<&AlignmentGroup, crate::ModelError> {
         self.groups
             .iter()

@@ -49,7 +49,6 @@ pub enum PacketTime {
     #[default]
     #[n(0)]
     Ms1,
-    /// 125 µs.
     #[n(1)]
     Us125,
 }
@@ -58,7 +57,6 @@ impl PacketTime {
     /// Every packet time, longest first.
     pub const ALL: [Self; 2] = [Self::Ms1, Self::Us125];
 
-    /// The frames in one packet at `rate`.
     pub const fn frames(self, rate: SampleRate) -> u16 {
         match (self, rate) {
             (Self::Ms1, SampleRate::Hz48000) => 48,

@@ -61,10 +61,10 @@ fn sent(device: &FakePreamps) -> Vec<PreampValue> {
         .collect()
 }
 
-/// Review of plan F1, finding 1. A show load reaches an owned target's
-/// gain, pad and high-pass, and only once; it never switches phantom
-/// power: the report gives "48 V differs" with the show's value. The
-/// other target, with no owner setting, receives nothing.
+/// A show load reaches an owned target's gain, pad and high-pass, and only
+/// once; it never switches phantom power: the report gives "48 V differs"
+/// with the show's value. The other target, with no owner setting, receives
+/// nothing.
 #[test]
 fn a_show_load_pushes_gain_pad_and_high_pass_but_never_phantom() {
     let (device, mut part) = rig();
@@ -97,9 +97,9 @@ fn a_show_load_pushes_gain_pad_and_high_pass_but_never_phantom() {
     assert!(device.received().iter().all(|(index, _)| *index == 0));
 }
 
-/// Finding 1: only an operator's own phantom action switches the device,
-/// and only while this engine pushes the target. An action while this
-/// engine follows does nothing; turning phantom off is an action too.
+/// Only an operator's own phantom action switches the device, and only
+/// while this engine pushes the target. An action while this engine follows
+/// does nothing; turning phantom off is an action too.
 #[test]
 fn only_an_operators_phantom_action_switches_phantom_power() {
     let (device, mut part) = rig();
@@ -138,9 +138,9 @@ fn only_an_operators_phantom_action_switches_phantom_power() {
     assert!(!device.values(0).unwrap().phantom);
 }
 
-/// Finding 1 (b): a device that reboots gets back the phantom power that
-/// this engine had confirmed on it, after gain, pad and high-pass. A
-/// device whose phantom power this engine never confirmed stays off.
+/// A device that reboots gets back the phantom power that this engine had
+/// confirmed on it, after gain, pad and high-pass. A device whose phantom
+/// power this engine never confirmed stays off.
 #[test]
 fn a_rebooted_device_gets_back_only_the_phantom_power_that_was_confirmed() {
     let (device, mut part) = rig();
@@ -180,11 +180,11 @@ fn a_rebooted_device_gets_back_only_the_phantom_power_that_was_confirmed() {
     assert_eq!(part.report()[1].phantom_differs, Some(true));
 }
 
-/// Review of plan F1, finding 2. The device applies a gain 30 ms after
-/// its set, the pad at once. A recall lowers the gain by 20 dB and takes
-/// the pad out: the pad waits until the device reports the lower gain, so
-/// the level never rises above both its start and its end. The other way
-/// round (gain up, pad in), the pad goes in first.
+/// The device applies a gain 30 ms after its set, the pad at once. A recall
+/// lowers the gain by 20 dB and takes the pad out: the pad waits until the
+/// device reports the lower gain, so the level never rises above both its
+/// start and its end. The other way round (gain up, pad in), the pad goes
+/// in first.
 #[test]
 fn the_change_that_lowers_the_level_goes_first_and_is_confirmed() {
     let device = FakePreamps::with_ramp(1, Duration::ZERO);
@@ -233,9 +233,9 @@ fn the_change_that_lowers_the_level_goes_first_and_is_confirmed() {
     );
 }
 
-/// Finding 2: while the device does not confirm the change that lowers
-/// the level, the change that raises it stays unsent, and the report
-/// lists both as not confirmed.
+/// While the device does not confirm the change that lowers the level, the
+/// change that raises it stays unsent, and the report lists both as not
+/// confirmed.
 #[test]
 fn an_unconfirmed_lowering_change_holds_the_raising_one() {
     let device = FakePreamps::with_ramp(1, Duration::ZERO);
@@ -276,9 +276,9 @@ fn an_unconfirmed_lowering_change_holds_the_raising_one() {
     );
 }
 
-/// Review of plan F1, finding 9: an operator turns phantom off while every
-/// set is lost. The host reports it not confirmed and sends it again with
-/// a back-off until the device's report shows it off.
+/// An operator turns phantom off while every set is lost. The host reports
+/// it not confirmed and sends it again with a back-off until the device's
+/// report shows it off.
 #[test]
 fn a_lost_phantom_off_is_sent_again_until_the_device_confirms_it() {
     let (device, mut part) = rig();
@@ -314,9 +314,9 @@ fn a_lost_phantom_off_is_sent_again_until_the_device_confirms_it() {
     assert_eq!(part.report()[0].phantom_differs, None);
 }
 
-/// Finding 9: an action that the device never confirms stops after
-/// [`PHANTOM_WINDOW`]: a switch long after the press would surprise. The
-/// report then gives the difference.
+/// An action that the device never confirms stops after [`PHANTOM_WINDOW`]:
+/// a switch long after the press would surprise. The report then gives the
+/// difference.
 #[test]
 fn a_phantom_action_lapses_after_its_window() {
     let (device, mut part) = rig();
@@ -435,11 +435,10 @@ fn a_step_by_another_controller_becomes_an_offset_from_its_frame() {
     );
 }
 
-/// Review of plan F2, finding 4: another controller raised the gain by
-/// 12 dB; the control link fails while audio goes on, and comes back with
-/// the same hardware gain. The −12 dB offset stays. Only a reboot (a new
-/// boot number) clears it. A clear sets it back over 10 ms; a new engine
-/// starts with none.
+/// Another controller raised the gain by 12 dB; the control link fails
+/// while audio goes on, and comes back with the same hardware gain. The −12
+/// dB offset stays. Only a reboot (a new boot number) clears it. A clear
+/// sets it back over 10 ms; a new engine starts with none.
 #[test]
 fn an_outage_keeps_the_offset_and_only_a_reboot_or_a_clear_resets_it() {
     let (device, mut part) = rig();
@@ -577,10 +576,9 @@ fn scripted(targets: Vec<PreampInfo>) -> (Scripted, Preamps) {
     (backend, part)
 }
 
-/// Review of plan F2, finding 3: a step of a malformed report (20000 to
-/// 0 dB, not finite, or outside the offer) is dropped and counted, and
-/// no offset leaves the device's gain span (63 dB for Phonon), so every
-/// record is a finite gain.
+/// A step of a malformed report (20000 to 0 dB, not finite, or outside the
+/// offer) is dropped and counted, and no offset leaves the device's gain
+/// span (63 dB for Phonon), so every record is a finite gain.
 #[test]
 fn a_report_outside_the_offer_is_dropped_and_an_offset_stays_in_the_span() {
     let (backend, mut part) = scripted(vec![info(0, &[3])]);
@@ -633,10 +631,10 @@ fn a_report_outside_the_offer_is_dropped_and_an_offset_stays_in_the_span() {
     );
 }
 
-/// Review of plan F2, finding 5: a protected pair is one owner. A report
-/// of a step on a target that the pair holds, or that no controller holds
-/// and the settings name, is no step to follow: neither the engine in
-/// control nor the one that follows compensates it.
+/// A protected pair is one owner. A report of a step on a target that the
+/// pair holds, or that no controller holds and the settings name, is no
+/// step to follow: neither the engine in control nor the one that follows
+/// compensates it.
 #[test]
 fn neither_engine_of_a_pair_compensates_a_step_of_the_pair() {
     for (holder, owners, in_control) in [
@@ -665,10 +663,10 @@ fn neither_engine_of_a_pair_compensates_a_step_of_the_pair() {
     );
 }
 
-/// Review of plan F2, finding 6: engine input 4 has +20 dB from Phonon
-/// input 1. A route change that the backend learns while it polls gives
-/// the input another source: its offset clears in that same pass, and a
-/// step of the old source in that pass does not reach it.
+/// Engine input 4 has +20 dB from Phonon input 1. A route change that the
+/// backend learns while it polls gives the input another source: its offset
+/// clears in that same pass, and a step of the old source in that pass does
+/// not reach it.
 #[test]
 fn a_route_change_clears_the_offset_in_the_pass_that_sees_it() {
     let (backend, mut part) = scripted(vec![info(0, &[3]), info(1, &[])]);
@@ -717,8 +715,8 @@ fn a_route_change_clears_the_offset_in_the_pass_that_sees_it() {
     );
 }
 
-/// Finding 4: a restore (the owner's first gain after a boot) is the new
-/// reference: the offset clears.
+/// A restore (the owner's first gain after a boot) is the new reference:
+/// the offset clears.
 #[test]
 fn a_restore_step_clears_the_offset() {
     let (backend, mut part) = scripted(vec![info(0, &[3])]);
@@ -733,8 +731,7 @@ fn a_restore_step_clears_the_offset() {
     assert_eq!(part.compensation(0, 0), None);
 }
 
-/// Review of plan F2, finding 8: without its backend the part keeps no
-/// offset: each clears.
+/// Without its backend the part keeps no offset: each clears.
 #[test]
 fn removing_the_backend_clears_every_offset() {
     let (backend, mut part) = scripted(vec![info(0, &[3])]);
@@ -748,10 +745,9 @@ fn removing_the_backend_clears_every_offset() {
     assert!(backend.script().sets.is_empty());
 }
 
-/// Re-read after the review: a device that reboots while its preamp is
-/// out of the show, and a preamp that comes back with phantom on (an undo,
-/// a show load), switch nothing: the confirmed phantom state went with the
-/// preamp.
+/// A device that reboots while its preamp is out of the show, and a preamp
+/// that comes back with phantom on (an undo, a show load), switch nothing:
+/// the confirmed phantom state goes with the preamp.
 #[test]
 fn a_preamp_back_in_the_show_after_a_reboot_switches_no_phantom() {
     let (device, mut part) = rig();
@@ -855,11 +851,11 @@ const BOX_SHOW: PreampValues = PreampValues {
     high_pass_hz: None,
 };
 
-/// Plan section 04, offers and range (new). A driver's offer is checked
-/// before use: an input whose offer is refused leaves the report, is
-/// listed with its fault, and takes no value. A gain in range that is not
-/// an offered value shows as the box reports it and counts as a fault of
-/// the driver. A driver target feeds the engine inputs of its show link.
+/// Offers and range. A driver's offer is checked before use: an input whose
+/// offer is refused leaves the report, is listed with its fault, and takes
+/// no value. A gain in range that is not an offered value shows as the box
+/// reports it and counts as a fault of the driver. A driver target feeds
+/// the engine inputs of its show link.
 #[test]
 fn a_bad_offer_takes_no_value_and_a_gain_off_the_offer_is_shown_and_counted() {
     let mut bad = driver_info(1);
@@ -902,8 +898,8 @@ fn a_bad_offer_takes_no_value_and_a_gain_off_the_offer_is_shown_and_counted() {
     );
 }
 
-/// Plan section 04, order (new): after the device confirms a pad change,
-/// the change that raises the level waits the offer's settle time.
+/// Order: after the device confirms a pad change, the change that raises
+/// the level waits the offer's settle time.
 #[test]
 fn the_raising_change_waits_the_pad_settle_time_after_the_pad_is_confirmed() {
     let (backend, mut part) = driver_rig(vec![driver_info(0)]);
@@ -938,12 +934,12 @@ fn the_raising_change_waits_the_pad_settle_time_after_the_pad_is_confirmed() {
     );
 }
 
-/// Plan section 04, confirmation (new): when the wanted value changes
-/// while an earlier set is not confirmed, the new value goes as a set, also
-/// when the box shows it already, so that it replaces the set that waits
-/// in the driver: a gain that changes back, an operator's 48 V on and then
-/// off, and a raising gain that a lowering pad must now precede (the box's
-/// own gain replaces it).
+/// Confirmation: when the wanted value changes while an earlier set is not
+/// confirmed, the new value goes as a set, also when the box shows it
+/// already, so that it replaces the set that waits in the driver: a gain
+/// that changes back, an operator's 48 V on and then off, and a raising
+/// gain that a lowering pad must now precede (the box's own gain replaces
+/// it).
 #[test]
 fn a_newer_wanted_value_replaces_a_set_that_waits() {
     let (backend, mut part) = driver_rig(vec![driver_info(0)]);
@@ -1007,10 +1003,10 @@ fn a_newer_wanted_value_replaces_a_set_that_waits() {
     );
 }
 
-/// Plan section 04, phantom: a box without a boot number that comes back
-/// with 48 V off, also after its driver stopped (which voids an action
-/// that waits), never gets 48 V from the host; gain and pad follow the
-/// show. The follower sends nothing.
+/// Phantom: a box without a boot number that comes back with 48 V off, also
+/// after its driver stopped (which voids an action that waits), never gets
+/// 48 V from the host; gain and pad follow the show. The follower sends
+/// nothing.
 #[test]
 fn a_box_without_a_boot_number_never_gets_phantom_again() {
     let (backend, mut part) = driver_rig(vec![driver_info(0)]);
@@ -1061,9 +1057,9 @@ fn a_box_without_a_boot_number_never_gets_phantom_again() {
     assert_eq!(sets_to(&backend, &driver_target(0)), [], "the follower");
 }
 
-/// Plan decision 5: a preamp that moves to a spare reports the move, so
-/// the host moves its owner entry; the spare gets gain and pad, and 48 V
-/// stays as the spare has it.
+/// A preamp that moves to a spare reports the move, so the host moves its
+/// owner entry; the spare gets gain and pad, and 48 V stays as the spare
+/// has it.
 #[test]
 fn a_move_to_a_spare_is_reported_and_sends_gain_and_pad_but_no_phantom() {
     let (backend, mut part) = driver_rig(vec![driver_info(0), driver_info(8)]);
@@ -1090,9 +1086,9 @@ fn a_move_to_a_spare_is_reported_and_sends_gain_and_pad_but_no_phantom() {
     assert_eq!(part.report()[1].phantom_differs, Some(true));
 }
 
-/// Plan P2: backends come and go by key. Removing the Phonon draft's
-/// backend clears the offsets that it made and leaves the fake device and
-/// a driver as they are: their report entries, device states and offsets.
+/// Backends come and go by key. Removing the Phonon draft's backend clears
+/// the offsets that it made and leaves the fake device and a driver as they
+/// are: their report entries, device states and offsets.
 #[test]
 fn removing_one_backend_leaves_the_others_as_they_are() {
     let fake = FakePreamps::with_ramp(1, Duration::ZERO);
@@ -1154,13 +1150,12 @@ fn numbered_rig() -> (Scripted, Preamps) {
     (backend, part)
 }
 
-/// Review finding 1: a 48 V off that follows a 48 V on during the box's
-/// mute is not confirmed by a state that is older than it, also when that
-/// state shows off. The host shows it "not confirmed" and sends it again
-/// with its back-off; when a state's `done` reaches it and shows 48 V on
-/// (it was dropped behind the on's turn), the host sends it again at once;
-/// only a state that shows off with a `done` that reaches the newest off
-/// confirms it.
+/// A 48 V off that follows a 48 V on during the box's mute is not confirmed
+/// by a state that is older than it, also when that state shows off. The
+/// host shows it "not confirmed" and sends it again with its back-off; when
+/// a state's `done` reaches it and shows 48 V on (it was dropped behind the
+/// on's turn), the host sends it again at once; only a state that shows off
+/// with a `done` that reaches the newest off confirms it.
 #[test]
 fn an_early_phantom_off_is_confirmed_only_by_a_state_after_it() {
     let (backend, mut part) = numbered_rig();
@@ -1254,11 +1249,11 @@ fn an_early_phantom_off_is_confirmed_only_by_a_state_after_it() {
     assert_eq!(part.report()[0].unconfirmed, [PreampValue::Gain(20.0)]);
 }
 
-/// Review finding 2: a replacement pad set goes through the order of any
-/// change. Pad in is written and still mutes (the state shows pad out);
-/// the wanted values change to pad out and a lower gain. The gain goes
-/// first; pad out waits until the gain is confirmed and the pad in has
-/// settled, so the level never rises before it falls.
+/// A replacement pad set goes through the order of any change. Pad in is
+/// written and still mutes (the state shows pad out); the wanted values
+/// change to pad out and a lower gain. The gain goes first; pad out waits
+/// until the gain is confirmed and the pad in has settled, so the level
+/// never rises before it falls.
 #[test]
 fn a_replacement_pad_out_waits_for_the_lower_gain() {
     let (backend, mut part) = numbered_rig();
@@ -1313,10 +1308,9 @@ fn a_replacement_pad_out_waits_for_the_lower_gain() {
     );
 }
 
-/// Review finding 12: every number of a state is checked for being
-/// finite, whatever the offer. A pad-and-phantom-only input that reports
-/// a gain that is not a number is dropped and counted, and the report
-/// stays equal to itself.
+/// Every number of a state is checked for being finite, whatever the offer.
+/// A pad-and-phantom-only input that reports a gain that is not a number is
+/// dropped and counted, and the report stays equal to itself.
 #[test]
 fn a_state_with_a_gain_that_is_not_finite_is_dropped_without_a_gain_offer() {
     let mut info = driver_info(0);

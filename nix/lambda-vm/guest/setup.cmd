@@ -1,5 +1,5 @@
 @echo off
-rem The Lambda VM guest: drivers and the tuning of plan section 06. Safe to repeat.
+rem The Lambda VM guest: drivers and the tuning. Safe to repeat.
 rem %1 is the D: image's drive.
 pnputil /add-driver %1\lambda\drivers\ivshmem\ivshmem.inf /install >nul
 pnputil /add-driver %1\lambda\drivers\vioserial\vioser.inf /install >nul

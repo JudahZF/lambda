@@ -4,10 +4,8 @@ use crate::{MeterDesc, MeterId, MeterRead, ParamDesc, Unit};
 
 use super::ROOTS;
 
-/// The mode choices.
-pub const MODES: &[&str] = &["Natural", "Gridder"];
-/// The scale choices.
-pub const SCALES: &[&str] = &[
+const MODES: &[&str] = &["Natural", "Gridder"];
+const SCALES: &[&str] = &[
     "Chromatic",
     "Major",
     "Minor",
@@ -17,8 +15,7 @@ pub const SCALES: &[&str] = &[
     "Mixolydian",
 ];
 
-/// The parameters of [`FxKind::VocalTuner`](crate::FxKind::VocalTuner).
-pub const VOCAL_TUNER_PARAMS: &[ParamDesc] = &[
+pub(crate) const VOCAL_TUNER_PARAMS: &[ParamDesc] = &[
     ParamDesc::choice(1, "mode", "Mode", MODES, 0),
     ParamDesc::choice(2, "root", "Root", ROOTS, 0),
     ParamDesc::choice(3, "scale", "Scale", SCALES, 0),
@@ -53,8 +50,7 @@ pub const VOCAL_TUNER_PARAMS: &[ParamDesc] = &[
     ParamDesc::linear(8, "mix_percent", "Mix", Unit::Percent, 0.0, 100.0, 100.0),
 ];
 
-/// The meter values of [`FxKind::VocalTuner`](crate::FxKind::VocalTuner).
-pub const VOCAL_TUNER_METERS: &[MeterDesc] = &[
+pub(crate) const VOCAL_TUNER_METERS: &[MeterDesc] = &[
     MeterDesc {
         id: MeterId(1),
         key: "detected_midi",

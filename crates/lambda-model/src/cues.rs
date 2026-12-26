@@ -62,7 +62,6 @@ impl CueList {
         self.cues.iter().position(|cue| cue.id == id)
     }
 
-    /// The cue `id`.
     pub fn cue(&self, id: ListCueId) -> Option<&ListCue> {
         self.cues.iter().find(|cue| cue.id == id)
     }
@@ -85,10 +84,6 @@ impl CueList {
 
 impl Show {
     /// The cue list with `id`.
-    ///
-    /// # Errors
-    ///
-    /// [`ModelError::NotFound`].
     pub fn cue_list(&self, id: CueListId) -> Result<&CueList, ModelError> {
         (self.cue_lists.iter())
             .find(|list| list.id == id)
@@ -210,10 +205,6 @@ impl Show {
 
     /// The pointers with `list` active and its first cue next, or with no
     /// active list and the scene after the last scene next.
-    ///
-    /// # Errors
-    ///
-    /// [`ModelError::NotFound`] for a list that does not exist.
     pub fn activate_pointers(&self, list: Option<CueListId>) -> Result<ScenePointers, ModelError> {
         let pointers = self.pointers;
         Ok(match list {

@@ -417,10 +417,8 @@ pub enum ClientsRequest {
     /// it connects again with the new access. Answer: `Clients`.
     #[n(2)]
     SetAccess {
-        /// The client.
         #[n(0)]
         client: PairedId,
-        /// The new access.
         #[n(1)]
         access: Access,
     },
@@ -472,8 +470,8 @@ mod tests {
             from,
             send: BusSend::new(to, Tap::PreFader),
         };
-        // Review finding R11: a mix client may add only a channel's send at
-        // the default tap and values; its level is its own to set.
+        // A mix client may add only a channel's send at the default tap and values;
+        // its level is its own to set.
         let add = |from, send| Request::Transaction(edits(vec![Edit::AddSend { from, send }]));
         let at_level = BusSend {
             level_db: -10.0,

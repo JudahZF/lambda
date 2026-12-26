@@ -1,15 +1,12 @@
 //! The monophonic pitch detector and the musical scales of the vocal kinds
 //! (`VocalTuner`, `Harmoniser`). See `spec/dsp/vocal_tuner.md`, "Pitch
-//! detector" and "Scales". The scales and their note rules are public, so
-//! a UI names the notes as the kernels do.
+//! detector" and "Scales".
 //!
 //! The detector is a YIN difference function on a 12 kHz copy of the
 //! input. It analyses a fixed window every hop and spreads the work over
 //! the frames of the hop, so its result does not depend on block
 //! boundaries and its cost is the same on every frame. It allocates
 //! nothing.
-
-pub use lambda_catalogue::fx::ROOTS;
 
 use crate::{SampleRate, flush_subnormal};
 
@@ -53,36 +50,21 @@ const VOICED_OFF: f32 = 0.3;
 /// The lowest mean square of a voiced window: −55 dBFS RMS.
 const SILENCE: f32 = 3.162_277_7e-6;
 
-// The pitch classes of each scale, in semitones above the root.
-/// Every semitone.
-pub const CHROMATIC: &[i32] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
-/// The major scale.
-pub const MAJOR: &[i32] = &[0, 2, 4, 5, 7, 9, 11];
-/// The natural minor scale.
-pub const MINOR: &[i32] = &[0, 2, 3, 5, 7, 8, 10];
-/// The major pentatonic scale.
-pub const PENTATONIC_MAJOR: &[i32] = &[0, 2, 4, 7, 9];
-/// The minor pentatonic scale.
-pub const PENTATONIC_MINOR: &[i32] = &[0, 3, 5, 7, 10];
-/// The Dorian mode.
-pub const DORIAN: &[i32] = &[0, 2, 3, 5, 7, 9, 10];
-/// The Mixolydian mode.
-pub const MIXOLYDIAN: &[i32] = &[0, 2, 4, 5, 7, 9, 10];
-
-/// The pitch classes of the scale whose choice label is `label` (`Major`,
-/// `Pent. minor`), as the vocal kinds name them; `None` for another label.
-pub fn scale_named(label: &str) -> Option<&'static [i32]> {
-    match label {
-        "Chromatic" => Some(CHROMATIC),
-        "Major" => Some(MAJOR),
-        "Minor" => Some(MINOR),
-        "Pent. major" => Some(PENTATONIC_MAJOR),
-        "Pent. minor" => Some(PENTATONIC_MINOR),
-        "Dorian" => Some(DORIAN),
-        "Mixolydian" => Some(MIXOLYDIAN),
-        _ => None,
-    }
-}
+/// The pitch classes of each scale, in semitones above the root, in the
+/// `scale` choice order of the tuner. The harmoniser has all but the first.
+pub(crate) const SCALES: [&[i32]; 7] = [
+    CHROMATIC,
+    MAJOR,
+    &[0, 2, 3, 5, 7, 8, 10],
+    PENTATONIC_MAJOR,
+    PENTATONIC_MINOR,
+    &[0, 2, 3, 5, 7, 9, 10],
+    &[0, 2, 4, 5, 7, 9, 10],
+];
+const CHROMATIC: &[i32] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+const MAJOR: &[i32] = &[0, 2, 4, 5, 7, 9, 11];
+const PENTATONIC_MAJOR: &[i32] = &[0, 2, 4, 7, 9];
+const PENTATONIC_MINOR: &[i32] = &[0, 3, 5, 7, 10];
 
 /// The position of `note` in `scale` on `root`: its octave and its index
 /// in the scale, or `None` if the scale does not hold the note.
@@ -94,7 +76,7 @@ fn degree(scale: &[i32], root: i32, note: i32) -> Option<(i32, usize)> {
 }
 
 /// True if `scale` on `root` holds `note`.
-pub fn in_scale(scale: &[i32], root: i32, note: i32) -> bool {
+pub(crate) fn in_scale(scale: &[i32], root: i32, note: i32) -> bool {
     degree(scale, root, note).is_some()
 }
 
@@ -105,7 +87,7 @@ pub fn in_scale(scale: &[i32], root: i32, note: i32) -> bool {
     clippy::cast_precision_loss,
     reason = "MIDI values are clamped to a small range first"
 )]
-pub fn nearest_note(scale: &[i32], root: i32, midi: f32) -> i32 {
+pub(crate) fn nearest_note(scale: &[i32], root: i32, midi: f32) -> i32 {
     let midi = midi.clamp(0.0, 140.0);
     let centre = midi.round() as i32;
     let mut best = centre;
@@ -130,7 +112,7 @@ pub fn nearest_note(scale: &[i32], root: i32, midi: f32) -> i32 {
     clippy::cast_possible_wrap,
     reason = "scales have at most 12 notes"
 )]
-pub fn scale_step(scale: &[i32], root: i32, note: i32, steps: i32) -> i32 {
+pub(crate) fn scale_step(scale: &[i32], root: i32, note: i32, steps: i32) -> i32 {
     let (octave, index, from) = (0..12)
         .find_map(|below| {
             degree(scale, root, note - below).map(|(octave, index)| (octave, index, note - below))
@@ -446,7 +428,6 @@ mod tests {
         }
     }
 
-    /// Noise and silence are unvoiced.
     #[test]
     fn noise_and_silence_are_unvoiced() {
         for rate in SampleRate::ALL {

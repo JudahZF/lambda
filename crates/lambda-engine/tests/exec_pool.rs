@@ -1,5 +1,6 @@
-//! DSP worker pool: determinism, layer order, the layer-done hook, worker
-//! count changes, panics and shutdown (architecture section 5).
+//! DSP worker pool: layer order, worker count changes, panics and shutdown
+//! (architecture section 5). `engine_golden.rs` compares the renders of 1, 2
+//! and 8 workers.
 
 use std::collections::HashSet;
 use std::num::NonZeroU16;
@@ -36,112 +37,6 @@ fn spin_for(time: Duration) {
     while start.elapsed() < time {
         std::hint::spin_loop();
     }
-}
-
-type Buffer = AtomicRefCell<Vec<f32>>;
-
-const FRAMES: usize = 32;
-const SOURCES: usize = 40;
-const BUSES: usize = 6;
-
-/// A mixer-shaped program. Layer 0 renders sources, layer 1 sums sources
-/// into buses, layer 2 sums buses into two groups, layer 3 sums the groups
-/// into the output. Each sum has a fixed order, and the values have mixed
-/// magnitudes, so another order gives other bits.
-struct Mix {
-    workers: usize,
-    block: AtomicU64,
-    sources: Vec<Buffer>,
-    buses: Vec<Buffer>,
-    groups: Vec<Buffer>,
-    output: Buffer,
-}
-
-impl Mix {
-    fn new(workers: usize) -> Self {
-        let buffers = |count| (0..count).map(|_| Buffer::new(vec![0.0; FRAMES])).collect();
-        Self {
-            workers,
-            block: AtomicU64::new(0),
-            sources: buffers(SOURCES),
-            buses: buffers(BUSES),
-            groups: buffers(2),
-            output: Buffer::new(vec![0.0; FRAMES]),
-        }
-    }
-}
-
-fn sum_into(out: &Buffer, inputs: impl Iterator<Item = (usize, f32)>, from: &[Buffer]) {
-    let mut out = out.borrow_mut();
-    out.fill(0.0);
-    for (input, gain) in inputs {
-        for (sample, &x) in out.iter_mut().zip(from[input].borrow().iter()) {
-            *sample += x * gain;
-        }
-    }
-}
-
-impl Program for Mix {
-    fn layers(&self) -> &[usize] {
-        &[SOURCES, BUSES, 2, 1]
-    }
-
-    fn workers(&self) -> usize {
-        self.workers
-    }
-
-    fn run(&self, task: Task) {
-        let block = self.block.load(Relaxed);
-        match task.layer {
-            0 => {
-                let scale = [1e-4, 1.0, 3e3, 0.37][task.index % 4];
-                for (frame, sample) in self.sources[task.index].borrow_mut().iter_mut().enumerate()
-                {
-                    let bits = hash(&[block, task.index as u64, frame as u64]);
-                    *sample = f32::from(u16::try_from(bits >> 48).unwrap_or(0)) / 65536.0 * scale
-                        - scale / 2.0;
-                }
-            }
-            1 => {
-                let order = (0..SOURCES).rev().filter(|i| i % BUSES != task.index);
-                sum_into(
-                    &self.buses[task.index],
-                    order.map(|i| (i, 0.71)),
-                    &self.sources,
-                );
-            }
-            2 => {
-                let order = (0..BUSES).filter(|b| b % 2 == task.index);
-                sum_into(
-                    &self.groups[task.index],
-                    order.map(|b| (b, 1.3)),
-                    &self.buses,
-                );
-            }
-            _ => sum_into(&self.output, [(1, 0.5), (0, 1.0)].into_iter(), &self.groups),
-        }
-    }
-}
-
-fn render(workers: u16, blocks: u64) -> Vec<u32> {
-    let program = Arc::new(Mix::new(usize::from(workers)));
-    let mut pool = Pool::start(config(workers), (), Arc::clone(&program)).expect("pool starts");
-    let mut bits = Vec::new();
-    for block in 0..blocks {
-        program.block.store(block, Relaxed);
-        pool.run_block();
-        bits.extend(program.output.borrow().iter().map(|x| x.to_bits()));
-    }
-    bits
-}
-
-/// Spec: the output is bit-identical for any worker count.
-#[test]
-fn output_is_bit_identical_for_any_worker_count() {
-    let one = render(1, 200);
-    assert!(one.iter().any(|&x| x != 0), "the program renders signal");
-    assert_eq!(one, render(2, 200), "2 workers");
-    assert_eq!(one, render(8, 200), "8 workers");
 }
 
 /// Writes the block number into its own cell, after it checks that every
@@ -184,91 +79,36 @@ impl Program for Stamps {
     }
 }
 
-/// Spec: layer k+1 starts only after every task of layer k has finished.
+/// Spec: layer k+1 starts only after every task of layer k has finished, for
+/// any worker count.
 #[test]
 fn every_task_sees_all_results_of_the_layer_before() {
-    let layers = vec![7, 3, 12, 1, 5, 9];
-    let program = Arc::new(Stamps {
-        workers: 8,
-        cells: layers
-            .iter()
-            .map(|&tasks| (0..tasks).map(|_| AtomicRefCell::new(0)).collect())
-            .collect(),
-        layers,
-        block: AtomicU64::new(0),
-        errors: AtomicUsize::new(0),
-    });
-    let mut pool = Pool::start(config(8), (), Arc::clone(&program)).expect("pool starts");
-    for block in 1..=2000 {
-        program.block.store(block, Relaxed);
-        pool.run_block();
-    }
-    assert_eq!(program.errors.load(Relaxed), 0);
-    let reading = pool.telemetry().read();
-    assert_eq!(reading.blocks, 2000);
-    assert!(reading.peak_block >= reading.last_block);
-    assert!(
-        reading.busy.iter().all(|&busy| busy > Duration::ZERO),
-        "every worker ran tasks: {reading:?}"
-    );
-}
-
-/// Counts finished tasks per layer and checks each layer-done call.
-struct LayerHook {
-    layers: Vec<usize>,
-    /// Tasks finished in each layer, this block.
-    finished: Vec<AtomicUsize>,
-    /// Layer-done calls per layer, all blocks.
-    calls: Vec<AtomicUsize>,
-    errors: AtomicUsize,
-}
-
-impl Program for LayerHook {
-    fn layers(&self) -> &[usize] {
-        &self.layers
-    }
-
-    fn workers(&self) -> usize {
-        8
-    }
-
-    fn run(&self, task: Task) {
-        spin_for(Duration::from_micros(
-            u64::try_from(task.index % 3).unwrap_or(0),
-        ));
-        self.finished[task.layer].fetch_add(1, Relaxed);
-    }
-
-    fn layer_done(&self, layer: usize) {
-        // Every task of this layer has finished; none of a later layer can
-        // have been claimed by this thread yet.
-        if self.finished[layer].swap(0, Relaxed) != self.layers[layer] {
-            self.errors.fetch_add(1, Relaxed);
+    for workers in [1, 2, 8] {
+        let layers = vec![7, 3, 12, 1, 5, 9];
+        let program = Arc::new(Stamps {
+            workers: usize::from(workers),
+            cells: layers
+                .iter()
+                .map(|&tasks| (0..tasks).map(|_| AtomicRefCell::new(0)).collect())
+                .collect(),
+            layers,
+            block: AtomicU64::new(0),
+            errors: AtomicUsize::new(0),
+        });
+        let mut pool = Pool::start(config(workers), (), Arc::clone(&program)).expect("pool starts");
+        for block in 1..=2000 {
+            program.block.store(block, Relaxed);
+            pool.run_block();
         }
-        self.calls[layer].fetch_add(1, Relaxed);
+        assert_eq!(program.errors.load(Relaxed), 0, "{workers} workers");
+        let reading = pool.telemetry().read();
+        assert_eq!(reading.blocks, 2000);
+        assert!(reading.peak_block > Duration::ZERO);
+        assert!(
+            reading.busy.iter().all(|&busy| busy > Duration::ZERO),
+            "every worker ran tasks: {reading:?}"
+        );
     }
-}
-
-/// Spec: after each layer, the thread that completes it runs the hook once
-/// (the worker of its last task, or the lead after the last layer), when every
-/// task of the layer has finished.
-#[test]
-fn the_layer_hook_runs_once_per_layer_after_its_tasks() {
-    let layers = vec![9, 1, 16, 4];
-    let program = Arc::new(LayerHook {
-        finished: layers.iter().map(|_| AtomicUsize::new(0)).collect(),
-        calls: layers.iter().map(|_| AtomicUsize::new(0)).collect(),
-        layers,
-        errors: AtomicUsize::new(0),
-    });
-    let mut pool = Pool::start(config(8), (), Arc::clone(&program)).expect("pool starts");
-    for block in 1..=500 {
-        pool.run_block();
-        // The last layer's hook ran on the lead before `run_block` returned.
-        assert_eq!(program.calls[3].load(Relaxed), block);
-    }
-    assert_eq!(program.errors.load(Relaxed), 0);
-    assert!(program.calls.iter().all(|calls| calls.load(Relaxed) == 500));
 }
 
 /// Records which thread ran each task, and how often.

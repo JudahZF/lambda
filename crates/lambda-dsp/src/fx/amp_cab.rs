@@ -480,7 +480,6 @@ fn process_chunk(
 #[derive(Debug)]
 pub struct AmpCab {
     channels: [Channel; 2],
-    channel_count: usize,
     rate_hz: f64,
     tangents: [f64; 4],
     fixed: Fixed,
@@ -581,9 +580,9 @@ impl AmpCab {
 }
 
 impl Kernel for AmpCab {
-    const PARAMS: &'static [ParamDesc] = lambda_catalogue::fx::amp_cab::AMP_CAB_PARAMS;
+    const PARAMS: &'static [ParamDesc] = crate::FxKind::AmpCab.params();
 
-    const METERS: &'static [MeterDesc] = lambda_catalogue::fx::amp_cab::AMP_CAB_METERS;
+    const METERS: &'static [MeterDesc] = crate::FxKind::AmpCab.meters();
 
     fn latency(_rate: SampleRate) -> u32 {
         32
@@ -608,7 +607,6 @@ impl Kernel for AmpCab {
         };
         let mut amp = Self {
             channels: std::array::from_fn(|_| Channel::default()),
-            channel_count: config.width().channels(),
             rate_hz,
             tangents,
             fixed: Fixed {
@@ -666,9 +664,7 @@ impl Kernel for AmpCab {
     }
 
     fn process(&mut self, channels: &mut [&mut [f32]]) {
-        let count = channels.len().min(self.channel_count);
-        let channels = &mut channels[..count];
-        let frames = channels.first().map_or(0, |channel| channel.len());
+        let frames = channels[0].len();
         let mut peak = 0.0_f32;
         for start in (0..frames).step_by(CHUNK) {
             let range = start..frames.min(start + CHUNK);

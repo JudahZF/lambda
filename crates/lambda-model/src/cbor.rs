@@ -8,7 +8,8 @@
 //! Decoders ignore unknown map keys.
 //!
 //! The field codecs are for types that `lambda-catalogue` owns, and for fields
-//! whose stored form needs a rule. Use them with `#[cbor(with = "...")]`.
+//! whose stored form needs a rule. Use them with `#[cbor(with = "...")]`. A
+//! code that a codec does not know decodes to [`CborError::UnknownValue`].
 
 use std::cell::Cell;
 use std::convert::Infallible;
@@ -115,11 +116,6 @@ pub fn decode<'b, T: Decode<'b, ()>>(bytes: &'b [u8]) -> Result<T, CborError> {
 pub mod float {
     use super::{DecodeError, Decoder, EncodeError, Encoder, Write};
 
-    /// Encodes `value`.
-    ///
-    /// # Errors
-    ///
-    /// The writer's error.
     pub fn encode<Ctx, W: Write>(
         value: &f32,
         e: &mut Encoder<W>,
@@ -136,11 +132,6 @@ pub mod float {
         Ok(())
     }
 
-    /// Decodes a value.
-    ///
-    /// # Errors
-    ///
-    /// The decoder error, also for a double-precision float.
     pub fn decode<Ctx>(d: &mut Decoder<'_>, _: &mut Ctx) -> Result<f32, DecodeError> {
         d.f32()
     }
@@ -152,11 +143,6 @@ pub mod float {
 pub mod float_or_nil {
     use super::{DecodeError, Decoder, EncodeError, Encoder, Write};
 
-    /// Encodes `value`.
-    ///
-    /// # Errors
-    ///
-    /// The writer's error.
     pub fn encode<Ctx, W: Write>(
         value: &Option<f32>,
         e: &mut Encoder<W>,
@@ -168,11 +154,6 @@ pub mod float_or_nil {
         }
     }
 
-    /// Decodes a value.
-    ///
-    /// # Errors
-    ///
-    /// The decoder error.
     pub fn decode<Ctx>(d: &mut Decoder<'_>, _: &mut Ctx) -> Result<Option<f32>, DecodeError> {
         if d.datatype()? == minicbor::data::Type::Null {
             d.null()?;
@@ -188,10 +169,6 @@ pub mod floats {
     use super::{DecodeError, Decoder, EncodeError, Encoder, Write, float};
 
     /// Encodes `values` as an array.
-    ///
-    /// # Errors
-    ///
-    /// The writer's error.
     pub fn encode<Ctx, W: Write>(
         values: &[f32],
         e: &mut Encoder<W>,
@@ -204,10 +181,6 @@ pub mod floats {
     }
 
     /// Decodes an array of floats. Only definite lengths decode.
-    ///
-    /// # Errors
-    ///
-    /// The decoder error.
     pub fn decode<Ctx>(d: &mut Decoder<'_>, ctx: &mut Ctx) -> Result<Vec<f32>, DecodeError> {
         let position = d.position();
         let len = d
@@ -229,11 +202,6 @@ pub(crate) fn is_default<T: Default + PartialEq>(value: &T) -> bool {
 pub mod default_true {
     use super::{DecodeError, Decoder, EncodeError, Encoder, Write};
 
-    /// Encodes `value`.
-    ///
-    /// # Errors
-    ///
-    /// The writer's error.
     pub fn encode<Ctx, W: Write>(
         value: &bool,
         e: &mut Encoder<W>,
@@ -242,11 +210,6 @@ pub mod default_true {
         e.bool(*value)?.ok()
     }
 
-    /// Decodes a value.
-    ///
-    /// # Errors
-    ///
-    /// The decoder error.
     pub fn decode<Ctx>(d: &mut Decoder<'_>, _: &mut Ctx) -> Result<bool, DecodeError> {
         d.bool()
     }
@@ -269,11 +232,6 @@ pub mod default_true {
 pub mod full_width {
     use super::{DecodeError, Decoder, EncodeError, Encoder, Write, float};
 
-    /// Encodes `value`.
-    ///
-    /// # Errors
-    ///
-    /// The writer's error.
     pub fn encode<Ctx, W: Write>(
         value: &f32,
         e: &mut Encoder<W>,
@@ -282,11 +240,6 @@ pub mod full_width {
         float::encode(value, e, ctx)
     }
 
-    /// Decodes a value.
-    ///
-    /// # Errors
-    ///
-    /// The decoder error.
     pub fn decode<Ctx>(d: &mut Decoder<'_>, ctx: &mut Ctx) -> Result<f32, DecodeError> {
         float::decode(d, ctx)
     }
@@ -311,11 +264,6 @@ pub mod dim_db {
     use super::{DecodeError, Decoder, EncodeError, Encoder, Write, float};
     use crate::range::DIM_DEFAULT_DB;
 
-    /// Encodes `value`.
-    ///
-    /// # Errors
-    ///
-    /// The writer's error.
     pub fn encode<Ctx, W: Write>(
         value: &f32,
         e: &mut Encoder<W>,
@@ -324,11 +272,6 @@ pub mod dim_db {
         float::encode(value, e, ctx)
     }
 
-    /// Decodes a value.
-    ///
-    /// # Errors
-    ///
-    /// The decoder error.
     pub fn decode<Ctx>(d: &mut Decoder<'_>, ctx: &mut Ctx) -> Result<f32, DecodeError> {
         float::decode(d, ctx)
     }
@@ -352,11 +295,6 @@ pub mod stereo_mode {
 
     use super::{DecodeError, Decoder, EncodeError, Encoder, Write};
 
-    /// Encodes `mode`.
-    ///
-    /// # Errors
-    ///
-    /// The writer's error.
     pub fn encode<Ctx, W: Write>(
         mode: &StereoMode,
         e: &mut Encoder<W>,
@@ -365,11 +303,6 @@ pub mod stereo_mode {
         e.u8(mode.code())?.ok()
     }
 
-    /// Decodes a mode.
-    ///
-    /// # Errors
-    ///
-    /// The decoder error, or an unknown-variant error.
     pub fn decode<Ctx>(d: &mut Decoder<'_>, _: &mut Ctx) -> Result<StereoMode, DecodeError> {
         let position = d.position();
         let code = d.u8()?;
@@ -385,11 +318,6 @@ pub mod rate {
 
     use super::{DecodeError, Decoder, EncodeError, Encoder, Write};
 
-    /// Encodes `rate`.
-    ///
-    /// # Errors
-    ///
-    /// The writer's error.
     pub fn encode<Ctx, W: Write>(
         rate: &SampleRate,
         e: &mut Encoder<W>,
@@ -398,11 +326,6 @@ pub mod rate {
         e.u32(rate.hz())?.ok()
     }
 
-    /// Decodes a rate. Any other rate is an unknown value.
-    ///
-    /// # Errors
-    ///
-    /// The decoder error, or an unknown-variant error.
     pub fn decode<Ctx>(d: &mut Decoder<'_>, _: &mut Ctx) -> Result<SampleRate, DecodeError> {
         let position = d.position();
         let hz = d.u32()?;
@@ -418,11 +341,6 @@ pub mod width {
 
     use super::{DecodeError, Decoder, EncodeError, Encoder, Write};
 
-    /// Encodes `width`.
-    ///
-    /// # Errors
-    ///
-    /// The writer's error.
     pub fn encode<Ctx, W: Write>(
         width: &Width,
         e: &mut Encoder<W>,
@@ -435,11 +353,6 @@ pub mod width {
         .ok()
     }
 
-    /// Decodes a width.
-    ///
-    /// # Errors
-    ///
-    /// The decoder error, or an unknown-variant error.
     pub fn decode<Ctx>(d: &mut Decoder<'_>, _: &mut Ctx) -> Result<Width, DecodeError> {
         let position = d.position();
         match d.u8()? {
@@ -458,11 +371,6 @@ pub mod bus_format {
 
     use super::{DecodeError, Decoder, EncodeError, Encoder, Write};
 
-    /// Encodes `format`.
-    ///
-    /// # Errors
-    ///
-    /// The writer's error.
     pub fn encode<Ctx, W: Write>(
         format: &BusFormat,
         e: &mut Encoder<W>,
@@ -471,11 +379,6 @@ pub mod bus_format {
         e.u8(format.code())?.ok()
     }
 
-    /// Decodes a format.
-    ///
-    /// # Errors
-    ///
-    /// The decoder error, or an unknown-variant error.
     pub fn decode<Ctx>(d: &mut Decoder<'_>, _: &mut Ctx) -> Result<BusFormat, DecodeError> {
         let position = d.position();
         let code = d.u8()?;
@@ -490,11 +393,6 @@ pub mod spread {
     use super::{DecodeError, Decoder, EncodeError, Encoder, Write, float};
     use lambda_catalogue::surround::DEFAULT_SPREAD_DEG;
 
-    /// Encodes `value`.
-    ///
-    /// # Errors
-    ///
-    /// The writer's error.
     pub fn encode<Ctx, W: Write>(
         value: &f32,
         e: &mut Encoder<W>,
@@ -503,11 +401,6 @@ pub mod spread {
         float::encode(value, e, ctx)
     }
 
-    /// Decodes a value.
-    ///
-    /// # Errors
-    ///
-    /// The decoder error.
     pub fn decode<Ctx>(d: &mut Decoder<'_>, ctx: &mut Ctx) -> Result<f32, DecodeError> {
         float::decode(d, ctx)
     }
@@ -529,11 +422,6 @@ pub mod spread {
 pub mod off_db {
     use super::{DecodeError, Decoder, EncodeError, Encoder, Write, float};
 
-    /// Encodes `value`.
-    ///
-    /// # Errors
-    ///
-    /// The writer's error.
     pub fn encode<Ctx, W: Write>(
         value: &f32,
         e: &mut Encoder<W>,
@@ -542,11 +430,6 @@ pub mod off_db {
         float::encode(value, e, ctx)
     }
 
-    /// Decodes a value.
-    ///
-    /// # Errors
-    ///
-    /// The decoder error.
     pub fn decode<Ctx>(d: &mut Decoder<'_>, ctx: &mut Ctx) -> Result<f32, DecodeError> {
         float::decode(d, ctx)
     }
@@ -569,11 +452,6 @@ pub mod fx_kind {
 
     use super::{DecodeError, Decoder, EncodeError, Encoder, Write};
 
-    /// Encodes `kind`.
-    ///
-    /// # Errors
-    ///
-    /// The writer's error.
     pub fn encode<Ctx, W: Write>(
         kind: &FxKind,
         e: &mut Encoder<W>,
@@ -582,11 +460,6 @@ pub mod fx_kind {
         e.u16(u16::from(*kind))?.ok()
     }
 
-    /// Decodes a kind.
-    ///
-    /// # Errors
-    ///
-    /// The decoder error, or an unknown-variant error.
     pub fn decode<Ctx>(d: &mut Decoder<'_>, _: &mut Ctx) -> Result<FxKind, DecodeError> {
         let position = d.position();
         let code = d.u16()?;
@@ -601,11 +474,6 @@ pub mod param_id {
 
     use super::{DecodeError, Decoder, EncodeError, Encoder, Write};
 
-    /// Encodes `id`.
-    ///
-    /// # Errors
-    ///
-    /// The writer's error.
     pub fn encode<Ctx, W: Write>(
         id: &ParamId,
         e: &mut Encoder<W>,
@@ -614,11 +482,6 @@ pub mod param_id {
         e.u16(id.0)?.ok()
     }
 
-    /// Decodes an ID.
-    ///
-    /// # Errors
-    ///
-    /// The decoder error.
     pub fn decode<Ctx>(d: &mut Decoder<'_>, _: &mut Ctx) -> Result<ParamId, DecodeError> {
         d.u16().map(ParamId)
     }
@@ -639,11 +502,6 @@ pub mod inserts {
     /// had [`STRIP_INSERTS`] positions.
     const OLD_INSERTS: usize = 4;
 
-    /// Encodes `inserts`.
-    ///
-    /// # Errors
-    ///
-    /// The writer's error.
     pub fn encode<Ctx, W: Write>(
         inserts: &[Option<FxId>],
         e: &mut Encoder<W>,
@@ -654,10 +512,6 @@ pub mod inserts {
 
     /// Decodes an insert list, and fills a 4-position list to
     /// [`STRIP_INSERTS`] with empty positions.
-    ///
-    /// # Errors
-    ///
-    /// The decoder error.
     pub fn decode<Ctx>(
         d: &mut Decoder<'_>,
         ctx: &mut Ctx,
@@ -695,60 +549,5 @@ mod tests {
             let back: Float = decode(bytes).unwrap();
             assert_eq!(back.0.to_bits(), value.to_bits(), "{value}");
         }
-    }
-}
-
-/// Codec for an optional `f32` as [`float`] encodes it. Use it with
-/// `has_nil`: `None` leaves the key out, and a missing key decodes as
-/// `None`.
-#[allow(
-    clippy::ref_option,
-    reason = "the derive passes the field by reference"
-)]
-pub mod opt_float {
-    use minicbor::decode::{Decoder, Error as DecodeError};
-    use minicbor::encode::{Encoder, Error as EncodeError, Write};
-
-    use super::float;
-
-    /// Encodes `value`; `None` as null.
-    ///
-    /// # Errors
-    ///
-    /// The writer's error.
-    pub fn encode<Ctx, W: Write>(
-        value: &Option<f32>,
-        e: &mut Encoder<W>,
-        ctx: &mut Ctx,
-    ) -> Result<(), EncodeError<W::Error>> {
-        match value {
-            Some(value) => float::encode(value, e, ctx),
-            None => e.null().map(|_| ()),
-        }
-    }
-
-    /// Decodes a value or null.
-    ///
-    /// # Errors
-    ///
-    /// The decoder error.
-    pub fn decode<Ctx>(d: &mut Decoder<'_>, ctx: &mut Ctx) -> Result<Option<f32>, DecodeError> {
-        if d.datatype()? == minicbor::data::Type::Null {
-            d.null()?;
-            Ok(None)
-        } else {
-            float::decode(d, ctx).map(Some)
-        }
-    }
-
-    /// The value of a missing key.
-    #[allow(clippy::unnecessary_wraps, reason = "the derive needs this signature")]
-    pub const fn nil() -> Option<Option<f32>> {
-        Some(None)
-    }
-
-    /// True if the key is left out.
-    pub fn is_nil(value: &Option<f32>) -> bool {
-        value.is_none()
     }
 }

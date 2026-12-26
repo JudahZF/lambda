@@ -4,13 +4,11 @@ use crate::{ParamDesc, Unit};
 
 use super::HIGH_CUT_OFF_HZ;
 
-/// The model choices.
-pub const MODELS: &[&str] = &["Chorus", "Ensemble", "Dim Chorus", "ADT Doubler"];
+const MODELS: &[&str] = &["Chorus", "Ensemble", "Dim Chorus", "ADT Doubler"];
 /// The longest delay, in milliseconds.
 pub const MAX_DELAY_MS: f32 = 50.0;
 
-/// The parameters of [`FxKind::Chorus`](crate::FxKind::Chorus).
-pub const CHORUS_PARAMS: &[ParamDesc] = &[
+pub(crate) const CHORUS_PARAMS: &[ParamDesc] = &[
     ParamDesc::choice(1, "model", "Model", MODELS, 0),
     ParamDesc::log(2, "rate_hz", "Rate", Unit::Hz, 0.05, 10.0, 0.8),
     ParamDesc::linear(3, "depth_percent", "Depth", Unit::Percent, 0.0, 100.0, 50.0),

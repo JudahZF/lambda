@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# lambda-vm.service (plan section 03): one port server per VM port and QEMU, in one unit.
+# lambda-vm.service: one port server per VM port and QEMU, in one unit.
 # When any of them ends, the unit ends, and systemd starts it again (Restart=always, with a
 # start limit). QEMU cannot connect again to a port server, so they live and die together.
 #

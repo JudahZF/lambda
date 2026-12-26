@@ -1,9 +1,8 @@
 # Valve Preamp (tone + saturation)
 
-Status: **reference contract**, 3 October 2026. The dual stage (IDs 6 and 7) is a **draft**, 7 November 2026: PC only until Qubit adopts it. Kernel:
+Status: **reference contract**, 3 October 2026. The dual stage (IDs 6 and 7) is a **draft**, 7 November 2026: PC only. The Qubit engine of the other parts is removed ([README.md](README.md)). Kernel:
 `crates/lambda-dsp/src/fx/saturation.rs`, `ToneSaturation`, FX wire code 9.
-Operators see it as `Valve Preamp` (renamed 28 November 2026; the wire code,
-IDs and keys did not change).
+Operators see it as `Valve Preamp`.
 The requirements in [README.md](README.md) also apply.
 
 ## Purpose
@@ -16,7 +15,7 @@ effect, not a physical valve model. There is no automatic gain compensation.
 At default settings, small signals pass nearly unchanged after the declared
 delay; larger signals are saturated.
 
-The **Dual** stage setting (ID 6, added 7 November 2026) is a two-stage
+The **Dual** stage setting (ID 6) is a two-stage
 valve-style preamp. A second, triode-like stage follows the `tanh` stage in
 the same oversampled domain: an interstage coupling high-pass, its own drive,
 an asymmetric (biased) `tanh` curve that adds even harmonics, and an output
@@ -54,14 +53,7 @@ The bass shelf centre is fixed at **200 Hz**. The treble shelf centre is fixed a
 **4000 Hz**. These are base-rate frequencies, not oversampled frequencies.
 The FIR coefficients, shelf frequencies and latency are not parameters.
 
-For each parameter, a target change starts a new ramp from its current value.
-The ramp length is `R = round(0.020 * Fs)`: **960 frames at 48 kHz**, or **1920
-frames at 96 kHz**. At the change, calculate
-`step = (target - current) / R`. At each following base-rate frame, advance the
-value by this step. On frame R, assign the target exactly instead of adding the
-step. A change during a ramp starts a full new R-frame ramp. This also applies
-when the requested target equals the previous target. The reference uses the
-shared `Smoother`, including its binary32 rounding.
+Each parameter ramps by [README.md](README.md), "Exact ramp rule", at the base rate.
 
 Advance each smoother once per base-rate frame, before processing either
 channel. The resulting coefficients and gains apply to both channels. Do not
@@ -408,10 +400,10 @@ Use both rates and both widths, unless a row names one rate. All unlisted
 parameters use their defaults. Set controls and reset before a steady-state
 vector; use live `set_param` calls only for the automation vector. Reference
 input samples are the actual binary32 vector samples. These tolerances apply
-to the Qubit implementation; exact binary32 identity is not required between
+to a second implementation; exact binary32 identity is not required between
 CPU and FPGA.
 
-For general vector agreement, let `e[n] = y_qubit[n] - y_ref[n]`. Include one
+For general vector agreement, let `e[n] = y_test[n] - y_ref[n]`. Include one
 24-bit input-referred step, amplified by the largest small-signal wet-path gain
 in the vector:
 
@@ -427,7 +419,7 @@ the stages setting is `Dual`, and 1 in `Single`. Use the shelf magnitude
 formulas above, including their DC and Nyquist limits.
 For automation, include every ramped setting in these maxima. The allowance
 uses full wet gain even at a partial mix and ignores `tanh` compression; it is
-conservative in the small-signal region. It allows Qubit to quantise inputs or
+conservative in the small-signal region. It allows an implementation to quantise inputs or
 shelf state without requiring binary32 identity. It does not change the CPU
 regression tolerances.
 

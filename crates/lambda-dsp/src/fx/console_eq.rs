@@ -13,7 +13,6 @@ use super::saturation::{
     CHUNK, ChannelState, FrameControls, LATENCY_FRAMES, ShelfKind, StageTwoCurve, process_channels,
     shelf_coefficients,
 };
-use crate::curve::{Band as ResponseBand, Biquad, Response};
 
 /// High-pass corners, by choice index. `None` is Off.
 const HIGH_PASS_HZ: [Option<f32>; 5] = [None, Some(50.0), Some(80.0), Some(160.0), Some(300.0)];
@@ -193,15 +192,6 @@ impl ToneBand {
         }
     }
 
-    /// The settled response. A flat band's coefficients are the dry path,
-    /// as when `process` skips it.
-    fn response(&self) -> ResponseBand {
-        ResponseBand {
-            freq_hz: self.frequency.value(),
-            sections: [Biquad::from(self.coefficients), Biquad::UNITY],
-        }
-    }
-
     fn reset(&mut self) {
         self.frequency.jump(self.frequency.target());
         self.gain.jump(self.gain.target());
@@ -244,28 +234,6 @@ impl HighPass {
 
     fn is_settled(&self) -> bool {
         self.frequency.is_settled() && self.on.is_settled()
-    }
-
-    /// The settled response: the one-pole high-pass `x - low` of
-    /// [`HighPass::tick`], then the SVF section. The on weight is 0 or 1
-    /// when settled, and 0 is the dry path.
-    fn response(&self) -> ResponseBand {
-        // `low = G x + (1 - G) s` and `s' = 2 G x + (1 - 2 G) s` give
-        // `x - low = (1 - G)(1 - z^-1) / (1 - (1 - 2 G) z^-1)`.
-        let g = self.one_pole;
-        let one_pole = Biquad {
-            b: [1.0 - g, g - 1.0, 0.0],
-            a: [1.0, 2.0 * g - 1.0, 0.0],
-        };
-        let sections = if self.on.value() == 0.0 {
-            [Biquad::UNITY; 2]
-        } else {
-            [one_pole, Biquad::from(self.section)]
-        };
-        ResponseBand {
-            freq_hz: self.frequency.value(),
-            sections,
-        }
     }
 
     fn update(&mut self) {
@@ -328,7 +296,6 @@ impl HighPass {
 /// setting. At 0 dB drive its output is the exact delayed input.
 #[derive(Debug)]
 pub struct ConsoleEq {
-    channel_count: usize,
     high_pass: HighPass,
     low: ToneBand,
     mid: ToneBand,
@@ -348,16 +315,6 @@ pub struct ConsoleEq {
 }
 
 impl ConsoleEq {
-    /// Adds the high-pass, low, mid and high bands, then the output trim, to
-    /// a settled response. The transformer has unity small-signal gain.
-    pub(crate) fn add_response(&self, response: &mut Response) {
-        response.push(self.high_pass.response());
-        for band in [&self.low, &self.mid, &self.high] {
-            response.push(band.response());
-        }
-        response.set_trim(self.output_gain);
-    }
-
     fn update_controls(&mut self) {
         let sensitivity = (db_to_gain(self.drive.value()) - 1.0).max(MIN_SENSITIVITY);
         self.controls.drive_gain = sensitivity;
@@ -367,7 +324,7 @@ impl ConsoleEq {
 }
 
 impl Kernel for ConsoleEq {
-    const PARAMS: &'static [ParamDesc] = lambda_catalogue::fx::console_eq::CONSOLE_EQ_PARAMS;
+    const PARAMS: &'static [ParamDesc] = crate::FxKind::ConsoleEq.params();
 
     fn latency(_rate: SampleRate) -> u32 {
         32
@@ -388,7 +345,6 @@ impl Kernel for ConsoleEq {
             stage_two_curve: StageTwoCurve::new(rate),
         };
         let mut eq = Self {
-            channel_count: config.width().channels(),
             high_pass: HighPass::new(rate, 80.0, 0.0),
             low: ToneBand::new(Shape::LowShelf, rate, 110.0, 1.0),
             mid: ToneBand::new(Shape::Bell, rate, MID_HZ[2], 0.0),
@@ -444,9 +400,7 @@ impl Kernel for ConsoleEq {
         self.low.process(channels);
         self.mid.process(channels);
         self.high.process(channels);
-        let count = channels.len().min(self.channel_count);
-        let channels = &mut channels[..count];
-        let frames = channels.first().map_or(0, |channel| channel.len());
+        let frames = channels[0].len();
         for start in (0..frames).step_by(CHUNK) {
             let range = start..frames.min(start + CHUNK);
             if self.drive.is_settled() && self.engaged.is_settled() && self.output.is_settled() {

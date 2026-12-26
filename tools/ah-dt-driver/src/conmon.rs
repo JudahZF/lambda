@@ -46,10 +46,6 @@ impl ConMon {
     /// Opens the transport to the DT at `dt` (port 8700): replies on port
     /// 8702 of every interface and the reply group, joined on the interface
     /// that reaches the DT. `mac` goes in the header of each request.
-    ///
-    /// # Errors
-    ///
-    /// A socket did not open, with the reason.
     pub fn open(dt: Ipv4Addr, mac: [u8; 6], name: String) -> Result<Self, String> {
         let local = local_ip(dt).map_err(|error| format!("no route to {dt}: {error}"))?;
         let replies = shared(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, REPLY_PORT))
@@ -165,10 +161,6 @@ pub fn mac_text(mac: [u8; 6]) -> String {
 }
 
 /// Parses `00:04:c4:17:c7:16` (or with `-`).
-///
-/// # Errors
-///
-/// The text is not six hex bytes.
 pub fn parse_mac(text: &str) -> Result<[u8; 6], String> {
     let bytes: Vec<u8> = text
         .split([':', '-'])

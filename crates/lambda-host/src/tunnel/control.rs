@@ -4,7 +4,7 @@ use std::num::NonZeroU16;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use tunnel_device::{Client, ClientError, Device, Pending};
-use tunnel_types::cbor::{self, CborError};
+use tunnel_types::cbor;
 use tunnel_types::{
     ChannelRef, DeviceRecord, EndpointRecord, FlowRecord, ProtectGroups, ProtectRecord, QueryKind,
     Route, RouteOp, RouteOpKind, RouteRange, TxnReply,
@@ -92,34 +92,28 @@ impl TunnelControl {
 
     /// Every device of the system, in device order.
     pub fn devices(&self) -> Query<Vec<DeviceRecord>> {
-        query(&self.client, QueryKind::Devices, |bytes| {
-            cbor::decode(bytes)
-        })
+        query(&self.client, QueryKind::Devices)
     }
 
     /// Every declared endpoint of the system, in endpoint ID order.
     pub fn all_endpoints(&self) -> Query<Vec<EndpointRecord>> {
-        query(&self.client, QueryKind::Endpoints, |bytes| {
-            cbor::decode(bytes)
-        })
+        query(&self.client, QueryKind::Endpoints)
     }
 
     /// Every flow of the system, with its declared latency.
     pub fn flows(&self) -> Query<Vec<FlowRecord>> {
-        query(&self.client, QueryKind::Flows, |bytes| cbor::decode(bytes))
+        query(&self.client, QueryKind::Flows)
     }
 
     /// Every route of the system, in sink channel order.
     pub fn routes(&self) -> Query<Vec<Route>> {
-        query(&self.client, QueryKind::Routes, |bytes| cbor::decode(bytes))
+        query(&self.client, QueryKind::Routes)
     }
 
     /// Every protected group, with the side that the master holds for it
     /// (Tunnel ROUTE-91), in group order.
     pub fn protection(&self) -> Query<Vec<ProtectRecord>> {
-        query(&self.client, QueryKind::Protection, |bytes| {
-            cbor::decode(bytes)
-        })
+        query(&self.client, QueryKind::Protection)
     }
 
     /// Replaces every protected group of the system (Tunnel ROUTE-86).
@@ -176,20 +170,18 @@ impl TunnelControl {
     }
 }
 
-/// Sends a query through `client` and decodes its reply with `decode`. The
-/// client gives the reply as a tunnel-routing value; lambda-host reads it
+/// Sends a query through `client` and decodes its reply. The client gives the reply as a tunnel-routing value; lambda-host reads it
 /// through its CBOR form, with the tunnel-types record types.
-pub(super) fn query<T: 'static>(
-    client: &Client,
-    kind: QueryKind,
-    decode: fn(&[u8]) -> Result<T, CborError>,
-) -> Query<T> {
+pub(super) fn query<T>(client: &Client, kind: QueryKind) -> Query<T>
+where
+    T: for<'b> minicbor::Decode<'b, ()> + 'static,
+{
     let mut pending = client.query(kind, None);
     Query {
         poll: Box::new(move || {
             pending.try_take().map(|reply| {
                 reply.and_then(|value| {
-                    decode(&value.encode()).map_err(|_| ClientError::BadReply("query result"))
+                    cbor::decode(&value.encode()).map_err(|_| ClientError::BadReply("query result"))
                 })
             })
         }),

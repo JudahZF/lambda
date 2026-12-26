@@ -18,9 +18,6 @@ pub const TUNNEL_PATHS: &str = "Tunnel has at most two interfaces (A and B)";
 
 /// Parses the network interface `IPv4[/PREFIX]` of `flag`. The default
 /// prefix is 24.
-///
-/// # Errors
-/// The address or prefix is invalid.
 pub fn interface(flag: &str, text: &str) -> Result<tunnel_types::Interface, String> {
     let (ip, prefix) = text.split_once('/').unwrap_or((text, "24"));
     let address = ip
@@ -82,9 +79,6 @@ pub fn midi_port(name: &str) -> Result<(), String> {
 }
 
 /// Adds the MIDI port `name` to `names` once, after [`midi_port`].
-///
-/// # Errors
-/// The name is not valid.
 pub fn add_midi_port(names: &mut Vec<String>, name: &str) -> Result<(), String> {
     midi_port(name)?;
     if !names.iter().any(|other| other == name) {
@@ -108,9 +102,6 @@ fn midi_ports(names: &[String]) -> Result<Vec<String>, String> {
 /// Checks the Mackie Control surface: one main unit, at most
 /// [`lambda_protocol::MAX_EXTENDERS`] extenders, each port once, and no port
 /// of the MIDI map (one fader move would then act twice).
-///
-/// # Errors
-/// The surface breaks one of these rules.
 fn check_surface(settings: &crate::Settings) -> Result<(), String> {
     let Some(surface) = &settings.surface else {
         return Ok(());
@@ -330,7 +321,7 @@ pub fn change(
         }
         HostChange::DriverOn { .. } | HostChange::DriverSetting { .. } => {
             // They need the packages: the control loop applies them
-            // (`preamp::Drivers::change`).
+            // (`preamp::Drivers::validate_change`).
             return Err("only a running host changes preamp drivers".into());
         }
     }
@@ -436,10 +427,7 @@ pub struct RoleOptions {
 }
 
 impl RoleOptions {
-    /// The role flags. Each takes a value.
-    pub const FLAGS: [&str; 3] = ["--role", "--group", "--peer"];
-
-    /// Takes one of [`Self::FLAGS`] and its value.
+    /// Takes `--role`, `--group` or `--peer` and its value.
     ///
     /// # Errors
     /// The flag is given twice, is not a role flag, or its value is

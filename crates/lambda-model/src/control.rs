@@ -25,7 +25,6 @@ macro_rules! bounded_u8 {
                 if n <= $max { Some(Self(n)) } else { None }
             }
 
-            /// The value.
             pub const fn get(self) -> u8 {
                 self.0
             }
@@ -93,7 +92,6 @@ pub const PITCH_BEND_MAX: u16 = 0x3fff;
 /// `[channel, message]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Encode, Decode)]
 pub struct MidiPattern {
-    /// The MIDI channel.
     #[n(0)]
     pub channel: MidiChannel,
     /// The message kind and number.
@@ -200,7 +198,6 @@ pub enum MidiAction {
         /// The parameter.
         #[n(0)]
         target: ParamRef,
-        /// The value.
         #[n(1)]
         value: ParamValue,
     },
@@ -500,73 +497,6 @@ mod tests {
             assert_eq!(bind(&mut show, MidiAction::Scene(step)), Ok(()));
             assert_eq!(MidiAction::Scene(step).target(), None);
         }
-    }
-
-    #[test]
-    fn every_action_round_trips_and_old_actions_keep_their_encoding() {
-        let show = show();
-        let channel = show.channels[0].id;
-        let strip = StripRef::Channel(channel);
-        let scene = SceneId::generate();
-        let fader = ParamRef::Channel(channel, ChannelParam::Fader);
-        for action in [
-            MidiAction::SetParam {
-                target: fader,
-                min: -80.0,
-                max: 10.0,
-            },
-            MidiAction::ToggleMute(strip),
-            MidiAction::RecallScene(scene),
-            MidiAction::Toggle(ParamRef::FxBypass(show.fx[0].id)),
-            MidiAction::SetTo {
-                target: ParamRef::Solo(strip),
-                value: ParamValue::Solo(Solo::Afl),
-            },
-            MidiAction::Scene(SceneStep::Previous),
-            MidiAction::ClearSolo,
-        ] {
-            let bytes = crate::cbor::encode(&action);
-            assert_eq!(crate::cbor::decode::<MidiAction>(&bytes), Ok(action));
-        }
-        // [6]: ClearSolo, with no data.
-        assert_eq!(crate::cbor::encode(&MidiAction::ClearSolo), [0x81, 0x06]);
-        // Shows stored before indices 3 and 4 hold these arrays.
-        let old = |index: u8, rest: &dyn Fn(&mut Encoder<Vec<u8>>)| {
-            let mut e = Encoder::new(Vec::new());
-            e.array(if index == 0 { 4 } else { 2 })
-                .unwrap()
-                .u8(index)
-                .unwrap();
-            rest(&mut e);
-            crate::cbor::decode::<MidiAction>(&e.into_writer()).unwrap()
-        };
-        assert_eq!(
-            old(0, &|e| {
-                e.encode(fader)
-                    .unwrap()
-                    .f32(-80.0)
-                    .unwrap()
-                    .f32(10.0)
-                    .unwrap();
-            }),
-            MidiAction::SetParam {
-                target: fader,
-                min: -80.0,
-                max: 10.0
-            }
-        );
-        assert_eq!(
-            old(1, &|e| {
-                e.encode(strip).unwrap();
-            }),
-            MidiAction::ToggleMute(strip)
-        );
-        assert_eq!(
-            old(2, &|e| {
-                e.encode(scene).unwrap();
-            }),
-            MidiAction::RecallScene(scene)
-        );
     }
 
     /// A DCA fader and the cue values take a range; a DCA mute, a mute

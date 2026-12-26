@@ -78,10 +78,6 @@ impl Transport for Box<dyn Transport> {
 }
 
 /// The driver of the program, made from the hello's settings.
-///
-/// # Errors
-///
-/// A setting is not valid, or the `ConMon` sockets did not open.
 pub fn from_hello(hello: &HostHello) -> Result<DtDriver<Box<dyn Transport>>, String> {
     let setting = |key| hello.setting(key).unwrap_or("").trim();
     let transport: Box<dyn Transport> = match setting("transport") {
@@ -269,11 +265,6 @@ impl SimDt {
             channels: [Preamp::from_flags(Gain::DT_DEFAULT, 0); dt::CHANNELS as usize],
             present: true,
         }
-    }
-
-    /// One channel's settings now.
-    pub fn channel(&self, channel: u8) -> Option<Preamp> {
-        self.channels.get(usize::from(channel)).copied()
     }
 
     /// The DT goes off the network (`false`) or comes back.

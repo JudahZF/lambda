@@ -6,7 +6,6 @@
 
 #![allow(clippy::float_cmp, reason = "the fake device's values are exact")]
 
-#[allow(dead_code, reason = "this test starts no private jackd")]
 mod support;
 
 use std::net::{Ipv4Addr, SocketAddr};
@@ -103,8 +102,8 @@ fn a_remote_client_sets_a_preamp_gain_and_reads_the_true_value() {
     );
 }
 
-/// Plan F2 end to end: another controller steps the gain of a preamp that
-/// this engine does not own; the host report gives the input's offset.
+/// End to end: another controller steps the gain of a preamp that this
+/// engine does not own; the host report gives the input's offset.
 /// `ClearCompensation` takes it away.
 #[test]
 fn a_step_by_another_controller_shows_an_offset_until_it_is_cleared() {

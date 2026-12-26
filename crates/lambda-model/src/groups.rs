@@ -119,10 +119,6 @@ pub fn combined_fader_db(own: f32, dcas: impl IntoIterator<Item = f32>) -> f32 {
 
 impl Show {
     /// The DCA group with `id`.
-    ///
-    /// # Errors
-    ///
-    /// [`ModelError::NotFound`].
     pub fn dca(&self, id: DcaId) -> Result<&Dca, ModelError> {
         self.dcas
             .iter()
@@ -131,10 +127,6 @@ impl Show {
     }
 
     /// The mute group with `id`.
-    ///
-    /// # Errors
-    ///
-    /// [`ModelError::NotFound`].
     pub fn mute_group(&self, id: MuteGroupId) -> Result<&MuteGroup, ModelError> {
         self.mute_groups
             .iter()
@@ -143,10 +135,6 @@ impl Show {
     }
 
     /// The members of `group`.
-    ///
-    /// # Errors
-    ///
-    /// [`ModelError::NotFound`].
     pub fn members(&self, group: GroupRef) -> Result<&[StripRef], ModelError> {
         match group {
             GroupRef::Dca(id) => self.dca(id).map(|dca| &dca.members[..]),
@@ -155,10 +143,6 @@ impl Show {
     }
 
     /// The operator name of `group`.
-    ///
-    /// # Errors
-    ///
-    /// [`ModelError::NotFound`].
     pub fn group_name(&self, group: GroupRef) -> Result<&str, ModelError> {
         match group {
             GroupRef::Dca(id) => self.dca(id).map(|dca| &dca.name[..]),

@@ -2,7 +2,7 @@
 
 OSC controls the running show over UDP and sends feedback to senders that
 ask for it. It is off by default. The settings are part of the show
-(`Show.osc`, set on the Setup screen): `OscSettings.enabled` turns the
+(`Show.osc`): `OscSettings.enabled` turns the
 listener on, and `OscSettings.port` selects the port (default: 9000).
 `OscServer::start` listens on all IPv4 interfaces. `OscServer::bind` can
 restrict the listener to a control interface or loopback, but the host uses
@@ -18,8 +18,7 @@ Lambda sends OSC to two kinds of destination, and to no other:
 
 1. **Subscribers** of the listener: senders that ask for feedback with
    `/lambda/subscribe` (see "Feedback"). The listener sends only to them.
-2. **Object renderers** that the show names (`Show.renderers`, set on the
-   Setup screen): the host sends each channel's position to the renderer
+2. **Object renderers** that the show names (`Show.renderers`): the host sends each channel's position to the renderer
    object that the channel names (see "Object renderers"). This does not
    need the listener; it runs while the listener is off.
 

@@ -287,10 +287,6 @@ pub(crate) async fn read_head<S: AsyncRead + Unpin>(stream: &mut S) -> io::Resul
 }
 
 /// Answers one HTTP request, including content negotiation and cache validation.
-///
-/// # Errors
-///
-/// The write fails.
 pub(crate) async fn answer<S: AsyncWrite + Unpin>(
     stream: &mut S,
     head: &Head,
@@ -413,7 +409,6 @@ mod tests {
         std::fs::write(dir.join("assets/main-1234567890abcdef.js.br"), b"br").unwrap();
         std::fs::write(dir.join("fonts/Inter-Regular.woff2"), b"font").unwrap();
         std::fs::write(dir.join("assets/ignored.map"), b"sourcemap").unwrap();
-        #[cfg(unix)]
         std::os::unix::fs::symlink("../index.html", dir.join("assets/index.js.br")).unwrap();
 
         let files = WebFiles::load(&dir).unwrap();

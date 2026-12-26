@@ -4,7 +4,7 @@
 use lambda_preamp_driver::{
     Device, DriverHello, DriverMessage, Error, GainSpan, HighPass, HostHello, HostMessage, Input,
     InputState, MAX_MESSAGE_BYTES, Manifest, ManifestError, Message, Offer, Platform, Route, Set,
-    SettingValue, State, Value, Values, read_frame, read_message, write_frame, write_message,
+    SettingValue, State, Value, Values, read_frame, write_frame, write_message,
 };
 use minicbor::Encoder;
 
@@ -247,7 +247,7 @@ fn the_framing_keeps_its_limit_and_reports_the_end() {
     let mut reader = pipe.as_slice();
     assert_eq!(read_frame(&mut reader).unwrap(), largest);
     assert_eq!(
-        read_message::<HostMessage>(&mut reader).unwrap(),
+        HostMessage::decode(&read_frame(&mut reader).unwrap()).unwrap(),
         Some(HostMessage::InControl(true))
     );
     assert!(matches!(read_frame(&mut reader), Err(Error::End)));
@@ -272,7 +272,7 @@ const EXAMPLE_MANIFEST: &str = r#"{
   "homepage": "an unknown key is ignored"
 }"#;
 
-/// The manifest of plan section 03 reads, and matches the schema.
+/// The example manifest reads, and matches the schema.
 #[test]
 fn the_plan_manifest_reads_and_matches_the_schema() {
     let manifest = Manifest::parse(EXAMPLE_MANIFEST).unwrap();

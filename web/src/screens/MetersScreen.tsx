@@ -17,7 +17,7 @@ export default function MetersScreen() {
   const tpRef = React.useRef<HTMLSpanElement>(null);
   const corrRef = React.useRef<HTMLSpanElement>(null);
 
-  // Imperative 12 Hz textContent updates (zero React re-renders!)
+  // At most 12 text updates per second, outside React.
   React.useEffect(() => {
     const write = (el: HTMLElement | null, text: string) => {
       if (el && el.textContent !== text) el.textContent = text;

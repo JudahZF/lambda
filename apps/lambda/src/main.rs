@@ -319,7 +319,6 @@ fn run(options: cli::Options) -> Result<(), Box<dyn std::error::Error>> {
     save_host_options(&options)?;
     let host = Arc::new(Host::start(HostConfig {
         data: options.data,
-        #[cfg(unix)]
         plugins: Some(lambda_host::plugins::helper_dir()),
         fake_preamps: options
             .fake_preamps

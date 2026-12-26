@@ -1,6 +1,5 @@
 //! Plug-in racks in the real host: Superposition's workers, native and
-//! Windows under Wine, on a private JACK server (see `support`; product plan
-//! section 04, phase P2).
+//! Windows under Wine, on a private JACK server (see `support`).
 //!
 //! The JACK tests need the `plugins` dev shell, which sets:
 //!
@@ -16,7 +15,6 @@
 #![cfg(target_os = "linux")]
 
 // Not every shared helper is used here.
-#[allow(dead_code)]
 mod support;
 
 use std::ffi::OsString;
@@ -495,8 +493,7 @@ fn set(
     );
 }
 
-/// Spec (product plan section 04, failure and latency changes): with the
-/// test plug-in in a native rack (reserve 256 frames),
+/// With the test plug-in in a native rack (reserve 256 frames),
 ///
 /// - a latency change inside the reserve is silent: the rack keeps running
 ///   and its output keeps the declared latency;

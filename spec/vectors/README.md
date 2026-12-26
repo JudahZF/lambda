@@ -1,10 +1,10 @@
 # Lambda DSP reference vectors
 
 These files come from `tools/lambda-vectors` and the reference kernels in
-`crates/lambda-dsp`. The contract is [the DSP specification](../dsp/README.md).
+`crates/lambda-dsp`. The contract is `spec/dsp/`.
 The files are per kernel, not per engine. Do not add the engine's block latency.
-Reverb and delay are included for future implementations; neither is in the
-current Qubit FX baseline.
+[The DSP specification](../dsp/README.md) says which files a second
+implementation has used.
 
 ## Generate and check
 
@@ -20,11 +20,9 @@ Both commands accept an optional directory after the command. The default is
 this `spec/vectors` directory, resolved from the tool's manifest, not the current
 working directory. `generate` replaces every CBOR file (one per kernel, the base operations, the
 channel delay of the PC engine, the signal generator, the bus formats, the automixer and the
-preamp model) and this
-document. It
+preamp model). It
 does not delete other files. `check` renders in memory, compares every byte,
-and fails on missing, changed or unexpected `.cbor` files. It also checks this
-document. It never writes. There are no timestamps, random seeds from the OS,
+and fails on missing, changed or unexpected `.cbor` files. It never writes. There are no timestamps, random seeds from the OS,
 path names or unordered maps in the encoded data.
 
 ## CBOR format, version 1
@@ -53,7 +51,7 @@ Do not interpret these byte strings as CBOR floating-point arrays.
 | Key | Value |
 | --- | --- |
 | 0 | Format version, currently 1 |
-| 1 | Kind code: 0 base (`base.cbor` and `channel_delay.cbor`); 1..27 the `FxKind` wire code; 256 the signal generator; 257 the bus formats (`panner.cbor`); 258 the automixer (`automix.cbor`); 259 the preamp model of a channel (`preamp_model.cbor`). 256 to 259 are not FX kinds |
+| 1 | Kind code: 0 base (`base.cbor` and `channel_delay.cbor`); 1..31 the `FxKind` wire code; 256 the signal generator; 257 the bus formats (`panner.cbor`); 258 the automixer (`automix.cbor`); 259 the preamp model of a channel (`preamp_model.cbor`). 256 to 259 are not FX kinds |
 | 2 | Human-readable kind name |
 | 3 | DSP spec path relative to the Lambda workspace |
 | 4 | Array of case maps |
@@ -119,7 +117,7 @@ are zero-based. A ramp's first affected frame uses its first step.
 | 10 | Bus delay; 1 = whole-sample delay; as code 4 with a 680 ms ring (32 640 frames at 48 kHz, 65 280 at 96 kHz) |
 | 11 | Stereo mode and width of a stereo channel; 1 = mode code 0..5 (L/R, R/L, mono, L/L, R/R, M/S), 2 = width 0..1; stereo input only |
 | 12 | Signal generator; IDs are `Generator::PARAMS` (1 kind, 2 frequency Hz, 3 level dBFS, 4 on); no input planes (input width 0), one output plane |
-| 13 | Channel delay of the PC engine; 1 = whole-sample delay; as code 4 with a 340 ms ring (16 320 frames at 48 kHz, 32 640 at 96 kHz). In `channel_delay.cbor`. Code 4 is the 10 ms ring of the Qubit role |
+| 13 | Channel delay of the PC engine; 1 = whole-sample delay; as code 4 with a 340 ms ring (16 320 frames at 48 kHz, 32 640 at 96 kHz). In `channel_delay.cbor`. Code 4 is the 10 ms ring of an engine that states no maximum |
 | 14 | Panner gains of a bus format; 1 = format code (the channel count), 2 = azimuth °, 3 = elevation °, 4 = divergence 0..1, 5 = centre share 0..1, 6 = LCR pan −1..+1. One input frame of 1.0; one output plane per channel holding its gain. In `panner.cbor` |
 | 15 | Fold to stereo; 1 = format code. Input planes are the bus channels in order; output planes are Lo and Ro. In `panner.cbor` |
 | 16 | Automix group; 1 = member count N, 2 = mode (0 gain sharing, 1 NOM), 3 = NOM threshold dB, 4 = NOM step dB, 10 + i = sides of member i (1 or 2), 30 + i = weight of member i in dB, 50 + i = 1 if member i takes part, 70 + i = 1 if member i is a chair. Input and output planes are the sides of every member in member order. Each member starts with its weight and participation settled and its gate closed; events set IDs 30 + i, 50 + i and 70 + i. In `automix.cbor` (`spec/dsp/automix.md`) |
@@ -192,8 +190,9 @@ settled EQ response, ordered EQ bands, static dynamics and detector time steps,
 de-esser waveform steps, saturation latency and spectra, all reverb modes,
 and long and fractional delay taps and ping-pong routing.
 
-EQ parameter-change morph/sweep pass/fail vectors are **not generated**. The
-Qubit bank-update schedule and checkpoint warm-up have not been agreed. Short
+EQ parameter-change morph/sweep pass/fail vectors are **not generated**: a
+second implementation must first agree the bank-update schedule and checkpoint
+warm-up. Short
 EqBand and HP/LP zero-state impulse/sweep/noise traces are diagnostic only;
 they carry no sample residual check. Settled response cases carry the allowed
 response tolerance. Eq4/Eq8 numbered-series and flat cases use the explicit

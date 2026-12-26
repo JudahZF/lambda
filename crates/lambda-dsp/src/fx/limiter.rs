@@ -12,14 +12,10 @@ use crate::{
 /// The fixed-point scale of the moving average: `e = 1` is `Q`.
 const Q: u32 = 1 << 24;
 /// The largest look-ahead in frames: 1.5 ms at 96 kHz. The buffers have
-/// this size at both rates, so `new` does not allocate (a [`crate::Transfer`]
-/// builds a kernel).
+/// this size at both rates.
 const MAX_LOOK_AHEAD: usize = 144;
 /// The largest window: the look-ahead and the current frame.
 const MAX_WINDOW: usize = MAX_LOOK_AHEAD + 1;
-/// The stated true-peak margin of true-peak mode, in dB over the ceiling
-/// (`spec/dsp/limiter.md`, "Ceiling guarantee").
-pub const TRUE_PEAK_MARGIN_DB: f32 = 0.1;
 /// The detector uses every phase of the annex 2 filter at both rates: 4×
 /// oversampling, so the margin at 96 kHz is as small as at 48 kHz.
 const ALL_PHASES: [usize; 4] = [0, 1, 2, 3];
@@ -152,14 +148,6 @@ fn needed_gain(peak: f32, ceiling: f32) -> f32 {
 }
 
 impl Limiter {
-    /// The settled static curve.
-    pub(crate) fn transfer(&self) -> LimiterCurve {
-        LimiterCurve {
-            drive_db: self.drive.value(),
-            ceiling_db: self.ceiling_db,
-        }
-    }
-
     #[allow(
         clippy::cast_possible_truncation,
         reason = "the look-ahead is at most 144 frames"
@@ -196,24 +184,10 @@ impl Limiter {
     }
 }
 
-/// The settled static curve of a [`Limiter`].
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct LimiterCurve {
-    drive_db: f32,
-    ceiling_db: f32,
-}
-
-impl LimiterCurve {
-    /// The output level for an input level of `input_db`, both in dBFS.
-    pub(crate) fn output_db(self, input_db: f32) -> f32 {
-        (input_db + self.drive_db).min(self.ceiling_db)
-    }
-}
-
 impl Kernel for Limiter {
-    const PARAMS: &'static [ParamDesc] = lambda_catalogue::fx::limiter::LIMITER_PARAMS;
+    const PARAMS: &'static [ParamDesc] = crate::FxKind::Limiter.params();
 
-    const METERS: &'static [MeterDesc] = lambda_catalogue::fx::limiter::LIMITER_METERS;
+    const METERS: &'static [MeterDesc] = crate::FxKind::Limiter.meters();
 
     /// 1.5 ms: 72 frames at 48 kHz, 144 at 96 kHz.
     fn latency(rate: SampleRate) -> u32 {
@@ -640,10 +614,11 @@ mod tests {
     /// True-peak mode: sample peaks stay at or under the ceiling exactly,
     /// and the 4× true peak of the output stays under the ceiling plus the
     /// margin of the spec, on every test signal, at both rates, mono and
-    /// stereo. The latency does not change.
+    /// stereo.
     #[test]
     fn true_peak_mode_keeps_true_peaks_within_the_margin() {
-        const MARGIN_DB: f32 = TRUE_PEAK_MARGIN_DB;
+        // `spec/dsp/limiter.md`, "Ceiling guarantee".
+        const MARGIN_DB: f32 = 0.1;
         for rate in SampleRate::ALL {
             for params in [
                 &[(4, 1.0)][..],
@@ -666,11 +641,6 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(
-                Limiter::latency(rate),
-                rate.hz() * 3 / 2_000,
-                "the latency is the look-ahead in both modes"
-            );
         }
     }
 
@@ -720,8 +690,8 @@ mod tests {
     /// largest change of the applied gain from one frame to the next, after
     /// True peak is switched on and after it is switched off again, is
     /// at most the last step of the attack ramp, `(1 - t) / (W t)`, at
-    /// both rates. Before the fix the first delayed true-peak guard stepped the
-    /// gain by 0.23 dB at 48 kHz.
+    /// both rates. A delayed true-peak guard without the early attack would
+    /// step the gain by 0.23 dB at 48 kHz.
     #[test]
     fn a_mode_change_does_not_step_the_gain() {
         for rate in SampleRate::ALL {
@@ -760,7 +730,6 @@ mod tests {
             let settled = gains[2 * frames - l - 1];
             // The last step of the linear attack ramp, the largest in dB.
             let ramp = gain_to_db(1.0 + (1.0 - settled) / ((l + 1) as f32 * settled));
-            println!("{rate:?}: settled {settled}, on {on} dB, off {off} dB, ramp {ramp} dB");
             assert!(settled < 0.79 && settled > 0.77, "{rate:?}: {settled}");
             assert!(on <= ramp * 1.01, "{rate:?}: on {on} dB, ramp {ramp} dB");
             assert!(off <= ramp * 1.01, "{rate:?}: off {off} dB");

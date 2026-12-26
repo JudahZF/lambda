@@ -5,8 +5,6 @@ Ambience modes are a **draft**, 7 November 2026; the wet cuts, early
 reflections and bass decay (IDs 9 to 12) are a **draft**, 28 November 2026.
 Kernel:
 `crates/lambda-dsp/src/fx/reverb.rs`. FX kind: `Reverb` (wire code 10).
-This is the first implemented parameter schema. Reverb is not in the current
-Qubit baseline. These rules also apply to a later Qubit implementation.
 
 ## Purpose
 
@@ -44,21 +42,16 @@ defaults these four controls are exact bypasses.
 ID 4 was the unimplemented `damping_hz` draft. It is removed and reserved. An
 implementation MUST NOT reuse it. Unknown IDs, including 4, do nothing.
 Callers supply finite values in the descriptor range; choice values are whole
-numbers. The kernel also ignores a mode value other than 0 to 4. Classic
-and Ambience were appended on 7 November 2026; modes 0 to 2 are unchanged,
-bit for bit. IDs 9 to 12 were appended on 28 November 2026. At their
-defaults every mode is unchanged, bit for bit.
+numbers. The kernel also ignores a mode value other than 0 to 4. An invalid
+mode such as 1.5 and reserved ID 4 change neither the mode nor the output.
+IDs 9 to 12 are exact bypasses at their defaults, also after a move away and
+back and a reset.
 
 For normalized UI position `u` in `[0,1]`, a Linear taper is
 `min + u*(max-min)`. A Log taper is `min*(max/min)^u`. Taper controls the UI,
 not the audio ramp. No other parameter curve is implied.
 
-A continuous update starts a new ramp from the current value. Its length is
-`N = round(0.020*Fs)`: 960 frames at 48 kHz and 1920 frames at 96 kHz.
-Compute the `f32` step `(target-current)/N` once. Tick before processing each
-frame: add the step on the first `N-1` ticks, and set the value exactly to the
-target on tick `N`. A new update, including one to the same target, restarts
-all `N` ticks. Creation and reset have settled controls.
+Continuous ramps follow [README.md](README.md), "Exact ramp rule".
 
 Mode changes take effect on the next frame. They preserve delay contents,
 filter state and modulation phase, and restart the absorption coefficient
@@ -515,8 +508,7 @@ Two reference runs with the same input and frame-aligned parameter events
 MUST be bit-identical. Splitting the same frames into blocks of 1, 7, 128 or
 1024 MUST NOT change any output bit, even during a control ramp. A reset
 response MUST be bit-identical to a fresh, settled instance with the same
-targets. Modes 0 to 2 MUST stay bit-identical to the kernel before Classic
-and Ambience were added; their vectors did not change. Modulation seeds, integer steps and control-update frame indices
+targets. Modulation seeds, integer steps and control-update frame indices
 MUST match, not merely have a similar frequency.
 
 For another implementation, compare samples over each complete vector:
@@ -538,115 +530,30 @@ For another implementation, compare samples over each complete vector:
 These are conformance limits, not permission to use a different interpolation,
 modulation generator, matrix, or absorption design.
 
-### Impulse energy decay
+### Measured properties
 
-For each rate, render a ten-second mono impulse (`x[0]=1`, all later input
-zero), Hall and Classic modes, decays 800 and 2400 ms, damping 0%, and
-other defaults. Ambience is not measured this way: its early reflections
-bend the start of the energy curve.
-Compute the Schroeder energy decay in `f64`:
-
-```text
-E[n] = sum(output[k]^2, k=n..last_frame)
-level[n] = 10*log10(E[n]/E[0])
-```
-
-Fit a straight line `level=slope*time+intercept` by ordinary least squares,
-using every sample with level from -35 to -5 dB inclusive. Time is `n/Fs`
-seconds. Infer RT60 as `-60/slope`. Each of the eight measurements MUST be
-within **15%** of the setting. Ten seconds includes enough tail for these
-settings; no noise-floor subtraction or dry-path sample removal is used.
-Damping 0% isolates the RT60 law from the intentional high-frequency decay.
-
-### Maximum-decay stability
-
-Render 20 seconds of independent stereo noise for all five modes at both rates.
-Set decay 10000 ms, damping 0%, size 50%, predelay 200 ms; keep width and mix
-at 100%. The small size gives the highest feedback gains and shortest loops.
-Start a test-only `u32` generator at `0x12345678` for each run. For each
-frame, generate left first, then right:
+Every row runs at both rates. Unlisted controls have their defaults. The noise
+is a `u32` generator that starts at `0x12345678` for each run and gives the
+left sample first, then the right:
 
 ```text
 seed = (1664525*seed + 1013904223) mod 2^32
 sample = f32(seed >> 8)/8388608 - 1
 ```
 
-Every output sample MUST be finite and have magnitude **below 8.0**. This is
-an engineering headroom check for this stimulus, not a limiter ceiling or a
-bound for arbitrary input. The input diffusers and FDN contain no runtime
-random generator; this generator is only the vector stimulus.
+| Property | Stimulus and method | Limit |
+| --- | --- | --- |
+| 10 s RT60 measurement | A ten-second mono impulse; Hall and Classic; decay 800 and 2400 ms; damping 0%. Schroeder decay in `f64`: `E[n] = sum(output[k]^2, k=n..last_frame)`, `level[n] = 10*log10(E[n]/E[0])`. Fit `level` against `n/Fs` by least squares over the samples from -35 to -5 dB. RT60 is `-60/slope`. Ambience is not measured: its early reflections bend the start | Within 15% of the setting |
+| 20 s sustained-noise stability test | Independent stereo noise; all five modes; decay 10000 ms, damping 0%, size 50% (the highest feedback gains), predelay 200 ms, width and mix 100%. Also Hall and Plate at bass decay 2 and early reflections 100% | Every sample finite and below 8.0: headroom for this stimulus, not a ceiling |
+| Decorrelation | A three-second stereo impulse, both inputs 1; every mode. `sum(L*R)/sqrt(sum(L*L)*sum(R*R))` over 0.1 s to 2 s | Magnitude below 0.35; at width 0% both outputs bit-identical |
+| Predelay | One-second Hall impulse at predelay 0 and 100 ms; the first nonzero left sample | Shift within one frame of `Fs/10` |
+| Mix 0% | Finite, non-subnormal input | Bit-identical from frame zero |
+| Wet cuts | A three-second mono impulse, decay 800 ms; the DFT magnitude | Low cut 500 Hz: more than 12 dB down at 50 Hz, less than 0.5 dB at 8 kHz. High cut 1000 Hz: more than 12 dB down at 8 kHz, less than 0.5 dB at 50 Hz |
+| Early reflections at 100% | The energy share of the first 30 ms | Rises by more than 0.05 in modes 0 to 3, and rises for Ambience |
+| Bass decay `b` = 0.5, 1, 2 | Decay 1500 ms; DC RT60 from `g0*(1+k1)`; the ratio of 60 Hz to 4 kHz energy after the first second | RT60 within 0.01% of `1.5*b` s; the ratio rises with `b` |
+| Early energy | A three-second mono impulse, predelay 0; the energy share of the first 30 ms | Above 0.5 for Ambience (the reference gives about 0.92), below 0.1 for Hall |
 
-### Stereo decorrelation, predelay and dry latency
-
-For each rate and each of the five modes, render a three-second stereo impulse with both
-inputs 1 at frame zero. Use descriptor defaults except the selected mode.
-Measure frames from 0.1 seconds inclusive to 2 seconds exclusive:
-
-```text
-correlation = sum(L*R)/sqrt(sum(L*L)*sum(R*R))
-```
-
-Its absolute value MUST be below **0.35**. Repeat a one-second impulse at
-width 0%: both reference outputs MUST be bit-identical. This correlation is
-an energy-normalized cross-correlation at zero lag, without mean subtraction.
-
-For each rate and width, compare one-second Hall impulse vectors with
-predelay 0 and 100 ms. Find the first nonzero left/mono output sample.
-The onset shift MUST be within one frame of `Fs/10`. Repeat with mix 0%:
-finite, non-subnormal input MUST pass through bit-identically, starting at
-frame zero. The latency API MUST return 0.
-
-### Control-ramp and reset regression
-
-For each rate and width, generate one second of noise with the same generator
-law, seed `0x89abcdef`. Fill each entire channel in channel-index order.
-Create two default instances, then set decay 2700 ms, damping 75%, and size
-120%, without reset. Render one with 1024-frame blocks and one with
-seven-frame blocks. Outputs MUST match bit for bit. Reset both, render the
-same input with one-frame and 1024-frame blocks, and compare both outputs to
-a fresh instance settled at those targets. All three MUST match bit for bit.
-
-### Maximum ring-read regression
-
-At both rates, check every allocated ring at its maximum delay listed above.
-Push one unit impulse, then zeros. A fractional tap with fraction `q` MUST
-return `1-q` and `q` on its two adjacent frames. An integer predelay MUST
-return the impulse at exactly its delay. Also process a stereo Hall frame
-at size 200%, predelay 200 ms and the positive modulation peak. Run this
-check in a debug build so integer overflow checks are on.
-
-### Mode-change regression
-
-At both rates, process settled Hall audio until delay and absorption state
-are populated and the coefficient clock is not zero. Change to Room. Delay
-contents, write indices, absorption state and phases MUST stay unchanged
-at the update. After the next frame, absorption gains and poles MUST match
-a fresh, settled Room instance at the same controls. Invalid mode 1.5 and
-reserved ID 4 with value 1000 MUST change neither mode nor output relative
-to an instance without those updates.
-
-### Added controls
-
-At both rates, both widths and all five modes, an instance that moves IDs
-9 to 12 away and back to 0 Hz, 20000 Hz, 0% and 1, then resets, MUST give
-the impulse response of a default instance bit for bit. With decay 800 ms,
-a 500 Hz low cut MUST cut the DFT magnitude of a three-second mono impulse
-response by more than 12 dB at 50 Hz and change it by less than 0.5 dB at
-8 kHz; a 1000 Hz high cut MUST cut 8 kHz by more than 12 dB and change
-50 Hz by less than 0.5 dB. Early reflections at 100% MUST raise the share of
-energy in the first 30 ms by more than 0.05 for modes 0 to 3, and raise it
-for Ambience. At bass decays 0.5, 1 and 2 with decay 1500 ms, the DC RT60
-inferred from `g0*(1+k1)` MUST be within 0.01% of `1.5*b` seconds, and the
-ratio of 60 Hz to 4 kHz energy after the first second MUST rise with `b`.
-The maximum-decay stability test also runs Hall and Plate at bass decay 2
-and early reflections 100%.
-
-### Ambience early energy
-
-At both rates, render a three-second mono impulse with predelay 0 and other
-defaults. The share of output energy in the first 30 ms MUST be above 0.5
-for Ambience (the reference gives about 0.92) and below 0.1 for Hall.
-The block-split and reset regression above also runs in Ambience.
+The other checks are the unit tests of `reverb.rs`.
 
 ### Reference vector cases
 

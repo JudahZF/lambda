@@ -7,10 +7,8 @@ use super::ROOTS;
 /// The largest voice delay.
 pub const MAX_DELAY_MS: f32 = 100.0;
 
-/// The mode choices.
-pub const MODES: &[&str] = &["AutoKey", "Fixed"];
-/// The scale choices.
-pub const SCALES: &[&str] = &[
+const MODES: &[&str] = &["AutoKey", "Fixed"];
+const SCALES: &[&str] = &[
     "Major",
     "Minor",
     "Pent. major",
@@ -61,16 +59,14 @@ macro_rules! voice_params {
     };
 }
 
-/// The parameters of [`FxKind::Harmoniser`](crate::FxKind::Harmoniser).
-pub const HARMONISER_PARAMS: &[ParamDesc] = voice_params![
+pub(crate) const HARMONISER_PARAMS: &[ParamDesc] = voice_params![
     (1, 2.0, -3.0, -50.0, 8.0, 4.0),
     (2, -3.0, -3.0, 50.0, 14.0, -4.0),
     (3, 4.0, f32::NEG_INFINITY, -85.0, 20.0, 7.0),
     (4, 7.0, f32::NEG_INFINITY, 85.0, 26.0, -7.0),
 ];
 
-/// The meter values of [`FxKind::Harmoniser`](crate::FxKind::Harmoniser).
-pub const HARMONISER_METERS: &[MeterDesc] = &[MeterDesc {
+pub(crate) const HARMONISER_METERS: &[MeterDesc] = &[MeterDesc {
     id: MeterId(1),
     key: "detected_midi",
     name: "Detected note",

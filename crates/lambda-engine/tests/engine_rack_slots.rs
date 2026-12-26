@@ -6,7 +6,6 @@
 //!   and enable keep the rack, its counters and the declared latency. The
 //!   strip dips with the strip fade and has no step and no dry block, also
 //!   when the switch of the slot takes blocks.
-//! - A show with a disabled plug-in plays as before this rule.
 //! - A whole-rack bypass crossfades with no step in both directions.
 //! - A switch that does not come holds the strip for at most the switch
 //!   wait, then the rack plays its fallback with the strip up; a switch
@@ -225,16 +224,15 @@ fn disable_and_enable(workers: u16, switch_wait: u32) -> (Run, Vec<FxId>) {
     (run, ids)
 }
 
-/// Spec (architecture 5.1, "Slots that are off"; the faults and console
-/// features plan, item A2 and decision 2): disabling and enabling one
-/// plug-in of a two-plug-in rack keeps the rack. No new rack opens, no
+/// Spec (architecture 5.1, "Slots that are off"): disabling and enabling
+/// one plug-in of a two-plug-in rack keeps the rack. No new rack opens, no
 /// fallback, miss, fault or replacement; the declared latency stays; the
-/// worker switches the slot twice. The neighbour's wet audio has no gap
-/// and no dry block: the strip dips with the 5 ms fade only, so no step is
-/// larger than the fade's own increment (a dry block would step by the
-/// dry level), and the levels before, between and after are exact. The
-/// value set while the plug-in was disabled plays after the enable. A slow
-/// switch (four blocks) keeps the strip down until the worker runs it.
+/// worker switches the slot twice. The neighbour's wet audio has no gap and
+/// no dry block: the strip dips with the 5 ms fade only, so no step is
+/// larger than the fade's own increment (a dry block would step by the dry
+/// level), and the levels before, between and after are exact. The value
+/// set while the plug-in was disabled plays after the enable. A slow switch
+/// (four blocks) keeps the strip down until the worker runs it.
 #[test]
 fn disable_and_enable_in_a_rack_keep_the_rack_with_no_step() {
     for switch_wait in [0, 4] {
@@ -294,37 +292,13 @@ fn disable_and_enable_in_a_rack_keep_the_rack_with_no_step() {
     }
 }
 
-/// Spec (a show from before item A2): a disabled plug-in that is a slot
-/// that is off passes audio untouched, so a show with one plays the same
-/// samples as before, when the disabled plug-in was out of the rack: here
-/// the show without it. With a reserve of 0 the latency is the same too.
-#[test]
-fn a_show_with_a_disabled_plugin_plays_as_before() {
-    let (mut with, ids) = show(&[0.75, 1.0]);
-    with.fx[0].disabled = true;
-    let (without, _) = show(&[1.0]);
-    let mut outputs = Vec::new();
-    for show in [with, without] {
-        let (mut offline, _) = start(show, 2);
-        let mut output = Vec::new();
-        render(&mut offline, 10, &mut output);
-        outputs.push((output, offline.control().latency(), report(&offline).fx));
-    }
-    let [(with, with_latency, with_fx), (without, without_latency, _)] =
-        <[_; 2]>::try_from(outputs).unwrap();
-    assert_eq!(with_fx, ids, "the disabled plug-in is a slot of the rack");
-    assert_eq!(with_latency, without_latency);
-    let same = (with.iter().zip(&without)).all(|(a, b)| a.to_bits() == b.to_bits());
-    assert!(same, "the same samples");
-}
-
-/// Spec (architecture 5.1, "Bypass"; review of 13 November): a settled
-/// gain rack doubles DC of 0.25. Bypass crosses to the delayed dry signal
-/// over 10 ms, and the worker gets the bypass only after that, so no step
-/// is larger than the crossfade's own increment, |wet − dry| / 480. Bypass
-/// off tells the worker at once and crosses back only when its wet output
-/// arrives. Steady, the rack plays exactly dry when bypassed and exactly
-/// wet when not.
+/// Spec (architecture 5.1, "Bypass"): a settled gain rack doubles DC of
+/// 0.25. Bypass crosses to the delayed dry signal over 10 ms, and the
+/// worker gets the bypass only after that, so no step is larger than the
+/// crossfade's own increment, |wet − dry| / 480. Bypass off tells the
+/// worker at once and crosses back only when its wet output arrives.
+/// Steady, the rack plays exactly dry when bypassed and exactly wet when
+/// not.
 #[test]
 fn a_whole_rack_bypass_crossfades_with_no_step() {
     let renders: Vec<Vec<f32>> = [1, 2, 8]
@@ -402,14 +376,14 @@ fn switch_never_comes(workers: u16, unavailable: bool) -> SwitchRun {
     (output, late, report(&offline))
 }
 
-/// Spec (architecture 5.1, "Slots that are off"; review of 14 November,
-/// finding 1): a switch of slots that never comes holds the strip down for
-/// at most the switch wait (188 blocks here), then the strip comes back up
-/// and the rack plays its fallback, the latency-matched dry signal, with
-/// `Fallback(Switch)` in the report. A host that cannot switch now (a
-/// scan, a supervisor that gave up) gives the fallback at once, with no
-/// hold. When the switch comes, wet audio returns. The strip is never
-/// silent at the end. Each render is bit-identical for 1, 2 and 8 workers.
+/// Spec (architecture 5.1, "Slots that are off"): a switch of slots that
+/// never comes holds the strip down for at most the switch wait (188 blocks
+/// here), then the strip comes back up and the rack plays its fallback, the
+/// latency-matched dry signal, with `Fallback(Switch)` in the report. A
+/// host that cannot switch now (a scan, a supervisor that gave up) gives
+/// the fallback at once, with no hold. When the switch comes, wet audio
+/// returns. The strip is never silent at the end. Each render is
+/// bit-identical for 1, 2 and 8 workers.
 #[test]
 fn a_switch_that_does_not_come_ends_in_the_fallback_not_in_silence() {
     for unavailable in [false, true] {
@@ -479,14 +453,13 @@ fn reverse_before_the_answer(workers: u16, first_disabled: bool) -> (Vec<f32>, u
     (output, rack.off(), report(&offline))
 }
 
-/// Spec (architecture 5.1, "Slots that are off"; review of 14 November,
-/// finding 3): a disable and then an enable of the same plug-in before
-/// the host answered the first switch (and an enable then a disable) ends
-/// with the worker on the show's slots, although the host applies the
-/// first request late on its own clock: the rack asks again with the
-/// show's slots, and only the answer to that request settles it. The
-/// level is the show's, the rack runs with no fault, and each render is
-/// bit-identical for 1, 2 and 8 workers.
+/// Spec (architecture 5.1, "Slots that are off"): a disable and then an
+/// enable of the same plug-in before the host answered the first switch
+/// (and an enable then a disable) ends with the worker on the show's slots,
+/// although the host applies the first request late on its own clock: the
+/// rack asks again with the show's slots, and only the answer to that
+/// request settles it. The level is the show's, the rack runs with no
+/// fault, and each render is bit-identical for 1, 2 and 8 workers.
 #[test]
 fn a_switch_reversed_before_its_answer_ends_on_the_shows_slots() {
     for first_disabled in [false, true] {

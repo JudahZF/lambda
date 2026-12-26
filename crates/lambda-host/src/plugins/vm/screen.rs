@@ -40,9 +40,7 @@ type Answer = (ClientId, RequestId, Response);
 
 /// Work for the relay thread.
 enum Event {
-    /// A client's request.
     Request(ClientId, RequestId, ScreenRequest),
-    /// A client went.
     Detached(ClientId),
     /// A part of a server message, from the reader of the connection with this number.
     Update(u64, Update),
@@ -90,10 +88,6 @@ pub(in crate::plugins) struct VmScreen {
 
 impl VmScreen {
     /// Starts the relay for the VNC server at `socket`. It connects when a client asks.
-    ///
-    /// # Errors
-    ///
-    /// The thread did not start.
     pub(in crate::plugins) fn start(socket: PathBuf) -> std::io::Result<Self> {
         let (events, receiver) = mpsc::channel();
         let answers = Arc::new(Mutex::new(Vec::new()));
@@ -145,7 +139,6 @@ struct Link {
     full: bool,
 }
 
-/// The relay thread's state.
 struct Relay {
     socket: PathBuf,
     /// For the reader threads.

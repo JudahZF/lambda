@@ -16,9 +16,8 @@ use crate::{
     stimulus::{NOISE_SEED, Stimulus},
 };
 
-/// The channel alignment ring of the Qubit role. The 10 ms alignment cases
-/// keep it, so `base.cbor` does not change with the PC engine's range.
-const QUBIT_ALIGNMENT_MS: f32 = 10.0;
+/// The channel alignment ring of an engine that states no maximum.
+const DEFAULT_ALIGNMENT_MS: f32 = 10.0;
 
 pub(crate) fn render() -> Result<(String, Bundle), Error> {
     let mut cases = Vec::new();
@@ -253,38 +252,14 @@ fn polarity(rate: SampleRate, width: Width, cases: &mut Vec<Case>) -> Result<(),
     reason = "all alignment frame counts are at most 960 and are exact in f32"
 )]
 fn alignment(rate: SampleRate, width: Width, cases: &mut Vec<Case>) -> Result<(), Error> {
+    ring_delay(
+        rate,
+        width,
+        DEFAULT_ALIGNMENT_MS,
+        ("alignment-integer", Operation::Alignment),
+        cases,
+    )?;
     let maximum = rate.hz() / 100;
-    for delay in [0, 1, 23, maximum] {
-        let frames = 2 * maximum + delay + 2;
-        let mut input = vec![vec![0.0; frames as usize]; width.channels()];
-        for channel in &mut input {
-            channel[0] = 1.0;
-        }
-        let mut output = input.clone();
-        for channel in &mut output {
-            let mut align = AlignmentDelay::new(rate, QUBIT_ALIGNMENT_MS);
-            align.set_delay_samples(delay as usize);
-            align.reset();
-            align.process(channel);
-        }
-        let mut case = make_case(
-            &format!("alignment-integer-{delay}"),
-            rate,
-            &input,
-            &output,
-            Operation::Alignment,
-        )?;
-        case.parameters
-            .push(direct_parameter(1, "delay_samples", delay as f32));
-        case.checks = vec![
-            Check::ExactSamples,
-            Check::PeakFrame {
-                channel: 0,
-                frame: delay,
-            },
-        ];
-        cases.push(case);
-    }
     let fade = rate.hz() / 200;
     let frames = maximum + 1 + 2 * fade;
     let mut input = vec![vec![1.0; frames as usize]; width.channels()];
@@ -293,7 +268,7 @@ fn alignment(rate: SampleRate, width: Width, cases: &mut Vec<Case>) -> Result<()
     }
     let mut output = input.clone();
     for channel in &mut output {
-        let mut align = AlignmentDelay::new(rate, QUBIT_ALIGNMENT_MS);
+        let mut align = AlignmentDelay::new(rate, DEFAULT_ALIGNMENT_MS);
         for (n, sample) in channel.iter_mut().enumerate() {
             if n == (maximum + 1) as usize {
                 align.set_delay_samples(maximum as usize);
@@ -342,7 +317,7 @@ fn bus_delay(rate: SampleRate, width: Width, cases: &mut Vec<Case>) -> Result<()
 }
 
 /// The channel alignment delay of the PC engine, 0 to 340 ms, in its own
-/// file: `base.cbor` keeps the 10 ms cases of the Qubit role unchanged.
+/// file: `base.cbor` has the 10 ms ring of an engine that states no maximum.
 pub(crate) fn render_channel_delay() -> Result<(String, Bundle), Error> {
     let mut cases = Vec::new();
     for rate in SampleRate::ALL {
@@ -454,7 +429,6 @@ fn render_image(
 /// The stereo mode and width of a stereo channel: each mode, three widths,
 /// a width ramp, and a mode crossfade with a queued request.
 #[allow(
-    clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     reason = "mode codes and frame counts are small whole numbers"

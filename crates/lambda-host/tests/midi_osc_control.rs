@@ -349,7 +349,6 @@ fn disabled_osc_and_empty_midi_do_not_attach_clients() {
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires access to the ALSA sequencer (/dev/snd/seq)"]
-#[allow(clippy::too_many_lines, reason = "one session of a virtual controller")]
 fn alsa_virtual_input_scales_cc_preserves_note_toggles_and_reconnects() {
     use lambda_host::midi::{MidiError, MidiEvent, MidiPorts, input_ports, output_ports};
     use lambda_model::{
@@ -358,15 +357,6 @@ fn alsa_virtual_input_scales_cc_preserves_note_toggles_and_reconnects() {
     use midir::os::unix::{VirtualInput, VirtualOutput};
     use midir::{MidiInput, MidiOutput, MidiOutputConnection};
 
-    // Like a missing jackd: no sequencer access is a skip, not a failure.
-    if let Err(error) = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/snd/seq")
-    {
-        eprintln!("skipped: the ALSA sequencer /dev/snd/seq is not accessible: {error}");
-        return;
-    }
     let label = format!("lambda-test-{}", uuid::Uuid::now_v7());
     let source = || -> MidiOutputConnection {
         MidiOutput::new(&label)

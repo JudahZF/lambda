@@ -2,8 +2,7 @@
 
 use crate::{ParamDesc, Unit};
 
-/// The parameters of [`FxKind::ConsoleEq`](crate::FxKind::ConsoleEq).
-pub const CONSOLE_EQ_PARAMS: &[ParamDesc] = &[
+pub(crate) const CONSOLE_EQ_PARAMS: &[ParamDesc] = &[
     ParamDesc::choice(
         1,
         "high_pass",

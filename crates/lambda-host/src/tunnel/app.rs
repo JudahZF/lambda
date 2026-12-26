@@ -12,7 +12,6 @@ use rtrb::{Consumer, Producer, PushError, RingBuffer};
 use tunnel_device::Adoption;
 use tunnel_host::audio::{AudioApp, Block, MAX_FRAMES, to_f32};
 
-use super::protect::CycleWithhold;
 use super::{CHANNELS, INPUTS, OUTPUTS};
 use crate::audio::{PlanarBlock, to_24_bit};
 
@@ -73,13 +72,15 @@ pub struct AudioCounters {
 /// the engine inputs; the engine outputs feed source endpoint [`OUTPUTS`].
 ///
 /// It marks each cycle that did not carry a rendered engine block as not
-/// rendered: no engine, another block size, a missed block (the lead was
-/// late or a DSP task failed), a stopped engine (a DSP fault, `DspHalted`),
-/// and every cycle while the role does not let the engine send (the `send`
-/// flag of [`EngineApp::new`]), for example a show that is not admitted.
+/// rendered (Tunnel AB-25): no engine, another block size, a missed block
+/// (the lead was late or a DSP task failed), a stopped engine (a DSP fault,
+/// `DspHalted`), and every cycle while the role does not let the engine send
+/// (the `send` flag of [`EngineApp::new`]), for example a show that is not
+/// admitted. The device then sends no packet of a protected flow for that
+/// cycle, so receivers do not play valid silence. A mark has no effect on
+/// other flows.
 pub struct EngineApp {
     io: Option<IoSide>,
-    withhold: Box<dyn CycleWithhold>,
     send: Arc<AtomicBool>,
     attach: Consumer<IoSide>,
     retired: Producer<IoSide>,
@@ -99,11 +100,10 @@ pub struct AppLink {
 }
 
 impl EngineApp {
-    /// A new app with no engine and its link. Allocates every buffer.
-    /// `withhold` marks the cycles that the engine did not render. The
+    /// A new app with no engine and its link. Allocates every buffer. The
     /// redundancy role sets `send` while the engine may send its protected
     /// flows; the app reads it at every cycle.
-    pub fn new(withhold: Box<dyn CycleWithhold>, send: Arc<AtomicBool>) -> (Self, AppLink) {
+    pub fn new(send: Arc<AtomicBool>) -> (Self, AppLink) {
         let (attach_tx, attach_rx) = RingBuffer::new(ATTACH_RING);
         let (retired_tx, retired_rx) = RingBuffer::new(RETURN_RING);
         let shared = Arc::new(Shared {
@@ -113,7 +113,6 @@ impl EngineApp {
         let channels = usize::from(CHANNELS);
         let app = Self {
             io: None,
-            withhold,
             send: Arc::clone(&send),
             attach: attach_rx,
             retired: retired_tx,
@@ -170,7 +169,7 @@ impl AudioApp for EngineApp {
         let Some(io) = self.io.as_mut().filter(|io| io.frames() == frames) else {
             shared.skipped.fetch_add(1, Relaxed);
             shared.withheld.fetch_add(1, Relaxed);
-            self.withhold.withhold(block);
+            block.withhold();
             return;
         };
         for (channel, samples) in (0..).zip(&mut self.input) {
@@ -197,7 +196,7 @@ impl AudioApp for EngineApp {
         }
         if !(rendered && self.send.load(Acquire)) {
             shared.withheld.fetch_add(1, Relaxed);
-            self.withhold.withhold(block);
+            block.withhold();
         }
     }
 }
@@ -219,7 +218,6 @@ impl AppLink {
         self.attach.push(io).map_err(|PushError::Full(io)| io)
     }
 
-    /// Reads the app's counters.
     pub fn counters(&self) -> AudioCounters {
         self.shared.counters()
     }
@@ -310,7 +308,6 @@ mod tests {
 
     use super::*;
     use crate::tunnel::Endpoints;
-    use crate::tunnel::protect::NoWithhold;
 
     fn engine(frames: u16) -> Engine {
         let config = PlanConfig {
@@ -352,27 +349,30 @@ mod tests {
         lead.step()
     }
 
-    /// Runs one cycle of `frames`.
-    fn run(app: &mut EngineApp, frames: usize) {
-        run_at(app, frames, 0);
+    /// Runs one cycle of `frames`. True when the app marked it as not
+    /// rendered.
+    fn run(app: &mut EngineApp, frames: usize) -> bool {
+        run_at(app, frames, 0)
     }
 
-    /// Runs one cycle of `frames` at presentation time `time`.
-    fn run_at(app: &mut EngineApp, frames: usize, time: u64) {
+    /// Runs one cycle of `frames` at presentation time `time`. True when the
+    /// app marked it as not rendered.
+    fn run_at(app: &mut EngineApp, frames: usize, time: u64) -> bool {
         let endpoints = Endpoints::generate();
         let layout = AudioLayout::new(&endpoints.decls());
         let mut buffers = AudioBuffers::new(&layout);
-        app.process(&mut buffers.block(&layout, MediaTime(time), frames));
+        let mut block = buffers.block(&layout, MediaTime(time), frames);
+        app.process(&mut block);
+        block.is_withheld()
     }
 
-    /// The gain compensation seam (plan F2): a presentation time maps to
+    /// The gain compensation seam: a presentation time maps to
     /// the engine input frame of that sample. A cycle that the engine
     /// dropped (an overrun) has no frames, so the cycle after it takes the
     /// next frame.
     #[test]
     fn the_frame_map_follows_the_cycles_that_the_engine_took() {
-        let (mut app, mut link) =
-            EngineApp::new(Box::new(NoWithhold), Arc::new(AtomicBool::new(true)));
+        let (mut app, mut link) = EngineApp::new(Arc::new(AtomicBool::new(true)));
         let map = link.frame_map();
         let mut engine = engine(12);
         link.attach(engine.io).map_err(|_| "attach").unwrap();
@@ -395,27 +395,17 @@ mod tests {
         );
     }
 
-    /// Counts the cycles that the app marks as not rendered.
-    struct Marks(Arc<AtomicU64>);
-
-    impl CycleWithhold for Marks {
-        fn withhold(&mut self, _block: &mut Block<'_>) {
-            self.0.fetch_add(1, Relaxed);
-        }
-    }
-
-    /// Plan section 08, "Main health": every cycle that the engine did not
+    /// Every cycle that the engine did not
     /// render is marked, so receivers never play valid silence from it.
     #[test]
     fn every_cycle_that_the_engine_did_not_render_is_withheld() {
-        let marks = Arc::new(AtomicU64::new(0));
         let send = Arc::new(AtomicBool::new(true));
-        let (mut app, mut link) =
-            EngineApp::new(Box::new(Marks(Arc::clone(&marks))), Arc::clone(&send));
-        let marked = |app: &mut EngineApp, frames| {
-            let before = marks.load(Relaxed);
-            run(app, frames);
-            marks.load(Relaxed) - before
+        let (mut app, mut link) = EngineApp::new(Arc::clone(&send));
+        let mut marks = 0;
+        let mut marked = |app: &mut EngineApp, frames| {
+            let marked = u64::from(run(app, frames));
+            marks += marked;
+            marked
         };
 
         // The engine is down (a start failure, a DSP fault backoff, DspHalted).
@@ -448,7 +438,7 @@ mod tests {
         // The host stopped the engine after a DSP fault.
         engine.control.stop();
         assert_eq!(marked(&mut app, 12), 1);
-        assert_eq!(link.counters().withheld, marks.load(Relaxed));
+        assert_eq!(link.counters().withheld, marks);
     }
 
     /// The host restarts the engine when the cycle size changes: a cycle
@@ -457,8 +447,7 @@ mod tests {
     /// size replaces the old one, which comes back to the control side.
     #[test]
     fn a_new_cycle_size_needs_a_new_engine() {
-        let (mut app, mut link) =
-            EngineApp::new(Box::new(NoWithhold), Arc::new(AtomicBool::new(true)));
+        let (mut app, mut link) = EngineApp::new(Arc::new(AtomicBool::new(true)));
         let adopted = Adoption::Adopted {
             system: SystemId([1; 16]),
             sample_rate: tunnel_types::SampleRate::Hz96000,

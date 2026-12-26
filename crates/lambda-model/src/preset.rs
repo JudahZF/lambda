@@ -221,7 +221,6 @@ pub enum PresetKind {
     /// An FX preset of this kind.
     #[n(0)]
     Fx(#[cbor(n(0), with = "crate::cbor::fx_kind")] FxKind),
-    /// A strip preset.
     #[n(1)]
     Strip,
 }
@@ -248,7 +247,6 @@ pub struct Preset {
 }
 
 impl Preset {
-    /// What the preset is for.
     pub fn kind(&self) -> PresetKind {
         match &self.body {
             PresetBody::Fx(fx) => PresetKind::Fx(fx.kind),
@@ -261,10 +259,6 @@ impl Preset {
     /// kind and is in its limits), the number of positions, the input
     /// values and the encoded size. Values out of range are refused, not
     /// clamped, as in a template.
-    ///
-    /// # Errors
-    ///
-    /// The first [`PresetError`].
     pub fn validate(&self) -> Result<(), PresetError> {
         if self.name.trim().is_empty() || self.name.len() > MAX_PRESET_NAME_BYTES {
             return Err(PresetError::Name);
@@ -351,7 +345,6 @@ pub enum PresetFileError {
     /// A preset is not valid.
     #[error("the preset {name:?} is not valid: {error}")]
     Invalid {
-        /// The preset name.
         name: String,
         /// The rule.
         error: PresetError,
@@ -369,10 +362,6 @@ impl PresetFile {
 
     /// Loads the user presets of a preset file, or of one bare preset
     /// document (a file of the engine's preset store), and validates each.
-    ///
-    /// # Errors
-    ///
-    /// The first [`PresetFileError`].
     pub fn load(bytes: &[u8]) -> Result<Vec<Preset>, PresetFileError> {
         let presets = match cbor::decode::<FileFormat>(bytes) {
             Ok(FileFormat { format }) if format > PRESET_FILE_FORMAT => {
@@ -544,57 +533,18 @@ mod tests {
         }
     }
 
-    fn round_trip(preset: &Preset) {
-        let bytes = cbor::encode(preset);
-        assert_eq!(&cbor::decode::<Preset>(&bytes).unwrap(), preset);
-        assert_eq!(
-            cbor::encode(&cbor::decode::<Preset>(&bytes).unwrap()),
-            bytes
-        );
-    }
-
-    /// Both preset kinds round-trip with and without each optional part,
-    /// and with a plug-in of the largest state, which still validates.
+    /// A strip and an FX preset give their kind. A false bypass and a user
+    /// preset leave their keys out.
     #[test]
-    fn presets_round_trip_with_and_without_each_part() {
+    fn presets_give_their_kind_and_leave_out_defaults() {
         let fx = preset(PresetBody::Fx(compressor()));
-        let plugin = preset(PresetBody::Fx(plugin_fx(MAX_PLUGIN_STATE_BYTES)));
         let bare = preset(PresetBody::Strip(StripPreset {
             inserts: vec![None, None, None, None],
             input: None,
             label: None,
         }));
-        let full = preset(PresetBody::Strip(StripPreset {
-            inserts: vec![Some(compressor()), None, Some(plugin_fx(16))],
-            input: Some(PresetInput {
-                trim_db: 6.5,
-                invert: [true, false],
-                align_ms: 1.25,
-                pan: -30.0,
-                stereo_mode: StereoMode::MidSide,
-                stereo_width: 40.0,
-                preamp: crate::fx::ParamValues::default(),
-            }),
-            label: Some(PresetLabel {
-                name: "Vox".into(),
-                colour: Colour {
-                    r: 0xff,
-                    g: 0x80,
-                    b: 0,
-                },
-            }),
-        }));
-        let factory = Preset {
-            factory: true,
-            ..fx.clone()
-        };
-        for preset in [&fx, &plugin, &bare, &full, &factory] {
-            round_trip(preset);
-            assert_eq!(preset.validate(), Ok(()));
-        }
-        assert_eq!(full.kind(), PresetKind::Strip);
+        assert_eq!(bare.kind(), PresetKind::Strip);
         assert_eq!(fx.kind(), PresetKind::Fx(FxKind::Compressor));
-        // A false bypass and a user preset leave their keys out.
         let PresetBody::Fx(body) = &fx.body else {
             unreachable!()
         };

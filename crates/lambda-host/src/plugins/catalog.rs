@@ -13,7 +13,6 @@ use sp_supervisor::{BundleFingerprint, CachedScan};
 pub(super) struct Entry {
     /// The Lambda reference.
     pub(super) plugin: PluginRef,
-    /// The bundle.
     pub(super) bundle: PathBuf,
     /// The bundle fingerprint, for the quarantine.
     pub(super) fingerprint: BundleFingerprint,

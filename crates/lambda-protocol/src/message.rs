@@ -44,16 +44,13 @@ pub enum EngineMessage {
     /// The hello is refused.
     #[n(1)]
     Refused(#[n(0)] Refusal),
-    /// The engine's capabilities.
     #[n(2)]
     Capabilities(#[n(0)] Box<Capabilities>),
-    /// The response to the request with this ID.
     #[n(3)]
     Response(#[n(0)] RequestId, #[n(1)] Box<Response>),
     /// A committed change.
     #[n(4)]
     Delta(#[n(0)] Delta),
-    /// A meter frame.
     #[n(5)]
     Meters(#[n(0)] MeterFrame),
     /// A telemetry report.

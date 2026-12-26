@@ -519,7 +519,6 @@ pub(crate) fn process_channels(
 #[derive(Debug)]
 pub struct ToneSaturation {
     channels: [ChannelState; 2],
-    channel_count: usize,
     bass_k: f64,
     treble_k: f64,
     drive: Smoother,
@@ -596,7 +595,7 @@ impl ToneSaturation {
 }
 
 impl Kernel for ToneSaturation {
-    const PARAMS: &'static [ParamDesc] = lambda_catalogue::fx::saturation::TONE_SATURATION_PARAMS;
+    const PARAMS: &'static [ParamDesc] = crate::FxKind::ToneSaturation.params();
 
     fn latency(_rate: SampleRate) -> u32 {
         32
@@ -618,7 +617,6 @@ impl Kernel for ToneSaturation {
         };
         Self {
             channels: std::array::from_fn(|_| ChannelState::default()),
-            channel_count: config.width().channels(),
             bass_k,
             treble_k,
             drive: Smoother::new(0.0, rate, PARAM_RAMP_MS),
@@ -648,9 +646,7 @@ impl Kernel for ToneSaturation {
     }
 
     fn process(&mut self, channels: &mut [&mut [f32]]) {
-        let count = channels.len().min(self.channel_count);
-        let channels = &mut channels[..count];
-        let frames = channels.first().map_or(0, |channel| channel.len());
+        let frames = channels[0].len();
         for start in (0..frames).step_by(CHUNK) {
             let range = start..frames.min(start + CHUNK);
             if self.is_settled() {

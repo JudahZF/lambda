@@ -51,10 +51,6 @@ pub(super) struct Sap {
 
 impl Sap {
     /// Joins the SAP group on `interface` and starts the thread.
-    ///
-    /// # Errors
-    ///
-    /// The socket did not open, or the thread did not start.
     pub(super) fn start(interface: Ipv4Addr) -> io::Result<Self> {
         let socket = super::multicast_socket(SAP_ADDRESS, interface)?;
         socket.set_nonblocking(false)?;

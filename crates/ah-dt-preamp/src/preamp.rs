@@ -1,4 +1,4 @@
-//! Preamp settings shared by both paths: the gain word and the pad / 48 V flags.
+//! Preamp settings: the gain word and the pad / 48 V flags.
 //!
 //! Tags: **D** = DT firmware V1.4 (`DT Box 1604` and `DT Box 1608` controller apps inside DT
 //! Preamp Control V1.21), **P** = the DT Preamp Control V1.21 app, **M** = dLive `MixRack` V2.12.
@@ -69,7 +69,7 @@ impl Preamp {
         }
     }
 
-    /// Gain little-endian, then flags: the data of a DT set and of an M `SendMicPre`.
+    /// Gain little-endian, then flags: the data of a DT set.
     pub const fn to_le_bytes(&self) -> [u8; 3] {
         let [lo, hi] = self.gain.0.to_le_bytes();
         [lo, hi, self.flags()]

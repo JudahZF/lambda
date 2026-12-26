@@ -122,7 +122,6 @@ pub enum SampleFormat {
 }
 
 impl SampleFormat {
-    /// The bytes of one sample.
     pub const fn bytes(self) -> u16 {
         match self {
             Self::Int16 => 2,

@@ -3,7 +3,6 @@
 Status: **draft, PC only**, 7 November 2026. Kernel:
 `crates/lambda-dsp/src/fx/pitch.rs`. FX kind: `PitchShift` (wire code 24).
 This follows the conventions and real-time rules in [README.md](README.md).
-Qubit does not run this kind yet.
 
 ## Purpose
 
@@ -38,9 +37,7 @@ caller precondition.
 | 36 | `voice_b_level_db` | Voice B level | dB | −inf | 0 | 0 | Linear | continuous | As ID 20 |
 | 37 | `voice_b_pan_percent` | Voice B pan | % | −100 | 100 | 60 | Linear | continuous | As ID 21 |
 
-IDs 17 and 33 use `Unit::Semitones` and IDs 18 and 34 use `Unit::Cents`
-(changed from `Unit::None` on 9 November 2026; the keys and IDs are the
-same). The interval and fine tune take any value in range; they have no
+The interval and fine tune take any value in range; they have no
 step. Group `Voice A` (index 1) holds IDs 17–21 and group `Voice B`
 (index 2) holds IDs 33–37. The defaults are a doubler: ±9 cents,
 voice B 10 ms later than voice A, panned ±60 %, mix 50 %. A level of −inf
@@ -51,10 +48,7 @@ rate at once. The tap delays stay continuous, so a step of interval gives a
 step of pitch, not a click. A change to an exact zero shift starts the hold
 fade below, which is itself a 20 ms ramp.
 
-All ramps follow the README rule: a new target starts a full ramp of
-`R = round(Fs * 20 / 1000)` frames (960 at 48 kHz, 1920 at 96 kHz) from
-the current value, each frame adds one step, and the last frame lands
-exactly on the target. Used ramp values are clamped: mix, hold and level to
+All ramps follow [README.md](README.md), "Exact ramp rule", with `R` = N. Used ramp values are clamped: mix, hold and level to
 `[0, 1]`, feedback to `[0, 0.75]`. The clamps do not change the raw ramp
 state.
 
@@ -289,12 +283,12 @@ input, except where an event list says otherwise.
 | `unity-sine_long` | 1 kHz sine, 50 ms; A 0/0, no delay, pan −100 %; B off; mix 100 % | Sample error ≤ 1e-6; samples where the reference is 0 (the first 15 ms) ≤ 1e-7; stereo right channel exactly 0 |
 | `automation` | 1 kHz sine, 4096 frames; mix 100 %, no delays. At frame 0: A +12, B −12, feedback 40 %. At 10 ms: A to 0/0 (the hold starts) and A pan to +100 % | Sample error ≤ 1e-4; finite and below 8 |
 
-The kernel tests also check, at both rates: a 440 Hz sine shifted by +12,
-−12 and +7 semitones and by +30 cents has at least 40 % of its zero-crossing
-periods within 0.1 % (under 2 cents) of the shifted period (one tap plays
-alone half of the time); a zero shift is a bit-exact copy delayed by
-`d + 15 ms`; a return to zero shift from a mid crossfade removes the comb
-(output RMS equals input RMS within 1e-3 on a 100 Hz sine); mix 0 is
-bit-exact dry while the voices run; block splits do not change the output;
-5 s of full-scale noise at maximum feedback stays finite and bounded; and
-reset gives the output of a fresh instance.
+A second implementation also meets these, at both rates:
+
+| Property | Limit |
+| --- | --- |
+| Pitch | A 440 Hz sine shifted by +12, −12 and +7 semitones and by +30 cents has at least 40 % of its zero-crossing periods within 0.1 % (under 2 cents) of the shifted period (one tap plays alone half of the time) |
+| Zero shift | A bit-exact copy delayed by `d + 15 ms` |
+| Return to zero shift from a mid crossfade | Output RMS equals input RMS within 1e-3 on a 100 Hz sine: no comb |
+
+The other checks are the unit tests of `pitch.rs`.

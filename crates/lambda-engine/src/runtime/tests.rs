@@ -547,10 +547,10 @@ fn a_burst_of_sets_stops_at_the_priced_record_limit() {
     }
 }
 
-/// Review of plan F2, findings 3 and 12: a full ring of late records
-/// takes [`INPUT_GAINS_PER_BLOCK`] blocks' worth per block, not more, with
-/// no allocation; a record that is not finite or is outside ±72 dB never
-/// reaches the audio, so the output stays finite.
+/// A full ring of late records takes [`INPUT_GAINS_PER_BLOCK`] blocks'
+/// worth per block, not more, with no allocation; a record that is not
+/// finite or is outside ±72 dB never reaches the audio, so the output stays
+/// finite.
 #[test]
 fn the_lead_takes_a_bounded_count_of_input_gains_per_block_and_drops_insane_ones() {
     let fixture = Fixture::new();

@@ -316,7 +316,6 @@ pub enum ProtectSide {
 }
 
 impl ProtectSide {
-    /// The other side.
     #[must_use]
     pub const fn other(self) -> Self {
         match self {
@@ -602,9 +601,8 @@ pub struct HostSettings {
     /// Key 13: the plug-in rack limits. Absent: the host runs no plug-ins.
     #[n(13)]
     pub plugins: Option<PluginLimits>,
-    /// Key 14: the preamp targets that this engine owns: it pushes the
-    /// show's values to them (decision 11). Absent: none, and the host
-    /// changes no device.
+    /// Key 14: the preamp targets that this engine owns: it pushes the show's
+    /// values to them. Absent: none, and the host changes no device.
     #[cbor(n(14), default, skip_if = "Vec::is_empty")]
     pub preamp_owner: Vec<PreampTarget>,
     /// Key 24: the preamp driver packages that are on or have setting

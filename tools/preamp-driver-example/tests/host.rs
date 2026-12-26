@@ -1,9 +1,7 @@
 //! The host's preamp part and driver supervisor (`lambda_host::preamp`)
 //! with the example driver installed as a package in a test's data
-//! directory, run as the host runs it: plan
-//! `2026-11-16-lambda-preamp-driver-packages`, phase P2, "Done when". The
-//! driver and the supervisor run 10 times faster than real time, so 10 s
-//! of silence pass in 1 s.
+//! directory, run as the host runs it. The driver and the supervisor run 10
+//! times faster than real time, so 10 s of silence pass in 1 s.
 
 #![allow(clippy::float_cmp, reason = "the box's gains are whole dB")]
 
@@ -15,9 +13,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use install::{BoxWrite, SCALE, command, install, processes, target, writes};
-use lambda_host::preamp::{
-    BackendKey, Drivers, FakePreamps, PreampBackend, PreampInfo, PreampState, Preamps,
-};
+use lambda_host::preamp::{Drivers, Preamps};
 use lambda_model::{IoChannel, Preamp, PreampId, PreampTarget, PreampValue, PreampValues};
 use lambda_protocol::{
     BadOffer, DriverReport, DriverSettings, DriverState, HostChange, OfferFault, PreampReport,
@@ -236,13 +232,13 @@ fn alive(pid: u32) -> bool {
     Path::new(&format!("/proc/{pid}")).exists()
 }
 
-/// Section 04, ownership, phantom, order and compensation with a driver
-/// target. The engine that follows owns the target and writes nothing,
-/// also for an operator's 48 V. In control: a target that this engine
-/// does not own gets nothing; an owned one gets the show's gain and pad
-/// and never 48 V from a show load; the change that lowers the level goes
-/// first both ways; the operator's own action switches 48 V. A gain change
-/// by another controller shows as the box's true gain, with no offset.
+/// Ownership, phantom, order and compensation with a driver target. The
+/// engine that follows owns the target and writes nothing, also for an
+/// operator's 48 V. In control: a target that this engine does not own gets
+/// nothing; an owned one gets the show's gain and pad and never 48 V from a
+/// show load; the change that lowers the level goes first both ways; the
+/// operator's own action switches 48 V. A gain change by another controller
+/// shows as the box's true gain, with no offset.
 #[test]
 fn the_rules_hold_for_a_driver_target_in_control_and_following() {
     let mut rig = Rig::new("rules", &[("example", "")], Preamps::default());
@@ -343,8 +339,8 @@ fn the_rules_hold_for_a_driver_target_in_control_and_following() {
     assert_eq!(rig.report(&owned).unwrap().phantom_differs, None);
 }
 
-/// Section 04, order (new): after a pad change that the box confirmed,
-/// the change that raises the level waits the offer's 100 ms.
+/// Order: after a pad change that the box confirmed, the change that raises
+/// the level waits the offer's 100 ms.
 #[test]
 fn the_raising_change_waits_for_the_pads_settle_time() {
     let mut rig = Rig::new("settle", &[("example", "")], Preamps::default());
@@ -379,10 +375,9 @@ fn the_raising_change_waits_for_the_pads_settle_time() {
     );
 }
 
-/// Section 04, a driver that stops: its inputs read Offline, it starts
-/// again with a back-off, and the host switches no 48 V on the box that
-/// it finds then (no boot number: it may be the same box); gain and pad
-/// follow the show.
+/// A driver that stops: its inputs read Offline, it starts again with a
+/// back-off, and the host switches no 48 V on the box that it finds then
+/// (no boot number: it may be the same box); gain and pad follow the show.
 #[test]
 fn a_driver_that_stops_reads_offline_comes_back_and_gets_no_phantom() {
     let mut rig = Rig::new("stops", &[("example", "")], Preamps::default());
@@ -416,9 +411,8 @@ fn a_driver_that_stops_reads_offline_comes_back_and_gets_no_phantom() {
     assert!(!alive(old));
 }
 
-/// Section 04, phantom: a box with a boot number that boots gets its
-/// confirmed values again, 48 V last; a box without one gets gain and
-/// pad, and no 48 V.
+/// Phantom: a box with a boot number that boots gets its confirmed values
+/// again, 48 V last; a box without one gets gain and pad, and no 48 V.
 #[test]
 fn a_box_that_boots_gets_phantom_again_only_with_a_boot_number() {
     let mut rig = Rig::new(
@@ -466,9 +460,9 @@ fn a_box_that_boots_gets_phantom_again_only_with_a_boot_number() {
     assert_eq!(rig.report(&plain).unwrap().phantom_differs, Some(true));
 }
 
-/// Section 04, limits: a message over 64 KiB stops the driver with the
-/// reason, and it starts again. (The flood of states is the reader's unit
-/// test: `the_reader_keeps_the_newest_state_of_each_input_and_the_limits`.)
+/// Limits: a message over 64 KiB stops the driver with the reason, and it
+/// starts again. (The flood of states is the reader's unit test:
+/// `the_reader_keeps_the_newest_state_of_each_input_and_the_limits`.)
 #[test]
 fn a_too_long_message_stops_the_driver_with_the_reason() {
     let mut rig = Rig::new("too-long", &[("example", "")], Preamps::default());
@@ -484,10 +478,10 @@ fn a_too_long_message_stops_the_driver_with_the_reason() {
     });
 }
 
-/// Section 04, trust: a file of the package that changes turns the driver
-/// off at its next start, after a fault and after a new setting; its
-/// inputs go, and `StartDriver` is refused until it is turned on again,
-/// also when the package is back as it was.
+/// Trust: a file of the package that changes turns the driver off at its
+/// next start, after a fault and after a new setting; its inputs go, and
+/// `StartDriver` is refused until it is turned on again, also when the
+/// package is back as it was.
 #[test]
 fn a_changed_package_is_off_at_its_next_start() {
     let mut rig = Rig::new("changed", &[("example", "")], Preamps::default());
@@ -534,10 +528,9 @@ fn a_changed_package_is_off_at_its_next_start() {
     });
 }
 
-/// Section 04, a driver that is silent: its inputs read Offline after the
-/// silence time, it is stopped and started again, and a set that waited
-/// in its pipe is never written: the box gets the value only from the
-/// new process.
+/// A driver that is silent: its inputs read Offline after the silence time,
+/// it is stopped and started again, and a set that waited in its pipe is
+/// never written: the box gets the value only from the new process.
 #[test]
 fn a_silent_driver_is_stopped_and_what_waited_is_never_written() {
     let mut rig = Rig::new("silent", &[("example", "")], Preamps::default());
@@ -576,9 +569,9 @@ fn a_silent_driver_is_stopped_and_what_waited_is_never_written() {
     rig.until("the old process is gone", |_| !alive(old));
 }
 
-/// Section 04, range and offers (new): a gain in range that is not an
-/// offered value shows as the box reports it and is counted; an input
-/// whose offer is refused is listed with its fault and takes no value.
+/// Range and offers: a gain in range that is not an offered value shows as
+/// the box reports it and is counted; an input whose offer is refused is
+/// listed with its fault and takes no value.
 #[test]
 fn a_gain_off_the_offer_is_counted_and_a_bad_offer_is_listed() {
     let mut rig = Rig::new("offers", &[("example", "")], Preamps::default());
@@ -606,76 +599,8 @@ fn a_gain_off_the_offer_is_counted_and_a_bad_offer_is_listed() {
     assert_eq!(rig.writes("example").len(), before, "no value for it");
 }
 
-/// A built-in backend that stands in for the Phonon draft: one Tunnel
-/// target.
-struct TunnelStandIn;
-
-impl PreampBackend for TunnelStandIn {
-    fn targets(&self) -> Vec<PreampInfo> {
-        vec![PreampInfo {
-            target: PreampTarget::Tunnel {
-                endpoint: [6; 16],
-                input: 0,
-            },
-            name: "Phonon · In 1".into(),
-            inputs: vec![IoChannel(9)],
-            offer: lambda_protocol::PreampOffer {
-                gain: Vec::new(),
-                pad: true,
-                phantom: true,
-                high_pass: None,
-                pad_settle_ms: 0,
-            },
-        }]
-    }
-
-    fn set(&mut self, _target: &PreampTarget, _value: PreampValue) -> Option<u64> {
-        None
-    }
-
-    fn poll(&mut self) -> Vec<(PreampTarget, PreampState)> {
-        Vec::new()
-    }
-}
-
-/// Plan P2: two drivers, the fake device and the Phonon draft's backend
-/// (a stand-in here: the real one needs a Tunnel device) run in one host,
-/// and removing the Phonon draft's backend leaves the drivers' inputs and
-/// states as they are.
-#[test]
-fn drivers_the_fake_and_the_phonon_draft_run_together_and_one_goes_alone() {
-    let fake = FakePreamps::new(2);
-    let preamps = Preamps::new(vec![
-        (BackendKey::Fake, Box::new(fake)),
-        (BackendKey::PhononDraft, Box::new(TunnelStandIn)),
-    ]);
-    let mut rig = Rig::new("together", &[("example", ""), ("spare", "")], preamps);
-    rig.add(target("spare", 3), SHOW, 4);
-    let drivers = |rig: &Rig| -> Vec<PreampReport> {
-        (rig.preamps.report().iter())
-            .filter(|report| matches!(report.target, PreampTarget::Driver { .. }))
-            .cloned()
-            .collect()
-    };
-    rig.run_for(Duration::from_millis(200));
-    assert_eq!(rig.preamps.report().len(), 2 + 1 + 16 + 16);
-    let before = drivers(&rig);
-    assert!(before.iter().all(|report| report.state.is_some()));
-
-    assert!(rig.preamps.remove_backend(&BackendKey::PhononDraft));
-    rig.run_for(Duration::from_millis(300));
-    assert_eq!(rig.preamps.report().len(), 2 + 16 + 16);
-    assert_eq!(drivers(&rig), before, "the drivers' inputs and states stay");
-    assert!(rig.preamps.has_backend(&BackendKey::Fake));
-    for name in ["example", "spare"] {
-        let report = rig.driver(name);
-        assert_eq!((report.state, report.starts), (DriverState::Running, 1));
-    }
-}
-
-/// Section 04, a driver that stops: after 5 starts in a minute it stays
-/// stopped with the reason, and `StartDriver` starts it again with a fresh
-/// count.
+/// A driver that stops: after 5 starts in a minute it stays stopped with
+/// the reason, and `StartDriver` starts it again with a fresh count.
 #[test]
 fn after_five_starts_in_a_minute_a_driver_stays_stopped_until_it_is_started() {
     let mut rig = Rig::new("limit", &[("example", "")], Preamps::default());
@@ -708,11 +633,11 @@ fn after_five_starts_in_a_minute_a_driver_stays_stopped_until_it_is_started() {
     });
 }
 
-/// Review finding 1, through the example's process at real time: an
-/// operator's 48 V off right after a 48 V on was written, inside the box's
-/// 2 s mute. The state then still shows 48 V off, but it is older than the
-/// off: the host shows the off "not confirmed" until a state after it
-/// shows it, and the off ends written: the box ends off, confirmed.
+/// Through the example's process at real time: an operator's 48 V off right
+/// after a 48 V on was written, inside the box's 2 s mute. The state then
+/// still shows 48 V off, but it is older than the off: the host shows the
+/// off "not confirmed" until a state after it shows it, and the off ends
+/// written: the box ends off, confirmed.
 #[test]
 fn an_early_phantom_off_ends_written_and_is_confirmed_only_then() {
     let mut rig = Rig::scaled("early-off", &[("example", "")], Preamps::default(), 1);
@@ -753,10 +678,10 @@ fn an_early_phantom_off_ends_written_and_is_confirmed_only_then() {
     assert_eq!(rig.state(&input), Some(off));
 }
 
-/// Review finding 2, through the example's process at real time: pad in
-/// is written and still mutes, so the state shows pad out; the show
-/// changes to pad out and a lower gain. Gain down reaches the box before
-/// pad out: the level never rises before it falls.
+/// Through the example's process at real time: pad in is written and still
+/// mutes, so the state shows pad out; the show changes to pad out and a
+/// lower gain. Gain down reaches the box before pad out: the level never
+/// rises before it falls.
 #[test]
 fn a_replacement_pad_out_reaches_the_box_after_the_lower_gain() {
     let mut rig = Rig::scaled("pad-order", &[("example", "")], Preamps::default(), 1);
@@ -789,10 +714,10 @@ fn a_replacement_pad_out_reaches_the_box_after_the_lower_gain() {
     );
 }
 
-/// Review finding 6: a started process is always stopped and reaped, also
-/// when the driver is turned off, gets a new setting, or goes with the host
-/// while its start is under way. The example is told to ignore a closed
-/// input (the stay file in its package), so only a kill ends it.
+/// A started process is always stopped and reaped, also when the driver is
+/// turned off, gets a new setting, or goes with the host while its start is
+/// under way. The example is told to ignore a closed input (the stay file
+/// in its package), so only a kill ends it.
 #[test]
 fn a_process_whose_start_is_abandoned_is_stopped() {
     let mut rig = Rig::empty("abandoned", Preamps::default(), SCALE);
@@ -867,10 +792,10 @@ fn a_process_whose_start_is_abandoned_is_stopped() {
     );
 }
 
-/// Review finding 8: the host runs a private copy of the package, made
-/// and hashed at each start, from its run directory, not from the package
-/// folder; a start removes the older copy; a program that is replaced in
-/// the package after the operator's approval never runs.
+/// The host runs a private copy of the package, made and hashed at each
+/// start, from its run directory, not from the package folder; a start
+/// removes the older copy; a program that is replaced in the package after
+/// the operator's approval never runs.
 #[test]
 fn the_driver_runs_from_a_checked_copy_of_its_package() {
     let mut rig = Rig::new("copy", &[("example", "")], Preamps::default());
@@ -916,10 +841,10 @@ fn the_driver_runs_from_a_checked_copy_of_its_package() {
     );
 }
 
-/// Review finding 11: at most 64 boxes for a driver in total, across its
-/// processes. A faulty driver that gives new device IDs at each start
-/// does not pile them up: a start forgets the boxes that the show does not
-/// name, and boxes past 64 are left out and counted.
+/// At most 64 boxes for a driver in total, across its processes. A faulty
+/// driver that gives new device IDs at each start does not pile them up: a
+/// start forgets the boxes that the show does not name, and boxes past 64
+/// are left out and counted.
 #[test]
 fn a_driver_that_gives_new_device_ids_at_each_start_keeps_at_most_64_boxes() {
     let mut rig = Rig::new("boxes", &[("example", "")], Preamps::default());

@@ -1,6 +1,6 @@
 [package]
 name = "ah-dt-preamp"
-description = "Disasm-recovered codecs for A&H DT expander preamps: direct ConMon vendor messages, and the dLive / Avantis Port B Plus Dante card path with a sans-IO driver (never tested on a real unit)"
+description = "Codecs for A&H DT expander preamps over the Dante network (ConMon vendor messages), recovered by disassembly and confirmed by a capture of a DT168"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

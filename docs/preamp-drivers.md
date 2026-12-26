@@ -19,8 +19,8 @@ The host side is in [architecture section 8.10](architecture.md#810-remote-pream
 - The host keeps every safety rule: who owns an input, when phantom power
   may switch, the order of changes, range checks and retries.
 - A driver is native code with the rights of the engine's user, as a VST
-  plug-in is. There is no sandbox. The operator turns a driver on in
-  Setup, and the switch holds only for the exact files of the package.
+  plug-in is. There is no sandbox. The operator turns a driver on, and
+  the switch holds only for the exact files of the package.
 - A driver is not part of the engine. When it fails, the engine and the
   audio do not stop; the host starts the driver again.
 
@@ -244,7 +244,7 @@ function (here `AcmeDriver::from_hello`) with the hello: the settings and
 the state directory. When `make` returns an error, `run` writes it to
 standard error and the program exits with a failure. The engine's log then
 has the line `preamp driver acme-sb8: acme-sb8: the driver could not
-start: <your text>`. Setup shows the driver as stopped ("the driver
+start: <your text>`. The host report gives the driver as stopped ("the driver
 exited …"), and the host starts it again after its back-off (section 6).
 
 When the host's hello does not list the crate's protocol number (1), `run`
@@ -316,44 +316,37 @@ cp target/release/acme-sb8-driver "$DATA/preamp-drivers/acme-sb8/bin/"
 The host lists the packages again every 2 s. You do not restart the
 engine. To remove a driver, delete its folder.
 
-### 2.7 Turn it on in Setup
+### 2.7 Turn it on
 
-On the Setup screen, "Preamp drivers" (in the Audio section) lists each
-installed package:
+The host report lists each installed package with its title, name, version
+and state (`drivers`, [remote-control.md](remote-control.md#host-report)).
+A client with full access, or the operator through one, does this:
 
-1. The row shows the title, the name and the version (`Acme SB8`,
-   `acme-sb8 0.1.0`) and the state `Off`.
-2. Under it is one text field for each setting of the manifest, labelled
-   with its title: `Box address (IP:port)`. Type the value and press Enter.
-   The host stores it (`HostChange::DriverSetting`).
-3. Click "Turn on", then "Confirm turn on" (`HostChange::DriverOn`). The
-   first click arms this driver in its state now. If its state changes
-   before the second click, the arm goes, and you click "Turn on" again.
-4. The host takes the hash of the package files as they are now, on a
+1. `HostChange::DriverSetting` stores a value for each setting of the
+   manifest.
+2. `HostChange::DriverOn` turns the driver on. Ask the operator to confirm
+   it: the driver is a program with the engine's rights.
+3. The host takes the hash of the package files as they are now, on a
    worker thread. Meanwhile the state is `Starting`. Then the driver
    starts, and the state goes to `Running`.
 
 If the hash fails (section 4), the driver stays off and reads `Stopped`,
-with "it was not turned on: <reason>". It has "Turn on" again, not
-"Start again". A driver whose package cannot run
-here reads "Cannot run", with the reason, and its "Turn on" is off. A driver that is on and stopped reads `Stopped`,
-with the reason, and has "Start again".
+with "it was not turned on: <reason>": send `DriverOn` again. For a driver
+that is on and stopped, send `HostRequest::StartDriver`.
 
 ### 2.8 Link a preamp to its engine input
 
 A driver does not know where the box's audio enters the engine. The
 operator tells the show:
 
-1. Setup, Audio, "Audio and I/O", "Preamps" lists each input of the box:
-   `Acme SB8 · Stage left · Mic 1`.
-2. Turn "Owner" on for the inputs that this engine controls
-   (`HostChange::PreampOwner`). Without an owner the host changes nothing.
-3. Click "Add to show". The show gets a preamp with the box's true values,
-   so nothing moves.
-4. The preamp reads "Feeds  Not linked" and "Link it to the input that
-   carries its audio." Open the picker and click the engine input that
-   carries Mic 1, for example `In 1` (`Edit::SetPreampLink`). An input can
-   be in one link only.
+1. The host report lists each input of the box (`preamps`):
+   `Stage left · Mic 1`.
+2. `HostChange::PreampOwner` makes this engine the owner of the inputs that
+   it controls. Without an owner the host changes nothing.
+3. `Edit::AddPreamp` adds a preamp to the show. Give it the box's true
+   values, so nothing moves.
+4. `Edit::SetPreampLink` links it to the engine input that carries Mic 1,
+   for example input 1. An input can be in one link only.
 
 A driver that knows the network's routing gives each input a route: the
 local audio device and the channel that carry its audio. While that device
@@ -363,9 +356,8 @@ and makes this engine its owner. It acts when a route is new or changes,
 so an operator may undo the link or the ownership. It leaves an input that
 another preamp links already.
 
-The channel strip of that input now has the preamp part: gain, pad, 48 V.
 The owner pushes the show's gain and pad to the box. Phantom power changes
-only with the held press of the operator. "Move to…" moves a preamp to
+only with the held press of the operator. `Edit::MovePreamp` moves a preamp to
 another input, for example of a spare box (section 6).
 
 ## 3. The rules for a driver
@@ -426,7 +418,7 @@ package.
 | `protocol` | The protocol number of the driver: `1`. |
 | `platform` | `linux-x86_64`, `linux-aarch64`, `macos-aarch64` or `macos-x86_64`: the platform of the program. A package holds native code for one platform. |
 | `run` | The program, a relative path inside the folder, for example `bin/acme-sb8-driver`. An absolute path, `..` or a link that leaves the folder is refused. |
-| `settings` | Optional. At most 16 text settings, each `{ "key": ..., "title": ... }`. The key has 1 to 128 bytes and comes once. The title (at most 128 bytes) labels its field in Setup. |
+| `settings` | Optional. At most 16 text settings, each `{ "key": ..., "title": ... }`. The key has 1 to 128 bytes and comes once. The title (at most 128 bytes) labels its field in a client. |
 
 The host ignores a key that it does not know.
 
@@ -436,7 +428,7 @@ stores the values (`HostChange::DriverSetting`, at most 128 bytes each).
 The hello gives every setting of the manifest, in its order; a setting
 with no stored value comes as empty text. A new value starts a running
 driver again. The host keeps a stored value whose key the manifest no
-longer lists; Setup shows it labelled with its key.
+longer lists.
 
 **The hash.** When the operator turns a driver on (`HostChange::DriverOn`),
 the host takes the SHA-256 of the package: every entry of the folder in the
@@ -587,14 +579,14 @@ waited (an operator's 48 V press that is not confirmed ends). Its preamps
 stay in the show. Its boxes stay known; its next start forgets those that
 the show does not name. The host starts it again after 1 s, then 2 s, 4 s and up to 30 s; a process that ran for a minute starts
 the back-off at 1 s again. After 5 starts in a minute it stays `Stopped`,
-with the reason, until the operator clicks "Start again"
-(`HostRequest::StartDriver`), which starts it with a fresh count.
+with the reason, until `HostRequest::StartDriver`, which starts it with a
+fresh count.
 
 **An offer.** The host checks each offer before use: finite numbers, limits
 in order, ascending spans, a step above 0 unless the span is one value, at
 most 8 spans and 512 gain values. An input with a bad offer takes no value
 and is left out of the report's preamps. The driver report lists it with
-the fault, and Setup shows it with the fault and no "Add to show".
+the fault.
 
 **A state.** The host drops and counts a state of an input that the driver
 did not announce, and values that are outside the offer (with 0.05 dB and
@@ -612,10 +604,8 @@ kind for that input. Until then the host sends it again after 1 s, 2 s,
 4 s, then every 8 s, and the UI shows it as not confirmed. When `done`
 reaches the number but the state shows another value, the Set was dropped
 (expired, voided or replaced) or the box did something else: the host
-sends the value again at once, at most every 100 ms (`RESEND_FLOOR`). The
-reason for the numbers: during its mute a box still shows its old record,
-so a state that happens to show the wanted value does not prove that the
-Set landed. A state without `done` never confirms a value that the host
+sends the value again at once, at most every 100 ms (`RESEND_FLOOR`).
+Section 3.1 has the reason for the numbers. A state without `done` never confirms a value that the host
 set (section 5.3).
 
 **The order.** When several values differ, the change that lowers the
@@ -639,7 +629,7 @@ commits. If the preamp moves or its link changes before the action is
 confirmed, the action ends, and the report shows the difference. An
 action that the box does not confirm lapses after 10 s.
 
-**Moves.** "Move to…" takes this host's owner entry with the preamp. The
+**Moves.** `Edit::MovePreamp` takes this host's owner entry with the preamp. The
 moves of one transaction apply as one mapping, so two preamps that swap
 inputs each keep their own ownership. A move sends gain, pad and
 high-pass to the new input, never 48 V.
@@ -737,44 +727,11 @@ fn a_gain_set_reaches_the_box_and_reads_back() {
 Test each rule of section 3 against a box that behaves as yours does: its
 echo, its mutes, its whole-record writes and a second controller. The
 example driver's simulated box (`SimBox`) does this for a box in the shape
-of a DT. Its cases in `tools/preamp-driver-example/tests/rules.rs` run the
-driver in the test process at 10 times real time. Copy them:
-
-- A 48 V that a second controller switched off stays off through a gain
-  Set (the whole record comes from the read).
-- "48 V off, then gain" for one input leaves 48 V off (one write at a time;
-  the turn holds until a read shows the value).
-- "48 V off" written late in its 2 s, then gain, leaves 48 V off (the 2 s
-  life does not end the turn).
-- The state after an echo shows the read value: the old record during the
-  mute, the new one after it.
-- A Set that is older than 2 s at the check before the write is dropped (a
-  slow read makes it old).
-- No write before `InControl`; an `InControl` voids the Sets that wait.
-- An `InControl` false that arrives during the read stops the write.
-- "48 V on" that waits, then "48 V off", leaves the box off (a newer Set
-  replaces one that waits).
-- A driver with no box sends the empty state at once and at least every
-  5 s.
-- A driver that starts again inside a mute writes nothing until the mute
-  has passed.
-- Every announced input gets a state within 1 s, and again within 5 s.
-- A state's `done` counts a Set only after a read shows its value (not
-  during the 2 s mute of 48 V on), or after the Set was dropped (expired
-  or voided).
-- A poll of the 16 inputs of a box with `read_all` is one call of
-  `read_all`; without it, the crate reads each input alone.
-- A driver whose `make` fails ends with "the driver could not start".
-- A host hello without protocol 1 gets the driver's hello, and the driver
-  ends before it makes the driver.
-
-`tools/preamp-driver-example/tests/program.rs` runs the program as the
-host does (`Session::spawn`): the manifest reads and names the program and
-its settings, and the switches of the control file work. The host tests
-`tests/host.rs` and `tests/host_remote.rs` install the example as a
-package of a test's data directory and run it under the real host; they
-are in the example's crate because only its own tests get the program's
-path from Cargo.
+of a DT. Copy the cases of `tools/preamp-driver-example/tests/rules.rs`:
+they run the driver in the test process at 10 times real time, one test for
+each rule. `tools/preamp-driver-example/tests/program.rs` runs the program
+as the host does (`Session::spawn`), and its `tests/host.rs` and
+`tests/host_remote.rs` run the example under the real host.
 
 ## 8. What version 1 does not do
 
@@ -797,75 +754,31 @@ path from Cargo.
 - **No view into the pipe.** The check before a write sees every message
   that the crate has read. A message that the host sent and that is still
   in the pipe is not in it.
-- **No guard against a local attacker.** The run copy guards against a
-  package that changes under a running system, not against another
-  program with the engine's rights.
 - **Linux only, in practice.** The crate and the host use the standard
   library only, but nothing of this was built or run on macOS.
 
 ## 9. Case study: an Allen & Heath DT
 
-`tools/ah-dt-driver` is the DT driver. It follows this section, over the
-codecs of `crates/ah-dt-preamp`. It sends A&H ConMon packets over UDP, in
-the layout of a capture of DT Preamp Control and a DT168, or talks to a
-simulated DT. It has not yet controlled a real DT. It takes the DT's IP
-address as a setting; finding a DT by its Dante device name is not done. A DT is the first real box for
-which this contract was written, and the example driver simulates a box of
-its shape. What is known
-of the DT comes from notes made by disassembly of its firmware and of
-Allen & Heath's DT Preamp Control app. Nobody has tried them on a box. If
-a DT does not behave as the notes say, the contract may need a change that
-is not an addition.
+[`tools/ah-dt-driver`](../tools/ah-dt-driver/README.md) is the DT driver,
+over the codecs of `crates/ah-dt-preamp`. Its ConMon packets match a capture
+of DT Preamp Control and a DT168, but the driver has not yet controlled a
+real DT. The mutes, the gain steps and the kept state come from notes made by
+disassembly of the DT's firmware and of DT Preamp Control. If a DT does not
+behave as the notes say, the contract may need a change that is not an
+addition.
 
-How a DT maps to the contract, from those notes:
-
-- **Finding boxes and the device ID.** A DT is a Dante device, and a
-  message goes to it by its Dante device name. Anyone can change that name
-  in Dante Controller. So the device ID must come from the hardware (for
-  example the MAC address that Dante discovery gives), and the name is the
-  display name. A renamed DT gets a new Device message with the new name
-  and the same ID. The manifest needs a setting for the Dante interface.
-- **One write for gain, pad and 48 V.** A DT sets an input with one
-  command that holds the gain word and a flag for each of pad and 48 V. So
-  `write` sends `read.with(value)`, built on a read made just before.
-- **The echo.** A DT answers a set with an echo of the set. The echo is not
-  a state. `read` uses the DT's read command for the input; the crate
-  sends the state from it.
-- **Get all.** A DT's "get all" answers for all 16 inputs in one reply.
-  Implement `read_all` with it, so that each periodic read of a DT is one
-  request, not 16. `read` still reads one input before each write.
-- **The mutes.** A pad change mutes the input for 100 ms and a 48 V change
-  for 2 s. During a mute a read may show the old record. So
-  `longest_mute` is 2 s, and the offer has `pad_settle_ms: 100`. The crate
-  holds the next write of the input, and every write after a start, for
-  2.25 s.
-- **Gain.** A DT applies whole dB only, from +5 to +60 dB: one gain span
-  `{ min: 5, max: 60, step: 1 }`. The host sends only offered values.
-- **No boot number.** A DT has no boot counter, so `boot` gives `None`. The
-  host then never switches 48 V again by itself; after a DT reboots, the
-  operator applies 48 V with a held press. Gain and pad follow the show as
-  for any box.
-- **Its own state.** A DT keeps its values across a power cycle. The host
-  does not sync it at start: the owner sends gain and pad where they differ
-  from the show, and 48 V stays as the box has it.
-- **A second controller.** DT Preamp Control, or a dLive or Avantis through
-  its Dante card, can set the same DT. Their changes show as the DT's true
-  values. On an input that this engine owns, the owner sends the show's
-  gain and pad back, so make only one controller the owner of an input. A
-  DT cannot arbitrate: two whole-record writes in the same instant can
-  undo each other.
-- **Routes.** On macOS `tools/ah-dt-driver` reads the Dante routing over
-  ARC every 10 s: which receive channels of this machine's Dante Virtual
-  Soundcard carry the DT's transmit channels. It gives each such input a
-  route to `AUDINATE-DVS-UID`, so the host links and owns it when DVS is
-  the show's clock device.
-- **Retries.** DT Preamp Control retries a set many times. A Lambda driver
-  does not retry: the host does, and shows "not confirmed".
-
-The simulated box of `tools/preamp-driver-example` has this shape: 16
-inputs, gain +5 to +60 dB in whole dB, one write for gain, pad and 48 V, a
-read of all inputs in one request, an echo, mutes of 100 ms and 2 s that show the old record, its own state, no
-boot number unless a setting gives one, and a second controller.
+| What a DT does | How the driver maps it |
+| --- | --- |
+| Anyone can change its Dante device name. | The device ID is the MAC address of its replies; the name is for display. |
+| One command sets the gain word and the flags for pad and 48 V. | `write` sends `read.with(value)`, built on a read made just before. |
+| It answers a set with an echo. | The echo is not a state: `read` uses the DT's read command. |
+| "Get all" answers for all 16 inputs in one reply. | `read_all` uses it, so a periodic read is one request. |
+| A pad change mutes the input for 100 ms, a 48 V change for 2 s. A read may show the old record meanwhile. | `longest_mute` is 2 s, and the offer has `pad_settle_ms: 100`. |
+| Gain is whole dB, +5 to +60 dB. | One gain span `{ min: 5, max: 60, step: 1 }`. |
+| It has no boot counter. | `boot` gives `None`: after a DT reboots, the operator applies 48 V with a held press. |
+| It keeps its values across a power cycle. | The host does not sync it at start: the owner sends gain and pad where they differ, and 48 V stays as the box has it. |
+| DT Preamp Control, or a dLive or Avantis through its Dante card, can set it too. It cannot arbitrate: two whole-record writes in the same instant can undo each other. | Make only one controller the owner of an input. |
+| On macOS, Dante Virtual Soundcard can carry its transmit channels. | The driver reads the routing over ARC every 10 s and gives those inputs a route to `AUDINATE-DVS-UID` (section 2.8). |
 
 [`Driver`]: ../crates/lambda-preamp-driver/src/driver.rs
 [`run`]: ../crates/lambda-preamp-driver/src/driver.rs

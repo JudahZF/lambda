@@ -1,7 +1,6 @@
 //! TLS WebSocket control server. Pairing precedes the Lambda hello on `/pair`.
 //! See `docs/remote-control.md` for the wire format and trust rules.
 
-#[cfg(unix)]
 pub mod local;
 mod web;
 pub(crate) mod wire;
@@ -92,7 +91,6 @@ pub struct ServerConfig {
     pub pairing: bool,
     /// Human-readable engine name.
     pub engine_name: String,
-    /// Stable engine identity.
     pub engine_id: EngineId,
     /// The directory of the web client's files, served on the same port.
     /// `None`: requests that are not WebSocket upgrades get 404.
@@ -110,7 +108,6 @@ pub enum ServerError {
     Bind {
         /// The requested control port.
         port: u16,
-        /// The socket error.
         source: std::io::Error,
     },
     /// The TLS identity could not be generated.
@@ -125,7 +122,6 @@ pub enum ServerError {
     /// A persistent identity or token file is invalid.
     #[error("invalid server identity or token store")]
     InvalidStore,
-    /// A WebSocket operation failed.
     #[error("WebSocket transport failed")]
     WebSocket,
     /// An access that a client cannot have.
@@ -463,9 +459,6 @@ pub struct Server {
 
 impl Server {
     /// Starts TLS and one background Tokio runtime. No audio device is opened.
-    ///
-    /// # Errors
-    /// Reports listener, identity, token-store, runtime, or thread failures.
     pub fn start(hub: Hub, config: ServerConfig) -> Result<Self, ServerError> {
         let ServerConfig {
             data_dir,
@@ -565,7 +558,6 @@ impl Server {
     ///
     /// # Errors
     /// Another engine listens there, or the socket could not be bound.
-    #[cfg(unix)]
     pub fn listen_local(&mut self) -> Result<(), ServerError> {
         let path = self.data_dir.join(local::SOCKET_NAME);
         let listener = local::bind(&path)?;
@@ -628,9 +620,6 @@ impl Server {
 
     /// Invalidates the current code and resets its attempt limit. Only the local
     /// operator should call this; a remote request cannot reset a live code.
-    ///
-    /// # Errors
-    /// The server state lock was poisoned.
     pub fn reset_pairing(&self) -> Result<(), ServerError> {
         let mut state = self.pairing.lock().map_err(|_| ServerError::WorkerFailed)?;
         state.challenge = None;
@@ -639,9 +628,6 @@ impl Server {
     }
 
     /// Stops accepting and closes all sessions. It is safe to call twice.
-    ///
-    /// # Errors
-    /// The listener worker failed or panicked.
     pub fn stop(&mut self) -> Result<(), ServerError> {
         self.advertisement.take();
         if let Some(shutdown) = self.shutdown.take() {

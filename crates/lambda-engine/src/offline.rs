@@ -1,5 +1,5 @@
 //! The offline runner: drives a whole engine with a simulated clock over
-//! input buffers (owner: store-offline).
+//! input buffers.
 //!
 //! It runs the same parts as a live engine, on the calling thread: per
 //! block, [`IoSide::process`](crate::runtime::IoSide::process), then
@@ -262,7 +262,7 @@ mod tests {
     }
 
     #[test]
-    fn reference_mix_is_bit_identical_with_one_two_and_eight_workers() {
+    fn a_render_advances_the_clock_and_starts_one_block_late() {
         let show = reference_show();
         let mut input = Planar::new(17, 32 * 16 + 7);
         for (channel_index, channel) in input.iter_mut().enumerate() {
@@ -271,32 +271,20 @@ mod tests {
                 *sample = (f32::from(step) - 15.0) / 512.0;
             }
         }
-        let mut renders = Vec::new();
-        for workers in [1, 2, 8] {
-            let mut runner = Offline::new(show.clone(), config(workers)).unwrap();
-            let start = runner.now();
-            assert_eq!(runner.control().latency(), 32);
-            let output = runner.render(&input);
-            let periods = u32::try_from(input.frames().div_ceil(32)).unwrap();
-            assert_eq!(runner.now() - start, runner.period * periods);
-            assert_eq!(output.channels(), 1);
-            assert_eq!(output.frames(), input.frames());
-            assert!(
-                output.channel(0)[..32]
-                    .iter()
-                    .all(|sample| sample.to_bits() == 0)
-            );
-            assert!(output.channel(0)[32..].iter().any(|sample| *sample != 0.0));
-            renders.push(
-                output
-                    .channel(0)
-                    .iter()
-                    .map(|sample| sample.to_bits())
-                    .collect::<Vec<_>>(),
-            );
-        }
-        assert_eq!(renders[0], renders[1]);
-        assert_eq!(renders[0], renders[2]);
+        let mut runner = Offline::new(show, config(1)).unwrap();
+        let start = runner.now();
+        assert_eq!(runner.control().latency(), 32);
+        let output = runner.render(&input);
+        let periods = u32::try_from(input.frames().div_ceil(32)).unwrap();
+        assert_eq!(runner.now() - start, runner.period * periods);
+        assert_eq!(output.channels(), 1);
+        assert_eq!(output.frames(), input.frames());
+        assert!(
+            output.channel(0)[..32]
+                .iter()
+                .all(|sample| sample.to_bits() == 0)
+        );
+        assert!(output.channel(0)[32..].iter().any(|sample| *sample != 0.0));
     }
 
     #[test]

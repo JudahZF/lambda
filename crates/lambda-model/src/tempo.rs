@@ -1,10 +1,9 @@
 //! Tap tempo: a tempo from the time between presses, and the sets that put
 //! the Delays of a show on it.
 //!
-//! No engine times taps. A surface (the UI soft key bar, a Mackie soft
-//! key, a Delay editor) keeps one [`TapEstimator`], gives it the time of
-//! each press, and sends the sets of [`Show::tempo_sets`] or [`tempo_set`]
-//! as one request.
+//! No engine times taps. A Mackie surface keeps one [`TapEstimator`] for its
+//! soft key, gives it the time of each press, and sends the sets of
+//! [`Show::tempo_sets`] as one request.
 
 use std::ops::RangeInclusive;
 
@@ -71,13 +70,6 @@ impl TapEstimator {
         let bpm = bpm as f32;
         Some(bpm.clamp(*TEMPO_BPM.start(), *TEMPO_BPM.end()))
     }
-
-    /// True while a count goes on at `now`: the last tap is at most
-    /// [`TAP_TIMEOUT`] before it.
-    pub fn counting(&self, now: f64) -> bool {
-        self.last
-            .is_some_and(|last| (0.0..=TAP_TIMEOUT).contains(&(now - last)))
-    }
 }
 
 /// The set that puts the Delay `fx` on `bpm`, clamped to [`TEMPO_BPM`].
@@ -99,16 +91,6 @@ impl Show {
             .filter(|fx| fx.kind == FxKind::Delay)
             .map(|fx| tempo_set(fx.id, bpm))
             .collect()
-    }
-
-    /// The tempo of the first Delay of the show, in BPM, or `None` when the
-    /// show has no Delay. A Tap tempo key shows it.
-    pub fn delay_tempo(&self) -> Option<f32> {
-        let fx = self.fx.iter().find(|fx| fx.kind == FxKind::Delay)?;
-        match self.param(&ParamRef::Fx(fx.id, DELAY_TEMPO)).ok()?.0 {
-            ParamValue::Number(bpm) => Some(bpm),
-            _ => None,
-        }
     }
 }
 
@@ -185,8 +167,6 @@ mod tests {
         let mut tap = TapEstimator::default();
         tap.tap(0.0);
         assert_eq!(tap.tap(1.0), Some(60.0));
-        assert!(tap.counting(1.0 + TAP_TIMEOUT));
-        assert!(!tap.counting(1.01 + TAP_TIMEOUT));
         assert_eq!(tap.tap(4.0), None);
         assert_eq!(tap.tap(4.5), Some(120.0));
         assert_eq!(tap.tap(2.0), None);
@@ -216,14 +196,12 @@ mod tests {
             ClockSource::Local(String::new()),
         );
         assert!(show.tempo_sets(100.0).is_empty());
-        assert_eq!(show.delay_tempo(), None);
         let delays = [FxId::generate(), FxId::generate()];
         show.fx = vec![
             FxInstance::new(delays[0], FxKind::Delay, Width::Stereo),
             FxInstance::new(FxId::generate(), FxKind::Reverb, Width::Stereo),
             FxInstance::new(delays[1], FxKind::Delay, Width::Mono),
         ];
-        assert_eq!(show.delay_tempo(), Some(120.0));
         let sets = show.tempo_sets(96.5);
         let targets: Vec<ParamRef> = sets.iter().map(|set| set.target).collect();
         assert_eq!(targets, delays.map(|fx| ParamRef::Fx(fx, DELAY_TEMPO)));
@@ -234,6 +212,5 @@ mod tests {
                 .map(|(value, _)| value);
             assert_eq!(value, Ok(ParamValue::Number(96.5)));
         }
-        assert_eq!(show.delay_tempo(), Some(96.5));
     }
 }

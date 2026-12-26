@@ -1,6 +1,6 @@
 //! The plug-in settings: the plug-in cores (Linux), the worker cap, the
-//! qualification table (product plan sections 04 and 09, P1) and the
-//! measured plug-in costs (architecture section 5.1, "Admission").
+//! qualification table and the measured plug-in costs (architecture section
+//! 5.1, "Admission").
 //!
 //! They live in their own file, `plugins/settings`, in the data directory,
 //! apart from the host settings. `lambda-engine serve` writes them from its
@@ -125,9 +125,7 @@ impl From<QualifiedPlatform> for RackPlatform {
 /// with this window floor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QualifiedBlock {
-    /// The platform.
     pub platform: QualifiedPlatform,
-    /// The block size.
     pub block: BlockFrames,
     /// The least clean window for one segment. For mixed racks: the least
     /// clean window of a two-segment rack less one hop margin.
@@ -202,7 +200,6 @@ pub fn default_table() -> Vec<QualifiedBlock> {
         .collect()
 }
 
-/// The plug-in settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginSettings {
     /// The CPU cores for plug-in workers (Linux). The DSP pool does not use
@@ -281,7 +278,6 @@ impl LearnedCost {
 /// What an import stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Import {
-    /// The costs stored.
     pub stored: usize,
     /// True if the report came from another machine (a forced import).
     pub foreign: bool,
@@ -411,10 +407,6 @@ struct CheckTiming {
 
 impl PluginSettings {
     /// Reads the plug-in settings, or the defaults if there is no file.
-    ///
-    /// # Errors
-    ///
-    /// The file cannot be read or is not a settings document.
     pub fn load(paths: &Paths) -> Result<Self, PathsError> {
         let path = paths.plugins().join("settings");
         let bytes = match std::fs::read(&path) {
@@ -518,10 +510,6 @@ impl PluginSettings {
     }
 
     /// Writes the plug-in settings atomically.
-    ///
-    /// # Errors
-    ///
-    /// The file cannot be written.
     pub fn save(&self, paths: &Paths) -> Result<(), PathsError> {
         let document: Document = (
             VERSION,
@@ -611,10 +599,6 @@ impl PluginSettings {
     /// Imports the costs of the `plugins check` report at `path` (see
     /// [`PluginSettings::import_costs`]), reading at most
     /// [`MAX_REPORT_BYTES`].
-    ///
-    /// # Errors
-    ///
-    /// The file cannot be read or is too large, or the import refuses it.
     pub fn import_report(&mut self, path: &Path, force: bool) -> Result<Import, String> {
         let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
         let mut json = String::new();
@@ -880,7 +864,6 @@ impl PluginSettings {
 /// The qualification table, for `lambda-engine serve`: one line per
 /// platform, with each block size and its floor.
 pub struct TableText<'a> {
-    /// The table.
     pub table: &'a [QualifiedBlock],
     /// True if it is the default (smoke) table.
     pub default: bool,
@@ -915,10 +898,6 @@ impl fmt::Display for TableText<'_> {
 }
 
 /// Parses a core list such as `6-11` or `2,3,8`.
-///
-/// # Errors
-///
-/// The list is empty or not numbers and ranges.
 pub fn parse_cores(text: &str) -> Result<Vec<usize>, String> {
     let invalid = || format!("--plugin-cores needs a list such as 6-11 or 2,3; got {text}");
     let mut cores = Vec::new();
@@ -941,10 +920,6 @@ pub fn parse_cores(text: &str) -> Result<Vec<usize>, String> {
 
 /// Parses one qualification row, `PLATFORM:BLOCK:FLOOR_US`, for example
 /// `native:32:100`. The platform is `native`, `windows`, `mixed` or `windows-vm`.
-///
-/// # Errors
-///
-/// The row does not have that form.
 pub fn parse_row(text: &str) -> Result<QualifiedBlock, String> {
     let invalid =
         || format!("--qualify needs PLATFORM:BLOCK:FLOOR_US, such as native:32:100; got {text}");
@@ -1118,13 +1093,12 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// Spec (architecture 8.9, "Plug-in costs"; review of 14 November,
-    /// finding 2): a learned cost never refuses a show. A rack that a
-    /// learned 500 µs would not fit (100 µs + 500 µs × 1.25 = 725 µs in a
-    /// 667 µs window) is admitted, and the host shows the cost as learned.
-    /// It follows later measurements: a session keeps its newest
-    /// measurement, the cost is the lowest of the last 5 sessions, so a
-    /// loaded run does not stick. Clearing one class or all removes it.
+    /// Spec (architecture 8.9, "Plug-in costs"): a learned cost never refuses a
+    /// show. A rack that a learned 500 µs would not fit (100 µs + 500 µs × 1.25
+    /// = 725 µs in a 667 µs window) is admitted, and the host shows the cost as
+    /// learned. It follows later measurements: a session keeps its newest
+    /// measurement, the cost is the lowest of the last 5 sessions, so a loaded
+    /// run does not stick. Clearing one class or all removes it.
     #[test]
     fn a_learned_cost_is_advisory_and_follows_later_sessions() {
         let us = Duration::from_micros;
@@ -1170,10 +1144,9 @@ mod tests {
         assert!(settings.learned.is_empty());
     }
 
-    /// Spec (review of 14 November, finding 5): a report carries the
-    /// machine identity (CPU model and count). A report of another machine,
-    /// or with none (an older Lambda), is refused with the way to force it;
-    /// a forced import marks the costs foreign, and they count for
+    /// A report carries the machine identity (CPU model and count). A report of
+    /// another machine, or with none (an older Lambda), is refused with the way
+    /// to force it; a forced import marks the costs foreign, and they count for
     /// admission as imported costs.
     #[test]
     fn a_report_of_another_machine_needs_force_and_is_marked_foreign() {
@@ -1200,10 +1173,9 @@ mod tests {
         assert!(admit(&settings).is_err(), "a forced cost counts");
     }
 
-    /// Spec (review of 14 November, finding 6): the import bounds the
-    /// report: a file over 8 MiB, more than 4096 plug-ins, or more than 64
-    /// timing steps of one plug-in are refused with a clear reason and
-    /// store nothing.
+    /// The import bounds the report: a file over 8 MiB, more than 4096
+    /// plug-ins, or more than 64 timing steps of one plug-in are refused with a
+    /// clear reason and store nothing.
     #[test]
     fn the_report_import_has_a_size_and_an_entry_limit() {
         let mut settings = settings_at_32();

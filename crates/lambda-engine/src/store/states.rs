@@ -229,8 +229,8 @@ mod tests {
         assert_eq!(document, show, "the wire form again");
     }
 
-    /// Review finding 3: a reference names bytes by hash and size. One with
-    /// the right hash and another size names nothing.
+    /// A reference names bytes by hash and size. One with the right hash and
+    /// another size names nothing.
     #[test]
     fn a_reference_with_another_size_names_nothing() {
         let mut states = States::default();

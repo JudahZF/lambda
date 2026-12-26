@@ -79,7 +79,6 @@ pub enum Setting {
     /// it picks and reports a [`GainStep`] to every other subscriber.
     #[n(0)]
     Gain(#[n(0)] Tenths),
-    /// The pad.
     #[n(1)]
     Pad(#[n(0)] bool),
     /// Phantom power. Phonon ramps it over about 0.5 s.

@@ -59,7 +59,6 @@ fn lock(supervisor: &Mutex<Supervisor>) -> MutexGuard<'_, Supervisor> {
 
 /// A job of the disk worker.
 enum Job {
-    /// List the packages.
     Scan,
     /// Hash the package `name` in `folder`, for its `DriverOn` `token`.
     Hash {
@@ -83,17 +82,9 @@ enum Answer {
 #[derive(Clone, Debug)]
 pub enum PendingChange {
     /// Start hashing the package folder for approval.
-    Approve {
-        /// The package name.
-        name: String,
-        /// The package folder.
-        folder: PathBuf,
-    },
+    Approve { name: String, folder: PathBuf },
     /// Cancel any pending approval or refusal for the package.
-    TurnOff {
-        /// The package name.
-        name: String,
-    },
+    TurnOff { name: String },
 }
 
 /// The thread that does the drivers' disk I/O, off the control thread.
@@ -235,7 +226,6 @@ impl Drivers {
         }
     }
 
-    /// The installed package `name`.
     fn package(&self, name: &str) -> Option<&Package> {
         self.packages.iter().find(|package| package.name == name)
     }
@@ -674,10 +664,10 @@ mod tests {
         }
     }
 
-    /// Review finding 7: discovery never blocks the control thread and
-    /// opens only regular files. A FIFO named `driver.json` with no writer
-    /// (an open of it would block) and a manifest over 64 KiB are listed
-    /// as unusable with the reason; each pass returns at once.
+    /// Discovery never blocks the control thread and opens only regular files.
+    /// A FIFO named `driver.json` with no writer (an open of it would block)
+    /// and a manifest over 64 KiB are listed as unusable with the reason; each
+    /// pass returns at once.
     #[test]
     fn a_fifo_manifest_does_not_block_the_control_pass() {
         let data = data_with("fifo", &["big", "good"]);
@@ -719,11 +709,11 @@ mod tests {
         fs::remove_dir_all(data).unwrap();
     }
 
-    /// Review finding 9: `DriverOn` hashes the package on the worker, not
-    /// in the change: the change returns at once, also for a package that
-    /// does not hash, and the driver reads "starting" until the answer.
-    /// A failed hash leaves the driver off with the reason; a good one goes
-    /// into the settings (the caller saves them).
+    /// `DriverOn` hashes the package on the worker, not in the change: the
+    /// change returns at once, also for a package that does not hash, and the
+    /// driver reads "starting" until the answer. A failed hash leaves the
+    /// driver off with the reason; a good one goes into the settings (the
+    /// caller saves them).
     #[test]
     fn turning_a_driver_on_hashes_off_the_control_thread() {
         let data = data_with("on", &["one"]);
@@ -772,9 +762,8 @@ mod tests {
         fs::remove_dir_all(data).unwrap();
     }
 
-    /// The package size limit (review finding 8): a package over 128 MiB
-    /// does not hash and gets no run copy, with the reason. The file is
-    /// sparse: nothing of it is read.
+    /// The package size limit: a package over 128 MiB does not hash and gets no
+    /// run copy, with the reason. The file is sparse: nothing of it is read.
     #[test]
     fn a_package_over_the_size_limit_does_not_hash_or_copy() {
         let data = data_with("size", &["huge"]);

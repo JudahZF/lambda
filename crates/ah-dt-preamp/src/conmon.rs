@@ -38,7 +38,6 @@ const HEADER_LEN: usize = 24;
 /// One `ConMon` packet with an A&H body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Packet {
-    /// The sequence.
     pub sequence: u16,
     /// The sender's MAC address.
     pub mac: [u8; 6],

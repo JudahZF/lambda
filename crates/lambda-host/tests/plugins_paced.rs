@@ -1,6 +1,5 @@
 //! Plug-in racks with Superposition's real workers on macOS and Linux, with
-//! no audio device (product plan section 04; architecture sections 5.1 and
-//! 8.9).
+//! no audio device (architecture sections 5.1 and 8.9).
 //!
 //! The offline engine runs the real plug-in supervisor and lane. The test
 //! is the clock: it renders one block per block period, in real time, so a
@@ -20,7 +19,6 @@
 //! bundles. On Linux the workers are not pinned to plug-in cores.
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
-#[allow(dead_code, reason = "this test starts no private jackd")]
 mod support;
 
 use std::num::NonZeroU16;
@@ -427,12 +425,11 @@ fn a_native_rack_plays_the_plugin_at_its_declared_latency_with_its_value_and_sta
     );
 }
 
-/// Spec (product plan section 04, failure; architecture 8.9, values and
-/// states): a crash and a hang of the test plug-in each send the rack to
-/// its fallback at once, the dry signal; the report counts the fault; the
-/// supervisor replaces the worker, and wet audio from the new worker
-/// returns at the show's half gain with no second write of the value. The
-/// output without a rack stays exact throughout.
+/// Spec (architecture 8.9, values and states): a crash and a hang of the
+/// test plug-in each send the rack to its fallback at once, the dry signal;
+/// the report counts the fault; the supervisor replaces the worker, and wet
+/// audio from the new worker returns at the show's half gain with no second
+/// write of the value. The output without a rack stays exact throughout.
 ///
 /// The show keeps Crash and Hang at 1, so each new worker gets them before
 /// its first block. The test plug-in ignores them there (it acts only on a

@@ -183,11 +183,12 @@ fn a_rack_of_one_plugin_gives_its_measured_time_after_the_measurement_span() {
     );
 }
 
-/// Spec (decision 4): a rack needs (segments − 1) × hop margin + floor +
-/// Σ stored cost × 1.25 in its window. A stored cost over the window
-/// refuses the show with `PluginCost`, the plug-in and the numbers; the
-/// same rack with no stored cost is admitted and reports its plug-in as
-/// not measured. A cost that fits is admitted and the plug-in is measured.
+/// Spec (architecture 5.1, "Plug-in cost"): a rack needs (segments − 1) ×
+/// hop margin + floor + Σ stored cost × 1.25 in its window. A stored cost
+/// over the window refuses the show with `PluginCost`, the plug-in and the
+/// numbers; the same rack with no stored cost is admitted and reports its
+/// plug-in as not measured. A cost that fits is admitted and the plug-in is
+/// measured.
 #[test]
 fn a_stored_cost_over_the_window_refuses_the_rack_and_no_cost_admits_it() {
     let (show, id) = show();
@@ -210,13 +211,12 @@ fn a_stored_cost_over_the_window_refuses_the_rack_and_no_cost_admits_it() {
     assert_eq!(offline.control().racks()[0].unmeasured, []);
 }
 
-/// Spec (architecture 5.1, "Plug-in cost"; review of 14 November, finding
-/// 4): the show refers to version 1.0.0 and the host runs a newer build,
-/// 2.0.0, for it. Admission counts the cost of 2.0.0: its 500 µs refuses
-/// the rack although the 1.0.0 cost (100 µs) fits. With no cost for the
-/// version that runs, the plug-in is not measured, also when the show's
-/// version has one. Without an answer from the host, the show's version
-/// counts.
+/// Spec (architecture 5.1, "Plug-in cost"): the show refers to version
+/// 1.0.0 and the host runs a newer build, 2.0.0, for it. Admission counts
+/// the cost of 2.0.0: its 500 µs refuses the rack although the 1.0.0 cost
+/// (100 µs) fits. With no cost for the version that runs, the plug-in is
+/// not measured, also when the show's version has one. Without an answer
+/// from the host, the show's version counts.
 #[test]
 fn admission_counts_the_cost_of_the_version_that_the_host_runs() {
     let (show, id) = show();

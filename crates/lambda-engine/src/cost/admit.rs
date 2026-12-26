@@ -3,12 +3,12 @@
 use std::time::Duration;
 
 use lambda_model::{
-    BusFormat, BusProfile, ClockSource, ObjectRef, OutputSource, ParamRef, Show, VIRTUAL_BASE,
-    channel_count, format_channels,
+    BusFormat, ClockSource, ObjectRef, OutputSource, ParamRef, Show, VIRTUAL_BASE, channel_count,
+    format_channels,
 };
 use lambda_protocol::{Backend, BackendKind, DspLoad, Limit, Reason};
 
-use super::{BUS_FORMATS, BUS_PROFILES, CostModel, Policy, TaskCost, WorkerChoice};
+use super::{BUS_FORMATS, CostModel, Policy, TaskCost, WorkerChoice};
 use crate::plan::{BlockFrames, IoChannels, Layout, PlanConfig, RackPlan};
 use crate::rack::{
     COST_MARGIN_PERCENT, MAX_RACK_FRAMES, MAX_RACK_PLUGINS, MAX_RACKS, RackRules, RuntimeKind,
@@ -118,7 +118,7 @@ fn schedule(
     }: Schedule,
     aes67: bool,
 ) -> Result<Admission, Vec<Reason>> {
-    let mut reasons = check_caps(show, plan, clock, BUS_PROFILES, BUS_FORMATS, aes67);
+    let mut reasons = check_caps(show, plan, clock, BUS_FORMATS, aes67);
     let budget_ns = u64::try_from(plan.period().as_nanos() * u128::from(policy.budget.get()) / 100)
         .unwrap_or(u64::MAX);
     let layers = layer_costs(costs, model);
@@ -275,10 +275,6 @@ fn layer_costs(costs: &[Vec<TaskCost>], model: &CostModel) -> Vec<Vec<u64>> {
 ///   ([`Layout::ask_runtimes`]), not against the workers or the cores.
 /// - None: only the block size, rack count and plug-ins per rack, which
 ///   are the same for every runtime. The rack gets no lane.
-///
-/// # Errors
-///
-/// All failing limits.
 pub(crate) fn admit_layout(
     show: &Show,
     layout: &mut Layout,
@@ -507,7 +503,6 @@ fn check_caps(
     show: &Show,
     plan: PlanConfig,
     clock: IoChannels,
-    bus_profiles: &[BusProfile],
     bus_formats: &[BusFormat],
     aes67: bool,
 ) -> Vec<Reason> {
@@ -553,24 +548,11 @@ fn check_caps(
             .filter(|strip| strip.sends().iter().any(|send| send.bus == bus.id))
             .map(|strip| u64::from(strip.channels()))
             .fold(0, u64::saturating_add);
-        let supported = bus_profiles.contains(&bus.profile);
-        let available = if supported {
-            u64::from(bus.profile.get())
-        } else {
-            bus_profiles
-                .iter()
-                .map(|profile| u64::from(profile.get()))
-                .max()
-                .unwrap_or(0)
-        };
-        if !supported || inputs > available {
+        let available = u64::from(bus.profile.get());
+        if inputs > available {
             reasons.push(Reason {
                 limit: Limit::BusInputs,
-                needed: if supported {
-                    inputs
-                } else {
-                    inputs.max(u64::from(bus.profile.get()))
-                },
+                needed: inputs,
                 available,
                 objects: vec![ObjectRef::Bus(bus.id)],
             });
@@ -667,8 +649,8 @@ mod tests {
 
     use lambda_dsp::{SampleRate, Width};
     use lambda_model::{
-        Bus, BusId, BusPreset, BusSend, Channel, ChannelId, ClockSource, CueId, InputPatch,
-        IoChannel, OutputPatch, ShowId, SourceSide, Tap,
+        Bus, BusId, BusPreset, BusProfile, BusSend, Channel, ChannelId, ClockSource, CueId,
+        InputPatch, IoChannel, OutputPatch, ShowId, SourceSide, Tap,
     };
 
     use super::*;
@@ -698,10 +680,9 @@ mod tests {
         (show, plan, policy)
     }
 
-    /// Review finding: with the host's virtual channels in the plan, a
-    /// patch to a clock channel that the device does not have was silent,
-    /// not refused. It is refused with the clock's count; a patch to a
-    /// virtual channel is not.
+    /// With the host's virtual channels in the plan, a patch to a clock channel
+    /// that the device does not have is refused with the clock's count, not
+    /// silent; a patch to a virtual channel is not.
     #[test]
     fn a_patch_past_the_clock_is_refused_and_a_virtual_one_is_not() {
         let (mut show, mut plan, _) = setup();
@@ -724,7 +705,7 @@ mod tests {
         }
         let missing_id = missing.id;
         show.channels.extend([missing, played]);
-        let reasons = check_caps(&show, plan, clock, BUS_PROFILES, BUS_FORMATS, true);
+        let reasons = check_caps(&show, plan, clock, BUS_FORMATS, true);
         assert_eq!(
             reasons,
             [Reason {
@@ -970,7 +951,7 @@ mod tests {
         });
         let bus_id = bus.id;
         show.buses.push(bus);
-        let reasons = check_caps(&show, plan, plan.io, BUS_PROFILES, BUS_FORMATS, true);
+        let reasons = check_caps(&show, plan, plan.io, BUS_FORMATS, true);
         assert_eq!(
             reasons
                 .iter()
@@ -996,8 +977,8 @@ mod tests {
     }
 
     /// An engine that does not run a bus format refuses the show with the
-    /// format reason, naming the bus (decision 9: never a silent fold);
-    /// an engine that runs it admits the format.
+    /// format reason, naming the bus (never a silent fold); an engine that runs
+    /// it admits the format.
     #[test]
     fn a_format_that_the_engine_does_not_run_is_refused() {
         let (mut show, plan, _) = setup();
@@ -1010,7 +991,7 @@ mod tests {
         let bus_id = bus.id;
         show.buses.push(bus);
         let stereo_only = [lambda_dsp::BusFormat::Mono, lambda_dsp::BusFormat::Stereo];
-        let reasons = check_caps(&show, plan, plan.io, BUS_PROFILES, &stereo_only, true);
+        let reasons = check_caps(&show, plan, plan.io, &stereo_only, true);
         assert_eq!(
             reasons,
             [Reason {
@@ -1021,7 +1002,7 @@ mod tests {
             }]
         );
         let every = lambda_dsp::BusFormat::ALL;
-        assert!(check_caps(&show, plan, plan.io, BUS_PROFILES, &every, true).is_empty());
+        assert!(check_caps(&show, plan, plan.io, &every, true).is_empty());
     }
 
     #[test]

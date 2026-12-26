@@ -88,7 +88,6 @@ impl DelayLine {
         self.tame == self.buffer.len()
     }
 
-    /// Clears the line.
     pub(crate) fn clear(&mut self) {
         self.buffer.fill(0.0);
         self.newest = 0;
@@ -401,7 +400,6 @@ impl Voice {
         }
     }
 
-    #[allow(clippy::float_cmp, reason = "a hold is for an exact zero shift")]
     fn update_shift(&mut self, window_frames: f64) {
         let shift = f64::from(self.semitones) + f64::from(self.cents) / 100.0;
         self.step = Shifter::step((shift / 12.0).exp2(), window_frames);
@@ -526,7 +524,7 @@ pub struct PitchShift {
 }
 
 impl Kernel for PitchShift {
-    const PARAMS: &'static [ParamDesc] = lambda_catalogue::fx::pitch::PITCH_SHIFT_PARAMS;
+    const PARAMS: &'static [ParamDesc] = crate::FxKind::PitchShift.params();
 
     fn latency(_rate: SampleRate) -> u32 {
         0

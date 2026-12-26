@@ -63,10 +63,10 @@ fn capture(show: &mut Show, part: RecallScope, set: &SceneSet, reference: Option
     show.apply(&edits).unwrap();
 }
 
-/// Finding B1: a group turned on in a scope after the store holds no
-/// values; the record of what the scene stores says so, and a capture of
-/// that group of one strip stores it and keeps every other stored value.
-/// A strip added after the store holds none of the every-strip groups.
+/// A group turned on in a scope after the store holds no values; the record
+/// of what the scene stores says so, and a capture of that group of one
+/// strip stores it and keeps every other stored value. A strip added after
+/// the store holds none of the every-strip groups.
 #[test]
 fn a_capture_of_one_group_keeps_the_other_values() {
     let (mut show, [first, ..]) = faders_show();
@@ -204,10 +204,10 @@ fn old_show_documents_load_unchanged() {
     assert!(head.actions.is_empty());
 }
 
-/// Finding R5: removing the next cue makes the cue that followed it next;
-/// after the last cue there is none; a list that becomes empty stays
-/// active with nothing next; and when the active list goes, scene numbers
-/// lead again from the last scene.
+/// Removing the next cue makes the cue that followed it next; after the
+/// last cue there is none; a list that becomes empty stays active with
+/// nothing next; and when the active list goes, scene numbers lead again
+/// from the last scene.
 #[test]
 fn removing_cues_keeps_the_next_cue_true() {
     use lambda_model::{CueList, CueListId, ListCue, ListCueId};
@@ -258,8 +258,8 @@ fn removing_cues_keeps_the_next_cue_true() {
     );
 }
 
-/// Finding R4: a scene action that toggles flips on each recall, so the
-/// model refuses it, and a show that holds one loads without it.
+/// A scene action that toggles flips on each recall, so the model refuses
+/// it, and a show that holds one loads without it.
 #[test]
 fn a_toggle_is_no_scene_action() {
     use lambda_model::{MidiAction, SoftKeyAction};
@@ -282,9 +282,9 @@ fn a_toggle_is_no_scene_action() {
     assert_eq!(loaded.scene(first).unwrap().actions, [set]);
 }
 
-/// Finding A1 (pass 7c): a scene action never sets a number (a scene
-/// stores levels itself), so the model refuses one, and a show that holds
-/// one loads without it and with its other actions.
+/// A scene action never sets a number (a scene stores levels itself), so
+/// the model refuses one, and a show that holds one loads without it and
+/// with its other actions.
 #[test]
 fn a_level_is_no_scene_action() {
     use lambda_model::{MidiAction, SoftKeyAction};
@@ -310,12 +310,12 @@ fn a_level_is_no_scene_action() {
     assert_eq!(loaded.scene(first).unwrap().actions, [mute]);
 }
 
-/// Finding S1: the actions of a scene are a program with one meaning. For
-/// every order of up to three actions of the kinds that a scene runs
-/// (mute on and off, clear solo, all to A or B, one channel's source), one
-/// recall leaves a show that a second recall does not change: the last
-/// action of a target wins, and each acts on the show as the earlier ones
-/// left it. Before, "Mute Kick" with "Unmute Kick" flipped on each recall.
+/// The actions of a scene are a program with one meaning. For every order
+/// of up to three actions of the kinds that a scene runs (mute on and off,
+/// clear solo, all to A or B, one channel's source), one recall leaves a
+/// show that a second recall does not change: the last action of a target
+/// wins, and each acts on the show as the earlier ones left it. So "Mute
+/// Kick" with "Unmute Kick" does not flip on each recall.
 #[test]
 fn a_second_recall_of_a_scene_changes_nothing() {
     use lambda_model::{MidiAction, ParamSet, SoftKeyAction, SourceSide};
@@ -344,7 +344,8 @@ fn a_second_recall_of_a_scene_changes_nothing() {
     let recall = |show: &mut Show, actions: &[SoftKeyAction]| -> Vec<ParamSet> {
         let mut scene = show.scene(first).unwrap().clone();
         scene.actions = actions.to_vec();
-        let sets = show.scene_action_sets(&scene);
+        let mut sets = show.scene_action_values(&scene);
+        sets.retain(|set| show.known_value(&set.target) != Some(set.value));
         show.apply_sets(&sets).unwrap();
         sets
     };
@@ -358,9 +359,9 @@ fn a_second_recall_of_a_scene_changes_nothing() {
     }
 }
 
-/// Finding S2: with an active cue list the next scene is the next cue's.
-/// A transaction that names another next scene is refused, and a document
-/// whose pointers disagree loads with them made true.
+/// With an active cue list the next scene is the next cue's. A transaction
+/// that names another next scene is refused, and a document whose pointers
+/// disagree loads with them made true.
 #[test]
 fn the_next_scene_of_an_active_list_is_the_next_cue() {
     use lambda_model::{CueList, CueListId, ListCue, ListCueId, ScenePointers};
@@ -395,10 +396,10 @@ fn the_next_scene_of_an_active_list_is_the_next_cue() {
     assert_eq!(loaded.pointers.cue, Some(cue));
 }
 
-/// Finding K3 (b): a scene action never turns on a live switch that only a
-/// holder may keep on (talkback, the generator, solo in place), so no scene
-/// leaves one on with nobody to turn it off; a mute, a solo and a cue bus's
-/// Dim and Mono stay actions.
+/// A scene action never turns on a live switch that only a holder may keep
+/// on (talkback, the generator, solo in place), so no scene leaves one on
+/// with nobody to turn it off; a mute, a solo and a cue bus's Dim and Mono
+/// stay actions.
 #[test]
 fn a_live_switch_is_no_scene_action() {
     use lambda_model::{CueId, CueParam, MidiAction, SoftKeyAction, StripRef, TalkbackParam};
@@ -416,7 +417,7 @@ fn a_live_switch_is_no_scene_action() {
     for cue in CueId::ALL {
         let sip = ParamRef::cue_param(cue, CueParam::SoloInPlace);
         assert!(!lambda_model::scene_can_run(&on(sip)));
-        // Finding D3: Dim and Mono of both cue buses stay actions.
+        // Dim and Mono of both cue buses stay actions.
         for param in [CueParam::Dim, CueParam::Mono] {
             assert!(lambda_model::scene_can_run(&on(ParamRef::cue_param(
                 cue, param

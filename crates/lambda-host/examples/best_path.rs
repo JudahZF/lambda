@@ -24,14 +24,14 @@
 //! admission is real.
 //!
 //! With `--rack native:NAME` (or `windows:NAME`), the channel gets one rack
-//! with that plug-in after the saturation (product plan section 09, the P2
-//! latency gate). The host starts the plug-in supervisor with the helpers
-//! of `plugins::helper_dir` (`LAMBDA_PLUGIN_HELPERS`), scans the plug-in
-//! folders (`VST3_PATH`, `~/.vst3`), and finds the plug-in by name.
-//! `--plugin-cores LIST` sets the plug-in cores (default: the last core).
-//! The JSON then has a `rack` object: the rack's state, reported latency,
-//! and its misses, faults, fallbacks and replacements during the soak; the
-//! `start_` counts are those before the soak began. The P2 gate plug-in is
+//! with that plug-in after the saturation. The host starts the plug-in
+//! supervisor with the helpers of `plugins::helper_dir`
+//! (`LAMBDA_PLUGIN_HELPERS`), scans the plug-in folders (`VST3_PATH`,
+//! `~/.vst3`), and finds the plug-in by name. `--plugin-cores LIST` sets
+//! the plug-in cores (default: the last core). The JSON then has a `rack`
+//! object: the rack's state, reported latency, and its misses, faults,
+//! fallbacks and replacements during the soak; the `start_` counts are
+//! those before the soak began. The plug-in of the latency gate is
 //! `ZamComp` (zam-plugins), which reports zero latency:
 //!
 //! ```sh
@@ -96,13 +96,11 @@ use lambda_model::{
     IoChannel, OutputPatch, OutputSource, PluginPlatform, SampleRate, Show, ShowId, SourceSide,
     Starter, Width, cbor,
 };
-#[cfg(unix)]
 use lambda_model::{Edit, InsertSlot, StripRef};
 use lambda_protocol::{
     ClientHello, ClientMessage, EngineMessage, PROTOCOL_VERSION, Request, RequestId, StateMode,
     Subscribe,
 };
-#[cfg(unix)]
 use lambda_protocol::{PluginRequest, RackState, Response, Transaction};
 use quanta_audio_io::{AudioBlock, Callback, Stream, StreamConfig};
 
@@ -338,7 +336,6 @@ fn options(args: &[String]) -> Result<Options, String> {
 }
 
 /// Sends `request` and waits for its response; drops other messages.
-#[cfg(unix)]
 fn request(client: &ClientHandle, id: u32, request: Request) -> Result<Response, String> {
     client
         .send(ClientMessage::Request(RequestId(id), request))
@@ -356,21 +353,8 @@ fn request(client: &ClientHandle, id: u32, request: Request) -> Result<Response,
 }
 
 /// Adds the rack after the saturation, once the plug-in scan found the
-/// plug-in, and waits until it plays. Plug-ins run on Linux and macOS only.
-#[cfg(not(unix))]
-fn add_rack(
-    _: &Host,
-    _: &ClientHandle,
-    _: &(PluginPlatform, String),
-    _: bool,
-) -> Result<(), String> {
-    Err("plug-in racks run on Linux and macOS only".into())
-}
-
-/// Adds the rack after the saturation, once the plug-in scan found the
 /// plug-in, and waits until it plays. With `on_main`, the rack is a stereo
 /// rack on Main insert 2 instead.
-#[cfg(unix)]
 fn add_rack(
     host: &Host,
     client: &ClientHandle,
@@ -540,13 +524,10 @@ fn run() -> Result<(), String> {
     let host = Host::start(HostConfig {
         data: DataDir::At(data.clone()),
         calibration: Calibration::IfMissing,
-        #[cfg(unix)]
         plugins: options
             .rack
             .is_some()
             .then(lambda_host::plugins::helper_dir),
-        #[cfg(not(unix))]
-        plugins: None,
         vst3_folders: (!options.folders.is_empty()).then(|| options.folders.clone()),
         rack_window_cap: options.rack_window,
         fake_preamps: None,

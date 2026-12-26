@@ -3,7 +3,6 @@
 Status: **draft, PC only**, 7 November 2026; the external key is a
 **draft**, 28 November 2026. Kernels: `DynamicEq` (wire
 code 15) and `Multiband` (16), in `crates/lambda-dsp/src/fx/multiband.rs`.
-Qubit does not run these kinds yet.
 
 The two kinds reuse parts of two other specs. [eq.md](eq.md) defines the
 TPT state-variable filter (SVF) section, the band design and the shape morph.
@@ -39,10 +38,7 @@ them. An unknown ID MUST have no effect. A band ID is `band * 16 + n`, band
 1 to 4. Toggle and choice values are whole numbers. A Log taper is a UI
 mapping; it does not change the units or the smoothing domain.
 
-`Ramp` is the 20 ms linear per-frame ramp of [dynamics.md](dynamics.md),
-section Parameters: `N = round(0.020 * fs)` frames, 960 at 48 kHz and 1920
-at 96 kHz. A new target restarts a full ramp from the current value. Reset
-jumps every ramp to its target. Attack and release have no ramp: a change
+`Ramp` is the ramp of [README.md](README.md), "Exact ramp rule". Attack and release have no ramp: a change
 replaces the detector coefficient before the next frame and keeps the
 detector state, as in the dynamics kernels.
 
@@ -153,7 +149,7 @@ once per channel. A parameter update takes effect before the next frame.
 
 ### External key
 
-*Added 28 November 2026.* Both kinds take an external key
+Both kinds take an external key
 (`FxKind::takes_key`); the common rules are in [dynamics.md](dynamics.md),
 "External key". Without key channels both kinds are bit-identical to
 `process`.
@@ -349,7 +345,7 @@ frames of the last block.
 
 ## Meters
 
-*Added 9 November 2026.* These values add to `gain_reduction_db()`; they do
+These values add to `gain_reduction_db()`; they do
 not change it or the audio. Both kinds have one value per band.
 
 | ID | key | name | unit | read | group |
@@ -371,10 +367,7 @@ check them.
 
 ## Latency
 
-| Kind | 48 kHz | 96 kHz |
-| --- | ---: | ---: |
-| DynamicEq | 0 frames | 0 frames |
-| Multiband | 0 frames | 0 frames |
+Both kinds: 0 frames at 48 and 96 kHz.
 
 There is no look-ahead and no block buffering. The crossover all-pass phase
 is filter group delay, not reported latency.
@@ -425,23 +418,11 @@ times the left.
 | Multiband level steps | Crossovers 4, 8, 16 kHz; band 1 T=-20, r=4, W=0, A=2 ms, Rel=100 ms; bands 2-4 at r=1; constant -40, -10, -40 dBFS | Settled reduction 7.5 dB within 0.2 dB at the end of the -10 dBFS step. No crossing check: at each step the crossover all-pass makes output/input differ from the band gain. The Rust tests check attack and release on the meter |
 | Live automation | DynamicEq: shape, frequency and gain change, then range and frequency retarget at half the ramp; Multiband: crossover 2, output and band 2 threshold, then crossover 2, band 2 gain and bypass retarget | As for the points of the kind |
 
-For a Qubit implementation, compare complete transient and ramp vectors, not
+For a second implementation, compare complete transient and ramp vectors, not
 only static end points, with the per-sample bound above. Do not discard
 start-up samples.
 
-The focused Rust tests are tighter. They check: bit-exact pass-through at
-the defaults, with every band off, and with flat bands, including signed
-zeros and values below F; DynamicEq at range 0 equal to `Eq4` sample for
-sample; settled dynamic cut and boost against an `EqBand` at the expected
-total gain (within 0.1 dB), the boost meter at zero, and no action outside
-the key region for bell, low-shelf and high-shelf keys; attack and release
-time constants of both kinds within 10%; the Multiband magnitude flat within
-0.001 dB at 31 log-spaced frequencies from 20 Hz to 20 kHz, for three
-crossover sets (one out of order), with every band at ratio 1 and with every
-band bypassed; band selectivity at the centre of each band; static curves on
-band 1 (constant input) and band 4 (alternating input at fs/2) within 0.02
-dB, including the soft knee; bypass at exact unity with a zero meter; the
-stereo link; block-size independence (1, 17, 512 and 1024 frames) with live
-changes; reset equal to a new instance; and finite, bounded output with loud
-noise at the parameter extremes. Processing, parameter changes, reset and
-meter reads do not allocate (`crates/lambda-dsp/tests/no_alloc.rs`).
+A second implementation also has a Multiband magnitude flat within 0.001 dB
+from 20 Hz to 20 kHz with every band at ratio 1 or bypassed, also with
+crossovers out of order, and `DynamicEq` at range 0 gives the samples of `Eq4`.
+The other checks are the unit tests of `multiband.rs`.

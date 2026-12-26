@@ -188,7 +188,6 @@ impl Metered {
         }
     }
 
-    /// The tap of each slot.
     pub(super) fn tap(&self, slot: usize) -> Option<LoudnessTap> {
         self.slots.get(slot)?.as_ref().map(|slot| slot.tap)
     }
@@ -413,8 +412,8 @@ mod tests {
     }
 
     /// A block that the lead latched for the slot's earlier tap and pushed
-    /// after the slot changed tap is dropped: tap B does not keep tap A's
-    /// 0.9 transient (before the fix B read -0.92 dBTP).
+    /// after the slot changed tap is dropped: tap B does not keep tap A's 0.9
+    /// transient (-0.92 dBTP).
     #[test]
     fn blocks_of_an_earlier_tap_are_dropped() {
         let (mut tx, mut rx) = RingBuffer::new(METER_RING);
@@ -432,10 +431,10 @@ mod tests {
         assert_eq!(b_meter.true_peak_max, vec![f32::NEG_INFINITY; 2]);
     }
 
-    /// Frames are measured at the width that they were copied at: one
-    /// second of a mono tap queued when the strip turns stereo reads as
-    /// mono (before the fix it counted twice, +3.01 LU), and the stereo
-    /// frames after it switch the slot to stereo.
+    /// Frames are measured at the width that they were copied at: one second of
+    /// a mono tap queued when the strip turns stereo reads as mono (counted
+    /// twice it is +3.01 LU too loud), and the stereo frames after it switch
+    /// the slot to stereo.
     #[test]
     fn queued_frames_keep_the_width_they_were_copied_at() {
         let mut show = Show::new(ShowId::generate(), "Width", RATE, ClockSource::Tunnel);
@@ -477,11 +476,11 @@ mod tests {
         assert!(reading.correlation.is_some());
     }
 
-    /// Start, Stop and Reset take effect at the first block latched with
-    /// the new mark; queued blocks are measured as before the action.
-    /// Before the fix a reset after a stall integrated the queued audio,
-    /// a stop lost the queued audio that ran, and a start counted the
-    /// queued audio from while stopped.
+    /// Start, Stop and Reset take effect at the first block latched with the
+    /// new mark; queued blocks are measured as before the action. So a reset
+    /// after a stall does not integrate the queued audio, a stop keeps the
+    /// queued audio that ran, and a start does not count audio from while
+    /// stopped.
     #[test]
     fn an_action_takes_effect_at_its_point_in_the_frames() {
         let cases = [

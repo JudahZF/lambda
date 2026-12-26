@@ -5,37 +5,15 @@
 //! most one gang. Gangs are structure: `PutGang` and `RemoveGang` change
 //! them, scenes never store them, and they need no new plan.
 //!
-//! The engine applies the link ([`Show::gang_sets`]): a parameter set of a
-//! linked control of a member, from any client, MIDI, OSC or a control
-//! surface, also sets that control of every other member, in the same
-//! commit. A scene recall, its undo and the engine's own sets do not fan
-//! out, and a set that fanned out does not fan out again, so there is no
-//! loop, and clients replay the committed sets as they are.
+//! The engine applies the link ([`Show::gang_sets`]) to the sets of a request,
+//! in the same commit. A set that fanned out does not fan out again, so there
+//! is no loop, and clients replay the committed sets as they are.
 //!
-//! The rules:
-//!
-//! - Fader and send level move by the same change in dB ([`linked_level`]):
-//!   each member keeps its offset, stops at the top of the range (and loses
-//!   its offset there), and goes to Off under [`LINK_FLOOR_DB`]. A move to
-//!   Off takes every member to Off; a move from Off moves only the members
-//!   at Off, to the new level.
-//! - Pan, trim and alignment delay move by the same change, and stop at
-//!   each end of their range.
-//! - Mute, polarity and send on copy the new state.
-//! - Processing copies the new value of an FX parameter, an FX bypass or a
-//!   plug-in value to the FX at the same insert position of each member
-//!   that has the same kind there (for a plug-in, the same plug-in). A
-//!   copy needs no known value on the member: a plug-in value that the
-//!   show does not hold yet still gets the new value.
-//! - A relative move needs the known values of both channels; a member
-//!   whose value the show does not know gets none. A set that does not
-//!   change its value moves no member.
-//! - A send links to the member's send into the same bus; a member with no
-//!   such send gets none. So a set that fans out names only the bus that
-//!   the moved set names, and a client may make every set of the fan-out
-//!   when it may make the moved one (`lambda_protocol::Access`).
-//! - A suspended gang links nothing: the operator moves one member alone.
-//! - A member that the same request sets itself keeps that value.
+//! `docs/architecture.md` section 6, "Gangs", has the rule of each control:
+//! the same change in dB or in value, the stops at the ends of a range, Off,
+//! unknown values, and the FX at the same insert position. A set that fans out
+//! names only the bus that the moved set names, so a client may make every set
+//! of the fan-out when it may make the moved one (`lambda_protocol::Access`).
 
 use minicbor::decode::{self, Decoder};
 use minicbor::encode::{self, Encoder, Write};
@@ -105,12 +83,6 @@ impl LinkSet {
     #[must_use]
     pub const fn with(self, link: Link) -> Self {
         Self(self.0 | 1 << link as u8)
-    }
-
-    /// The set with `link` added, or taken out when it holds it.
-    #[must_use]
-    pub const fn toggled(self, link: Link) -> Self {
-        Self(self.0 ^ 1 << link as u8)
     }
 
     /// True if the set holds `link`.
@@ -227,10 +199,6 @@ fn relative(target: &ParamRef) -> Option<Relative> {
 
 impl Show {
     /// The gang with `id`.
-    ///
-    /// # Errors
-    ///
-    /// [`ModelError::NotFound`].
     pub fn gang(&self, id: GangId) -> Result<&Gang, ModelError> {
         self.gangs
             .iter()
@@ -442,9 +410,9 @@ mod tests {
     use crate::show::ClockSource;
     use crate::strip::Channel;
 
-    /// Finding K1: Processing copies a plug-in value to the member's same
-    /// plug-in also while the show holds no value of it there: a copy needs
-    /// no current value.
+    /// Processing copies a plug-in value to the member's same plug-in also
+    /// while the show holds no value of it there: a copy needs no current
+    /// value.
     #[test]
     fn processing_copies_a_plugin_value_that_the_member_does_not_hold() {
         let mut show = Show::new(
@@ -490,8 +458,8 @@ mod tests {
         );
     }
 
-    /// Finding E1 (round 8): a set that does not change its fader moves no
-    /// mate: a mate below the link floor stays where it is, not at Off.
+    /// A set that does not change its fader moves no mate: a mate below the
+    /// link floor stays where it is, not at Off.
     #[test]
     fn a_set_of_the_same_level_moves_no_mate() {
         let mut show = Show::new(

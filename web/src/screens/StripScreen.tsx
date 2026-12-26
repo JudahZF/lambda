@@ -16,12 +16,8 @@ import { EQ_BAND_COLORS, LAYOUT, STRIP_COLORS } from "@/lib/tokens";
 import { cn } from "@/lib/utils";
 
 /**
- * Strip Processing Screen (contract ui-design.md §5):
- * - Responsive signal-flow layout: SQ left column (112 px) when content height < 900 px (default 1080p);
- *   Avantis top ribbon (80 px) when content height >= 900 px.
- * - Mix Column (150 px) + Pinned Main Column (132 px, visible at >= 1440 px).
- * - Displays Input/Preamp (48V HoldButton + RelativeTrack), 8-Band PEQ + RTA Canvas + all-band grid,
- *   Dynamics Transfer/GR Canvas, or the stored insert details.
+ * Strip Processing Screen (ui-design.md §5). The signal flow is a left column when the
+ * content is less than 900 px high, and a top ribbon otherwise.
  */
 export function StripScreen({
   containerWidth,

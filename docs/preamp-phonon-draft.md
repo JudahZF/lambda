@@ -12,14 +12,14 @@ follows it and this file goes.
 The code: `crates/lambda-host/src/preamp/phonon_draft.rs` (the backend,
 `PhononDraft`) and `phonon_draft/messages.rs` (the draft's Rust types and
 their CBOR encoding). Architecture section 8.10 describes how the host
-uses it, and gain compensation (plan package F2).
+uses it, and gain compensation.
 
 ## Turn it on
 
 Only for development. The host starts the backend when both are true:
 
 - `lambda-engine serve --phonon-draft on` (`HostConfig::phonon_draft`).
-  The default is off; the option is not saved; it is ignored with
+  The default is off; the option is not saved; it runs beside
   `--fake-preamps`.
 - The show runs on the Tunnel clock, and the Tunnel device is adopted.
 
@@ -151,9 +151,8 @@ simplest choice that its tests need.
 
 1. **How an owner is claimed and enforced.** The draft's rule (the first
    identity that claims wins, the owner stays) has no release and no
-   protection against a controller that claims by mistake. Decision 11 of
-   the plan makes a main and a backup engine one owner; the draft does it
-   with one controller identity for both (above). **Requirement:** Phonon
+   protection against a controller that claims by mistake. A main and a
+   backup engine are one owner, with one controller identity for both (above). **Requirement:** Phonon
    must authorize a `set` by the identity that its sender's subscribe
    named, not by the sender's endpoint, so that the engine in control of a
    pair can set after a takeover with no new claim. How Phonon trusts an
@@ -171,7 +170,7 @@ simplest choice that its tests need.
    keeps the compensation that it had (the gain did not change), but sees
    no new step: a step by another controller during the outage is not
    compensated until it is cleared.
-6. **Route changes have no media time.** Lambda reads the routes into
+4. **Route changes have no media time.** Lambda reads the routes into
    "Lambda inputs" every 250 ms and clears an input's compensation in the
    pass that sees its new source. Between the change and that pass, up to
    250 ms plus one registry query, the new source gets the old source's
@@ -179,32 +178,16 @@ simplest choice that its tests need.
    Tunnel:** a route-change notice to the controller of the sink, with the
    media time of the first sample of the new source, so that Lambda can
    clear the offset at that exact frame, as it applies a gain step.
-4. **Endpoint identity after a power cycle.** Lambda names a preamp by
+5. **Endpoint identity after a power cycle.** Lambda names a preamp by
    (endpoint ID, input). The draft assumes that a Phonon keeps its
    endpoint ID across a power cycle, although it stores nothing, and
    detects the reboot by the `boot` number. If the ID changes, the show's
    preamps would read offline.
-5. **The additions to the proposal's sketch:** `restore` in `gain-step`,
+6. **The additions to the proposal's sketch:** `restore` in `gain-step`,
    `boot` in `hello`, `full` and `owner` in `subscribe`, and a `state`
-   report once a value is in effect. Each came from the simulated Phonon
-   in Lambda's tests or from the review of 14 November.
+   report once a value is in effect.
 
 ## Tests
 
 `crates/lambda-host/tests/phonon_draft_sim.rs` runs two Lambda devices and
-a simulated Phonon on `tunnel-device`'s simulated system. The simulated
-Phonon applies a gain at its media time and reports it then, the pad at
-once; a test can make it lose every set or send malformed messages. The
-tests: a joined Phonon gets the owner's gain, pad and high-pass, never
-phantom power; an operator's phantom action switches it, last; a recall
-from 59.6 dB with the pad in to 39.6 dB with the pad out sends the gain
-first and the pad only after the Phonon's report, so the level never
-rises; a lost set goes again until the Phonon confirms it; malformed
-messages are dropped and counted; the other engine sends nothing and
-reads the state; a gain step by the owner reaches the other engine as a
-compensation record at the frame of its media time plus the flow latency;
-the two engines of a protected pair are one owner: the one that follows
-compensates nothing, and after a takeover the other pushes with no new
-claim; a route change moves the preamp to the engine input that it feeds
-now; a Phonon that leaves reads offline, and when it comes back the owner
-pushes again. No test ran against Phonon firmware: none exists.
+a simulated Phonon on `tunnel-device`'s simulated system. No test ran against Phonon firmware: none exists.

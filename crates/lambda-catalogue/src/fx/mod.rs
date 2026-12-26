@@ -24,8 +24,7 @@ pub mod vocal_tuner;
 
 use crate::{FxKind, MeterDesc, ParamDesc};
 
-/// The root note choices, from C.
-pub const ROOTS: &[&str] = &[
+const ROOTS: &[&str] = &[
     "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
 ];
 

@@ -194,7 +194,7 @@ pub(super) struct Lane {
     /// The last [`LaneShared::wanted`] that the lane wrote.
     wanted: u64,
     /// Tells the supervisor when the engine drops the lane.
-    close: Option<(RackId, Sender<Command>)>,
+    close: (RackId, Sender<Command>),
 }
 
 impl Lane {
@@ -241,7 +241,7 @@ impl Lane {
             latency: 0,
             bypass: None,
             wanted,
-            close: Some(close),
+            close,
         }
     }
 
@@ -403,10 +403,9 @@ impl RackLane for Lane {
 
 impl Drop for Lane {
     fn drop(&mut self) {
-        if let Some((rack, commands)) = self.close.take() {
-            // A stopped supervisor has already stopped every worker.
-            let _ = commands.send(Command::Close(rack));
-        }
+        let (rack, commands) = &self.close;
+        // A stopped supervisor has already stopped every worker.
+        let _ = commands.send(Command::Close(*rack));
     }
 }
 

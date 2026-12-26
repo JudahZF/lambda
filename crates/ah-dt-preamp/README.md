@@ -3,32 +3,24 @@
 Provenance: **disasm**, and **capture** for `dt` and `conmon`. Recovered by disassembling stock
 firmware and A&H's DT Preamp Control app. A capture of that app and a DT168 (V1.4) on
 29 November 2026 confirms the `dt` bodies (get all, version, set and its echo) byte for byte
-and gives the ConMon packet (`conmon`). The `card` path is still untested.
+and gives the ConMon packet (`conmon`).
 
 Copied from the `allen-heath` research repository (`protocols/crates/ah-dt-preamp`, commit
 `7e8c149`), where the long-form notes below also live. Lambda's driver for it is
 `tools/ah-dt-driver`.
 
 Control of the preamps (gain, −20 dB pad, +48 V) of Allen & Heath's DT expanders (DT168,
-DT164-W). Two paths reach a DT, and the crate has a codec for each:
-
-- **`dt`: direct, over the Dante network.** A&H ConMon vendor messages sent to the DT by its
-  Dante device name. This is what DT Preamp Control does.
-- **`card`, `message`, `driver`: from a dLive MixRack or an Avantis**, through the FPGA of its
-  Port B Plus Dante card. `driver` models the stock order of commands as a sans-IO state
-  machine.
-
-`preamp` holds what both share. Plain codecs, no I/O.
+DT164-W), direct over the Dante network: A&H ConMon vendor messages sent to the DT by its Dante
+device name (`dt`), as DT Preamp Control does. Plain codecs, no I/O. The research repository also
+has the path from a dLive MixRack or an Avantis through its Port B Plus Dante card.
 
 Evidence tags: **P** = DT Preamp Control V1.21 (`DT Preamp Control.exe`, x86-64, Qt5 + Audinate
 DAPI), **D** = DT controller firmware V1.4 carried inside P (`DT Box 1604` and `DT Box 1608`
 apps, Cortex-M at `0x08010000`; both builds checked), **M** = dLive MixRack V2.12 `TLDStageBox`
-(ARM), **A** = Avantis V2.02 `Console` (x86-64), **S** = dLive Surface V2.12 (names only).
-**proven** = read in the code at the named address, **inferred**, **unknown**. Long-form notes
-(not tracked): `firmware/dt/re/notes/dt-control.md` (P, D) and
-`firmware/dt/re/notes/dante-preamp.md` (M, A).
+(ARM). **proven** = read in the code at the named address, **unknown**. Long-form notes (not
+tracked): `firmware/dt/re/notes/dt-control.md` (P, D).
 
-## Shared: gain and flags (`preamp`)
+## Gain and flags (`preamp`)
 
 | Fact | Tag | Evidence |
 |---|---|---|
@@ -41,7 +33,7 @@ apps, Cortex-M at `0x08010000`; both builds checked), **M** = dLive MixRack V2.1
 | A pad change mutes the DT channel for 100 ms, a 48 V change for 2 s | proven | D `FUN_08010af0`, delays `100000` / `2000000` at `0x08010bf4` / `0x08010bfc` |
 | With the pad on, the input is 20 dB lower | proven (app text) | P help PDF; QML `conversionOffset: driverForPad.value ? -20 : 0` |
 
-## Direct: DT over Dante (`dt`)
+## Messages (`dt`)
 
 ### Transport
 
@@ -72,63 +64,10 @@ channel. P sends form 1 for every preamp request.
 
 Channel names are not part of this protocol: P's help says names change via Dante Controller.
 
-## From a mixer: Port B Plus Dante card (`card`, `message`, `driver`)
-
-### Host-to-FPGA commands (`card`)
-
-Same 10-byte framing as `ah_snake::fpga` (length, `02`, length − 10, port, endpoint, `00`).
-M and A write identical bytes. Replies have no 4-byte prefix.
-
-| Command | Endpoint | Payload | Reply | Tag | Evidence |
-|---|---|---|---|---|---|
-| `SetProgReg(v)` | `0x15` | `v` | none | proven | `SetupProgReg` M `002e191c`, A `004a7020` |
-| `ReadStatus(v)` | `0x14` | `00 v`, v = last prog reg written | 2 bytes | proven | `ReadInternalNetworkBridgeSwitchAndDataAvailable` M `002e19c8`, A `004a70c0` |
-| `ReadWord` | `0x14` | `00 00 00 00` | 4 bytes: next word of a module message | proven | `DanteSPITransaction` M `002e1a70`, A `004a7160` |
-| `Send(SetMicPre)` | `0x15` | 16-byte message | none | proven | `SendMicPre` M `002e1c08` (listing), A `004a72b0` |
-| `Send(GetChannelStatus)` | `0x15` | 12-byte message | none | proven; no caller found in M or A | `GetDanteChannelStatus` M `002e1b20`, A `004a7200` |
-| prog reg values | | only `0x19` and `0x99` | | proven (use), unknown (bits) | M `002e1d38`, A `004a73a0` |
-| status byte 1 bit 5 / bit 6 | data available / "internal network bridge switch" | | | proven (use) | M `002e9160`, A `004baab0`, M `FUN_000ad570` |
-| port byte | `SetProgReg`, `ReadStatus` use the constructor's second argument (M `0x18`, A `0x24`), the others the `cUSBManager` index (M `0x0d`, A `0x19`) | | | proven (fields), unknown (relation) | functions above |
-
-### Module messages (`message`)
-
-`"DNTE"`, length (BE16), `00 01`, body `[00, command, 00, 00, data…]`.
+## Firmware images
 
 | Fact | Tag | Evidence |
 |---|---|---|
-| `"DNTE"` + BE16 length is the Dante module's SPI packet framing, not an A&H tag | proven | D reads Brooklyn-II SPI packets with the same magic and length (`FUN_08012218`) |
-| The mixer writes `00 01` and a plain body; the DT side has `00 00` and a COBS payload | proven (bytes), inferred (that `00 01` selects another packet type) | M `SendMicPre`; D `FUN_08012a98` |
-| 0 Set Mic Pre (host → module): channel, gain **LE16**, flags | proven | `SendMicPre`; A logs "Set Micpre Rx'd!" if a module sends 0 |
-| 1 Mic pre state (module → host): channel, gain **BE16**, flags | proven | M `002e5a2c`, A `004a7a20` |
-| 2 Channel status: host no data; module 16 bytes, bit per channel → Port B input socket type 2 or 0 | proven (use), inferred ("has a remote preamp") | M `002e5ef4`, A `004a8320` |
-| 3 Version: major, minor → `"UF V%d.%d"` on AHNet `0x1000` | proven | M `002e598c`, A `004a7990` |
-| data at body offset 4 | proven | A global `0x02ad1a31` = 4 |
-| receiver: skip to `"DNTE"`, length word, body, rest of the last word dropped | proven | M `002e904c`, A `004ba930` |
-| The set data (channel, gain LE, flags) equals the DT's set data, so the module most likely relays it to the DT | inferred | compare M `SendMicPre` and P `FUN_1400100d0` |
-| The mixer's command numbers differ from the DT's (0 vs 1 for set) | proven | tables above |
-
-The stock host bounds neither the body length nor the channel byte. `Reply::decode` rejects
-both.
-
-### Scheduling (`driver`)
-
-`Driver` follows the send service (M `002e1d38`, A `004a73a0`) and the reply service
-(M `002e9160`, A `004baab0`), proven:
-
-1. The first command is `SetProgReg(0x99)`; a pending close always goes first.
-2. While the module has data: `SetProgReg(0x19)` if not open, then `ReadWord` and `ReadStatus`
-   in turn. A status without the data bit closes the burst.
-3. Otherwise, once per tick: `SetProgReg(0x19)` if not open, then up to 8 `SetMicPre`
-   (lowest dirty channel first). When none is left: close next, and end the tick with
-   `ReadStatus`.
-
-What sets the tick flag (M `+0x0c`, A `+0x18`) was not traced (**unknown**).
-
-## Where the logic lives (no FPGA tables)
-
-| Fact | Tag | Evidence |
-|---|---|---|
-| Mixer card FPGA images: the xc6slx16 designs have no block RAM data; the LFE5U-45F designs one block of 2048 9-bit words, 118 non-zero, high-entropy, no `DNTE`, no `0x19` / `0x99` | proven | `tools/re/fpga` decode, streams `fee180595998`, `08ab3bc2f325`, `1492e20f4978`, `6056649965b9` |
 | The DT's FPGA is a Spartan-6 XC6SLX4 (IDCODE `0x04000093`), loaded by the controller ("FPGA_Program", "FPGA CRC"); preamp control is done in the controller's software | proven | P Qt resources: two zlib bitstreams next to each controller app; D strings |
 | In P, both images ship as Qt resources: bootloader + factory FPGA HEX files, `"1.4"`, then per board an FPGA bitstream, a 16-byte `"AHDT"` header and the raw app | proven | resource chain walked from file offset `0x425230` |
 
@@ -138,8 +77,3 @@ What sets the tick flag (M `+0x0c`, A `+0x18`) was not traced (**unknown**).
   (mDNS `_netaudio-cmc._udp`) is not done.
 - **DT firmware update** (commands 5–8) and the form-0 raw register writes. Both can leave a
   unit in a bad state; they are documented, not encoded.
-- **Qu-5, SQ-5, SQ-5+.** Their Dante card messages use `[form, command, 0, 0, …]` like the DT
-  body, but were not decoded.
-- **The module relay** between a mixer's card and a DT: in the Dante module's firmware, which
-  no image here contains.
-- **Card variant codes**, the tick period, and the prog reg bits (see the notes).

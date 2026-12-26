@@ -184,7 +184,6 @@ impl Default for CueBus {
 }
 
 impl Show {
-    /// The cue bus `cue`.
     pub const fn cue_bus(&self, cue: CueId) -> &CueBus {
         match cue {
             CueId::A => &self.cue,
@@ -424,11 +423,10 @@ mod tests {
         assert_eq!(show.validate(), Err(ModelError::SoloInPlaceHeld(CueId::A)));
     }
 
-    /// Review finding R8: each set of a batch was checked against the
-    /// show before it, so one batch could arm solo in place on both cue
-    /// buses, and the show then failed its own validation. The batch is
-    /// checked on its final state: two arms fail, a hand-over from Cue A
-    /// to Cue B passes.
+    /// A batch is checked on its final state, not each set against the show
+    /// before it: otherwise one batch could arm solo in place on both cue
+    /// buses, and the show would fail its own validation. So two arms fail, a
+    /// hand-over from Cue A to Cue B passes.
     #[test]
     fn a_batch_is_checked_on_its_final_solo_in_place_state() {
         let mut show = Show::new(

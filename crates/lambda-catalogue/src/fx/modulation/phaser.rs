@@ -4,11 +4,9 @@ use crate::{ParamDesc, Unit};
 
 use super::SHAPES;
 
-/// The stage count choices.
-pub const STAGES: &[&str] = &["4", "8", "12"];
+const STAGES: &[&str] = &["4", "8", "12"];
 
-/// The parameters of [`FxKind::Phaser`](crate::FxKind::Phaser).
-pub const PHASER_PARAMS: &[ParamDesc] = &[
+pub(crate) const PHASER_PARAMS: &[ParamDesc] = &[
     ParamDesc::choice(1, "stages", "Stages", STAGES, 0),
     ParamDesc::log(2, "rate_hz", "Rate", Unit::Hz, 0.02, 10.0, 0.5),
     ParamDesc::linear(3, "depth_percent", "Depth", Unit::Percent, 0.0, 100.0, 70.0),

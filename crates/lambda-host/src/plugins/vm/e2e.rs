@@ -24,11 +24,7 @@ const RATE: u32 = 96_000;
 
 #[test]
 #[ignore = "needs the phase V0 VM in agent mode"]
-#[allow(
-    clippy::too_many_lines,
-    clippy::float_cmp,
-    reason = "one end-to-end run; a pass-through returns the same samples"
-)]
+#[allow(clippy::too_many_lines, reason = "one end-to-end run")]
 fn a_windows_worker_in_the_vm_runs_the_test_plugin_through_a_vm_port() {
     let dir = PathBuf::from(std::env::var("LAMBDA_TEST_VM_DIR").expect("LAMBDA_TEST_VM_DIR"));
     let catalogue = std::env::temp_dir().join(format!("lambda-vm-e2e-{}", std::process::id()));

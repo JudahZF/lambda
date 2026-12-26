@@ -128,10 +128,6 @@ impl Rfb {
     }
 
     /// Asks for the next update of the whole screen: only what changed, or every pixel.
-    ///
-    /// # Errors
-    ///
-    /// The connection is gone.
     pub(super) fn request(
         &mut self,
         incremental: bool,
@@ -158,10 +154,6 @@ impl Rfb {
 
     /// Sends `input` to the guest. A wheel notch is a click of button 4 to 7; typed text
     /// is a key press and release for each character.
-    ///
-    /// # Errors
-    ///
-    /// The connection is gone.
     pub(super) fn input(&mut self, input: EditorInput) -> io::Result<()> {
         match input {
             EditorInput::Move { x, y } => self.pointer(x, y),

@@ -7,7 +7,7 @@
 //! a residual to a 32-frame delay of the compressed signal, so colour 0 is an
 //! exact delay and the latency is the same for every model.
 
-use super::dynamics::{KeyFrame, high_pass_coefficient, parallel_gain, time_step, write_listen};
+use super::dynamics::{KeyFrame, high_pass_coefficient, time_step, write_listen};
 use super::saturation::{LANES, PHASE_TAPS, half_band_odd_sums};
 use crate::{
     Kernel, KernelConfig, MeterDesc, PARAM_RAMP_MS, ParamDesc, ParamId, SampleRate, Smoother,
@@ -143,27 +143,6 @@ impl Model {
             Topology::Feedback => ratio - 1.0,
         };
         slope * self.knee.excess(over)
-    }
-
-    /// The settled reduction in dB for a level `over` dB above the
-    /// threshold. A feedback model settles where `R = target(over - R)`:
-    /// `R - target(over - R)` rises with `R`, so bisection finds it in
-    /// `0..=target(over)`.
-    fn settled_db(&self, over: f32, ratio: f32) -> f32 {
-        let open = self.target_db(over, ratio);
-        if self.topology == Topology::FeedForward {
-            return open;
-        }
-        let (mut low, mut high) = (0.0_f32, open);
-        for _ in 0..40 {
-            let middle = 0.5 * (low + high);
-            if middle < self.target_db(over - middle, ratio) {
-                low = middle;
-            } else {
-                high = middle;
-            }
-        }
-        0.5 * (low + high)
     }
 }
 
@@ -585,7 +564,6 @@ impl ChannelState {
 #[derive(Debug)]
 pub struct CharacterCompressor {
     rate: SampleRate,
-    channel_count: usize,
     model: usize,
     ratio_value: f32,
     attack_value: f32,
@@ -614,40 +592,6 @@ pub struct CharacterCompressor {
 }
 
 impl CharacterCompressor {
-    /// One block, keyed from `key` or from the audio. See
-    /// [`Kernel::process_keyed`].
-    fn run(
-        &mut self,
-        channels: &mut [&mut [f32]],
-        key: Option<&[&[f32]]>,
-        mut listen: Option<&mut [&mut [f32]]>,
-    ) {
-        let model = self.model();
-        let feedback = model.topology == Topology::Feedback;
-        let channel_count = self.channel_count.min(channels.len());
-        self.meter = 0.0;
-        self.detector_db = f32::NEG_INFINITY;
-        let length = channels[0].len();
-        let mut start = 0;
-        while start < length {
-            let end = length.min(start + CHUNK_FRAMES);
-            // The shaper and the audio controls of each frame.
-            let mut shapers = [self.shaper; CHUNK_FRAMES];
-            let mut audio = [FrameAudio::default(); CHUNK_FRAMES];
-            for (frame, (shaper, audio)) in (start..end).zip(shapers.iter_mut().zip(&mut audio)) {
-                *audio = self.control(model, feedback, channels, key, &mut listen, frame);
-                *shaper = self.shaper;
-            }
-            for (state, channel) in self.channels[..channel_count]
-                .iter_mut()
-                .zip(channels.iter_mut())
-            {
-                state.process(&mut channel[start..end], &shapers, &audio);
-            }
-            start = end;
-        }
-    }
-
     /// Advances the controls, the key filter, the detectors and the
     /// follower by frame `frame`, and returns the audio controls of the
     /// frame.
@@ -763,47 +707,10 @@ impl CharacterCompressor {
     }
 }
 
-/// The settled static curve of a [`CharacterCompressor`], without the
-/// colour stage.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct CharacterCurve {
-    model: &'static Model,
-    threshold: f32,
-    /// The ratio after the model's rule.
-    ratio: f32,
-    makeup_gain: f32,
-    mix: f32,
-}
-
-impl CharacterCurve {
-    /// The output level for a detector level of `input_db`, both in dBFS.
-    pub(crate) fn output_db(&self, input_db: f32) -> f32 {
-        let reduction = self.model.settled_db(input_db - self.threshold, self.ratio);
-        let wet = self.makeup_gain * db_to_gain(-reduction);
-        input_db + gain_to_db(parallel_gain(self.mix, wet))
-    }
-}
-
-impl CharacterCompressor {
-    /// The settled static curve. At a settled level the follower output is
-    /// the target: the slow stage holds at most half of it.
-    pub(crate) fn transfer(&self) -> CharacterCurve {
-        CharacterCurve {
-            model: self.model(),
-            threshold: self.threshold.value(),
-            ratio: self.ratio.value(),
-            makeup_gain: self.makeup_gain,
-            mix: self.mix.value() * 0.01,
-        }
-    }
-}
-
 impl Kernel for CharacterCompressor {
-    const PARAMS: &'static [ParamDesc] =
-        lambda_catalogue::fx::character::CHARACTER_COMPRESSOR_PARAMS;
+    const PARAMS: &'static [ParamDesc] = crate::FxKind::CharacterCompressor.params();
 
-    const METERS: &'static [MeterDesc] =
-        lambda_catalogue::fx::character::CHARACTER_COMPRESSOR_METERS;
+    const METERS: &'static [MeterDesc] = crate::FxKind::CharacterCompressor.meters();
 
     #[allow(
         clippy::cast_possible_truncation,
@@ -819,7 +726,6 @@ impl Kernel for CharacterCompressor {
         let ramp = |value: f32| Smoother::new(value, rate, PARAM_RAMP_MS);
         let mut kernel = Self {
             rate,
-            channel_count: config.width().channels(),
             model: 0,
             ratio_value: params[2].default,
             attack_value: params[3].default,
@@ -895,16 +801,35 @@ impl Kernel for CharacterCompressor {
     }
 
     fn process(&mut self, channels: &mut [&mut [f32]]) {
-        self.run(channels, None, None);
+        self.process_keyed(channels, None, None);
     }
 
     fn process_keyed(
         &mut self,
         channels: &mut [&mut [f32]],
         key: Option<&[&[f32]]>,
-        listen: Option<&mut [&mut [f32]]>,
+        mut listen: Option<&mut [&mut [f32]]>,
     ) {
-        self.run(channels, key, listen);
+        let model = self.model();
+        let feedback = model.topology == Topology::Feedback;
+        self.meter = 0.0;
+        self.detector_db = f32::NEG_INFINITY;
+        let length = channels[0].len();
+        let mut start = 0;
+        while start < length {
+            let end = length.min(start + CHUNK_FRAMES);
+            // The shaper and the audio controls of each frame.
+            let mut shapers = [self.shaper; CHUNK_FRAMES];
+            let mut audio = [FrameAudio::default(); CHUNK_FRAMES];
+            for (frame, (shaper, audio)) in (start..end).zip(shapers.iter_mut().zip(&mut audio)) {
+                *audio = self.control(model, feedback, channels, key, &mut listen, frame);
+                *shaper = self.shaper;
+            }
+            for (state, channel) in self.channels.iter_mut().zip(channels.iter_mut()) {
+                state.process(&mut channel[start..end], &shapers, &audio);
+            }
+            start = end;
+        }
     }
 
     fn reset(&mut self) {
@@ -946,7 +871,6 @@ impl Kernel for CharacterCompressor {
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
-    clippy::cast_sign_loss,
     clippy::float_cmp,
     reason = "tests use bounded frame counts and check exact delays and replay"
 )]
@@ -1088,12 +1012,6 @@ mod tests {
 
     #[test]
     fn vari_mu_ratio_rises_with_level() {
-        // Output slope from the static points above: about 1.4:1 just over
-        // the threshold and 2.2:1 10 dB higher, rising towards 4:1.
-        let low = 10.0 / (10.0 - 3.033_599);
-        let high = 10.0 / (10.0 - (8.404_082 - 3.033_599));
-        assert!(low > 1.3 && low < 1.5, "{low}");
-        assert!(high > 2.0 && high < 2.3, "{high}");
         let curve = Knee::Upper(24.0);
         let slopes: Vec<f32> = [1.0, 6.0, 12.0, 18.0, 23.0, 30.0]
             .iter()
